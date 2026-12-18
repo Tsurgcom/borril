@@ -81,6 +81,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         a_fork_copies_history_and_leaves_the_source_alone,
         events_since_pages_in_order_per_instance,
         a_recreated_instance_continues_above_its_erased_event_seqs,
+        an_interaction_answer_is_found_however_old_it_is,
         proactive_events_list_by_template_in_cursor_order_and_cursors_survive_gc,
         the_event_log_keeps_its_identity_until_replaced_or_renewed,
         advance_checkpoint_fenced_persists_summary_and_enforces_fence,
@@ -1368,6 +1369,113 @@ async fn a_recreated_instance_continues_above_its_erased_event_seqs<B: Conforman
     store.set_instance_timezone(&other, None, 42).await.unwrap();
     let unchanged = store.inspect_instance(&other).await.unwrap().unwrap();
     assert_eq!(unchanged.first_event_seq, created.first_event_seq);
+}
+
+async fn an_interaction_answer_is_found_however_old_it_is<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "answered-long-ago");
+    let turn_id = "answered-turn";
+    store
+        .enqueue_mailbox(&id, &sample_envelope(turn_id, 1_000), None)
+        .await
+        .unwrap();
+    let claimed = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1_000)
+        .await
+        .unwrap();
+    store
+        .pop_mailbox_fenced(&id, claimed.fence)
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .append_frame_fenced(
+            &id,
+            claimed.fence,
+            &[tool_call_entry(1, turn_id, "request-1")],
+            &[],
+            None,
+            60_000,
+            1_001,
+        )
+        .await
+        .unwrap();
+    let (snapshot, interaction) = approval(turn_id, "request-1");
+    store
+        .persist_suspension_fenced(&id, claimed.fence, &snapshot, &[], 1_002)
+        .await
+        .unwrap();
+    let answered = HostEvent::InteractionAnswered {
+        turn_id: turn_id.into(),
+        interaction_id: interaction.interaction_id.clone(),
+        approved: false,
+        decision: borril_kernel::ResumeDecision::Reject {
+            source: borril_kernel::DenialSource::User,
+            reason: "no".into(),
+        },
+        by: Some("tester".into()),
+        principal: Some("ada".into()),
+        idempotency_key: Some("k1".into()),
+    };
+    let claimed = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1_003)
+        .await
+        .unwrap();
+    store
+        .clear_suspension_fenced(&id, claimed.fence, std::slice::from_ref(&answered), 1_003)
+        .await
+        .unwrap();
+    store
+        .commit_turn_fenced(
+            &id,
+            claimed.fence,
+            turn_id,
+            &completed(turn_id),
+            &CoreProfile::default(),
+            None,
+            60_000,
+            1_004,
+        )
+        .await
+        .unwrap();
+    for n in 2..=6u64 {
+        run_turn(
+            &store,
+            &id,
+            claimed.fence,
+            n,
+            &format!("later-{n}"),
+            1_000 + n * 10,
+        )
+        .await;
+    }
+    let other = InstanceId::new("assistant", "answered-elsewhere");
+    let store = restart(backend, store, location).await;
+
+    let found = store
+        .interaction_answer(&id, &interaction.interaction_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found.event, answered);
+    assert_eq!(found.turn_id, turn_id);
+    assert!(
+        store
+            .interaction_answer(&id, "approve-missing")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .interaction_answer(&other, &interaction.interaction_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 async fn events_since_pages_in_order_per_instance<B: ConformanceBackend>(

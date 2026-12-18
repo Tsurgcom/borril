@@ -2978,12 +2978,20 @@ impl BorrilRuntime {
         }
 
         let settled = |winner: AnswerRecord| {
-            if winner.idempotency_key.is_some()
+            if let Some(key) = winner.idempotency_key.clone()
                 && winner.idempotency_key == answerer.idempotency_key
             {
-                Ok(Answered::Replayed {
-                    turn_id: winner.turn_id,
-                })
+                if winner.decision == *decision {
+                    Ok(Answered::Replayed {
+                        turn_id: winner.turn_id,
+                    })
+                } else {
+                    Err(RuntimeError::Store(StoreError::IdempotencyConflict {
+                        instance_id: instance_id.canonical(),
+                        idempotency_key: key,
+                        turn_id: winner.turn_id,
+                    }))
+                }
             } else {
                 Err(RuntimeError::AlreadyAnswered(Box::new(winner)))
             }
@@ -3053,20 +3061,12 @@ impl BorrilRuntime {
         instance_id: &InstanceId,
         interaction_id: &str,
     ) -> Result<Option<AnswerRecord>, RuntimeError> {
-        const SCAN: usize = 500;
-        let Some(info) = self.inner.store.inspect_instance(instance_id).await? else {
-            return Ok(None);
-        };
-        let events = self
+        let found = self
             .inner
             .store
-            .events_since(
-                instance_id,
-                info.latest_event_seq.saturating_sub(SCAN as u64),
-                SCAN,
-            )
+            .interaction_answer(instance_id, interaction_id)
             .await?;
-        Ok(events.into_iter().rev().find_map(|rec| match rec.event {
+        Ok(found.and_then(|rec| match rec.event {
             HostEvent::InteractionAnswered {
                 turn_id,
                 interaction_id: answered,
@@ -3565,14 +3565,16 @@ impl BorrilRuntime {
     /// with `answerer`: its label, the end user it acted for and an idempotency key.
     ///
     /// The answer is stored with the instance's durable events. A retry that carries the
-    /// winning answer's idempotency key returns its turn with
-    /// [`ResumeHandle::replayed`] set and changes nothing.
+    /// winning answer's idempotency key and the same decision returns its turn with
+    /// [`ResumeHandle::replayed`] set and changes nothing, however long ago the answer won.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::AlreadyAnswered`] with the winning answer when another answer
-    /// already resumed the interaction, and [`RuntimeError::InvalidResume`] when the turn is
-    /// not waiting on it.
+    /// already resumed the interaction, [`StoreError::IdempotencyConflict`] inside
+    /// [`RuntimeError::Store`] when the winning answer carried the same idempotency key with
+    /// a different decision, and [`RuntimeError::InvalidResume`] when the turn is not waiting
+    /// on it.
     pub async fn resume_with(
         &self,
         instance_id: &InstanceId,

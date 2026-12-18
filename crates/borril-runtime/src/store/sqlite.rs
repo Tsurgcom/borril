@@ -857,6 +857,8 @@ fn migrate(conn: &mut Connection, injected_step: Option<&str>) -> Result<(), Sto
             "first_event_seq",
             "INTEGER NOT NULL DEFAULT 1",
         )?;
+        tx.execute_batch(ANSWER_EVENT_INDEX_SQL)
+            .map_err(map_sql_err)?;
     }
 
     if let Some(step) = injected_step {
@@ -869,6 +871,18 @@ fn migrate(conn: &mut Connection, injected_step: Option<&str>) -> Result<(), Sto
     tx.commit().map_err(map_sql_err)?;
     Ok(())
 }
+
+const ANSWER_EVENT_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_events_answered
+     ON durable_events (instance_id, json_extract(event_json, '$.InteractionAnswered.interaction_id'))
+     WHERE substr(event_json, 1, 23) = '{\"InteractionAnswered\":'";
+
+const ANSWER_EVENT_SQL: &str = "SELECT event_seq, turn_id, event_json, created_at_ms
+     FROM durable_events
+     WHERE instance_id = ?1
+       AND substr(event_json, 1, 23) = '{\"InteractionAnswered\":'
+       AND json_extract(event_json, '$.InteractionAnswered.interaction_id') = ?2
+     ORDER BY event_seq DESC
+     LIMIT 1";
 
 pub(super) const SPEND_SINCE_SQL: &str = "WITH roots AS (
          SELECT instance_id FROM instances
@@ -2618,6 +2632,39 @@ impl BorrilStore for SqliteStore {
                 });
             }
             Ok(out)
+        })
+        .await
+    }
+
+    async fn interaction_answer(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+    ) -> Result<Option<DurableEventRecord>, StoreError> {
+        let id_str = instance_id.canonical();
+        let interaction_id = interaction_id.to_string();
+        self.run_blocking(move |conn| {
+            let row = conn
+                .query_row(ANSWER_EVENT_SQL, params![id_str, interaction_id], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })
+                .optional()
+                .map_err(map_sql_err)?;
+            row.map(|(event_seq, turn_id, event_json, created_at_ms)| {
+                Ok(DurableEventRecord {
+                    instance_id: id_str.clone(),
+                    event_seq: event_seq as u64,
+                    turn_id,
+                    event: serde_json::from_str(&event_json)?,
+                    created_at_ms: created_at_ms as u64,
+                })
+            })
+            .transpose()
         })
         .await
     }

@@ -1916,6 +1916,36 @@ impl BorrilStore for PostgresStore {
             .collect()
     }
 
+    async fn interaction_answer(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+    ) -> Result<Option<DurableEventRecord>, StoreError> {
+        let id_str = instance_id.canonical();
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT event_seq, turn_id, event_json, created_at_ms FROM durable_events
+                 WHERE instance_id = $1
+                   AND substr(event_json, 1, 23) = '{\"InteractionAnswered\":'
+                   AND ((event_json::jsonb) #>> '{InteractionAnswered,interaction_id}') = $2
+                 ORDER BY event_seq DESC LIMIT 1",
+                &[&id_str, &interaction_id],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        row.map(|row| {
+            Ok(DurableEventRecord {
+                instance_id: id_str.clone(),
+                event_seq: u64_of(row.get(0)),
+                turn_id: row.get(1),
+                event: serde_json::from_str(row.get(2))?,
+                created_at_ms: u64_of(row.get(3)),
+            })
+        })
+        .transpose()
+    }
+
     async fn reap_orphaned_leases(
         &self,
         current_boot_id: &str,

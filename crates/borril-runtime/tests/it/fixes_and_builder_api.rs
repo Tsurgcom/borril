@@ -400,6 +400,15 @@ impl BorrilStore for FaultyStore {
     ) -> Result<Vec<DurableEventRecord>, StoreError> {
         self.inner.events_since(instance_id, after_seq, limit).await
     }
+    async fn interaction_answer(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+    ) -> Result<Option<DurableEventRecord>, StoreError> {
+        self.inner
+            .interaction_answer(instance_id, interaction_id)
+            .await
+    }
     async fn reap_orphaned_leases(
         &self,
         current_boot_id: &str,

@@ -20,7 +20,7 @@ pub const SCHEMA_STEPS: &[(i32, &str)] = &[
     ),
     (
         20,
-        "the first event seq of each instance, so a session recreated after erasure continues above every event seq its id had before",
+        "the first event seq of each instance, so a session recreated after erasure continues above every event seq its id had before, and an index that finds the stored answer to an interaction",
     ),
 ];
 

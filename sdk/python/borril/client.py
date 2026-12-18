@@ -3072,8 +3072,9 @@ class BorrilClient:
         """Answers a suspended interaction and lets the turn continue.
 
         The first answer wins and is stored with who gave it. A retry with
-        the winning answer's `idempotency_key` returns its turn again, so a
-        request whose reply was lost can be sent again safely.
+        the winning answer's `idempotency_key` and the same decision returns
+        its turn again, however long ago it won, so a request whose reply was
+        lost can be sent again safely.
 
         Args:
             instance_id: Instance as `template_id:key`.
@@ -3095,8 +3096,10 @@ class BorrilClient:
         Raises:
             BorrilRpcError: The interaction was already answered
                 (`ALREADY_ANSWERED_CODE`, with the winning answer in `data`),
-                is not pending (`INTERACTION_NOT_PENDING_CODE`), or the
-                decision does not fit it.
+                is not pending (`INTERACTION_NOT_PENDING_CODE`), was won
+                with this `idempotency_key` and a different decision
+                (`IDEMPOTENCY_CONFLICT_CODE`, with `idempotency_key` and
+                `turn_id` in `data`), or the decision does not fit it.
         """
         params: dict[str, Any] = {
             "instance_id": instance_id,

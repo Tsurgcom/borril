@@ -957,6 +957,14 @@ pub trait BorrilStore: Send + Sync {
         limit: usize,
     ) -> Result<Vec<DurableEventRecord>, StoreError>;
 
+    /// Finds the stored `InteractionAnswered` event that resumed this interaction, however
+    /// old it is.
+    async fn interaction_answer(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+    ) -> Result<Option<DurableEventRecord>, StoreError>;
+
     /// Releases the leases of active instances that another boot left: those that expired
     /// by `now_ms`, or, when `exclusive` says no other process can use the store, all of
     /// them. Returns the instances it released.
