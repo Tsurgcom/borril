@@ -894,7 +894,6 @@ class TestFanout(GatewayCase):
             await asyncio.gather(task, return_exceptions=True)
         return seen
 
-    @unittest.expectedFailure
     async def test_g16_a_default_dispatch_reaches_each_subscriber_once(
         self,
     ) -> None:
@@ -912,7 +911,6 @@ class TestFanout(GatewayCase):
         durable = [s[1] for s in seen if s[0] == "turn.completed"]
         self.assertEqual(durable, sorted(set(durable)))
 
-    @unittest.expectedFailure
     async def test_g17_live_events_are_marked_not_durable(self) -> None:
         """G-17: only stored events carry an event_seq, and every event says
         whether it is durable."""

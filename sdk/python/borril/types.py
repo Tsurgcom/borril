@@ -1414,9 +1414,19 @@ class BorrilEvent:
     data: dict[str, Any]
 
     @property
-    def event_seq(self) -> int:
-        """Position of the event in its instance's stream."""
-        return int(self.data.get("event_seq", 0) or 0)
+    def event_seq(self) -> Optional[int]:
+        """Position of a stored event in its instance's stream.
+
+        `None` for a live event, which is not stored and cannot be resumed
+        from; `durable` in `data` says which it is.
+        """
+        seq = self.data.get("event_seq")
+        return None if seq is None else int(seq)
+
+    @property
+    def durable(self) -> bool:
+        """Whether the event is stored and replays after its `event_seq`."""
+        return self.data.get("durable") is True
 
     @property
     def text_delta(self) -> Optional[str]:

@@ -15,12 +15,9 @@ One wire-protocol bump closes every gap the reference gateway in [`sdk/python/ex
 - **G-07** Sequence numbers restart after erasure, so an old cursor silently skips events; pruned cursors are not detected.
 - **G-09** A reused idempotency key with a different payload is a generic store error.
 - **G-10** Overload is `-32603` like any internal fault; the per-connection limit is hard-coded.
-- **G-11** Replayed and live events interleave out of order (root cause G-16).
 - **G-12** A stream opened mid-turn has no live state; durable events use a different vocabulary in `events_since` than in streams.
 - **G-13** Client methods return untyped dicts; streams need a `cast` to `aclose()`.
 - **G-15** Cancel takes no turn id and does not say whether it cancelled anything.
-- **G-16** A dispatch without a stream fans its turn out to every subscriber on the connection.
-- **G-17** Live events carry a durable-looking `event_seq`.
 - **G-18** An answer has no idempotency key, so a lost reply cannot be retried safely.
 
 ### Decided contract
@@ -85,10 +82,7 @@ One wire-protocol bump closes every gap the reference gateway in [`sdk/python/ex
 Each one goes when its finding closes; none may be left.
 
 - `_translate` matching message text (`"too many requests waiting"`, `"is not suspended on interaction"`, `"idempotency key"`): G-05, G-09, G-10. It maps codes instead.
-- `_NO_STREAM` passed as `stream_id` on `send` and `answer`: G-16 (and G-11).
 - `check_cursor` and `latest_seq` (an extra `inspect` round trip before each read): G-06, G-07.
-- The hold-back and dedup loop in `follow` (`expected`, `held`): G-11, G-16, G-17.
-- `_event` treating only `is_terminal` events as durable: G-17.
 - `events` parsing the Rust enum tag (`next(iter(raw))`): G-12.
 - `AnswerRecord`, `_answers`, `answers()` and `GET /v1/answers` kept in process memory: G-01, G-02. They read the stored `interaction.answered` events instead.
 - `ConnectionLost` on a lost `answer` reply: G-18.

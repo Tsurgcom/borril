@@ -177,6 +177,34 @@ impl RpcError {
         }
     }
 
+    /// The connection already has as many requests running and queued as it may.
+    pub fn overloaded(msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code: OVERLOADED_CODE,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
+    /// The cursor is past the newest event the instance has stored.
+    pub fn cursor_invalid(msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code: CURSOR_INVALID_CODE,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
+    /// The events after the cursor are gone: erased with an earlier instance of the id, or
+    /// pruned.
+    pub fn cursor_expired(msg: impl Into<String>, data: Value) -> Self {
+        Self {
+            code: CURSOR_EXPIRED_CODE,
+            message: msg.into(),
+            data: Some(data),
+        }
+    }
+
     pub fn timeout(msg: impl Into<String>) -> Self {
         Self {
             code: -32006,
@@ -203,6 +231,16 @@ pub fn parse_protocol_version(v: &str) -> Result<(u32, u32), RpcError> {
         ))
     })?;
     Ok((major, minor))
+}
+
+pub fn version_at_least(version: &str, floor: &str) -> bool {
+    match (
+        parse_protocol_version(version),
+        parse_protocol_version(floor),
+    ) {
+        (Ok(v), Ok(f)) => v >= f,
+        _ => false,
+    }
 }
 
 pub fn negotiate_protocol_version(

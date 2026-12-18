@@ -277,6 +277,17 @@ def _verify_peer_uid(
         )
 
 
+def _route_turn_events(
+    params: dict[str, Any], stream_id: Optional[str], deliver: Optional[str]
+) -> None:
+    if stream_id is not None:
+        params["stream_id"] = stream_id
+    if deliver is not None:
+        params["deliver"] = deliver
+    elif stream_id is not None:
+        params["deliver"] = "caller"
+
+
 def _daemon_args(sandbox: Optional[Sandbox], extra: Sequence[str]) -> list[str]:
     if sandbox is not None and not isinstance(sandbox, Sandbox):
         raise TypeError("sandbox must be a borril.Sandbox")
@@ -2264,6 +2275,7 @@ class BorrilClient:
         idempotency_key: Optional[str] = None,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
+        deliver: Optional[str] = None,
     ) -> str:
         """Queues a message for a session's input port and returns its turn id.
 
@@ -2278,9 +2290,11 @@ class BorrilClient:
             host_truth: Host-provided facts the model should treat as true.
             idempotency_key: Deduplicates retries of the same message.
             subscribe_deltas: Also forward text and reasoning deltas.
-            stream_id: Send the turn's events to this stream id, or `None` to
-                deliver them to all of this client's subscribers for the
-                instance.
+            stream_id: Tag the turn's events with this stream id.
+            deliver: `"caller"` sends the turn's events to this connection,
+                tagged with `stream_id` when one is given; `"none"` sends
+                none. Defaults to `"caller"` with a `stream_id` and `"none"`
+                without one, so a subscription sees each event once.
 
         Returns:
             The new turn's id.
@@ -2297,8 +2311,7 @@ class BorrilClient:
             "payload": payload,
             "subscribe_deltas": subscribe_deltas,
         }
-        if stream_id is not None:
-            params["stream_id"] = stream_id
+        _route_turn_events(params, stream_id, deliver)
         if attachments:
             params["attachments"] = [a.to_wire() for a in attachments]
         if host_truth is not None:
@@ -2317,6 +2330,7 @@ class BorrilClient:
         idempotency_key: Optional[str] = None,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
+        deliver: Optional[str] = None,
     ) -> dict[str, Any]:
         """Sends a line a user typed, running it as a command if it is one.
 
@@ -2330,7 +2344,11 @@ class BorrilClient:
             text: The line as the user typed it.
             idempotency_key: Deduplicates retries of the same line.
             subscribe_deltas: Also stream text and reasoning deltas.
-            stream_id: Stream that receives the turn's events.
+            stream_id: Tag the turn's events with this stream id.
+            deliver: `"caller"` sends the turn's events to this connection,
+                tagged with `stream_id` when one is given; `"none"` sends
+                none. Defaults to `"caller"` with a `stream_id` and `"none"`
+                without one, so a subscription sees each event once.
 
         Returns:
             `{"turn_id": ...}` when the line started a turn, or
@@ -2348,8 +2366,7 @@ class BorrilClient:
             "subscribe_deltas": subscribe_deltas,
             "parse_commands": True,
         }
-        if stream_id is not None:
-            params["stream_id"] = stream_id
+        _route_turn_events(params, stream_id, deliver)
         if idempotency_key is not None:
             params["idempotency_key"] = idempotency_key
         return await self._rpc("instance.dispatch", params, wait=True)
@@ -2496,6 +2513,7 @@ class BorrilClient:
         host_truth: Optional[dict[str, Any]] = None,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
+        deliver: Optional[str] = None,
     ) -> dict[str, Any]:
         """Replaces the user message of an earlier turn and starts the new turn.
 
@@ -2507,7 +2525,11 @@ class BorrilClient:
             attachments: Files or images sent with the message.
             host_truth: The host's current state for the model.
             subscribe_deltas: Also forward text and reasoning deltas.
-            stream_id: Forward the new turn's events to this stream.
+            stream_id: Tag the new turn's events with this stream id.
+            deliver: `"caller"` sends the turn's events to this connection,
+                tagged with `stream_id` when one is given; `"none"` sends
+                none. Defaults to `"caller"` with a `stream_id` and `"none"`
+                without one, so a subscription sees each event once.
 
         Returns:
             `turn_id` of the new turn and `undone`, the report `undo` returns.
@@ -2522,8 +2544,7 @@ class BorrilClient:
             "payload": payload,
             "subscribe_deltas": subscribe_deltas,
         }
-        if stream_id is not None:
-            params["stream_id"] = stream_id
+        _route_turn_events(params, stream_id, deliver)
         if attachments:
             params["attachments"] = [a.to_wire() for a in attachments]
         if host_truth is not None:
@@ -2904,6 +2925,7 @@ class BorrilClient:
         *,
         subscribe_deltas: bool = True,
         stream_id: Optional[str] = None,
+        deliver: Optional[str] = None,
     ) -> dict[str, Any]:
         """Answers a suspended interaction and lets the turn continue.
 
@@ -2913,9 +2935,11 @@ class BorrilClient:
             decision: What to do, built with `ResumeDecision.approve()`,
                 `.reject()`, `.edit()`, `.answer()` or `.approve_plan()`.
             subscribe_deltas: Also forward text and reasoning deltas.
-            stream_id: Send the resumed turn's events to this stream id, or
-                `None` to deliver them to all of this client's subscribers
-                for the instance.
+            stream_id: Tag the resumed turn's events with this stream id.
+            deliver: `"caller"` sends the turn's events to this connection,
+                tagged with `stream_id` when one is given; `"none"` sends
+                none. Defaults to `"caller"` with a `stream_id` and `"none"`
+                without one, so a subscription sees each event once.
 
         Returns:
             The daemon's reply, with `ok` and the resumed turn's `turn_id`.
@@ -2930,8 +2954,7 @@ class BorrilClient:
             "decision": decision.to_wire(),
             "subscribe_deltas": subscribe_deltas,
         }
-        if stream_id is not None:
-            params["stream_id"] = stream_id
+        _route_turn_events(params, stream_id, deliver)
         return await self._rpc("instance.resume", params)
 
     async def resume_stream(
@@ -4151,8 +4174,9 @@ class BorrilClient:
 
     def _enqueue_subscriber_event(self, slot: _SubscriberSlot, ev: BorrilEvent) -> None:
         q = slot.queue
-        if ev.event_seq > slot.after_seq:
-            slot.after_seq = ev.event_seq
+        seq = ev.event_seq
+        if seq is not None and seq > slot.after_seq:
+            slot.after_seq = seq
         is_ephemeral = ev.type in _EPHEMERAL_EVENT_TYPES
 
         if slot.dropped_ephemeral > 0 and not q.full():
@@ -4165,7 +4189,7 @@ class BorrilClient:
                     "turn_id": ev.turn_id,
                     "kind": "client_queue_full",
                     "skipped": slot.dropped_ephemeral,
-                    "event_seq": ev.event_seq,
+                    "durable": False,
                 },
             )
             try:

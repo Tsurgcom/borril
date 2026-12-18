@@ -18,8 +18,6 @@ from borril import (
 
 T = TypeVar("T")
 
-_NO_STREAM = "gateway-unrouted"
-
 
 @dataclass(frozen=True)
 class Principal:
@@ -264,7 +262,6 @@ class Gateway:
                 self.port,
                 text,
                 idempotency_key=idempotency_key,
-                stream_id=_NO_STREAM,
             )
         )
         return SendResult(turn_id=turn_id)
@@ -343,7 +340,7 @@ class Gateway:
 
         Yields:
             Each event; durable ones carry `seq` and come in `seq` order, once
-            each, even when a live event overtakes the stored replay.
+            each.
 
         Raises:
             CursorInvalid: The cursor is past anything stored.
@@ -355,20 +352,9 @@ class Gateway:
             AsyncGenerator[BorrilEvent, None],
             client.subscribe_stream(inst, after_seq=cursor, idle_timeout=None),
         )
-        expected = cursor
-        held: dict[int, Event] = {}
         try:
             async for ev in stream:
-                out = _event(ev)
-                if out.seq is None:
-                    yield out
-                    continue
-                if out.seq <= expected:
-                    continue
-                held[out.seq] = out
-                while expected + 1 in held:
-                    expected += 1
-                    yield held.pop(expected)
+                yield _event(ev)
         finally:
             await stream.aclose()
 
@@ -428,9 +414,7 @@ class Gateway:
             if approve
             else ResumeDecision.reject(reason or "rejected")
         )
-        res = await self._call(
-            lambda c: c.resume(inst, interaction_id, decision, stream_id=_NO_STREAM)
-        )
+        res = await self._call(lambda c: c.resume(inst, interaction_id, decision))
         record = AnswerRecord(
             interaction_id=interaction_id,
             approved=approve,
@@ -468,7 +452,7 @@ class Gateway:
 
 def _event(ev: BorrilEvent) -> Event:
     return Event(
-        seq=ev.event_seq if ev.is_terminal else None,
+        seq=ev.event_seq,
         type=ev.type,
         turn_id=ev.turn_id,
         data=dict(ev.data),

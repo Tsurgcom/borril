@@ -600,7 +600,6 @@ async fn cancel_by_turn_id_reports_whether_it_cancelled() {
 }
 
 #[tokio::test]
-#[ignore = "G-16: protocol bump"]
 async fn a_dispatch_without_a_stream_sends_no_turn_events_back() {
     let (sock, shutdown, _host) = daemon(vec![answer("hi")]).await;
     let mut gw = Conn::open(&sock, json!({})).await;
@@ -616,7 +615,6 @@ async fn a_dispatch_without_a_stream_sends_no_turn_events_back() {
 }
 
 #[tokio::test]
-#[ignore = "G-17: protocol bump"]
 async fn live_events_carry_no_event_seq() {
     let (sock, shutdown, _host) = daemon(vec![answer("hi")]).await;
     let mut gw = Conn::open(&sock, json!({})).await;
