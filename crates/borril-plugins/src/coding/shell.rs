@@ -308,6 +308,7 @@ pub(crate) struct Shell {
     pub(crate) root: PathBuf,
     pub(crate) protected: Vec<PathBuf>,
     pub(crate) guarded: Vec<PathBuf>,
+    pub(crate) sealed: Arc<super::sealed::Sealed>,
     pub(crate) default_timeout: Duration,
     pub(crate) max_timeout: Duration,
     pub(crate) max_output: usize,
@@ -359,6 +360,7 @@ impl Shell {
             root,
             protected,
             guarded,
+            sealed: project.sealed.clone(),
             default_timeout,
             max_timeout,
             max_output,
@@ -409,6 +411,22 @@ impl Shell {
         for path in self.protected.iter().filter(|p| p.exists()) {
             args.extend(["--ro-bind".into(), path.into(), path.into()]);
         }
+        let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+        let hidden = self.sealed.masks().into_iter().chain(
+            super::sealed::session_bus_paths(&env)
+                .into_iter()
+                .map(|path| {
+                    let dir = path.is_dir();
+                    (path, dir)
+                }),
+        );
+        for (path, dir) in hidden {
+            if dir {
+                args.extend(["--tmpfs".into(), path.into()]);
+            } else {
+                args.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
+            }
+        }
         if cx.approved_by_person {
             return args;
         }
@@ -451,6 +469,13 @@ impl Shell {
             },
             None => None,
         };
+        let home = super::paths::home();
+        if let Some(why) =
+            self.sealed
+                .command_refusal(command, &self.reads(command), home.as_deref())
+        {
+            return Err(ToolError::model(why));
+        }
         if cx.plan_mode && sandbox.is_none() && !cx.approved {
             return Err(plan_mode_ask(command, cx));
         }
@@ -477,6 +502,7 @@ impl Shell {
         sandbox: Option<(&OsSandbox, PathBuf)>,
         env: Vec<(OsString, OsString)>,
     ) -> tokio::process::Command {
+        let sandboxed = sandbox.is_some();
         let mut cmd = match sandbox {
             Some((sandbox, bwrap)) => {
                 let mut cmd = tokio::process::Command::new(bwrap);
@@ -492,7 +518,11 @@ impl Shell {
             }
         };
         cmd.env_clear()
-            .envs(child_env(env, call.approved_by_person))
+            .envs(
+                child_env(env, call.approved_by_person)
+                    .into_iter()
+                    .filter(|(name, _)| !(sandboxed && name == "DBUS_SESSION_BUS_ADDRESS")),
+            )
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .process_group(0)
@@ -893,6 +923,7 @@ mod tests {
                 root: root.clone(),
                 protected: Vec::new(),
                 guarded: Vec::new(),
+                sealed: Arc::default(),
                 guard: None,
             },
             Duration::from_secs(5),

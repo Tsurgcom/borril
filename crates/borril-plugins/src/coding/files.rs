@@ -625,6 +625,7 @@ mod tests {
             root: canonical,
             protected: Vec::new(),
             guarded: Vec::new(),
+            sealed: std::sync::Arc::default(),
             guard: None,
         };
         (root, project)

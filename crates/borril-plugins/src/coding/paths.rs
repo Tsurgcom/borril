@@ -10,6 +10,7 @@ pub(crate) struct Project {
     pub(crate) root: PathBuf,
     pub(crate) protected: Vec<PathBuf>,
     pub(crate) guarded: Vec<PathBuf>,
+    pub(crate) sealed: Arc<super::sealed::Sealed>,
     pub(crate) guard: Option<Guard>,
 }
 
@@ -54,6 +55,17 @@ impl Project {
     pub(crate) fn resolve(&self, raw: &str) -> Result<Resolved, ToolError> {
         let named = self.expand(raw);
         let real = real_path(&named);
+        if let Some(sealed) = self
+            .sealed
+            .holds(&named)
+            .or_else(|| self.sealed.holds(&real))
+        {
+            return Err(ToolError::model(format!(
+                "{} is sealed: the host keeps it from every tool call, approved ones included, \
+                 because it holds credentials.",
+                sealed.display()
+            )));
+        }
         if real == named {
             return Ok(Resolved { real });
         }
@@ -144,6 +156,7 @@ mod tests {
             root: canonical_root(&dir.join("proj")),
             protected: Vec::new(),
             guarded: Vec::new(),
+            sealed: Arc::default(),
             guard: Some(Arc::new(|real: &Path| {
                 real.to_string_lossy()
                     .contains("/secrets")
@@ -185,6 +198,7 @@ mod tests {
             root: canonical_root(&dir.join("proj")),
             protected: Vec::new(),
             guarded: Vec::new(),
+            sealed: Arc::default(),
             guard: None,
         };
         let outside_env = canonical_root(&dir.join("outside")).join(".env");
