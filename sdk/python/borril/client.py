@@ -1683,7 +1683,10 @@ class BorrilClient:
             reasoning_effort: Reasoning effort for models that support it.
             port_id: Name of the template's input port.
             stream_mode: How the reply is streamed.
-            output_schema: JSON Schema the final reply must match.
+            output_schema: JSON Schema the model is asked to answer with. It
+                is added to the prompt and requested as strict structured
+                output where the provider supports it. Borril does not
+                validate the reply, so check `TurnReply.output` yourself.
             max_steps_per_turn: Most model calls in one turn. `None` leaves
                 it to the daemon's profile: no limit in development, 50 in
                 production. `UNLIMITED` lifts it.

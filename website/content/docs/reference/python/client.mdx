@@ -2043,7 +2043,7 @@ Tools and skills given as objects are registered first if needed.
 | `reasoning_effort` | `Optional[ReasoningEffort]` | `None` | Reasoning effort for models that support it. |
 | `port_id` | `str` | `'chat'` | Name of the template's input port. |
 | `stream_mode` | `StreamMode` | `StreamMode.LIVE_TEXT` | How the reply is streamed. |
-| `output_schema` | `Optional[dict[str, Any]]` | `None` | JSON Schema the final reply must match. |
+| `output_schema` | `Optional[dict[str, Any]]` | `None` | JSON Schema the model is asked to answer with. It is added to the prompt and requested as strict structured output where the provider supports it. Borril does not validate the reply, so check `TurnReply.output` yourself. |
 | `max_steps_per_turn` | `Limit` | `None` | Most model calls in one turn. `None` leaves it to the daemon's profile: no limit in development, 50 in production. `UNLIMITED` lifts it. |
 | `max_turn_spend_usd` | `MoneyLimit` | `None` | Dollars one turn may spend across its subagents, the permission judge and compaction. `None` leaves it to the profile: $15 in development, $3 in production. |
 | `max_turn_model_calls` | `Limit` | `None` | Model calls one turn's whole subagent tree may make. `None` leaves it to the profile. |

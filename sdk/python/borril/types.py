@@ -837,9 +837,12 @@ class Port:
         id: Port name, such as `"chat"` or `"solve"`. Must match the template
             port id used when routing messages and registering gates.
         stream_mode: How reply text is streamed to the host.
-        output_schema: JSON Schema the final reply must match, as a dict or a
-            Pydantic-style model exposing `model_json_schema` or `schema`, or
-            `None` for unstructured text.
+        output_schema: JSON Schema the model is asked to answer with, as a
+            dict or a Pydantic-style model exposing `model_json_schema` or
+            `schema`, or `None` for unstructured text. It is added to the
+            prompt and requested as strict structured output where the
+            provider supports it. Borril does not validate the reply, so check
+            `TurnReply.output` yourself.
         has_verifier_gate: Whether a host gate handler checks each draft reply
             before it becomes final. Requires a `@gate(template_id, port_id)`
             handler when the template is registered.

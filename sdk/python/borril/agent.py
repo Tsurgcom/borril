@@ -1726,9 +1726,10 @@ class Agent:
                 streams as the model writes it, `BUFFERED_GATED` holds the reply
                 until a verifier gate passes, and `LIVE_WITH_ROLLBACK` streams
                 live and asks clients to roll back when a gate retry starts.
-            output_schema: JSON Schema the final reply must match. The daemon
-                validates the model's output against it and tells the model to
-                retry when it does not match.
+            output_schema: JSON Schema the model is asked to answer with. It
+                is added to the prompt and requested as strict structured
+                output where the provider supports it. Borril does not
+                validate the reply, so check `TurnReply.output` yourself.
             max_steps_per_turn: Most model calls in one turn; the last one is
                 told to answer. `None` leaves it to the daemon's profile: no limit
                 in development, 50 in production. `UNLIMITED` lifts it.
