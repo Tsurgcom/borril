@@ -6,9 +6,9 @@ Routes, each answered only for an authenticated principal:
     GET  /v1/events?cursor=N       durable events after N, as JSON
     GET  /v1/events/stream         SSE; resumes after Last-Event-ID or ?cursor
     GET  /v1/approvals             pending approvals
-    POST /v1/approvals/{id}        {"approve", "reason"} -> the answer record
-    GET  /v1/answers               answers the gateway recorded
-    POST /v1/cancel                cancels the running turn
+    POST /v1/approvals/{id}        {"approve", "reason", "idempotency_key"}
+                                   -> the applied answer
+    POST /v1/cancel                {"turn_id"} -> {"cancelled", "turn_id"}
 
 Serve `GatewayApp(Gateway(socket, agent=...), authenticate=...)` with any ASGI
 server; without an authenticator it refuses every request.
@@ -120,17 +120,20 @@ class GatewayApp:
             body = await _body(receive)
             interaction_id = path.removeprefix("/v1/approvals/")
             reason = body.get("reason")
-            record = await gw.answer(
+            answer_key = headers.get("idempotency-key") or body.get("idempotency_key")
+            answer = await gw.answer(
                 who,
                 interaction_id,
                 bool(body.get("approve")),
                 str(reason) if reason is not None else None,
+                str(answer_key) if answer_key else None,
             )
-            await _json(send, 200, asdict(record))
-        elif method == "GET" and path == "/v1/answers":
-            await _json(send, 200, {"answers": [asdict(a) for a in gw.answers(who)]})
+            await _json(send, 200, asdict(answer))
         elif method == "POST" and path == "/v1/cancel":
-            await _json(send, 200, {"status": await gw.cancel(who)})
+            body = await _body(receive)
+            turn_id = body.get("turn_id")
+            cancelled = await gw.cancel(who, str(turn_id) if turn_id else None)
+            await _json(send, 200, asdict(cancelled))
         else:
             await _json(send, 404, {"error": "not_found"})
 

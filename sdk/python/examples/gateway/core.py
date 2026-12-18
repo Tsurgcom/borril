@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncGenerator, Awaitable, Callable, Optional, TypeVar, cast
@@ -14,6 +13,12 @@ from borril import (
     BorrilEvent,
     BorrilRpcError,
     ResumeDecision,
+)
+from borril.wire import (
+    ALREADY_ANSWERED_CODE,
+    IDEMPOTENCY_CONFLICT_CODE,
+    INTERACTION_NOT_PENDING_CODE,
+    OUT_OF_SCOPE_CODE,
 )
 
 T = TypeVar("T")
@@ -131,29 +136,50 @@ class PendingApproval:
 
 
 @dataclass(frozen=True)
-class AnswerRecord:
-    """Who answered an approval, as the gateway recorded it.
+class Answer:
+    """An answer the daemon applied to an approval.
 
     Attributes:
         interaction_id: The interaction answered.
         approved: Whether it was approved.
-        answered_by: The principal that answered.
-        at_ms: When the gateway accepted the answer.
         turn_id: The resumed turn.
+        replayed: Whether this was a retry of an answer already applied.
     """
 
     interaction_id: str
     approved: bool
-    answered_by: str
-    at_ms: int
     turn_id: str
+    replayed: bool
+
+
+@dataclass(frozen=True)
+class Cancelled:
+    """The outcome of a cancel.
+
+    Attributes:
+        cancelled: Whether a turn was cancelled.
+        turn_id: The cancelled turn, or `None` when nothing was.
+    """
+
+    cancelled: bool
+    turn_id: Optional[str]
+
+
+_CONFLICT_CODES = frozenset(
+    {
+        IDEMPOTENCY_CONFLICT_CODE,
+        ALREADY_ANSWERED_CODE,
+        INTERACTION_NOT_PENDING_CODE,
+        OUT_OF_SCOPE_CODE,
+    }
+)
 
 
 def _translate(exc: BorrilRpcError) -> GatewayError:
     text = exc.message
     if "too many requests waiting" in text:
         return Overloaded(text)
-    if "is not suspended on interaction" in text or "idempotency key" in text:
+    if exc.code in _CONFLICT_CODES:
         return Conflict(text)
     if exc.code == -32602:
         return BadRequest(text)
@@ -166,14 +192,16 @@ class Gateway:
 
     Each principal has exactly one session, whose key the gateway derives from
     the principal alone. The gateway connects to `borrild` with the `client`
-    role, so a separate host process must have registered the agent.
+    role, scoped to the `u-` keys it derives, so a separate host process must
+    have registered the agent. Every request names the principal it acts for,
+    and the daemon stores it with the messages and answers it sends.
 
     Attributes:
         socket: The daemon's Unix socket.
         agent: The agent's name, the template id the host registered.
         port: The agent's input port.
-        label: The connection's label, which the daemon records as the
-            answerer of every approval sent through this gateway.
+        label: The connection's label, shown with the principal as the `by`
+            of what this gateway sends.
         rpc_timeout: Seconds to wait for each daemon reply.
         reconnect_timeout: Seconds to keep reconnecting after the daemon
             restarts before a request fails with `ConnectionLost`.
@@ -186,7 +214,6 @@ class Gateway:
     rpc_timeout: float = 10.0
     reconnect_timeout: float = 30.0
     _client: BorrilClient = field(init=False)
-    _answers: dict[str, list[AnswerRecord]] = field(init=False, default_factory=dict)
 
     def __post_init__(self) -> None:
         self._client = BorrilClient.connect_uds(
@@ -196,6 +223,7 @@ class Gateway:
             label=self.label,
             reconnect_timeout=self.reconnect_timeout,
             rpc_timeout=self.rpc_timeout,
+            scope={"key_prefix": "u-"},
         )
 
     async def start(self) -> None:
@@ -228,9 +256,11 @@ class Gateway:
         digest = hashlib.sha256(principal.user_id.encode("utf-8")).hexdigest()
         return f"{self.agent}:u-{digest[:40]}"
 
-    async def _call(self, op: Callable[[BorrilClient], Awaitable[T]]) -> T:
+    async def _call(
+        self, principal: Principal, op: Callable[[BorrilClient], Awaitable[T]]
+    ) -> T:
         try:
-            return await op(self._client)
+            return await op(self._client.acting_as(principal.user_id))
         except BorrilConnectionLost as exc:
             raise ConnectionLost(f"daemon connection lost: {exc}") from exc
         except BorrilRpcError as exc:
@@ -259,13 +289,14 @@ class Gateway:
             raise BadRequest("text and idempotency_key are required")
         inst = self.instance_for(principal)
         turn_id = await self._call(
+            principal,
             lambda c: c.dispatch(
                 inst,
                 self.port,
                 text,
                 idempotency_key=idempotency_key,
                 stream_id=_NO_STREAM,
-            )
+            ),
         )
         return SendResult(turn_id=turn_id)
 
@@ -279,7 +310,7 @@ class Gateway:
             The position, `0` when nothing is stored.
         """
         inst = self.instance_for(principal)
-        res = await self._call(lambda c: c.inspect(inst))
+        res = await self._call(principal, lambda c: c.inspect(inst))
         info = res.get("instance") or {}
         return int(info.get("latest_event_seq") or 0)
 
@@ -317,7 +348,7 @@ class Gateway:
         """
         await self.check_cursor(principal, cursor)
         inst = self.instance_for(principal)
-        res = await self._call(lambda c: c.events_since(inst, cursor, limit))
+        res = await self._call(principal, lambda c: c.events_since(inst, cursor, limit))
         out: list[Event] = []
         for rec in res.get("events", []):
             raw = rec.get("event") or {}
@@ -381,22 +412,29 @@ class Gateway:
         Returns:
             The pending approvals, empty when none.
         """
-        inst = self.instance_for(principal)
-        res = await self._call(lambda c: c.inspect(inst))
-        info = res.get("instance") or {}
-        raw = info.get("suspended_interaction")
-        if not raw:
-            return []
-        payload = raw.get("payload") or {}
-        return [
-            PendingApproval(
-                interaction_id=str(raw["interaction_id"]),
-                kind=str(raw.get("kind") or ""),
-                prompt=str(raw.get("prompt") or ""),
-                tool_name=payload.get("tool_name"),
-                args=dict(payload.get("args") or {}),
+        key = self.instance_for(principal).split(":", 1)[1]
+        listed = await self._call(
+            principal,
+            lambda c: c.list_instances(
+                template_id=self.agent, lifecycle="suspended", key=key
+            ),
+        )
+        out: list[PendingApproval] = []
+        for info in listed:
+            raw = info.get("suspended_interaction")
+            if not raw:
+                continue
+            payload = raw.get("payload") or {}
+            out.append(
+                PendingApproval(
+                    interaction_id=str(raw["interaction_id"]),
+                    kind=str(raw.get("kind") or ""),
+                    prompt=str(raw.get("prompt") or ""),
+                    tool_name=payload.get("tool_name"),
+                    args=dict(payload.get("args") or {}),
+                )
             )
-        ]
+        return out
 
     async def answer(
         self,
@@ -404,23 +442,26 @@ class Gateway:
         interaction_id: str,
         approve: bool,
         reason: Optional[str] = None,
-    ) -> AnswerRecord:
+        idempotency_key: Optional[str] = None,
+    ) -> Answer:
         """Approves or rejects one of the principal's pending approvals.
+
+        The daemon stores the answer with the principal that gave it.
 
         Args:
             principal: The authenticated user answering.
             interaction_id: The approval to answer.
             approve: `True` to approve, `False` to reject.
             reason: Why it was rejected, shown to the model.
+            idempotency_key: The client's key for this answer; a retry with
+                the same key returns the applied answer again.
 
         Returns:
-            The gateway's record of the answer.
+            The applied answer.
 
         Raises:
             Conflict: The approval is not pending in this principal's session,
                 because it is stale, already answered or someone else's.
-            ConnectionLost: The connection dropped before the daemon replied,
-                so whether the answer was applied is unknown.
         """
         inst = self.instance_for(principal)
         decision = (
@@ -429,41 +470,39 @@ class Gateway:
             else ResumeDecision.reject(reason or "rejected")
         )
         res = await self._call(
-            lambda c: c.resume(inst, interaction_id, decision, stream_id=_NO_STREAM)
+            principal,
+            lambda c: c.resume(
+                inst,
+                interaction_id,
+                decision,
+                stream_id=_NO_STREAM,
+                idempotency_key=idempotency_key,
+            ),
         )
-        record = AnswerRecord(
+        return Answer(
             interaction_id=interaction_id,
             approved=approve,
-            answered_by=principal.user_id,
-            at_ms=int(time.time() * 1000),
             turn_id=str(res.get("turn_id") or ""),
+            replayed=bool(res.get("replayed")),
         )
-        self._answers.setdefault(inst, []).append(record)
-        return record
 
-    def answers(self, principal: Principal) -> list[AnswerRecord]:
-        """Returns the answers this gateway recorded for the principal's session.
-
-        Args:
-            principal: The authenticated user.
-
-        Returns:
-            The records, oldest first. They live only in this process.
-        """
-        return list(self._answers.get(self.instance_for(principal), []))
-
-    async def cancel(self, principal: Principal) -> str:
-        """Cancels the principal's running turn.
+    async def cancel(
+        self, principal: Principal, turn_id: Optional[str] = None
+    ) -> Cancelled:
+        """Cancels the principal's running turn, or one named turn.
 
         Args:
             principal: The authenticated user.
+            turn_id: Cancel only this turn: running, suspended or queued.
 
         Returns:
-            The daemon's status, such as `"cancelling"` or `"idle"`.
+            Whether a turn was cancelled, and which.
         """
         inst = self.instance_for(principal)
-        res = await self._call(lambda c: c.cancel(inst))
-        return str(res.get("status") or "")
+        res = await self._call(principal, lambda c: c.cancel(inst, turn_id=turn_id))
+        return Cancelled(
+            cancelled=bool(res.get("cancelled")), turn_id=res.get("turn_id")
+        )
 
 
 def _event(ev: BorrilEvent) -> Event:

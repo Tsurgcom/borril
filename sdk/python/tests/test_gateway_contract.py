@@ -297,7 +297,6 @@ class TestAuthentication(unittest.IsolatedAsyncioTestCase):
             ("GET", "/v1/events/stream"),
             ("GET", "/v1/approvals"),
             ("POST", "/v1/approvals/x"),
-            ("GET", "/v1/answers"),
             ("POST", "/v1/cancel"),
             ("GET", "/nope"),
         ]
@@ -314,7 +313,9 @@ class TestAuthentication(unittest.IsolatedAsyncioTestCase):
 
 
 class TestIsolation(GatewayCase):
-    script = [[("transfer", {"amount": 5})], "done"] + ["ok"] * 20
+    script = [[("transfer", {"amount": 5})], [("transfer", {"amount": 5})]] + [
+        "done"
+    ] * 20
 
     async def test_session_key_comes_only_from_the_principal(self) -> None:
         status, body = await self.http.call(
@@ -343,7 +344,7 @@ class TestIsolation(GatewayCase):
         self.assertEqual(len(pend["approvals"]), 1)
         iid = pend["approvals"][0]["interaction_id"]
 
-        for path in ("/v1/approvals", "/v1/events", "/v1/answers"):
+        for path in ("/v1/approvals", "/v1/events"):
             _, data = await self.http.call("GET", path, "bob")
             self.assertEqual(next(iter(data.values())), [], path)
         status, frames = await self.http.sse("bob", timeout=0.5)
@@ -371,7 +372,6 @@ class TestIsolation(GatewayCase):
         hist = await client.instance_history(alice_inst)
         self.assertGreater(len(hist["entries"]), 0)
 
-    @unittest.expectedFailure
     async def test_g03_a_scoped_connection_is_refused_other_keys(self) -> None:
         """G-03: a connection scoped at hello reaches only its own keys."""
         await self.send("alice", "pay")
@@ -395,7 +395,6 @@ class TestIsolation(GatewayCase):
             self.assertEqual(cm.exception.code, OUT_OF_SCOPE_CODE)
         self.assertEqual(await other.list_instances(template_id=AGENT), [])
 
-    @unittest.expectedFailure
     async def test_g04_pending_approvals_can_be_listed_for_one_user(self) -> None:
         """G-04: instance.list filters by key, so one user's approvals list alone."""
         await self.send("alice", "pay")
@@ -430,7 +429,6 @@ class TestIdempotency(GatewayCase):
         events = await self.wait_event("alice", "TurnFinished")
         self.assertEqual(len([e for e in events if e["type"] == "TurnFinished"]), 1)
 
-    @unittest.expectedFailure
     async def test_g09_idempotency_conflict_has_its_own_code(self) -> None:
         """G-09: a reused key names the conflict and the original turn."""
         client = await self.raw_client()
@@ -485,10 +483,10 @@ class TestStreaming(GatewayCase):
         self.assertEqual(done["data"]["outcome"]["Completed"]["output"], "slow done")
 
     async def test_cancel_stops_the_running_turn(self) -> None:
-        await self.send("alice", "go")
+        turn = await self.send("alice", "go")
         await asyncio.wait_for(self.entered.wait(), 10)
         status, body = await self.http.call("POST", "/v1/cancel", "alice")
-        self.assertEqual((status, body), (200, {"status": "cancelling"}))
+        self.assertEqual((status, body), (200, {"cancelled": True, "turn_id": turn}))
         events = await self.wait_event("alice", "TurnFinished")
         outcome = [e for e in events if e["type"] == "TurnFinished"][0]["data"][
             "outcome"
@@ -497,7 +495,6 @@ class TestStreaming(GatewayCase):
         status, body = await self.http.call("POST", "/v1/cancel", "bob")
         self.assertEqual(status, 200)
 
-    @unittest.expectedFailure
     async def test_g15_cancel_by_turn_id_says_whether_it_cancelled(self) -> None:
         """G-15: cancel names the turn and reports whether it stopped anything."""
         turn = await self.send("alice", "go")
@@ -618,17 +615,12 @@ class TestApprovals(GatewayCase):
             "POST", f"/v1/approvals/{iid}", "alice", {"approve": True}
         )
         self.assertEqual(status, 200, record)
-        self.assertEqual(record["answered_by"], "alice")
+        self.assertEqual((record["interaction_id"], record["replayed"]), (iid, False))
         status, body = await self.http.call(
             "POST", f"/v1/approvals/{iid}", "alice", {"approve": True}
         )
         self.assertEqual(status, 409, body)
         await self.wait_event("alice", "TurnFinished")
-        _, answers = await self.http.call("GET", "/v1/answers", "alice")
-        self.assertEqual(
-            [(a["interaction_id"], a["answered_by"]) for a in answers["answers"]],
-            [(iid, "alice")],
-        )
 
     async def principal_answers(self) -> tuple[BorrilClient, str, str]:
         client = await self.raw_client(label="gateway")
@@ -643,7 +635,6 @@ class TestApprovals(GatewayCase):
         await self.wait_event("alice", "TurnFinished")
         return client, inst, iid
 
-    @unittest.expectedFailure
     async def test_g01_events_name_the_principal_and_a_client_source(self) -> None:
         """G-01: live events carry the principal the request asserted, and a
         client connection's messages are sourced as a client, not the host."""
@@ -674,7 +665,7 @@ class TestApprovals(GatewayCase):
             {"by": "gateway", "kind": "client", "principal": "alice"},
         )
 
-    @unittest.expectedFailure
+    @unittest.skip("needs stream B events_since shape")
     async def test_g02_answer_is_durable_with_its_principal(self) -> None:
         """G-02: who answered is stored, in events_since and in history."""
         client, inst, iid = await self.principal_answers()
@@ -690,7 +681,6 @@ class TestApprovals(GatewayCase):
         users = [e for e in hist["entries"] if "UserMessage" in e["kind"]]
         self.assertEqual(users[0]["principal"], "alice")
 
-    @unittest.expectedFailure
     async def test_g05_answer_failures_have_distinct_codes(self) -> None:
         """G-05: unknown or wrong-session answers differ from already-answered."""
         iid = await self.suspend_alice()
@@ -711,7 +701,7 @@ class TestApprovals(GatewayCase):
             ("alice", True, first["turn_id"]),
         )
 
-    @unittest.expectedFailure
+    @unittest.skip("needs stream B events_since shape")
     async def test_g18_retried_answer_with_the_same_key_is_applied_once(self) -> None:
         """G-18: a resume retried with its idempotency key replays the result."""
         iid = await self.suspend_alice()
@@ -944,7 +934,6 @@ class TestFanout(GatewayCase):
 
 
 class TestRoles(GatewayCase):
-    @unittest.expectedFailure
     async def test_what_a_client_and_an_observer_may_call(self) -> None:
         inst = f"{AGENT}:roles"
         client = await self.raw_client("client")
