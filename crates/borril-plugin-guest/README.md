@@ -47,7 +47,10 @@ with `Agent(plugins=["./words.wasm"])`.
 - The doc comment on the argument type is the tool description, and field doc comments
   describe the parameters.
 - A tool returns any `Serialize` value, or an error whose text the model sees.
-- Tools are read-only unless built with `Tool::new(name, f).mutating()`.
+- Tools are read-only unless built with `Tool::new(name, f).mutating()`. A mutating tool's
+  calls do not run in parallel and plan mode refuses them, but they are not sent for
+  approval review: a guest cannot reach host files or the network, so its tools run
+  without review.
 - `log!("...")` and `log!(Level::Warn, "...")` emit a `tracing` event in the host, which
   the model never sees. A Rust host's subscriber records it, `borrild` writes it to stderr
   and the Python SDK logs it to `borril.daemon`. `now_ms()` returns the host's clock in

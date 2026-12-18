@@ -3868,7 +3868,7 @@ impl BorrilRuntime {
     pub async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, RuntimeError> {
         let floor = now_epoch_ms().saturating_sub(crate::spend::DAILY_WINDOW_MS);
         let traces_unsafe =
-            policy.prune_traces && policy.older_than_ms.is_none_or(|cutoff| cutoff > floor);
+            policy.prune_traces && policy.created_before_ms.is_none_or(|cutoff| cutoff > floor);
         if !traces_unsafe {
             return Ok(self.inner.store.gc(policy).await?);
         }
@@ -3876,7 +3876,7 @@ impl BorrilRuntime {
         rest.prune_traces = false;
         let mut stats = self.inner.store.gc(&rest).await?;
         let traces = RetentionPolicy {
-            older_than_ms: Some(floor),
+            created_before_ms: Some(floor),
             instance_id: policy.instance_id.clone(),
             prune_traces: true,
             ..RetentionPolicy::default()

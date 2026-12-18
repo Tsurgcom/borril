@@ -3588,7 +3588,7 @@ impl BorrilStore for PostgresStore {
         let build_delete = |table: &str, cond: &str| -> (String, Vec<BoxedParam>) {
             let mut sql = format!("DELETE FROM {table} WHERE {cond}");
             let mut vals: Vec<BoxedParam> = Vec::new();
-            if let Some(cutoff) = policy.older_than_ms {
+            if let Some(cutoff) = policy.created_before_ms {
                 vals.push(Box::new(cutoff as i64));
                 sql.push_str(&format!(" AND created_at_ms < ${}", vals.len()));
             }

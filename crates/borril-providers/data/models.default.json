@@ -1907,9 +1907,6 @@
   },
   "gemini": {
    "name": "Google Gemini",
-   "aliases": [
-    "google"
-   ],
    "api": "openai_chat",
    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
    "api_key_env": [
@@ -4213,8 +4210,6 @@
    "base_url_env": [
     "OLLAMA_URL"
    ],
-   "requires_api_key": false,
-   "local": true,
    "options": {
     "cache_mode": "LocalSlot"
    },
@@ -4234,17 +4229,11 @@
   },
   "llama_cpp": {
    "name": "llama.cpp server",
-   "aliases": [
-    "llama-cpp",
-    "llamacpp"
-   ],
    "api": "openai_chat",
    "base_url": "http://127.0.0.1:8080/v1",
    "base_url_env": [
     "LLAMA_CPP_URL"
    ],
-   "requires_api_key": false,
-   "local": true,
    "options": {
     "cache_mode": "LocalSlot",
     "cache_prompt": true
@@ -4273,8 +4262,6 @@
    "api_key_env": [
     "VLLM_API_KEY"
    ],
-   "requires_api_key": false,
-   "local": true,
    "options": {
     "cache_mode": "LocalSlot"
    },

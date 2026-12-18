@@ -47,6 +47,7 @@ Relative paths in the file (`models_file`, `models_files`, and the `[daemon]` ke
 | `catalog` | table | — | Providers and models layered over those files, in the [catalog format](/docs/reference/model-catalog). |
 | `development` | table | — | `limits`, `permissions` and `mcp` of the development profile. |
 | `production` | table | — | `limits`, `permissions` and `mcp` of the production profile. |
+| `permissions` | table | — | Permission rules for both profiles, tried before the profile's own. |
 | `mcp` | table | — | MCP servers for both profiles. |
 | `daemon` | table | — | Settings of `borrild`. |
 | `agent` | table | — | Settings of the `borril agent` coding agent. |
@@ -107,9 +108,12 @@ An agent can override `max_steps_per_turn`, `max_turn_spend_usd`, `max_turn_mode
 
 ## Permission rules
 
-`[development.permissions]` and `[production.permissions]` take one key, `rules`, a list of strings. The rules are tried after a conversation's own rules.
+`[permissions]`, `[development.permissions]` and `[production.permissions]` take one key, `rules`, a list of strings. The top-level `[permissions]` rules apply to both profiles and are tried before the active profile's own rules. All of them are tried after a conversation's own rules. A project's `.borril/borril.toml` uses the same `[permissions]` spelling, so a rule can be copied between the files.
 
 ```toml
+[permissions]
+rules = ["read(~/.ssh/**)=deny"]
+
 [development.permissions]
 rules = [
   "bash(git status*)",

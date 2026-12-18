@@ -210,3 +210,38 @@ fn the_coding_root_comes_from_the_config_file_unless_a_flag_names_one() {
     assert!(prepare(&["--config", path.to_str().unwrap()]).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_models_flag_file_is_layered_over_the_config_file_models() {
+    let dir = std::env::temp_dir().join(format!("borrild_models_cfg_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let catalog = |window: u32| {
+        format!(
+            r#"{{"version": 1, "providers": {{"scripted": {{"models": {{"layered": {{"context_window": {window}}}}}}}}}}}"#
+        )
+    };
+    std::fs::write(dir.join("config.json"), catalog(1000)).unwrap();
+    std::fs::write(dir.join("flag.json"), catalog(2000)).unwrap();
+    let path = dir.join("borril.toml");
+    std::fs::write(&path, "[daemon]\nmodels = [\"config.json\"]\n").unwrap();
+    let flag = dir.join("flag.json");
+    let opts = prepare(&[
+        "--config",
+        path.to_str().unwrap(),
+        "--models",
+        flag.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(opts.models_files, vec![dir.join("config.json"), flag]);
+    let merged = borril_providers::ModelCatalog::empty();
+    for file in &opts.models_files {
+        merged.merge_file(file).unwrap();
+    }
+    assert_eq!(
+        merged
+            .resolve_model(Some("scripted"), "layered")
+            .context_window,
+        2000
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}

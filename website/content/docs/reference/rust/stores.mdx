@@ -29,7 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cutoff = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
     let cutoff_ms = cutoff.duration_since(UNIX_EPOCH)?.as_millis() as u64;
-    let stats = runtime.gc(&RetentionPolicy::all_older_than(cutoff_ms)).await?;
+    let stats = runtime.gc(&RetentionPolicy::all_created_before(cutoff_ms)).await?;
     println!("removed {} artifacts", stats.artifacts_deleted);
 
     runtime.shutdown().await;
@@ -147,7 +147,7 @@ What `BorrilRuntime::gc` removes. All fields are public, and `Default` removes n
 
 | Field | Type | Removes |
 | --- | --- | --- |
-| `older_than_ms` | `Option<u64>` | Only rows created before this time, in milliseconds since the Unix epoch. It is a cutoff, not an age. |
+| `created_before_ms` | `Option<u64>` | Only rows created before this time, in milliseconds since the Unix epoch. It is a cutoff, not an age. |
 | `instance_id` | `Option<String>` | Only rows of this instance, written as `InstanceId::canonical()` returns it: `agent:key`. |
 | `prune_artifacts` | `bool` | Stored artifacts, such as spilled tool results. |
 | `prune_traces` | `bool` | Traces. Traces from the last 24 hours are always kept. |
@@ -156,7 +156,7 @@ What `BorrilRuntime::gc` removes. All fields are public, and `Default` removes n
 | `prune_compacted_frames` | `bool` | History entries that compaction replaced with a summary. |
 | `prune_finished_schedules` | `bool` | Schedules that fired or were cancelled. |
 
-`RetentionPolicy::all_older_than(cutoff_ms)` turns on everything except `prune_compacted_frames`.
+`RetentionPolicy::all_created_before(cutoff_ms)` turns on everything except `prune_compacted_frames`.
 
 ## GcStats
 

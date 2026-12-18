@@ -151,7 +151,7 @@ The plugin loads `AGENTS.md` files into the agent's prompt: the user's own, from
 
 Undo, redo and edit move only the conversation. To put the files back too, the plugin keeps checkpoints: it snapshots the project's working tree before a turn first changes anything, and again when the turn ends. Snapshots use `git` in a directory of their own, so they never touch the project's `.git`, and they catch changes made by `bash` as well as by the file tools.
 
-`borrild` keeps checkpoints next to a SQLite database (`coder.db.checkpoints` for `coder.db`), or where `--coding-checkpoints DIR` says. In Rust, pass `Checkpoints::new(dir)`. Give the database or the directory as an absolute path: a relative one is resolved against the project root, which puts the checkpoints inside the project. The last 100 turns are kept, up to 2 GiB, and files over 10 MiB are skipped.
+`borrild` keeps checkpoints next to a SQLite database (`coder.db.checkpoints` for `coder.db`), or where `--coding-checkpoints DIR` says. In Rust, pass `Checkpoints::new(dir)`. A relative path is resolved against the working directory of the process. The last 100 turns are kept, up to 2 GiB, and files over 10 MiB are skipped.
 
 ```python
 session = agent.session("user-42")

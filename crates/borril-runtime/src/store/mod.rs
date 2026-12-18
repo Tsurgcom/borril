@@ -98,23 +98,49 @@ pub enum UpgradePolicy {
     Explicit,
 }
 
+/// Selects which stored rows [`Runtime::gc`](crate::Runtime::gc) prunes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionPolicy {
-    pub older_than_ms: Option<u64>,
+    /// Prunes only rows created before this absolute time, in milliseconds since the Unix
+    /// epoch. It is a cutoff timestamp, not an age; `None` prunes regardless of age.
+    #[serde(alias = "older_than_ms")]
+    pub created_before_ms: Option<u64>,
+    /// Prunes only this instance's rows; `None` prunes every instance.
     pub instance_id: Option<String>,
+    /// Prunes stored artifacts.
     pub prune_artifacts: bool,
+    /// Prunes model call traces.
     pub prune_traces: bool,
+    /// Prunes durable events.
     pub prune_durable_events: bool,
+    /// Prunes mailbox items that are done.
     pub prune_done_mailbox: bool,
+    /// Prunes frames that compaction has replaced.
     pub prune_compacted_frames: bool,
+    /// Prunes schedules that will not fire again.
     #[serde(default)]
     pub prune_finished_schedules: bool,
 }
 
 impl RetentionPolicy {
-    pub fn all_older_than(older_than_ms: u64) -> Self {
+    /// Prunes every kind of row except compacted frames when it was created before
+    /// `created_before_ms`, an absolute time in milliseconds since the Unix epoch.
+    ///
+    /// To keep the last 30 days, pass the current time minus 30 days, not the age itself.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::RetentionPolicy;
+    ///
+    /// let now_ms: u64 = 1_800_000_000_000;
+    /// let thirty_days_ms = 30 * 24 * 60 * 60 * 1000;
+    /// let policy = RetentionPolicy::all_created_before(now_ms - thirty_days_ms);
+    /// assert_eq!(policy.created_before_ms, Some(now_ms - thirty_days_ms));
+    /// ```
+    pub fn all_created_before(created_before_ms: u64) -> Self {
         Self {
-            older_than_ms: Some(older_than_ms),
+            created_before_ms: Some(created_before_ms),
             instance_id: None,
             prune_artifacts: true,
             prune_traces: true,

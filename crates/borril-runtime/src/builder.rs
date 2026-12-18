@@ -371,7 +371,7 @@ impl RuntimeBuilder {
         let rt =
             BorrilRuntime::construct(store, self.hygiene, self.telemetry, pricing, config, false);
         if let Some(file) = &self.config_file {
-            rt.set_developer_permission_rules(file.permission_rules(profile).to_vec());
+            rt.set_developer_permission_rules(file.permission_rules(profile));
         }
         for (pattern, price) in self.pricing {
             rt.register_pricing(pattern, price);

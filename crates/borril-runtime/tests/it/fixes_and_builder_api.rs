@@ -2329,7 +2329,7 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
         .unwrap();
 
     let stats = store_normal
-        .gc(&RetentionPolicy::all_older_than(5_000))
+        .gc(&RetentionPolicy::all_created_before(5_000))
         .await
         .unwrap();
     assert_eq!(stats.artifacts_deleted, 1);

@@ -52,9 +52,7 @@ impl UserDir {
         let file = ConfigFile::load(self.0.join("borril.toml")).unwrap();
         let mut config = AgentConfig::from_table(&file.agent).unwrap();
         config.sandbox = false;
-        let rules = file
-            .permission_rules(borril_runtime::Profile::Development)
-            .to_vec();
+        let rules = file.permission_rules(borril_runtime::Profile::Development);
         (config, rules)
     }
 }

@@ -112,6 +112,13 @@ impl ProjectSettings {
                         }
                     }
                 }
+                other @ ("development" | "production") => {
+                    return Err(invalid(format!(
+                        "a project file may not set '{other}'; its rules go in a top-level \
+                         [permissions] table, such as rules = [\"bash(rm *)=ask\"], for \
+                         every profile"
+                    )));
+                }
                 other => {
                     return Err(invalid(format!(
                         "a project file may not set '{other}'; only agent.hooks and \
