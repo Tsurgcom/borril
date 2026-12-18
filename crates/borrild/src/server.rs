@@ -679,6 +679,7 @@ enum PostReplyForward {
         instance_id: String,
         fanout_rx: broadcast::Receiver<FanoutEvent>,
         cancel: CancellationToken,
+        previous_shapes: bool,
     },
     Live {
         conn_id: u64,
@@ -4855,6 +4856,7 @@ async fn handle_watch(
             instance_id: id.canonical(),
             fanout_rx,
             cancel,
+            previous_shapes: !session.speaks("0.16"),
         }),
     )
 }
@@ -4982,6 +4984,7 @@ async fn handle_events_since(
     } else {
         events
             .into_iter()
+            .filter(|record| durable_kind(&record.event) != Some(DurableKind::Answer))
             .map(|record| {
                 let proactive = is_proactive_host_event(&record.event);
                 let mut out = json!(record);
@@ -5655,12 +5658,14 @@ fn spawn_event_forwarder(
                 instance_id,
                 fanout_rx,
                 cancel,
+                previous_shapes,
             } => {
                 forward_rich_events(
                     &state,
                     conn_id,
                     &watch_id,
                     &instance_id,
+                    previous_shapes,
                     fanout_rx,
                     forwarding_cancelled(&conn_shutdown, &peer_closed, Some(&cancel)),
                 )
@@ -6223,6 +6228,7 @@ async fn forward_rich_events(
     conn_id: u64,
     watch_id: &str,
     instance_id: &str,
+    previous_shapes: bool,
     mut fanout_rx: broadcast::Receiver<FanoutEvent>,
     cancelled: impl std::future::Future<Output = ()>,
 ) {
@@ -6245,6 +6251,11 @@ async fn forward_rich_events(
                     channel: borril_runtime::GapChannel::Events,
                 },
             },
+        };
+        let event = if previous_shapes {
+            crate::agent_wire::previous_agent_event(event)
+        } else {
+            event
         };
         let payload = json!({
             "instance_id": instance_id,

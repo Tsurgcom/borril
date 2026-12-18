@@ -112,6 +112,50 @@ pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
     }
 }
 
+/// Returns the event as a 0.15 connection saw it: no principal, and every message from a
+/// connection sourced as the host.
+pub(crate) fn previous_agent_event(event: AgentEvent) -> AgentEvent {
+    match event {
+        AgentEvent::UserMessage {
+            turn_id,
+            text,
+            attachments,
+            source,
+            steer,
+        } => AgentEvent::UserMessage {
+            turn_id,
+            text,
+            attachments,
+            source: match source {
+                MessageSource::Host { by, .. } | MessageSource::Client { by, .. } => {
+                    MessageSource::Host {
+                        by,
+                        principal: None,
+                    }
+                }
+                other => other,
+            },
+            steer,
+        },
+        AgentEvent::InteractionAnswered {
+            turn_id,
+            interaction_id,
+            approved,
+            answers,
+            by,
+            ..
+        } => AgentEvent::InteractionAnswered {
+            turn_id,
+            interaction_id,
+            approved,
+            answers,
+            by,
+            principal: None,
+        },
+        other => other,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AgentDelivery {
     Delta,

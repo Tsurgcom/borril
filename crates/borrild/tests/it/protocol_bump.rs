@@ -719,6 +719,63 @@ async fn a_0_15_client_keeps_the_previous_shapes_and_codes() {
 }
 
 #[tokio::test]
+async fn a_0_15_watcher_sees_no_principal_and_a_host_source() {
+    let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
+    pump(host);
+    let mut old = Conn::open(
+        &sock,
+        json!({"protocol_version": "0.15", "label": "gateway"}),
+    )
+    .await;
+    old.rpc("instance.watch", json!({"instance_id": inst("a")}))
+        .await
+        .unwrap();
+    let turn = old
+        .rpc_as(
+            "alice",
+            "instance.dispatch",
+            json!({"instance_id": inst("a"), "port_id": "chat", "payload": {"text": "pay"}}),
+        )
+        .await
+        .unwrap()["turn_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let iid = suspended(&mut old, "a").await;
+    old.rpc_as(
+        "alice",
+        "instance.resume",
+        json!({"instance_id": inst("a"), "interaction_id": iid, "decision": {"kind": "approve"}}),
+    )
+    .await
+    .unwrap();
+    old.until("turn.completed", &turn).await;
+    let watched = |kind: &str| -> Vec<Value> {
+        old.notes
+            .iter()
+            .filter(|(m, p)| m == "agent.event" && p["event"]["type"] == kind)
+            .map(|(_, p)| p["event"].clone())
+            .collect()
+    };
+    let users = watched("user_message");
+    assert_eq!(users[0]["source"], json!({"kind": "host", "by": "gateway"}));
+    let answers = watched("interaction_answered");
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(answers[0].get("principal").is_none(), "{}", answers[0]);
+    assert!(
+        old.notes.iter().all(|(m, _)| m != "interaction.answered"),
+        "{:?}",
+        old.notes
+    );
+    let page = old
+        .rpc("instance.events_since", json!({"instance_id": inst("a")}))
+        .await
+        .unwrap();
+    assert!(!page.to_string().contains("InteractionAnswered"), "{page}");
+    shutdown.cancel();
+}
+
+#[tokio::test]
 async fn durable_events_use_the_notification_vocabulary() {
     let (sock, shutdown, _host) = daemon(vec![answer("hi")]).await;
     let mut gw = Conn::open(&sock, json!({})).await;

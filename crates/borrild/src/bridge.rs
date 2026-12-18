@@ -589,7 +589,10 @@ impl PeerRpcHub {
         let Some(conn) = peer else {
             return false;
         };
-        if conn.opt_out_notifications.read().await.contains(&method) {
+        if conn.opt_out_notifications.read().await.contains(&method)
+            || (method == crate::methods::Notification::InteractionAnswered.name()
+                && !conn.marks_durable())
+        {
             return true;
         }
         let params = shape_event_for_peer(&conn, params);
