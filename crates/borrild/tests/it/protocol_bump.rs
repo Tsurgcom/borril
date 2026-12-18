@@ -888,6 +888,103 @@ async fn a_0_15_client_keeps_the_previous_shapes_and_codes() {
 }
 
 #[tokio::test]
+async fn a_0_15_client_keeps_the_previous_answer_role_and_history_shapes() {
+    let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
+    pump(host);
+    let (mut old, hello) = Conn::hello(&sock, json!({"protocol_version": "0.15"})).await;
+    let capabilities = &hello.unwrap()["capabilities"];
+    assert!(capabilities.get("principal").is_none(), "{capabilities}");
+    assert!(capabilities.get("scope").is_none(), "{capabilities}");
+    let (_, current) = Conn::hello(&sock, json!({})).await;
+    assert_eq!(current.unwrap()["capabilities"]["scope"], true);
+
+    let turn = old
+        .rpc_as(
+            "alice",
+            "instance.dispatch",
+            json!({"instance_id": inst("a"), "port_id": "chat", "payload": {"text": "pay"}}),
+        )
+        .await
+        .unwrap()["turn_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let iid = suspended(&mut old, "a").await;
+    let params =
+        json!({"instance_id": inst("a"), "interaction_id": iid, "decision": {"kind": "approve"}});
+    let resumed = old
+        .rpc_as("alice", "instance.resume", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(resumed, json!({"ok": true, "turn_id": turn}));
+    let second = old.rpc("instance.resume", params).await.unwrap_err();
+    assert_eq!(second.code, RpcError::validation("").code);
+    let stale = old
+        .rpc(
+            "instance.resume",
+            json!({"instance_id": inst("a"), "interaction_id": "nope", "decision": {"kind": "approve"}}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code, RpcError::validation("").code);
+    old.until("turn.completed", &turn).await;
+
+    let cancelled = old
+        .rpc("instance.cancel", json!({"instance_id": inst("a")}))
+        .await
+        .unwrap();
+    assert!(cancelled.get("status").is_some(), "{cancelled}");
+    assert!(cancelled.get("cancelled").is_none(), "{cancelled}");
+    let steered = old
+        .rpc(
+            "instance.steer",
+            json!({"instance_id": inst("a"), "content": "x"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(steered, json!({"action": "not_applied", "applied": false}));
+
+    let history = old
+        .rpc("instance.history", json!({"instance_id": inst("a")}))
+        .await
+        .unwrap();
+    assert!(!history["entries"].as_array().unwrap().is_empty());
+    assert!(!history.to_string().contains("principal"), "{history}");
+    let mut gw = Conn::open(&sock, json!({})).await;
+    let current = gw
+        .rpc("instance.history", json!({"instance_id": inst("a")}))
+        .await
+        .unwrap();
+    assert!(
+        current.to_string().contains("\"principal\":\"alice\""),
+        "{current}"
+    );
+
+    let subscribed = old
+        .rpc(
+            "instance.subscribe",
+            json!({"instance_id": inst("a"), "after_seq": 0}),
+        )
+        .await
+        .unwrap();
+    assert!(subscribed.get("oldest_seq").is_none(), "{subscribed}");
+    assert!(subscribed.get("active_turn").is_none(), "{subscribed}");
+
+    let mut observer = Conn::open(
+        &sock,
+        json!({"protocol_version": "0.15", "role": "observer"}),
+    )
+    .await;
+    let refused = observer
+        .rpc("instance.cancel", json!({"instance_id": inst("a")}))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, RpcError::validation("").code);
+    assert_ne!(refused.code, ROLE_FORBIDDEN_CODE);
+    shutdown.cancel();
+}
+
+#[tokio::test]
 async fn a_0_15_watcher_sees_no_principal_and_a_host_source() {
     let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
     pump(host);
@@ -1164,6 +1261,187 @@ async fn a_resume_retried_with_its_key_is_answered_once() {
     let err = gw.rpc("instance.resume", params("r2")).await.unwrap_err();
     assert_eq!(err.code, ALREADY_ANSWERED_CODE);
     shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_mid_turn_subscriber_gets_every_later_delta_once() {
+    let slow_call = vec![
+        ProviderEvent::ToolCallReady {
+            index: 0,
+            call_id: "c-slow".into(),
+            name: "slow".into(),
+            args: json!({}),
+        },
+        ProviderEvent::Completed {
+            stop_reason: StopReason::ToolUse,
+            usage: TokenUsage::default(),
+        },
+    ];
+    let script = vec![
+        answer("warm one"),
+        answer("warm two"),
+        answer("warm three"),
+        slow_call,
+        answer("AFTER TOOL TEXT"),
+    ];
+    let (sock, shutdown, mut host) = daemon(script).await;
+    host.rpc(
+        "registry.register_tool",
+        json!({
+            "name": "slow", "description": "Waits.",
+            "params_schema": {"type": "object", "properties": {}},
+            "concurrency": "exclusive", "trust": "trusted", "permission": "allow"
+        }),
+    )
+    .await
+    .unwrap();
+    host.rpc(
+        "template.upsert",
+        json!({"id": AGENT, "model": "scripted/m", "tools": ["transfer", "slow"]}),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(async move {
+        while let Ok(frame) = read_frame(&mut host.reader).await {
+            if let WireFrame::Request { id, method, .. } = frame
+                && method == "host.invoke_tool"
+            {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let reply = json!({"kind": "ok", "content": "done"});
+                if write_frame(&mut host.writer, WireFrame::ok_response(id, reply))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    });
+    let mut gw = Conn::open(&sock, json!({})).await;
+    for (n, text) in ["one", "two", "three"].into_iter().enumerate() {
+        dispatch(&mut gw, "a", text).await;
+        finished(&mut gw, "a", n + 1).await;
+    }
+    let turn = dispatch(&mut gw, "a", "go").await;
+    let mut tool_running = false;
+    for _ in 0..200 {
+        let res = gw
+            .rpc("instance.inspect", json!({"instance_id": inst("a")}))
+            .await
+            .unwrap();
+        if !res["instance"]["active_turn"]["tool"].is_null() {
+            tool_running = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(tool_running, "the slow tool never started");
+
+    let mut sub = Conn::open(&sock, json!({})).await;
+    let head = finished(&mut sub, "a", 3).await["latest_seq"].clone();
+    let reply = sub
+        .rpc(
+            "instance.subscribe",
+            json!({"instance_id": inst("a"), "after_seq": head}),
+        )
+        .await
+        .unwrap();
+    let snapshot = &reply["active_turn"];
+    assert_eq!(snapshot["turn_id"], json!(turn), "{reply}");
+    let shown_seq = snapshot["stream_seq"].as_u64().unwrap();
+    let mut seen = snapshot["text"].as_str().unwrap().to_string();
+    sub.until("turn.completed", &turn).await;
+    for (method, params) in &sub.notes {
+        if method == "stream.delta"
+            && params["turn_id"] == json!(turn)
+            && params["stream_seq"].as_u64().unwrap() > shown_seq
+        {
+            seen.push_str(params["text_delta"].as_str().unwrap());
+        }
+    }
+    assert_eq!(seen, "AFTER TOOL TEXT");
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_resume_key_reused_with_another_decision_is_a_conflict() {
+    let (sock, shutdown, host) = daemon(vec![pay(), answer("paid")]).await;
+    pump(host);
+    let mut gw = Conn::open(&sock, json!({})).await;
+    dispatch(&mut gw, "a", "pay").await;
+    let iid = suspended(&mut gw, "a").await;
+    let params = |decision: Value| json!({"instance_id": inst("a"), "interaction_id": iid, "decision": decision, "idempotency_key": "w"});
+    let first = gw
+        .rpc("instance.resume", params(json!({"kind": "approve"})))
+        .await
+        .unwrap();
+    let err = gw
+        .rpc(
+            "instance.resume",
+            params(json!({"kind": "reject", "reason": "no", "source": "user"})),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, IDEMPOTENCY_CONFLICT_CODE);
+    let data = err.data.unwrap();
+    assert_eq!(data["idempotency_key"], "w");
+    assert_eq!(data["turn_id"], first["turn_id"]);
+    let again = gw
+        .rpc("instance.resume", params(json!({"kind": "approve"})))
+        .await
+        .unwrap();
+    assert_eq!(again["replayed"], true);
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn an_old_answer_replays_after_a_restart_and_a_later_answer() {
+    let dir = std::env::temp_dir().join(format!("borrild_answer_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("borril.db");
+    let mut pay_again = pay();
+    if let ProviderEvent::ToolCallReady { call_id, .. } = &mut pay_again[0] {
+        *call_id = "c2".into();
+    }
+    let script = vec![pay(), answer("paid"), pay_again, answer("paid again")];
+    let (sock, shutdown, host) =
+        daemon_on(Arc::new(SqliteStore::open_file(&db).unwrap()), script).await;
+    pump(host);
+    let mut gw = Conn::open(&sock, json!({})).await;
+    dispatch(&mut gw, "a", "pay").await;
+    let first_iid = suspended(&mut gw, "a").await;
+    let params = |iid: &str, key: &str| json!({"instance_id": inst("a"), "interaction_id": iid, "decision": {"kind": "approve"}, "idempotency_key": key});
+    let won = gw
+        .rpc("instance.resume", params(&first_iid, "k1"))
+        .await
+        .unwrap();
+    finished(&mut gw, "a", 1).await;
+    dispatch(&mut gw, "a", "pay again").await;
+    let second_iid = suspended(&mut gw, "a").await;
+    gw.rpc("instance.resume", params(&second_iid, "k2"))
+        .await
+        .unwrap();
+    finished(&mut gw, "a", 2).await;
+    shutdown.cancel();
+    drop(gw);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (sock, shutdown, _host) =
+        daemon_on(Arc::new(SqliteStore::open_file(&db).unwrap()), Vec::new()).await;
+    let mut gw = Conn::open(&sock, json!({})).await;
+    let replayed = gw
+        .rpc("instance.resume", params(&first_iid, "k1"))
+        .await
+        .unwrap();
+    assert_eq!(replayed["replayed"], true);
+    assert_eq!(replayed["turn_id"], won["turn_id"]);
+    let err = gw
+        .rpc("instance.resume", params(&first_iid, "other"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ALREADY_ANSWERED_CODE);
+    shutdown.cancel();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

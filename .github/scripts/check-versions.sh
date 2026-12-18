@@ -106,6 +106,12 @@ check_min_protocol_version() {
 	elif [ "$(printf '%s\n%s\n' "$rust_value" "$python_value" | sort -V | head -n 1)" != "$rust_value" ]; then
 		fail "MIN_PROTOCOL_VERSION is '$python_value' in $wire_py, below the daemon's '$rust_value' in $wire_rust; the SDK may require a newer protocol than the daemon accepts, never an older one"
 	fi
+	local current
+	current="$(python_string "$wire_py" PROTOCOL_VERSION)"
+	if [ -n "$python_value" ] && [ -n "$current" ] &&
+		[ "$(printf '%s\n%s\n' "$python_value" "$current" | sort -V | tail -n 1)" != "$current" ]; then
+		fail "MIN_PROTOCOL_VERSION is '$python_value' in $wire_py, above its PROTOCOL_VERSION '$current'; the SDK would refuse every version it speaks"
+	fi
 }
 
 check_wire_string PROTOCOL_VERSION

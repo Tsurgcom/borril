@@ -1629,10 +1629,12 @@ async fn handle_hello(
             "subagents": true,
             "watch": true,
             "roles": ["host", "client", "observer"],
-            "principal": true,
-            "scope": true,
         },
     });
+    if session.speaks("0.16") {
+        reply["capabilities"]["principal"] = json!(true);
+        reply["capabilities"]["scope"] = json!(true);
+    }
     if let Some(scope) = echoed_scope {
         reply["scope"] = json!(scope);
     }
@@ -5183,13 +5185,14 @@ async fn handle_instance_history(
     let latest_seq = entries.last().map(|e| e.seq).unwrap_or(p.after_seq);
     let mut entries =
         serde_json::to_value(entries).map_err(|e| RpcError::internal(e.to_string()))?;
-    if session.speaks("0.16")
-        && let Some(entries) = entries.as_array_mut()
-    {
-        for entry in entries {
-            if let Some(principal) = entry["metadata"].get("principal").cloned() {
-                entry["principal"] = principal;
+    let current = session.speaks("0.16");
+    for entry in entries.as_array_mut().into_iter().flatten() {
+        if !current {
+            if let Some(metadata) = entry.get_mut("metadata").and_then(Value::as_object_mut) {
+                metadata.remove("principal");
             }
+        } else if let Some(principal) = entry["metadata"].get("principal").cloned() {
+            entry["principal"] = principal;
         }
     }
     Ok(json!({
