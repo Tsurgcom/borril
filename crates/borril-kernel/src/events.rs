@@ -1,5 +1,5 @@
 use crate::budget::SpendLimit;
-use crate::frame::{FrameEntry, ProjectedRequest};
+use crate::frame::{ContextEditReplacement, FrameEntry, ProjectedRequest, PruneCandidate};
 use crate::permissions::{JudgeDecision, JudgeRequest};
 use crate::rewind::{HeadMoveRefusal, HeadMoveReport};
 use crate::state::{PendingToolCall, SuspendedSnapshot};
@@ -276,6 +276,13 @@ pub enum KernelEvent {
         verdict: GateVerdict,
     },
 
+    ContextPruned {
+        edits: Vec<ContextEditReplacement>,
+        thinking_floor_seq: u64,
+    },
+    ContextPruningFailed {
+        detail: String,
+    },
     CompactionCompleted {
         summary: String,
         new_checkpoint_seq: u64,
@@ -365,6 +372,12 @@ pub enum Effect {
         use_fallback: bool,
         /// The limit the call's worst-case cost is reserved against.
         spend_limit: SpendLimit,
+    },
+    PruneContext {
+        fence: u64,
+        reason: CompactionReason,
+        candidates: Vec<PruneCandidate>,
+        thinking_floor_seq: u64,
     },
     CompactContext {
         fence: u64,

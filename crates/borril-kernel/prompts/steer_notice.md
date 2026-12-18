@@ -1,1 +1,1 @@
-The message below arrived while you were working. Fold it into the task you are on rather than starting over, unless it asks you to stop or to do something else.
+The message below arrived from the user while you were working. Incorporate it into your active task immediately—adjusting your plan or stopping if requested—without discarding valid progress unless the message supersedes it.

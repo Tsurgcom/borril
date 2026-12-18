@@ -161,7 +161,7 @@ A Rust host reads `BORRIL_MODELS` only if it asks to: `.catalog(ModelCatalog::fr
 </Tab>
 </Tabs>
 
-`api` is `anthropic_messages`, `openai_chat` or `openai_responses`, the three wire formats Borril speaks. `borrild` registers a provider from a catalog file that needs no key and has a `base_url` on its own. A Rust host's `providers_from_catalog()` registers it only once one of its `api_key_env` or `base_url_env` variables is set; register it in code otherwise. `anthropic_messages` and `openai_responses` providers always need a key. Prices are in US dollars per million tokens. The [model catalog reference](/docs/reference/model-catalog) has every field.
+`api` is `anthropic_messages`, `openai_chat` or `openai_responses`, the three wire formats Borril speaks. `borrild` registers a provider from a catalog file that needs no key and has a `base_url` on its own—including a local `openai_responses` server or proxy configured with `"api_key_env": []` (optionally with `"stateful_continuation": false`, `"strict_tools"`, or `"extra_body"` in `options`). A Rust host's `providers_from_catalog()` registers a provider only once one of its `api_key_env` or `base_url_env` variables is set; register it in code otherwise. `anthropic_messages` providers and `openai_responses` providers with `api_key_env` configured require a key. Prices are in US dollars per million tokens. The [model catalog reference](/docs/reference/model-catalog) has every field.
 
 Files merge field by field over the built-in catalog, so a file can also change one thing, such as the price you negotiated for a hosted model, without restating the rest.
 

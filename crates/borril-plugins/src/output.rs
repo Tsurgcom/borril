@@ -80,7 +80,7 @@ pub(crate) fn collect_output(
     align_lines: bool,
     mut on_chunk: impl FnMut(&[u8]),
 ) -> (String, usize) {
-    let head_cap = max / 2;
+    let head_cap = (max * 3) / 10;
     let tail_cap = max - head_cap;
     let mut head: Vec<u8> = Vec::new();
     let mut tail: VecDeque<u8> = VecDeque::new();
@@ -140,4 +140,28 @@ pub(crate) fn collect_output(
         String::from_utf8_lossy(tail)
     );
     (text, total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_output_prioritizes_tail_over_head() {
+        let payload: String = (1..=200)
+            .map(|i| format!("line-{i:04}-payload-content\n"))
+            .collect();
+        let (text, total) = collect_output(payload.as_bytes(), 1000, true, |_| {});
+        assert_eq!(total, payload.len());
+        let (head, tail) = text
+            .split_once("[output truncated:")
+            .expect("truncation marker");
+        assert!(
+            tail.len() > head.len(),
+            "expected 30/70 tail-weighted split, got head={} tail={}",
+            head.len(),
+            tail.len()
+        );
+        assert!(tail.contains("line-0200-payload-content"));
+    }
 }

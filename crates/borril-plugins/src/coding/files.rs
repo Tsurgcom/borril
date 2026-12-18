@@ -404,6 +404,48 @@ pub(crate) struct Replacement {
     pub(crate) replace_all: bool,
 }
 
+fn near_match_hint(text: &str, old_string: &str) -> String {
+    let needle_lines: Vec<&str> = old_string.lines().map(str::trim).collect();
+    if needle_lines.is_empty() {
+        return String::new();
+    }
+    let file_lines: Vec<&str> = text.lines().collect();
+    let trimmed_file: Vec<&str> = file_lines.iter().map(|l| l.trim()).collect();
+    if needle_lines.len() <= trimmed_file.len() {
+        for start in 0..=trimmed_file.len() - needle_lines.len() {
+            if trimmed_file[start..start + needle_lines.len()] == needle_lines[..] {
+                let first = start + 1;
+                let last = start + needle_lines.len();
+                return if first == last {
+                    format!(" A line matching after trimming whitespace appears at line {first}.")
+                } else {
+                    format!(
+                        " A block matching after trimming whitespace appears at lines {first}-{last}."
+                    )
+                };
+            }
+        }
+    }
+    if let Some(anchor) = needle_lines.iter().copied().find(|l| l.len() >= 6) {
+        let hits: Vec<usize> = trimmed_file
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.contains(anchor))
+            .map(|(i, _)| i + 1)
+            .take(3)
+            .collect();
+        if !hits.is_empty() {
+            let locs = hits
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return format!(" Closest anchor line appears near line {locs}.");
+        }
+    }
+    String::new()
+}
+
 fn apply(
     text: &str,
     edit: &Replacement,
@@ -428,10 +470,13 @@ fn apply(
                 "{label}old_string was not found in {shown}. {MASKED_WRITE}"
             )))
         }
-        Err(ReplaceError::NotFound) => Err(ToolError::model(format!(
-            "{label}old_string was not found in {shown}. Read the file again and copy the \
-             text exactly, including whitespace."
-        ))),
+        Err(ReplaceError::NotFound) => {
+            let hint = near_match_hint(text, &edit.old_string);
+            Err(ToolError::model(format!(
+                "{label}old_string was not found in {shown}.{hint} Read the target lines and copy \
+                 the text verbatim, including whitespace and indentation."
+            )))
+        }
         Err(ReplaceError::Multiple(n)) => Err(ToolError::model(format!(
             "{label}old_string occurs {n} times in {shown}. Include more surrounding text so \
              it matches once, or set replace_all to replace every occurrence."
@@ -874,5 +919,30 @@ mod tests {
         );
         assert_eq!(out.content["total_lines"], 5);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn not_found_edit_reports_whitespace_range_and_anchor_line_hints() {
+        let text = "fn main() {\n    let alpha = 1;\n    let beta = 2;\n    println!(\"{alpha} {beta}\");\n}\n";
+        let err = apply(
+            text,
+            &rep("  let alpha = 1;\n  let beta = 2;", "let gamma = 3;", false),
+            "src/main.rs",
+            None,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("lines 2-3"), "{msg}");
+        assert!(msg.contains("trimming whitespace"), "{msg}");
+
+        let anchor_err = apply(
+            text,
+            &rep("let beta = 2;\nlet missing_line = 99;", "let x = 0;", false),
+            "src/main.rs",
+            None,
+        )
+        .unwrap_err();
+        let anchor_msg = anchor_err.to_string();
+        assert!(anchor_msg.contains("line 3"), "{anchor_msg}");
     }
 }

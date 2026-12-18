@@ -177,10 +177,13 @@ fn origin(url: &str) -> String {
 
 /// Whether `info` cannot run without an API key: a provider that is not a local server.
 pub fn requires_api_key(info: &ProviderInfo) -> bool {
+    if info.api_key_env.is_empty() {
+        return false;
+    }
     matches!(
         info.api,
         ProviderApi::AnthropicMessages | ProviderApi::OpenAiResponses
-    ) || (!info.api_key_env.is_empty() && info.base_url_env.is_empty())
+    ) || info.base_url_env.is_empty()
 }
 
 #[cfg(test)]
@@ -252,5 +255,30 @@ mod tests {
             std::env::var("PATH").ok()
         );
         assert!(!format!("{source:?}").contains("secret-value"));
+    }
+
+    #[test]
+    fn requires_api_key_allows_keyless_local_responses_proxy() {
+        let catalog = ModelCatalog::with_builtin_defaults();
+        let openai = catalog.provider("openai").unwrap();
+        let anthropic = catalog.provider("anthropic").unwrap();
+        assert!(requires_api_key(&openai));
+        assert!(requires_api_key(&anthropic));
+
+        catalog
+            .merge_json_str(
+                r#"{
+                    "providers": {
+                        "local-responses": {
+                            "api": "openai_responses",
+                            "base_url": "http://127.0.0.1:18080/v1",
+                            "api_key_env": []
+                        }
+                    }
+                }"#,
+            )
+            .unwrap();
+        let local = catalog.provider("local-responses").unwrap();
+        assert!(!requires_api_key(&local));
     }
 }

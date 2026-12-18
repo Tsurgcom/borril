@@ -1252,7 +1252,7 @@ class TestCodingAgent(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(once.returncode, 0, once.stderr)
         self.assertIn("One shot done.", once.stdout)
         system = json.dumps(self.mock.seen_bodies[-1])
-        self.assertIn("coding agent in a terminal", system)
+        self.assertIn("autonomous software engineering agent", system)
         self.assertIn("Hello from the second terminal.", system)
         dbs = list((self.home / "projects").glob("project-*/agent.borril.db"))
         self.assertEqual(len(dbs), 1, dbs)

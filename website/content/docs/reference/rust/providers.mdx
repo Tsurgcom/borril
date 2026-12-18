@@ -84,7 +84,7 @@ pub trait ModelProvider: Send + Sync {
 | --- | --- |
 | `stream(ProjectedRequest, CancellationToken)` | Sends one request and returns a stream of `ProviderEvent`. |
 | `stream_with_overrides(request, ProviderRequestOverrides, cancel)` | The same, with overrides from a `before_provider_request` hook: `extra_body`, `extra_headers`, `reasoning_effort`, `max_output_tokens` and `purpose` (`Conversation` or `Judge`). Defaults to `stream`. |
-| `reset_continuation(reason)` | Tells a stateful session that the next request does not extend the last one. After undo, redo or edit, `reason` is `HEAD_MOVED_RESET`. |
+| `reset_continuation(reason)` | Tells a stateful session that the next request does not extend the last one. After undo, redo or edit, `reason` is `HEAD_MOVED_RESET`; after Stage 1 mechanical compaction, `reason` is `CONTEXT_PRUNED_RESET`. |
 
 ### ProviderCapabilities
 
@@ -118,7 +118,7 @@ What a provider stream yields:
 | --- | --- |
 | `TransientRateLimit { retry_after_ms }` | Yes |
 | `TransientNetwork { detail }` | Yes |
-| `ContextOverflow { limit_tokens, detail }` | No. The runtime compacts the history and tries again. |
+| `ContextOverflow { limit_tokens, detail }` | No. The runtime tries Stage 1 mechanical pruning first, then escalates to Stage 2 compaction and tries again. |
 | `ContentFiltered { detail }` | No |
 | `InvalidRequest { detail }` | No |
 | `AuthFatal { detail }` | No |

@@ -1279,20 +1279,32 @@ where
             )))
         }
         ProviderApi::OpenAiResponses => {
-            let key = api_key.ok_or_else(|| ProviderError::AuthFatal {
-                detail: format!(
-                    "provider '{}' requires an API key (env: {:?})",
-                    info.id, info.api_key_env
-                ),
-            })?;
+            let key = match api_key {
+                Some(key) => key,
+                None if info.api_key_env.is_empty() => String::new(),
+                None => {
+                    return Err(ProviderError::AuthFatal {
+                        detail: format!(
+                            "provider '{}' requires an API key (env: {:?})",
+                            info.id, info.api_key_env
+                        ),
+                    });
+                }
+            };
             let mut cfg = OpenAiResponsesConfig::new(key);
             cfg.id = info.id.clone();
             cfg.base_url = base_url;
             if let Some(stateful) = info.option_bool("stateful_continuation") {
                 cfg.stateful_continuation = stateful;
             }
+            if let Some(strict) = info.option_bool("strict_tools") {
+                cfg.strict_tools = Some(strict);
+            }
             if let Some(mt) = info.option_u64("max_output_tokens") {
                 cfg.max_output_tokens = Some(mt as u32);
+            }
+            if let Some(extra_body) = info.options.get("extra_body").and_then(Value::as_object) {
+                cfg.extra_body = extra_body.clone();
             }
             cfg.extra_headers = extra_headers;
             Ok(Arc::new(OpenAiResponsesProvider::with_catalog(
@@ -2121,5 +2133,44 @@ mod tests {
         assert!(m_cached.known);
 
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[test]
+    fn keyless_local_openai_responses_proxy_builds_without_api_key() {
+        let cat = ModelCatalog::empty();
+        cat.merge_json_str(
+            r#"{
+                "providers": {
+                    "local-proxy": {
+                        "api": "openai_responses",
+                        "base_url": "http://127.0.0.1:18080/v1",
+                        "api_key_env": [],
+                        "options": {
+                            "stateful_continuation": false,
+                            "strict_tools": true
+                        },
+                        "models": {
+                            "gpt-6.2-sol": {
+                                "context_window": 400000,
+                                "max_output_tokens": 128000,
+                                "capabilities": {
+                                    "reasoning": true,
+                                    "tools": true
+                                }
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let info = cat.provider("local-proxy").unwrap();
+        let provider = build_provider(&info, &cat, |_| None).unwrap();
+        assert_eq!(provider.id(), "local-proxy");
+        let resolved = cat.resolve_model(Some("local-proxy"), "gpt-6.2-sol");
+        assert!(resolved.known);
+        assert_eq!(resolved.context_window, 400_000);
+        assert!(resolved.capabilities.reasoning);
     }
 }

@@ -232,6 +232,7 @@ fn approval(turn_id: &str, call_id: &str) -> (SuspendedSnapshot, PendingInteract
         gate_retries: 0,
         truncation_retries: 0,
         compactions_this_turn: 0,
+        overflow_pruned_this_turn: false,
         overflow_compacted_this_turn: false,
         compaction_stalled: false,
         stream_gen: 0,

@@ -238,6 +238,8 @@ pub struct SuspendedSnapshot {
     #[serde(default)]
     pub compactions_this_turn: u8,
     #[serde(default)]
+    pub overflow_pruned_this_turn: bool,
+    #[serde(default)]
     pub overflow_compacted_this_turn: bool,
     #[serde(default)]
     pub compaction_stalled: bool,
@@ -279,6 +281,7 @@ impl SuspendedSnapshot {
             gate_retries: turn.gate_retries,
             truncation_retries: turn.truncation_retries,
             compactions_this_turn: turn.compactions_this_turn,
+            overflow_pruned_this_turn: turn.overflow_pruned_this_turn,
             overflow_compacted_this_turn: turn.overflow_compacted_this_turn,
             compaction_stalled: turn.compaction_stalled,
             stream_gen: turn.stream_gen,
@@ -293,6 +296,13 @@ impl SuspendedSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnPhase {
     Preparing,
+    Pruning {
+        reason: CompactionReason,
+        #[serde(default)]
+        estimated_before: u32,
+        #[serde(default)]
+        thinking_floor_seq: u64,
+    },
     Compacting {
         reason: CompactionReason,
         new_checkpoint_seq: u64,
@@ -355,6 +365,7 @@ pub struct TurnState {
     pub guardrails: GuardrailState,
     pub pending_advisories: Vec<String>,
     pub compactions_this_turn: u8,
+    pub overflow_pruned_this_turn: bool,
     pub overflow_compacted_this_turn: bool,
     pub compaction_stalled: bool,
     pub using_fallback: bool,
@@ -381,6 +392,7 @@ impl TurnState {
             guardrails: GuardrailState::default(),
             pending_advisories: Vec::new(),
             compactions_this_turn: 0,
+            overflow_pruned_this_turn: false,
             overflow_compacted_this_turn: false,
             compaction_stalled: false,
             using_fallback: false,
@@ -422,6 +434,7 @@ impl TurnState {
             guardrails: snapshot.guardrails.clone(),
             pending_advisories: snapshot.pending_advisories.clone(),
             compactions_this_turn: snapshot.compactions_this_turn,
+            overflow_pruned_this_turn: snapshot.overflow_pruned_this_turn,
             overflow_compacted_this_turn: snapshot.overflow_compacted_this_turn,
             compaction_stalled: snapshot.compaction_stalled,
             using_fallback: snapshot.using_fallback,
@@ -592,6 +605,7 @@ impl InstanceState {
         match self.active_turn.as_ref().map(|t| &t.phase) {
             Some(
                 TurnPhase::Preparing
+                | TurnPhase::Pruning { .. }
                 | TurnPhase::Compacting { .. }
                 | TurnPhase::BackoffWait { .. }
                 | TurnPhase::PersistingToolCalls { .. }

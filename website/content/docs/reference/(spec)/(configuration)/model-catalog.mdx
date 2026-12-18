@@ -75,7 +75,7 @@ The built-in `model_defaults` are a context window of 128,000 tokens, 16,384 out
 
 The built-in file also carries `aliases`, `requires_api_key` and `local` on some providers. The catalog reader ignores them, and the config file's `[catalog]` table rejects them.
 
-A provider whose API is `anthropic_messages` or `openai_responses`, or that has `api_key_env` but no `base_url_env`, is registered only when a key is set. Other providers are registered when a key or URL variable is set. A provider you add yourself with a `base_url` and no key requirement is always registered.
+A provider whose `api_key_env` is empty needs no key (including a local `openai_responses` server or proxy with a `base_url`). Otherwise, a provider whose API is `anthropic_messages` or `openai_responses`, or that has `api_key_env` with no `base_url_env`, is registered only when a key is set. Other providers are registered when a key or URL variable is set. A provider you add yourself with a `base_url` and no key requirement is always registered.
 
 ### Model
 
@@ -139,8 +139,10 @@ A model the catalog doesn't list still runs with the defaults of its provider an
 | `utility_model` | all | — | A cheaper model of the same provider that Borril suggests for side work, such as summaries, when it costs less than the main model. |
 | `api_version` | `anthropic_messages` | — | The `anthropic-version` header. |
 | `max_tokens` | `anthropic_messages`, `openai_chat` | — | Output tokens to request when the model sets none. |
-| `stateful_continuation` | `openai_responses` | — | Continue from the previous response on the server instead of resending the conversation. |
+| `stateful_continuation` | `openai_responses` | `true` | Continue from the previous response on the server instead of resending the conversation. Set `false` for stateless proxies. |
 | `max_output_tokens` | `openai_responses` | — | Output tokens to request. |
+| `strict_tools` | `openai_responses` | — | Force `strict` tool schema mode on or off for every tool sent to this provider. |
+| `extra_body` | `openai_responses` | — | Extra JSON fields merged into every request body sent to this provider. |
 | `max_tokens_field` | `openai_chat` | — | `max_completion_tokens` sends the limit under that name instead of `max_tokens`. |
 | `send_prompt_cache_key` | `openai_chat` | `false` | Send a prompt cache key. |
 | `cache_prompt` | `openai_chat` | `false` | Ask a local server to keep the prompt in its slot. |

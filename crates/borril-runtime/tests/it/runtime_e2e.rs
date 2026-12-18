@@ -2737,7 +2737,7 @@ async fn e2e_hooks_on_yield_continuation_same_turn_and_compact_hooks() {
     assert_eq!(
         last_msg.blocks,
         vec![ProjectedBlock::Text {
-            text: "<system_notice>\nThe message below arrived while you were working. Fold it into the task you are on rather than starting over, unless it asks you to stop or to do something else.\n</system_notice>\n\nVerify SI units and finalize.".into()
+            text: "<system_notice>\nThe message below arrived from the user while you were working. Incorporate it into your active task immediately—adjusting your plan or stopping if requested—without discarding valid progress unless the message supersedes it.\n</system_notice>\n\nVerify SI units and finalize.".into()
         }]
     );
 

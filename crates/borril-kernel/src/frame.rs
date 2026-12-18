@@ -483,11 +483,12 @@ impl FrameLog {
         checkpoint_seq: u64,
         compaction_summary: Option<&str>,
     ) -> u32 {
+        let edits = active_context_edits(&self.entries, checkpoint_seq);
         let entries_tokens: u32 = self
             .entries
             .iter()
             .filter(|e| e.seq > checkpoint_seq)
-            .map(estimate_entry_tokens)
+            .map(|e| estimate_entry_tokens_with_edit(e, edits.get(&e.seq).copied()))
             .sum();
         let summary_tokens = compaction_summary
             .map(|s| (s.len() as u32).div_ceil(4).saturating_add(4))
@@ -649,6 +650,319 @@ pub fn estimate_static_overhead_tokens(
     }
 }
 
+pub(crate) fn active_context_edits(
+    entries: &[FrameEntry],
+    checkpoint_seq: u64,
+) -> HashMap<u64, &Value> {
+    let mut edits = HashMap::new();
+    for entry in entries.iter().filter(|e| e.seq > checkpoint_seq) {
+        if let FrameEntryKind::ContextEdit {
+            target_seq,
+            replacement,
+        } = &entry.kind
+        {
+            match replacement {
+                Some(val) => {
+                    edits.insert(*target_seq, val);
+                }
+                None => {
+                    edits.remove(target_seq);
+                }
+            }
+        }
+    }
+    edits
+}
+
+pub(crate) fn estimate_entry_tokens_with_edit(
+    entry: &FrameEntry,
+    override_content: Option<&Value>,
+) -> u32 {
+    if let (FrameEntryKind::ToolResult(res), Some(val)) = (&entry.kind, override_content) {
+        let bytes = res.call_id.len() + res.tool_name.len() + json_byte_len(val) + 8;
+        let stamp_bytes = entry.metadata.stamp.as_ref().map_or(0, |s| s.len() + 2);
+        return ((bytes + stamp_bytes) as u32).div_ceil(4).saturating_add(4);
+    }
+    estimate_entry_tokens(entry)
+}
+
+/// Why Stage 1 mechanical compaction selected an observation to bookmark and stub.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PruneReason {
+    /// A later read or edit touched the same file or target, superseding this snapshot.
+    Superseded,
+    /// An older large tool output outside the recent verbatim window.
+    OlderObservation,
+}
+
+/// A tool result chosen by Stage 1 mechanical compaction to be bookmarked and stubbed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneCandidate {
+    /// Frame sequence number of the `ToolResult` entry.
+    pub seq: u64,
+    /// Turn that produced the tool result.
+    pub turn_id: String,
+    /// Tool call id.
+    pub call_id: String,
+    /// Tool name.
+    pub tool_name: String,
+    /// Compact target description extracted from the call arguments (such as a path or command).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Why this observation was selected.
+    pub reason: PruneReason,
+    /// Whether the tool call ended in an error.
+    pub is_error: bool,
+    /// Trust level of the original tool result.
+    pub trust: TrustLevel,
+    /// Verbatim content to store under a deterministic bookmark before stubbing.
+    pub content: Value,
+    /// Serialized byte size of `content`.
+    pub original_bytes: usize,
+}
+
+/// A replacement `ContextEdit` produced after bookmarking a pruned observation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextEditReplacement {
+    /// Sequence number of the `ToolResult` entry being replaced in projection.
+    pub target_seq: u64,
+    /// Compact bookmark stub content to project in its place.
+    pub replacement: Value,
+}
+
+pub const PRUNE_MIN_BYTES: usize = 1_024;
+const ESTIMATED_STUB_TOKENS: u32 = 80;
+const MIN_PRUNE_SAVINGS_TOKENS: u32 = 2_000;
+
+fn extract_call_target(tool_name: &str, args: &Value) -> Option<String> {
+    let obj = args.as_object()?;
+    let raw = match tool_name {
+        "read" | "write" | "edit" | "multi_edit" | "list" => {
+            let path = obj.get("path").and_then(Value::as_str)?;
+            if tool_name == "read"
+                && let Some(offset) = obj.get("offset").and_then(Value::as_u64)
+            {
+                match obj.get("limit").and_then(Value::as_u64) {
+                    Some(limit) => format!("{path}:{offset}-{}", offset.saturating_add(limit)),
+                    None => format!("{path}:{offset}+"),
+                }
+            } else {
+                path.to_string()
+            }
+        }
+        "bash" => obj.get("command").and_then(Value::as_str)?.to_string(),
+        "grep" | "glob" => {
+            let pattern = obj.get("pattern").and_then(Value::as_str)?;
+            match obj.get("path").and_then(Value::as_str) {
+                Some(path) => format!("{pattern} in {path}"),
+                None => pattern.to_string(),
+            }
+        }
+        "web_fetch" => obj.get("url").and_then(Value::as_str)?.to_string(),
+        "web_search" | "recall_vault" | "search_tools" => {
+            obj.get("query").and_then(Value::as_str)?.to_string()
+        }
+        _ => ["path", "url", "command", "query", "pattern", "artifact_id"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str))?
+            .to_string(),
+    };
+    let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.is_empty() {
+        return None;
+    }
+    if single.chars().count() <= 120 {
+        Some(single)
+    } else {
+        let mut s: String = single.chars().take(117).collect();
+        s.push_str("...");
+        Some(s)
+    }
+}
+
+fn is_already_stubbed(content: &Value) -> bool {
+    let Some(obj) = content.as_object() else {
+        return false;
+    };
+    obj.get("compacted_observation").and_then(Value::as_bool) == Some(true)
+        || obj.contains_key("spilled_to_artifact")
+        || obj.contains_key("deduplicated_prior_call_id")
+}
+
+/// Selects older or superseded tool results before the recent verbatim tail that Stage 1
+/// mechanical compaction can bookmark and stub to reclaim enough context without an LLM summary.
+pub fn select_mechanical_pruning(
+    frame: &FrameLog,
+    checkpoint_seq: u64,
+    keep_recent_tokens: u32,
+    current_tokens: u32,
+    compaction_threshold: u32,
+    is_overflow: bool,
+) -> Option<Vec<PruneCandidate>> {
+    let active: Vec<&FrameEntry> = frame
+        .entries()
+        .iter()
+        .filter(|e| e.seq > checkpoint_seq)
+        .collect();
+    if active.len() < 2 {
+        return None;
+    }
+    let edits = active_context_edits(frame.entries(), checkpoint_seq);
+
+    let mut tail_start = active.len() - 1;
+    let mut tail_tokens = estimate_entry_tokens_with_edit(
+        active[tail_start],
+        edits.get(&active[tail_start].seq).copied(),
+    );
+    while tail_start > 0 && tail_tokens < keep_recent_tokens {
+        tail_start -= 1;
+        tail_tokens = tail_tokens.saturating_add(estimate_entry_tokens_with_edit(
+            active[tail_start],
+            edits.get(&active[tail_start].seq).copied(),
+        ));
+    }
+    if tail_start == 0 {
+        return None;
+    }
+    let max_prune_seq = active[tail_start - 1].seq;
+
+    let mut call_args: HashMap<&str, (&str, &Value)> = HashMap::new();
+    let mut latest_file_touch: HashMap<String, u64> = HashMap::new();
+    let mut latest_list_touch: HashMap<String, u64> = HashMap::new();
+
+    for entry in &active {
+        if let FrameEntryKind::AssistantToolCalls { calls, .. } = &entry.kind {
+            for call in calls {
+                call_args.insert(call.call_id.as_str(), (call.tool_name.as_str(), &call.args));
+            }
+        }
+        if let FrameEntryKind::ToolResult(res) = &entry.kind
+            && !res.is_error
+            && let Some((tool, args)) = call_args.get(res.call_id.as_str())
+        {
+            match *tool {
+                "read" | "write" | "edit" | "multi_edit" => {
+                    if let Some(path) = args.get("path").and_then(Value::as_str) {
+                        latest_file_touch
+                            .entry(path.to_string())
+                            .and_modify(|s| *s = (*s).max(entry.seq))
+                            .or_insert(entry.seq);
+                    }
+                }
+                "list" | "glob" => {
+                    let key = format!(
+                        "{tool}:{}:{}",
+                        args.get("path").and_then(Value::as_str).unwrap_or("."),
+                        args.get("pattern").and_then(Value::as_str).unwrap_or("")
+                    );
+                    latest_list_touch
+                        .entry(key)
+                        .and_modify(|s| *s = (*s).max(entry.seq))
+                        .or_insert(entry.seq);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut ranked: Vec<(PruneReason, u64, u32, PruneCandidate)> = Vec::new();
+    for entry in active.iter().filter(|e| e.seq <= max_prune_seq) {
+        let FrameEntryKind::ToolResult(res) = &entry.kind else {
+            continue;
+        };
+        if edits.contains_key(&entry.seq)
+            || res.tool_name == "load_skill"
+            || is_already_stubbed(&res.content)
+        {
+            continue;
+        }
+        let raw_bytes = json_byte_len(&res.content);
+        if raw_bytes < PRUNE_MIN_BYTES {
+            continue;
+        }
+        let est_tokens = estimate_entry_tokens(entry);
+        let savings = est_tokens.saturating_sub(ESTIMATED_STUB_TOKENS);
+        if savings == 0 {
+            continue;
+        }
+        let args = call_args.get(res.call_id.as_str()).map(|(_, a)| *a);
+        let superseded = match (res.tool_name.as_str(), args) {
+            ("read", Some(a)) => a
+                .get("path")
+                .and_then(Value::as_str)
+                .and_then(|p| latest_file_touch.get(p))
+                .is_some_and(|&latest| latest > entry.seq),
+            ("list" | "glob", Some(a)) => {
+                let key = format!(
+                    "{}:{}:{}",
+                    res.tool_name,
+                    a.get("path").and_then(Value::as_str).unwrap_or("."),
+                    a.get("pattern").and_then(Value::as_str).unwrap_or("")
+                );
+                latest_list_touch
+                    .get(&key)
+                    .is_some_and(|&latest| latest > entry.seq)
+            }
+            _ => false,
+        };
+        let reason = if superseded {
+            PruneReason::Superseded
+        } else {
+            PruneReason::OlderObservation
+        };
+        let target = args.and_then(|a| extract_call_target(&res.tool_name, a));
+        ranked.push((
+            reason,
+            entry.seq,
+            savings,
+            PruneCandidate {
+                seq: entry.seq,
+                turn_id: entry.turn_id.clone(),
+                call_id: res.call_id.clone(),
+                tool_name: res.tool_name.clone(),
+                target,
+                reason,
+                is_error: res.is_error,
+                trust: res.trust,
+                content: res.content.clone(),
+                original_bytes: raw_bytes,
+            },
+        ));
+    }
+
+    if ranked.is_empty() {
+        return None;
+    }
+
+    ranked.sort_by_key(|(reason, seq, _, _)| (*reason, *seq));
+
+    let target_tokens = if is_overflow {
+        current_tokens / 2
+    } else {
+        ((u64::from(compaction_threshold) * 70) / 100) as u32
+    };
+    let mut selected = Vec::new();
+    let mut total_savings = 0u32;
+    for (_, _, savings, cand) in ranked {
+        selected.push(cand);
+        total_savings = total_savings.saturating_add(savings);
+        if current_tokens.saturating_sub(total_savings) <= target_tokens {
+            break;
+        }
+    }
+
+    let safe_ceiling = ((u64::from(compaction_threshold) * 80) / 100) as u32;
+    let enough = total_savings >= MIN_PRUNE_SAVINGS_TOKENS
+        && if is_overflow {
+            total_savings >= current_tokens / 4
+        } else {
+            current_tokens.saturating_sub(total_savings) <= safe_ceiling
+        };
+
+    if enough { Some(selected) } else { None }
+}
+
 pub fn select_compaction_cut(
     frame: &FrameLog,
     checkpoint_seq: u64,
@@ -662,12 +976,19 @@ pub fn select_compaction_cut(
     if active.len() < 2 {
         return None;
     }
+    let edits = active_context_edits(frame.entries(), checkpoint_seq);
 
     let mut tail_start = active.len() - 1;
-    let mut tail_tokens = estimate_entry_tokens(active[tail_start]);
+    let mut tail_tokens = estimate_entry_tokens_with_edit(
+        active[tail_start],
+        edits.get(&active[tail_start].seq).copied(),
+    );
     while tail_start > 0 && tail_tokens < keep_recent_tokens {
         tail_start -= 1;
-        tail_tokens = tail_tokens.saturating_add(estimate_entry_tokens(active[tail_start]));
+        tail_tokens = tail_tokens.saturating_add(estimate_entry_tokens_with_edit(
+            active[tail_start],
+            edits.get(&active[tail_start].seq).copied(),
+        ));
     }
     if tail_start == 0 {
         return None;
@@ -1014,6 +1335,7 @@ pub fn project_request(
         }
     }
 
+    let context_edits = active_context_edits(frame.entries(), checkpoint_seq);
     let mut messages = Vec::new();
     let mut loaded_skills: HashSet<&str> = HashSet::new();
     for entry in frame.entries().iter().filter(|e| e.seq > checkpoint_seq) {
@@ -1152,6 +1474,10 @@ pub fn project_request(
                 }
             }
             FrameEntryKind::ToolResult(res) => {
+                let effective = context_edits
+                    .get(&entry.seq)
+                    .copied()
+                    .unwrap_or(&res.content);
                 messages.push(ProjectedMessage {
                     seq: entry.seq,
                     role: ProjectedRole::Tool,
@@ -1164,18 +1490,13 @@ pub fn project_request(
                         ) {
                             (Some(note), true) => Value::String(format!(
                                 "{}\n\n{note}",
-                                value_text(&mark_untrusted(
-                                    &res.tool_name,
-                                    &value_text(&res.content)
-                                ))
+                                value_text(&mark_untrusted(&res.tool_name, &value_text(effective)))
                             )),
                             (Some(note), false) => {
-                                Value::String(format!("{}\n\n{note}", value_text(&res.content)))
+                                Value::String(format!("{}\n\n{note}", value_text(effective)))
                             }
-                            (None, true) => {
-                                mark_untrusted(&res.tool_name, &value_text(&res.content))
-                            }
-                            (None, false) => res.content.clone(),
+                            (None, true) => mark_untrusted(&res.tool_name, &value_text(effective)),
+                            (None, false) => effective.clone(),
                         },
                         is_error: res.is_error,
                         denial_source: res.denial_source,

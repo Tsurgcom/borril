@@ -32,6 +32,7 @@ mod schema_upgrades;
 mod security_guardrails;
 mod skill_versions;
 mod spend_limits;
+mod staged_compaction;
 mod store_conformance;
 mod time_awareness;
 mod tool_bridge;

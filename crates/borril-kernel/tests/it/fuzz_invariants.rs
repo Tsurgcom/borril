@@ -234,6 +234,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
         let mut known_req_ids: Vec<u64> = vec![1];
         let mut known_batches: Vec<(u64, Vec<String>)> = Vec::new();
         let mut pending_compaction_seq: Option<u64> = None;
+        let mut pending_pruning: Option<Vec<PruneCandidate>> = None;
         let mut pending_commit_turn: Option<String> = None;
         let mut pending_gate: Option<(String, u64)> = None;
         let mut pending_backoff: Option<(String, u64)> = None;
@@ -247,7 +248,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
         for step_num in 0..100usize {
             now_ms += 50;
 
-            let choice = rng.range(25);
+            let choice = rng.range(26);
             let event = match choice {
                 0..=2
                     if state.active_turn.is_none() && state.lifecycle == LifecycleState::Active =>
@@ -591,6 +592,32 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                         now_ms,
                     }
                 }
+                23 if pending_pruning.is_some() => {
+                    let candidates = pending_pruning.take().unwrap();
+                    if rng.range(3) == 0 {
+                        KernelEvent::ContextPruningFailed {
+                            detail: "prune failed".into(),
+                        }
+                    } else {
+                        let thinking_floor_seq =
+                            candidates.iter().map(|c| c.seq).max().unwrap_or(0);
+                        let edits = candidates
+                            .into_iter()
+                            .map(|c| ContextEditReplacement {
+                                target_seq: c.seq,
+                                replacement: json!({
+                                    "compacted_observation": true,
+                                    "tool": c.tool_name,
+                                    "artifact_id": format!("art-{}", c.seq),
+                                }),
+                            })
+                            .collect();
+                        KernelEvent::ContextPruned {
+                            edits,
+                            thinking_floor_seq,
+                        }
+                    }
+                }
                 _ => KernelEvent::IdleTimerFired { now_ms },
             };
             let visible_before = state.frame.entries().to_vec();
@@ -827,6 +854,9 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                     }
                     Effect::PersistSuspension { snapshot, .. } => {
                         seen_interactions.push(snapshot.interaction.interaction_id.clone());
+                    }
+                    Effect::PruneContext { candidates, .. } => {
+                        pending_pruning = Some(candidates.clone());
                     }
                     Effect::CompactContext {
                         new_checkpoint_seq, ..

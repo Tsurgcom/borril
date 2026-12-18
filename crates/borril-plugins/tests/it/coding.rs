@@ -206,7 +206,7 @@ async fn read_write_and_list_work_in_the_project() {
     let block = &system[system
         .find("<app_instructions>")
         .expect("an app_instructions layer")..];
-    assert!(block.contains("You work in the project at"), "{system}");
+    assert!(block.contains("Project root:"), "{system}");
     let (raw, _) = raw_result(&run.requests, "r");
     assert!(
         raw.as_str()

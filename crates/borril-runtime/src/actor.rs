@@ -1,10 +1,12 @@
 use crate::compaction::{
     COMPACTION_UNAFFORDABLE, CompactionPipeline, CompactionPipelineError, CompactionReport,
-    CompactionReserveOutcome, CompactionStatus, compaction_custom_span, compaction_failure_span,
+    CompactionReserveOutcome, CompactionStatus, bookmark_compaction_entries,
+    bookmark_pruned_candidates, compaction_custom_span, compaction_failure_span,
     compaction_success_span, derive_compaction_plan, emit_compaction_failed,
-    emit_compaction_finished, emit_compaction_started, prompt_cache_cold, reserve_compaction_spend,
-    run_after_compact_hook, run_before_compact_hook, run_compaction_pipeline,
-    settle_compaction_cost, transcript_retry_target,
+    emit_compaction_finished, emit_compaction_started, ensure_bookmarks_in_summary,
+    prompt_cache_cold, render_bookmark_manifest, reserve_compaction_spend, run_after_compact_hook,
+    run_before_compact_hook, run_compaction_pipeline, settle_compaction_cost,
+    transcript_retry_target,
 };
 use crate::context::ActorContext;
 use crate::events::{
@@ -48,8 +50,9 @@ use borril_kernel::{
     ToolExecutionOutcome, TurnOutcome, TurnPhase, ZoneOffset, project_request,
 };
 use borril_providers::{
-    CacheMode, CacheRetention, HEAD_MOVED_RESET, ModelProvider, PricingRegistry,
-    ProviderCapabilities, ProviderError, ProviderEvent, ProviderSession, SessionConfig,
+    CONTEXT_PRUNED_RESET, CacheMode, CacheRetention, HEAD_MOVED_RESET, ModelProvider,
+    PricingRegistry, ProviderCapabilities, ProviderError, ProviderEvent, ProviderSession,
+    SessionConfig,
 };
 use futures::{FutureExt, StreamExt};
 use serde_json::Value;
@@ -2730,6 +2733,36 @@ impl<'a> ActorDriver<'a> {
                 };
                 effects.extend(borril_kernel::step(state, ack_ev));
             }
+            Effect::PruneContext {
+                candidates,
+                thinking_floor_seq,
+                ..
+            } => {
+                let edits = bookmark_pruned_candidates(
+                    self.handles.store.as_ref(),
+                    &state.id,
+                    &candidates,
+                    now_epoch_ms(),
+                )
+                .await;
+                let next_ev = if edits.is_empty() {
+                    KernelEvent::ContextPruningFailed {
+                        detail: "could not bookmark observations for mechanical compaction".into(),
+                    }
+                } else {
+                    if let Some(session) = self.provider_session.lock().await.as_mut() {
+                        session.reset_continuation(CONTEXT_PRUNED_RESET).await;
+                    }
+                    if let Some(session) = self.fallback_session.lock().await.as_mut() {
+                        session.reset_continuation(CONTEXT_PRUNED_RESET).await;
+                    }
+                    KernelEvent::ContextPruned {
+                        edits,
+                        thinking_floor_seq,
+                    }
+                };
+                effects.extend(borril_kernel::step(state, next_ev));
+            }
             Effect::CompactContext {
                 fence,
                 reason,
@@ -2963,6 +2996,14 @@ impl<'a> ActorDriver<'a> {
                         BeforeCompactDecision::Proceed => {
                             let conversation_model_name = conversation_model.model.clone();
                             let conversation_provider_id = conversation_model.provider.clone();
+                            let bookmarks = bookmark_compaction_entries(
+                                store.as_ref(),
+                                &instance_id,
+                                &entries_to_summarize,
+                                now_epoch_ms(),
+                            )
+                            .await;
+                            let bookmark_manifest = render_bookmark_manifest(&bookmarks);
                             let out = match run_compaction_pipeline(
                                 CompactionPipeline {
                                     conversation_provider,
@@ -2975,6 +3016,7 @@ impl<'a> ActorDriver<'a> {
                                     entries: &entries_to_summarize,
                                     previous_summary: previous_summary.as_deref(),
                                     instructions: instructions.as_deref(),
+                                    bookmark_manifest: bookmark_manifest.as_deref(),
                                     per_call_output,
                                     cancel: compact_cancel.clone(),
                                     reuse_cache: plan.reuse_cache,
@@ -3019,12 +3061,9 @@ impl<'a> ActorDriver<'a> {
                                 held.take(),
                             )
                             .await;
-                            (
-                                out.summary.clone(),
-                                out.used_fallback_digest,
-                                Some(cost_usd),
-                                Some(out),
-                            )
+                            let summary =
+                                ensure_bookmarks_in_summary(out.summary.clone(), &bookmarks);
+                            (summary, out.used_fallback_digest, Some(cost_usd), Some(out))
                         }
                     };
 
@@ -3457,6 +3496,7 @@ impl<'a> ActorDriver<'a> {
                 Effect::PersistSuspension { .. }
                 | Effect::ClearSuspension { .. }
                 | Effect::CommitTurn { .. }
+                | Effect::PruneContext { .. }
                 | Effect::CompactContext { .. }
                 | Effect::CancelBackgroundCompaction
                 | Effect::ArmIdleCompaction { .. } => {
@@ -4314,6 +4354,7 @@ fn sync_live_turn(
         port_id: t.port_id.clone(),
         phase: match &t.phase {
             TurnPhase::Preparing => "preparing".into(),
+            TurnPhase::Pruning { .. } => "pruning".into(),
             TurnPhase::Compacting { .. } => "compacting".into(),
             TurnPhase::CallingModel { .. } => "calling_model".into(),
             TurnPhase::BackoffWait { .. } => "backoff_wait".into(),

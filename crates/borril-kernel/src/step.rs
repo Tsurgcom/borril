@@ -6,9 +6,10 @@ use crate::events::{
     ModelResponse, ToolCallReview, ToolExecutionOutcome,
 };
 use crate::frame::{
-    BudgetNotice, EntryMetadata, FrameEntry, FrameEntryKind, ProjectedBlock, ProjectedMessage,
-    ProjectedRequest, ProjectedRole, compute_host_truth_diff, estimate_entry_tokens,
-    estimate_static_overhead_tokens, project_request, select_compaction_cut,
+    BudgetNotice, ContextEditReplacement, EntryMetadata, FrameEntry, FrameEntryKind,
+    ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole, PruneCandidate,
+    compute_host_truth_diff, estimate_entry_tokens, estimate_static_overhead_tokens,
+    project_request, select_compaction_cut, select_mechanical_pruning,
 };
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
 use crate::permissions::{
@@ -145,6 +146,13 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         } => handle_port_gate_result(state, turn_id, generation, verdict),
         KernelEvent::TurnCommitted { turn_id, now_ms } => {
             handle_turn_committed(state, turn_id, now_ms)
+        }
+        KernelEvent::ContextPruned {
+            edits,
+            thinking_floor_seq,
+        } => handle_context_pruned(state, edits, thinking_floor_seq),
+        KernelEvent::ContextPruningFailed { detail } => {
+            handle_context_pruning_failed(state, detail)
         }
         KernelEvent::CompactionCompleted {
             summary,
@@ -414,7 +422,32 @@ fn start_turn(
     effects
 }
 
-const COMPACTION_INSTRUCTION: &str = "Context checkpoint: the conversation above is about to be compacted. Summarize it inside <summary></summary> tags so the work can continue in a new context window without redoing work or asking for anything again. The most recent messages stay visible after your summary. If the conversation began with an earlier summary, carry forward everything in it that still matters. Preserve: (1) anything the user asked for, decided, agreed, ruled out, or set as a preference, constraint or boundary, stated exactly; (2) exactly where things stand: what has been covered, settled or completed; (3) anything still open, unresolved, promised or expected next; (4) problems that came up and how they were handled; (5) approaches that were raised, tried or set aside, and why; (6) details that would be hard to reconstruct, such as names, numbers, dates, identifiers, paths, exact wording, links and tool results, kept exactly. Be complete on these even at the cost of length, and keep everything else concise. Keep what the user said close to their own words; condense your own explanations to what they concluded or produced. Leave out your standing instructions and the tool definitions, which stay available. Do not call any tools while writing this summary; respond with text only.";
+const COMPACTION_INSTRUCTION: &str = "\
+Context checkpoint: earlier turns of this conversation are about to be compacted. Write a structured, \
+factual handoff inside <summary></summary> tags so work resumes seamlessly in a fresh context window \
+with zero lost requirements, zero repeated dead ends, and zero unnecessary file re-reads. The most \
+recent messages remain visible verbatim after your summary.\n\
+\n\
+If this conversation already started with a prior summary, merge and update every section: keep all \
+still-active goals, constraints, modified files, disproven approaches, and relevant bookmarks, while \
+retiring facts that were superseded.\n\
+\n\
+Use these exact markdown sections (omit a section only if genuinely empty):\n\
+## Goal & Constraints\n\
+- Exact user objective, explicit requirements, preferences, boundaries, and anything explicitly ruled out (close to the user's words).\n\
+## Completed Work & Decisions\n\
+- Milestones finished, architectural/design decisions made, and why.\n\
+## Files & State\n\
+- Files created, modified (key symbols/changes), or inspected; current test/build/git state.\n\
+## Disproven Approaches & Open Issues\n\
+- Hypotheses or fixes already tried that failed and why (so they are never repeated), plus exact active error messages, stack traces, or blockers.\n\
+## Recoverable Bookmarks\n\
+- Exact `artifact_id` handles (and one-line descriptions of what each holds) for any spilled outputs or bookmarked tool observations that may still be needed via `read_artifact`.\n\
+## Exact Identifiers & Next Steps\n\
+- Hard-to-reconstruct facts (paths, symbols, URLs, numbers, commands, config values) and the ordered remaining steps and verification checks.\n\
+\n\
+Never invent facts. Keep user constraints verbatim; condense your own explanations to conclusions and \
+outcomes. Omit standing system instructions and tool schemas. Respond with text only—do not call any tools.";
 
 const FINAL_COMPLETION_NOTICE: &str = "This turn has reached its limit on model calls. Do not call any more tools. Reply to the user now with your best answer from what you already have, and say briefly what is left undone.";
 
@@ -509,6 +542,32 @@ fn compaction_effect(
         host_truth_baseline,
         core_profile_baseline,
     }
+}
+
+fn begin_pruning(
+    state: &mut InstanceState,
+    reason: CompactionReason,
+    candidates: Vec<PruneCandidate>,
+    estimated_before: u32,
+) -> Vec<Effect> {
+    let thinking_floor_seq = state.frame.last_seq();
+    if let Some(turn) = state.active_turn.as_mut() {
+        if reason == CompactionReason::Overflow {
+            turn.overflow_pruned_this_turn = true;
+        }
+        turn.activity_generation += 1;
+        turn.phase = TurnPhase::Pruning {
+            reason,
+            estimated_before,
+            thinking_floor_seq,
+        };
+    }
+    vec![Effect::PruneContext {
+        fence: state.fence,
+        reason,
+        candidates,
+        thinking_floor_seq,
+    }]
 }
 
 fn begin_compaction(
@@ -1260,6 +1319,22 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
                 return effects;
             }
             None => {
+                if let Some(candidates) = select_mechanical_pruning(
+                    &state.frame,
+                    state.checkpoint_seq,
+                    budget.compact_keep_recent_tokens,
+                    estimated_tokens,
+                    threshold,
+                    false,
+                ) {
+                    effects.extend(begin_pruning(
+                        state,
+                        CompactionReason::Threshold,
+                        candidates,
+                        estimated_tokens,
+                    ));
+                    return effects;
+                }
                 if let Some((cut_seq, slice)) = select_compaction_cut(
                     &state.frame,
                     state.checkpoint_seq,
@@ -3574,40 +3649,70 @@ fn handle_model_failed(
                 return effects;
             }
             let budget = &state.template.budget_policy;
-            let (port_id, already_overflow_compacted, compaction_stalled) = state
+            let (
+                port_id,
+                already_overflow_pruned,
+                already_overflow_compacted,
+                compaction_stalled,
+                using_fallback,
+            ) = state
                 .active_turn
                 .as_ref()
                 .map(|t| {
                     (
                         t.port_id.clone(),
+                        t.overflow_pruned_this_turn,
                         t.overflow_compacted_this_turn,
                         t.compaction_stalled,
+                        t.using_fallback,
                     )
                 })
-                .unwrap_or_else(|| (String::new(), true, true));
-            if budget.compaction_enabled
-                && !already_overflow_compacted
-                && !compaction_stalled
-                && let Some((cut_seq, slice)) = select_compaction_cut(
+                .unwrap_or_else(|| (String::new(), true, true, true, false));
+            if budget.compaction_enabled && !already_overflow_compacted && !compaction_stalled {
+                let estimated_before = estimate_current_tokens(state, &port_id);
+                let threshold =
+                    budget.effective_compaction_threshold(state.context_window_for(using_fallback));
+                if !already_overflow_pruned
+                    && let Some(candidates) = select_mechanical_pruning(
+                        &state.frame,
+                        state.checkpoint_seq,
+                        budget.compact_keep_recent_tokens,
+                        estimated_before,
+                        threshold,
+                        true,
+                    )
+                {
+                    let mut effects = Vec::new();
+                    if state.background_compaction.take().is_some() {
+                        effects.push(Effect::CancelBackgroundCompaction);
+                    }
+                    effects.extend(begin_pruning(
+                        state,
+                        CompactionReason::Overflow,
+                        candidates,
+                        estimated_before,
+                    ));
+                    return effects;
+                }
+                if let Some((cut_seq, slice)) = select_compaction_cut(
                     &state.frame,
                     state.checkpoint_seq,
                     budget.compact_keep_recent_tokens,
-                )
-            {
-                let estimated_before = estimate_current_tokens(state, &port_id);
-                let mut effects = Vec::new();
-                if state.background_compaction.take().is_some() {
-                    effects.push(Effect::CancelBackgroundCompaction);
+                ) {
+                    let mut effects = Vec::new();
+                    if state.background_compaction.take().is_some() {
+                        effects.push(Effect::CancelBackgroundCompaction);
+                    }
+                    effects.extend(begin_compaction(
+                        state,
+                        CompactionReason::Overflow,
+                        &port_id,
+                        cut_seq,
+                        slice,
+                        estimated_before,
+                    ));
+                    return effects;
                 }
-                effects.extend(begin_compaction(
-                    state,
-                    CompactionReason::Overflow,
-                    &port_id,
-                    cut_seq,
-                    slice,
-                    estimated_before,
-                ));
-                return effects;
             }
             fail_active_turn(state, FailureCode::ModelFatal, detail)
         }
@@ -3641,6 +3746,126 @@ fn try_failover_to_fallback(state: &mut InstanceState) -> Option<Vec<Effect>> {
         turn.phase = TurnPhase::Preparing;
     }
     Some(advance_from_preparing(state))
+}
+
+fn handle_context_pruned(
+    state: &mut InstanceState,
+    edits: Vec<ContextEditReplacement>,
+    thinking_floor_seq: u64,
+) -> Vec<Effect> {
+    let (turn_id, port_id, reason, estimated_before) = match state.active_turn.as_ref() {
+        Some(t) => match t.phase {
+            TurnPhase::Pruning {
+                reason,
+                estimated_before,
+                ..
+            } => (
+                t.turn_id.clone(),
+                t.port_id.clone(),
+                reason,
+                estimated_before,
+            ),
+            _ => return Vec::new(),
+        },
+        None => return Vec::new(),
+    };
+
+    let mut new_entries = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let entry = state.frame.push(
+            turn_id.clone(),
+            FrameEntryKind::ContextEdit {
+                target_seq: edit.target_seq,
+                replacement: Some(edit.replacement),
+            },
+            EntryMetadata::default(),
+        );
+        new_entries.push(entry);
+        state.history_version += 1;
+    }
+
+    let mut effects = Vec::new();
+    if !new_entries.is_empty() {
+        state.thinking_floor_seq = state.thinking_floor_seq.max(thinking_floor_seq);
+        state.frame.invalidate_usage_anchor();
+        effects.push(Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries: new_entries,
+        });
+    }
+
+    let estimated_after = estimate_current_tokens(state, &port_id);
+    let shrank = estimated_after < estimated_before;
+    if shrank {
+        state.background_compaction_stalled = false;
+    }
+
+    if !shrank
+        && let Some((cut_seq, slice)) = select_compaction_cut(
+            &state.frame,
+            state.checkpoint_seq,
+            state.template.budget_policy.compact_keep_recent_tokens,
+        )
+    {
+        effects.extend(begin_compaction(
+            state,
+            reason,
+            &port_id,
+            cut_seq,
+            slice,
+            estimated_before,
+        ));
+        return effects;
+    }
+
+    if let Some(turn) = state.active_turn.as_mut() {
+        if shrank {
+            turn.compactions_this_turn = turn.compactions_this_turn.saturating_add(1);
+        } else {
+            turn.compaction_stalled = true;
+        }
+        turn.activity_generation += 1;
+        turn.phase = TurnPhase::Preparing;
+    }
+    effects.extend(advance_from_preparing(state));
+    effects
+}
+
+fn handle_context_pruning_failed(state: &mut InstanceState, detail: String) -> Vec<Effect> {
+    let (port_id, reason, estimated_before) = match state.active_turn.as_ref() {
+        Some(t) => match t.phase {
+            TurnPhase::Pruning {
+                reason,
+                estimated_before,
+                ..
+            } => (t.port_id.clone(), reason, estimated_before),
+            _ => return Vec::new(),
+        },
+        None => return Vec::new(),
+    };
+
+    if let Some((cut_seq, slice)) = select_compaction_cut(
+        &state.frame,
+        state.checkpoint_seq,
+        state.template.budget_policy.compact_keep_recent_tokens,
+    ) {
+        return begin_compaction(state, reason, &port_id, cut_seq, slice, estimated_before);
+    }
+
+    if reason == CompactionReason::Threshold {
+        if let Some(turn) = state.active_turn.as_mut() {
+            turn.compaction_stalled = true;
+            turn.activity_generation += 1;
+            turn.phase = TurnPhase::Preparing;
+        }
+        return advance_from_preparing(state);
+    }
+
+    fail_active_turn(
+        state,
+        FailureCode::ModelFatal,
+        format!("context pruning failed: {detail}"),
+    )
 }
 
 fn handle_compaction_completed(

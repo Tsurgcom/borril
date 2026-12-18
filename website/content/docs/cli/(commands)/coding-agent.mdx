@@ -71,10 +71,11 @@ The agent has these tools:
 | `bash_output`, `bash_stop` | Read from or stop a background command. |
 | `web_fetch` | Fetch a web page as text. |
 | `web_search` | Search the web, with the provider's own search tool when the model has one. |
+| `read_artifact` | Search (`query`, `context_lines`) or page (`byte_offset`) spilled tool outputs and compacted observation bookmarks verbatim. |
 | `ask_user` | Ask you a question with options to choose from. |
 | `propose_plan` | Present a plan for you to approve. |
 
-It also gets the tools of the MCP servers in your config file and a tool to load skills when you have any (see [Extensions](/docs/cli/extensions)).
+It also gets the tools of the MCP servers in your config file and a tool to load skills when you have any (see [Extensions](/docs/cli/extensions)). Its default context budget is 200,000 tokens (24,000 reserve, 28,000 recent verbatim tail) with two-stage recoverable compaction so long sessions stay fast without losing earlier tool output.
 
 A `bash` command stops after two minutes unless the model asks for a longer timeout, up to ten minutes. Long-running jobs, such as a dev server, run in the background and the model reads their output with `bash_output`.
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,7 +14,7 @@ from borril import Agent, PermissionMode
 MODEL = "anthropic_mock/claude-sonnet-4-5"
 
 
-def result_json(body: dict, call_id: str) -> dict:
+def result_text(body: dict, call_id: str) -> str:
     content: Any = tool_results(body)[call_id]
     if isinstance(content, list):
         content = "".join(block.get("text", "") for block in content)
@@ -23,7 +22,7 @@ def result_json(body: dict, call_id: str) -> dict:
         content = content[
             content.index(">\n") + 2 : content.rindex("\n</untrusted_data>")
         ]
-    return json.loads(content)
+    return str(content)
 
 
 class TestCodingPlugin(unittest.IsolatedAsyncioTestCase):
@@ -48,8 +47,10 @@ class TestCodingPlugin(unittest.IsolatedAsyncioTestCase):
                     daemon_args=["--coding-root", project, "--no-sandbox"],
                 ) as agent:
                     await agent.run("Read the notes.")
-                read = result_json(mock_llm.seen_bodies[-1], "toolu_r")
-                self.assertEqual(read["content"], "     1\tfrom the project\n")
+                read = result_text(mock_llm.seen_bodies[-1], "toolu_r")
+                self.assertEqual(
+                    read, "path: notes.txt (lines 1-1 of 1)\n1\tfrom the project"
+                )
             finally:
                 await mock_llm.stop()
 

@@ -5,9 +5,9 @@ use borril_kernel::{
     TrustLevel, TurnOutcome,
 };
 use borril_providers::{
-    CacheRetention, HEAD_MOVED_RESET, ModelProvider, ProviderCapabilities, ProviderError,
-    ProviderEvent, ProviderEventStream, ProviderRequestOverrides, ProviderSession, RequestPurpose,
-    ScriptedProvider, SessionConfig,
+    CONTEXT_PRUNED_RESET, CacheRetention, HEAD_MOVED_RESET, ModelProvider, ProviderCapabilities,
+    ProviderError, ProviderEvent, ProviderEventStream, ProviderRequestOverrides, ProviderSession,
+    RequestPurpose, ScriptedProvider, SessionConfig,
 };
 pub use borril_providers::{DynamicTurnFn, ScriptedTurn};
 use borril_runtime::{
@@ -331,6 +331,7 @@ struct RecordingSession {
     last_session_request: Option<ProjectedRequest>,
     session_requests: Vec<ProjectedRequest>,
     rewound: bool,
+    pruned: bool,
     wire_history: Arc<Mutex<WireHistory>>,
     cache_lineage: Option<(String, String)>,
 }
@@ -365,6 +366,7 @@ impl ModelProvider for RecordingProvider {
             last_session_request: None,
             session_requests: Vec::new(),
             rewound: false,
+            pruned: false,
             wire_history: self.wire_history.clone(),
             cache_lineage,
         }))
@@ -410,6 +412,7 @@ impl ProviderSession for RecordingSession {
             }
         }
         let rewound = std::mem::take(&mut self.rewound);
+        let pruned = std::mem::take(&mut self.pruned);
         if rewound {
             let p_errs =
                 crate::wire::validate_prefix_after_rewind(&self.session_requests, &request);
@@ -420,6 +423,27 @@ impl ProviderSession for RecordingSession {
                     .unwrap_or_else(|e| e.into_inner());
                 for err in p_errs {
                     guard.push(format!("req[{req_index}]: {err}"));
+                }
+            }
+        } else if pruned {
+            if let Some(prev) = &self.last_session_request {
+                if borril_providers::http_common::render_layer1_system(prev)
+                    != borril_providers::http_common::render_layer1_system(&request)
+                {
+                    self.prefix_violations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(format!(
+                            "req[{req_index}]: layer1 system prompt changed across Stage 1 prune"
+                        ));
+                }
+                if prev.layer1_direct_tools != request.layer1_direct_tools {
+                    self.prefix_violations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(format!(
+                            "req[{req_index}]: tools changed across Stage 1 prune"
+                        ));
                 }
             }
         } else if let Some(prev) = &self.last_session_request {
@@ -434,7 +458,7 @@ impl ProviderSession for RecordingSession {
                 }
             }
         }
-        if rewound {
+        if rewound || pruned {
             if let Some(lineage) = &self.cache_lineage {
                 self.wire_history
                     .lock()
@@ -469,6 +493,8 @@ impl ProviderSession for RecordingSession {
     async fn reset_continuation(&mut self, reason: &str) {
         if reason == HEAD_MOVED_RESET {
             self.rewound = true;
+        } else if reason == CONTEXT_PRUNED_RESET {
+            self.pruned = true;
         }
         self.inner.reset_continuation(reason).await;
     }

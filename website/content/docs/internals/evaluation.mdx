@@ -49,7 +49,7 @@ The result is a `CaseReport` listing each check and why it failed. An `EvalCaseS
 
 - `validate_wire_request` checks one projected request is well formed for the providers.
 - `validate_prefix_stability` checks a sequence of requests each extend the one before, except across a compaction.
-- `render_for_prefix_check` renders a request through every provider adapter, with cache markers removed, and `validate_wire_prefix` checks that each adapter's body repeats an earlier body byte for byte with only new messages appended. Across a compaction, the tool definitions must stay identical.
+- `render_for_prefix_check` renders a request through every provider adapter, with cache markers removed, and `validate_wire_prefix` checks that each adapter's body repeats an earlier body byte for byte with only new messages appended. Across a Stage 2 compaction, the tool definitions must stay identical; across a Stage 1 mechanical prune (`CONTEXT_PRUNED_RESET`), both the Layer 1 system prompt and tool definitions must stay identical and later requests must extend the post-prune prefix.
 - `validate_prefix_after_rewind` checks the first request after an undo, redo or edit: the kept messages must be an unchanged leading part of the last request, and the request must extend one sent earlier, so the provider can serve it from the cache written at that boundary.
 
 A change that rewrote earlier context, even a timestamp in the system prompt, fails these checks before it costs anyone a cache miss.
@@ -66,7 +66,7 @@ A change that rewrote earlier context, even a timestamp in the system prompt, fa
 - refusals that never commit as completed, and failover to the fallback model on a filtered reply and after exhausted retries;
 - an unreviewed profile write refused, and a mutating tool asking, after the agent read a page;
 - truncated tool calls quarantined, and guardrails halting failure spirals and replay cycles;
-- threshold compaction advancing the checkpoint, and overflow compaction recovering;
+- threshold compaction advancing the checkpoint, overflow compaction recovering, Stage 1 mechanical compaction pruning observations with zero LLM summary calls and verbatim `read_artifact` recovery, and Stage 2 structured compaction retaining `## Recoverable Bookmarks` and facts;
 - hooks, provider overrides, and the compaction hooks;
 - automatic recall in history;
 - a poison message dead-lettered after repeated crashes;

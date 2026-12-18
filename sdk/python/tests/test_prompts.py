@@ -89,7 +89,7 @@ class TestPromptLayersOverStdio(unittest.IsolatedAsyncioTestCase):
             surface="a chat app",
         )
         self.assertTrue(system.startswith("You are an AI agent working for the user"))
-        self.assertIn("Keep going until the request is resolved.", system)
+        self.assertIn("Carry the request through to resolution.", system)
         self.assertIn("Your purpose: Coach the user through a half marathon.", system)
         self.assertLess(
             system.index("Your purpose:"), system.index("Plan the week's runs.")

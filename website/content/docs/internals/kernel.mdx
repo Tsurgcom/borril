@@ -45,8 +45,9 @@ A running turn is always in exactly one `TurnPhase`:
 
 | Phase | Waiting for |
 | --- | --- |
-| `Preparing` | Nothing: the kernel decides whether to compact or call the model. |
-| `Compacting` | A summary of older history. |
+| `Preparing` | Nothing: the kernel decides whether to prune, compact or call the model. |
+| `Pruning` | Stage 1 mechanical pruning to bookmark older or superseded tool results into `ContextEdit` stubs. |
+| `Compacting` | Stage 2 structured summary of older history. |
 | `CallingModel` | The model stream. Tracks whether output has started. |
 | `BackoffWait` | A retry timer after a transient model error. |
 | `PersistingToolCalls` | The store to acknowledge that the calls are recorded. |
@@ -62,7 +63,7 @@ Events that don't match the current phase, such as a `ModelCompleted` for an old
 
 <Flow>
 
-1. **Prepare** `MailboxPop` starts `Preparing`. Above the context threshold, `Compacting` runs first.
+1. **Prepare** `MailboxPop` starts `Preparing`. Above the context threshold, Stage 1 `Pruning` runs first when it can reclaim enough headroom, escalating to Stage 2 `Compacting` otherwise.
 2. **Call the model** `CallingModel` retries transient errors through `BackoffWait`.
    - Text only passes through the optional `CheckingPortGate`, then `CommittingTurn` and `TurnCommitted`.
    - Tool requests move to `PersistingToolCalls`.
@@ -86,7 +87,7 @@ A step is one pass from `CallingModel` back to `Preparing`. The turn ends when t
 | Model | `ModelOutputStarted`, `ModelPartialText`, `ModelCompleted`, `ModelFailed`, `ModelCallUnaffordable`, `BackoffElapsed` |
 | Tools | `ToolCallsReviewed`, `ToolCallFinished`, `TimeBudgetElapsed`, `PortGateResult` |
 | Judge | `JudgeVerdictReady`, `JudgeRecovery` |
-| Compaction | `CompactionCompleted`, `CompactionFailed`, `BackgroundCompactionFinished`, `IdleCompactionDue`, `CompactRequested` |
+| Compaction | `ContextPruned`, `ContextPruningFailed`, `CompactionCompleted`, `CompactionFailed`, `BackgroundCompactionFinished`, `IdleCompactionDue`, `CompactRequested` |
 | Lifecycle | `IdleTimerFired` |
 | Head moves | `UndoRequested`, `RedoRequested`, `EditRequested` |
 
@@ -97,7 +98,7 @@ A step is one pass from `CallingModel` back to `Preparing`. The turn ends when t
 | Family | Effects |
 | --- | --- |
 | Fenced writes | `PersistFrameAppend`, `PersistToolCalls`, `PersistSuspension`, `ClearSuspension`, `CommitTurn`, `PersistCheckpoint`, `PersistHeadMove`, `ArmIdleCompaction` |
-| Model | `CallModel`, `CancelModelStream`, `ScheduleBackoff`, `CompactContext`, `CancelBackgroundCompaction`, `JudgeToolCall` |
+| Model | `CallModel`, `CancelModelStream`, `ScheduleBackoff`, `PruneContext`, `CompactContext`, `CancelBackgroundCompaction`, `JudgeToolCall` |
 | Tools | `ReviewToolCalls`, `ExecuteToolBatch`, `CancelToolBatch`, `RunPortGate` |
 | Output | `EmitHostEvent`, `SendBusMessage`, `HeadMoveRefused` |
 | Lifecycle | `SuspendAndEvict`, `EvictToHibernation`, `AbortOnFenceLost` |
@@ -120,7 +121,7 @@ For each surviving call the kernel calls `decide` (`borril-kernel/src/permission
 
 ### Model errors and retries
 
-`ModelFailed` carries a classified `ModelError`. The kernel retries rate limits, overload and network errors up to `max_model_retries` (default 3) with exponential backoff (first waits of 2 s, 4 s and 1 s respectively, doubling each time, capped at 120 s), honouring a provider's `retry-after` when given. When retries run out, or the model refuses or is content-filtered, it fails over to the fallback model if the agent has one. A context overflow triggers one compaction and a retry. Authentication and invalid-request errors fail the turn.
+`ModelFailed` carries a classified `ModelError`. The kernel retries rate limits, overload and network errors up to `max_model_retries` (default 3) with exponential backoff (first waits of 2 s, 4 s and 1 s respectively, doubling each time, capped at 120 s), honouring a provider's `retry-after` when given. When retries run out, or the model refuses or is content-filtered, it fails over to the fallback model if the agent has one. A context overflow first attempts Stage 1 mechanical pruning once and retries; if the retry still overflows (or pruning cannot reclaim enough headroom), it escalates to Stage 2 compaction once and retries. Authentication and invalid-request errors fail the turn.
 
 ### Steering
 
@@ -156,6 +157,8 @@ The kernel's tests in `borril-kernel/tests/it/` pin the rules that recovery and 
 | 12 | Projection is typed and append-only. |
 | 13 | A compaction cut never separates a tool call from its result. |
 | 14 | A turn fails over to the fallback model once retries are exhausted, or when the reply is filtered with no tool calls. Authentication and invalid-request errors fail the turn instead. |
+| 20 | Stage 1 mechanical pruning prioritizes superseded reads, skips `load_skill` and the recent verbatim tail, and proceeds to `CallModel` with zero LLM summary calls. |
+| 21 | Stage 1 pruning failure or a second `ContextOverflow` after Stage 1 pruning escalates cleanly to Stage 2 `CompactContext`. |
 
 `fuzz_invariants.rs` drives `step` with random event sequences from a seeded generator and checks, after every step, that each projected request stays well formed for the provider wire formats. Other files cover permission modes (`permission_modes.rs`) and undo and redo (`undo_redo.rs`).
 

@@ -19,7 +19,9 @@ pub mod commands;
 pub mod extensions;
 pub mod hooks;
 
+use borril_kernel::BudgetPolicy;
 use borril_plugins::{Checkpoints, CodingPlugin, OsSandbox};
+use borril_runtime::builtins::READ_ARTIFACT_TOOL;
 use borril_runtime::search::WEB_SEARCH_TOOL;
 use borril_runtime::{
     ASK_USER_TOOL, AgentDef, PROPOSE_PLAN_TOOL, PermissionMode, PermissionRule, ReasoningEffort,
@@ -359,7 +361,18 @@ pub fn definition(config: &AgentConfig, model: &str, extra_plugins: &[String]) -
         .surface("a terminal on the user's computer")
         .plugin("coding")
         .plugin("web")
-        .tools([ASK_USER_TOOL, PROPOSE_PLAN_TOOL, WEB_SEARCH_TOOL])
+        .tools([
+            ASK_USER_TOOL,
+            PROPOSE_PLAN_TOOL,
+            READ_ARTIFACT_TOOL,
+            WEB_SEARCH_TOOL,
+        ])
+        .budget_policy(BudgetPolicy {
+            max_context_tokens: 200_000,
+            compact_reserve_tokens: 24_000,
+            compact_keep_recent_tokens: 28_000,
+            ..BudgetPolicy::default()
+        })
         .switchable_to_every_model();
     if let Some(effort) = config.effort {
         agent = agent.reasoning_effort(effort);

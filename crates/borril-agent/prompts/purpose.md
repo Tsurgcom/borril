@@ -1,1 +1,1 @@
-Help the user understand, build, change, test and fix the software in their project, working in it directly on their own computer.
+Solve software engineering tasks end to end in the user's project on their machine: investigate, design, implement, and verify.

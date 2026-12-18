@@ -63,3 +63,13 @@ HTTP servers use the streamable HTTP transport. The client speaks both the state
 **Why.** MCP servers are other people's code returning other people's data, so their output is marked untrusted like a web page unless the developer vouches for a server, and their calls are mutating and ask by default, like any tool that may change things elsewhere. Listing tools one by one keeps a server that adds a tool from giving the agent something nobody reviewed. Failing startup for a required server makes a misconfigured agent visible at once instead of an agent quietly missing its tools. Supporting both protocol revisions matters because servers in the wild run both and will for a while.
 
 **Code.** [crates/borril-runtime/src/mcp/mod.rs](../../crates/borril-runtime/src/mcp/mod.rs), [crates/borril-runtime/src/config_file.rs](../../crates/borril-runtime/src/config_file.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs)
+
+## Wire projection renders multiline tool results as plain text
+
+**Decision.** Tool results remain structured JSON in the durable frame log and in `ProjectedBlock::ToolResult`, but provider wire projection (`format_value_text`) renders known multiline tool payloads—such as file reads (with leading line-number padding stripped), command output, search result lists, compacted observation stubs, and structured content fields—with real newlines and compact metadata headers instead of escaped single-line JSON. When a result is wrapped in `<untrusted_data>`, the rendered body is re-passed through tag neutralization before re-wrapping.
+
+**Why.** Escaping newlines, tabs, and quotes inside single-line JSON bloats file and command outputs by roughly 15–35% in tokens and degrades exact-string editing because models must mentally unescape every line. Rendering at wire projection keeps stored history structured for inspection, redaction, and tests while giving every provider adapter cleaner, cheaper, deterministic text.
+
+**Consequences.** All three wire adapters share the same deterministic rendering without changing the stored schema or untrusted-data boundary, and `read` / `bash` / `grep` / `edit` workflows spend fewer context tokens per step.
+
+**Code.** [crates/borril-providers/src/http_common.rs](../../crates/borril-providers/src/http_common.rs), [crates/borril-plugins/src/coding/files.rs](../../crates/borril-plugins/src/coding/files.rs), [crates/borril-plugins/src/output.rs](../../crates/borril-plugins/src/output.rs)

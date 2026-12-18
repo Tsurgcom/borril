@@ -3249,20 +3249,24 @@ async fn ci_full_regression_suite_100_percent_gate() {
     suite.push(run_case_32_pos_background_compaction_reuses_the_cache().await);
     suite.push(run_case_33_pos_idle_compaction_reuses_the_cache_after_hibernation().await);
     suite.push(run_case_34_pos_turn_persists_after_tool_results_and_errors().await);
+    suite.push(run_case_35_pos_stage1_mechanical_compaction_zero_llm_and_verbatim_recovery().await);
+    suite.push(run_case_36_pos_stage2_structured_compaction_retains_bookmarks_and_facts().await);
 
-    assert_eq!(suite.total_count(), 34);
-    assert_eq!(suite.passed_count(), 34);
+    assert_eq!(suite.total_count(), 36);
+    assert_eq!(suite.passed_count(), 36);
     assert_eq!(suite.failed_count(), 0);
     assert_eq!(suite.exit_code(), 0);
 
     let md = suite.to_markdown_table();
-    assert!(md.contains("34/34 passed (100.0%)"));
+    assert!(md.contains("36/36 passed (100.0%)"));
     assert!(md.contains("pos_basic_completion"));
     assert!(md.contains("pos_turn_aborted_fragment_projected"));
+    assert!(md.contains("pos_stage1_mechanical_compaction_zero_llm_and_verbatim_recovery"));
+    assert!(md.contains("pos_stage2_structured_compaction_retains_bookmarks_and_facts"));
 
     let json_report = suite.to_json().unwrap();
-    assert_eq!(json_report["total"], 34);
-    assert_eq!(json_report["passed"], 34);
+    assert_eq!(json_report["total"], 36);
+    assert_eq!(json_report["passed"], 36);
     assert_eq!(json_report["failed"], 0);
     assert_eq!(json_report["exit_code"], 0);
 }
@@ -3934,7 +3938,7 @@ async fn run_case_34_pos_turn_persists_after_tool_results_and_errors() -> CaseRe
         system.starts_with(base),
         "the system prompt starts with the base rules"
     );
-    assert!(system.contains("Keep going until the request is resolved."));
+    assert!(system.contains("Carry the request through to resolution."));
     assert!(system.contains(&format!("Your purpose: {COACH_PURPOSE}")));
     for req in &requests[1..] {
         assert_eq!(
@@ -3993,6 +3997,350 @@ async fn run_case_34_pos_turn_persists_after_tool_results_and_errors() -> CaseRe
 #[tokio::test]
 async fn eval_34_pos_turn_persists_after_tool_results_and_errors() {
     assert_case_passed(run_case_34_pos_turn_persists_after_tool_results_and_errors().await);
+}
+
+async fn run_case_35_pos_stage1_mechanical_compaction_zero_llm_and_verbatim_recovery() -> CaseReport
+{
+    let started = Instant::now();
+    let expects = EvalExpects {
+        outcome_kind: Some("completed".into()),
+        response_contains: vec!["VERBATIM_FACT_SIGMA_4091".into()],
+        tools_used: vec!["read_log".into(), "read_artifact".into()],
+        ..Default::default()
+    };
+
+    let tool_log = RecordingToolLog::new();
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let primary = Arc::new(RecordingProvider::from_turns(
+        "primary",
+        vec![
+            borril_providers::ScriptedTurn::Immediate(RecordingProvider::tool_call_turn(vec![(
+                "call_1".into(),
+                "read_log".into(),
+                json!({"path": "logs/a.log", "needle": "VERBATIM_FACT_SIGMA_4091"}),
+            )])),
+            borril_providers::ScriptedTurn::Immediate(RecordingProvider::tool_call_turn(vec![(
+                "call_2".into(),
+                "read_log".into(),
+                json!({"path": "logs/b.log"}),
+            )])),
+            borril_providers::ScriptedTurn::Immediate(RecordingProvider::tool_call_turn(vec![(
+                "call_3".into(),
+                "read_log".into(),
+                json!({"path": "logs/c.log"}),
+            )])),
+            borril_providers::ScriptedTurn::Dynamic(Arc::new(|req| {
+                let art_id = req
+                    .layer3_messages
+                    .iter()
+                    .flat_map(|m| &m.blocks)
+                    .find_map(|b| match b {
+                        ProjectedBlock::ToolResult {
+                            call_id, content, ..
+                        } if call_id == "call_1" => content
+                            .get("artifact_id")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        _ => None,
+                    })
+                    .expect("Stage 1 must prune call_1 to a bookmarked artifact stub");
+                RecordingProvider::tool_call_turn(vec![(
+                    "call_recover".into(),
+                    "read_artifact".into(),
+                    json!({
+                        "artifact_id": art_id,
+                        "query": "VERBATIM_FACT_SIGMA_4091",
+                        "context_lines": 0,
+                    }),
+                )])
+            })),
+            borril_providers::ScriptedTurn::Dynamic(Arc::new(|req| {
+                let recovered = req
+                    .layer3_messages
+                    .iter()
+                    .flat_map(|m| &m.blocks)
+                    .find_map(|b| match b {
+                        ProjectedBlock::ToolResult {
+                            call_id, content, ..
+                        } if call_id == "call_recover" => content
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        _ => None,
+                    })
+                    .expect("read_artifact must return verbatim matching line");
+                RecordingProvider::text_turn(format!("Recovered: {}", recovered.trim()))
+            })),
+        ],
+    ));
+
+    let rt = BorrilRuntime::new(store.clone(), OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_tool(
+        "read_log",
+        Arc::new(RecordingTool::from_fn(
+            "read_log",
+            tool_log.clone(),
+            |_ctx, args, _approved| {
+                let path = args["path"].as_str().unwrap_or("logs/x.log");
+                let needle = args["needle"].as_str();
+                let mut lines = Vec::new();
+                for i in 1..=260 {
+                    if i == 128
+                        && let Some(n) = needle
+                    {
+                        lines.push(format!("{i:6}\tEVENT={n}"));
+                    } else {
+                        lines.push(format!(
+                            "{i:6}\t{path} filler=0123456789abcdefghijklmnopqrstuvwxyz0123456789"
+                        ));
+                    }
+                }
+                ToolExecutionOutcome::Ok {
+                    content: json!({
+                        "path": path,
+                        "first_line": 1,
+                        "last_line": 260,
+                        "total_lines": 260,
+                        "content": lines.join("\n"),
+                    }),
+                    raw_byte_len: 18_000,
+                    profile_patch: None,
+                    trust: TrustLevel::Trusted,
+                    details: None,
+                }
+            },
+        )),
+    )
+    .await;
+
+    let mut tpl = base_template("primary");
+    tpl.tools.push(ToolSpec {
+        name: "read_log".into(),
+        description: "Read a numbered log file.".into(),
+        params_schema: json!({"type": "object"}),
+        concurrency: ConcurrencyClass::ReadOnlyParallel,
+        trust: TrustLevel::Trusted,
+        deferred: false,
+    });
+    tpl.tools.push(BorrilReadArtifactHandler::tool_spec());
+    tpl.budget_policy = BudgetPolicy {
+        max_context_tokens: 12_000,
+        compact_reserve_tokens: 1_500,
+        compact_keep_recent_tokens: 900,
+        max_steps_per_turn: borril_kernel::Limit::At(10),
+        ..BudgetPolicy::default()
+    };
+    rt.register_template(tpl).await.unwrap();
+
+    let id = InstanceId::new("tutor", "eval-35-stage1");
+    let (_, mut rx) = rt
+        .dispatch(&id, "ask", json!({"q": "audit logs"}), None, None)
+        .await
+        .unwrap();
+    let cap = collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+    let record = build_run_record(&rt, &id, &cap, &primary, None, Some(&tool_log))
+        .await
+        .unwrap();
+
+    let reqs = primary.seen_requests();
+    assert_eq!(reqs.len(), 5, "expected zero LLM compaction summary calls");
+    assert!(
+        !reqs.iter().any(|r| {
+            request_texts(r)
+                .iter()
+                .any(|t| t.starts_with("Context checkpoint:"))
+        }),
+        "Stage 1 must not invoke LLM summarization"
+    );
+    let pre_prune_bytes = serde_json::to_string(&reqs[2].layer3_messages)
+        .unwrap()
+        .len();
+    let post_prune_bytes = serde_json::to_string(&reqs[3].layer3_messages)
+        .unwrap()
+        .len();
+    assert!(
+        post_prune_bytes < pre_prune_bytes,
+        "Stage 1 prune must strictly shrink layer3 payload ({post_prune_bytes} vs {pre_prune_bytes})"
+    );
+    rt.shutdown().await;
+
+    grade_case(
+        "pos_stage1_mechanical_compaction_zero_llm_and_verbatim_recovery",
+        "Stage 1 mechanical compaction prunes older observations with zero LLM summary calls and recovers verbatim facts via read_artifact",
+        &expects,
+        record,
+        started,
+    )
+}
+
+#[tokio::test]
+async fn eval_35_pos_stage1_mechanical_compaction_zero_llm_and_verbatim_recovery() {
+    assert_case_passed(
+        run_case_35_pos_stage1_mechanical_compaction_zero_llm_and_verbatim_recovery().await,
+    );
+}
+
+async fn run_case_36_pos_stage2_structured_compaction_retains_bookmarks_and_facts() -> CaseReport {
+    let started = Instant::now();
+    let expects = EvalExpects {
+        outcome_kind: Some("completed".into()),
+        response_contains: vec!["STAGE2_EXACT_PORT_8443".into()],
+        tools_used: vec!["inspect_service".into(), "read_artifact".into()],
+        ..Default::default()
+    };
+
+    let tool_log = RecordingToolLog::new();
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let primary = Arc::new(RecordingProvider::from_turns(
+        "primary",
+        vec![
+            borril_providers::ScriptedTurn::Immediate(RecordingProvider::tool_call_turn(vec![(
+                "svc_1".into(),
+                "inspect_service".into(),
+                json!({"service": "gateway"}),
+            )])),
+            borril_providers::ScriptedTurn::Immediate(RecordingProvider::text_turn(
+                "Checked gateway configuration.",
+            )),
+            borril_providers::ScriptedTurn::Immediate(RecordingProvider::text_turn(
+                "Acknowledged follow-up.",
+            )),
+            borril_providers::ScriptedTurn::Dynamic(Arc::new(|req| {
+                let texts = request_texts(req).join("\n");
+                assert!(texts.contains("## Goal & Constraints"), "{texts}");
+                assert!(texts.contains("## Recoverable Bookmarks"), "{texts}");
+                assert!(texts.contains("art_bk_"), "{texts}");
+                RecordingProvider::text_turn(
+                    "## Goal & Constraints\nVerify gateway port.\n\n## Files & State\nInspected gateway config.",
+                )
+            })),
+            borril_providers::ScriptedTurn::Dynamic(Arc::new(|req| {
+                let summary = req.compaction_summary.as_deref().unwrap_or("");
+                assert!(
+                    summary.contains("## Recoverable Bookmarks"),
+                    "runtime must preserve Recoverable Bookmarks even when summarizer omits it: {summary}"
+                );
+                let art_id = summary
+                    .split('`')
+                    .find(|tok| tok.starts_with("art_bk_"))
+                    .expect("bookmark artifact_id in summary")
+                    .to_string();
+                RecordingProvider::tool_call_turn(vec![(
+                    "svc_recover".into(),
+                    "read_artifact".into(),
+                    json!({
+                        "artifact_id": art_id,
+                        "query": "STAGE2_EXACT_PORT_8443",
+                        "context_lines": 0,
+                    }),
+                )])
+            })),
+            borril_providers::ScriptedTurn::Dynamic(Arc::new(|req| {
+                let content = req
+                    .layer3_messages
+                    .iter()
+                    .flat_map(|m| &m.blocks)
+                    .find_map(|b| match b {
+                        ProjectedBlock::ToolResult {
+                            call_id, content, ..
+                        } if call_id == "svc_recover" => content
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
+                        _ => None,
+                    })
+                    .expect("recovered bookmark line");
+                RecordingProvider::text_turn(format!("Confirmed: {}", content.trim()))
+            })),
+        ],
+    ));
+
+    let rt = BorrilRuntime::new(store.clone(), OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_tool(
+        "inspect_service",
+        Arc::new(RecordingTool::from_fn(
+            "inspect_service",
+            tool_log.clone(),
+            |_ctx, _args, _approved| {
+                let mut lines = Vec::new();
+                for i in 1..=200 {
+                    if i == 95 {
+                        lines.push("listen_port = STAGE2_EXACT_PORT_8443".to_string());
+                    } else {
+                        lines.push(format!(
+                            "config_line_{i:03} = value_{i:03}_padding_abcdef012345"
+                        ));
+                    }
+                }
+                ToolExecutionOutcome::Ok {
+                    content: json!({
+                        "service": "gateway",
+                        "content": lines.join("\n"),
+                    }),
+                    raw_byte_len: 10_000,
+                    profile_patch: None,
+                    trust: TrustLevel::Trusted,
+                    details: None,
+                }
+            },
+        )),
+    )
+    .await;
+
+    let mut tpl = base_template("primary");
+    tpl.tools.push(ToolSpec {
+        name: "inspect_service".into(),
+        description: "Inspect service config.".into(),
+        params_schema: json!({"type": "object"}),
+        concurrency: ConcurrencyClass::ReadOnlyParallel,
+        trust: TrustLevel::Trusted,
+        deferred: false,
+    });
+    tpl.tools.push(BorrilReadArtifactHandler::tool_spec());
+    tpl.budget_policy = BudgetPolicy {
+        max_context_tokens: 100_000,
+        compact_keep_recent_tokens: 30,
+        ..BudgetPolicy::default()
+    };
+    rt.register_template(tpl).await.unwrap();
+
+    let id = InstanceId::new("tutor", "eval-36-stage2");
+    for msg in ["inspect gateway", "note it"] {
+        let (_, mut rx) = rt
+            .dispatch(&id, "ask", json!({"q": msg}), None, None)
+            .await
+            .unwrap();
+        collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+    }
+    let report = rt.compact(&id, None).await.unwrap();
+    assert_eq!(report.status, CompactionStatus::Compacted);
+
+    let (_, mut rx3) = rt
+        .dispatch(&id, "ask", json!({"q": "what exact port?"}), None, None)
+        .await
+        .unwrap();
+    let cap = collect_turn_events(&mut rx3, TEST_TIMEOUT).await.unwrap();
+    let record = build_run_record(&rt, &id, &cap, &primary, None, Some(&tool_log))
+        .await
+        .unwrap();
+    rt.shutdown().await;
+
+    grade_case(
+        "pos_stage2_structured_compaction_retains_bookmarks_and_facts",
+        "Stage 2 structured compaction persists bookmarks, guarantees the Recoverable Bookmarks section, and enables verbatim read_artifact recovery",
+        &expects,
+        record,
+        started,
+    )
+}
+
+#[tokio::test]
+async fn eval_36_pos_stage2_structured_compaction_retains_bookmarks_and_facts() {
+    assert_case_passed(
+        run_case_36_pos_stage2_structured_compaction_retains_bookmarks_and_facts().await,
+    );
 }
 
 fn request_texts(req: &ProjectedRequest) -> Vec<String> {

@@ -1424,7 +1424,7 @@ fn invariant_12_typed_projected_blocks_fragments_turn_aborted_and_append_only() 
     assert_eq!(
         proj.layer3_messages[5].blocks,
         vec![ProjectedBlock::Text {
-            text: "<system_notice>\nThe message below arrived while you were working. Fold it into the task you are on rather than starting over, unless it asks you to stop or to do something else.\n</system_notice>\n\nKeep it brief".into()
+            text: "<system_notice>\nThe message below arrived from the user while you were working. Incorporate it into your active task immediately—adjusting your plan or stopping if requested—without discarding valid progress unless the message supersedes it.\n</system_notice>\n\nKeep it brief".into()
         }]
     );
     assert!(matches!(
@@ -6601,5 +6601,426 @@ fn dialog_validation_caps_what_the_model_writes() {
         no_text
             .check_answers(&[DialogAnswer::choose("db", ["sqlite"]).with_text("x")])
             .is_err()
+    );
+}
+
+#[test]
+fn invariant_20_stage1_mechanical_pruning_avoids_llm_summary_and_preserves_recent_tail() {
+    let mut tpl = (*sample_template()).clone();
+    tpl.tools.push(ToolSpec {
+        name: "read".into(),
+        description: "Read a file".into(),
+        params_schema: json!({"type": "object"}),
+        concurrency: ConcurrencyClass::ReadOnlyParallel,
+        trust: TrustLevel::Trusted,
+        deferred: false,
+    });
+    tpl.budget_policy = BudgetPolicy {
+        max_context_tokens: 8_000,
+        compact_reserve_tokens: 1_500,
+        compact_keep_recent_tokens: 800,
+        max_steps_per_turn: Limit::At(20),
+        ..BudgetPolicy::default()
+    };
+    let mut state = InstanceState::new(
+        InstanceId::new("subject_tutor", "stage1"),
+        Arc::new(tpl),
+        1,
+        Arc::new(ExecutionTreeBudget::new(8)),
+        false,
+    );
+
+    let big_body = "x".repeat(12_000);
+    state.frame.push(
+        "t0",
+        FrameEntryKind::UserInput {
+            port_id: "ask".into(),
+            payload: json!("inspect"),
+            attachments: vec![],
+        },
+        EntryMetadata::default(),
+    );
+    state.frame.push(
+        "t0",
+        FrameEntryKind::AssistantToolCalls {
+            text: None,
+            reasoning_blocks: vec![],
+            calls: vec![
+                PendingToolCall::new("c_skill", "load_skill", json!({"id": "exam_technique"})),
+                PendingToolCall::new(
+                    "c_read_old",
+                    "read",
+                    json!({"path": "src/lib.rs", "offset": 1, "limit": 200}),
+                ),
+                PendingToolCall::new(
+                    "c_read_other",
+                    "read",
+                    json!({"path": "src/other.rs", "offset": 1, "limit": 200}),
+                ),
+            ],
+        },
+        EntryMetadata::default(),
+    );
+    let skill_seq = state
+        .frame
+        .push(
+            "t0",
+            FrameEntryKind::ToolResult(ToolCallResult::new(
+                "c_skill",
+                "load_skill",
+                json!({"content": big_body}),
+                false,
+                TrustLevel::Trusted,
+                None,
+            )),
+            EntryMetadata::default(),
+        )
+        .seq;
+    let old_read_seq = state
+        .frame
+        .push(
+            "t0",
+            FrameEntryKind::ToolResult(ToolCallResult::new(
+                "c_read_old",
+                "read",
+                json!({"path": "src/lib.rs", "content": big_body}),
+                false,
+                TrustLevel::Trusted,
+                None,
+            )),
+            EntryMetadata::default(),
+        )
+        .seq;
+    let other_read_seq = state
+        .frame
+        .push(
+            "t0",
+            FrameEntryKind::ToolResult(ToolCallResult::new(
+                "c_read_other",
+                "read",
+                json!({"path": "src/other.rs", "content": big_body}),
+                false,
+                TrustLevel::Trusted,
+                None,
+            )),
+            EntryMetadata::default(),
+        )
+        .seq;
+    state.frame.push(
+        "t0",
+        FrameEntryKind::AssistantToolCalls {
+            text: None,
+            reasoning_blocks: vec![],
+            calls: vec![PendingToolCall::new(
+                "c_read_new",
+                "read",
+                json!({"path": "src/lib.rs", "offset": 1, "limit": 200}),
+            )],
+        },
+        EntryMetadata::default(),
+    );
+    let recent_read_seq = state
+        .frame
+        .push(
+            "t0",
+            FrameEntryKind::ToolResult(ToolCallResult::new(
+                "c_read_new",
+                "read",
+                json!({"path": "src/lib.rs", "content": "latest body"}),
+                false,
+                TrustLevel::Trusted,
+                None,
+            )),
+            EntryMetadata::default(),
+        )
+        .seq;
+    state.frame.push(
+        "t0",
+        FrameEntryKind::AssistantText {
+            text: "r".repeat(3_600),
+            reasoning_blocks: vec![],
+        },
+        EntryMetadata::default(),
+    );
+
+    let env = Envelope {
+        turn_id: "t1".into(),
+        port_id: "ask".into(),
+        sender: SenderRef::Host,
+        payload: json!("continue"),
+        attachments: vec![],
+        host_truth: None,
+        timestamp_ms: 100,
+        preamble: vec![],
+        provenance: Default::default(),
+    };
+    let effects = step(&mut state, pop(env));
+    let candidates = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::PruneContext { candidates, .. } => Some(candidates.clone()),
+            _ => None,
+        })
+        .expect("Stage 1 PruneContext should run instead of Stage 2 CompactContext");
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::CompactContext { .. })),
+        "Stage 2 CompactContext must not run when Stage 1 pruning suffices"
+    );
+    assert!(
+        !candidates.iter().any(|c| c.seq == skill_seq),
+        "load_skill results must never be pruned"
+    );
+    assert!(
+        !candidates.iter().any(|c| c.seq == recent_read_seq),
+        "recent tail entries must never be pruned"
+    );
+    assert_eq!(
+        candidates[0].seq, old_read_seq,
+        "superseded read should be prioritized first"
+    );
+    assert_eq!(candidates[0].reason, PruneReason::Superseded);
+    assert!(candidates.iter().any(|c| c.seq == other_read_seq));
+
+    let thinking_floor_seq = candidates.iter().map(|c| c.seq).max().unwrap_or(0);
+    let edits: Vec<ContextEditReplacement> = candidates
+        .iter()
+        .map(|c| ContextEditReplacement {
+            target_seq: c.seq,
+            replacement: json!({
+                "compacted_observation": true,
+                "tool": c.tool_name,
+                "artifact_id": format!("art-{}", c.seq),
+            }),
+        })
+        .collect();
+    let after = step(
+        &mut state,
+        KernelEvent::ContextPruned {
+            edits,
+            thinking_floor_seq,
+        },
+    );
+    let call_req = after
+        .iter()
+        .find_map(|e| match e {
+            Effect::CallModel { request, .. } => Some(request.clone()),
+            _ => None,
+        })
+        .expect("CallModel should immediately proceed after Stage 1 pruning");
+    let pruned_blocks: Vec<&serde_json::Value> = call_req
+        .layer3_messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match b {
+            ProjectedBlock::ToolResult {
+                call_id, content, ..
+            } if call_id == "c_read_old" => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pruned_blocks.len(), 1);
+    assert_eq!(pruned_blocks[0]["compacted_observation"], true);
+    assert_eq!(
+        pruned_blocks[0]["artifact_id"],
+        format!("art-{old_read_seq}")
+    );
+    let recent_blocks: Vec<&serde_json::Value> = call_req
+        .layer3_messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .filter_map(|b| match b {
+            ProjectedBlock::ToolResult {
+                call_id, content, ..
+            } if call_id == "c_read_new" => Some(content),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(recent_blocks[0]["content"], "latest body");
+}
+
+#[test]
+fn invariant_21_stage1_pruning_failure_and_overflow_escalate_to_stage2_compaction() {
+    let mut tpl = (*sample_template()).clone();
+    tpl.budget_policy = BudgetPolicy {
+        max_context_tokens: 8_000,
+        compact_reserve_tokens: 1_500,
+        compact_keep_recent_tokens: 400,
+        max_steps_per_turn: Limit::At(20),
+        ..BudgetPolicy::default()
+    };
+    let make_state = || {
+        let mut state = InstanceState::new(
+            InstanceId::new("subject_tutor", "stage1-fallback"),
+            Arc::new(tpl.clone()),
+            1,
+            Arc::new(ExecutionTreeBudget::new(8)),
+            false,
+        );
+        let big = "y".repeat(12_000);
+        for i in 0..3u64 {
+            let tid = format!("old-{i}");
+            state.frame.push(
+                tid.clone(),
+                FrameEntryKind::UserInput {
+                    port_id: "ask".into(),
+                    payload: json!(format!("step {i}")),
+                    attachments: vec![],
+                },
+                EntryMetadata::default(),
+            );
+            state.frame.push(
+                tid.clone(),
+                FrameEntryKind::AssistantToolCalls {
+                    text: None,
+                    reasoning_blocks: vec![],
+                    calls: vec![PendingToolCall::new(
+                        format!("c{i}"),
+                        "check_sympy",
+                        json!({}),
+                    )],
+                },
+                EntryMetadata::default(),
+            );
+            state.frame.push(
+                tid.clone(),
+                FrameEntryKind::ToolResult(ToolCallResult::new(
+                    format!("c{i}"),
+                    "check_sympy",
+                    json!({"output": big}),
+                    false,
+                    TrustLevel::Trusted,
+                    None,
+                )),
+                EntryMetadata::default(),
+            );
+            state.frame.push(
+                tid,
+                FrameEntryKind::AssistantText {
+                    text: format!("done {i}"),
+                    reasoning_blocks: vec![],
+                },
+                EntryMetadata::default(),
+            );
+        }
+        state
+    };
+
+    let mut state_fail = make_state();
+    let effs = step(
+        &mut state_fail,
+        pop(Envelope {
+            turn_id: "t_fail".into(),
+            port_id: "ask".into(),
+            sender: SenderRef::Host,
+            payload: json!("go"),
+            attachments: vec![],
+            host_truth: None,
+            timestamp_ms: 200,
+            preamble: vec![],
+            provenance: Default::default(),
+        }),
+    );
+    assert!(
+        effs.iter()
+            .any(|e| matches!(e, Effect::PruneContext { .. }))
+    );
+    let escalated = step(
+        &mut state_fail,
+        KernelEvent::ContextPruningFailed {
+            detail: "store unavailable".into(),
+        },
+    );
+    assert!(
+        escalated
+            .iter()
+            .any(|e| matches!(e, Effect::CompactContext { .. })),
+        "Stage 1 failure must escalate cleanly to Stage 2 CompactContext"
+    );
+
+    let mut state_overflow = make_state();
+    state_overflow.template = Arc::new({
+        let mut big_tpl = tpl.clone();
+        big_tpl.budget_policy.max_context_tokens = 200_000;
+        big_tpl
+    });
+    let effs = step(
+        &mut state_overflow,
+        pop(Envelope {
+            turn_id: "t_ovf".into(),
+            port_id: "ask".into(),
+            sender: SenderRef::Host,
+            payload: json!("go"),
+            attachments: vec![],
+            host_truth: None,
+            timestamp_ms: 300,
+            preamble: vec![],
+            provenance: Default::default(),
+        }),
+    );
+    let req1 = effs
+        .iter()
+        .find_map(|e| match e {
+            Effect::CallModel { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .expect("initial model call");
+    let ovf1 = step(
+        &mut state_overflow,
+        KernelEvent::ModelFailed {
+            request_id: req1,
+            error: ModelError::ContextOverflow {
+                detail: "too many tokens".into(),
+            },
+            now_ms: 310,
+        },
+    );
+    let candidates = ovf1
+        .iter()
+        .find_map(|e| match e {
+            Effect::PruneContext { candidates, .. } => Some(candidates.clone()),
+            _ => None,
+        })
+        .expect("first ContextOverflow should try Stage 1 PruneContext");
+    let thinking_floor_seq = candidates.iter().map(|c| c.seq).max().unwrap_or(0);
+    let pruned = step(
+        &mut state_overflow,
+        KernelEvent::ContextPruned {
+            edits: candidates
+                .iter()
+                .map(|c| ContextEditReplacement {
+                    target_seq: c.seq,
+                    replacement: json!({
+                        "compacted_observation": true,
+                        "tool": c.tool_name,
+                        "artifact_id": format!("art-{}", c.seq),
+                    }),
+                })
+                .collect(),
+            thinking_floor_seq,
+        },
+    );
+    let req2 = pruned
+        .iter()
+        .find_map(|e| match e {
+            Effect::CallModel { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .expect("retry after Stage 1 prune");
+    let ovf2 = step(
+        &mut state_overflow,
+        KernelEvent::ModelFailed {
+            request_id: req2,
+            error: ModelError::ContextOverflow {
+                detail: "still too many tokens".into(),
+            },
+            now_ms: 320,
+        },
+    );
+    assert!(
+        ovf2.iter()
+            .any(|e| matches!(e, Effect::CompactContext { .. })),
+        "second ContextOverflow after Stage 1 prune must escalate to Stage 2 CompactContext"
     );
 }

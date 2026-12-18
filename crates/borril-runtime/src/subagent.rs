@@ -6,10 +6,11 @@ use crate::actor::{
 };
 use crate::compaction::{
     COMPACTION_UNAFFORDABLE, CompactionPipeline, CompactionPipelineError, CompactionReserveOutcome,
-    compaction_custom_span, compaction_failure_span, compaction_success_span,
-    derive_compaction_plan, reserve_compaction_spend, run_after_compact_hook,
-    run_before_compact_hook, run_compaction_pipeline, settle_compaction_cost,
-    transcript_retry_target,
+    bookmark_compaction_entries, bookmark_pruned_candidates, compaction_custom_span,
+    compaction_failure_span, compaction_success_span, derive_compaction_plan,
+    ensure_bookmarks_in_summary, render_bookmark_manifest, reserve_compaction_spend,
+    run_after_compact_hook, run_before_compact_hook, run_compaction_pipeline,
+    settle_compaction_cost, transcript_retry_target,
 };
 use crate::context::ActorContext;
 use crate::hooks::{
@@ -2335,6 +2336,37 @@ impl ChildLoop {
                         tracing::warn!(subagent_id = %self.record.subagent_id, %error, "could not persist a subagent checkpoint");
                     }
                 }
+                Effect::PruneContext {
+                    candidates,
+                    thinking_floor_seq,
+                    ..
+                } => {
+                    let edits = bookmark_pruned_candidates(
+                        self.rt.store.as_ref(),
+                        &self.instance_id,
+                        &candidates,
+                        now_epoch_ms(),
+                    )
+                    .await;
+                    let next_ev = if edits.is_empty() {
+                        KernelEvent::ContextPruningFailed {
+                            detail:
+                                "could not bookmark subagent observations for mechanical compaction"
+                                    .into(),
+                        }
+                    } else {
+                        reset_provider_sessions(
+                            &[&self.provider_session, &self.fallback_session],
+                            borril_providers::CONTEXT_PRUNED_RESET,
+                        )
+                        .await;
+                        KernelEvent::ContextPruned {
+                            edits,
+                            thinking_floor_seq,
+                        }
+                    };
+                    effects.extend(borril_kernel::step(state, next_ev));
+                }
                 Effect::CompactContext {
                     fence,
                     reason,
@@ -2845,6 +2877,14 @@ impl ChildLoop {
                 (summary, false, None, None)
             }
             BeforeCompactDecision::Proceed => {
+                let bookmarks = bookmark_compaction_entries(
+                    self.rt.store.as_ref(),
+                    &self.instance_id,
+                    &entries_to_summarize,
+                    now_epoch_ms(),
+                )
+                .await;
+                let bookmark_manifest = render_bookmark_manifest(&bookmarks);
                 let out = match run_compaction_pipeline(
                     CompactionPipeline {
                         conversation_provider,
@@ -2857,6 +2897,7 @@ impl ChildLoop {
                         entries: &entries_to_summarize,
                         previous_summary: previous_summary.as_deref(),
                         instructions,
+                        bookmark_manifest: bookmark_manifest.as_deref(),
                         per_call_output,
                         cancel: cancel.clone(),
                         reuse_cache: plan.reuse_cache,
@@ -2893,12 +2934,8 @@ impl ChildLoop {
                     held.take(),
                 )
                 .await;
-                (
-                    out.summary.clone(),
-                    out.used_fallback_digest,
-                    Some(cost_usd),
-                    Some(out),
-                )
+                let summary = ensure_bookmarks_in_summary(out.summary.clone(), &bookmarks);
+                (summary, out.used_fallback_digest, Some(cost_usd), Some(out))
             }
         };
         if cancel.is_cancelled() {

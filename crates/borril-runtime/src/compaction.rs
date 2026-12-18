@@ -2,19 +2,22 @@ use crate::actor::EventBus;
 use crate::events::AgentEvent;
 use crate::hooks::{AfterCompactInput, BeforeCompactDecision, BeforeCompactInput, HookHandler};
 use crate::spend_gate::{Gated, HeldSpend, OUTPUT_RESERVATION_CAP, SpendGate};
-use crate::store::{BorrilStore, TraceRecord};
+use crate::store::{ArtifactRecord, BorrilStore, TraceRecord};
 use crate::stream::{FenceScrubber, collect_provider_stream};
 use crate::telemetry::{GenAiSpan, new_span_id, now_unix_nano, trace_id_from_seed};
 use crate::time::now_epoch_ms;
 use borril_kernel::{
-    CompactionReason, CoreProfile, FrameEntry, FrameEntryKind, InstanceId, ModelRef,
-    ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole, StreamMode, TokenUsage,
+    CompactionReason, ContextEditReplacement, CoreProfile, FrameEntry, FrameEntryKind, InstanceId,
+    ModelRef, PRUNE_MIN_BYTES, ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole,
+    PruneCandidate, PruneReason, StreamMode, TokenUsage, TrustLevel,
 };
 use borril_providers::PricingRegistry;
 #[cfg(test)]
 use borril_providers::ProviderEvent;
 use borril_providers::{CacheRetention, ModelProvider, SessionConfig};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -47,11 +50,330 @@ pub struct CompactionReport {
 }
 
 const COMPACTION_SYSTEM_PROMPT: &str = "\
-You are a context compaction summarizer. Condense the prior conversation history into a concise, \
-factual handoff summary that allows the agent to seamlessly continue its work. \
-Preserve: user goals, progress and key decisions, exact identifiers/paths/numbers, tool calls and outcomes, \
-and remaining work / next steps. \
-Do not invent facts. Output plain text only.";
+You are a context compaction engine for a long-horizon AI agent. Write a concise, factual, \
+structured handoff summary so the agent resumes seamlessly with zero lost constraints, zero \
+repeated dead ends, and zero unnecessary file re-reads.\n\
+\n\
+If an existing summary is provided, merge and update every section: keep all still-active goals, \
+constraints, modified files, disproven approaches, and relevant bookmarks while retiring \
+superseded facts.\n\
+\n\
+Use these exact markdown sections (omit a section only if genuinely empty):\n\
+## Goal & Constraints\n\
+## Completed Work & Decisions\n\
+## Files & State\n\
+## Disproven Approaches & Open Issues\n\
+## Recoverable Bookmarks\n\
+## Exact Identifiers & Next Steps\n\
+\n\
+Preserve exact paths, symbols, error messages, `artifact_id` bookmark handles, and user \
+boundaries. Never invent facts. Output plain markdown only.";
+
+const MAX_BOOKMARK_PREVIEW_CHARS: usize = 200;
+const MAX_MANIFEST_BOOKMARKS: usize = 24;
+const MAX_GUARANTEED_FOOTER_BOOKMARKS: usize = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CompactedBookmark {
+    pub artifact_id: String,
+    pub bookmark_key: String,
+    pub seq: u64,
+    pub tool_name: String,
+    pub target: Option<String>,
+    pub is_error: bool,
+    pub original_bytes: usize,
+}
+
+fn sha256_hex(text: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(text.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+fn preview_for_stub(content: &Value) -> String {
+    let text = match content {
+        Value::Object(map) => ["output", "content", "text", "body_md", "message"]
+            .iter()
+            .find_map(|k| map.get(*k).and_then(Value::as_str))
+            .map(str::to_string)
+            .unwrap_or_else(|| content.to_string()),
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let single = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&single, MAX_BOOKMARK_PREVIEW_CHARS)
+}
+
+pub(crate) async fn bookmark_pruned_candidates(
+    store: &dyn BorrilStore,
+    instance_id: &InstanceId,
+    candidates: &[PruneCandidate],
+    now_ms: u64,
+) -> Vec<ContextEditReplacement> {
+    let mut edits = Vec::with_capacity(candidates.len());
+    let canonical = instance_id.canonical();
+    for cand in candidates {
+        let serialized = borril_providers::http_common::format_value_text(&cand.content);
+        let digest = sha256_hex(&serialized);
+        let bookmark_key = format!("obs:{}", cand.seq);
+        let artifact_id = format!("art_bk_{}_{}", cand.seq, &digest[..12]);
+        let stored = store
+            .store_turn_artifact(&ArtifactRecord {
+                artifact_id: artifact_id.clone(),
+                instance_id: canonical.clone(),
+                turn_id: cand.turn_id.clone(),
+                bookmark_key: Some(bookmark_key.clone()),
+                content_type: "text/plain".into(),
+                byte_len: serialized.len(),
+                sha256: digest,
+                content: serialized,
+                created_at_ms: now_ms,
+                trusted: cand.trust == TrustLevel::Trusted,
+            })
+            .await;
+        if !matches!(stored, Ok(true)) {
+            continue;
+        }
+        let reason_str = match cand.reason {
+            PruneReason::Superseded => "superseded",
+            PruneReason::OlderObservation => "older_observation",
+        };
+        let mut stub = json!({
+            "compacted_observation": true,
+            "artifact_id": artifact_id,
+            "bookmark_key": bookmark_key,
+            "tool": cand.tool_name,
+            "status": if cand.is_error { "error" } else { "ok" },
+            "reason": reason_str,
+            "original_bytes": cand.original_bytes,
+            "head_preview": preview_for_stub(&cand.content),
+            "read_hint": format!("read_artifact(artifact_id=\"{artifact_id}\", query=\"...\")"),
+        });
+        if let Some(target) = &cand.target {
+            stub["target"] = json!(target);
+        }
+        edits.push(ContextEditReplacement {
+            target_seq: cand.seq,
+            replacement: stub,
+        });
+    }
+    edits
+}
+
+fn extract_entry_target(tool_name: &str, args: &Value) -> Option<String> {
+    let obj = args.as_object()?;
+    let raw = match tool_name {
+        "read" | "write" | "edit" | "multi_edit" | "list" => {
+            obj.get("path").and_then(Value::as_str)?
+        }
+        "bash" => obj.get("command").and_then(Value::as_str)?,
+        "grep" | "glob" => obj.get("pattern").and_then(Value::as_str)?,
+        "web_fetch" => obj.get("url").and_then(Value::as_str)?,
+        _ => ["path", "url", "command", "query", "pattern"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_str))?,
+    };
+    let single = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if single.is_empty() {
+        None
+    } else {
+        Some(truncate_chars(&single, 100))
+    }
+}
+
+pub(crate) async fn bookmark_compaction_entries(
+    store: &dyn BorrilStore,
+    instance_id: &InstanceId,
+    entries: &[FrameEntry],
+    now_ms: u64,
+) -> Vec<CompactedBookmark> {
+    let mut call_targets: HashMap<&str, String> = HashMap::new();
+    let mut active_edits: HashMap<u64, &Value> = HashMap::new();
+    for entry in entries {
+        match &entry.kind {
+            FrameEntryKind::AssistantToolCalls { calls, .. } => {
+                for call in calls {
+                    if let Some(target) = extract_entry_target(&call.tool_name, &call.args) {
+                        call_targets.insert(call.call_id.as_str(), target);
+                    }
+                }
+            }
+            FrameEntryKind::ContextEdit {
+                target_seq,
+                replacement,
+            } => {
+                if let Some(val) = replacement {
+                    active_edits.insert(*target_seq, val);
+                } else {
+                    active_edits.remove(target_seq);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let canonical = instance_id.canonical();
+    let mut bookmarks = Vec::new();
+    for entry in entries {
+        let FrameEntryKind::ToolResult(res) = &entry.kind else {
+            continue;
+        };
+        if res.tool_name == "load_skill" {
+            continue;
+        }
+        let target = call_targets.get(res.call_id.as_str()).cloned();
+        let effective = active_edits
+            .get(&entry.seq)
+            .copied()
+            .unwrap_or(&res.content);
+
+        if let Some(obj) = effective.as_object()
+            && let Some(existing_id) = obj
+                .get("spilled_to_artifact")
+                .or_else(|| {
+                    (obj.get("compacted_observation").and_then(Value::as_bool) == Some(true))
+                        .then(|| obj.get("artifact_id"))
+                        .flatten()
+                })
+                .and_then(Value::as_str)
+        {
+            let orig = obj
+                .get("original_bytes")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize)
+                .unwrap_or(res.raw_byte_len);
+            let bk_key = obj
+                .get("bookmark_key")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("obs:{}", entry.seq));
+            bookmarks.push(CompactedBookmark {
+                artifact_id: existing_id.to_string(),
+                bookmark_key: bk_key,
+                seq: entry.seq,
+                tool_name: res.tool_name.clone(),
+                target: obj
+                    .get("target")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or(target),
+                is_error: res.is_error,
+                original_bytes: orig,
+            });
+            continue;
+        }
+
+        let serialized = borril_providers::http_common::format_value_text(&res.content);
+        if serialized.len() < PRUNE_MIN_BYTES {
+            continue;
+        }
+        let digest = sha256_hex(&serialized);
+        let bookmark_key = format!("obs:{}", entry.seq);
+        let artifact_id = format!("art_bk_{}_{}", entry.seq, &digest[..12]);
+        let stored = store
+            .store_turn_artifact(&ArtifactRecord {
+                artifact_id: artifact_id.clone(),
+                instance_id: canonical.clone(),
+                turn_id: entry.turn_id.clone(),
+                bookmark_key: Some(bookmark_key.clone()),
+                content_type: "text/plain".into(),
+                byte_len: serialized.len(),
+                sha256: digest,
+                content: serialized.clone(),
+                created_at_ms: now_ms,
+                trusted: res.trust == TrustLevel::Trusted,
+            })
+            .await;
+        if matches!(stored, Ok(true)) {
+            bookmarks.push(CompactedBookmark {
+                artifact_id,
+                bookmark_key,
+                seq: entry.seq,
+                tool_name: res.tool_name.clone(),
+                target,
+                is_error: res.is_error,
+                original_bytes: serialized.len(),
+            });
+        }
+    }
+    bookmarks
+}
+
+fn format_bookmark_line(bk: &CompactedBookmark) -> String {
+    let status = if bk.is_error { "error" } else { "ok" };
+    match &bk.target {
+        Some(target) => format!(
+            "- `{}` ({}, {}, {}, {} bytes)",
+            bk.artifact_id, bk.tool_name, target, status, bk.original_bytes
+        ),
+        None => format!(
+            "- `{}` ({}, {}, {} bytes)",
+            bk.artifact_id, bk.tool_name, status, bk.original_bytes
+        ),
+    }
+}
+
+fn prioritized_bookmarks(bookmarks: &[CompactedBookmark], limit: usize) -> Vec<&CompactedBookmark> {
+    if bookmarks.len() <= limit {
+        return bookmarks.iter().collect();
+    }
+    let mut errors: Vec<&CompactedBookmark> = bookmarks.iter().filter(|b| b.is_error).collect();
+    let mut others: Vec<&CompactedBookmark> = bookmarks.iter().filter(|b| !b.is_error).collect();
+    let mut chosen: Vec<&CompactedBookmark> = Vec::with_capacity(limit);
+    let err_cap = (limit / 2).min(errors.len());
+    let err_start = errors.len().saturating_sub(err_cap);
+    chosen.extend(errors.drain(err_start..));
+    let rem = limit.saturating_sub(chosen.len());
+    let other_start = others.len().saturating_sub(rem);
+    chosen.extend(others.drain(other_start..));
+    chosen.sort_by_key(|b| b.seq);
+    chosen
+}
+
+pub(crate) fn render_bookmark_manifest(bookmarks: &[CompactedBookmark]) -> Option<String> {
+    if bookmarks.is_empty() {
+        return None;
+    }
+    let chosen = prioritized_bookmarks(bookmarks, MAX_MANIFEST_BOOKMARKS);
+    let mut out = String::from(
+        "The following tool observations from the compacted span were preserved verbatim as \
+         recoverable artifacts (reference relevant IDs under `## Recoverable Bookmarks`):\n",
+    );
+    for bk in chosen {
+        out.push_str(&format_bookmark_line(bk));
+        out.push('\n');
+    }
+    Some(out.trim_end().to_string())
+}
+
+pub(crate) fn ensure_bookmarks_in_summary(
+    mut summary: String,
+    bookmarks: &[CompactedBookmark],
+) -> String {
+    if bookmarks.is_empty() {
+        return summary;
+    }
+    let chosen = prioritized_bookmarks(bookmarks, MAX_GUARANTEED_FOOTER_BOOKMARKS);
+    let missing: Vec<String> = chosen
+        .into_iter()
+        .filter(|bk| !summary.contains(bk.artifact_id.as_str()))
+        .map(format_bookmark_line)
+        .collect();
+    if missing.is_empty() {
+        return summary;
+    }
+    if !summary.ends_with('\n') {
+        summary.push('\n');
+    }
+    if !summary.contains("## Recoverable Bookmarks") {
+        summary.push_str("\n## Recoverable Bookmarks\n");
+    }
+    for line in missing {
+        summary.push_str(&line);
+        summary.push('\n');
+    }
+    summary.trim_end().to_string()
+}
 
 const MAX_ENTRY_SNIPPET_CHARS: usize = 240;
 const MAX_TOOL_ARGS_SNIPPET_CHARS: usize = 400;
@@ -397,6 +719,7 @@ pub(crate) struct CompactionPipeline<'a> {
     pub entries: &'a [FrameEntry],
     pub previous_summary: Option<&'a str>,
     pub instructions: Option<&'a str>,
+    pub bookmark_manifest: Option<&'a str>,
     pub per_call_output: Option<u32>,
     pub cancel: CancellationToken,
     pub reuse_cache: bool,
@@ -411,8 +734,15 @@ pub(crate) enum CompactionPipelineError {
 
 pub(crate) async fn run_compaction_pipeline(
     pipeline: CompactionPipeline<'_>,
-    request: ProjectedRequest,
+    mut request: ProjectedRequest,
 ) -> Result<CompactionSummaryOutput, CompactionPipelineError> {
+    if let Some(manifest) = pipeline.bookmark_manifest
+        && let Some(last) = request.layer3_messages.last_mut()
+        && let Some(ProjectedBlock::Text { text }) = last.blocks.last_mut()
+    {
+        text.push_str("\n\n");
+        text.push_str(manifest);
+    }
     let cached = if pipeline.reuse_cache {
         match run_cached_compaction(
             pipeline.conversation_provider,
@@ -449,13 +779,19 @@ pub(crate) async fn run_compaction_pipeline(
     let out = match cached {
         Some(out) => out,
         None => {
+            let combined_instructions = match (pipeline.instructions, pipeline.bookmark_manifest) {
+                (Some(extra), Some(manifest)) => Some(format!("{extra}\n\n{manifest}")),
+                (Some(extra), None) => Some(extra.to_string()),
+                (None, Some(manifest)) => Some(manifest.to_string()),
+                (None, None) => None,
+            };
             let out = run_compaction_summary(
                 pipeline.transcript_provider,
                 &pipeline.transcript_model,
                 pipeline.transcript_window,
                 pipeline.entries,
                 pipeline.previous_summary,
-                pipeline.instructions,
+                combined_instructions.as_deref(),
                 pipeline.per_call_output,
                 pipeline.cancel.clone(),
             )
@@ -475,7 +811,7 @@ pub(crate) async fn run_compaction_pipeline(
                         window,
                         pipeline.entries,
                         pipeline.previous_summary,
-                        pipeline.instructions,
+                        combined_instructions.as_deref(),
                         pipeline.per_call_output,
                         pipeline.cancel.clone(),
                     )
@@ -756,12 +1092,93 @@ pub fn deterministic_fallback_digest(
     let mut header_lines = Vec::new();
     if let Some(prev) = previous_summary.map(str::trim).filter(|s| !s.is_empty()) {
         header_lines.push(format!(
-            "Previous summary: {}",
+            "## Prior Summary\n{}",
             truncate_chars_keep_tail(prev, 900)
         ));
     }
+
+    let mut modified_files: BTreeSet<String> = BTreeSet::new();
+    let mut read_files: BTreeSet<String> = BTreeSet::new();
+    let mut recent_errors: Vec<String> = Vec::new();
+    let mut artifact_refs: Vec<String> = Vec::new();
+    for entry in entries {
+        match &entry.kind {
+            FrameEntryKind::AssistantToolCalls { calls, .. } => {
+                for call in calls {
+                    if let Some(path) = call.args.get("path").and_then(Value::as_str) {
+                        match call.tool_name.as_str() {
+                            "write" | "edit" | "multi_edit" => {
+                                modified_files.insert(path.to_string());
+                            }
+                            "read" => {
+                                read_files.insert(path.to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            FrameEntryKind::ToolResult(res) => {
+                if res.is_error {
+                    recent_errors.push(format!(
+                        "- {} error: {}",
+                        res.tool_name,
+                        truncate_chars(&compact_value(&res.content), 160)
+                    ));
+                }
+                if let Some(obj) = res.content.as_object()
+                    && let Some(id) = obj
+                        .get("spilled_to_artifact")
+                        .or_else(|| {
+                            (obj.get("compacted_observation").and_then(Value::as_bool)
+                                == Some(true))
+                            .then(|| obj.get("artifact_id"))
+                            .flatten()
+                        })
+                        .and_then(Value::as_str)
+                {
+                    artifact_refs.push(format!("- `{id}` ({})", res.tool_name));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !modified_files.is_empty() || !read_files.is_empty() {
+        let mut section = String::from("## Files & State");
+        if !modified_files.is_empty() {
+            let list: Vec<&str> = modified_files.iter().map(String::as_str).take(16).collect();
+            section.push_str(&format!("\n- Modified: {}", list.join(", ")));
+        }
+        let only_read: Vec<&str> = read_files
+            .difference(&modified_files)
+            .map(String::as_str)
+            .take(12)
+            .collect();
+        if !only_read.is_empty() {
+            section.push_str(&format!("\n- Read: {}", only_read.join(", ")));
+        }
+        header_lines.push(section);
+    }
+
+    if !recent_errors.is_empty() {
+        let start = recent_errors.len().saturating_sub(4);
+        header_lines.push(format!(
+            "## Recent Errors\n{}",
+            recent_errors[start..].join("\n")
+        ));
+    }
+
+    if !artifact_refs.is_empty() {
+        let start = artifact_refs.len().saturating_sub(8);
+        header_lines.push(format!(
+            "## Recoverable Bookmarks\n{}",
+            artifact_refs[start..].join("\n")
+        ));
+    }
+
     header_lines.push(format!(
-        "Compacted {} conversation entries (newest preserved):",
+        "## Recent Activity (compacted {} entries, newest preserved):",
         entries.len()
     ));
     let header = header_lines.join("\n");

@@ -222,6 +222,10 @@ pub trait ProviderSession: Send {
 /// The next request no longer extends the last one, so stateful continuations must start over.
 pub const HEAD_MOVED_RESET: &str = "head_moved";
 
+/// The `reset_continuation` reason given after Stage 1 mechanical compaction pruned older
+/// tool results into bookmark stubs.
+pub const CONTEXT_PRUNED_RESET: &str = "context_pruned";
+
 /// Builds a dynamic scripted turn's events from the request the runtime sent.
 pub type DynamicTurnFn = Arc<dyn Fn(&ProjectedRequest) -> Vec<ProviderEvent> + Send + Sync>;
 
