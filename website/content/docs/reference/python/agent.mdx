@@ -98,6 +98,7 @@ Agent(
     time: Optional[TimeSettings] = None,
     sandbox: Optional[Sandbox] = None,
     daemon_args: Sequence[str] = (),
+    coding_secret_paths: Sequence[str] = (),
     subagents: Sequence[str | Agent] = (),
     manage_subagents: bool = False,
     commands: Sequence[Command] = (),
@@ -186,7 +187,7 @@ Per-turn limits and context size. A limit left as `None` takes the daemon profil
 
 ### Storage and daemon
 
-Where conversations are stored and which daemon runs them. `sandbox`, `daemon_args` and `profile` configure a private daemon and can't be combined with `socket` or `client`.
+Where conversations are stored and which daemon runs them. `sandbox`, `daemon_args`, `coding_secret_paths` and `profile` configure a private daemon and can't be combined with `socket` or `client`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -199,6 +200,7 @@ Where conversations are stored and which daemon runs them. `sandbox`, `daemon_ar
 | `profile` | `Optional[Profile \| str]` | `None` | The private daemon's profile, `Profile.DEVELOPMENT` or `Profile.PRODUCTION` (or `"development"` / `"production"`). Production applies tighter defaults and startup checks, requiring a durable database and refusing misconfigured or unpriced models. `None` leaves it to `BORRIL_PROFILE`, then the config file `BORRIL_CONFIG` names, then development. Only for a private daemon; cannot be combined with `socket` or `client`. |
 | `sandbox` | `Optional[Sandbox]` | `None` | Limits, quota, expiry, workspace root, read-only mounts and network for the daemon's built-in sandbox (see `Sandbox`). It configures every agent on that private daemon; it does not enable the sandbox for this agent; also pass `plugins=["sandbox"]` or `plugins=["sandbox-net"]` (the latter needs `Sandbox(network=True)`). `None` keeps daemon defaults (offline). Cannot be combined with `socket` or `client`. |
 | `daemon_args` | `Sequence[str]` | `()` | Extra command-line flags for the private daemon. |
+| `coding_secret_paths` | `Sequence[str]` | `()` | Path patterns, such as `"secrets/**"` or `"~/.aws/**"`, of files the private daemon's built-in `coding` plugin treats as secret (`--coding-secret-path`). Their values are masked in reads and every later result, and `bash` refuses to print or copy them unless a person approves. Takes effect only when `daemon_args` also passes `--coding-root`. Cannot be combined with `socket` or `client`. |
 | `otel_file` | `Optional[str \| Path]` | `None` | File the private daemon writes OpenTelemetry spans to. |
 | `host_id` | `str` | `'borril-agent'` | Host name reported to the daemon. |
 | `rpc_timeout` | `float` | `30.0` | Seconds to wait for an ordinary daemon reply. |
@@ -222,8 +224,8 @@ Where conversations are stored and which daemon runs them. `sandbox`, `daemon_ar
 
 **Raises:**
 
-- `ValueError`: `base_prompt` or `environment` is not a known mode or a `CustomPrompt`; a skill or plugin path holds no valid skill or plugin; two different skills share a name; a plugin is listed twice; `name` is missing with a database file, `socket` or `client`; `profile` names no profile; or `sandbox`, `daemon_args` or `profile` is given with `socket` or `client`, whose daemon was configured by whoever started it.
-- `TypeError`: `sandbox` is not a `Sandbox`, `daemon_args` is not a sequence of strings, or another option has the wrong type.
+- `ValueError`: `base_prompt` or `environment` is not a known mode or a `CustomPrompt`; a skill or plugin path holds no valid skill or plugin; two different skills share a name; a plugin is listed twice; `name` is missing with a database file, `socket` or `client`; `profile` names no profile; `coding_secret_paths` holds an empty pattern; or `sandbox`, `daemon_args`, `coding_secret_paths` or `profile` is given with `socket` or `client`, whose daemon was configured by whoever started it.
+- `TypeError`: `sandbox` is not a `Sandbox`, `daemon_args` or `coding_secret_paths` is not a sequence of strings, or another option has the wrong type.
 - `OSError`: A skill or plugin file cannot be read.
 
 Fields validated by the daemon, such as model names, time zone, subagent references and production profile rules, are checked when `start()` registers the template and raise `BorrilRpcError` then, not in the constructor.

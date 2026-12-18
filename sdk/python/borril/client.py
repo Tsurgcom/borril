@@ -299,12 +299,24 @@ def _route_turn_events(
         params["deliver"] = "caller"
 
 
-def _daemon_args(sandbox: Optional[Sandbox], extra: Sequence[str]) -> list[str]:
+def _daemon_args(
+    sandbox: Optional[Sandbox],
+    extra: Sequence[str],
+    coding_secret_paths: Sequence[str] = (),
+) -> list[str]:
     if sandbox is not None and not isinstance(sandbox, Sandbox):
         raise TypeError("sandbox must be a borril.Sandbox")
     if isinstance(extra, (str, bytes)) or not all(isinstance(a, str) for a in extra):
         raise TypeError("daemon_args must be a sequence of strings")
+    if isinstance(coding_secret_paths, (str, bytes)) or not all(
+        isinstance(p, str) for p in coding_secret_paths
+    ):
+        raise TypeError("coding_secret_paths must be a sequence of strings")
+    if any(not p.strip() for p in coding_secret_paths):
+        raise ValueError("coding_secret_paths must not hold an empty pattern")
     args = sandbox.to_args() if sandbox is not None else []
+    for pattern in coding_secret_paths:
+        args.extend(["--coding-secret-path", pattern])
     return [*args, *extra]
 
 
@@ -553,6 +565,7 @@ class BorrilClient:
         sandbox: Optional[Sandbox] = None,
         daemon_args: Sequence[str] = (),
         profile: Optional[Profile | str] = None,
+        coding_secret_paths: Sequence[str] = (),
     ) -> "BorrilClient":
         """Creates a client that starts its own `borrild` when it connects.
 
@@ -574,17 +587,24 @@ class BorrilClient:
             profile: The daemon's profile, `Profile.DEVELOPMENT` or
                 `Profile.PRODUCTION`. `None` leaves it to `BORRIL_PROFILE`, then
                 the config file `BORRIL_CONFIG` names, then development.
+            coding_secret_paths: Path patterns, such as `"secrets/**"` or
+                `"~/.aws/**"`, of files the built-in `coding` plugin treats as
+                secret (`--coding-secret-path`). Their values are masked in
+                reads and every later result, and `bash` refuses to print or
+                copy them unless a person approves. Takes effect only when
+                `daemon_args` also passes `--coding-root`.
 
         Returns:
             A client that is not connected yet.
 
         Raises:
-            TypeError: `sandbox` is not a `Sandbox`, or `daemon_args` is not a
-                sequence of strings.
-            ValueError: `profile` names no profile.
+            TypeError: `sandbox` is not a `Sandbox`, or `daemon_args` or
+                `coding_secret_paths` is not a sequence of strings.
+            ValueError: `profile` names no profile, or `coding_secret_paths`
+                holds an empty pattern.
             FileNotFoundError: No `borrild` binary was found.
         """
-        managed_args = _daemon_args(sandbox, daemon_args)
+        managed_args = _daemon_args(sandbox, daemon_args, coding_secret_paths)
         if profile is not None:
             managed_args = ["--profile", Profile(profile).value, *managed_args]
         use_stdio = socket is None

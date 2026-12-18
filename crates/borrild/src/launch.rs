@@ -100,6 +100,7 @@ struct DaemonSection {
     db_schema: Option<String>,
     coding_root: Option<PathBuf>,
     coding_sandbox: Option<bool>,
+    coding_secret_paths: Option<Vec<String>>,
     max_inflight_requests: Option<usize>,
 }
 
@@ -139,7 +140,7 @@ impl Default for DaemonOptions {
 }
 
 /// The usage line `borrild --help` prints.
-pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--coding-root DIR [--coding-sandbox] [--no-coding-instructions] [--coding-checkpoints DIR | --no-coding-checkpoints] [--coding-checkpoint-turns N] [--coding-checkpoint-max-mib N] [--coding-checkpoint-file-mib N]] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--db-schema NAME] [--attach-dir DIR | --no-attach] [--max-inflight-requests N] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited] [--wrap-up-warning-at FRACTION] [--wrap-up-allowance-usd USD] [--wrap-up-steps N] [--wrap-up-notice-amounts true|false] [--switch-confirm-context-tokens N|unlimited]\n       borrild --version\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--db-schema NAME] [--config FILE] [--profile development|production] [--check]";
+pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--coding-root DIR [--coding-sandbox] [--no-coding-instructions] [--coding-checkpoints DIR | --no-coding-checkpoints] [--coding-checkpoint-turns N] [--coding-checkpoint-max-mib N] [--coding-checkpoint-file-mib N] [--coding-secret-path PATTERN]...] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--db-schema NAME] [--attach-dir DIR | --no-attach] [--max-inflight-requests N] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited] [--wrap-up-warning-at FRACTION] [--wrap-up-allowance-usd USD] [--wrap-up-steps N] [--wrap-up-notice-amounts true|false] [--switch-confirm-context-tokens N|unlimited]\n       borrild --version\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--db-schema NAME] [--config FILE] [--profile development|production] [--check]";
 
 impl DaemonOptions {
     /// Parses `borrild`'s flags, without the program name.
@@ -441,6 +442,16 @@ impl DaemonOptions {
                 if section.coding_sandbox == Some(true) {
                     self.builtin_plugins.coding_sandbox = true;
                 }
+                let configured = section.coding_secret_paths.unwrap_or_default();
+                if configured.iter().any(|p| p.trim().is_empty()) {
+                    return Err(format!(
+                        "config file {}: [daemon] coding_secret_paths holds an empty pattern",
+                        file.path.display()
+                    ));
+                }
+                let flagged = std::mem::take(&mut self.builtin_plugins.coding_secret_paths);
+                self.builtin_plugins.coding_secret_paths =
+                    configured.into_iter().chain(flagged).collect();
                 limits.apply(file.limits(profile), LimitSource::ConfigFile);
             }
             if self.db.is_none() {

@@ -181,6 +181,7 @@ A server has exactly one of `command` and `url`. `headers` applies only to a `ur
 | `sandbox` | boolean | `true` | `false` turns the built-in bubblewrap sandbox off, as where `bwrap` can't create namespaces under Docker's default seccomp profile. Flag: `--no-sandbox`. |
 | `coding_root` | path | — | Project directory of the built-in `coding` plugin. Its tools read, write and run commands there on the host. Without it, no `coding` plugin is offered. Must be a directory. Flag: `--coding-root`. |
 | `coding_sandbox` | boolean | `false` | `true` runs the `coding` plugin's `bash` in bubblewrap with the project writable. Flag: `--coding-sandbox`. |
+| `coding_secret_paths` | list of strings | `[]` | Path patterns, such as `"secrets/**"` or `"~/.aws/**"`, of files the `coding` plugin treats as secret: their values are masked in reads and every later result, and `bash` refuses to print or copy them unless a person approves. `--coding-secret-path` flags are added after these. |
 | `models` | list of paths | — | More catalog files. They are added after the `--models` files. Flag: `--models`. |
 | `log_format` | `"text"` or `"json"` | `json` in production, `text` in development | Log line format. Flag: `--log-format`. |
 | `log_level` | string | `RUST_LOG`, then `warn,borrild=info,borril_plugins::wasm=info` | Log filter, such as `"warn,borrild=info"`. Flag: `--log-level`. |

@@ -110,6 +110,61 @@ class TestCodingPlugin(unittest.IsolatedAsyncioTestCase):
             finally:
                 await mock_llm.stop()
 
+    async def test_coding_secret_paths_mask_values_and_stop_bash_printing_them(
+        self,
+    ) -> None:
+        key = "correct-horse-battery-4242"
+        with tempfile.TemporaryDirectory() as project:
+            (Path(project) / "secrets").mkdir()
+            (Path(project) / "secrets" / "prod.conf").write_text(f"API_KEY={key}\n")
+            (Path(project) / "client.py").write_text(f'token = "{key}"\n')
+            mock_llm = MockSseServer(
+                [
+                    tool_use("toolu_s", "read", {"path": "secrets/prod.conf"}),
+                    tool_use("toolu_c", "read", {"path": "client.py"}),
+                    tool_use("toolu_b", "bash", {"command": "cat secrets/prod.conf"}),
+                    text_reply("ok"),
+                ]
+            )
+            await mock_llm.start()
+            try:
+                async with Agent(
+                    model=MODEL,
+                    plugins=["coding"],
+                    provider=mock_provider(mock_llm),
+                    permission_mode=PermissionMode.ALLOW_ALL,
+                    borrild_bin=BORRILD_BIN,
+                    daemon_args=["--coding-root", project, "--no-sandbox"],
+                    coding_secret_paths=["secrets/**"],
+                ) as agent:
+                    await agent.run("Look at the credentials.")
+                body = mock_llm.seen_bodies[-1]
+                secret = result_text(body, "toolu_s")
+                self.assertIn("API_KEY=***", secret)
+                client = result_text(body, "toolu_c")
+                self.assertIn("token = ", client)
+                bash = result_text(body, "toolu_b")
+                self.assertIn("holds secrets", bash)
+                for shown in (secret, client, bash):
+                    self.assertNotIn(key, shown)
+            finally:
+                await mock_llm.stop()
+
+    def test_coding_secret_paths_are_checked_before_a_daemon_starts(self) -> None:
+        with self.assertRaises(TypeError):
+            Agent(model=MODEL, coding_secret_paths="secrets/**")
+        with self.assertRaises(TypeError):
+            Agent(model=MODEL, coding_secret_paths=[1])  # type: ignore[list-item]
+        with self.assertRaises(ValueError):
+            Agent(model=MODEL, coding_secret_paths=[""])
+        with self.assertRaises(ValueError):
+            Agent(
+                model=MODEL,
+                name="a",
+                socket="/nonexistent.sock",
+                coding_secret_paths=["secrets/**"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

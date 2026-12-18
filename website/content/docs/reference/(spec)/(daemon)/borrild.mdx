@@ -148,6 +148,7 @@ The `coding` plugin reads, writes and runs commands in a project on the host. It
 | --- | --- | --- | --- |
 | `--coding-root` | `DIR` | — | The project directory. Must exist. |
 | `--coding-sandbox` | — | off | Run `bash` in bubblewrap with the project writable, with the network as `--sandbox-network` says. |
+| `--coding-secret-path` | `PATTERN` | — | Treat files matching this path pattern, such as `secrets/**` or `~/.aws/**`, as secret: `read` and `grep` mask their values, the values are masked in every later result, and `bash` refuses to print or copy the file unless a person approves. Repeatable; added after `[daemon] coding_secret_paths`. |
 | `--no-coding-instructions` | — | off | Leave the project's and the user's instruction files out of the prompt. |
 | `--coding-checkpoints` | `DIR` | next to a SQLite database as `PATH.checkpoints` | Where file checkpoints are kept. A temporary directory for `:memory:`, none for Postgres. |
 | `--no-coding-checkpoints` | — | off | Keep no file checkpoints. |
