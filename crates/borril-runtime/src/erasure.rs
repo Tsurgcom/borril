@@ -33,9 +33,48 @@ impl Drop for DeletingGuard<'_> {
     }
 }
 
+pub(crate) struct AgentDeletingGuard<'a> {
+    inner: &'a RuntimeInner,
+    agent: String,
+}
+
+impl Drop for AgentDeletingGuard<'_> {
+    fn drop(&mut self) {
+        let mut deleting = self
+            .inner
+            .deleting_agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = deleting.get_mut(&self.agent) {
+            *count -= 1;
+            if *count == 0 {
+                deleting.remove(&self.agent);
+            }
+        }
+    }
+}
+
 impl RuntimeInner {
     pub(crate) fn is_deleting(&self, instance_id: &InstanceId) -> bool {
         self.deleting_canonical(&instance_id.canonical())
+            || self
+                .deleting_agents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&instance_id.template_id)
+    }
+
+    fn begin_deleting_agent(&self, agent: &str) -> AgentDeletingGuard<'_> {
+        *self
+            .deleting_agents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(agent.to_string())
+            .or_default() += 1;
+        AgentDeletingGuard {
+            inner: self,
+            agent: agent.to_string(),
+        }
     }
 
     pub(crate) fn deleting_canonical(&self, canonical: &str) -> bool {
@@ -425,6 +464,93 @@ impl BorrilRuntime {
             .store
             .set_daily_spend_cap(key, None, crate::time::now_epoch_ms())
             .await?;
+        Ok(deleted)
+    }
+
+    /// Deletes everything stored under an agent name, for every user: the whole agent's memory.
+    ///
+    /// Runs [`delete_instance`](Self::delete_instance) for each instance of the agent the
+    /// store holds data for, whether or not the agent is registered in this runtime. Each
+    /// takes its subagents with it, whatever agent they run as, and forks made under this
+    /// agent's name are instances of it and go too. Subagents that another agent's session
+    /// spawned from this agent's definition belong to that session and are kept. The agent's
+    /// definition is not touched: a registered agent stays registered, and a dispatch after
+    /// the deletion starts a new, empty conversation. Per-user daily spend caps are kept,
+    /// since they span agents, but the deleted traces no longer count toward them.
+    ///
+    /// Running turns are cancelled without a result, as with `delete_instance`. While the
+    /// deletion runs, dispatches, resumes and schedule firings for any instance of the agent,
+    /// including users it has never met, fail with [`RuntimeError::Deleting`], so no new
+    /// session slips in behind the sweep.
+    ///
+    /// Returns the deletions of the instances that had data stored, ordered by instance ID.
+    ///
+    /// # Errors
+    ///
+    /// The same as [`delete_instance`](Self::delete_instance), from the first instance that
+    /// fails. Instances before it are already deleted, and an interrupted instance stays
+    /// marked; retry to finish. A marked instance of an agent that is not registered is
+    /// only finished by a retry, not in the background.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::prelude::*;
+    /// use borril_providers::{ProviderEvent, ScriptedProvider};
+    ///
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    /// # let reply = || vec![
+    /// #     ProviderEvent::TextDelta("Noted.".into()),
+    /// #     ProviderEvent::Completed {
+    /// #         stop_reason: borril_kernel::StopReason::EndTurn,
+    /// #         usage: Default::default(),
+    /// #     },
+    /// # ];
+    /// # let provider = std::sync::Arc::new(ScriptedProvider::new("mock", vec![reply(), reply()]));
+    /// let rt = BorrilRuntime::builder()
+    /// #   .provider(provider)
+    ///     .agent(AgentDef::new("assistant").model("mock/demo-1"))
+    ///     .build()
+    ///     .await?;
+    /// rt.session("assistant", "ada").run("My name is Ada.").await?;
+    /// rt.session("assistant", "bob").run("My name is Bob.").await?;
+    ///
+    /// let deleted = rt.delete_agent("assistant").await?;
+    /// assert_eq!(deleted.len(), 2);
+    /// let query = borril_runtime::InstanceListQuery { limit: 10, ..Default::default() };
+    /// let left = rt.list_instances(&query, false).await?;
+    /// assert!(left.is_empty());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn delete_agent(&self, agent: &str) -> Result<Vec<InstanceDeletion>, RuntimeError> {
+        let inner = self.inner();
+        if inner.is_shutting_down() {
+            return Err(RuntimeError::Draining);
+        }
+        let _deleting = inner.begin_deleting_agent(agent);
+        let mut deleted = Vec::new();
+        let mut seen = BTreeSet::new();
+        loop {
+            let pending: Vec<InstanceId> = inner
+                .store
+                .instances_with_template(agent)
+                .await?
+                .into_iter()
+                .filter(|id| seen.insert(id.canonical()))
+                .collect();
+            if pending.is_empty() {
+                break;
+            }
+            for instance_id in pending {
+                let deletion = inner.delete_instance(&instance_id, true).await?;
+                if deletion.existed {
+                    deleted.push(deletion);
+                }
+            }
+        }
+        deleted.sort_by(|a, b| a.instance_id.cmp(&b.instance_id));
         Ok(deleted)
     }
 

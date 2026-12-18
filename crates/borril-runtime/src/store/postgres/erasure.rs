@@ -33,6 +33,28 @@ const TEMPLATES_WITH_COLON_FOR_KEY: &str = "SELECT template_id FROM instances
      WHERE strpos(template_id, ':') > 0 AND instance_id = template_id || ':' || $1
      ORDER BY template_id";
 
+const INSTANCE_KEYS_OF_TEMPLATE: &str =
+    "SELECT key FROM (SELECT DISTINCT substr(id, length($1::text) + 2) AS key FROM (
+         SELECT instance_id AS id FROM instances
+         UNION SELECT instance_id FROM mailbox
+         UNION SELECT instance_id FROM schedules
+         UNION SELECT instance_id FROM artifacts
+         UNION SELECT instance_id FROM durable_events
+         UNION SELECT instance_id FROM traces
+         UNION SELECT instance_id FROM frame_entries
+         UNION SELECT instance_id FROM pending_steers
+         UNION SELECT parent_id FROM subagents
+         UNION SELECT root_id FROM subagents
+         UNION SELECT substr(namespace, 7) FROM vault_entries WHERE namespace LIKE 'vault:%'
+     ) ids
+     WHERE length(id) > length($1::text) + 1
+       AND substr(id, 1, length($1::text) + 1) = $1::text || ':'
+       AND id NOT IN (SELECT instance_id FROM subagents)
+       AND NOT EXISTS (SELECT 1 FROM instances i
+                       WHERE i.instance_id = ids.id AND i.template_id <> $1::text)
+     ) keys
+     ORDER BY key COLLATE \"C\"";
+
 fn vault_namespace(instance_id: &str) -> String {
     format!("vault:{instance_id}")
 }
@@ -227,6 +249,17 @@ pub(super) async fn instances_with_key<C: GenericClient>(
         }
     }
     Ok(ids)
+}
+
+pub(super) async fn instances_with_template<C: GenericClient>(
+    client: &C,
+    template_id: &str,
+) -> Result<Vec<InstanceId>, StoreError> {
+    Ok(strings(client, INSTANCE_KEYS_OF_TEMPLATE, template_id)
+        .await?
+        .into_iter()
+        .map(|key| InstanceId::new(template_id, key))
+        .collect())
 }
 
 pub(super) async fn instance_exists<C: GenericClient>(

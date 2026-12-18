@@ -34,6 +34,26 @@ const TEMPLATES_WITH_COLON_FOR_KEY: &str = "SELECT template_id FROM instances
      WHERE instr(template_id, ':') > 0 AND instance_id = template_id || ':' || ?1
      ORDER BY template_id";
 
+const INSTANCE_KEYS_OF_TEMPLATE: &str = "SELECT DISTINCT substr(id, length(?1) + 2) FROM (
+         SELECT instance_id AS id FROM instances
+         UNION SELECT instance_id FROM mailbox
+         UNION SELECT instance_id FROM schedules
+         UNION SELECT instance_id FROM artifacts
+         UNION SELECT instance_id FROM durable_events
+         UNION SELECT instance_id FROM traces
+         UNION SELECT instance_id FROM frame_entries
+         UNION SELECT instance_id FROM pending_steers
+         UNION SELECT parent_id FROM subagents
+         UNION SELECT root_id FROM subagents
+         UNION SELECT substr(namespace, 7) FROM vault_entries WHERE namespace LIKE 'vault:%'
+     )
+     WHERE length(id) > length(?1) + 1
+       AND substr(id, 1, length(?1) + 1) = ?1 || ':'
+       AND id NOT IN (SELECT instance_id FROM subagents)
+       AND NOT EXISTS (SELECT 1 FROM instances i
+                       WHERE i.instance_id = id AND i.template_id <> ?1)
+     ORDER BY 1";
+
 fn vault_namespace(instance_id: &str) -> String {
     format!("vault:{instance_id}")
 }
@@ -214,6 +234,16 @@ pub(super) fn instances_with_key(
         }
     }
     Ok(ids)
+}
+
+pub(super) fn instances_with_template(
+    conn: &Connection,
+    template_id: &str,
+) -> Result<Vec<InstanceId>, StoreError> {
+    Ok(strings(conn, INSTANCE_KEYS_OF_TEMPLATE, template_id)?
+        .into_iter()
+        .map(|key| InstanceId::new(template_id, key))
+        .collect())
 }
 
 pub(super) fn instance_exists(conn: &Connection, instance_id: &str) -> Result<bool, StoreError> {

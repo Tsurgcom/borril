@@ -681,6 +681,131 @@ async fn delete_key_removes_one_user_in_every_agent_and_a_failing_plugin_keeps_t
     rt.shutdown().await;
 }
 
+#[tokio::test]
+async fn delete_agent_removes_every_user_and_running_subagents_and_keeps_other_agents() {
+    let path = temp_db();
+    let janitor = Janitor::default();
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let rt = runtime_with_gate(
+        Arc::new(SqliteStore::open_file(&path).unwrap()),
+        janitor.clone(),
+        entered_tx,
+    )
+    .await;
+    let hana = rt.session("lead", "hana");
+    let runner = hana.clone();
+    let turn = tokio::spawn(async move { runner.run("delegate").await });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("the subagent never reached its tool")
+        .unwrap();
+    let child = hana.subagents().await.unwrap().remove(0).instance_id();
+    rt.session("lead", "ivan")
+        .schedule_once(Duration::from_secs(60), "hello")
+        .await
+        .unwrap();
+    remember(&rt, &InstanceId::new("lead", "ivan"), "tea").await;
+    let kept = rt.session("notes", "hana");
+    kept.schedule_once(Duration::from_secs(60), "hello")
+        .await
+        .unwrap();
+
+    let deleted = rt.delete_agent("lead").await.unwrap();
+    let ids: Vec<_> = deleted.iter().map(|d| d.instance_id.as_str()).collect();
+    assert_eq!(ids, ["lead:hana", "lead:ivan"]);
+    assert_eq!(deleted[0].subagents, vec![child.canonical()]);
+    assert_eq!(deleted[1].vault_entries, 1);
+    let ended = tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("the turn kept running after the deletion")
+        .unwrap();
+    assert!(!matches!(
+        ended,
+        Ok(TurnResult {
+            outcome: TurnOutcome::Completed { .. },
+            ..
+        })
+    ));
+    assert!(
+        rt.export_instance(kept.instance_id())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    for table in TABLES {
+        let column = if table == "vault_entries" {
+            "namespace"
+        } else {
+            "instance_id"
+        };
+        let left: i64 = conn
+            .query_row(
+                &format!("SELECT count(*) FROM {table} WHERE {column} LIKE '%lead:%' OR {column} LIKE '%worker:%'"),
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(left, 0, "{table} still names the deleted agent");
+    }
+    assert!(rt.delete_agent("lead").await.unwrap().is_empty());
+    assert!(
+        rt.export_instance(&InstanceId::new("lead", "hana"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn delete_agent_removes_an_agent_that_is_no_longer_registered() {
+    let path = temp_db();
+    let store = Arc::new(SqliteStore::open_file(&path).unwrap());
+    let ghost = InstanceId::new("ghost", "zed");
+    store
+        .claim_and_hydrate(&ghost, "old-boot", 1, 1)
+        .await
+        .unwrap();
+    store
+        .enqueue_mailbox(
+            &InstanceId::new("ghost", "queued"),
+            &Envelope {
+                turn_id: "t1".into(),
+                port_id: "chat".into(),
+                sender: borril_kernel::SenderRef::Host,
+                payload: json!("hi"),
+                attachments: Vec::new(),
+                host_truth: None,
+                timestamp_ms: 1,
+                preamble: Vec::new(),
+                provenance: Default::default(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let rt = runtime(store, Janitor::default()).await;
+    rt.session("notes", "zed")
+        .schedule_once(Duration::from_secs(60), "hi")
+        .await
+        .unwrap();
+
+    let deleted = rt.delete_agent("ghost").await.unwrap();
+    let ids: Vec<_> = deleted.iter().map(|d| d.instance_id.as_str()).collect();
+    assert_eq!(ids, ["ghost:queued", "ghost:zed"]);
+    assert!(rt.export_instance(&ghost).await.unwrap().is_none());
+    assert!(
+        rt.export_instance(&InstanceId::new("notes", "zed"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
 async fn wait_until_deleted(rt: &BorrilRuntime, instance: &InstanceId) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while rt.export_instance(instance).await.unwrap().is_some() {
@@ -1315,6 +1440,13 @@ impl BorrilStore for LaggingStore {
     ) -> Result<(), borril_runtime::store::StoreError> {
         self.inner.set_daily_spend_cap(key, cap, now_ms).await
     }
+    async fn instances_with_template(
+        &self,
+        template_id: &str,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        self.inner.instances_with_template(template_id).await
+    }
+
     async fn instances_with_key(&self, key: &str) -> Result<Vec<InstanceId>, StoreError> {
         self.inner.instances_with_key(key).await
     }

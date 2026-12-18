@@ -1253,6 +1253,19 @@ pub trait BorrilStore: Send + Sync {
     /// Returns [`StoreError`] when the store cannot be read.
     async fn instances_with_key(&self, key: &str) -> Result<Vec<InstanceId>, StoreError>;
 
+    /// Lists the instances of a template that the store holds data for, ordered by key.
+    ///
+    /// Subagent instances are left out: they are listed by
+    /// [`subagent_tree`](Self::subagent_tree) under the instance that spawned them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn instances_with_template(
+        &self,
+        template_id: &str,
+    ) -> Result<Vec<InstanceId>, StoreError>;
+
     /// Lists the subagent instances below an instance at any depth, parents before children.
     ///
     /// # Errors

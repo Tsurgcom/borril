@@ -4412,6 +4412,15 @@ impl BorrilStore for SqliteStore {
             .await
     }
 
+    async fn instances_with_template(
+        &self,
+        template_id: &str,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        let template_id = template_id.to_string();
+        self.run_blocking(move |conn| erasure::instances_with_template(conn, &template_id))
+            .await
+    }
+
     async fn subagent_tree(&self, instance_id: &InstanceId) -> Result<Vec<InstanceId>, StoreError> {
         let id_str = instance_id.canonical();
         self.run_blocking(move |conn| {

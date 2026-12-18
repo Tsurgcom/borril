@@ -745,6 +745,13 @@ impl BorrilStore for FaultyStore {
     ) -> Result<(), borril_runtime::store::StoreError> {
         self.inner.set_daily_spend_cap(key, cap, now_ms).await
     }
+    async fn instances_with_template(
+        &self,
+        template_id: &str,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        self.inner.instances_with_template(template_id).await
+    }
+
     async fn instances_with_key(
         &self,
         key: &str,

@@ -311,6 +311,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) registry_generation: Arc<AtomicU64>,
     template_generations: AtomicU64,
     pub(crate) deleting: StdMutex<HashMap<String, usize>>,
+    pub(crate) deleting_agents: StdMutex<HashMap<String, usize>>,
     pub(crate) boot_event_cursor: StdMutex<Option<u64>>,
 }
 
@@ -1318,6 +1319,7 @@ impl BorrilRuntime {
                     registry_generation: Arc::new(AtomicU64::new(0)),
                     template_generations: AtomicU64::new(0),
                     deleting: StdMutex::new(HashMap::new()),
+                    deleting_agents: StdMutex::new(HashMap::new()),
                     boot_event_cursor: StdMutex::new(None),
                 }
             }),

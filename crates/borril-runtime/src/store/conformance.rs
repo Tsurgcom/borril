@@ -74,6 +74,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         schedules_rearm_and_count_uses_per_period,
         a_deleted_instance_leaves_nothing_behind,
         a_subagent_is_not_recorded_once_its_parent_is_deleted,
+        instances_are_listed_per_template_without_their_subagents,
         turn_writes_land_only_while_their_turn_exists_and_is_not_being_deleted,
         deletion_waits_out_a_live_foreign_lease_and_takes_over_an_expired_one,
         an_exclusive_owner_takes_over_leases_of_dead_boots_at_once,
@@ -1001,6 +1002,61 @@ async fn schedules_rearm_and_count_uses_per_period<B: ConformanceBackend>(
             .record_schedule_use("sch_missing", 1, 2)
             .await
             .unwrap()
+    );
+}
+
+async fn instances_are_listed_per_template_without_their_subagents<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let ada = InstanceId::new("assistant", "ada");
+    let bob = InstanceId::new("assistant", "bob:work");
+    let sibling = InstanceId::new("assistant:pro", "cy");
+    let other = InstanceId::new("assistant_x", "ada");
+    for instance in [&ada, &bob, &sibling, &other] {
+        store
+            .claim_and_hydrate(instance, "boot", 60_000, 1)
+            .await
+            .unwrap();
+    }
+    let queued = InstanceId::new("assistant", "queued");
+    store
+        .enqueue_mailbox(&queued, &sample_envelope("q1", 2), None)
+        .await
+        .unwrap();
+    for (subagent_id, template_id) in [("sub_helper", "helper"), ("sub_self", "assistant")] {
+        let mut record = subagent_record(subagent_id, &ada);
+        record.template_id = template_id.into();
+        store
+            .create_subagent(&record, &SubagentSeed::default())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        store.instances_with_template("assistant").await.unwrap(),
+        vec![ada.clone(), bob, queued]
+    );
+    assert_eq!(
+        store
+            .instances_with_template("assistant:pro")
+            .await
+            .unwrap(),
+        vec![sibling]
+    );
+    assert!(
+        store
+            .instances_with_template("helper")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .instances_with_template("assist")
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 

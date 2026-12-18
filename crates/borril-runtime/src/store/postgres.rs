@@ -3212,6 +3212,14 @@ impl BorrilStore for PostgresStore {
         erasure::instances_with_key(&*client, key).await
     }
 
+    async fn instances_with_template(
+        &self,
+        template_id: &str,
+    ) -> Result<Vec<InstanceId>, StoreError> {
+        let client = self.pool.get().await?;
+        erasure::instances_with_template(&*client, template_id).await
+    }
+
     async fn subagent_tree(&self, instance_id: &InstanceId) -> Result<Vec<InstanceId>, StoreError> {
         let client = self.pool.get().await?;
         Ok(erasure::parse_ids(
