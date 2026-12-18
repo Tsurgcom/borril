@@ -268,6 +268,7 @@ impl ScriptedProvider {
         )
     }
 
+    /// Creates a provider that answers successive model calls with `turns`, in order.
     pub fn from_turns(id: impl Into<String>, turns: Vec<ScriptedTurn>) -> Self {
         Self {
             id: id.into(),
@@ -454,6 +455,7 @@ impl ScriptedProvider {
         self.push_turn(ScriptedTurn::Immediate(events));
     }
 
+    /// Queues `turn` as the answer to the next model call not yet scripted.
     pub fn push_turn(&self, turn: ScriptedTurn) {
         self.scripts
             .lock()

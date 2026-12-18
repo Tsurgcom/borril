@@ -379,7 +379,11 @@ impl PeerRpcHub {
     pub async fn active_hook_names(&self) -> Vec<String> {
         let hooks = self.hooks.read().await;
         let mut set: HashSet<String> = HashSet::new();
-        for reg in hooks.values() {
+        for reg in hooks
+            .iter()
+            .filter(|(key, _)| matches!(key, HookOwnerKey::Conn(_)))
+            .map(|(_, reg)| reg)
+        {
             for h in &reg.enabled_hooks {
                 set.insert(h.clone());
             }
@@ -418,22 +422,25 @@ impl PeerRpcHub {
             }
             detached
         };
-        match detached_host {
-            Some(host_id) => {
-                let host_shared = self
-                    .host_peers
-                    .read()
-                    .await
-                    .values()
-                    .any(|remaining| remaining == &host_id);
-                self.remove_owner_hooks(&OwnerRef { conn_id, host_id }, host_shared)
-                    .await;
-            }
-            None => {
-                self.hooks
-                    .write()
-                    .await
-                    .remove(&HookOwnerKey::Conn(conn_id));
+        let survivors: Vec<u64> = match &detached_host {
+            Some(host_id) => self
+                .host_peers
+                .read()
+                .await
+                .iter()
+                .filter(|(_, remaining)| *remaining == host_id)
+                .map(|(conn_id, _)| *conn_id)
+                .collect(),
+            None => Vec::new(),
+        };
+        let mut hooks = self.hooks.write().await;
+        hooks.remove(&HookOwnerKey::Conn(conn_id));
+        if let Some(host_id) = detached_host {
+            let replacement = survivors
+                .iter()
+                .find_map(|survivor| hooks.get(&HookOwnerKey::Conn(*survivor)).cloned());
+            if let Some(reg) = replacement {
+                hooks.insert(HookOwnerKey::Host(host_id), reg);
             }
         }
     }
@@ -1701,7 +1708,47 @@ mod tests {
 
         hub.detach_peer(2).await;
         assert!(hub.active_hook_names().await.is_empty());
-        assert!(hub.resolve_hook_owner("t:x").await.is_none());
+        let (_, hooks) = hub
+            .resolve_hook_owner("t:x")
+            .await
+            .expect("a disconnected host's hooks stay registered so they fail closed");
+        assert!(hooks.enabled_hooks.contains("after_tool"));
+    }
+
+    #[tokio::test]
+    async fn a_disconnected_hosts_before_tool_hook_fails_closed_until_it_registers_again() {
+        let hub = PeerRpcHub::new();
+        hub.register_connection(peer(1)).await;
+        hub.promote_host_peer(1, "solo".into(), false)
+            .await
+            .unwrap();
+        let reg = OwnerHookRegistration::new(
+            ["before_tool".to_string()],
+            1_000,
+            HashMap::new(),
+            HashMap::new(),
+        );
+        hub.set_owner_hooks(&owner(1, "solo"), Some(reg)).await;
+        hub.record_template_owner("t".into(), 1, &HashSet::from([1]), &[], owner(1, "solo"))
+            .await;
+
+        hub.detach_peer(1).await;
+        assert!(hub.active_hook_names().await.is_empty());
+        let hooks = RemoteHostHooks::new(Arc::new(hub));
+        let decision = hooks
+            .before_tool(BeforeToolInput {
+                instance_id: "t:x".into(),
+                turn_id: "turn".into(),
+                call_id: "c".into(),
+                tool_name: "web_search".into(),
+                args: json!({}),
+                approved: false,
+            })
+            .await;
+        assert!(
+            matches!(decision, BeforeToolDecision::Deny { .. }),
+            "{decision:?}"
+        );
     }
 
     #[tokio::test]

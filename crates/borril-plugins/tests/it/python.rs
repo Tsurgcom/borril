@@ -315,7 +315,7 @@ async fn truncates_large_results() {
 }
 
 #[tokio::test]
-async fn invalid_limits_fail_registration_instead_of_panicking() {
+async fn invalid_limits_fail_registration() {
     let provider = Arc::new(ScriptedProvider::new("mock", vec![]));
     let result = BorrilRuntime::builder()
         .provider(provider)

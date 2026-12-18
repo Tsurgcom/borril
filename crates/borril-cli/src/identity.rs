@@ -74,8 +74,7 @@ impl Who {
 
 /// The database a file agent keeps its users in when none is named.
 ///
-/// It sits beside the file as `STEM.borril.db`, or under `BORRIL_HOME` when that is an
-/// absolute path.
+/// It sits beside the file as `STEM.borril.db`, or under `BORRIL_HOME` when that is set.
 pub fn default_db(file: &Path, borril_home: Option<String>) -> PathBuf {
     default_db_with(file, |name| {
         if name == "BORRIL_HOME" {
@@ -167,7 +166,7 @@ mod tests {
         );
         assert_eq!(
             default_db(Path::new("/w/fitness.py"), Some("relative".into())),
-            PathBuf::from("/w/fitness.borril.db")
+            PathBuf::from("relative/fitness.borril.db")
         );
     }
 }

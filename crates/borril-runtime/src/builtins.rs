@@ -35,7 +35,6 @@ pub const CANCEL_SCHEDULE_TOOL: &str = "cancel_schedule";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct BuiltinMetadata {
-    pub(crate) builtin: bool,
     pub(crate) plan_safe: bool,
     pub(crate) sends_data: bool,
     pub(crate) host_listable: bool,
@@ -43,7 +42,6 @@ pub(crate) struct BuiltinMetadata {
 
 const fn metadata(plan_safe: bool, sends_data: bool, host_listable: bool) -> BuiltinMetadata {
     BuiltinMetadata {
-        builtin: true,
         plan_safe,
         sends_data,
         host_listable,
@@ -53,18 +51,18 @@ const fn metadata(plan_safe: bool, sends_data: bool, host_listable: bool) -> Bui
 const BUILTIN_TOOLS: &[(&str, BuiltinMetadata)] = &[
     (READ_ARTIFACT_TOOL, metadata(false, false, true)),
     (RECALL_VAULT_TOOL, metadata(false, false, true)),
-    (LOAD_SKILL_TOOL, metadata(false, false, true)),
+    (LOAD_SKILL_TOOL, metadata(false, false, false)),
     (SPAWN_SUBAGENT_TOOL, metadata(true, false, false)),
-    (LIST_SUBAGENTS_TOOL, metadata(false, false, true)),
-    (RESUME_SUBAGENT_TOOL, metadata(true, false, true)),
-    (DISCARD_SUBAGENT_TOOL, metadata(false, false, true)),
+    (LIST_SUBAGENTS_TOOL, metadata(false, false, false)),
+    (RESUME_SUBAGENT_TOOL, metadata(true, false, false)),
+    (DISCARD_SUBAGENT_TOOL, metadata(false, false, false)),
     (READ_SKILL_RESOURCE_TOOL, metadata(false, false, false)),
     (WEB_SEARCH_TOOL, metadata(false, true, true)),
     (PROPOSE_PLAN_TOOL, metadata(false, false, true)),
     (ASK_USER_TOOL, metadata(false, false, true)),
-    (SCHEDULE_WAKEUP_TOOL, metadata(false, false, true)),
-    (LIST_SCHEDULES_TOOL, metadata(false, false, true)),
-    (CANCEL_SCHEDULE_TOOL, metadata(false, false, true)),
+    (SCHEDULE_WAKEUP_TOOL, metadata(false, false, false)),
+    (LIST_SCHEDULES_TOOL, metadata(false, false, false)),
+    (CANCEL_SCHEDULE_TOOL, metadata(false, false, false)),
     (SEARCH_TOOLS_NAME, metadata(false, false, false)),
     (CALL_TOOL_NAME, metadata(false, false, false)),
 ];
@@ -80,7 +78,8 @@ pub(crate) fn builtin_metadata(name: &str) -> Option<&'static BuiltinMetadata> {
 /// template-specific configuration and the host may list it as a tool.
 ///
 /// `spawn_subagent` is resolved separately by [`spawn_subagent_tool_spec`] because its enum of
-/// allowed child templates comes from the template. Runtime-managed tools return `None`.
+/// allowed child templates comes from the template. Tools a template turns on through its own
+/// settings, such as skills, subagent management and scheduling, return `None`.
 pub fn tool_spec(name: &str) -> Option<ToolSpec> {
     if !builtin_metadata(name).is_some_and(|metadata| metadata.host_listable) {
         return None;
@@ -88,20 +87,9 @@ pub fn tool_spec(name: &str) -> Option<ToolSpec> {
     match name {
         READ_ARTIFACT_TOOL => Some(crate::tools::BorrilReadArtifactHandler::tool_spec()),
         RECALL_VAULT_TOOL => Some(crate::tools::BorrilVaultRecallHandler::tool_spec()),
-        LOAD_SKILL_TOOL => Some(crate::tools::BorrilLoadSkillHandler::tool_spec()),
         WEB_SEARCH_TOOL => Some(crate::search::tool_spec()),
         PROPOSE_PLAN_TOOL => Some(crate::plan::tool_spec()),
         ASK_USER_TOOL => Some(crate::ask::tool_spec()),
-        LIST_SUBAGENTS_TOOL | RESUME_SUBAGENT_TOOL | DISCARD_SUBAGENT_TOOL => {
-            crate::subagent::subagent_tool_specs()
-                .into_iter()
-                .find(|spec| spec.name == name)
-        }
-        SCHEDULE_WAKEUP_TOOL | LIST_SCHEDULES_TOOL | CANCEL_SCHEDULE_TOOL => {
-            crate::schedules::scheduling_tool_specs()
-                .into_iter()
-                .find(|spec| spec.name == name)
-        }
         _ => None,
     }
 }

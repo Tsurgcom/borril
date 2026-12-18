@@ -198,10 +198,6 @@ impl RecordingProvider {
         self.inner.push_script(events);
     }
 
-    pub fn push_turn(&self, turn: ScriptedTurn) {
-        self.inner.push_turn(turn);
-    }
-
     pub fn seen_requests(&self) -> Vec<ProjectedRequest> {
         self.inner.seen_requests()
     }

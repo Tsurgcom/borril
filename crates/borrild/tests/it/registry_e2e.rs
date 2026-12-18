@@ -599,6 +599,13 @@ async fn runtime_managed_builtin_tools_are_rejected_by_name() {
         "search_tools",
         "call_tool",
         "spawn_subagent",
+        "load_skill",
+        "list_subagents",
+        "resume_subagent",
+        "discard_subagent",
+        "schedule_wakeup",
+        "list_schedules",
+        "cancel_schedule",
     ] {
         let expected = format!("unregistered tool '{tool}'");
         let upsert = conn

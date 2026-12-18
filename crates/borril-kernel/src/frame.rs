@@ -430,15 +430,6 @@ impl FrameLog {
         self.usage_anchor = None;
     }
 
-    pub fn record_provider_usage_since(
-        &mut self,
-        usage: &TokenUsage,
-        checkpoint_seq: u64,
-        compaction_summary: Option<&str>,
-    ) {
-        self.record_provider_usage_with_overhead(usage, checkpoint_seq, compaction_summary, 0);
-    }
-
     pub fn record_provider_usage_with_overhead(
         &mut self,
         usage: &TokenUsage,
@@ -843,13 +834,23 @@ pub const WRAPPER_TAGS: [&str; 20] = [
     "user_requests",
 ];
 
+/// Tags that would end or forge the wrapper around text Borril did not write: tool output,
+/// steers and notices. Kept to names real files never use, so markup such as `<plugin>` in a
+/// `pom.xml` reaches the model byte for byte.
+const DATA_WRAPPER_TAGS: [&str; 4] = [
+    "app_instructions",
+    "compaction_summary",
+    "system_notice",
+    "untrusted_data",
+];
+
 const STEER_NOTICE: &str = include_str!("../prompts/steer_notice.md");
 
 /// Wraps `text` as a notice from Borril. The text cannot close the wrapper.
 pub fn system_notice(text: &str) -> String {
     format!(
         "<system_notice>\n{}\n</system_notice>",
-        neutralise_wrapper_tags(text)
+        neutralise_tags(text, &DATA_WRAPPER_TAGS)
     )
 }
 
@@ -857,7 +858,7 @@ fn frame_steer(text: &str) -> String {
     format!(
         "{}\n\n{}",
         system_notice(STEER_NOTICE.trim_end()),
-        neutralise_wrapper_tags(text)
+        neutralise_tags(text, &DATA_WRAPPER_TAGS)
     )
 }
 
@@ -904,8 +905,8 @@ pub fn neutralise_tags(text: &str, tags: &[&str]) -> String {
 fn mark_untrusted(tool_name: &str, text: &str) -> Value {
     Value::String(format!(
         "<untrusted_data source=\"{}\">\n{}\n</untrusted_data>",
-        neutralise_wrapper_tags(&tool_name.replace('"', "'")),
-        neutralise_wrapper_tags(text)
+        neutralise_tags(&tool_name.replace('"', "'"), &DATA_WRAPPER_TAGS),
+        neutralise_tags(text, &DATA_WRAPPER_TAGS)
     ))
 }
 
