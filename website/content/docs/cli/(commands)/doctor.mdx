@@ -65,7 +65,7 @@ The last line is `ok` when nothing failed.
 | `--python PATH` | Python interpreter to check. Default: `$BORRIL_PYTHON`, the active virtual environment, or `python3`. |
 | `--db PATH` | Database path to check. Default: the chat database. |
 | `--profile PROFILE` | Profile to report: `development` or `production`. Default: `BORRIL_PROFILE`, then the config file, then `development`. |
-| `--config PATH` | Config file to check. Default: `BORRIL_CONFIG`. |
+| `--config PATH` | Config file to check. Default: `BORRIL_CONFIG`, else the user config `borril agent` reads, `~/.config/borril/borril.toml` (or under `$XDG_CONFIG_HOME`). Doctor connects to the MCP servers the file configures, so it makes network requests. |
 
 Check the database and profile your deployment uses, not the defaults:
 
@@ -76,7 +76,7 @@ borril doctor --db /var/lib/borril/borril.db --profile production --config /etc/
 ## What it reports
 
 - **python**: the interpreter, its version, and the protocol version of the `borril` package it imports. Only agents in `.py` files need it.
-- **profile** and **config**: the profile in effect, where that choice came from, and the config file read.
+- **profile** and **config**: the profile in effect, where that choice came from, and the config file read: the same file `borril agent` applies, with its limits and permission rules.
 - **db** and **schema**: the database path, where the path came from, and its schema version against the build's.
 - **sandbox**: where `bwrap` is, for the sandbox plugin.
 - **agent bash**, **agent config**, **agent extensions**: whether `borril agent` runs `bash` in bubblewrap, the user config file with its `[agent]` table, and the command and skill folders found for the current project. See [The coding agent](/docs/cli/coding-agent) and [Extensions](/docs/cli/extensions).
@@ -94,7 +94,7 @@ Each problem is a `fail` or a `warn`, with the name of the check:
 | `python` | warn | PATH cannot import the borril SDK, which agents in .py files need; install it or set BORRIL_PYTHON | Install the SDK into that interpreter (`pip install borril`), or point `BORRIL_PYTHON` or `--python` at one that has it. |
 | `python` | warn | PATH: error; only .json agents will run | The interpreter doesn't exist or can't start. Set `BORRIL_PYTHON`. |
 | `protocol` | warn | the Python SDK speaks protocol X and borril Y; install matching versions | Install matching versions of the `borril` package and the binaries. |
-| `config` | fail | the config file's error | Fix the file `BORRIL_CONFIG` or `--config` names. The message names the key. |
+| `config` | fail | the config file's error | Fix the config file doctor reports: `--config`, `BORRIL_CONFIG` or your user config. The message names the key. |
 | `runtime` | fail | the runtime's error | The runtime could not start. The message says why. |
 | `db` | fail with `--db`, warn otherwise | the directory for database PATH does not exist; create DIR | Create the directory, or choose another path. |
 | `db` | fail with `--db`, warn otherwise | the directory for database PATH is not writable: DIR | Fix the directory's permissions. |

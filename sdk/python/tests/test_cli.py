@@ -221,6 +221,27 @@ class TestDoctor(unittest.TestCase):
         self.assertIs(report["ok"], True)
         self.assertEqual(report["db"]["path"], str(Path(tmp) / "***.db"))
 
+    def test_reads_the_user_config_that_the_agent_applies(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "borril" / "borril.toml"
+            config.parent.mkdir()
+            config.write_text(
+                "[development.limits]\n"
+                "max_turn_spend_usd = 3\n"
+                "[development.permissions]\n"
+                'rules = ["bash(git *)"]\n'
+            )
+            db = str(Path(tmp) / "agent.db")
+            env = _env(ANTHROPIC_API_KEY=FAKE_KEY, XDG_CONFIG_HOME=tmp)
+            result = _borril("doctor", "--json", "--db", db, env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        profile = json.loads(result.stdout)["profile"]
+        self.assertEqual(profile["config_file"], str(config))
+        limits = {limit["key"]: limit for limit in profile["limits"]}
+        self.assertEqual(limits["max_turn_spend_usd"]["value"], "$3")
+        self.assertEqual(limits["max_turn_spend_usd"]["source"], "config file")
+        self.assertEqual(profile["permissions"], ["bash(git *)=allow"])
+
     def test_unwritable_db_directory_fails(self) -> None:
         result = _borril("doctor", "--db", "/nonexistent/dir/agent.db", env=_env())
         self.assertEqual(result.returncode, 1)
@@ -452,6 +473,17 @@ class TestRun(unittest.TestCase):
         (line,) = self._lines(refused)
         self.assertEqual(line["type"], "error")
         self.assertIn("pass --write", line["message"])
+
+    def test_json_reports_an_error_before_the_turn_as_one_object(self) -> None:
+        refused = self._run(None, "-m", "hi", "--user", "bob", "--json", USER="ada")
+        self.assertEqual(refused.returncode, 2, refused.stderr)
+        self.assertIn("pass --write", refused.stderr)
+        error = json.loads(refused.stdout)
+        self.assertEqual(error["type"], "error")
+        self.assertIn("pass --write", error["message"])
+        jsonl = self._run(None, "-m", "hi", "--user", "bob", "--jsonl", USER="ada")
+        (line,) = self._lines(jsonl)
+        self.assertEqual(error, line)
 
     def test_suspended_turn_exits_three_until_resolved(self) -> None:
         mock = self._mock(

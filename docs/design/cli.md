@@ -16,7 +16,7 @@
 
 ## One-turn commands stream JSON lines in the wire's event shape
 
-**Decision.** `borril run`, `agent` and `chat` take `--jsonl` beside `--json`, and the two exclude each other. With `--jsonl`, stdout carries only JSON objects, one per line and flushed per line: a `start` line, then each event as `{"type":"event","event":...}` where `event` is what the daemon's `agent.event` notification would carry, then a `result` line holding every field of the `--json` report. A run that fails before its turn prints an `error` line and keeps its exit status, and a turn that pauses for approval still exits 3.
+**Decision.** `borril run`, `agent` and `chat` take `--jsonl` beside `--json`, and the two exclude each other. With `--jsonl`, stdout carries only JSON objects, one per line and flushed per line: a `start` line, then each event as `{"type":"event","event":...}` where `event` is what the daemon's `agent.event` notification would carry, then a `result` line holding every field of the `--json` report. A run that fails before its turn prints an `error` line, and with `--json` that same object as its only output, and keeps its exit status, and a turn that pauses for approval still exits 3.
 
 **Why.** Scripts, CI and other harnesses need to follow a turn while it runs, and `--json` reports only at the end. A third event format would drift from the one wire clients already parse, so the CLI passes events through the daemon's own classification, which also keeps its filtering and cleaning, and the redaction the runtime applies before any client sees an event. Nesting events under `event` keeps their tags from ever colliding with the line types, and a `result` equal to the `--json` report lets a consumer switch without losing anything.
 

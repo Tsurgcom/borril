@@ -41,7 +41,7 @@ fn usage_error(message: &str) -> ExitCode {
 }
 
 fn turn_error(output: Output, message: &str) -> ExitCode {
-    if output == Output::Jsonl {
+    if output != Output::Text {
         let _ = jsonl::write_line(&mut std::io::stdout(), &jsonl::error_line(message));
     }
     usage_error(message)
@@ -1771,9 +1771,10 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
             );
         }
     }
+    let config_path = args.config.clone().or_else(|| user_config_file(env_var));
     let mut settings = DaemonOptions {
         profile: args.profile,
-        config_path: args.config.clone(),
+        config_path: config_path.clone(),
         ..DaemonOptions::default()
     };
     let profile_info = match settings.prepare() {
@@ -1793,7 +1794,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
     let catalog_opts = DaemonOptions {
         db: Some(":memory:".into()),
         profile: Some(borril_runtime::Profile::Development),
-        config_path: args.config.clone(),
+        config_path,
         ..DaemonOptions::default()
     };
     match launch(catalog_opts).await.map_err(|e| e.to_string()) {
