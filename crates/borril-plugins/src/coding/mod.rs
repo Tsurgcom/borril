@@ -237,6 +237,7 @@ pub struct CodingPlugin {
     root: PathBuf,
     ask_outside_root: bool,
     protected: Vec<PathBuf>,
+    guarded: Vec<PathBuf>,
     secrets: Vec<String>,
     timeout: Duration,
     max_timeout: Duration,
@@ -260,6 +261,7 @@ impl CodingPlugin {
             root: root.into(),
             ask_outside_root: false,
             protected: Vec::new(),
+            guarded: Vec::new(),
             secrets: Vec::new(),
             timeout: Duration::from_secs(120),
             max_timeout: Duration::from_secs(600),
@@ -291,6 +293,16 @@ impl CodingPlugin {
     /// read-only too; without it, `bash` is governed only by its own rules.
     pub fn protect_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.protected.push(path.into());
+        self
+    }
+
+    /// Keeps `path`, relative to the root or absolute, out of the agent's own hands: the file
+    /// tools refuse to change anything under it, a `bash` command that writes there always
+    /// asks a person, and with the [`os_sandbox`](Self::os_sandbox) running, `bash` sees it
+    /// read-only unless a person approved the command. Use it for a folder whose files run
+    /// as the user, such as the project's hook scripts.
+    pub fn guard_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.guarded.push(path.into());
         self
     }
 
@@ -380,21 +392,25 @@ impl CodingPlugin {
 
     fn project(&self) -> Project {
         let root = paths::canonical_root(&self.root);
-        let protected = self
-            .protected
-            .iter()
-            .map(|p| {
-                let joined = if p.is_absolute() {
-                    p.clone()
-                } else {
-                    root.join(p)
-                };
-                paths::canonical_root(&joined)
-            })
-            .collect();
+        let under_root = |paths: &[PathBuf]| -> Vec<PathBuf> {
+            paths
+                .iter()
+                .map(|p| {
+                    let joined = if p.is_absolute() {
+                        p.clone()
+                    } else {
+                        root.join(p)
+                    };
+                    paths::canonical_root(&joined)
+                })
+                .collect()
+        };
+        let protected = under_root(&self.protected);
+        let guarded = under_root(&self.guarded);
         Project {
             root,
             protected,
+            guarded,
             guard: None,
         }
     }
@@ -633,8 +649,7 @@ impl Plugin for CodingPlugin {
         let secrets = Arc::new(secret_rules(&self.secrets));
         let read_subject = path_subject(&root, "path", false, ask_outside);
         let shell = Arc::new(Shell::new(
-            root.clone(),
-            project.protected.clone(),
+            &project,
             self.timeout,
             self.max_timeout.max(self.timeout),
             self.max_output,

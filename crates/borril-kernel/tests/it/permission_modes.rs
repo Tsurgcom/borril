@@ -1626,6 +1626,7 @@ fn shell_settings(mode: PermissionMode, sandboxed: bool) -> PermissionSettings {
                 root: "/home/me/proj".into(),
                 read_tool: Some("read".into()),
                 sandboxed,
+                guarded: vec!["/home/me/proj/.borril".into()],
             }),
         },
     );

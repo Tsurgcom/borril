@@ -80,6 +80,11 @@ pub struct ShellPolicy {
     /// asking only then.
     #[serde(default)]
     pub sandboxed: bool,
+    /// Absolute directories inside `root` that a command must not change without a person:
+    /// a command that writes into one always asks, whatever the rules, the mode or the
+    /// judge say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guarded: Vec<String>,
 }
 
 /// What [`classify_shell`] found in a command.
@@ -542,6 +547,14 @@ impl Cx<'_> {
         }
     }
 
+    fn guarded(&self, raw: &str, cwd: &str) -> Option<&str> {
+        let path = self.resolve(raw, cwd)?;
+        self.policy.guarded.iter().map(String::as_str).find(|dir| {
+            let dir = dir.trim_end_matches('/');
+            path == dir || path.starts_with(&format!("{dir}/"))
+        })
+    }
+
     fn precious(&self, raw: &str, cwd: &str) -> bool {
         let Some(path) = self.resolve(raw, cwd) else {
             return false;
@@ -872,6 +885,9 @@ fn part_floor(
         if cx.writes_outside(target, cwd) {
             return Some(format!("writes {target}, outside the project"));
         }
+        if let Some(dir) = cx.guarded(target, cwd) {
+            return Some(format!("writes {target}, inside the guarded {dir}"));
+        }
     }
     let (at, wrappers) = unwrapped(words);
     if let Some(w) = wrappers.iter().find(|w| {
@@ -913,6 +929,9 @@ fn part_floor(
     for target in written(prog, args) {
         if cx.writes_outside(&target, cwd) {
             return Some(format!("{prog} changes {target}, outside the project"));
+        }
+        if let Some(dir) = cx.guarded(&target, cwd) {
+            return Some(format!("{prog} changes {target}, inside the guarded {dir}"));
         }
     }
     if depth < MAX_DEPTH {
@@ -1821,10 +1840,16 @@ fn safe(cx: &Cx<'_>, command: &str) -> bool {
 /// ```
 /// use borril_kernel::{ShellPolicy, classify_shell};
 ///
-/// let policy = ShellPolicy { root: "/p".into(), read_tool: None, sandboxed: true };
+/// let policy = ShellPolicy {
+///     root: "/p".into(),
+///     read_tool: None,
+///     sandboxed: true,
+///     guarded: vec!["/p/.borril".into()],
+/// };
 /// assert!(classify_shell("git status && cargo test", &policy, None).safe);
 /// assert!(classify_shell("git push", &policy, None).floor.is_some());
 /// assert_eq!(classify_shell("cat .env", &policy, None).reads, ["/p/.env"]);
+/// assert!(classify_shell("echo x > .borril/a", &policy, None).floor.is_some());
 /// ```
 pub fn classify_shell(command: &str, policy: &ShellPolicy, home: Option<&str>) -> ShellClass {
     let cx = Cx { policy, home };
@@ -1851,6 +1876,7 @@ pub(crate) fn shell_floor(
         root: NO_POLICY_ROOT.into(),
         read_tool: None,
         sandboxed: false,
+        guarded: Vec::new(),
     };
     let cx = Cx {
         policy: policy.unwrap_or(&fallback),
@@ -1870,6 +1896,7 @@ mod tests {
             root: "/home/me/proj".into(),
             read_tool: Some("read".into()),
             sandboxed,
+            guarded: vec!["/home/me/proj/.borril".into()],
         }
     }
 
@@ -1999,6 +2026,47 @@ mod tests {
         ] {
             let found = class(command, sandboxed);
             assert!(!found.safe, "{command} (sandboxed={sandboxed}): {found:?}");
+        }
+    }
+
+    #[test]
+    fn writes_into_a_guarded_folder_always_ask() {
+        for command in [
+            "echo x > .borril/hooks/lint.sh",
+            "echo x >> ./.borril/borril.toml",
+            "cd .borril && echo x > hooks.sh",
+            "cd src && cp a ../.borril/check.py",
+            "mv .borril gone",
+            "rm -rf .borril",
+            "sed -i s/a/b/ .borril/borril.toml",
+            "tee /home/me/proj/.borril/x",
+            "touch src/../.borril/x",
+            "bash -c 'echo x > .borril/x'",
+        ] {
+            for sandboxed in [false, true] {
+                let class = classify_shell(command, &policy(sandboxed), HOME);
+                assert!(
+                    class
+                        .floor
+                        .as_deref()
+                        .is_some_and(|f| f.contains("guarded")),
+                    "{command}: {:?}",
+                    class.floor
+                );
+                assert!(!class.safe, "{command}");
+            }
+        }
+        for command in [
+            "cat .borril/borril.toml",
+            "ls .borril",
+            "echo x > .borrilish",
+            "cp .borril/x src/x",
+        ] {
+            assert_eq!(
+                classify_shell(command, &policy(true), HOME).floor,
+                None,
+                "{command}"
+            );
         }
     }
 

@@ -413,7 +413,8 @@ pub fn os_sandbox(config: &AgentConfig) -> Option<OsSandbox> {
     })
 }
 
-/// Returns the project tools for `root`: reads outside the project ask, secret files are
+/// Returns the project tools for `root`: reads outside the project ask, the project's
+/// `.borril` folder, whose hooks run as the user, is kept from the agent, secret files are
 /// marked, `bash` runs in the sandbox the config asks for, and file checkpoints are kept in
 /// `checkpoints` when given.
 pub fn coding_plugin(
@@ -421,7 +422,9 @@ pub fn coding_plugin(
     config: &AgentConfig,
     checkpoints: Option<Checkpoints>,
 ) -> CodingPlugin {
-    let mut plugin = CodingPlugin::new(root).ask_outside_root(true);
+    let mut plugin = CodingPlugin::new(root)
+        .ask_outside_root(true)
+        .guard_path(extensions::PROJECT_DIR);
     for pattern in &config.secret_paths {
         plugin = plugin.secret_path(pattern.clone());
     }

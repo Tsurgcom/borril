@@ -9,6 +9,7 @@ pub(crate) type Guard = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
 pub(crate) struct Project {
     pub(crate) root: PathBuf,
     pub(crate) protected: Vec<PathBuf>,
+    pub(crate) guarded: Vec<PathBuf>,
     pub(crate) guard: Option<Guard>,
 }
 
@@ -76,7 +77,22 @@ impl Project {
     }
 
     pub(crate) fn resolve_for_write(&self, raw: &str) -> Result<Resolved, ToolError> {
+        let named = self.expand(raw);
         let resolved = self.resolve(raw)?;
+        if let Some(dir) = self.guarded.iter().find(|dir| {
+            let real_dir = real_path(dir);
+            [&named, &resolved.real]
+                .iter()
+                .any(|path| path.starts_with(dir) || path.starts_with(&real_dir))
+        }) {
+            return Err(ToolError::model(format!(
+                "{} is inside {}, which the file tools never change: it holds the project's \
+                 hooks and settings, which run as the user outside the sandbox. Ask the user \
+                 to change it.",
+                self.show(&named),
+                self.show(dir)
+            )));
+        }
         if resolved.real.strip_prefix(&self.root).is_ok_and(|rel| {
             rel.components()
                 .any(|part| part == Component::Normal(".git".as_ref()))
@@ -127,6 +143,7 @@ mod tests {
         let project = Project {
             root: canonical_root(&dir.join("proj")),
             protected: Vec::new(),
+            guarded: Vec::new(),
             guard: Some(Arc::new(|real: &Path| {
                 real.to_string_lossy()
                     .contains("/secrets")
@@ -167,6 +184,7 @@ mod tests {
         let project = Project {
             root: canonical_root(&dir.join("proj")),
             protected: Vec::new(),
+            guarded: Vec::new(),
             guard: None,
         };
         let outside_env = canonical_root(&dir.join("outside")).join(".env");
