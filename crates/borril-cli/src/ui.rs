@@ -1963,6 +1963,13 @@ impl<W: Write> Ui<W> {
         self.session.as_ref().map(Link::label)
     }
 
+    fn show_head_move(&mut self, verb: &str, report: &borril_kernel::HeadMoveReport) {
+        let report = serde_json::to_value(report).unwrap_or_default();
+        for (text, warning) in head_move_lines(verb, &report) {
+            self.say(text, if warning { Tone::Notice } else { Tone::Dim });
+        }
+    }
+
     async fn render(&mut self, event: AgentEvent) {
         match event {
             AgentEvent::TurnStarted { turn_id, .. } => {
@@ -2141,14 +2148,8 @@ impl<W: Write> Ui<W> {
                 self.say(format!("(missed {missed} events)"), Tone::Dim);
                 self.resync().await;
             }
-            AgentEvent::TurnsUndone { report } => self.say(
-                format!("↶ undid {} turn(s)", report.turn_ids.len()),
-                Tone::Dim,
-            ),
-            AgentEvent::TurnsRedone { report } => self.say(
-                format!("↷ redid {} turn(s)", report.turn_ids.len()),
-                Tone::Dim,
-            ),
+            AgentEvent::TurnsUndone { report } => self.show_head_move("undid", &report),
+            AgentEvent::TurnsRedone { report } => self.show_head_move("redid", &report),
             AgentEvent::InteractionAnswered {
                 turn_id,
                 interaction_id,
@@ -2327,14 +2328,6 @@ impl<W: Write> Ui<W> {
                 }
             }
             Some(OutcomeAction::HeadMove) if !outcome.is_error => {
-                let verb = if outcome.name == "undo" {
-                    "undid"
-                } else {
-                    "redid"
-                };
-                for (text, warning) in head_move_lines(verb, &outcome.result) {
-                    self.say(text, if warning { Tone::Notice } else { Tone::Dim });
-                }
                 if self.commands.iter().any(|c| c.name == "checkpoints")
                     && let Some(session) = self.session.clone()
                     && let Some(target) = restore_target(&outcome.name, &outcome.result)
