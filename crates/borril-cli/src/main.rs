@@ -1545,6 +1545,230 @@ async fn agents_history(args: HistoryArgs) -> Result<(), String> {
     Ok(())
 }
 
+fn refuse(code: u8, message: &str) -> ExitCode {
+    eprintln!("borril: {}", clean_line(message));
+    ExitCode::from(code)
+}
+
+fn confirm_delete(question: &str) -> bool {
+    eprint!("{question} [y/N] ");
+    let _ = std::io::stderr().flush();
+    let mut answer = String::new();
+    if std::io::stdin().read_line(&mut answer).is_err() {
+        return false;
+    }
+    matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+fn left_behind(db: &Path, template: &str) -> Vec<String> {
+    let mut kept = Vec::new();
+    if template == borril_agent::AGENT_ID
+        && let Some(dir) = db.parent().map(|dir| dir.join("checkpoints"))
+        && dir.is_dir()
+    {
+        kept.push(format!(
+            "the coding agent's file checkpoints in {}; /clear in borril agent removes them",
+            dir.display()
+        ));
+    }
+    kept
+}
+
+async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
+    let agent = &args.agent;
+    let (db, template) = match locate(Some(&agent.agent), &agent.source).await {
+        Ok((db, template)) => (db, template.unwrap_or_default()),
+        Err(e) => return refuse(EXIT_FAILED, &e),
+    };
+    let user = if args.all_users {
+        None
+    } else {
+        let who =
+            match identity::resolve(agent.user.clone(), args.write, false, login_name(env_var)) {
+                Ok(who) => who,
+                Err(e) => return refuse(EXIT_USAGE, &e),
+            };
+        if !who.writable {
+            return refuse(
+                EXIT_USAGE,
+                &format!(
+                    "{} is not your login name; pass --write to delete {}'s agent",
+                    who.user, who.user
+                ),
+            );
+        }
+        Some(who.user)
+    };
+    let rows = match agents::open(&db) {
+        Ok(store) => match agents::list(&store, Some(&template)).await {
+            Ok(rows) => rows,
+            Err(e) => return refuse(EXIT_FAILED, &e),
+        },
+        Err(e) => return refuse(EXIT_FAILED, &e),
+    };
+    let rows: Vec<_> = rows
+        .into_iter()
+        .filter(|row| user.as_deref().is_none_or(|u| agents::user_of(row) == u))
+        .collect();
+    let whom = match &user {
+        Some(user) => format!(
+            "agent {} for user {}",
+            clean_line(&template),
+            clean_line(user)
+        ),
+        None => format!("agent {} for every user", clean_line(&template)),
+    };
+    let mut kept = Vec::new();
+    let mut cleaned = None;
+    if rows.is_empty() && user.is_some() {
+        if agent.source.json {
+            println!(
+                "{}",
+                json!({ "agent": template, "user": user, "deleted": [] })
+            );
+        } else {
+            println!("nothing stored for {whom} in {}", db.display());
+        }
+        return ExitCode::SUCCESS;
+    }
+    if !args.yes {
+        if !std::io::stdin().is_terminal() {
+            return refuse(
+                EXIT_USAGE,
+                "stdin is not a terminal, so borril cannot ask; pass --yes to delete",
+            );
+        }
+        for line in agents::table(&rows, borril_runtime::time::now_epoch_ms()) {
+            eprintln!("{line}");
+        }
+        if !confirm_delete(&format!(
+            "Delete the {whom} in {}? This cannot be undone.",
+            db.display()
+        )) {
+            eprintln!("kept the agent");
+            return ExitCode::from(EXIT_FAILED);
+        }
+    }
+    let db_arg = db.to_string_lossy().into_owned();
+    let label = terminal_label(user.as_deref().unwrap_or("delete"));
+    let remote = match borril_cli::link::attach_socket(&db_arg) {
+        Some(socket) => borril_cli::link::Remote::connect(&socket, false, label)
+            .await
+            .ok(),
+        None => None,
+    };
+    let deleted: Result<Vec<Value>, String> = if let Some(remote) = remote {
+        let Some(user) = &user else {
+            return refuse(
+                EXIT_USAGE,
+                &format!(
+                    "another process holds {} and serves it on its attach socket, which can \
+                     delete one user's agent only; stop that process, or delete from the host \
+                     with Agent.delete() or agent.delete",
+                    db.display()
+                ),
+            );
+        };
+        if let Err(e) = check_attached(&remote, &template, &db_arg).await {
+            return refuse(EXIT_USAGE, &e);
+        }
+        let link = Backend::Remote(remote).session(&template, user.clone());
+        match link
+            .invoke_command("delete", json!({ "confirm": true }))
+            .await
+        {
+            Ok(borril_cli::link::Submitted::Command(outcome)) if !outcome.is_error => {
+                Ok(vec![outcome.result]
+                    .into_iter()
+                    .filter(|d| d["existed"] == true)
+                    .collect())
+            }
+            Ok(borril_cli::link::Submitted::Command(outcome)) => Err(outcome.result.to_string()),
+            Ok(_) => Err("the process holding the database did not delete the agent".into()),
+            Err(e) => Err(e),
+        }
+    } else {
+        let launched = match open_local(Some(db_arg.clone()), LocalMode::Plain).await {
+            Ok(launched) => launched,
+            Err(e) if e.downcast_ref::<borrild::DatabaseHeld>().is_some() => {
+                return refuse(
+                    EXIT_USAGE,
+                    &format!(
+                        "another process holds {} ({e}) and does not answer on its attach \
+                         socket; stop it, then delete again",
+                        db.display()
+                    ),
+                );
+            }
+            Err(e) => return refuse(EXIT_FAILED, &e.to_string()),
+        };
+        kept = left_behind(&db, &template);
+        if launched.config.sandbox_root.is_some() && !launched.temporary_sandbox {
+            cleaned = Some(launched.sandbox_root.clone());
+        }
+        let runtime = launched.runtime.clone();
+        let result = match &user {
+            Some(user) => runtime
+                .delete_instance(&borril_kernel::InstanceId::new(
+                    template.clone(),
+                    user.clone(),
+                ))
+                .await
+                .map(|deletion| vec![deletion]),
+            None => runtime.delete_agent(&template).await,
+        };
+        let _ = runtime
+            .shutdown_with_timeout(std::time::Duration::from_secs(5))
+            .await;
+        if launched.temporary_sandbox {
+            let _ = std::fs::remove_dir_all(&launched.sandbox_root);
+        }
+        result
+            .map(|deletions| {
+                deletions
+                    .into_iter()
+                    .filter(|d| d.existed)
+                    .map(|d| serde_json::to_value(d).unwrap_or_default())
+                    .collect()
+            })
+            .map_err(|e| e.to_string())
+    };
+    let deleted = match deleted {
+        Ok(deleted) => deleted,
+        Err(e) => return refuse(EXIT_FAILED, &e),
+    };
+    if agent.source.json {
+        println!(
+            "{}",
+            json!({
+                "agent": template,
+                "user": user,
+                "deleted": deleted,
+                "sandbox_root": cleaned,
+                "left_behind": kept,
+            })
+        );
+    } else {
+        for deletion in &deleted {
+            println!(
+                "deleted {} ({} entries)",
+                clean_line(deletion["instance_id"].as_str().unwrap_or_default()),
+                deletion["history_entries"]
+            );
+        }
+        if deleted.is_empty() {
+            println!("nothing stored for {whom} in {}", db.display());
+        }
+        if let Some(root) = cleaned.filter(|_| !deleted.is_empty()) {
+            println!("removed their sandbox workspaces under {}", root.display());
+        }
+        for line in &kept {
+            println!("left behind: {line}");
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn config_rules(
     file: Option<&borril_runtime::ConfigFile>,
     profile: borril_runtime::Profile,
@@ -1563,6 +1787,7 @@ async fn cmd_agents(command: AgentsCommand) -> ExitCode {
         AgentsCommand::List(args) => agents_list(args).await,
         AgentsCommand::Show(args) => agents_show(args).await,
         AgentsCommand::History(args) => agents_history(args).await,
+        AgentsCommand::Delete(args) => return agents_delete(args).await,
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

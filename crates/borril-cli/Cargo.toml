@@ -37,3 +37,4 @@ uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
 borril-providers = { path = "../borril-providers" }
+rusqlite.workspace = true

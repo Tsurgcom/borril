@@ -317,3 +317,191 @@ async fn printenv_in_a_child_with_credentials() {
     let _ = std::fs::remove_dir_all(&dir);
     println!("masking checked");
 }
+
+async fn seeded(db: &Path) -> borrild::launch::Launched {
+    let launched = launch(DaemonOptions {
+        db: Some(db.to_string_lossy().into_owned()),
+        ..DaemonOptions::default()
+    })
+    .await
+    .unwrap();
+    let runtime = launched.runtime.clone();
+    runtime
+        .register_provider(Arc::new(ScriptedProvider::new(
+            "mock",
+            vec![reply("Hi Ada."), reply("Hi Bob."), reply("Noted.")],
+        )))
+        .await;
+    for agent in ["coach", "notes"] {
+        runtime
+            .register_agent(AgentDef::new(agent).model("mock/demo-1"))
+            .await
+            .unwrap();
+    }
+    for (agent, user) in [("coach", "ada"), ("coach", "bob"), ("notes", "ada")] {
+        runtime.session(agent, user).run("Hello").await.unwrap();
+    }
+    launched
+}
+
+fn stored(db: &Path) -> Vec<String> {
+    let listed = borril(db, &["agents", "list", "--json"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let rows: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let mut ids: Vec<String> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["instance_id"].as_str().unwrap().to_string())
+        .collect();
+    ids.sort();
+    ids
+}
+
+fn rows_naming(db: &Path, needle: &str) -> i64 {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let tables: Vec<String> = conn
+        .prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'vault_fts%'",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut total = 0;
+    for table in tables {
+        let columns: Vec<String> = conn
+            .prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for column in columns {
+            let n: i64 = conn
+                .query_row(
+                    &format!("SELECT count(*) FROM {table} WHERE CAST({column} AS TEXT) LIKE ?1"),
+                    [format!("%{needle}%")],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            total += n;
+        }
+    }
+    total
+}
+
+fn workspace(db: &Path, agent: &str, user: &str) -> std::path::PathBuf {
+    let mut root = db.as_os_str().to_owned();
+    root.push(".sandbox");
+    let sandbox = borril_plugins::SandboxPlugin::new(std::path::PathBuf::from(root));
+    let id = borril_kernel::InstanceId::new(agent, user);
+    drop(sandbox.lease_workspace(&id).unwrap());
+    sandbox.workspace_dir(&id)
+}
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("{name}_{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_delete_removes_one_users_agent_or_every_users() {
+    let dir = temp_dir("borril_cli_delete");
+    let db = dir.join("coach.borril.db");
+    let launched = seeded(&db).await;
+    launched
+        .runtime
+        .session("notes", "ada")
+        .schedule_once(std::time::Duration::from_millis(1_500), "stretch")
+        .await
+        .unwrap();
+    launched
+        .runtime
+        .shutdown_with_timeout(std::time::Duration::from_secs(5))
+        .await;
+    drop(launched);
+    let bobs = workspace(&db, "coach", "bob");
+    let notes = workspace(&db, "notes", "ada");
+    assert!(bobs.is_dir() && notes.is_dir());
+    tokio::time::sleep(std::time::Duration::from_millis(1_600)).await;
+
+    let unasked = borril(&db, &["agents", "delete", "coach"]);
+    assert_eq!(unasked.status.code(), Some(2), "{unasked:?}");
+    assert!(String::from_utf8_lossy(&unasked.stderr).contains("--yes"));
+
+    let foreign = borril(
+        &db,
+        &["agents", "delete", "coach", "--user", "bob", "--yes"],
+    );
+    assert_eq!(foreign.status.code(), Some(2), "{foreign:?}");
+    assert!(String::from_utf8_lossy(&foreign.stderr).contains("--write"));
+    assert_eq!(stored(&db), ["coach:ada", "coach:bob", "notes:ada"]);
+
+    let missing = borril(&db, &["agents", "delete", "gone.json", "--yes"]);
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+
+    let own = borril(&db, &["agents", "delete", "coach", "--yes", "--json"]);
+    assert!(own.status.success(), "{own:?}");
+    let report: serde_json::Value = serde_json::from_slice(&own.stdout).unwrap();
+    assert_eq!(report["user"], "ada");
+    assert_eq!(report["deleted"][0]["instance_id"], "coach:ada");
+    assert_eq!(report["deleted"].as_array().unwrap().len(), 1);
+    assert_eq!(stored(&db), ["coach:bob", "notes:ada"]);
+
+    let again = borril(&db, &["agents", "delete", "coach", "--yes"]);
+    assert!(again.status.success(), "{again:?}");
+    assert!(String::from_utf8_lossy(&again.stdout).contains("nothing stored"));
+
+    let every = borril(
+        &db,
+        &[
+            "agents",
+            "delete",
+            "coach",
+            "--all-users",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert!(every.status.success(), "{every:?}");
+    let report: serde_json::Value = serde_json::from_slice(&every.stdout).unwrap();
+    assert_eq!(report["deleted"][0]["instance_id"], "coach:bob");
+    assert_eq!(stored(&db), ["notes:ada"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_delete_goes_through_a_live_holder_or_refuses() {
+    let dir = temp_dir("borril_cli_delete_held");
+    let db = dir.join("coach.borril.db");
+    let launched = seeded(&db).await;
+
+    let held = borril(&db, &["agents", "delete", "coach", "--yes"]);
+    assert_eq!(held.status.code(), Some(2), "{held:?}");
+    assert!(String::from_utf8_lossy(&held.stderr).contains("another process holds"));
+    assert_eq!(stored(&db), ["coach:ada", "coach:bob", "notes:ada"]);
+
+    let attach =
+        borrild::serve_attach_in_process(launched.runtime.clone(), launched.config.clone());
+    assert!(attach.is_some());
+    let every = borril(&db, &["agents", "delete", "coach", "--all-users", "--yes"]);
+    assert_eq!(every.status.code(), Some(2), "{every:?}");
+    assert_eq!(stored(&db), ["coach:ada", "coach:bob", "notes:ada"]);
+
+    let own = borril(&db, &["agents", "delete", "coach", "--yes", "--json"]);
+    assert!(own.status.success(), "{own:?}");
+    let report: serde_json::Value = serde_json::from_slice(&own.stdout).unwrap();
+    assert_eq!(report["deleted"][0]["instance_id"], "coach:ada");
+    assert_eq!(stored(&db), ["coach:bob", "notes:ada"]);
+
+    borrild::stop_attach_socket(attach).await;
+    launched
+        .runtime
+        .shutdown_with_timeout(std::time::Duration::from_secs(5))
+        .await;
+    drop(launched);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -98,11 +98,12 @@ pub enum Command {
         after_help = AGENT_MODES
     )]
     Agent(CodingArgs),
-    /// Inspect the agents a database holds, without changing anything
+    /// Inspect the agents a database holds, or delete one
     #[command(
         subcommand,
-        long_about = "Inspect the agents a database holds, without changing anything.\n\n\
-            The database is read without its lock, so this works while a host serves it."
+        long_about = "Inspect the agents a database holds, or delete one.\n\n\
+            list, show and history change nothing and read the database without its lock, \
+            so they work while a host serves it. delete is the one subcommand that writes."
     )]
     Agents(AgentsCommand),
     /// Check the setup, without showing secrets
@@ -354,6 +355,37 @@ pub enum AgentsCommand {
     Show(AgentRef),
     /// Print an agent's recent conversation
     History(HistoryArgs),
+    /// Delete an agent's stored conversation and memory, for one user or every user
+    #[command(
+        long_about = "Delete what a database stores for an agent: its conversation, memory, \
+            schedules, approvals, artifacts, usage records and subagents. This cannot be \
+            undone.\n\n\
+            By default deletes your own agent, the one borril repl opens for your login name. \
+            --user deletes another user's, which needs --write; --all-users deletes the \
+            agent for every user. The agent's file is never touched, and the next \
+            conversation starts empty.\n\n\
+            Shows what will be deleted and asks first; pass --yes when stdin is not a \
+            terminal. When another process holds the database, one user's agent is deleted \
+            through that process if it runs the agent; otherwise borril refuses and exits 2."
+    )]
+    Delete(DeleteArgs),
+}
+
+/// Flags of `borril agents delete`.
+#[derive(Debug, Args)]
+pub struct DeleteArgs {
+    /// Which agent.
+    #[command(flatten)]
+    pub agent: AgentRef,
+    /// Allow deleting the agent of a user other than your login name
+    #[arg(long)]
+    pub write: bool,
+    /// Delete the agent for every user
+    #[arg(long, conflicts_with_all = ["user", "write"])]
+    pub all_users: bool,
+    /// Delete without asking
+    #[arg(short, long)]
+    pub yes: bool,
 }
 
 /// Where `borril agents` reads.

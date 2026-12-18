@@ -284,6 +284,7 @@ dependencies = [
  "futures",
  "ignore",
  "pulldown-cmark",
+ "rusqlite",
  "serde",
  "serde_json",
  "similar",
