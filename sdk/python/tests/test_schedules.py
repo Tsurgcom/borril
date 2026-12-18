@@ -115,7 +115,7 @@ async def wait_for_finished_turn(agent: Agent, instance_id: str) -> dict:
     for _ in range(200):
         res = await agent.client.events_since(instance_id, after_seq=0, limit=100)
         for rec in res.get("events", []):
-            if "TurnFinished" in (rec.get("event") or {}):
+            if rec["type"] in ("turn.completed", "turn.failed", "turn.gate_failed"):
                 return rec
         await asyncio.sleep(0.05)
     raise AssertionError(f"no scheduled turn finished on {instance_id}")
@@ -165,7 +165,7 @@ class TestSchedules(unittest.IsolatedAsyncioTestCase):
 
                 soon = await session.schedule("Follow up now.", delay=0.05)
                 rec = await wait_for_finished_turn(agent, session.instance_id)
-                self.assertIn("Completed", rec["event"]["TurnFinished"]["outcome"])
+                self.assertEqual(rec["type"], "turn.completed")
                 self.assertEqual(await session.schedules(), [])
 
                 history = await session.history()

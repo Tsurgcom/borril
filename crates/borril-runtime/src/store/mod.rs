@@ -353,6 +353,21 @@ pub struct LiveTurnStatus {
     pub started_at_ms: u64,
     #[serde(default)]
     pub spend: TurnSpend,
+    /// The tool call running now, if any.
+    #[serde(default)]
+    pub tool: Option<LiveToolCall>,
+    /// What the model has written so far in the turn's latest step.
+    #[serde(default)]
+    pub text: String,
+}
+
+/// A tool call a running turn is executing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveToolCall {
+    /// The call's id.
+    pub call_id: String,
+    /// The tool's name.
+    pub name: String,
 }
 
 /// Where a running turn stands against its spending limit, counted across its whole subagent tree.

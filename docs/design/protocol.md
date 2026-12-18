@@ -58,6 +58,14 @@ A coding agent keeps one conversation per user per project, in a database under 
 
 **Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borrild/src/bridge.rs](../../crates/borrild/src/bridge.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)
 
+## Two live layers for two audiences, and stored events speak the notification vocabulary
+
+**Decision.** The daemon keeps two live event layers on purpose. The `turn.*`, `tool.*` and `stream.*` notifications are the coarse lifecycle a host or a web backend follows by subscription and resumes by cursor. `agent.event`, what `watch` yields, is the rich `AgentEvent` stream for terminals, live only. From protocol 0.16, records from `instance.events_since` use the first vocabulary: `{type, event_seq, turn_id, durable: true, created_at_ms, data}`, where `type` is the notification's name and `data` its fields less the envelope. One JSON Schema, [durable-event.schema.json](../../crates/borrild/schema/durable-event.schema.json), describes the stored set. The `instance.subscribe` reply carries `active_turn`, `{turn_id, state, tool, text}` or `null`, so a subscriber that arrives mid-turn learns what is running without waiting for the next event. A 0.15 connection keeps the stored `HostEvent` records.
+
+**Why.** The old record was the Rust type's own serde form, so a client parsed one shape from the store and another from the stream for the same event, and enum tags leaked into web APIs. A terminal needs message starts, reasoning and per-call usage that a backend does not want to store or replay, and a backend needs a cursor-resumable stream that a terminal does not, so merging the layers would burden both. The snapshot closes the gap between subscribing and the first live event, which for a long tool call can be minutes.
+
+**Code.** [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borril-runtime/src/actor.rs](../../crates/borril-runtime/src/actor.rs), [crates/borril-cli/src/link.rs](../../crates/borril-cli/src/link.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)
+
 ## A cursor that cannot be served is refused, never echoed
 
 **Decision.** `instance.events_since` and `instance.subscribe` keep `after_seq`. From protocol 0.16 their replies report `latest_seq`, the newest stored seq whatever cursor was asked for, and `oldest_seq`, the oldest seq still stored, or `latest_seq + 1` when none is. The daemon checks a cursor before it reads: a non-zero `after_seq` below `first_event_seq - 1`, from an erased earlier instance of the id, or below `oldest_seq - 1`, pruned, is refused as expired; only then is one past `latest_seq` refused as invalid. Both errors carry `after_seq`, `latest_seq` and `oldest_seq`. A 0.15 connection keeps the echoed cursor and no checks.

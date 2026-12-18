@@ -1403,9 +1403,12 @@ class GateContext:
 
 @dataclass(frozen=True)
 class BorrilEvent:
-    """A low-level event from the daemon's `BorrilClient.events_since` stream.
+    """A low-level event notification from a subscription or turn stream.
 
-    Higher-level users receive `AgentEvent` objects from `Session.stream`.
+    Durable events share their `type` and fields with the records
+    `BorrilClient.events_since` returns, so one parser reads both. Live events
+    have `durable` false and no `event_seq`. Higher-level users receive
+    `AgentEvent` objects from `Session.stream`.
     """
 
     type: str

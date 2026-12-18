@@ -44,10 +44,6 @@ from examples.gateway.core import (  # noqa: E402
 )
 
 AGENT = "shop"
-_DURABLE_ALIASES = {
-    "TurnFinished": "turn.completed",
-    "TurnSuspended": "turn.suspended",
-}
 USER_HEADER = "x-test-user"
 
 
@@ -271,8 +267,7 @@ class GatewayCase(unittest.IsolatedAsyncioTestCase):
         for _ in range(200):
             status, body = await self.http.call("GET", "/v1/events?cursor=0", user)
             self.assertEqual(status, 200, body)
-            names = {kind, _DURABLE_ALIASES.get(kind, kind)}
-            hits = [e for e in body["events"] if e["type"] in names]
+            hits = [e for e in body["events"] if e["type"] == kind]
             if len(hits) >= n:
                 return list(body["events"])
             await asyncio.sleep(0.05)
@@ -329,7 +324,7 @@ class TestIsolation(GatewayCase):
             },
         )
         self.assertEqual(status, 202)
-        await self.wait_event("alice", "TurnSuspended")
+        await self.wait_event("alice", "turn.suspended")
         alice = Principal("alice")
         self.assertNotIn("alice", self.gateway.instance_for(alice))
         self.assertNotEqual(
@@ -360,7 +355,7 @@ class TestIsolation(GatewayCase):
     ) -> None:
         """G-03: an unscoped client connection keeps access to every key."""
         await self.send("alice", "pay")
-        await self.wait_event("alice", "TurnSuspended")
+        await self.wait_event("alice", "turn.suspended")
         alice_inst = self.gateway.instance_for(Principal("alice"))
         client = await self.raw_client()
         listed = await client.list_instances(template_id=AGENT, lifecycle="suspended")
@@ -375,7 +370,7 @@ class TestIsolation(GatewayCase):
     async def test_g03_a_scoped_connection_is_refused_other_keys(self) -> None:
         """G-03: a connection scoped at hello reaches only its own keys."""
         await self.send("alice", "pay")
-        await self.wait_event("alice", "TurnSuspended")
+        await self.wait_event("alice", "turn.suspended")
         alice_inst = self.gateway.instance_for(Principal("alice"))
         alice_key = alice_inst.split(":", 1)[1]
         mine = await self.raw_client(scope={"keys": [alice_key]})
@@ -400,8 +395,8 @@ class TestIsolation(GatewayCase):
         """G-04: instance.list filters by key, so one user's approvals list alone."""
         await self.send("alice", "pay")
         await self.send("bob", "pay")
-        await self.wait_event("alice", "TurnSuspended")
-        await self.wait_event("bob", "TurnSuspended")
+        await self.wait_event("alice", "turn.suspended")
+        await self.wait_event("bob", "turn.suspended")
         alice_key = self.gateway.instance_for(Principal("alice")).split(":", 1)[1]
         client = await self.raw_client()
         listed = await client.list_instances(  # type: ignore[call-arg]
@@ -427,8 +422,8 @@ class TestIdempotency(GatewayCase):
             {"text": "different", "idempotency_key": "key-1"},
         )
         self.assertEqual(status, 409, body)
-        events = await self.wait_event("alice", "TurnFinished")
-        self.assertEqual(len([e for e in events if e["type"] == "TurnFinished"]), 1)
+        events = await self.wait_event("alice", "turn.completed")
+        self.assertEqual(len([e for e in events if e["type"] == "turn.completed"]), 1)
 
     @unittest.expectedFailure
     async def test_g09_idempotency_conflict_has_its_own_code(self) -> None:
@@ -444,7 +439,6 @@ class TestIdempotency(GatewayCase):
 class TestStreaming(GatewayCase):
     script: list[Any] = [[("slow", {})], "slow done"] + ["ok"] * 20
 
-    @unittest.expectedFailure
     async def test_g12_subscribing_mid_turn_returns_a_snapshot(self) -> None:
         """G-12: a subscription opened mid-turn learns the running turn and tool."""
         await self.send("alice", "go")
@@ -458,13 +452,12 @@ class TestStreaming(GatewayCase):
         self.assertEqual(snapshot["tool"]["name"], "slow")
         self.assertIn("turn_id", snapshot)
 
-    @unittest.expectedFailure
     async def test_g12_stored_and_streamed_events_share_one_vocabulary(self) -> None:
         """G-12: events_since names a durable event as its notification does."""
         await self.send("alice", "go")
         await asyncio.wait_for(self.entered.wait(), 10)
         self.gate.set()
-        await self.wait_event("alice", "TurnFinished")
+        await self.wait_event("alice", "turn.completed")
         client = await self.raw_client()
         inst = self.gateway.instance_for(Principal("alice"))
         [record] = (await client.events_since(inst))["events"]
@@ -480,20 +473,18 @@ class TestStreaming(GatewayCase):
         status, _ = await watch
         self.assertEqual(status, 200)
         self.gate.set()
-        events = await self.wait_event("alice", "TurnFinished")
-        done = [e for e in events if e["type"] == "TurnFinished"][0]
-        self.assertEqual(done["data"]["outcome"]["Completed"]["output"], "slow done")
+        events = await self.wait_event("alice", "turn.completed")
+        done = [e for e in events if e["type"] == "turn.completed"][0]
+        self.assertEqual(done["data"]["output"], "slow done")
 
     async def test_cancel_stops_the_running_turn(self) -> None:
         await self.send("alice", "go")
         await asyncio.wait_for(self.entered.wait(), 10)
         status, body = await self.http.call("POST", "/v1/cancel", "alice")
         self.assertEqual((status, body), (200, {"status": "cancelling"}))
-        events = await self.wait_event("alice", "TurnFinished")
-        outcome = [e for e in events if e["type"] == "TurnFinished"][0]["data"][
-            "outcome"
-        ]
-        self.assertIn("Cancelled", json.dumps(outcome))
+        events = await self.wait_event("alice", "turn.failed")
+        failed = [e for e in events if e["type"] == "turn.failed"][0]["data"]
+        self.assertIn("cancel", json.dumps(failed).lower())
         status, body = await self.http.call("POST", "/v1/cancel", "bob")
         self.assertEqual(status, 200)
 
@@ -508,7 +499,7 @@ class TestStreaming(GatewayCase):
         self.assertEqual(res["cancelled"], False)
         res = await client.cancel(inst, turn_id=turn)  # type: ignore[call-arg]
         self.assertEqual((res["cancelled"], res["turn_id"]), (True, turn))
-        await self.wait_event("alice", "TurnFinished")
+        await self.wait_event("alice", "turn.completed")
         res = await client.cancel(inst, turn_id=turn)  # type: ignore[call-arg]
         self.assertEqual(res["cancelled"], False)
 
@@ -517,7 +508,7 @@ class TestCursor(GatewayCase):
     async def test_reconnect_from_last_event_id_misses_no_durable_event(self) -> None:
         for i in range(3):
             await self.send("alice", f"m{i}")
-        events = await self.wait_event("alice", "TurnFinished", 3)
+        events = await self.wait_event("alice", "turn.completed", 3)
         stored = [e["seq"] for e in events]
         self.assertEqual(stored, [1, 2, 3])
 
@@ -536,7 +527,7 @@ class TestCursor(GatewayCase):
     async def test_cursor_past_the_head(self) -> None:
         """G-06: the gateway refuses impossible and malformed cursors."""
         await self.send("alice", "m")
-        await self.wait_event("alice", "TurnFinished")
+        await self.wait_event("alice", "turn.completed")
         status, body = await self.http.call("GET", "/v1/events?cursor=999", "alice")
         self.assertEqual((status, body["error"]), (409, "cursor_invalid"))
         status, _ = await self.http.sse("alice", last_event_id="999")
@@ -547,7 +538,7 @@ class TestCursor(GatewayCase):
     async def test_g06_daemon_refuses_a_cursor_past_the_head(self) -> None:
         """G-06: events_since should say the cursor is invalid or expired."""
         await self.send("alice", "m")
-        await self.wait_event("alice", "TurnFinished")
+        await self.wait_event("alice", "turn.completed")
         client = await self.raw_client()
         inst = self.gateway.instance_for(Principal("alice"))
         with self.assertRaises(BorrilRpcError) as cm:
@@ -560,13 +551,13 @@ class TestCursor(GatewayCase):
     async def test_g07_cursor_from_an_erased_session_is_detected(self) -> None:
         """G-07: sequence numbers restart after erasure, so an old cursor skips events."""
         await self.send("alice", "before")
-        await self.wait_event("alice", "TurnFinished")
+        await self.wait_event("alice", "turn.completed")
         inst = self.gateway.instance_for(Principal("alice"))
         template, key = inst.split(":", 1)
         await self.host.client.instance_delete(template, key)
         for i in range(3):
             await self.send("alice", f"after{i}")
-        await self.wait_event("alice", "TurnFinished", 3)
+        await self.wait_event("alice", "turn.completed", 3)
         status, body = await self.http.call("GET", "/v1/events?cursor=1", "alice")
         self.assertEqual(status, 409, body)
 
@@ -574,12 +565,12 @@ class TestCursor(GatewayCase):
         """G-07: a recreated session continues past its erased seqs, and the
         erased cursor is reported as expired."""
         await self.send("alice", "before")
-        await self.wait_event("alice", "TurnFinished")
+        await self.wait_event("alice", "turn.completed")
         inst = self.gateway.instance_for(Principal("alice"))
         template, key = inst.split(":", 1)
         await self.host.client.instance_delete(template, key)
         await self.send("alice", "after")
-        await self.wait_event("alice", "TurnFinished")
+        await self.wait_event("alice", "turn.completed")
         client = await self.raw_client()
         res = await client.events_since(inst, after_seq=0)
         self.assertGreater(res["events"][0]["event_seq"], 1)
@@ -594,7 +585,7 @@ class TestApprovals(GatewayCase):
 
     async def suspend_alice(self) -> str:
         await self.send("alice", "pay")
-        await self.wait_event("alice", "TurnSuspended")
+        await self.wait_event("alice", "turn.suspended")
         status, body = await self.http.call("GET", "/v1/approvals", "alice")
         self.assertEqual(status, 200)
         [pending] = body["approvals"]
@@ -620,7 +611,7 @@ class TestApprovals(GatewayCase):
             "POST", f"/v1/approvals/{iid}", "alice", {"approve": True}
         )
         self.assertEqual(status, 409, body)
-        await self.wait_event("alice", "TurnFinished")
+        await self.wait_event("alice", "turn.completed")
         _, answers = await self.http.call("GET", "/v1/answers", "alice")
         self.assertEqual(
             [(a["interaction_id"], a["answered_by"]) for a in answers["answers"]],
@@ -632,12 +623,12 @@ class TestApprovals(GatewayCase):
         alice = self.as_principal(client, "alice")
         inst = self.gateway.instance_for(Principal("alice"))
         await alice.dispatch(inst, "chat", "pay")
-        await self.wait_event("alice", "TurnSuspended")
+        await self.wait_event("alice", "turn.suspended")
         iid = (await client.inspect(inst))["instance"]["suspended_interaction"][
             "interaction_id"
         ]
         await alice.resume(inst, iid, ResumeDecision.approve())
-        await self.wait_event("alice", "TurnFinished")
+        await self.wait_event("alice", "turn.completed")
         return client, inst, iid
 
     @unittest.expectedFailure
@@ -722,7 +713,7 @@ class TestApprovals(GatewayCase):
         )
         self.assertEqual(first["turn_id"], again["turn_id"])
         self.assertIs(again["replayed"], True)
-        await self.wait_event("alice", "TurnFinished")
+        await self.wait_event("alice", "turn.completed")
         events = (await client.events_since(inst))["events"]
         self.assertEqual(
             len([e for e in events if e["type"] == "interaction.answered"]), 1
@@ -758,7 +749,7 @@ class TestRestart(GatewayCase):
 
     async def test_suspended_turn_survives_a_daemon_restart(self) -> None:
         await self.send("alice", "pay")
-        await self.wait_event("alice", "TurnSuspended")
+        await self.wait_event("alice", "turn.suspended")
         await self.restart_daemon()
         status, body = await self.http.call("GET", "/v1/approvals", "alice")
         self.assertEqual(status, 200, body)
@@ -770,8 +761,8 @@ class TestRestart(GatewayCase):
             {"approve": True},
         )
         self.assertEqual(status, 200)
-        events = await self.wait_event("alice", "TurnSuspended", 2)
-        second = [e for e in events if e["type"] == "TurnSuspended"][1]
+        events = await self.wait_event("alice", "turn.suspended", 2)
+        second = [e for e in events if e["type"] == "turn.suspended"][1]
         status, _ = await self.http.call(
             "POST",
             f"/v1/approvals/{second['data']['interaction']['interaction_id']}",
@@ -779,11 +770,9 @@ class TestRestart(GatewayCase):
             {"approve": True},
         )
         self.assertEqual(status, 200)
-        events = await self.wait_event("alice", "TurnFinished")
-        done = [e for e in events if e["type"] == "TurnFinished"][0]
-        self.assertEqual(
-            done["data"]["outcome"]["Completed"]["output"], "paid after restart"
-        )
+        events = await self.wait_event("alice", "turn.completed")
+        done = [e for e in events if e["type"] == "turn.completed"][0]
+        self.assertEqual(done["data"]["output"], "paid after restart")
         client = await self.raw_client()
         hist = await client.instance_history(
             self.gateway.instance_for(Principal("alice"))

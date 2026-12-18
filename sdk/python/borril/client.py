@@ -277,6 +277,16 @@ def _verify_peer_uid(
         )
 
 
+_TURN_ENDS = ("turn.completed", "turn.failed", "turn.gate_failed", "turn.suspended")
+
+
+def _ends_turn(record: dict[str, Any]) -> bool:
+    if record.get("type") in _TURN_ENDS:
+        return True
+    legacy = record.get("event") or {}
+    return "TurnFinished" in legacy or "TurnSuspended" in legacy
+
+
 def _route_turn_events(
     params: dict[str, Any], stream_id: Optional[str], deliver: Optional[str]
 ) -> None:
@@ -2858,7 +2868,8 @@ class BorrilClient:
         """Waits for a turn to finish or suspend by polling its stored events.
 
         Polls `events_since` from `after_seq` until it finds a stored
-        `TurnFinished` or `TurnSuspended` event for `turn_id`.
+        `turn.completed`, `turn.failed`, `turn.gate_failed` or
+        `turn.suspended` record for `turn_id`.
 
         Args:
             instance_id: Instance as `template_id:key`.
@@ -2885,10 +2896,8 @@ class BorrilClient:
                 seq = int(rec.get("event_seq", cursor))
                 if seq > cursor:
                     cursor = seq
-                if rec.get("turn_id") == turn_id:
-                    ev = rec.get("event") or {}
-                    if "TurnFinished" in ev or "TurnSuspended" in ev:
-                        return rec
+                if rec.get("turn_id") == turn_id and _ends_turn(rec):
+                    return rec
             if loop.time() >= deadline:
                 raise TimeoutError(
                     f"timed out waiting for terminal event on turn '{turn_id}'"
@@ -3087,13 +3096,18 @@ class BorrilClient:
             limit: Most events to return.
 
         Returns:
-            `{"events": [...], "latest_seq": int}`. Each record has
-            `instance_id`, `event_seq`, `turn_id`, `event` and
-            `created_at_ms`; failed proactive checks are marked
-            `"proactive": True`.
+            `{"events": [...], "latest_seq": int, "oldest_seq": int}`, where
+            `latest_seq` is the newest stored seq and `oldest_seq` the oldest
+            one still stored. Each record speaks the notification vocabulary:
+            `type` (such as `"turn.completed"`), `event_seq`, `turn_id`,
+            `durable` (always `True`), `created_at_ms` and `data`, the fields
+            the matching notification carries. Page with the last record's
+            `event_seq`, not `latest_seq`.
 
         Raises:
-            BorrilRpcError: The daemon rejected the request.
+            BorrilRpcError: `CURSOR_EXPIRED_CODE` when `after_seq` points into
+                events that are no longer stored, `CURSOR_INVALID_CODE` when it
+                is past `latest_seq`, or another refusal.
         """
         return await self._rpc(
             "instance.events_since",

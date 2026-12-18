@@ -486,6 +486,7 @@ impl DaemonState {
             active_turn_id: info
                 .as_ref()
                 .and_then(|i| i.active_turn.as_ref().map(|t| t.turn_id.clone())),
+            active_turn: info.as_ref().and_then(|i| i.active_turn.clone()),
             suspended_interaction: info.and_then(|i| i.suspended_interaction),
         };
         (fanout_rx, summary)
@@ -588,6 +589,7 @@ impl DaemonState {
 struct InstanceInspectSummary {
     latest_seq: u64,
     active_turn_id: Option<String>,
+    active_turn: Option<borril_runtime::LiveTurnStatus>,
     suspended_interaction: Option<borril_kernel::PendingInteraction>,
 }
 
@@ -4511,6 +4513,10 @@ async fn handle_subscribe(
     if let Some(bounds) = bounds {
         reply["latest_seq"] = json!(latest_seq.max(bounds.latest_seq));
         reply["oldest_seq"] = json!(bounds.oldest_seq);
+        reply["active_turn"] = info
+            .active_turn
+            .as_ref()
+            .map_or(Value::Null, active_turn_snapshot);
     }
 
     let fwd = PostReplyForward::Subscribe {
@@ -4711,17 +4717,25 @@ async fn handle_events_since(
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
     let page_end = events.last().map(|e| e.event_seq).unwrap_or(p.after_seq);
-    let events: Vec<Value> = events
-        .into_iter()
-        .map(|record| {
-            let proactive = is_proactive_host_event(&record.event);
-            let mut out = json!(record);
-            if proactive {
-                out["proactive"] = json!(true);
-            }
-            out
-        })
-        .collect();
+    let events: Vec<Value> = if bounds.is_some() {
+        let model_info = state.runtime.template_primary_model(&id.template_id).await;
+        events
+            .into_iter()
+            .map(|record| durable_record(record, model_info.as_ref(), state.runtime.pricing()))
+            .collect()
+    } else {
+        events
+            .into_iter()
+            .map(|record| {
+                let proactive = is_proactive_host_event(&record.event);
+                let mut out = json!(record);
+                if proactive {
+                    out["proactive"] = json!(true);
+                }
+                out
+            })
+            .collect()
+    };
     Ok(match bounds {
         Some(bounds) => json!({
             "events": events,
@@ -6090,6 +6104,45 @@ impl OutboxReplay<'_> {
             OutboxPage::Drained
         }
     }
+}
+
+/// A stored event in the notification vocabulary: its notification's name as `type`, and the
+/// notification's fields, less the ones every record has, as `data`.
+fn durable_record(
+    record: borril_runtime::DurableEventRecord,
+    model_info: Option<&(String, String)>,
+    pricing: &borril_providers::PricingRegistry,
+) -> Value {
+    let (kind, mut data) = format_host_event(
+        &record.instance_id,
+        record.event,
+        record.event_seq,
+        0,
+        model_info,
+        pricing,
+    );
+    if let Some(fields) = data.as_object_mut() {
+        for envelope in ["instance_id", "turn_id", "event_seq", "stream_seq"] {
+            fields.remove(envelope);
+        }
+    }
+    json!({
+        "type": kind,
+        "event_seq": record.event_seq,
+        "turn_id": record.turn_id,
+        "durable": true,
+        "created_at_ms": record.created_at_ms,
+        "data": data,
+    })
+}
+
+fn active_turn_snapshot(turn: &borril_runtime::LiveTurnStatus) -> Value {
+    json!({
+        "turn_id": turn.turn_id,
+        "state": turn.phase,
+        "tool": turn.tool.as_ref().map(|tool| json!({"call_id": tool.call_id, "name": tool.name})),
+        "text": turn.text,
+    })
 }
 
 fn is_terminal_host_event(ev: &HostEvent) -> bool {

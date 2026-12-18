@@ -122,7 +122,7 @@ pub use store::{
     AgentDeletion, ArtifactRecord, ArtifactSummary, BorrilStore, DueIdleCompaction, DueSchedule,
     DurableEventRecord, EnqueueResult, ExportedInstanceState, ExportedMessage, ExportedSubagent,
     GcStats, HydratedInstance, InstanceDeletion, InstanceExport, InstanceInspection,
-    InstanceListQuery, LiveTurnStatus, MetricsGroup, MetricsQuery, MetricsSummary,
+    InstanceListQuery, LiveToolCall, LiveTurnStatus, MetricsGroup, MetricsQuery, MetricsSummary,
     ProactiveEventRecord, RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind, SqliteOptions,
     SqliteSynchronous, StoreError, StoredInstanceId, SubagentRecord, SubagentSeed, SubagentStatus,
     TraceQuery, TraceRecord, TurnSpend, UpgradePolicy, VaultEntry,

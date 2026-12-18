@@ -212,7 +212,7 @@ fn pump(mut host: Conn) {
 }
 
 fn is_finished(event: &Value) -> bool {
-    event["type"] == "turn.completed" || event["event"].get("TurnFinished").is_some()
+    event["type"] == "turn.completed"
 }
 
 fn inst(key: &str) -> String {
@@ -565,7 +565,6 @@ async fn overload_has_its_own_retryable_code() {
 }
 
 #[tokio::test]
-#[ignore = "G-12: protocol bump"]
 async fn durable_events_use_the_notification_vocabulary() {
     let (sock, shutdown, _host) = daemon(vec![answer("hi")]).await;
     let mut gw = Conn::open(&sock, json!({})).await;
@@ -575,6 +574,56 @@ async fn durable_events_use_the_notification_vocabulary() {
     assert_eq!(record["type"], "turn.completed");
     assert_eq!(record["durable"], true);
     assert!(record["event_seq"].as_u64().is_some());
+    shutdown.cancel();
+}
+
+fn schema_branch<'a>(schema: &'a Value, kind: &str) -> &'a Value {
+    schema["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|branch| {
+            let t = &branch["properties"]["type"];
+            t["const"] == kind
+                || t["enum"]
+                    .as_array()
+                    .is_some_and(|e| e.contains(&json!(kind)))
+        })
+        .unwrap_or_else(|| panic!("no schema branch for {kind}"))
+}
+
+fn assert_required(object: &Value, schema: &Value) {
+    for key in schema["required"].as_array().into_iter().flatten() {
+        let key = key.as_str().unwrap();
+        assert!(object.get(key).is_some(), "{key} missing from {object}");
+    }
+}
+
+#[tokio::test]
+async fn durable_records_match_their_schema() {
+    let schema: Value =
+        serde_json::from_str(include_str!("../../schema/durable-event.schema.json")).unwrap();
+    let (sock, shutdown, host) = daemon(vec![answer("hi"), pay(), answer("paid")]).await;
+    pump(host);
+    let mut gw = Conn::open(&sock, json!({})).await;
+    dispatch(&mut gw, "a", "hi").await;
+    finished(&mut gw, "a", 1).await;
+    dispatch(&mut gw, "a", "pay").await;
+    suspended(&mut gw, "a").await;
+    let events = gw
+        .rpc("instance.events_since", json!({"instance_id": inst("a")}))
+        .await
+        .unwrap();
+    let records = events["events"].as_array().unwrap();
+    assert!(records.iter().any(|r| r["type"] == "turn.suspended"));
+    let kinds = schema["properties"]["type"]["enum"].as_array().unwrap();
+    for record in records {
+        assert_required(record, &schema);
+        assert!(kinds.contains(&record["type"]), "{record}");
+        assert_eq!(record["durable"], true);
+        let branch = schema_branch(&schema, record["type"].as_str().unwrap());
+        assert_required(&record["data"], &branch["properties"]["data"]);
+    }
     shutdown.cancel();
 }
 

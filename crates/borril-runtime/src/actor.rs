@@ -637,6 +637,7 @@ pub struct ResidentEntry {
     pub residency_gate: Arc<RwLock<()>>,
     pub events: EventBus,
     pub live_turn: Arc<StdMutex<Option<LiveTurnStatus>>>,
+    pub(crate) live_text: LiveTextSlot,
     pub(crate) context_usage: ContextUsageSlot,
     pub(crate) template: Arc<TemplateSpec>,
     pub(crate) timezone: Arc<StdMutex<Option<String>>>,
@@ -648,6 +649,9 @@ pub struct ResidentEntry {
 
 pub(crate) type ContextUsageSlot = Arc<StdMutex<Option<borril_kernel::state::ContextUsage>>>;
 
+/// The visible text of the latest model step, with the turn it belongs to.
+pub(crate) type LiveTextSlot = Arc<StdMutex<Option<(String, Arc<StdMutex<String>>)>>>;
+
 impl ResidentEntry {
     pub(crate) fn fill_inspection(&self, info: &mut crate::store::InstanceInspection) {
         info.resident = true;
@@ -656,6 +660,16 @@ impl ResidentEntry {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        if let Some(turn) = info.active_turn.as_mut()
+            && let Some((turn_id, text)) = self
+                .live_text
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            && *turn_id == turn.turn_id
+        {
+            turn.text = text.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        }
         info.context = *self.context_usage.lock().unwrap_or_else(|e| e.into_inner());
     }
 }
@@ -675,6 +689,7 @@ pub struct ActorHandles {
     pub residents: Arc<RwLock<HashMap<String, ResidentEntry>>>,
     pub events: EventBus,
     pub live_turn: Arc<StdMutex<Option<LiveTurnStatus>>>,
+    pub(crate) live_text: LiveTextSlot,
     pub(crate) context_usage: ContextUsageSlot,
     pub lease_ms: u64,
     pub boot_id: String,
@@ -2217,6 +2232,7 @@ impl<'a> ActorDriver<'a> {
                 let (dynamic_tools, policies) = step_tools(state, self.handles, self.exec).await;
                 let cfg = self.handles.config_snapshot();
 
+                let live_turn_id = turn_id.clone();
                 let handle = spawn_model_stream_task(ModelStreamParams {
                     request_id,
                     turn_id: turn_id.clone(),
@@ -2261,6 +2277,12 @@ impl<'a> ActorDriver<'a> {
                     prefix_gate: None,
                     cancel: stream_cancel.clone(),
                 });
+                *self
+                    .handles
+                    .live_text
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some((live_turn_id, visible_text.clone()));
                 self.exec.active_stream = Some(ActiveStreamTask {
                     request_id,
                     cancel: stream_cancel,
@@ -4330,6 +4352,17 @@ fn sync_live_turn(
         usage: t.usage,
         started_at_ms: started_at_ms.unwrap_or_else(now_epoch_ms),
         spend: crate::store::TurnSpend::of(&state.tree_budget),
+        tool: match &t.phase {
+            TurnPhase::ExecutingTools { slots, .. } => slots
+                .iter()
+                .find(|slot| slot.is_running())
+                .map(|slot| crate::store::LiveToolCall {
+                    call_id: slot.call_id().to_string(),
+                    name: slot.tool_name().to_string(),
+                }),
+            _ => None,
+        },
+        text: String::new(),
     });
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = next;
 }

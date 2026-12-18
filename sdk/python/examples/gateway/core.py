@@ -298,18 +298,15 @@ class Gateway:
         """
         inst = self.instance_for(principal)
         res = await self._call(lambda c: c.events_since(inst, cursor, limit))
-        out: list[Event] = []
-        for rec in res.get("events", []):
-            raw = rec.get("event") or {}
-            name = next(iter(raw), "unknown")
-            out.append(
-                Event(
-                    seq=int(rec["event_seq"]),
-                    type=name,
-                    turn_id=str(rec.get("turn_id") or ""),
-                    data=dict(raw.get(name) or {}),
-                )
+        out = [
+            Event(
+                seq=int(rec["event_seq"]),
+                type=str(rec["type"]),
+                turn_id=str(rec.get("turn_id") or ""),
+                data=dict(rec.get("data") or {}),
             )
+            for rec in res.get("events", [])
+        ]
         return out, out[-1].seq if out and out[-1].seq is not None else cursor
 
     async def follow(

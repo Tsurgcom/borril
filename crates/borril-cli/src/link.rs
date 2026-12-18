@@ -300,14 +300,16 @@ impl Link {
             return Ok(None);
         };
         let after = info.latest_event_seq.saturating_sub(1);
-        let events: Vec<HostEvent> = match &self.inner {
-            Inner::Local(rt, _) => rt
+        match &self.inner {
+            Inner::Local(rt, _) => Ok(rt
                 .events_since(&self.id, after, 1)
                 .await
                 .map_err(|e| e.to_string())?
                 .into_iter()
-                .map(|r| r.event)
-                .collect(),
+                .find_map(|r| match r.event {
+                    HostEvent::TurnFinished { turn_id, outcome } => Some((turn_id, outcome)),
+                    _ => None,
+                })),
             Inner::Remote(remote) => {
                 let reply = remote
                     .call(
@@ -315,19 +317,14 @@ impl Link {
                         json!({ "instance_id": self.id.canonical(), "after_seq": after, "limit": 1 }),
                     )
                     .await?;
-                reply
+                Ok(reply
                     .get("events")
                     .and_then(Value::as_array)
                     .into_iter()
                     .flatten()
-                    .filter_map(|r| serde_json::from_value(r.get("event")?.clone()).ok())
-                    .collect()
+                    .find_map(finished_turn))
             }
-        };
-        Ok(events.into_iter().find_map(|event| match event {
-            HostEvent::TurnFinished { turn_id, outcome } => Some((turn_id, outcome)),
-            _ => None,
-        }))
+        }
     }
 
     /// Adds `text` to the running turn; `false` when the turn can't take it now.
@@ -847,6 +844,37 @@ pub async fn check_attached(
         .map_err(|e| {
             format!("another process holds {db} but does not run the agent {template_id:?}: {e}")
         })
+}
+
+/// The outcome of a turn ending from a stored event record, in the notification vocabulary
+/// `instance.events_since` uses.
+fn finished_turn(record: &Value) -> Option<(String, TurnOutcome)> {
+    let data = record.get("data")?;
+    let usage = data.get("usage").cloned().unwrap_or(Value::Null);
+    let outcome = match record.get("type")?.as_str()? {
+        "turn.completed"
+            if data.get("stop").and_then(Value::as_str) == Some("budget_exhausted") =>
+        {
+            json!({ "BudgetExhausted": { "output": data.get("output")?, "usage": usage } })
+        }
+        "turn.completed" => {
+            json!({ "Completed": { "output": data.get("output")?, "usage": usage } })
+        }
+        "turn.failed" => json!({ "Failed": {
+            "code": data.get("code")?, "detail": data.get("detail")?, "usage": usage,
+        } }),
+        "turn.gate_failed" => json!({ "GateFailed": {
+            "last_draft": data.get("last_draft")?,
+            "diagnostics": data.get("diagnostics")?,
+            "usage": usage,
+        } }),
+        "turn.suspended" if data.get("usage").is_some() => json!({ "Suspended": {
+            "interaction": data.get("interaction")?, "usage": usage,
+        } }),
+        _ => return None,
+    };
+    let turn_id = record.get("turn_id")?.as_str()?.to_string();
+    Some((turn_id, serde_json::from_value(outcome).ok()?))
 }
 
 #[cfg(test)]

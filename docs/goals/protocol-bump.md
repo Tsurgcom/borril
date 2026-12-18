@@ -13,7 +13,6 @@ One wire-protocol bump closes every gap the reference gateway in [`sdk/python/ex
 - **G-05** Stale, duplicate, wrong-session and role-refused answers are all `-32002` with no data.
 - **G-09** A reused idempotency key with a different payload is a generic store error.
 - **G-10** Overload is `-32603` like any internal fault; the per-connection limit is hard-coded.
-- **G-12** A stream opened mid-turn has no live state; durable events use a different vocabulary in `events_since` than in streams.
 - **G-13** Client methods return untyped dicts; streams need a `cast` to `aclose()`.
 - **G-15** Cancel takes no turn id and does not say whether it cancelled anything.
 - **G-18** An answer has no idempotency key, so a lost reply cannot be retried safely.
@@ -80,7 +79,6 @@ One wire-protocol bump closes every gap the reference gateway in [`sdk/python/ex
 Each one goes when its finding closes; none may be left.
 
 - `_translate` matching message text (`"too many requests waiting"`, `"is not suspended on interaction"`, `"idempotency key"`): G-05, G-09, G-10. It maps codes instead.
-- `events` parsing the Rust enum tag (`next(iter(raw))`): G-12.
 - `AnswerRecord`, `_answers`, `answers()` and `GET /v1/answers` kept in process memory: G-01, G-02. They read the stored `interaction.answered` events instead.
 - `ConnectionLost` on a lost `answer` reply: G-18.
 - The hashed key in `instance_for` as the only isolation: G-03. The gateway connects scoped (`key_prefix` `"u-"`) and passes each request's principal.

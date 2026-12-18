@@ -1109,6 +1109,7 @@ impl RuntimeInner {
         let sub = events.subscribe();
         let agent_sub = events.subscribe_agent_events();
         let live_turn = Arc::new(StdMutex::new(None));
+        let live_text: crate::actor::LiveTextSlot = Arc::new(StdMutex::new(None));
         let context_usage: crate::actor::ContextUsageSlot = Arc::new(StdMutex::new(None));
 
         let gates_snapshot = Arc::new(self.gates.read().await.clone());
@@ -1127,6 +1128,7 @@ impl RuntimeInner {
             residents: self.residents.clone(),
             events: events.clone(),
             live_turn: live_turn.clone(),
+            live_text: live_text.clone(),
             context_usage: context_usage.clone(),
             lease_ms: cfg.lease_ms,
             boot_id: self.boot_id.clone(),
@@ -1146,6 +1148,7 @@ impl RuntimeInner {
                     residency_gate: residency_gate.clone(),
                     events,
                     live_turn,
+                    live_text,
                     context_usage,
                     template: template_for_parent,
                     timezone,

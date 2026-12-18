@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://borril.dev/schema/durable-event.schema.json",
+  "title": "Durable event",
+  "description": "A stored event as instance.events_since returns it from protocol 0.16, and as its notification names it. data holds the notification's fields less instance_id, turn_id, event_seq and stream_seq.",
+  "type": "object",
+  "required": ["type", "event_seq", "turn_id", "durable", "data"],
+  "properties": {
+    "type": {
+      "enum": [
+        "turn.completed",
+        "turn.failed",
+        "turn.gate_failed",
+        "turn.suspended",
+        "turns.undone",
+        "turns.redone",
+        "proactive_check.failed",
+        "interaction.answered"
+      ]
+    },
+    "event_seq": { "type": "integer", "minimum": 1 },
+    "turn_id": { "type": "string" },
+    "durable": { "const": true },
+    "created_at_ms": { "type": "integer" },
+    "data": { "type": "object" }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "type": { "const": "turn.completed" },
+        "data": {
+          "required": ["output", "usage", "cost"],
+          "properties": { "stop": { "const": "budget_exhausted" }, "proactive": { "type": "boolean" } }
+        }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "turn.failed" },
+        "data": { "required": ["code", "detail", "usage", "cost"] }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "turn.gate_failed" },
+        "data": { "required": ["last_draft", "diagnostics", "usage", "cost"] }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "turn.suspended" },
+        "data": { "required": ["interaction"] }
+      }
+    },
+    {
+      "properties": {
+        "type": { "enum": ["turns.undone", "turns.redone"] },
+        "data": { "required": ["op_id", "marker_seq", "from_seq", "to_seq", "turn_ids", "side_effects"] }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "proactive_check.failed" },
+        "data": { "required": ["check_id", "error"] }
+      }
+    },
+    {
+      "properties": {
+        "type": { "const": "interaction.answered" },
+        "data": {
+          "required": ["interaction_id", "approved", "decision", "by", "principal", "idempotency_key"]
+        }
+      }
+    }
+  ]
+}
