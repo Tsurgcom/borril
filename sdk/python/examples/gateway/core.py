@@ -8,7 +8,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncGenerator, Awaitable, Callable, Optional, TypeVar, cast
 
-from borril import BorrilClient, BorrilEvent, BorrilRpcError, ResumeDecision
+from borril import (
+    BorrilClient,
+    BorrilConnectionLost,
+    BorrilEvent,
+    BorrilRpcError,
+    ResumeDecision,
+)
 
 T = TypeVar("T")
 
@@ -64,7 +70,7 @@ class CursorInvalid(GatewayError):
 
 
 class ConnectionLost(GatewayError):
-    """The connection dropped while a non-idempotent request was in flight."""
+    """The daemon connection dropped and could not be restored in time."""
 
     status = 503
     reason = "connection_lost"
@@ -143,43 +149,6 @@ class AnswerRecord:
     turn_id: str
 
 
-ClientFactory = Callable[[], BorrilClient]
-
-
-@dataclass
-class _Link:
-    factory: ClientFactory
-    client: Optional[BorrilClient] = None
-    reconnects: int = 0
-
-    async def get(self) -> BorrilClient:
-        if self.client is None:
-            client = self.factory()
-            await client.connect()
-            self.client = client
-        return self.client
-
-    async def reset(self) -> None:
-        old, self.client = self.client, None
-        self.reconnects += 1
-        if old is not None:
-            try:
-                await old.close(drain_timeout=0.1)
-            except Exception:
-                pass
-
-    async def call(
-        self, op: Callable[[BorrilClient], Awaitable[T]], *, retry: bool = True
-    ) -> T:
-        try:
-            return await op(await self.get())
-        except (ConnectionError, OSError) as exc:
-            await self.reset()
-            if not retry:
-                raise ConnectionLost(f"daemon connection lost: {exc}") from exc
-            return await op(await self.get())
-
-
 def _translate(exc: BorrilRpcError) -> GatewayError:
     text = exc.message
     if "too many requests waiting" in text:
@@ -205,6 +174,9 @@ class Gateway:
         port: The agent's input port.
         label: The connection's label, which the daemon records as the
             answerer of every approval sent through this gateway.
+        rpc_timeout: Seconds to wait for each daemon reply.
+        reconnect_timeout: Seconds to keep reconnecting after the daemon
+            restarts before a request fails with `ConnectionLost`.
     """
 
     socket: str | Path
@@ -212,31 +184,27 @@ class Gateway:
     port: str = "chat"
     label: str = "gateway"
     rpc_timeout: float = 10.0
-    _link: _Link = field(init=False)
+    reconnect_timeout: float = 30.0
+    _client: BorrilClient = field(init=False)
     _answers: dict[str, list[AnswerRecord]] = field(init=False, default_factory=dict)
 
     def __post_init__(self) -> None:
-        self._link = _Link(self._new_client)
-
-    def _new_client(self) -> BorrilClient:
-        return BorrilClient(
-            socket=str(self.socket),
+        self._client = BorrilClient.connect_uds(
+            self.socket,
             host_id="gateway",
             role="client",
             label=self.label,
-            auto_reconnect=True,
+            reconnect_timeout=self.reconnect_timeout,
             rpc_timeout=self.rpc_timeout,
         )
 
     async def start(self) -> None:
         """Connects to the daemon."""
-        await self._link.get()
+        await self._client.connect()
 
     async def close(self) -> None:
         """Closes the daemon connection."""
-        if self._link.client is not None:
-            await self._link.client.close()
-            self._link.client = None
+        await self._client.close()
 
     async def __aenter__(self) -> "Gateway":
         await self.start()
@@ -244,11 +212,6 @@ class Gateway:
 
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
-
-    @property
-    def reconnects(self) -> int:
-        """How many times the gateway replaced a dead connection."""
-        return self._link.reconnects
 
     def instance_for(self, principal: Principal) -> str:
         """Returns the instance id of the principal's only session.
@@ -265,11 +228,11 @@ class Gateway:
         digest = hashlib.sha256(principal.user_id.encode("utf-8")).hexdigest()
         return f"{self.agent}:u-{digest[:40]}"
 
-    async def _call(
-        self, op: Callable[[BorrilClient], Awaitable[T]], *, retry: bool = True
-    ) -> T:
+    async def _call(self, op: Callable[[BorrilClient], Awaitable[T]]) -> T:
         try:
-            return await self._link.call(op, retry=retry)
+            return await op(self._client)
+        except BorrilConnectionLost as exc:
+            raise ConnectionLost(f"daemon connection lost: {exc}") from exc
         except BorrilRpcError as exc:
             raise _translate(exc) from exc
 
@@ -387,7 +350,7 @@ class Gateway:
         """
         await self.check_cursor(principal, cursor)
         inst = self.instance_for(principal)
-        client = await self._link.get()
+        client = self._client
         stream = cast(
             AsyncGenerator[BorrilEvent, None],
             client.subscribe_stream(inst, after_seq=cursor, idle_timeout=None),
@@ -466,8 +429,7 @@ class Gateway:
             else ResumeDecision.reject(reason or "rejected")
         )
         res = await self._call(
-            lambda c: c.resume(inst, interaction_id, decision, stream_id=_NO_STREAM),
-            retry=False,
+            lambda c: c.resume(inst, interaction_id, decision, stream_id=_NO_STREAM)
         )
         record = AnswerRecord(
             interaction_id=interaction_id,

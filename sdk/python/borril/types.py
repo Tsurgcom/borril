@@ -272,6 +272,16 @@ class OnSteerPolicy(str, Enum):
     KEEP = "Keep"
 
 
+class BorrilConnectionLost(ConnectionError):
+    """The daemon connection dropped and could not be restored.
+
+    Raised by a request when `auto_reconnect` is off, or when it is on and
+    every reconnect attempt failed within `reconnect_timeout`. A request that
+    was already sent when the connection dropped also raises it; whether the
+    daemon applied that request is unknown.
+    """
+
+
 class BorrilRpcError(RuntimeError):
     """An error reply from the daemon.
 

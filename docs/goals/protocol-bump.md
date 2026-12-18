@@ -13,13 +13,11 @@ One wire-protocol bump closes every gap the reference gateway in [`sdk/python/ex
 - **G-05** Stale, duplicate, wrong-session and role-refused answers are all `-32002` with no data.
 - **G-06** A cursor past the head is echoed back, not refused.
 - **G-07** Sequence numbers restart after erasure, so an old cursor silently skips events; pruned cursors are not detected.
-- **G-08** An idle client connection does not reconnect after a daemon restart, and the error is a raw OS exception.
 - **G-09** A reused idempotency key with a different payload is a generic store error.
 - **G-10** Overload is `-32603` like any internal fault; the per-connection limit is hard-coded.
 - **G-11** Replayed and live events interleave out of order (root cause G-16).
 - **G-12** A stream opened mid-turn has no live state; durable events use a different vocabulary in `events_since` than in streams.
 - **G-13** Client methods return untyped dicts; streams need a `cast` to `aclose()`.
-- **G-14** `connect_uds` takes no label or reconnect budget.
 - **G-15** Cancel takes no turn id and does not say whether it cancelled anything.
 - **G-16** A dispatch without a stream fans its turn out to every subscriber on the connection.
 - **G-17** Live events carry a durable-looking `event_seq`.
@@ -79,14 +77,13 @@ One wire-protocol bump closes every gap the reference gateway in [`sdk/python/ex
   - **Places that join or split ids on `:`**, which are correct after the ban and need no change beyond the validator: `InstanceId::canonical` (`crates/borril-kernel/src/types.rs`); `parse_instance_id` (`crates/borrild/src/wire.rs`); `split_canonical` (`store/shared.rs`); `parse_ids` and `remove_unrecorded_subagent_rows` (`store/sqlite/erasure.rs`, `store/postgres/erasure.rs`); `INSTANCE_IDS_WITH_KEY` and `INSTANCES_OF_TEMPLATE` (both erasure modules); the idle-compaction split in `store/sqlite.rs` (`due_idle_compactions`) and the instance-key split at `store/sqlite.rs` near line 2625; the `substr(instance_id, length(template_id) + 2)` key index and query (`store/sqlite.rs`, `store/postgres/schema.rs`, `store/postgres.rs`); the template prefix filters (`substr(instance_id, 1, length(?) + 1) = ? || ':'` in `store/sqlite.rs`, `starts_with(instance_id, $n || ':')` in `store/postgres.rs`); `list_instances` and `decorate_rows` (`runtime.rs`); the canonical split in `runtime.rs` near line 3855; `proactive.rs` near line 431; `subagent.rs` near line 1227; `server.rs` near line 6602; `crates/borril-cli/src/agents.rs` near line 259. Port gate keys (`format!("{template}:{port}")` in `actor.rs`, `subagent.rs`, `runtime.rs`, `bridge.rs`, `server.rs`) also join on `:` and stay unambiguous once template ids have no colon.
   - Tests stream A still adds: a scoped connection reaching a subagent of an in-scope session (its instance resolves to the root session's key) and refused one of an out-of-scope session; and `artifact.get` refused for another key's artifact.
 - **Stream B:** events, subscribe, cursors and the store schema step. Findings G-06, G-07, G-10, G-12, G-16 and G-17.
-- **Stream C:** the SDK connection layer. Findings G-08, G-14 and G-11 (the SDK side of G-16: no untargeted copy to a slot that has its own subscription), and the host reconnect budget (`reconnect_timeout`).
+- **Stream C:** the SDK connection layer. Finding G-11 (the SDK side of G-16: no untargeted copy to a slot that has its own subscription).
 - **Last, after A and B:** typed returns, G-13: dataclasses for `inspect`, `events_since`, `resume`, `cancel`, `list_instances`, `instance_history` and `watch`, and streams typed as `AsyncGenerator`.
 
 ### Gateway workarounds to delete
 
 Each one goes when its finding closes; none may be left.
 
-- `_Link` reconnect-and-retry wrapper, `reconnects` and `Gateway.reconnects` (`core.py`): G-08.
 - `_translate` matching message text (`"too many requests waiting"`, `"is not suspended on interaction"`, `"idempotency key"`): G-05, G-09, G-10. It maps codes instead.
 - `_NO_STREAM` passed as `stream_id` on `send` and `answer`: G-16 (and G-11).
 - `check_cursor` and `latest_seq` (an extra `inspect` round trip before each read): G-06, G-07.
@@ -94,11 +91,10 @@ Each one goes when its finding closes; none may be left.
 - `_event` treating only `is_terminal` events as durable: G-17.
 - `events` parsing the Rust enum tag (`next(iter(raw))`): G-12.
 - `AnswerRecord`, `_answers`, `answers()` and `GET /v1/answers` kept in process memory: G-01, G-02. They read the stored `interaction.answered` events instead.
-- `answer(..., retry=False)` and `ConnectionLost` on a lost reply: G-18.
+- `ConnectionLost` on a lost `answer` reply: G-18.
 - The hashed key in `instance_for` as the only isolation: G-03. The gateway connects scoped (`key_prefix` `"u-"`) and passes each request's principal.
 - `pending` reading `inspect` of one instance: G-04, via `list_instances(key=...)`.
 - `cancel` returning the raw `status` string: G-15.
-- The bare `BorrilClient(...)` constructor in `_new_client`: G-14.
 - `cast(AsyncGenerator, ...)` in `follow` and dict parsing throughout: G-13.
 - The `label` docstring claiming the daemon records it as every approval's answerer: G-01.
 
@@ -112,4 +108,4 @@ A backend that serves end users through one daemon connection needs to know who 
 - The gateway has none of the workarounds listed above, and its contract tests still pass.
 - `docs/design/protocol.md` records the principal, scope, durable-event and cursor decisions, and the web-apps guide says plainly that an unscoped client connection sees every key.
 
-Target tests: `sdk/python/tests/test_gateway_contract.py` (`test_g03_*`, `test_g04_*`, `test_g05_*`, `test_g06_*`, `test_g07_*`, `test_g08_*`, `test_g09_*`, `test_g10_*`, `test_g12_*`, `test_g13_*`, `test_g14_*`, `test_g15_*`, `test_g16_*`, `test_g17_*`, `test_g18_*`, `test_g01_*`, `test_g02_*`, `test_what_a_client_and_an_observer_may_call`, `test_colon_agent_names_are_refused`) and `crates/borrild/tests/it/protocol_bump.rs`.
+Target tests: `sdk/python/tests/test_gateway_contract.py` (`test_g03_*`, `test_g04_*`, `test_g05_*`, `test_g06_*`, `test_g07_*`, `test_g09_*`, `test_g10_*`, `test_g12_*`, `test_g13_*`, `test_g15_*`, `test_g16_*`, `test_g17_*`, `test_g18_*`, `test_g01_*`, `test_g02_*`, `test_what_a_client_and_an_observer_may_call`, `test_colon_agent_names_are_refused`) and `crates/borrild/tests/it/protocol_bump.rs`.

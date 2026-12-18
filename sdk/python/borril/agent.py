@@ -1624,6 +1624,7 @@ class Agent:
         otel_file: Optional[str | Path] = None,
         client: Optional[BorrilClient] = None,
         rpc_timeout: float = 30.0,
+        reconnect_timeout: float = 30.0,
         stream_idle_timeout: Optional[float] = 120.0,
         host_id: str = "borril-agent",
         time: Optional[TimeSettings] = None,
@@ -1772,6 +1773,9 @@ class Agent:
             client: An existing `BorrilClient` to use instead of starting a
                 daemon, for sharing one connection between agents.
             rpc_timeout: Seconds to wait for an ordinary daemon reply.
+            reconnect_timeout: Seconds to keep reconnecting to `socket` after
+                the daemon goes away, such as during a service restart, before
+                requests raise `BorrilConnectionLost`.
             stream_idle_timeout: Seconds a turn stream may stay silent before the
                 daemon is asked whether the turn is still running or queued. The
                 stream gives up only if it is not.
@@ -1957,6 +1961,7 @@ class Agent:
                 socket,
                 host_id=host_id,
                 role="host",
+                reconnect_timeout=reconnect_timeout,
                 rpc_timeout=rpc_timeout,
                 stream_idle_timeout=stream_idle_timeout,
                 trusted_daemon_uid=trusted_daemon_uid,
