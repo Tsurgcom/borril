@@ -6,7 +6,7 @@ from typing import Any
 from unittest import mock
 
 import borril.client as client_module
-from borril import BorrilClient, ModelPricing, tool
+from borril import BorrilClient, ModelPricing, Plugin, tool
 from borril.client import _SubscriberSlot, _WatchSlot
 from borril.types import BorrilEvent, BorrilRpcError
 
@@ -229,6 +229,11 @@ class TestRegistrationCache(unittest.IsolatedAsyncioTestCase):
         self.assertIn("_lookup", client._tools)
         self.assertIn("m", client._pricing)
 
+        plugin = Plugin("lookups", tools=[_lookup])
+        with self.assertRaises(ConnectionError):
+            await client.register_plugin(plugin)
+        self.assertIn("lookups", client._plugins)
+
     async def test_registration_the_daemon_rejects_is_not_replayed(self) -> None:
         client = BorrilClient()
 
@@ -242,3 +247,7 @@ class TestRegistrationCache(unittest.IsolatedAsyncioTestCase):
             await client.register_pricing("m", ModelPricing(1.0, 0.1, 1.25, 5.0))
         self.assertNotIn("_lookup", client._tools)
         self.assertNotIn("m", client._pricing)
+
+        with self.assertRaises(BorrilRpcError):
+            await client.register_plugin(Plugin("lookups", tools=[_lookup]))
+        self.assertNotIn("lookups", client._plugins)
