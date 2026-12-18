@@ -1455,11 +1455,6 @@ struct ScriptedToolCall {
 }
 
 fn scripted_provider(id: &str, replies: Vec<ScriptedReply>) -> Result<ScriptedProvider, RpcError> {
-    if replies.is_empty() {
-        return Err(RpcError::validation(
-            "scripted provider requires at least one reply in `replies`",
-        ));
-    }
     let mut script = Vec::with_capacity(replies.len());
     for reply in replies {
         match (reply.text, reply.tool_calls.is_empty()) {

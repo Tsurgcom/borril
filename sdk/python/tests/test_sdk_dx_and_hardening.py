@@ -608,6 +608,17 @@ class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sessions, ["alice"])
             self.assertTrue((await session.inspect())["found"])
 
+    async def test_an_empty_scripted_provider_connects_and_answers_nothing(
+        self,
+    ) -> None:
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            provider=ProviderSpec.scripted("anthropic", []),
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            result = await agent.session("quiet").run("Anyone there?")
+            self.assertEqual(result.text, "")
+
     async def test_reply_callbacks_follow_a_template_renamed_before_start(
         self,
     ) -> None:
