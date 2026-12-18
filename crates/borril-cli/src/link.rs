@@ -866,9 +866,6 @@ fn finished_turn(record: &Value) -> Option<(String, TurnOutcome)> {
             "diagnostics": data.get("diagnostics")?,
             "usage": usage,
         } }),
-        "turn.suspended" if data.get("usage").is_some() => json!({ "Suspended": {
-            "interaction": data.get("interaction")?, "usage": usage,
-        } }),
         _ => return None,
     };
     let turn_id = record.get("turn_id")?.as_str()?.to_string();

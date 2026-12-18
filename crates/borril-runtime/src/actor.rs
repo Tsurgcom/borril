@@ -149,6 +149,10 @@ impl EventBus {
         self
     }
 
+    fn last_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire).saturating_sub(1)
+    }
+
     fn live_relay(&self) -> Option<&EventBus> {
         self.relay.as_deref().filter(|relay| relay.has_receivers())
     }
@@ -668,7 +672,9 @@ impl ResidentEntry {
                 .as_ref()
             && *turn_id == turn.turn_id
         {
-            turn.text = text.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let shown = text.lock().unwrap_or_else(|e| e.into_inner());
+            turn.text = shown.clone();
+            turn.text_stream_seq = self.events.last_seq();
         }
         info.context = *self.context_usage.lock().unwrap_or_else(|e| e.into_inner());
     }
@@ -4375,6 +4381,7 @@ fn sync_live_turn(
             _ => None,
         },
         text: String::new(),
+        text_stream_seq: 0,
     });
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = next;
 }
@@ -4996,10 +5003,8 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                                 .await;
                         }
                         full_visible_text.push_str(&clean);
-                        visible_text
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .push_str(&clean);
+                        let mut shown = visible_text.lock().unwrap_or_else(|e| e.into_inner());
+                        shown.push_str(&clean);
                         if matches!(
                             stream_mode,
                             StreamMode::LiveText | StreamMode::LiveWithRollback
@@ -5343,10 +5348,8 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     .await;
             }
             full_visible_text.push_str(&tail);
-            visible_text
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_str(&tail);
+            let mut shown = visible_text.lock().unwrap_or_else(|e| e.into_inner());
+            shown.push_str(&tail);
             if matches!(
                 stream_mode,
                 StreamMode::LiveText | StreamMode::LiveWithRollback
@@ -6143,7 +6146,21 @@ fn map_provider_error(err: ProviderError) -> ModelError {
 
 #[cfg(test)]
 mod tests {
-    use super::prompt_cache_cold;
+    use super::{EventBus, prompt_cache_cold};
+
+    #[test]
+    fn last_seq_covers_every_delta_already_sent() {
+        let bus = EventBus::new();
+        let mut rx = bus.delta_tx.subscribe();
+        assert_eq!(bus.last_seq(), 0);
+        bus.emit_delta("t".into(), 0, "a".into());
+        let covered = bus.last_seq();
+        bus.emit_delta("t".into(), 0, "b".into());
+        let first = rx.try_recv().unwrap();
+        let second = rx.try_recv().unwrap();
+        assert!(first.seq <= covered);
+        assert!(second.seq > covered);
+    }
 
     #[test]
     fn prompt_cache_counts_as_cold_shortly_before_its_ttl() {

@@ -526,7 +526,7 @@ Param `instance_id`. Streams every [`agent.event`](#agentevent) of the session t
 | `until_terminal` | boolean | `false` | End after the turn's outcome. |
 | `stream_id` | string | — | Added to each notification. |
 
-Result: `{"ok": true, "subscription_id", "instance_id", "after_seq", "latest_seq", "active_turn_id"}`. On 0.16 it also has `oldest_seq` and `active_turn`, the running turn as `{"turn_id", "state", "tool": {"call_id", "name"} | null, "text"}` (the text the model has written so far in its latest step), or `null` when idle. `after_seq` is checked as for [`instance.events_since`](#instanceevents_since).
+Result: `{"ok": true, "subscription_id", "instance_id", "after_seq", "latest_seq", "active_turn_id"}`. On 0.16 it also has `oldest_seq` and `active_turn`, the running turn as `{"turn_id", "state", "tool": {"call_id", "name"} | null, "text", "stream_seq"}` (the text the model has written so far in its latest step, and the `stream_seq` that text covers), or `null` when idle. A `stream.delta` of that turn whose `stream_seq` is at or below `active_turn.stream_seq` is already in `text`: drop it. `after_seq` is checked as for [`instance.events_since`](#instanceevents_since).
 
 ### instance.unsubscribe
 
@@ -547,7 +547,7 @@ On 0.16 each record uses the [turn notification](#turn-notifications) vocabulary
 
 A cursor that cannot be served is refused on 0.16, never echoed back. A non-zero `after_seq` into events that are gone (pruned, or from a session deleted and created again) fails with `-32016`; one past `latest_seq` fails with `-32015`. Both carry `data` `{"after_seq", "latest_seq", "oldest_seq"}`. Expiry is checked first.
 
-On 0.15 a record is `{"instance_id", "event_seq", "turn_id", "event", "created_at_ms"}`, with `event` the stored event under its type name, such as `{"TurnFinished": {…}}`.
+On 0.15 a record is `{"instance_id", "event_seq", "turn_id", "event", "created_at_ms"}`, with `event` the stored event under its type name, such as `{"TurnFinished": {…}}`. A 0.15 connection never receives `interaction.answered`, as a record or a notification, so the `event_seq` values it sees may skip numbers.
 
 ### instance.history
 

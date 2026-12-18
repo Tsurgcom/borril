@@ -5048,6 +5048,14 @@ async fn handle_events_since(
         .events_since(&id, p.after_seq, limit)
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
+    let bounds = match bounds {
+        Some(_) => {
+            let after_read = CursorBounds::of(state, &id).await?;
+            after_read.check(p.after_seq)?;
+            Some(after_read)
+        }
+        None => None,
+    };
     let page_end = events.last().map(|e| e.event_seq).unwrap_or(p.after_seq);
     let events: Vec<Value> = if bounds.is_some() {
         let model_info = state.runtime.template_primary_model(&id.template_id).await;
@@ -6504,6 +6512,7 @@ fn active_turn_snapshot(turn: &borril_runtime::LiveTurnStatus) -> Value {
         "state": turn.phase,
         "tool": turn.tool.as_ref().map(|tool| json!({"call_id": tool.call_id, "name": tool.name})),
         "text": turn.text,
+        "stream_seq": turn.text_stream_seq,
     })
 }
 

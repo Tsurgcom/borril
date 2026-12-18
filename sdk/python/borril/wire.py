@@ -6,7 +6,7 @@ import struct
 from typing import Any, Optional
 
 PROTOCOL_VERSION = "0.16"
-MIN_PROTOCOL_VERSION = "0.15"
+MIN_PROTOCOL_VERSION = "0.16"
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 DEFAULT_FRAME_BODY_TIMEOUT = 30.0
 RPC_PARSE_ERROR = -32700
@@ -155,13 +155,3 @@ async def write_frame(
     async with lock:
         writer.write(encoded)
         await writer.drain()
-
-
-def version_at_least(version: str, minimum: str) -> bool:
-    """Returns whether a negotiated protocol `version` is `minimum` or later."""
-    try:
-        have = tuple(int(part) for part in version.split("."))
-        need = tuple(int(part) for part in minimum.split("."))
-    except ValueError:
-        return False
-    return have >= need

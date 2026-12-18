@@ -95,8 +95,21 @@ check_wire_number() {
 	fi
 }
 
+check_min_protocol_version() {
+	local rust_value python_value
+	rust_value="$(rust_wire_string "$wire_rust" MIN_PROTOCOL_VERSION)"
+	python_value="$(python_string "$wire_py" MIN_PROTOCOL_VERSION)"
+	if [ -z "$rust_value" ]; then
+		fail "$wire_rust has no MIN_PROTOCOL_VERSION"
+	elif [ -z "$python_value" ]; then
+		fail "$wire_py has no MIN_PROTOCOL_VERSION"
+	elif [ "$(printf '%s\n%s\n' "$rust_value" "$python_value" | sort -V | head -n 1)" != "$rust_value" ]; then
+		fail "MIN_PROTOCOL_VERSION is '$python_value' in $wire_py, below the daemon's '$rust_value' in $wire_rust; the SDK may require a newer protocol than the daemon accepts, never an older one"
+	fi
+}
+
 check_wire_string PROTOCOL_VERSION
-check_wire_string MIN_PROTOCOL_VERSION
+check_min_protocol_version
 check_wire_number MAX_FRAME_BYTES
 check_wire_number MAX_PRINCIPAL_CHARS
 

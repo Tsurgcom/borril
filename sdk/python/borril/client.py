@@ -88,7 +88,6 @@ from .wire import (
     RPC_METHOD_NOT_FOUND,
     RPC_SERVER_ERROR,
     read_frame,
-    version_at_least,
     write_frame,
 )
 
@@ -704,8 +703,7 @@ class BorrilClient:
 
         Raises:
             ValueError: `principal` is empty, too long or holds a control
-                character, or the connection negotiated a protocol older
-                than 0.16.
+                character.
         """
         if (
             not principal
@@ -715,11 +713,6 @@ class BorrilClient:
             raise ValueError(
                 f"principal must be a non-empty string of at most "
                 f"{MAX_PRINCIPAL_CHARS} characters with no control characters"
-            )
-        negotiated = self.negotiated_protocol_version
-        if negotiated is not None and not version_at_least(negotiated, "0.16"):
-            raise ValueError(
-                f"acting_as needs protocol 0.16; this connection negotiated {negotiated}"
             )
         return cast("BorrilClient", _ActingAs(self, principal))
 
@@ -2799,6 +2792,8 @@ class BorrilClient:
             snapshot: First yield an `instance.subscribed` event whose `data` is
                 the daemon's subscribe reply, with `latest_seq`, `oldest_seq`
                 and `active_turn`, as soon as the subscription is in place.
+                Text deltas that `active_turn.text` already holds are not
+                yielded again.
 
         Yields:
             Each event.
@@ -2835,12 +2830,16 @@ class BorrilClient:
             sub_id = res.get("subscription_id")
             if sub_id is not None and slot.subscription_id is None:
                 slot.subscription_id = str(sub_id)
+            shown_turn = ""
+            shown_seq = 0
             if snapshot:
                 active = res.get("active_turn") or {}
+                shown_turn = str(active.get("turn_id") or "")
+                shown_seq = int(active.get("stream_seq") or 0)
                 yield BorrilEvent(
                     type="instance.subscribed",
                     instance_id=instance_id,
-                    turn_id=str(active.get("turn_id") or ""),
+                    turn_id=shown_turn,
                     data=dict(res),
                 )
             async for item in self._consume_stream(
@@ -2849,6 +2848,13 @@ class BorrilClient:
                 idle_timeout=effective_timeout,
                 close_message="connection closed before stream completed",
             ):
+                if (
+                    shown_seq
+                    and item.type == "stream.delta"
+                    and item.turn_id == shown_turn
+                    and int(item.data.get("stream_seq") or 0) <= shown_seq
+                ):
+                    continue
                 yield item
         finally:
             await self._teardown_slot(instance_id, slot)

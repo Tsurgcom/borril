@@ -1,5 +1,5 @@
 use borril_kernel::{Envelope, InstanceId, SenderRef, StopReason, TokenUsage};
-use borril_providers::{ProviderEvent, ScriptedProvider};
+use borril_providers::{ProviderError, ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
 use borril_runtime::{
     ArtifactRecord, BorrilStore, SqliteStore, SubagentRecord, SubagentSeed, SubagentStatus,
@@ -983,7 +983,10 @@ fn assert_required(object: &Value, schema: &Value) {
 async fn durable_records_match_their_schema() {
     let schema: Value =
         serde_json::from_str(include_str!("../../schema/durable-event.schema.json")).unwrap();
-    let (sock, shutdown, host) = daemon(vec![answer("hi"), pay(), answer("paid")]).await;
+    let refused = vec![ProviderEvent::Error(ProviderError::InvalidRequest {
+        detail: "refused".into(),
+    })];
+    let (sock, shutdown, host) = daemon(vec![answer("hi"), pay(), answer("paid"), refused]).await;
     pump(host);
     let mut gw = Conn::open(&sock, json!({})).await;
     dispatch(&mut gw, "a", "hi").await;
@@ -997,9 +1000,42 @@ async fn durable_records_match_their_schema() {
     )
     .await
     .unwrap();
-    let events = finished(&mut gw, "a", 2).await;
+    finished(&mut gw, "a", 2).await;
+    gw.rpc("instance.undo", json!({"instance_id": inst("a")}))
+        .await
+        .unwrap();
+    gw.rpc("instance.redo", json!({"instance_id": inst("a")}))
+        .await
+        .unwrap();
+    let failing = dispatch(&mut gw, "a", "refused").await;
+    let mut events = Value::Null;
+    for _ in 0..400 {
+        events = gw
+            .rpc("instance.events_since", json!({"instance_id": inst("a")}))
+            .await
+            .unwrap();
+        if events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["type"] == "turn.failed" && r["turn_id"] == json!(failing))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     let records = events["events"].as_array().unwrap();
-    assert!(records.iter().any(|r| r["type"] == "turn.suspended"));
+    for kind in [
+        "turn.suspended",
+        "turn.failed",
+        "turns.undone",
+        "turns.redone",
+    ] {
+        assert!(
+            records.iter().any(|r| r["type"] == kind),
+            "{kind}: {records:?}"
+        );
+    }
     let answered = records
         .iter()
         .find(|r| r["type"] == "interaction.answered")

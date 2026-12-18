@@ -366,6 +366,9 @@ pub struct LiveTurnStatus {
     /// What the model has written so far in the turn's latest step.
     #[serde(default)]
     pub text: String,
+    /// The live event sequence `text` covers: deltas at or below it are already in `text`.
+    #[serde(default)]
+    pub text_stream_seq: u64,
 }
 
 /// A tool call a running turn is executing.
