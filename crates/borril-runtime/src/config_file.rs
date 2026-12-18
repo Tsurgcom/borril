@@ -57,7 +57,7 @@ pub enum ConfigError {
 ///
 /// The file is TOML, or JSON when its name ends in `.json`. Any key it doesn't know, a wrong
 /// type or an out-of-range limit is an error, because a typo that was ignored would silently
-/// remove a cap. `examples/borril.toml` lists every setting.
+/// remove a cap. `crates/borrild/borril.example.toml` lists every setting.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConfigFile {
     /// Where the file was read from.

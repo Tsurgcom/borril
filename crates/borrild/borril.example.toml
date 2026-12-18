@@ -124,15 +124,52 @@ rules = []
 # Run the coding plugin's bash in bubblewrap with the project writable (--coding-sandbox).
 # coding_sandbox = false
 
-# Extra catalog files, relative to this file (--models, repeatable).
+# Extra catalog files, relative to this file. --models files are layered over these, so a
+# flag's model definition wins over one from these files.
 # models = []
 
 # Log line format: "text" or "json" (--log-format). Production defaults to json.
 # log_format = "text"
 
-# Log filter, such as "warn,borrild=info" (--log-level; RUST_LOG when unset).
-# log_level = "warn,borrild=info"
+# Log filter (--log-level; RUST_LOG when unset). The value below is the default.
+# log_level = "warn,borrild=info,borril_plugins::wasm=info"
 
 # Production refuses to register an agent whose permission mode is allow_all unless this is
 # true (--confirm-allow-all).
 # confirm_allow_all = false
+
+# MCP servers whose tools agents can get, for both profiles. A server has either command
+# (stdio) or url (HTTP). tools names the tools agents get: "read" for one that only reads
+# and runs without approval, "ask" for one that changes something and asks. Output is
+# untrusted unless trusted = true. A required server (the default) that can't be reached
+# stops startup; required = false skips it with a warning. ${VAR} is read from the
+# environment.
+# [mcp.github]
+# url = "https://api.githubcopilot.com/mcp/"
+# headers = { Authorization = "Bearer ${GITHUB_TOKEN}" }
+# tools = { search_issues = "read", create_issue = "ask" }
+#
+# [mcp.files]
+# command = "mcp-files"
+# args = ["--root", "/srv/data"]
+# env = { LOG_LEVEL = "warn" }
+# tools = { read_file = "read" }
+# trusted = true
+# required = false
+
+# MCP servers for one profile, which replace a shared server of the same name.
+# [production.mcp.files]
+# command = "mcp-files"
+# args = ["--root", "/srv/production-data"]
+# tools = { read_file = "read" }
+
+# Settings of the `borril agent` coding agent, which reads and checks this table itself.
+# [agent]
+# model = "anthropic/claude-sonnet-5-5"
+# effort = "medium"                    # none, low, medium, high, max or adaptive
+# mode = "ask"                         # ask, accept-edits, auto, allow-all or plan
+# secret_paths = [".env*"]
+# secret_reads = "mask"                # mask, deny or ask
+# sandbox = false
+# sandbox_network = false
+# writable_paths = ["~/.cache/cargo"]
