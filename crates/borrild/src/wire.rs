@@ -256,15 +256,20 @@ pub fn version_at_least(version: &str, minimum: &str) -> bool {
 pub const MAX_PRINCIPAL_CHARS: usize = 256;
 
 /// Checks a request's `principal` member: absent, or a non-empty string of at most 256
-/// characters.
+/// characters with no control characters.
 pub fn parse_principal(principal: Option<Value>) -> Result<Option<String>, RpcError> {
     match principal {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(p)) if !p.is_empty() && p.chars().count() <= MAX_PRINCIPAL_CHARS => {
+        Some(Value::String(p))
+            if !p.is_empty()
+                && p.chars().count() <= MAX_PRINCIPAL_CHARS
+                && !p.chars().any(char::is_control) =>
+        {
             Ok(Some(p))
         }
         Some(_) => Err(RpcError::invalid_params(format!(
-            "'principal' must be a non-empty string of at most {MAX_PRINCIPAL_CHARS} characters"
+            "'principal' must be a non-empty string of at most {MAX_PRINCIPAL_CHARS} characters \
+             with no control characters"
         ))),
     }
 }

@@ -89,6 +89,14 @@ fn flags_beat_the_config_file_and_production_defaults_to_json_logs() {
     std::fs::write(&path, "[daemon]\nmax_inflight_requests = 0\n").unwrap();
     let err = prepare(&["--config", path.to_str().unwrap()]).unwrap_err();
     assert!(err.contains("max_inflight_requests"), "{err}");
+    let err = prepare(&[
+        "--config",
+        path.to_str().unwrap(),
+        "--max-inflight-requests",
+        "3",
+    ])
+    .unwrap_err();
+    assert!(err.contains("max_inflight_requests"), "{err}");
     assert!(prepare(&["--max-inflight-requests", "0"]).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
 }

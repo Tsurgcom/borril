@@ -10,6 +10,7 @@ import signal
 import socket
 import stat
 import struct
+import unicodedata
 import uuid
 from collections import deque
 from contextvars import ContextVar
@@ -696,19 +697,24 @@ class BorrilClient:
 
         Args:
             principal: The end user, a non-empty string of at most 256
-                characters.
+                characters with no control characters.
 
         Returns:
             A view with the same methods as this client.
 
         Raises:
-            ValueError: `principal` is empty or too long, or the connection
-                negotiated a protocol older than 0.16.
+            ValueError: `principal` is empty, too long or holds a control
+                character, or the connection negotiated a protocol older
+                than 0.16.
         """
-        if not principal or len(principal) > MAX_PRINCIPAL_CHARS:
+        if (
+            not principal
+            or len(principal) > MAX_PRINCIPAL_CHARS
+            or any(unicodedata.category(c) == "Cc" for c in principal)
+        ):
             raise ValueError(
                 f"principal must be a non-empty string of at most "
-                f"{MAX_PRINCIPAL_CHARS} characters"
+                f"{MAX_PRINCIPAL_CHARS} characters with no control characters"
             )
         negotiated = self.negotiated_protocol_version
         if negotiated is not None and not version_at_least(negotiated, "0.16"):

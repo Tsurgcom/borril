@@ -63,7 +63,7 @@ ok
 
 ## Handshake
 
-The first request on a connection must be `host.hello`. Before it, only `daemon.health` is allowed. Any other method gets `-32004` ("must complete 'host.hello' handshake before calling …").
+The first request on a connection must be `host.hello`. Before it, only `daemon.health` is allowed. Any other method gets `-32004` ("must complete 'host.hello' handshake before calling …"). A connection takes one hello: once one succeeds, another fails with `-32600` and the connection keeps its role and scope. To change either, open a new connection. A failed hello may be retried.
 
 ```json
 {
@@ -91,7 +91,7 @@ The first request on a connection must be `host.hello`. Before it, only `daemon.
 | `observer` | boolean | — | Older form of `role`: `true` means `observer`. `role` wins. |
 | `label` | string | — | A name other clients see for your answers and messages, such as `"left terminal"`. Control characters are removed and it is cut to 64 characters. |
 | `takeover` | boolean | `false` | Replace a live host connection instead of failing with `-32005`. |
-| `scope` | object | — | From `0.16`: the sessions this connection may reach, `{"keys": ["…"]}` or `{"key_prefix": "…"}`. See [Scope](#scope). Below `0.16` it fails with `-32602`. |
+| `scope` | object | — | From `0.16`, for a `client` or `observer`: the sessions this connection may reach, `{"keys": ["…"]}` with at least one non-empty key, or a non-empty `{"key_prefix": "…"}`. See [Scope](#scope). Below `0.16`, on a host, or empty, it fails with `-32602`. |
 | `capabilities.ordered_requests` | boolean | `false` | Handle your requests one at a time, in the order sent. |
 | `capabilities.opt_out_notifications` | list of strings | `[]` | Notification methods you never want. |
 | `proactive_cursors` | object | `{}` | For a host: per agent name, the last proactive or scheduled notification `cursor` you handled, to replay later ones. |
@@ -148,17 +148,22 @@ A host can call every method, and a client every observer method. The [attach so
 
 ## Scope
 
-An unscoped connection reaches every session of every user: a client reads, messages, cancels and answers for any key. A backend that serves many users should pass `scope` in `host.hello`. The daemon then checks every request against the session it names, once, before running it:
+An unscoped connection reaches every session of every user: a client reads, messages, cancels and answers for any key. A backend that serves many users should pass `scope` in `host.hello`. A host serves every session and can't be scoped. The daemon then checks every request against the session it names, once, before running it:
 
-- A method that names `instance_id`, or `template_id` with `key`, is checked against that session's key. A subagent's instance counts as its root session's key. `user.daily_spend` is checked by `key`, and `artifact.get` by the session that owns the artifact. `trace.query` and `metrics.summary` need an `instance_id`. `command.list` is checked only when it names a session.
+- Each method is checked against the params it acts on. A method that acts on `instance_id` is checked against that session's key, and one that acts on `template_id` with `key` against `key`. A subagent's instance counts as its root session's key. `user.daily_spend` is checked by `key`, and `artifact.get` by the session that owns the artifact. `trace.query` and `metrics.summary` need an `instance_id`. `command.list` is checked only when it names a session.
+- Every other `instance_id`, `*_instance_id` or `key` param the request carries is checked too, so a request can't name an in-scope session in one param and act on another.
 - `instance.list` returns only the sessions inside the scope.
 - `host.hello`, `daemon.health`, `daemon.stats`, `registry.list` and `instance.unsubscribe` are not checked.
+
+`key_prefix` matches as a raw string prefix: `"u-1"` admits `u-1`, `u-10` and `u-1x`. End a prefix with a separator, such as `"u-1-"`, and make sure no other user's key starts with it.
+
+On every connection, scoped or not, a request whose `instance_id` disagrees with the `template_id` or `key` it also gives fails with `-32602`.
 
 A request outside the scope fails with `-32014` and `data` `{"method", "instance_id"}` or `{"method", "key"}`.
 
 ## Principal
 
-From `0.16` a request may carry a top-level `"principal"` member beside `method` and `params`: the end user a backend acts for. It must be a non-empty string of at most 256 characters, or the request fails with `-32602`.
+From `0.16` a request may carry a top-level `"principal"` member beside `method` and `params`: the end user a backend acts for. It must be a non-empty string of at most 256 characters with no control characters, or the request fails with `-32602`.
 
 ```json
 {"jsonrpc": "2.0", "id": 7, "principal": "alice", "method": "instance.resume", "params": {…}}

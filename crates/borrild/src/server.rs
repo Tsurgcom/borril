@@ -1173,48 +1173,102 @@ async fn scope_allows(
         )
     };
     let str_of = |name: &str| params.get(name).and_then(Value::as_str);
-    let instance = match spec.scope {
+    let present = |name: &str| params.get(name).is_some_and(|v| !v.is_null());
+    let mut instances: Vec<(&str, String)> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    match spec.scope {
         ScopeTarget::Neutral | ScopeTarget::Filtered => return Ok(()),
-        ScopeTarget::NamedIfGiven if str_of("instance_id").is_none() => return Ok(()),
+        ScopeTarget::Unscoped => return Err(refuse(json!({ "method": method }))),
+        ScopeTarget::Instances(fields) => {
+            for &field in fields {
+                let Some(canonical) = str_of(field) else {
+                    return Err(refuse(json!({ "method": method, "missing": field })));
+                };
+                instances.push((field, canonical.to_string()));
+            }
+        }
+        ScopeTarget::InstanceIfGiven => {}
+        ScopeTarget::TemplateKey => {
+            let (Some(template_id), Some(key)) = (str_of("template_id"), str_of("key")) else {
+                return Err(refuse(json!({ "method": method })));
+            };
+            let id = schedule_instance(template_id, key)
+                .map_err(|_| refuse(json!({ "method": method, "key": key })))?;
+            instances.push(("template_id", id.canonical()));
+        }
+        ScopeTarget::Key => {
+            let Some(key) = str_of("key") else {
+                return Err(refuse(json!({ "method": method })));
+            };
+            keys.push(key.to_string());
+        }
         ScopeTarget::ArtifactOwner => {
             let Some(artifact_id) = str_of("artifact_id") else {
                 return Err(refuse(json!({ "method": method })));
             };
             match state.runtime.load_artifact(artifact_id).await {
-                Ok(Some(art)) => Some(art.instance_id),
-                _ => return Ok(()),
+                Ok(Some(art)) => instances.push(("artifact_id", art.instance_id)),
+                Ok(None) => {}
+                Err(e) => return Err(RpcError::internal(e.to_string())),
             }
         }
-        _ => str_of("instance_id").map(str::to_string).or_else(|| {
-            str_of("template_id")
-                .zip(str_of("key"))
-                .map(|(t, k)| format!("{t}:{k}"))
-        }),
-    };
-    let (target, key) = match instance {
-        Some(canonical) => {
-            let Ok(id) = parse_instance_id(&canonical) else {
-                return Err(refuse(
-                    json!({ "method": method, "instance_id": canonical }),
-                ));
-            };
-            let key = state
-                .runtime
-                .session_key(&id)
-                .await
-                .map_err(runtime_rpc_error)?;
-            (json!({ "method": method, "instance_id": canonical }), key)
-        }
-        None => match str_of("key") {
-            Some(key) => (json!({ "method": method, "key": key }), key.to_string()),
-            None => return Err(refuse(json!({ "method": method }))),
-        },
-    };
-    if scope.admits(&key) {
-        Ok(())
-    } else {
-        Err(refuse(target))
     }
+    for &field in crate::methods::SESSION_NAMING_PARAMS {
+        if present(field) && !instances.iter().any(|(f, _)| *f == field) {
+            let Some(canonical) = str_of(field) else {
+                return Err(refuse(json!({ "method": method, field: params[field] })));
+            };
+            instances.push((field, canonical.to_string()));
+        }
+    }
+    let key_named = matches!(spec.scope, ScopeTarget::TemplateKey | ScopeTarget::Key);
+    if !key_named && present("key") {
+        let Some(key) = str_of("key") else {
+            return Err(refuse(json!({ "method": method })));
+        };
+        keys.push(key.to_string());
+    }
+    for (field, canonical) in instances {
+        let target = json!({ "method": method, field: canonical });
+        let Ok(id) = parse_instance_id(&canonical) else {
+            return Err(refuse(target));
+        };
+        let key = state
+            .runtime
+            .session_key(&id)
+            .await
+            .map_err(runtime_rpc_error)?;
+        if !scope.admits(&key) {
+            return Err(refuse(target));
+        }
+    }
+    for key in keys {
+        if !scope.admits(&key) {
+            return Err(refuse(json!({ "method": method, "key": key })));
+        }
+    }
+    Ok(())
+}
+
+fn consistent_session_params(params: &Value) -> Result<(), RpcError> {
+    let Some(canonical) = params.get("instance_id").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Ok(id) = parse_instance_id(canonical) else {
+        return Ok(());
+    };
+    let disagrees = |name: &str, value: &str| {
+        params
+            .get(name)
+            .and_then(Value::as_str)
+            .is_some_and(|given| given != value)
+    };
+    if disagrees("template_id", &id.template_id) || disagrees("key", &id.key) {
+        return Err(RpcError::invalid_params(format!(
+            "'instance_id' {canonical} disagrees with the 'template_id' or 'key' also given"
+        )));
+    }
+    Ok(())
 }
 
 fn handle_notification(state: &DaemonState, conn_id: u64, method: &str, params: Value) {
@@ -1261,6 +1315,9 @@ async fn handle_request(
     let Some(spec) = crate::methods::method_spec(method) else {
         return (Err(RpcError::method_not_found(method)), None);
     };
+    if let Err(refused) = consistent_session_params(&params) {
+        return (Err(refused), None);
+    }
     if let Err(refused) = scope_allows(state, session, spec, &params).await {
         return (Err(refused), None);
     }
@@ -1413,6 +1470,12 @@ struct WireScope {
 impl WireScope {
     fn into_scope(self) -> Result<KeyScope, RpcError> {
         match (self.keys, self.key_prefix) {
+            (Some(keys), None) if keys.is_empty() || keys.iter().any(String::is_empty) => Err(
+                RpcError::invalid_params("'scope.keys' must list at least one non-empty key"),
+            ),
+            (None, Some(prefix)) if prefix.is_empty() => Err(RpcError::invalid_params(
+                "'scope.key_prefix' must be non-empty",
+            )),
             (Some(keys), None) => Ok(KeyScope::Keys(keys)),
             (None, Some(prefix)) => Ok(KeyScope::KeyPrefix(prefix)),
             _ => Err(RpcError::invalid_params(
@@ -1427,6 +1490,12 @@ async fn handle_hello(
     session: &ConnSession,
     params: Value,
 ) -> Result<Value, RpcError> {
+    if session.hello_done.load(Ordering::Acquire) {
+        return Err(RpcError::invalid_request(
+            "'host.hello' was already completed on this connection; open a new connection \
+             to change role or scope",
+        ));
+    }
     let p: HelloParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
 
@@ -1468,6 +1537,11 @@ async fn handle_hello(
              host, and its attach socket takes 'client' or 'observer' connections",
             requested.as_str()
         )));
+    }
+    if requested == PeerRole::Host && scope.is_some() {
+        return Err(RpcError::invalid_params(
+            "'scope' is for 'client' and 'observer' connections; a host serves every session",
+        ));
     }
     let role = match requested {
         PeerRole::Host => {
@@ -5137,7 +5211,8 @@ struct TraceQueryParams {
 }
 
 async fn handle_trace_query(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let p: TraceQueryParams = serde_json::from_value(params).unwrap_or_default();
+    let p: TraceQueryParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
     let traces = state
         .runtime
@@ -5177,7 +5252,8 @@ struct MetricsSummaryParams {
 }
 
 async fn handle_metrics_summary(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let p: MetricsSummaryParams = serde_json::from_value(params).unwrap_or_default();
+    let p: MetricsSummaryParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let summary = state
         .runtime
         .metrics_summary(&MetricsQuery {

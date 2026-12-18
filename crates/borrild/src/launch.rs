@@ -393,13 +393,13 @@ impl DaemonOptions {
                 if self.db_password_file.is_none() {
                     self.db_password_file = section.db_password_file.map(|p| base.join(p));
                 }
+                if section.max_inflight_requests == Some(0) {
+                    return Err(format!(
+                        "config file {}: [daemon]: max_inflight_requests must be positive",
+                        file.path.display()
+                    ));
+                }
                 if self.max_inflight_requests.is_none() {
-                    if section.max_inflight_requests == Some(0) {
-                        return Err(format!(
-                            "config file {}: [daemon]: max_inflight_requests must be positive",
-                            file.path.display()
-                        ));
-                    }
                     self.max_inflight_requests = section.max_inflight_requests;
                 }
                 if self.builtin_plugins.coding_root.is_none()

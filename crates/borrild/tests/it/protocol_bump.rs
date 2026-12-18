@@ -397,6 +397,175 @@ async fn a_scoped_client_is_refused_every_method_outside_its_scope() {
 }
 
 #[tokio::test]
+async fn a_scoped_client_cannot_name_another_key_through_a_second_param() {
+    let (sock, shutdown, mut host) = daemon(vec![answer("hi")]).await;
+    dispatch(&mut host, "bob", "hi").await;
+    finished(&mut host, "bob", 1).await;
+    let mut scoped = Conn::open(&sock, json!({"scope": {"keys": ["alice"]}})).await;
+    let rest = json!({
+        "user_id": "bob",
+        "port_id": "chat",
+        "payload": {"text": "x"},
+        "interaction_id": "i",
+        "subagent_id": "s",
+        "decision": {"kind": "approve"},
+        "text": "x",
+        "query": "x",
+    });
+    let with = |extra: Value| {
+        let mut params = rest.clone();
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        params
+    };
+    let mixes = [
+        with(json!({"instance_id": inst("alice"), "template_id": AGENT, "key": "bob"})),
+        with(json!({"instance_id": inst("bob"), "template_id": AGENT, "key": "alice"})),
+        with(json!({"instance_id": inst("alice"), "key": "bob"})),
+        with(json!({"template_id": AGENT, "key": "alice", "target_instance_id": inst("bob")})),
+    ];
+    for spec in METHODS {
+        if SCOPE_NEUTRAL.contains(&spec.name) || SCOPED_BY_OWNER.contains(&spec.name) {
+            continue;
+        }
+        for params in &mixes {
+            if !allows_role(PeerRole::Client, spec.name, params) {
+                continue;
+            }
+            let err = scoped.rpc(spec.name, params.clone()).await.unwrap_err();
+            assert!(
+                err.code == OUT_OF_SCOPE_CODE || err.code == -32602,
+                "{} {params}: {err:?}",
+                spec.name
+            );
+        }
+    }
+    for (method, params) in [
+        ("subagent.list", mixes[0].clone()),
+        ("schedule.list", mixes[0].clone()),
+        ("subagent.answer", mixes[0].clone()),
+        ("instance.export", mixes[0].clone()),
+        ("user.daily_spend", mixes[2].clone()),
+        ("trace.query", json!({"key": "alice"})),
+        (
+            "metrics.summary",
+            json!({"template_id": AGENT, "key": "alice"}),
+        ),
+        ("subagent.list", mixes[3].clone()),
+    ] {
+        let err = scoped.rpc(method, params.clone()).await.unwrap_err();
+        assert!(
+            err.code == OUT_OF_SCOPE_CODE || err.code == -32602,
+            "{method} {params}: {err:?}"
+        );
+    }
+    let mut open = Conn::open(&sock, json!({})).await;
+    let err = open
+        .rpc("subagent.list", mixes[0].clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, -32602);
+    let err = open
+        .rpc(
+            "trace.query",
+            json!({"instance_id": inst("alice"), "since_ms": "x"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, -32602);
+    scoped
+        .rpc(
+            "subagent.list",
+            json!({"template_id": AGENT, "key": "alice"}),
+        )
+        .await
+        .unwrap();
+    scoped
+        .rpc("user.daily_spend", json!({"key": "alice"}))
+        .await
+        .unwrap();
+    scoped
+        .rpc("trace.query", json!({"instance_id": inst("alice")}))
+        .await
+        .unwrap();
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_second_hello_is_refused_and_the_scope_stays() {
+    let (sock, shutdown, mut host) = daemon(vec![answer("hi")]).await;
+    dispatch(&mut host, "bob", "hi").await;
+    finished(&mut host, "bob", 1).await;
+    let mut scoped = Conn::open(&sock, json!({"scope": {"keys": ["alice"]}})).await;
+    let err = scoped
+        .rpc(
+            "host.hello",
+            json!({
+                "protocol_version": borrild::wire::PROTOCOL_VERSION,
+                "host_id": "again",
+                "role": "client",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, -32600, "{err:?}");
+    let err = scoped
+        .rpc("instance.inspect", json!({"instance_id": inst("bob")}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, OUT_OF_SCOPE_CODE);
+    let (mut retry, first) = Conn::hello(&sock, json!({"protocol_version": "0.1"})).await;
+    assert!(first.is_err());
+    retry
+        .rpc(
+            "host.hello",
+            json!({
+                "protocol_version": borrild::wire::PROTOCOL_VERSION,
+                "host_id": "retry",
+                "role": "client",
+            }),
+        )
+        .await
+        .unwrap();
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_scope_must_be_non_empty_and_is_refused_on_a_host() {
+    let (sock, shutdown, _host) = daemon(vec![]).await;
+    for scope in [
+        json!({"keys": []}),
+        json!({"keys": [""]}),
+        json!({"key_prefix": ""}),
+    ] {
+        let (_, reply) = Conn::hello(&sock, json!({"scope": scope})).await;
+        assert_eq!(reply.unwrap_err().code, -32602, "{scope}");
+    }
+    let (_, reply) = Conn::hello(
+        &sock,
+        json!({"role": "host", "takeover": true, "scope": {"keys": ["a"]}}),
+    )
+    .await;
+    assert_eq!(reply.unwrap_err().code, -32602);
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_principal_with_a_control_character_is_refused() {
+    let (sock, shutdown, _host) = daemon(vec![]).await;
+    let mut gw = Conn::open(&sock, json!({})).await;
+    for bad in ["a\nb", "a\u{0}", "\u{7f}", "a\u{85}"] {
+        let err = gw.rpc_as(bad, "daemon.stats", json!({})).await.unwrap_err();
+        assert_eq!(err.code, -32602, "{bad:?}");
+    }
+    gw.rpc_as("alice é", "daemon.stats", json!({}))
+        .await
+        .unwrap();
+    shutdown.cancel();
+}
+
+#[tokio::test]
 async fn a_subagent_resolves_to_its_root_sessions_key_for_scope() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     for (subagent_id, root) in [("sub_alice", "alice"), ("sub_bob", "bob")] {

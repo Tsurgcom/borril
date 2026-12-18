@@ -390,6 +390,15 @@ class TestIsolation(GatewayCase):
             self.assertEqual(cm.exception.code, OUT_OF_SCOPE_CODE)
         self.assertEqual(await other.list_instances(template_id=AGENT), [])
 
+    async def test_acting_as_refuses_a_principal_with_control_characters(
+        self,
+    ) -> None:
+        client = await self.raw_client()
+        for bad in ("", "a\nb", "a\x00", "x" * 257, "a\x7f"):
+            with self.assertRaises(ValueError):
+                client.acting_as(bad)
+        client.acting_as("alice é")
+
     async def test_g04_pending_approvals_can_be_listed_for_one_user(self) -> None:
         """G-04: instance.list filters by key, so one user's approvals list alone."""
         await self.send("alice", "pay")

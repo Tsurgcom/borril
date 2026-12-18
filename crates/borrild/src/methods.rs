@@ -131,20 +131,40 @@ pub enum Method {
 }
 
 /// What a scoped connection's request is checked against.
+///
+/// Each variant names the exact params the handler builds its session from. On a scoped
+/// connection, every other session-naming param present (`instance_id`, any `*_instance_id`
+/// and `key`) is checked too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScopeTarget {
     /// Names no session: allowed on every connection.
     Neutral,
-    /// Names a session by `instance_id`, by `template_id` with `key`, or by `key`; refused
-    /// on a scoped connection when it names none.
-    Named,
-    /// Named when it gives an `instance_id`, neutral otherwise.
-    NamedIfGiven,
+    /// Names one session per listed field, each a canonical instance id; all are required.
+    Instances(&'static [&'static str]),
+    /// Names a session by `instance_id` when given; otherwise names none.
+    InstanceIfGiven,
+    /// Names a session by `template_id` and `key`.
+    TemplateKey,
+    /// Names every session of one user by `key`.
+    Key,
+    /// Acts on every session of a template or the whole registry: refused on a scoped
+    /// connection.
+    Unscoped,
     /// Lists sessions; a scoped connection sees only its own.
     Filtered,
     /// Names an artifact, checked by the session that owns it.
     ArtifactOwner,
 }
+
+pub const INSTANCE: ScopeTarget = ScopeTarget::Instances(&["instance_id"]);
+
+/// Params that name a session; a scoped connection has each one present checked.
+pub const SESSION_NAMING_PARAMS: &[&str] = &[
+    "instance_id",
+    "source_instance_id",
+    "target_instance_id",
+    "from_instance_id",
+];
 
 #[derive(Clone, Copy, Debug)]
 pub struct MethodSpec {
@@ -169,7 +189,7 @@ const fn entry(method: Method, name: &'static str, roles: Roles) -> MethodSpec {
         unordered_wait: false,
         dispatch_runs_command: false,
         conversation_scoped_client: false,
-        scope: ScopeTarget::Named,
+        scope: INSTANCE,
     }
 }
 
@@ -228,31 +248,61 @@ pub const METHODS: &[MethodSpec] = &[
         any(Method::DaemonStats, "daemon.stats"),
         ScopeTarget::Neutral,
     ),
-    registry_write(host(
-        Method::RegistryRegisterProvider,
-        "registry.register_provider",
-    )),
-    host(Method::RegistryRegisterPricing, "registry.register_pricing"),
-    registry_write(host(
-        Method::RegistryRegisterSkill,
-        "registry.register_skill",
-    )),
-    registry_write(host(Method::RegistryRegisterTool, "registry.register_tool")),
-    registry_write(host(
-        Method::RegistryRegisterMount,
-        "registry.register_mount",
-    )),
-    registry_write(host(
-        Method::RegistryRegisterPlugin,
-        "registry.register_plugin",
-    )),
-    host(Method::RegistryLoadWasmPlugin, "registry.load_wasm_plugin"),
-    registry_write(host(
-        Method::RegistryRegisterTemplate,
-        "registry.register_template",
-    )),
-    registry_write(host(Method::TemplateUpsert, "template.upsert")),
-    host(Method::RegistryRegisterHooks, "registry.register_hooks"),
+    scoped(
+        registry_write(host(
+            Method::RegistryRegisterProvider,
+            "registry.register_provider",
+        )),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        host(Method::RegistryRegisterPricing, "registry.register_pricing"),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        registry_write(host(
+            Method::RegistryRegisterSkill,
+            "registry.register_skill",
+        )),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        registry_write(host(Method::RegistryRegisterTool, "registry.register_tool")),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        registry_write(host(
+            Method::RegistryRegisterMount,
+            "registry.register_mount",
+        )),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        registry_write(host(
+            Method::RegistryRegisterPlugin,
+            "registry.register_plugin",
+        )),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        host(Method::RegistryLoadWasmPlugin, "registry.load_wasm_plugin"),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        registry_write(host(
+            Method::RegistryRegisterTemplate,
+            "registry.register_template",
+        )),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        registry_write(host(Method::TemplateUpsert, "template.upsert")),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        host(Method::RegistryRegisterHooks, "registry.register_hooks"),
+        ScopeTarget::Unscoped,
+    ),
     scoped(
         any(Method::RegistryList, "registry.list"),
         ScopeTarget::Neutral,
@@ -268,7 +318,10 @@ pub const METHODS: &[MethodSpec] = &[
         any(Method::InstanceUnsubscribe, "instance.unsubscribe"),
         ScopeTarget::Neutral,
     ),
-    host(Method::InstanceFork, "instance.fork"),
+    scoped(
+        host(Method::InstanceFork, "instance.fork"),
+        ScopeTarget::Instances(&["source_instance_id", "target_instance_id"]),
+    ),
     any(Method::InstanceEventsSince, "instance.events_since"),
     any(Method::InstanceInspect, "instance.inspect"),
     scoped(
@@ -283,51 +336,129 @@ pub const METHODS: &[MethodSpec] = &[
         ScopeTarget::ArtifactOwner,
     ),
     any(Method::ArtifactList, "artifact.list"),
-    host(Method::BusSend, "bus.send"),
-    host(Method::VaultInsert, "vault.insert"),
+    scoped(
+        host(Method::BusSend, "bus.send"),
+        ScopeTarget::Instances(&["from_instance_id", "target_instance_id"]),
+    ),
+    scoped(
+        host(Method::VaultInsert, "vault.insert"),
+        ScopeTarget::Unscoped,
+    ),
     any(Method::VaultRecall, "vault.recall"),
-    host(Method::VaultRecordCitation, "vault.record_citation"),
-    host(Method::ScheduleCreate, "schedule.create"),
-    any(Method::ScheduleList, "schedule.list"),
-    host(Method::ScheduleCancel, "schedule.cancel"),
-    host(Method::InstanceSetTimezone, "instance.set_timezone"),
-    client(
-        Method::InstanceSetPermissionMode,
-        "instance.set_permission_mode",
+    scoped(
+        host(Method::VaultRecordCitation, "vault.record_citation"),
+        ScopeTarget::Unscoped,
     ),
-    any(Method::InstancePermissionMode, "instance.permission_mode"),
-    conversation_scoped_client(client(
-        Method::InstanceAddPermissionRule,
-        "instance.add_permission_rule",
-    )),
-    host(
-        Method::InstanceRemovePermissionRule,
-        "instance.remove_permission_rule",
+    scoped(
+        host(Method::ScheduleCreate, "schedule.create"),
+        ScopeTarget::TemplateKey,
     ),
-    any(Method::InstancePermissionRules, "instance.permission_rules"),
-    client(Method::InstanceSuggestRule, "instance.suggest_rule"),
-    any(Method::InstanceModel, "instance.model"),
-    unordered_wait(client(Method::InstanceSwitchModel, "instance.switch_model")),
-    unordered_wait(client(
-        Method::InstanceSetReasoningEffort,
-        "instance.set_reasoning_effort",
-    )),
-    unordered_wait(client(Method::InstanceResetModel, "instance.reset_model")),
-    host(
-        Method::TemplateSetPermissionMode,
-        "template.set_permission_mode",
+    scoped(
+        any(Method::ScheduleList, "schedule.list"),
+        ScopeTarget::TemplateKey,
     ),
-    host(Method::TemplatePermissionMode, "template.permission_mode"),
-    host(Method::InstanceDelete, "instance.delete"),
-    host(Method::InstanceDeleteKey, "instance.delete_key"),
-    host(Method::AgentDelete, "agent.delete"),
-    any(Method::UserDailySpend, "user.daily_spend"),
-    host(Method::UserSetDailySpendCap, "user.set_daily_spend_cap"),
-    client(Method::InstanceExport, "instance.export"),
-    unordered_wait(client(Method::InstanceCompact, "instance.compact")),
+    scoped(
+        host(Method::ScheduleCancel, "schedule.cancel"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(Method::InstanceSetTimezone, "instance.set_timezone"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        client(
+            Method::InstanceSetPermissionMode,
+            "instance.set_permission_mode",
+        ),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        any(Method::InstancePermissionMode, "instance.permission_mode"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        conversation_scoped_client(client(
+            Method::InstanceAddPermissionRule,
+            "instance.add_permission_rule",
+        )),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(
+            Method::InstanceRemovePermissionRule,
+            "instance.remove_permission_rule",
+        ),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        any(Method::InstancePermissionRules, "instance.permission_rules"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        client(Method::InstanceSuggestRule, "instance.suggest_rule"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        any(Method::InstanceModel, "instance.model"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        unordered_wait(client(Method::InstanceSwitchModel, "instance.switch_model")),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        unordered_wait(client(
+            Method::InstanceSetReasoningEffort,
+            "instance.set_reasoning_effort",
+        )),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        unordered_wait(client(Method::InstanceResetModel, "instance.reset_model")),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(
+            Method::TemplateSetPermissionMode,
+            "template.set_permission_mode",
+        ),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        host(Method::TemplatePermissionMode, "template.permission_mode"),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        host(Method::InstanceDelete, "instance.delete"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(Method::InstanceDeleteKey, "instance.delete_key"),
+        ScopeTarget::Key,
+    ),
+    scoped(
+        host(Method::AgentDelete, "agent.delete"),
+        ScopeTarget::Unscoped,
+    ),
+    scoped(
+        any(Method::UserDailySpend, "user.daily_spend"),
+        ScopeTarget::Key,
+    ),
+    scoped(
+        host(Method::UserSetDailySpendCap, "user.set_daily_spend_cap"),
+        ScopeTarget::Key,
+    ),
+    scoped(
+        client(Method::InstanceExport, "instance.export"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        unordered_wait(client(Method::InstanceCompact, "instance.compact")),
+        ScopeTarget::TemplateKey,
+    ),
     scoped(
         any(Method::CommandList, "command.list"),
-        ScopeTarget::NamedIfGiven,
+        ScopeTarget::InstanceIfGiven,
     ),
     unordered_wait(client(Method::CommandInvoke, "command.invoke")),
     client(Method::InstanceUndo, "instance.undo"),
@@ -335,13 +466,34 @@ pub const METHODS: &[MethodSpec] = &[
     any(Method::InstanceCheckpoints, "instance.checkpoints"),
     client(Method::InstanceRestoreFiles, "instance.restore_files"),
     client(Method::InstanceEdit, "instance.edit"),
-    host(Method::ProactiveCheck, "proactive.check"),
-    host(Method::SandboxWorkspace, "sandbox.workspace"),
-    any(Method::SubagentList, "subagent.list"),
-    host(Method::SubagentResume, "subagent.resume"),
-    client(Method::SubagentAnswer, "subagent.answer"),
-    host(Method::SubagentStop, "subagent.stop"),
-    host(Method::SubagentDiscard, "subagent.discard"),
+    scoped(
+        host(Method::ProactiveCheck, "proactive.check"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(Method::SandboxWorkspace, "sandbox.workspace"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        any(Method::SubagentList, "subagent.list"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(Method::SubagentResume, "subagent.resume"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        client(Method::SubagentAnswer, "subagent.answer"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(Method::SubagentStop, "subagent.stop"),
+        ScopeTarget::TemplateKey,
+    ),
+    scoped(
+        host(Method::SubagentDiscard, "subagent.discard"),
+        ScopeTarget::TemplateKey,
+    ),
 ];
 
 pub fn method_spec(method: &str) -> Option<&'static MethodSpec> {
