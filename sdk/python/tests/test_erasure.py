@@ -127,15 +127,16 @@ class TestErasure(unittest.IsolatedAsyncioTestCase):
                     await bob.run("Hello")
                     await notes.session("alice").run("Hello")
 
-                    reports = await support.delete()
+                    result = await support.delete()
                     self.assertEqual(
-                        [r["instance_id"] for r in reports],
+                        [r["instance_id"] for r in result["deleted"]],
                         ["support:alice", "support:bob"],
                     )
+                    self.assertEqual(result["skipped_ambiguous"], [])
                     self.assertIsNone(await alice.export())
                     self.assertIsNone(await bob.export())
                     self.assertIsNotNone(await notes.session("alice").export())
-                    self.assertEqual(await support.delete(), [])
+                    self.assertEqual((await support.delete())["deleted"], [])
 
                     reply = await alice.run("Hello?")
                     self.assertEqual(reply.text, "Hello again.")

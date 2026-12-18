@@ -3682,28 +3682,31 @@ class BorrilClient:
         res = await self._rpc("instance.delete_key", {"key": key})
         return list(res.get("deleted") or [])
 
-    async def delete_agent(self, agent: str) -> list[dict[str, Any]]:
+    async def delete_agent(self, agent: str) -> dict[str, Any]:
         """Deletes everything the daemon stores under an agent name, for every user.
 
         This is destructive and cannot be undone. Each of the agent's sessions
         is deleted as `instance_delete` deletes one, with its subagents, even
         when no host has registered the agent. Running turns end without a
         result. The agent's registration is kept, so a later message starts a
-        new, empty conversation.
+        new, empty conversation. Data that may belong to another agent whose
+        name extends this one with a colon, such as `support:vip`, is left
+        alone and listed instead.
 
         Args:
             agent: The agent's template id, such as `support`.
 
         Returns:
-            One deletion report, as returned by `instance_delete`, for each
-            session that had data stored, ordered by instance id.
+            `agent`; `deleted`, one deletion report, as returned by
+            `instance_delete`, for each session that had data stored, ordered
+            by instance id; and `skipped_ambiguous`, the instance ids left
+            alone because they may belong to another agent.
 
         Raises:
-            BorrilRpcError: A deletion failed. Sessions before it are already
-                deleted; retrying finishes the rest.
+            BorrilRpcError: A deletion failed. Its `data["deleted"]` lists the
+                sessions already deleted; retrying finishes the rest.
         """
-        res = await self._rpc("agent.delete", {"agent": agent})
-        return list(res.get("deleted") or [])
+        return dict(await self._rpc("agent.delete", {"agent": agent}))
 
     async def user_daily_spend(self, key: str) -> DailySpend:
         """Returns what a user spent in the last 24 hours and their daily cap.

@@ -266,6 +266,7 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
         .await
         .unwrap();
     assert_eq!(by_agent["agent"], "notes");
+    assert_eq!(by_agent["skipped_ambiguous"], json!([]));
     let ids: Vec<_> = by_agent["deleted"]
         .as_array()
         .unwrap()

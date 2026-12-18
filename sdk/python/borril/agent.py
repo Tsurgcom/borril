@@ -2240,7 +2240,7 @@ class Agent:
         """
         return await self.client.instance_delete_key(key)
 
-    async def delete(self) -> list[dict[str, Any]]:
+    async def delete(self) -> dict[str, Any]:
         """Deletes everything stored for this agent, for every user.
 
         This is destructive and cannot be undone. It deletes every session of
@@ -2252,8 +2252,10 @@ class Agent:
         starts a new, empty conversation.
 
         Returns:
-            One deletion report for each session that had data stored,
-            ordered by instance id.
+            `deleted`, one deletion report for each session that had data
+            stored, ordered by instance id, and `skipped_ambiguous`, instance
+            ids left alone because they may belong to another agent whose name
+            extends this one with a colon.
 
         Raises:
             BorrilRpcError: A deletion failed. Retrying is safe.
