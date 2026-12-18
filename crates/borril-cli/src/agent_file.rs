@@ -21,6 +21,25 @@ pub fn load(path: &Path) -> Result<AgentDef, String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+const KEYS: &[&str] = &[
+    "name",
+    "model",
+    "purpose",
+    "instructions",
+    "skills",
+    "plugins",
+    "switchable_models",
+    "max_steps",
+];
+
+fn string_field<'a>(value: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(format!("'{key}' must be a string")),
+    }
+}
+
 fn strings(value: &Value, key: &str) -> Result<Vec<String>, String> {
     match value.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
@@ -43,21 +62,38 @@ fn strings(value: &Value, key: &str) -> Result<Vec<String>, String> {
 /// Returns a message naming the field that is missing or invalid.
 pub fn parse(text: &str, base: &Path) -> Result<AgentDef, String> {
     let value: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
-    let field = |key: &str| value.get(key).and_then(Value::as_str);
-    let name = field("name").ok_or("missing 'name'")?;
-    let model = field("model").ok_or("missing 'model' (as provider/model)")?;
+    let object = value
+        .as_object()
+        .ok_or("agent definition must be a JSON object")?;
+    if let Some(key) = object.keys().find(|k| !KEYS.contains(&k.as_str())) {
+        return Err(format!(
+            "unknown key '{key}'; expected one of {}",
+            KEYS.join(", ")
+        ));
+    }
+    let name = string_field(&value, "name")?.ok_or("missing 'name'")?;
+    let model = string_field(&value, "model")?.ok_or("missing 'model' (as provider/model)")?;
     if !model.contains('/') {
         return Err(format!("'model' must be provider/model, got '{model}'"));
     }
     let mut agent = AgentDef::new(name).model(model);
-    if let Some(purpose) = field("purpose") {
+    if let Some(purpose) = string_field(&value, "purpose")? {
         agent = agent.purpose(purpose);
     }
-    if let Some(instructions) = field("instructions") {
+    if let Some(instructions) = string_field(&value, "instructions")? {
         agent = agent.instructions(instructions);
     }
-    if let Some(steps) = value.get("max_steps").and_then(Value::as_u64) {
-        agent = agent.max_steps(steps as u32);
+    match value.get("max_steps") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(number)) => {
+            let steps = number.as_u64().ok_or_else(|| {
+                format!("'max_steps' must be a non-negative integer, got {number}")
+            })?;
+            let steps = u32::try_from(steps)
+                .map_err(|_| format!("'max_steps' must be at most {}, got {steps}", u32::MAX))?;
+            agent = agent.max_steps(steps);
+        }
+        Some(_) => return Err("'max_steps' must be an integer".into()),
     }
     let switchable = strings(&value, "switchable_models")?;
     if let Some(bad) = switchable.iter().find(|m| !m.contains('/')) {
@@ -102,6 +138,42 @@ mod tests {
                 Path::new(".")
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_overflowing_max_steps_unknown_keys_and_wrong_types() {
+        for (text, key) in [
+            (
+                r#"{"name": "x", "model": "a/b", "max_steps": 4294967297}"#,
+                "max_steps",
+            ),
+            (
+                r#"{"name": "x", "model": "a/b", "max_steps": "20"}"#,
+                "max_steps",
+            ),
+            (
+                r#"{"name": "x", "model": "a/b", "max_steps": -1}"#,
+                "max_steps",
+            ),
+            (
+                r#"{"name": "x", "model": "a/b", "unknown": true}"#,
+                "unknown",
+            ),
+            (r#"{"name": 7, "model": "a/b"}"#, "name"),
+            (r#"{"name": "x", "model": ["a/b"]}"#, "model"),
+            (r#"{"name": "x", "model": "a/b", "purpose": 42}"#, "purpose"),
+            (
+                r#"{"name": "x", "model": "a/b", "instructions": false}"#,
+                "instructions",
+            ),
+        ] {
+            let error = parse(text, Path::new(".")).unwrap_err();
+            assert!(error.contains(key), "{text}: {error}");
+        }
+        assert_eq!(
+            parse("[]", Path::new(".")).unwrap_err(),
+            "agent definition must be a JSON object"
         );
     }
 
