@@ -125,6 +125,10 @@ pub enum HostEvent {
         call_id: String,
         tool_name: String,
         is_error: bool,
+        /// The call's result with credentials masked, or its error; null in events stored
+        /// before the result was recorded.
+        #[serde(default)]
+        result: Value,
         /// The call's display details, capped; never sent to the model.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<Value>,

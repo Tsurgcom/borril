@@ -161,7 +161,10 @@ class ToolResult:
     A tool may return a `ToolResult` to attach display details to its content.
 
     Attributes:
-        content: The result the model reads.
+        content: The result the model reads. On a stream it is the settled
+            result with credentials masked as `***`: for a failed call, the
+            error the model was shown, such as `{"error": "..."}`; `None` only
+            in events stored by a daemon older than this field.
         profile_patch: A change to the session's core profile. It is kept only
             when the call was approved (by the judge in auto mode or a person in
             ask mode), ran under an allow rule or session grant, or ran in
@@ -587,7 +590,6 @@ def parse_wire_event(
     data: dict[str, Any],
     *,
     tool_args_by_call: Optional[dict[str, dict[str, Any]]] = None,
-    tool_results_by_call: Optional[dict[str, Any]] = None,
 ) -> AgentEvent:
     """Converts one daemon wire event into a typed `AgentEvent`.
 
@@ -598,8 +600,6 @@ def parse_wire_event(
         data: Wire event payload.
         tool_args_by_call: Completed tool arguments keyed by call id, used to
             reconstruct tool-call events when the wire event omits them.
-        tool_results_by_call: Completed tool results keyed by call id, used to
-            reconstruct tool-result events.
 
     Returns:
         The corresponding `AgentEvent`; unknown event types become `RawEvent`.
@@ -646,11 +646,8 @@ def parse_wire_event(
         call_id = str(data.get("call_id", ""))
         status = str(data.get("status", "ok"))
         is_error = bool(data.get("is_error", status == "error"))
-        content = data.get("result")
-        if content is None and tool_results_by_call is not None:
-            content = tool_results_by_call.get(call_id)
         return ToolResult(
-            content=content,
+            content=data.get("result"),
             name=str(data.get("tool_name", "")),
             call_id=call_id,
             is_error=is_error,

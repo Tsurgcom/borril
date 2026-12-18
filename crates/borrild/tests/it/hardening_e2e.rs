@@ -2023,3 +2023,160 @@ async fn a_daemon_that_loses_its_postgres_claim_exits() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn callback_responses_are_read_while_every_request_permit_waits_on_them() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![
+            vec![
+                ProviderEvent::ToolCallReady {
+                    index: 0,
+                    call_id: "c_full".into(),
+                    name: "slow_tool".into(),
+                    args: json!({}),
+                },
+                ProviderEvent::Completed {
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            ],
+            vec![
+                ProviderEvent::TextDelta("done".into()),
+                ProviderEvent::Completed {
+                    stop_reason: StopReason::EndTurn,
+                    usage: TokenUsage::default(),
+                },
+            ],
+        ],
+    ));
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(provider).await;
+
+    let max_inflight = 2;
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (mut c_r, mut c_w) = tokio::io::split(client_io);
+    let (s_r, s_w) = tokio::io::split(server_io);
+    let state = Arc::new(DaemonState::with_config(
+        rt,
+        Vec::new(),
+        DaemonConfig {
+            max_inflight_requests_per_conn: max_inflight,
+            ..DaemonConfig::default()
+        },
+    ));
+    let conn_shutdown = CancellationToken::new();
+    let srv = tokio::spawn(serve_connection(s_r, s_w, state, conn_shutdown.clone()));
+
+    let mut notes = Vec::new();
+    send_rpc(
+        &mut c_w,
+        &mut c_r,
+        1,
+        "host.hello",
+        json!({ "protocol_version": "0.2", "host_id": "full-host" }),
+        &mut notes,
+    )
+    .await
+    .unwrap();
+    send_rpc(
+        &mut c_w,
+        &mut c_r,
+        2,
+        "registry.register_tool",
+        json!({
+            "name": "slow_tool",
+            "description": "Waits for the host",
+            "concurrency": "read_only_parallel",
+            "trust": "trusted"
+        }),
+        &mut notes,
+    )
+    .await
+    .unwrap();
+    send_rpc(
+        &mut c_w,
+        &mut c_r,
+        3,
+        "template.upsert",
+        json!({ "id": "fulltpl", "model": "scripted/m1", "tools": ["slow_tool"] }),
+        &mut notes,
+    )
+    .await
+    .unwrap();
+    send_rpc(
+        &mut c_w,
+        &mut c_r,
+        4,
+        "instance.dispatch",
+        json!({ "instance_id": "fulltpl:s1", "port_id": "chat", "payload": {"q": "go"} }),
+        &mut notes,
+    )
+    .await
+    .unwrap();
+
+    let cb_id = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let WireFrame::Request { id, method, .. } = read_frame(&mut c_r).await.unwrap()
+                && method == "host.invoke_tool"
+            {
+                return id;
+            }
+        }
+    })
+    .await
+    .expect("the turn must call the host tool");
+
+    let waiting: Vec<u64> = (10..10 + max_inflight as u64).collect();
+    for id in &waiting {
+        write_frame(
+            &mut c_w,
+            WireFrame::request(
+                json!(id),
+                "instance.compact",
+                json!({ "template_id": "fulltpl", "key": "s1" }),
+            ),
+        )
+        .await
+        .unwrap();
+    }
+    let early = tokio::time::timeout(Duration::from_millis(200), async {
+        loop {
+            if let WireFrame::Response { id, .. } = read_frame(&mut c_r).await.unwrap()
+                && id.as_u64().is_some_and(|id| waiting.contains(&id))
+            {
+                return id;
+            }
+        }
+    })
+    .await;
+    assert!(
+        early.is_err(),
+        "compaction must wait for the active turn, got {early:?}"
+    );
+
+    write_frame(
+        &mut c_w,
+        WireFrame::ok_response(cb_id, json!({ "kind": "ok", "content": {"done": true} })),
+    )
+    .await
+    .unwrap();
+
+    let mut answered = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while answered.len() < waiting.len() {
+            if let WireFrame::Response { id, .. } = read_frame(&mut c_r).await.unwrap()
+                && let Some(id) = id.as_u64()
+                && waiting.contains(&id)
+            {
+                answered.push(id);
+            }
+        }
+    })
+    .await
+    .expect("requests holding every permit must finish once the callback is answered");
+
+    conn_shutdown.cancel();
+    let _ = srv.await;
+}

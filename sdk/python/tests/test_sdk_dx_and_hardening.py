@@ -173,6 +173,7 @@ class TestToolSchemaAndTypedEvents(unittest.TestCase):
                     "tool_name": "get_weather",
                     "status": "ok",
                     "is_error": False,
+                    "result": {"temp_c": 21},
                     "event_seq": 0,
                 },
             ),
@@ -207,7 +208,6 @@ class TestToolSchemaAndTypedEvents(unittest.TestCase):
         ]
 
         args_cache = {"c1": {"city": "Paris"}}
-        res_cache = {"c1": {"temp_c": 21}}
         matched: list[str] = []
 
         for etype, data in samples:
@@ -217,7 +217,6 @@ class TestToolSchemaAndTypedEvents(unittest.TestCase):
                 "turn_1",
                 data,
                 tool_args_by_call=args_cache,
-                tool_results_by_call=res_cache,
             )
             match ev:
                 case TextDelta(text=t):
@@ -607,6 +606,60 @@ class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.text, "Paris is sunny.")
             self.assertEqual(sessions, ["alice"])
             self.assertTrue((await session.inspect())["found"])
+
+    async def test_stream_tool_results_carry_the_masked_result_the_model_saw(
+        self,
+    ) -> None:
+        secret = "ghp_0123456789abcdefghijABCDEFGHIJ012345"
+        offline = ProviderSpec.scripted(
+            "anthropic",
+            [
+                [("read_token", {})],
+                [("broken", {})],
+                "Done.",
+            ],
+        )
+
+        @tool
+        def read_token() -> str:
+            """Read the deploy token."""
+            return f"token {secret}"
+
+        @tool
+        def broken() -> str:
+            """Always fails."""
+            raise RuntimeError("disk on fire")
+
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            tools=[read_token, broken],
+            provider=offline,
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            results = {
+                ev.name: ev
+                async for ev in agent.session("alice").stream("Deploy.")
+                if isinstance(ev, ToolResult)
+            }
+
+        token = results["read_token"]
+        self.assertFalse(token.is_error)
+        self.assertNotIn(secret, json.dumps(token.content))
+        self.assertIn("***", json.dumps(token.content))
+        failed = results["broken"]
+        self.assertTrue(failed.is_error)
+        self.assertIn("disk on fire", json.dumps(failed.content))
+
+    async def test_an_empty_scripted_provider_connects_and_answers_nothing(
+        self,
+    ) -> None:
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            provider=ProviderSpec.scripted("anthropic", []),
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            result = await agent.session("quiet").run("Anyone there?")
+            self.assertEqual(result.text, "")
 
     async def test_reply_callbacks_follow_a_template_renamed_before_start(
         self,
