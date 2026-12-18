@@ -42,6 +42,7 @@ tools = { search_issues = "read", create_issue = "ask" }
 | `[development.limits]`, `[production.limits]` | Spend and step limits. |
 | `[mcp.NAME]` | MCP servers. `borril agent` enables every server listed here, and stops when one that is `required` (the default) can't start, for example because a `${VAR}` it uses is unset. |
 | `models_files`, `[catalog]` | Extra models and providers, such as a local server. |
+| `[credentials]` | `store = "keychain"` or `"file"`: where provider keys are stored. See [borril connect](/docs/cli/connect). |
 | `profile`, `[daemon]` | The profile and the daemon's own settings. |
 
 An unknown key, a wrong type or a bad value stops the command with a message that names the key and the file. A typo never removes a limit or a rule without a word. [Configuration reference](/docs/reference/configuration) documents every key.
@@ -56,7 +57,8 @@ These are the variables the `borril` command reads. [Environment variables](/doc
 
 | Variable | Used by | Meaning |
 | --- | --- | --- |
-| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, ... | all | Provider credentials. A provider is available when its key is set. `borril doctor` lists every provider and the variables it looks for. |
+| `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, ... | none | Ignored. The CLI reads provider keys only from its credential store and removes these variables from its own environment at start. In a terminal it offers once to import a key that is set. Store keys with [borril connect](/docs/cli/connect), then unset the variable. Base URL variables such as `ANTHROPIC_BASE_URL` are still read. |
+| `BORRIL_CREDENTIAL_STORE` | all | `keychain` or `file`: forces where `borril connect` stores keys and where the CLI reads them. Wins over `[credentials] store`. |
 | `BORRIL_MODEL` | `chat`, `agent`, `run`, `repl` | The model when no flag or setting names one, as `provider/model`. |
 | `BORRIL_CONFIG` | all | The config file. |
 | `BORRIL_PROFILE` | all | `development` or `production`. Wins over `profile` in the config file. |

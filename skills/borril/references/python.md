@@ -11,8 +11,10 @@ Contents: install · tools · agent and sessions · streaming · approvals and r
 ```sh
 uv add borril            # or: pip install borril
 curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh   # borril + borrild
-export ANTHROPIC_API_KEY=sk-ant-...
+export ANTHROPIC_API_KEY=sk-ant-...   # the SDK and borrild read the environment
 ```
+
+The `borril` CLI (`borril run app.py`, `borril repl app.py`) ignores key variables; store keys for it with `borril connect anthropic`. See [cli.md](cli.md).
 
 `borrild` must be on the app process's `PATH`, or set `BORRILD_BIN=/path/to/borrild`, or pass `Agent(borrild_bin=...)`. Otherwise: `FileNotFoundError: Could not locate `borrild` binary`.
 

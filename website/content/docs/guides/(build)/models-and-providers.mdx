@@ -69,7 +69,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Give Borril an API key
 
-Borril reads each provider's key from its usual environment variable. Set the ones for the providers you use before your app starts. A Python agent's daemon inherits your process's environment.
+Borril reads each provider's key from its usual environment variable. Set the ones for the providers you use before your app starts. A Python agent's daemon inherits your process's environment. This applies to `borrild`, the Python SDK and Rust embedders.
+
+The `borril` command is different: it ignores these key variables and reads keys only from its own credential store. Store a key with [`borril connect PROVIDER`](/docs/cli/connect), which reads it from standard input. When you run a Python file with `borril repl app.py` or `borril run app.py`, the CLI hands the stored keys to the catalog providers of the file's agent.
 
 | Provider ID | Key | Base URL override |
 | --- | --- | --- |
@@ -176,7 +178,9 @@ agent = Agent(
 )
 ```
 
-`id` is the part before the `/` in the model. `kind` picks the adapter: `openai_compat` for any OpenAI-compatible server, or a named one such as `anthropic`, `openai`, `ollama` or `llama_cpp`. `api_key` passes a key directly. `api_key_env` names a variable for the daemon to read instead, and only the providers' standard variables are allowed. Add another with `--allow-api-key-env VAR` on `borrild`, and a base URL to pair it with using `--allow-api-key-base-url URL`, so a client can't send your OpenAI key to a server of its choosing. `pricing` registers prices with `ModelPricing`. `providers=[...]` registers several.
+`id` is the part before the `/` in the model. `kind` picks the adapter: `openai_compat` for any OpenAI-compatible server, or a named one such as `anthropic`, `openai`, `ollama` or `llama_cpp`. `api_key` passes a key directly. `api_key_env` names a variable for the daemon to read instead, and only the providers' standard variables are allowed. Add another with `--allow-api-key-env VAR` on `borrild`, and a base URL to pair it with using `--allow-api-key-base-url URL`, so a client can't send your OpenAI key to a server of its choosing.
+
+Under the `borril` command, a provider registered with `api_key_env` set to a catalog variable such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` gets the stored key only when it uses that provider's own API and origin. A gateway or proxy at another URL gets none: give it a variable of its own, allowed as above, which the CLI still reads from the environment. `pricing` registers prices with `ModelPricing`. `providers=[...]` registers several.
 
 ## Fall back to a second model
 

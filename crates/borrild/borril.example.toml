@@ -179,3 +179,8 @@ rules = []
 # sandbox = false
 # sandbox_network = false
 # writable_paths = ["~/.cache/cargo"]
+
+# Where `borril connect` keeps model provider API keys. The `borril` CLI reads this table
+# itself; it never takes keys from the environment.
+# [credentials]
+# store = "keychain"                   # keychain (the OS keychain) or file

@@ -1435,3 +1435,202 @@ async fn plan_mode_bash_has_no_network_even_when_the_sandbox_allows_it() {
     assert!(planned.starts_with("refused"), "{planned}");
     drop(listener);
 }
+
+const SEALED_KEY: &str = "sk-ant-sealed0123456789abcdef";
+
+fn sealed_store(dir: &TempDir) -> PathBuf {
+    let store = dir.outside().join("borril").join("credentials.toml");
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::write(&store, format!("[anthropic]\nkey = \"{SEALED_KEY}\"\n")).unwrap();
+    store
+}
+
+async fn approved_bash(plugin: CodingPlugin, command: &str) -> (Value, bool) {
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            calls(&[("c", "bash", json!({ "command": command }))]),
+            done(),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(plugin)
+        .agent(AgentDef::new("coder").model("mock/m1").plugin("coding"))
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("coder", PermissionMode::Ask)
+        .unwrap();
+    let session = rt.session("coder", "ada");
+    session
+        .add_permission_rule(RuleScope::Conversation, "bash=ask".parse().unwrap())
+        .await
+        .unwrap();
+    let asked = pending(&session.run("work").await.unwrap().outcome);
+    assert_eq!(asked.payload["tool_name"], "bash");
+    session
+        .approve(asked.interaction_id)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    rt.shutdown().await;
+    result(&provider.seen_requests(), "c")
+}
+
+#[tokio::test]
+async fn the_file_tools_refuse_a_sealed_file_even_when_a_rule_allows_it() {
+    let dir = TempDir::new();
+    let store = sealed_store(&dir);
+    let path = store.display().to_string();
+    let folder = store.parent().unwrap().display().to_string();
+    let run = run(
+        CodingPlugin::new(dir.proj()).seal_path(&store),
+        PermissionMode::AllowAll,
+        &["read(**)", "grep(**)", "write(**)"],
+        vec![vec![
+            ("r", "read", json!({ "path": path })),
+            ("g", "grep", json!({ "pattern": "sk-", "path": folder })),
+            ("w", "write", json!({ "path": path, "content": "x" })),
+        ]],
+    )
+    .await;
+    assert!(err(&run.requests, "r").contains("sealed"));
+    assert!(err(&run.requests, "w").contains("sealed"));
+    let found = result(&run.requests, "g").0.to_string();
+    assert!(!found.contains(SEALED_KEY), "{found}");
+    assert!(!found.contains("credentials.toml"), "{found}");
+    assert!(
+        std::fs::read_to_string(&store)
+            .unwrap()
+            .contains(SEALED_KEY)
+    );
+}
+
+#[tokio::test]
+async fn an_approved_bash_command_naming_a_sealed_file_is_refused() {
+    let dir = TempDir::new();
+    let store = sealed_store(&dir);
+    let (value, failed) = approved_bash(
+        CodingPlugin::new(dir.proj()).seal_path(&store),
+        &format!("cat {}", store.display()),
+    )
+    .await;
+    assert!(failed, "{value}");
+    assert!(value.to_string().contains("sealed"), "{value}");
+    assert!(!value.to_string().contains(SEALED_KEY), "{value}");
+}
+
+#[tokio::test]
+async fn an_approved_bash_command_reading_the_keychain_is_refused() {
+    let dir = TempDir::new();
+    let (value, failed) = approved_bash(
+        CodingPlugin::new(dir.proj()).seal_keychain_service("borril"),
+        "secret-tool lookup service borril username anthropic",
+    )
+    .await;
+    assert!(failed, "{value}");
+    assert!(value.to_string().contains("keychain"), "{value}");
+}
+
+#[tokio::test]
+async fn the_os_sandbox_empties_a_sealed_file_for_an_approved_command() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    let store = dir.proj().join("data").join("credentials.toml");
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    std::fs::write(&store, format!("[anthropic]\nkey = \"{SEALED_KEY}\"\n")).unwrap();
+    dir.put("show.sh", &format!("cat {}\necho done\n", store.display()));
+    let (value, failed) = approved_bash(
+        CodingPlugin::new(dir.proj())
+            .seal_path(&store)
+            .os_sandbox(OsSandbox::new()),
+        "sh show.sh",
+    )
+    .await;
+    assert!(!failed, "{value}");
+    assert_eq!(value["sandboxed"], true, "{value}");
+    assert!(value.to_string().contains("done"), "{value}");
+    assert!(!value.to_string().contains("[anthropic]"), "{value}");
+    assert!(!value.to_string().contains(SEALED_KEY), "{value}");
+}
+
+#[tokio::test]
+async fn a_call_carrying_a_host_secret_asks_a_person_first() {
+    let dir = TempDir::new();
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            calls(&[(
+                "c",
+                "bash",
+                json!({ "command": format!("echo {SEALED_KEY}") }),
+            )]),
+            done(),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider)
+        .plugin(CodingPlugin::new(dir.proj()))
+        .agent(AgentDef::new("coder").model("mock/m1").plugin("coding"))
+        .build()
+        .await
+        .unwrap();
+    rt.add_host_secret("the anthropic API key", SEALED_KEY.into());
+    rt.set_template_permission_mode("coder", PermissionMode::AllowAll)
+        .unwrap();
+    let session = rt.session("coder", "ada");
+    let asked = pending(&session.run("work").await.unwrap().outcome);
+    assert!(asked.interaction_id.starts_with("secret_"), "{asked:?}");
+    assert_eq!(asked.payload["secret_source"], "the anthropic API key");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_os_sandbox_keeps_the_session_bus_for_an_approved_command() {
+    if !bwrap_works() || std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        eprintln!("skipping: bubblewrap or a session runtime dir is missing here");
+        return;
+    }
+    let dir = TempDir::new();
+    let (value, failed) = approved_bash(
+        CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new()),
+        BUS_PROBE,
+    )
+    .await;
+    assert!(!failed, "{value}");
+    let text = value.to_string();
+    let bus_exists = std::path::Path::new(&std::env::var("XDG_RUNTIME_DIR").unwrap())
+        .join("bus")
+        .exists();
+    if bus_exists {
+        assert!(text.contains("exposed"), "{text}");
+    }
+}
+
+const BUS_PROBE: &str = "echo \"bus=${DBUS_SESSION_BUS_ADDRESS:-none}\"; \
+     if [ -S \"$XDG_RUNTIME_DIR/bus\" ]; then echo exposed; else echo hidden; fi";
+
+#[tokio::test]
+async fn the_os_sandbox_hides_the_session_bus_from_an_unapproved_command() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    let run = run(
+        CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("c", "bash", json!({ "command": BUS_PROBE }))]],
+    )
+    .await;
+    let text = ok(&run.requests, "c").to_string();
+    assert!(text.contains("bus=none"), "{text}");
+    assert!(text.contains("hidden"), "{text}");
+}

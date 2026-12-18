@@ -38,19 +38,23 @@ limits (development)
 permission rules (development)
   none in the config file
 
+keystore  file  ~/.local/share/borril/credentials.toml
+  borril reads provider keys only from here, never from the environment
+
 providers
-  anthropic   off    ANTHROPIC_API_KEY=unset ANTHROPIC_BASE_URL=unset
-  deepseek    off    DEEPSEEK_API_KEY=unset
-  gemini      off    GEMINI_API_KEY=unset GOOGLE_API_KEY=unset GOOGLE_GENERATIVE_AI_API_KEY=unset
-  groq        off    GROQ_API_KEY=unset
-  llama_cpp   off    LLAMA_CPP_URL=unset
-  ollama      off    OLLAMA_URL=unset
-  openai      off    OPENAI_API_KEY=unset OPENAI_BASE_URL=unset
-  openrouter  off    OPENROUTER_API_KEY=unset
-  vllm        off    VLLM_API_KEY=unset VLLM_URL=unset
+  anthropic   off    ANTHROPIC_API_KEY=ignored
+  deepseek    off
+  gemini      off
+  groq        off
+  llama_cpp   off
+  ollama      off
+  openai      off
+  openrouter  off
+  vllm        off
 
 problems
-  fail  providers: no provider credentials in the environment, such as ANTHROPIC_API_KEY
+  fail  providers: no provider has credentials in Borril's credential store; run `borril connect PROVIDER`
+  warn  environment: ANTHROPIC_API_KEY set in the environment and ignored: borril reads provider keys only from its credential store. Store a key with `borril connect PROVIDER`, then unset the variable, which any program you run can read
 
 some checks failed
 ```
@@ -82,7 +86,8 @@ borril doctor --db /var/lib/borril/borril.db --profile production --config /etc/
 - **agent bash**, **agent config**, **agent extensions**: whether `borril agent` runs `bash` in bubblewrap, the user config file with its `[agent]` table, and the command and skill folders found for the current project. See [The coding agent](/docs/cli/coding-agent) and [Extensions](/docs/cli/extensions).
 - **limits**: each limit of the profile, its value and where it was set, such as `built-in`. [Production](/docs/guides/production) explains each limit.
 - **permission rules**: the rules the config file sets for this profile.
-- **providers**: every provider in the model catalog, `on` when its credentials are in the environment, and each variable it reads as set or `unset`.
+- **keystore**: where provider keys are stored, `keychain` or `file`, and the credentials file path. See [borril connect](/docs/cli/connect).
+- **providers**: every provider in the model catalog, `ready` when it has credentials in the credential store, with where they are (`key in keychain`, `key in file`, or `base URL URL` for a local server), and each key variable set in the environment, shown as `ignored`.
 
 ## Problems and what to do
 
@@ -90,7 +95,9 @@ Each problem is a `fail` or a `warn`, with the name of the check:
 
 | Check | Status | Message | What to do |
 | --- | --- | --- | --- |
-| `providers` | fail | no provider credentials in the environment, such as ANTHROPIC_API_KEY | Export the API key of the provider you use. See [Models and providers](/docs/guides/models-and-providers). |
+| `providers` | fail | no provider has credentials in Borril's credential store; run `borril connect PROVIDER` | Store the key of the provider you use with [borril connect](/docs/cli/connect). |
+| `environment` | warn | VAR set in the environment and ignored: borril reads provider keys only from its credential store. Store a key with `borril connect PROVIDER`, then unset the variable, which any program you run can read | The CLI never reads provider keys from the environment. Store the key with `borril connect`, then unset the variable: any program you run can read it from your shell. |
+| `session bus` | warn | the D-Bus session bus listens on an abstract socket, which the sandbox cannot hide with a mount: a sandboxed command with network access can still reach the OS keychain through it. Run the session bus on a path socket, or turn the sandbox's network off | Start the session bus on a path such as `$XDG_RUNTIME_DIR/bus`, or run sandboxed commands without network. |
 | `python` | warn | PATH cannot import the borril SDK, which agents in .py files need; install it or set BORRIL_PYTHON | Install the SDK into that interpreter (`pip install borril`), or point `BORRIL_PYTHON` or `--python` at one that has it. |
 | `python` | warn | PATH: error; only .json agents will run | The interpreter doesn't exist or can't start. Set `BORRIL_PYTHON`. |
 | `protocol` | warn | the Python SDK speaks protocol X and borril Y; install matching versions | Install matching versions of the `borril` package and the binaries. |
@@ -121,7 +128,7 @@ Each problem is a `fail` or a `warn`, with the name of the check:
     {
       "name": "providers",
       "status": "fail",
-      "detail": "no provider credentials in the environment, such as ANTHROPIC_API_KEY"
+      "detail": "no provider has credentials in Borril's credential store; run `borril connect PROVIDER`"
     }
   ],
   "python": {
@@ -144,11 +151,19 @@ Each problem is a `fail` or a `warn`, with the name of the check:
       "id": "anthropic",
       "name": "Anthropic",
       "registered": false,
-      "api_key_env": { "ANTHROPIC_API_KEY": false },
+      "stored": null,
+      "base_url": null,
+      "api_key_env": { "ANTHROPIC_API_KEY": true },
       "base_url_env": { "ANTHROPIC_BASE_URL": false },
       "models": ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
     }
   ],
+  "keystore": {
+    "store": "file",
+    "file": "~/.local/share/borril/credentials.toml",
+    "providers": [],
+    "env_ignored": ["ANTHROPIC_API_KEY"]
+  },
   "db": {
     "path": "~/.local/share/borril/chat.db",
     "source": "chat",

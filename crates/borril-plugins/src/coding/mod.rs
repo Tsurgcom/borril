@@ -5,6 +5,7 @@ mod checkpoints;
 mod context;
 mod files;
 mod paths;
+mod sealed;
 mod search;
 mod shell;
 
@@ -238,6 +239,7 @@ pub struct CodingPlugin {
     ask_outside_root: bool,
     protected: Vec<PathBuf>,
     guarded: Vec<PathBuf>,
+    sealed: sealed::Sealed,
     secrets: Vec<String>,
     timeout: Duration,
     max_timeout: Duration,
@@ -262,6 +264,7 @@ impl CodingPlugin {
             ask_outside_root: false,
             protected: Vec::new(),
             guarded: Vec::new(),
+            sealed: sealed::Sealed::default(),
             secrets: Vec::new(),
             timeout: Duration::from_secs(120),
             max_timeout: Duration::from_secs(600),
@@ -303,6 +306,31 @@ impl CodingPlugin {
     /// as the user, such as the project's hook scripts.
     pub fn guard_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.guarded.push(path.into());
+        self
+    }
+
+    /// Seals `path`, an absolute file or directory such as the host's own credential store,
+    /// from every tool call, approved ones included: the file tools refuse it and skip it
+    /// when they walk a directory, a `bash` command that names it or the folder that holds
+    /// it, through a variable, `~`, `..`, quotes or a glob, is refused, and with the
+    /// [`os_sandbox`](Self::os_sandbox) running, every command sees it empty. The check reads
+    /// the command's text, so without a sandbox a command can still open the file without
+    /// naming it, such as through a script.
+    pub fn seal_path(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        let path = std::path::absolute(&path).unwrap_or(path);
+        self.sealed.paths.push(crate::filetools::lexical(&path));
+        self
+    }
+
+    /// Refuses, approved or not, a `bash` command that reads the entries of `service` in
+    /// the OS keychain: `secret-tool`, `security find-generic-password`, the `keyring`
+    /// tool or Python module and `kwallet-query` naming the service, and any command that
+    /// names the Secret Service D-Bus name `org.freedesktop.secrets`. The check reads the
+    /// command's text, so it is best effort; the [`os_sandbox`](Self::os_sandbox) also
+    /// hides the session bus from every command.
+    pub fn seal_keychain_service(mut self, service: impl Into<String>) -> Self {
+        self.sealed.keychain_services.push(service.into());
         self
     }
 
@@ -411,6 +439,7 @@ impl CodingPlugin {
             root,
             protected,
             guarded,
+            sealed: Arc::new(self.sealed.clone()),
             guard: None,
         }
     }
@@ -536,8 +565,16 @@ fn path_subject(root: &Path, arg: &str, write: bool, ask_outside_root: bool) -> 
     }
 }
 
-fn protected_file(cx: &ToolCx, secrets: &[ScopedRule], subject: &RuleSubject, file: &Path) -> bool {
-    is_secret(secrets, subject, file) || refused(cx, subject, file)
+fn protected_file(
+    project: &Project,
+    cx: &ToolCx,
+    secrets: &[ScopedRule],
+    subject: &RuleSubject,
+    file: &Path,
+) -> bool {
+    project.sealed.holds(file).is_some()
+        || is_secret(secrets, subject, file)
+        || refused(cx, subject, file)
 }
 
 fn refused(cx: &ToolCx, subject: &RuleSubject, file: &Path) -> bool {
@@ -551,12 +588,13 @@ fn refused(cx: &ToolCx, subject: &RuleSubject, file: &Path) -> bool {
 }
 
 fn grep_access(
+    project: &Project,
     cx: &ToolCx,
     secrets: &[ScopedRule],
     subject: &RuleSubject,
     file: &Path,
 ) -> search::Access {
-    if refused(cx, subject, file) {
+    if project.sealed.holds(file).is_some() || refused(cx, subject, file) {
         search::Access::Skipped
     } else if is_secret(secrets, subject, file) {
         search::Access::Masked
@@ -834,7 +872,8 @@ impl Plugin for CodingPlugin {
                 async move {
                     let p = guarded(&p, &cx, "glob", subject.clone());
                     let result = spawn_blocking_tool(move || {
-                        let protected = |file: &Path| protected_file(&cx, &secrets, &subject, file);
+                        let protected =
+                            |file: &Path| protected_file(&p, &cx, &secrets, &subject, file);
                         search::glob(&p, &args.pattern, args.path.as_deref(), &protected)
                     })
                     .await?;
@@ -855,7 +894,7 @@ impl Plugin for CodingPlugin {
                 async move {
                     let p = guarded(&p, &cx, "grep", subject.clone());
                     let result = spawn_blocking_tool(move || {
-                        let access = |file: &Path| grep_access(&cx, &secrets, &subject, file);
+                        let access = |file: &Path| grep_access(&p, &cx, &secrets, &subject, file);
                         search::grep(
                             &p,
                             &GrepQuery {
@@ -891,7 +930,8 @@ impl Plugin for CodingPlugin {
                     let depth = args.depth.unwrap_or(1).clamp(1, 5);
                     let path = args.path.unwrap_or_else(|| ".".into());
                     let result = spawn_blocking_tool(move || {
-                        let protected = |file: &Path| protected_file(&cx, &secrets, &subject, file);
+                        let protected =
+                            |file: &Path| protected_file(&p, &cx, &secrets, &subject, file);
                         files::list(&p, &path, depth, &protected)
                     })
                     .await?;

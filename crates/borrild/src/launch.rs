@@ -1,5 +1,5 @@
 use crate::{BuiltinPlugins, DaemonConfig, OpenStore, StoreLocation};
-use borril_providers::{ModelCatalog, ProviderApi, build_provider_from_env};
+use borril_providers::{ModelCatalog, build_provider};
 use borril_runtime::{
     BorrilRuntime, ConfigFile, EffectiveLimits, LimitName, LimitOverrides, LimitSource,
     OutputHygiene, Profile, TelemetryConfig, TelemetryExporter, UpgradePolicy, resolve_profile,
@@ -431,7 +431,7 @@ pub struct Launched {
     pub temporary_sandbox: bool,
     /// A checkpoint directory made for an in-memory database, to remove on exit.
     pub temporary_checkpoints: Option<PathBuf>,
-    /// Providers registered because their credentials are in the environment.
+    /// Providers registered because [`DaemonConfig::credentials`] holds their credentials.
     pub env_providers: Vec<String>,
     /// Keeps the store's file lock for as long as it is held.
     pub store: OpenStore,
@@ -529,7 +529,13 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
         runtime.set_developer_permission_rules(file.permission_rules(prepared.profile));
     }
     runtime.set_allow_all_confirmed(confirm_allow_all);
-    let env_providers = register_providers(&runtime, &catalog, &builtin_provider_ids).await;
+    let env_providers = register_providers(
+        &runtime,
+        &catalog,
+        &builtin_provider_ids,
+        &daemon_cfg.credentials,
+    )
+    .await;
 
     let (sandbox_root, temporary_sandbox) = match sandbox_root {
         Some(root) => (root, false),
@@ -587,35 +593,20 @@ async fn register_providers(
     runtime: &BorrilRuntime,
     catalog: &ModelCatalog,
     builtin_provider_ids: &HashSet<String>,
+    credentials: &crate::ProviderCredentials,
 ) -> Vec<String> {
     let mut loaded = Vec::new();
-    let has_env = |vars: &[String]| -> bool {
-        vars.iter()
-            .any(|k| std::env::var(k).ok().is_some_and(|v| !v.trim().is_empty()))
-    };
-
-    for info in catalog.providers() {
-        let key_present = has_env(&info.api_key_env);
-        let url_present = has_env(&info.base_url_env);
-        let requires_api_key = matches!(
-            info.api,
-            ProviderApi::AnthropicMessages | ProviderApi::OpenAiResponses
-        ) || (!info.api_key_env.is_empty() && info.base_url_env.is_empty());
-        let is_custom_keyless = !builtin_provider_ids.contains(&info.id)
-            && !requires_api_key
-            && !info.base_url.trim().is_empty();
-
-        let should_register = if requires_api_key {
-            key_present
-        } else {
-            key_present || url_present || is_custom_keyless
-        };
-
-        if !should_register {
+    for mut info in catalog.providers() {
+        if !credentials.registers(&info, builtin_provider_ids.contains(&info.id)) {
             continue;
         }
-
-        match build_provider_from_env(&info, catalog) {
+        if let crate::ProviderCredentials::Given(given) = credentials
+            && let Some(url) = given.base_url(&info.id)
+        {
+            info.base_url = url.to_string();
+            info.base_url_env.clear();
+        }
+        match build_provider(&info, catalog, |var| credentials.lookup(&info, var)) {
             Ok(provider) => {
                 let id = provider.id().to_string();
                 runtime.register_provider(provider).await;

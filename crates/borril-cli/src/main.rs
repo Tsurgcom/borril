@@ -20,7 +20,7 @@ use borril_cli::theme::Theme;
 use borril_cli::ui::{self, HostLink, Ready, UiOptions};
 use borril_kernel::{DenialSource, DialogAnswer, ResumeDecision, TurnOutcome};
 use borril_runtime::{AgentDef, AgentEvent, BorrilRuntime};
-use borrild::launch::{DaemonOptions, Launched, launch};
+use borrild::launch::{DaemonOptions, Launched};
 use clap::{CommandFactory, Parser};
 use futures::StreamExt;
 use serde_json::{Value, json};
@@ -384,7 +384,7 @@ async fn open_local(
         opts.builtin_plugins.sandbox_enabled = false;
         opts.config_path = config_path;
     }
-    launch(opts).await
+    borril_cli::connect::launch_with_store(opts).await
 }
 
 enum Started {
@@ -529,13 +529,27 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
     }
 }
 
+fn abstract_bus_warning(address: &str) -> Option<String> {
+    address
+        .split(';')
+        .any(|a| a.starts_with("unix:abstract="))
+        .then(|| {
+            "the D-Bus session bus listens on an abstract socket, which the sandbox cannot hide \
+         with a mount: a sandboxed command with network access can still reach the OS \
+         keychain through it. Run the session bus on a path socket, or turn the sandbox's \
+         network off"
+                .to_string()
+        })
+}
+
 fn missing_credentials(launched: &Launched, model: &str) -> Option<String> {
     let provider = model.split_once('/').map_or("", |(p, _)| p);
     (!launched.env_providers.iter().any(|p| p == provider)).then(|| {
         format!(
-            "no credentials for the {provider:?} provider of {model}; set its API key \
-             (for Anthropic, ANTHROPIC_API_KEY) or choose another with --model or \
-             BORRIL_MODEL. `borril doctor` lists the providers it found"
+            "no credentials for the {provider:?} provider of {model}: run `borril connect \
+             {provider}` to store its API key, or choose another model with --model or \
+             BORRIL_MODEL. borril reads provider keys only from its credential store, never \
+             from the environment; `borril connect --list` shows what is stored"
         )
     })
 }
@@ -581,13 +595,18 @@ async fn register_coding(
         rt.set_hook_timeout(hooks.time_budget());
         rt.register_hooks(Arc::new(hooks)).await;
     }
-    rt.register_plugin(borril_agent::coding_plugin(
-        &coding.root,
-        &coding.config,
-        checkpoints,
-    ))
-    .await
-    .map_err(|e| e.to_string())?;
+    let checkpoints = match (checkpoints, borril_cli::credentials::file_path(env_var)) {
+        (Some(c), Some(file)) => Some(c.exclude(file)),
+        (c, _) => c,
+    };
+    let mut plugin = borril_agent::coding_plugin(&coding.root, &coding.config, checkpoints)
+        .seal_keychain_service(borril_cli::credentials::SERVICE);
+    if let Some(file) = borril_cli::credentials::file_path(env_var) {
+        plugin = plugin.seal_path(file);
+    }
+    rt.register_plugin(plugin)
+        .await
+        .map_err(|e| e.to_string())?;
     let mcp: Vec<String> = file
         .map(|f| f.mcp_servers(profile))
         .unwrap_or_default()
@@ -913,6 +932,54 @@ fn trust_prompt(coding: &Coding) -> Option<ui::TrustPrompt> {
     })
 }
 
+async fn first_run(target: Target) -> Result<Target, String> {
+    let model = match &target {
+        Target::Coding(coding) => coding.model.clone(),
+        Target::Personal { model, .. } => model.clone(),
+        _ => return Ok(target),
+    };
+    let provider = model.split_once('/').map_or("", |(p, _)| p).to_string();
+    let switched = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let creds = borril_cli::credentials::Credentials::from_env(env_var)?;
+        let loaded = creds.load()?;
+        let catalog = borril_cli::connect::cli_catalog(env_var);
+        let Some(info) = catalog.provider(&provider) else {
+            return Ok(None);
+        };
+        if borril_cli::connect::provider_ready(&info, &loaded.given) {
+            return Ok(None);
+        }
+        eprintln!("{model} needs credentials for {provider}, and none are stored.");
+        match borril_cli::connect::setup_interactive(&catalog, &creds, Some(&provider))? {
+            Some(connected) if connected.provider != provider => {
+                let model = borril_cli::connect::model_for(&catalog, &connected.provider);
+                match &model {
+                    Some(model) => eprintln!(
+                        "Using {model} for this run; to keep it, pass --model or set \
+                         BORRIL_MODEL."
+                    ),
+                    None => eprintln!(
+                        "{} lists no models; pick one with --model {}/MODEL.",
+                        connected.provider, connected.provider
+                    ),
+                }
+                Ok(model)
+            }
+            _ => Ok(None),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(match (target, switched) {
+        (Target::Coding(mut coding), Some(model)) => {
+            coding.model = model;
+            Target::Coding(coding)
+        }
+        (Target::Personal { db, .. }, Some(model)) => Target::Personal { model, db },
+        (target, _) => target,
+    })
+}
+
 async fn interactive_until_exit(
     target: Target,
     who: Who,
@@ -920,6 +987,7 @@ async fn interactive_until_exit(
     label: String,
     banner: Banner,
 ) -> Result<i32, String> {
+    let target = first_run(target).await?;
     loop {
         let (started, link) = start(target.clone(), who.clone(), true).await?;
         if matches!(started, Started::Attached) && !banner.owner_only.is_empty() {
@@ -2044,28 +2112,75 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
         }
     };
     let mut providers = Vec::new();
+    let ignored: Vec<String> = env_var(borril_cli::connect::IGNORED_ENV)
+        .unwrap_or_default()
+        .split(',')
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .collect();
+    let store = tokio::task::spawn_blocking(|| {
+        let creds = borril_cli::credentials::Credentials::from_env(env_var)?;
+        let loaded = creds.load()?;
+        let store = borril_cli::connect::store_in_use(&creds, &loaded);
+        Ok::<_, String>((creds.path().to_path_buf(), loaded, store))
+    })
+    .await
+    .map_err(|e| e.to_string())
+    .and_then(|r| r);
+    let credentials = match &store {
+        Ok((path, loaded, kind)) => json!({
+            "store": kind,
+            "file": path.display().to_string(),
+            "providers": loaded.stored.iter().map(|s| s.provider.clone()).collect::<Vec<_>>(),
+            "env_ignored": ignored,
+        }),
+        Err(e) => {
+            doctor.check("fail", "credentials", e.clone());
+            json!({ "env_ignored": ignored })
+        }
+    };
+    let stored_of = |id: &str| {
+        store
+            .as_ref()
+            .ok()
+            .and_then(|(_, loaded, _)| loaded.stored.iter().find(|s| s.provider == id).cloned())
+    };
     let catalog_opts = DaemonOptions {
         db: Some(":memory:".into()),
         profile: Some(borril_runtime::Profile::Development),
         config_path,
         ..DaemonOptions::default()
     };
-    match launch(catalog_opts).await.map_err(|e| e.to_string()) {
+    let loaded = store
+        .as_ref()
+        .map(|(_, loaded, _)| loaded.clone())
+        .unwrap_or_default();
+    match borril_cli::connect::launch_with_loaded(catalog_opts, &loaded)
+        .await
+        .map_err(|e| e.to_string())
+    {
         Ok(launched) => {
             for info in launched.runtime.catalog().providers() {
                 let registered = launched.env_providers.contains(&info.id);
-                let vars = |names: &[String]| -> serde_json::Map<String, Value> {
-                    names
-                        .iter()
-                        .map(|n| (n.clone(), json!(env_set(n))))
-                        .collect()
-                };
+                let stored = stored_of(&info.id);
+                let api_key_env: serde_json::Map<String, Value> = info
+                    .api_key_env
+                    .iter()
+                    .map(|n| (n.clone(), json!(ignored.contains(n))))
+                    .collect();
+                let base_url_env: serde_json::Map<String, Value> = info
+                    .base_url_env
+                    .iter()
+                    .map(|n| (n.clone(), json!(env_set(n))))
+                    .collect();
                 providers.push(json!({
                     "id": info.id,
                     "name": info.name,
                     "registered": registered,
-                    "api_key_env": vars(&info.api_key_env),
-                    "base_url_env": vars(&info.base_url_env),
+                    "stored": stored.as_ref().and_then(|s| s.key_in).map(|k| k.as_str()),
+                    "base_url": stored.and_then(|s| s.base_url),
+                    "api_key_env": api_key_env,
+                    "base_url_env": base_url_env,
                     "models": info.models.keys().collect::<Vec<_>>(),
                 }));
             }
@@ -2073,12 +2188,31 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
                 doctor.check(
                     "fail",
                     "providers",
-                    "no provider credentials in the environment, such as ANTHROPIC_API_KEY",
+                    "no provider has credentials in Borril's credential store; run \
+                     `borril connect PROVIDER`",
                 );
             }
             Started::Local(Box::new(launched), None).stop().await;
         }
         Err(e) => doctor.check("fail", "runtime", e),
+    }
+    if !ignored.is_empty() {
+        doctor.check(
+            "warn",
+            "environment",
+            format!(
+                "{} set in the environment and ignored: borril reads provider keys only from \
+                 its credential store. Store a key with `borril connect PROVIDER`, then unset \
+                 the variable, which any program you run can read",
+                ignored.join(", ")
+            ),
+        );
+    }
+    if let Some(warning) = env_var("DBUS_SESSION_BUS_ADDRESS")
+        .as_deref()
+        .and_then(abstract_bus_warning)
+    {
+        doctor.check("warn", "session bus", warning);
     }
     let (db, db_source) = match (&args.db, env_chat_db()) {
         (Some(db), _) => (Some(db.clone()), "--db"),
@@ -2129,6 +2263,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
         "python": python_info,
         "profile": profile_info,
         "providers": providers,
+        "keystore": credentials,
         "db": { "path": db, "source": db_source, "schema": schema },
         "sandbox": { "bwrap": bwrap.map(|p| p.display().to_string()) },
         "agent_bash": agent_bash,
@@ -2298,6 +2433,16 @@ fn format_doctor(report: &Value) -> String {
             lines.push(format!("  {}", text(rule)));
         }
     }
+    if let Some(store) = report["keystore"]["store"].as_str() {
+        lines.push(String::new());
+        lines.push(format!(
+            "keystore  {}  {}",
+            clean_line(store),
+            text(&report["keystore"]["file"])
+        ));
+        lines
+            .push("  borril reads provider keys only from here, never from the environment".into());
+    }
     if let Some(providers) = report["providers"].as_array() {
         lines.push(String::new());
         lines.push("providers".into());
@@ -2313,11 +2458,22 @@ fn format_doctor(report: &Value) -> String {
                 "off"
             };
             let mut env = Vec::new();
-            for field in ["api_key_env", "base_url_env"] {
-                if let Some(vars) = p[field].as_object() {
-                    for (name, set) in vars {
-                        let state = if *set == true { "set" } else { "unset" };
-                        env.push(format!("{}={state}", clean_line(name)));
+            match (p["stored"].as_str(), p["base_url"].as_str()) {
+                (Some(store), _) => env.push(format!("key in {store}")),
+                (None, Some(url)) => env.push(format!("base URL {}", clean_line(url))),
+                _ => {}
+            }
+            if let Some(vars) = p["api_key_env"].as_object() {
+                for (name, set) in vars {
+                    if *set == true {
+                        env.push(format!("{}=ignored", clean_line(name)));
+                    }
+                }
+            }
+            if let Some(vars) = p["base_url_env"].as_object() {
+                for (name, set) in vars {
+                    if *set == true {
+                        env.push(format!("{}=set", clean_line(name)));
                     }
                 }
             }
@@ -2373,6 +2529,142 @@ fn completions(shell: clap_complete::Shell) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn offers_import(command: &Command) -> bool {
+    let terminal = std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal();
+    terminal
+        && match command {
+            Command::Agent(args) => !is_one_turn(&args.message, &args.turn, output_of(&args.turn)),
+            Command::Chat(args) => !is_one_turn(&args.message, &args.turn, output_of(&args.turn)),
+            Command::Repl(_) => true,
+            _ => false,
+        }
+}
+
+fn hints_ignored_keys(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Agent(_)
+            | Command::Chat(_)
+            | Command::Repl(_)
+            | Command::Run(_)
+            | Command::Attach(_)
+    )
+}
+
+fn import_keys(present: &[(String, String, String)]) {
+    let creds = match borril_cli::credentials::Credentials::from_env(env_var) {
+        Ok(creds) => creds,
+        Err(e) => return eprintln!("borril: {e}"),
+    };
+    let stored = match creds.load() {
+        Ok(loaded) => loaded.given,
+        Err(e) => return eprintln!("borril: {e}"),
+    };
+    let catalog = borril_cli::connect::cli_catalog(env_var);
+    let mut seen = Vec::new();
+    for (var, provider, value) in present {
+        if stored.key(provider).is_some() || seen.contains(provider) {
+            continue;
+        }
+        seen.push(provider.clone());
+        let question = format!(
+            "{var} is set, but borril no longer reads provider keys from the environment. \
+             Import it into Borril's credential store? [y/N] "
+        );
+        let yes = borril_cli::connect::read_line(&question)
+            .is_ok_and(|a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes"));
+        let Some(info) = catalog.provider(provider) else {
+            continue;
+        };
+        if !yes {
+            eprintln!("{}", borril_cli::connect::ignored_hint(var, provider));
+            continue;
+        }
+        match borril_cli::connect::store(&creds, &info, Some(value), None, None) {
+            Ok((_, notice)) => eprintln!(
+                "borril: {provider}: {}. Now unset {var} in your shell: any program you run \
+                 can read it from there",
+                notice.unwrap_or_else(|| "stored".into())
+            ),
+            Err(e) => eprintln!("borril: cannot store {var}: {e}"),
+        }
+    }
+}
+
+fn drop_provider_keys(command: &Command) {
+    use std::os::unix::process::CommandExt;
+    let catalog = borril_cli::connect::cli_catalog(env_var);
+    let vars = borril_cli::connect::key_vars(&catalog);
+    let present: Vec<(String, String, String)> = vars
+        .iter()
+        .filter_map(|(var, provider)| {
+            std::env::var(var)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|value| (var.clone(), provider.clone(), value))
+        })
+        .collect();
+    if vars.iter().all(|(var, _)| std::env::var_os(var).is_none()) {
+        return;
+    }
+    if !present.is_empty() {
+        if offers_import(command) {
+            import_keys(&present);
+        } else if hints_ignored_keys(command) {
+            let stored = borril_cli::credentials::Credentials::from_env(env_var)
+                .and_then(|creds| creds.load())
+                .map(|loaded| loaded.given)
+                .unwrap_or_default();
+            for (var, provider, _) in &present {
+                if stored.key(provider).is_none() {
+                    eprintln!("{}", borril_cli::connect::ignored_hint(var, provider));
+                }
+            }
+        }
+    }
+    drop(present);
+    let mut names: Vec<&str> = Vec::new();
+    for (var, _) in &vars {
+        if std::env::var_os(var).is_some() {
+            names.push(var);
+        }
+    }
+    let mut errors = Vec::new();
+    for exe in restart_candidates(std::env::current_exe()) {
+        let mut args = std::env::args_os();
+        let mut restart = std::process::Command::new(&exe);
+        if let Some(arg0) = args.next() {
+            restart.arg0(arg0);
+        }
+        restart.args(args);
+        for (var, _) in &vars {
+            restart.env_remove(var);
+        }
+        restart.env(borril_cli::connect::IGNORED_ENV, names.join(","));
+        let error = restart.exec();
+        errors.push(format!("{}: {error}", exe.display()));
+    }
+    eprintln!(
+        "borril: warning: could not restart without the provider keys ({}); {} stay in this \
+         process's environment and reach the programs it runs, such as bash and hooks. \
+         borril itself still ignores them; unset them to keep them from those programs",
+        errors.join("; "),
+        names.join(", ")
+    );
+}
+
+fn restart_candidates(current: std::io::Result<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let proc_exe = Path::new("/proc/self/exe");
+    if cfg!(target_os = "linux") && proc_exe.exists() {
+        out.push(proc_exe.to_path_buf());
+    }
+    out.extend(current.ok());
+    out
+}
+
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
@@ -2383,6 +2675,19 @@ fn main() -> ExitCode {
     };
     if let Command::Completions { shell } = cli.command {
         return completions(shell);
+    }
+    drop_provider_keys(&cli.command);
+    if let Command::Connect(args) = &cli.command {
+        return match borril_cli::connect::command(args) {
+            Ok(line) => {
+                println!("{line}");
+                ExitCode::SUCCESS
+            }
+            Err((message, code)) => {
+                eprintln!("borril: {message}");
+                ExitCode::from(code)
+            }
+        };
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -2401,6 +2706,7 @@ fn main() -> ExitCode {
             Command::Doctor(args) => cmd_doctor(args).await,
             Command::Agents(command) => cmd_agents(command).await,
             Command::Completions { shell } => completions(shell),
+            Command::Connect(_) => ExitCode::SUCCESS,
         }
     });
     runtime.shutdown_timeout(std::time::Duration::from_secs(1));
@@ -2409,9 +2715,27 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::chat_db;
+    use super::{abstract_bus_warning, chat_db, restart_candidates};
     use serde_json::json;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_restart_falls_back_to_the_current_exe_and_never_requires_one() {
+        let current = PathBuf::from("/usr/local/bin/borril");
+        let found = restart_candidates(Ok(current.clone()));
+        assert_eq!(found.last(), Some(&current));
+        let none = restart_candidates(Err(std::io::Error::other("gone")));
+        assert!(!none.contains(&current));
+    }
+
+    #[test]
+    fn an_abstract_session_bus_is_flagged() {
+        assert!(abstract_bus_warning("unix:abstract=/tmp/dbus-x,guid=1").is_some());
+        assert!(abstract_bus_warning("unix:path=/run/user/1000/bus").is_none());
+        assert!(
+            abstract_bus_warning("unix:path=/run/user/1000/bus;unix:abstract=/tmp/x").is_some()
+        );
+    }
 
     fn from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let pairs: Vec<(String, String)> = pairs

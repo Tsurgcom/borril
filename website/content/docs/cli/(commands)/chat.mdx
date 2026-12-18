@@ -6,7 +6,7 @@ description: Talk to Borril's built-in personal agent from a terminal or a scrip
 `borril chat` opens Borril's personal agent. It needs no file and no Python. It keeps one conversation per user and remembers across runs: tell it something today and ask about it next week. Use it to try Borril with only an API key, or as a terminal assistant.
 
 ```sh
-export ANTHROPIC_API_KEY=sk-ant-...
+borril connect anthropic
 borril chat
 ```
 
@@ -22,13 +22,13 @@ echo "Summarize what you know about me." | borril chat
 
 The agent is Borril's personal preset. It has a general assistant prompt that treats memories as fallible, and it recalls from its memory vault on every turn. You can switch it to any model in the catalog with `/model`. Its name in the database is `chat`, so `borril agents show chat` inspects it.
 
-The model is `--model`, else `BORRIL_MODEL`, else `anthropic/claude-sonnet-5-5`. Before the first turn, `chat` checks that the model's provider has credentials in the environment and stops with status 2 if not:
+The model is `--model`, else `BORRIL_MODEL`, else `anthropic/claude-sonnet-5-5`. Before the first turn, `chat` checks that the model's provider has credentials in Borril's credential store. In a terminal it asks for the provider and key. Otherwise it stops with status 2:
 
 ```text
-borril: no credentials for the "anthropic" provider of anthropic/claude-sonnet-5-5; set its API key (for Anthropic, ANTHROPIC_API_KEY) or choose another with --model or BORRIL_MODEL. `borril doctor` lists the providers it found
+borril: no credentials for the "anthropic" provider of anthropic/claude-sonnet-5-5: run `borril connect anthropic` to store its API key, or choose another model with --model or BORRIL_MODEL. borril reads provider keys only from its credential store, never from the environment; `borril connect --list` shows what is stored
 ```
 
-[Models and providers](/docs/guides/models-and-providers) lists the key each provider needs.
+[borril connect](/docs/cli/connect) explains how keys are stored.
 
 ## Where the conversation lives
 

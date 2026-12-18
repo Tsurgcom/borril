@@ -312,6 +312,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) conversation_rules: StdMutex<HashMap<String, Vec<PermissionRule>>>,
     pub(crate) config_rules: StdMutex<Vec<PermissionRule>>,
     pub(crate) secret_flow: StdMutex<HashMap<String, BTreeMap<String, String>>>,
+    pub(crate) host_secrets: StdMutex<BTreeMap<String, String>>,
     pub(crate) subagent_semaphores: Arc<StdMutex<HashMap<String, Arc<Semaphore>>>>,
     pub(crate) proactive_events: broadcast::Sender<ProactiveEvent>,
     pub(crate) proactive_in_flight: StdMutex<HashSet<String>>,
@@ -1320,6 +1321,7 @@ impl BorrilRuntime {
                     conversation_rules: StdMutex::new(HashMap::new()),
                     config_rules: StdMutex::new(Vec::new()),
                     secret_flow: StdMutex::new(HashMap::new()),
+                    host_secrets: StdMutex::new(BTreeMap::new()),
                     subagent_semaphores: Arc::new(StdMutex::new(HashMap::new())),
                     proactive_events: crate::proactive::proactive_channel(),
                     proactive_in_flight: StdMutex::new(HashSet::new()),
@@ -1813,6 +1815,37 @@ impl BorrilRuntime {
                     .is_some()
             })
             .count()
+    }
+
+    /// Records a secret the host holds, such as a model provider's API key, for every
+    /// conversation: the runtime masks `value` wherever a tool's output carries it, and a
+    /// call that would send it off the machine asks a person first. `source` names it in
+    /// that question.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::BorrilRuntime;
+    /// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+    /// let rt = BorrilRuntime::builder().build().await?;
+    /// rt.add_host_secret("the anthropic API key", "sk-ant-example-0123456789".into());
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn add_host_secret(&self, source: &str, value: String) {
+        if value.trim().is_empty() {
+            return;
+        }
+        self.inner.hygiene.learned.add([value.clone()]);
+        let mut known = self
+            .inner
+            .host_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if known.insert(value, source.to_string()).is_none() {
+            drop(known);
+            self.inner.bump_registry_generation();
+        }
     }
 
     pub async fn register_provider(&self, provider: Arc<dyn ModelProvider>) {

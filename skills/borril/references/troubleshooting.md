@@ -19,6 +19,10 @@ Docs: https://borril.com/docs/guides/troubleshooting
 | `unsupported protocol_version '...'; daemon supports '0.1'..='0.15'` | SDK and daemon versions don't overlap. | Upgrade the older side, usually the daemon first. `borril doctor` prints both. |
 | `... resource lock '<db>.lock' is already held by another borrild process` | Another daemon, host app or `borril repl` owns the SQLite file. | Stop it, or connect to it (socket, `attach`, `borril repl` attaches). `borril agents` can still read it. |
 | `borril: X is not your login name, so its agent is read-only; pass --write ...` (exit 2) | `borril run/chat --user X` for another user. | Add `--write`. |
+| `borril: no credentials for the "anthropic" provider of ...: run `borril connect anthropic` ...` (exit 2) | The CLI has no stored key for the model's provider. It never reads `ANTHROPIC_API_KEY`. | `borril connect anthropic` (key on stdin), or pick another model. `borril connect --list` shows what is stored. |
+| `borril: ignoring ANTHROPIC_API_KEY: borril reads provider keys only from its credential store ...` | Expected: the CLI ignores exported key variables. | Accept the one-time import in a terminal, or `borril connect PROVIDER`; then unset the variable. |
+| `... the OS keychain: it did not answer in time; unlock the keychain and retry, or pass --store file` | Locked keychain, or a Secret Service that doesn't answer (SSH, headless). | Unlock it and retry, or `borril connect PROVIDER --store file` (or `BORRIL_CREDENTIAL_STORE=file`). |
+| doctor `warn session bus: the D-Bus session bus listens on an abstract socket, which the sandbox cannot hide ...` | Sandboxed commands with network access can reach the keychain. | Run the session bus on a path socket, or turn the sandbox's network off. |
 
 ## Startup refusals (production profile)
 

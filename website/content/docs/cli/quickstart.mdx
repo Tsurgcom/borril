@@ -8,11 +8,13 @@ The `borril` command runs Borril agents from a terminal. It contains its own run
 
 ## Before you start
 
-[Install the binaries](/docs/installation#install-the-binaries) and set a key for your model's provider:
+[Install the binaries](/docs/installation#install-the-binaries) and store a key for your model's provider:
 
 ```sh
-export ANTHROPIC_API_KEY=sk-ant-...
+borril connect anthropic
 ```
+
+`borril connect` reads the key from standard input without echoing it and keeps it in your OS keychain, or in a private file when there is no keychain. The CLI never reads provider keys from environment variables. See [borril connect](/docs/cli/connect). In a terminal, `borril chat` and `borril agent` also ask for a key on first run when none is stored.
 
 The CLI uses `anthropic/claude-sonnet-5-5` unless you pass `--model` or set `BORRIL_MODEL`. Run `borril doctor` to confirm the provider shows `ready`.
 

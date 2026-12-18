@@ -10,9 +10,12 @@
 | `borril repl FILE` | Chat with an agent file in the terminal. |
 | `borril agents list\|show\|history` | Read a database without changing it, even while a host serves it. |
 | `borril doctor` | Check the Python SDK, provider credentials, database, profile and sandbox. |
+| `borril connect PROVIDER` | Store a provider's API key for the CLI (read from stdin). `--list`, `--remove PROVIDER`, `--base-url URL` for local providers, `--store keychain\|file`. |
 | `borril chat` | Talk to the built-in personal agent (no file). |
 | `borril agent` | The built-in coding agent for the current project. |
 | `borril completions SHELL` | Print a completion script (`bash`, `elvish`, `fish`, `powershell`, `zsh`). |
+
+**Keys.** The CLI never reads provider keys from the environment: `ANTHROPIC_API_KEY` and the other catalog key variables are ignored (a terminal offers a one-time import) and removed before any child process starts. Store keys with `borril connect PROVIDER` or `/connect` in the TUI; they live in the OS keychain, else in an owner-only `credentials.toml` in the data directory. A run with no stored key for its model's provider exits 2 and names the `borril connect` command. The CLI passes stored keys to the catalog providers of a Python agent file; a custom provider the file registers with `api_key_env` naming a catalog variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...) gets the stored key only for that provider's own API and origin, so a gateway needs a variable of its own, read from the environment. `borrild`, the Python SDK run directly and Rust embedders still read the environment.
 
 `FILE` is `FILE.py`, `FILE.py:VARIABLE` or `FILE.json`. A Python file is loaded with the interpreter from `--python`, else `$BORRIL_PYTHON`, the active virtual environment, or `python3`; that interpreter must import `borril`.
 
@@ -112,7 +115,7 @@ borril doctor [OPTIONS]
       --config <PATH>     Config file to check (default: BORRIL_CONFIG)
 ```
 
-Prints versions and protocol (binary and Python SDK), profile, config, database schema, sandbox, effective limits with their source, providers (`ready`/`off`, each env var `set`/`unset`, never values) and a `problems` list. `fail` lines break agents; `warn` lines affect some uses. Exits 1 when a check fails. Run it with the same environment and config as the daemon.
+Prints versions and protocol (binary and Python SDK), profile, config, database schema, sandbox, effective limits with their source, the key store (`keychain` or `file`), providers (`ready`/`off` from the credential store, never values), key variables it ignored, and a `problems` list (including a `session bus` warning when D-Bus listens on an abstract socket the sandbox can't hide). `fail` lines break agents; `warn` lines affect some uses. Exits 1 when a check fails.
 
 ## borril chat and borril agent (briefly)
 

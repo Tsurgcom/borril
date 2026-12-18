@@ -97,6 +97,8 @@ For private releases, authenticate with `gh auth login`, set `GH_TOKEN` or `GITH
 
 `borril chat` and JSON agents need only the binaries. For Python agents, install the SDK into your virtual environment with `uv pip install ./sdk/python`. Set `BORRIL_PYTHON` or pass `--python` to select the interpreter. `borril doctor` checks that it can import the SDK.
 
+The `borril` command doesn't read provider keys from the environment. Store a key once with `borril connect anthropic`, which reads it from standard input and keeps it in the OS keychain or a private file. The SDK, `borrild` and Rust embedders still read `ANTHROPIC_API_KEY` and the other key variables.
+
 <details>
 <summary>Install without a checkout, pin a version or uninstall</summary>
 

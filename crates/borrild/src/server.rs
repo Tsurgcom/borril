@@ -149,6 +149,9 @@ pub struct DaemonConfig {
     /// The attach socket to serve beside the host's connection, so other processes can join
     /// the agents of the database this daemon holds. `None` serves none.
     pub attach_socket: Option<std::path::PathBuf>,
+    /// Where provider API keys come from, for the catalog's providers and for a host that
+    /// registers a provider by naming its key's variable.
+    pub credentials: crate::ProviderCredentials,
 }
 
 impl Default for DaemonConfig {
@@ -163,6 +166,7 @@ impl Default for DaemonConfig {
             wasm_limits: borril_plugins::WasmLimits::default(),
             sandbox_root: None,
             attach_socket: None,
+            credentials: crate::ProviderCredentials::default(),
         }
     }
 }
@@ -1518,7 +1522,12 @@ async fn handle_register_provider(state: &DaemonState, params: Value) -> Result<
                     "openai_compat provider requires an allowlisted `base_url` when using `api_key_env`",
                 ));
             }
-            std::env::var(&env_name).ok()
+            state.config.credentials.key_for_env(
+                &state.runtime.catalog().providers(),
+                &env_name,
+                &p.kind,
+                p.base_url.as_deref(),
+            )
         }
         (None, None) => None,
     };
