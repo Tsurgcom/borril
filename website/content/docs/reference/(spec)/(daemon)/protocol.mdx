@@ -218,6 +218,7 @@ The table lists all 72 methods with the least role that may call them. "Before h
 | [`template.permission_mode`](#templatepermission_mode) | host | Read an agent's default permission mode. |
 | [`instance.delete`](#instancedelete) | host | Delete a session and everything stored for it. |
 | [`instance.delete_key`](#instancedelete_key) | host | Delete every session of one key. |
+| [`agent.delete`](#agentdelete) | host | Delete every session of one agent. |
 | [`user.daily_spend`](#userdaily_spend) | observer | A user's spend in the last 24 hours. |
 | [`user.set_daily_spend_cap`](#userset_daily_spend_cap) | host | Set one user's daily spend cap. |
 | [`instance.export`](#instanceexport) | client | Export a session's stored data. |
@@ -683,6 +684,10 @@ Params `template_id` and `key`. Deletes the session and everything stored for it
 ### instance.delete_key
 
 Param `key`. Deletes the key's sessions of every agent. Result: `{"key", "deleted"}`.
+
+### agent.delete
+
+Param `agent`, the agent's template id. Deletes every session the store holds for that agent, for every key, with their subagents, whether or not the agent is registered. The registration is kept. Result: `{"agent", "deleted"}`, where `deleted` holds one `instance.delete` result per session that had data, ordered by instance ID. Older daemons answer `method_not_found`.
 
 ### user.daily_spend
 

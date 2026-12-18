@@ -179,7 +179,7 @@ A running runtime changes some of these with `set_tool_timeout`, `set_max_tool_t
 | Method | Does |
 | --- | --- |
 | `inspect(&id)`, `list_instances(query)`, `list_frame_entries(&id, ...)` | Read stored state and history. |
-| `delete_instance(&id)`, `delete_key(key)`, `export_instance(&id)` | Erase or export a user's data. `delete_key` covers every agent. See [Data and privacy](/docs/guides/data-and-privacy). |
+| `delete_instance(&id)`, `delete_key(key)`, `delete_agent(name)`, `export_instance(&id)` | Erase or export a user's data. `delete_key` covers every agent; `delete_agent` covers every user of one agent. See [Data and privacy](/docs/guides/data-and-privacy). |
 | `gc(&RetentionPolicy) -> GcStats` | Prunes old stored rows. See [Stores](/docs/reference/rust/stores#retentionpolicy). |
 | `daily_spend(key)`, `set_daily_spend_cap(key, cap)` | A user's spend over the last 24 hours, and a per-user cap. |
 | `instance_events(&id) -> InstanceEvents` | Every event of one instance, whatever started the work. `recv().await` or `into_stream()`. |
@@ -199,7 +199,7 @@ A running runtime changes some of these with `set_tool_timeout`, `set_max_tool_t
 | `SubagentDepthExceeded { depth, max_depth }` | Subagents nested too deep. |
 | `Draining` | The runtime is shutting down. |
 | `InvalidResume { instance_id, interaction_id }` | The session is not suspended on that interaction. |
-| `Deleting(String)`, `NotFound(String)` | The instance is being deleted, or has nothing stored. |
+| `Deleting(String)`, `NotFound(String)` | The instance or its whole agent is being deleted, or the instance has nothing stored. |
 | `PluginCleanup { plugin, instance_id, message }` | A plugin couldn't remove an instance's data during deletion. The deletion is retried. |
 | `Store(StoreError)` | The store failed. |
 | `DailySpendLimitReached { key, spent_microdollars, cap_microdollars, resets_in_ms }` | The user reached their daily spend cap. No turn starts until older spend leaves the 24-hour window. |

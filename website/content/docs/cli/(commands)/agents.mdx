@@ -1,9 +1,9 @@
 ---
 title: borril agents
-description: List the agents a database holds, show one agent's status and pending approval, and print its recent conversation, while a host keeps serving it.
+description: List the agents a database holds, show one agent's status and pending approval, print its recent conversation, or delete it.
 ---
 
-`borril agents` inspects the agents in a SQLite database without changing anything. Each row is one agent and one user, which is the session [key](/docs/concepts/agents-and-sessions). It opens the file read-only, with no lock, no schema upgrade, no runtime and no background work, so it works while your app or `borrild` serves the same database. Use it to see which users wait for an approval, what an agent last said, or what a user has cost.
+`borril agents` inspects the agents in a SQLite database without changing anything; only [`agents delete`](#agents-delete) writes. Each row is one agent and one user, which is the session [key](/docs/concepts/agents-and-sessions). The other subcommands open the file read-only, with no lock, no schema upgrade, no runtime and no background work, so it works while your app or `borrild` serves the same database. Use it to see which users wait for an approval, what an agent last said, or what a user has cost.
 
 ```sh
 borril agents list support.py
@@ -14,7 +14,7 @@ AGENT    USER  STATUS   LAST ACTIVE  ENTRIES  COST     WAITING FOR
 support  ada   waiting  just now     14       $0.0006  tool_approval
 ```
 
-The commands refuse a database whose schema version differs from the build's. For an older database they name `borrild upgrade`. See [Upgrades and backups](/docs/guides/upgrades-and-backups). Changes to a live agent, such as deleting a user or cancelling a turn, belong to the host that serves it.
+The commands refuse a database whose schema version differs from the build's. For an older database they name `borrild upgrade`. See [Upgrades and backups](/docs/guides/upgrades-and-backups). Other changes to a live agent, such as deleting a user in every agent or cancelling a turn, belong to the host that serves it.
 
 ## Choosing the database
 
@@ -182,3 +182,44 @@ borril agents history support.py -n 1 --json
 ```
 
 `summarized` is `true` when compaction has replaced earlier history with a summary. `seq` is the entry's position in the conversation log.
+
+## agents delete
+
+```sh
+borril agents delete [OPTIONS] FILE|NAME
+```
+
+Deletes what the database stores for an agent: its conversation, memory, schedules, approvals, artifacts, usage records and subagents, and their sandbox workspaces. This cannot be undone. The agent's file is never touched, and its next conversation starts empty. Deleting by name works when the agent's file is gone.
+
+| Option | Description |
+| --- | --- |
+| `FILE\|NAME` | The agent: `FILE.py`, `FILE.py:VARIABLE`, `FILE.json`, or an agent name such as `chat`. |
+| `--user ID` | The user. Default: your login name, the agent `borril repl` opens. |
+| `--write` | Allow deleting the agent of a user other than your login name. |
+| `--all-users` | Delete the agent for every user. |
+| `-y`, `--yes` | Delete without asking. Required when stdin is not a terminal. |
+| `--db PATH` | Database to delete from. Default: `FILE`'s, else the chat database. |
+| `--python PATH` | Python interpreter to load a Python `FILE` with. |
+| `--json` | Print what was deleted as JSON. |
+
+It lists what it will delete, with each user's log size and any approval a turn waits for, and asks before deleting.
+
+```sh
+borril agents delete support.py --user ada --yes --json
+```
+
+```json
+{
+  "agent": "support",
+  "user": "ada",
+  "deleted": [
+    { "instance_id": "support:ada", "existed": true, "history_entries": 14, "messages": 7, "events": 7, "vault_entries": 0, "artifacts": 0, "traces": 7, "schedules": 0, "subagents": [] }
+  ],
+  "sandbox_root": "/home/ada/support.borril.db.sandbox",
+  "left_behind": []
+}
+```
+
+`user` is `null` with `--all-users`. `sandbox_root` is where the deleted sessions' sandbox workspaces were removed; workspaces under a root the host chose elsewhere stay. `left_behind` names data outside the database that was kept, such as the coding agent's file checkpoints, which `/clear` in `borril agent` removes.
+
+`delete` writes, so it takes the database's lock. When another process holds the database and answers on its attach socket, deleting one user's agent goes through that process, as `/clear` does in an attached terminal. Deleting an agent for every user under a live host is refused, as is any deletion when the holder does not answer; `borril` exits 2 and names the database. Stop the host first, or delete from it with `Agent.delete()`.
