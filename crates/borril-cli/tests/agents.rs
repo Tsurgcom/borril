@@ -455,6 +455,15 @@ async fn agents_delete_removes_one_users_agent_or_every_users() {
     assert!(again.status.success(), "{again:?}");
     assert!(String::from_utf8_lossy(&again.stdout).contains("nothing stored"));
 
+    let others = borril(
+        &db,
+        &[
+            "agents", "delete", "notes", "--user", "bob", "--write", "--yes",
+        ],
+    );
+    assert!(others.status.success(), "{others:?}");
+    assert!(String::from_utf8_lossy(&others.stdout).contains("nothing stored"));
+
     let every = borril(
         &db,
         &[
@@ -470,6 +479,20 @@ async fn agents_delete_removes_one_users_agent_or_every_users() {
     let report: serde_json::Value = serde_json::from_slice(&every.stdout).unwrap();
     assert_eq!(report["deleted"][0]["instance_id"], "coach:bob");
     assert_eq!(stored(&db), ["notes:ada"]);
+    assert!(!bobs.exists());
+    assert!(notes.is_dir());
+    assert_eq!(rows_naming(&db, "coach:"), 0);
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let (fired, queued): (i64, i64) = conn
+        .query_row(
+            "SELECT (SELECT fire_count FROM schedules WHERE instance_id = 'notes:ada'),
+                    (SELECT count(*) FROM mailbox
+                     WHERE instance_id = 'notes:ada' AND status = 'queued')",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((fired, queued), (0, 0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
