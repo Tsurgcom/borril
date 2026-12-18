@@ -16,16 +16,66 @@ borril doctor
 ```text
 problems
   warn  python: python3 cannot import the borril SDK, which agents in .py files need; install it or set BORRIL_PYTHON
-  fail  providers: no provider credentials in the environment, such as ANTHROPIC_API_KEY
+  fail  providers: no provider has credentials in Borril's credential store; run `borril connect PROVIDER`
 
 some checks failed
 ```
 
 - A `fail` line stops agents from working. Fix it first.
 - A `warn` line affects only some uses, such as running `.py` agent files from the CLI.
-- In the `providers` table, `ready` means the provider has the credentials it needs. Each environment variable shows as `set` or `unset`; values are never printed.
+- In the `providers` table, `ready` means the provider has the credentials it needs in the `borril` command's [credential store](/docs/cli/connect); values are never printed. The CLI doesn't read key variables, so this table says nothing about a daemon's environment: the daemon's `listening on` line lists the providers it found keys for in `env_providers`.
 
-Run it with the same environment, config file and profile as your daemon, or it checks a different setup. To check a production database, run `borril doctor --profile production --db /var/lib/borril/borril.db`. [borril doctor](/docs/cli/doctor) explains every check.
+Run it with the same config file and profile as your daemon, or it checks a different setup. To check a production database, run `borril doctor --profile production --db /var/lib/borril/borril.db`. [borril doctor](/docs/cli/doctor) explains every check.
+
+## The borril command can't find an API key
+
+The `borril` command (`borril agent`, `chat`, `repl`, `run` and `attach`) reads provider keys only from its own credential store, never from environment variables. [borril connect](/docs/cli/connect) explains where keys are stored.
+
+### No credentials for the provider
+
+```text
+borril: no credentials for the "anthropic" provider of anthropic/claude-sonnet-5-5: run `borril connect anthropic` to store its API key, ...
+```
+
+No key is stored for the provider of the model. In a terminal, borril asks for one before it starts; a run that isn't interactive stops with status 2. Store the key, which `borril connect` reads from standard input, or choose another model with `--model`:
+
+```sh
+borril connect anthropic
+```
+
+`borril connect --list` shows which providers have a key and where.
+
+### Your exported key is ignored
+
+```text
+borril: ignoring ANTHROPIC_API_KEY: borril reads provider keys only from its credential store. ...
+```
+
+This is expected. The CLI ignores key variables such as `ANTHROPIC_API_KEY` and removes them before it starts anything, so no command the agent runs can read them. In a terminal it offers once to import the key; otherwise run `borril connect PROVIDER`. Then unset the variable in your shell.
+
+`borrild`, the Python SDK run as `python app.py`, and Rust embedders still read keys from the environment.
+
+### The keychain is locked or doesn't answer
+
+```text
+the OS keychain: it did not answer in time; unlock the keychain and retry, or pass --store file
+```
+
+The keychain is locked, or no Secret Service answers, as over SSH or on a headless machine. Unlock it and run the command again, or store the key in the private file instead:
+
+```sh
+borril connect anthropic --store file
+```
+
+Set `BORRIL_CREDENTIAL_STORE=file` or `[credentials] store = "file"` in the [config file](/docs/cli/configuration) to always use the file.
+
+### borril doctor warns about the session bus
+
+```text
+  warn  session bus: the D-Bus session bus listens on an abstract socket, which the sandbox cannot hide with a mount: ...
+```
+
+The sandbox hides the session bus, through which the keychain is reached, from commands nobody approved. A bus on an abstract socket can't be hidden that way, so a sandboxed command with network access could still reach the keychain. Run the session bus on a path socket, which most desktop sessions under systemd do, or turn the sandbox's network off.
 
 ## The SDK can't start or reach the daemon
 

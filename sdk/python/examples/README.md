@@ -18,8 +18,11 @@ To chat with the same agent yourself, pass `--repl`, which calls `agent.repl()`.
 
 ```sh
 ANTHROPIC_API_KEY=... uv run --project sdk/python sdk/python/examples/00_minimal_agent.py --repl
-ANTHROPIC_API_KEY=... borril repl sdk/python/examples/00_minimal_agent.py
+borril connect anthropic
+borril repl sdk/python/examples/00_minimal_agent.py
 ```
+
+A script you start yourself reads the key from the environment. The `borril` command ignores key variables and reads keys only from its credential store, filled once with `borril connect PROVIDER`, which reads the key from stdin. It supplies the stored keys to the catalog providers of the file's agent. See [borril connect](https://borril.com/docs/cli/connect).
 
 Type `/help` in the REPL for its commands. `/model provider/model` switches models and keeps the conversation, and `/history` shows it. Ctrl-C interrupts a turn, and Ctrl-D exits.
 
@@ -27,14 +30,14 @@ Type `/help` in the REPL for its commands. `/model provider/model` switches mode
 
 `borril` is a native binary built from this repository (`cargo build --bin borril --bin borrild`); the Python SDK does not install a command. `borril --help` and `borril COMMAND --help` describe each command, and `borril completions SHELL` prints a completion script.
 
-`borril doctor` shows whether the Python SDK is importable, which providers have credentials (variable names only, never values), the database `chat` uses or the one given with `--db`, and whether bubblewrap is available for the sandbox plugin. It exits with 1 when a check fails. Add `--json` for machine output.
+`borril doctor` shows whether the Python SDK is importable, where provider keys are stored and which providers have one (never the values), any key variable it ignored, the database `chat` uses or the one given with `--db`, and whether bubblewrap is available for the sandbox plugin. It exits with 1 when a check fails. Add `--json` for machine output.
 
 `borril run` sends one message to the `Agent` defined in a file and streams the turn. The message comes from `-m` or from stdin; any other word is a usage error, so a typo never reaches the agent. Each run continues your agent's one conversation, stored in `00_minimal_agent.borril.db` beside the file unless the agent names a database or you pass `--db`; `--user ID` opens another user's agent (sending to it needs `--write`), and `--temp` keeps nothing. `borril agents list FILE` and `borril agents history FILE` show what is stored without changing it. `--model` overrides the agent's model, `--agent` picks one of several agents in the file, `--usage` prints the turn's tokens and cost, and `--json` prints the result as a JSON object.
 
 ```sh
-ANTHROPIC_API_KEY=... borril run sdk/python/examples/00_minimal_agent.py \
+borril run sdk/python/examples/00_minimal_agent.py \
     -m "Where should I picnic this weekend?"
-echo "And what should I bring?" | ANTHROPIC_API_KEY=... borril run \
+echo "And what should I bring?" | borril run \
     sdk/python/examples/00_minimal_agent.py --json
 ```
 

@@ -56,6 +56,8 @@ The built-in catalog names these variables. A provider is registered when its ke
 
 Besides the catalog's own variables, a host may name these in `registry.register_provider` without extra configuration: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `TOGETHER_API_KEY`, `FIREWORKS_API_KEY`, `COHERE_API_KEY`, `PERPLEXITY_API_KEY` and `CEREBRAS_API_KEY`.
 
+Under the `borril` CLI, a registration that names one of the catalog's key variables gets the stored key only when it uses that provider's own API and origin. Any other variable a host names is read from the environment.
+
 ## Telemetry
 
 | Variable | Read by | Default | Description |
