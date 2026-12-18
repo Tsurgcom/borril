@@ -37,6 +37,8 @@ Workspace members: `crates/borril-kernel`, `crates/borril-providers`, `crates/bo
 
 ## Commands
 
+Build incrementally only: compute is limited. Do not run workspace-wide builds, `cargo clippy`, or the full test suite for an ordinary edit, and never run builds in parallel or in the background. Check only the crate or single test target you changed; in a fresh worktree, skip builds unless the change requires one. Run the full list below only before a commit, push or release, or when the user asks.
+
 From the repository root (what CI runs):
 
 ```sh
