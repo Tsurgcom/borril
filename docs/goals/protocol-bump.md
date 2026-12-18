@@ -6,22 +6,17 @@ One wire-protocol bump closes every gap the reference gateway in [`sdk/python/ex
 
 ### Open findings
 
-- **G-01** Approvals and messages record only the connection label, never the end user.
-- **G-02** Who answered is not stored; `events_since` and history lose it.
-- **G-03** Any client connection reads and drives every user's session.
-- **G-04** No way to list one key's pending interactions.
-- **G-05** Stale, duplicate, wrong-session and role-refused answers are all `-32002` with no data.
+- **G-01** Approvals and messages record only the connection label, never the end user. The principal is stored and shown; `the_principal_of_a_request_is_stored_with_its_answer_and_message` waits on stream B's `events_since` shape.
+- **G-02** Who answered is not stored; `events_since` and history lose it. The `interaction.answered` event is stored; `test_g02_*` waits on stream B's `events_since` shape.
 - **G-06** A cursor past the head is echoed back, not refused.
 - **G-07** Sequence numbers restart after erasure, so an old cursor silently skips events; pruned cursors are not detected.
-- **G-09** A reused idempotency key with a different payload is a generic store error.
 - **G-10** Overload is `-32603` like any internal fault; the per-connection limit is hard-coded.
 - **G-11** Replayed and live events interleave out of order (root cause G-16).
 - **G-12** A stream opened mid-turn has no live state; durable events use a different vocabulary in `events_since` than in streams.
 - **G-13** Client methods return untyped dicts; streams need a `cast` to `aclose()`.
-- **G-15** Cancel takes no turn id and does not say whether it cancelled anything.
 - **G-16** A dispatch without a stream fans its turn out to every subscriber on the connection.
 - **G-17** Live events carry a durable-looking `event_seq`.
-- **G-18** An answer has no idempotency key, so a lost reply cannot be retried safely.
+- **G-18** An answer has no idempotency key, so a lost reply cannot be retried safely. Resume takes `idempotency_key` and replays; `test_g18_*` waits on stream B's `events_since` shape.
 
 ### Decided contract
 
@@ -67,7 +62,6 @@ One wire-protocol bump closes every gap the reference gateway in [`sdk/python/ex
 ### Ownership
 
 - **Stream A:** hello, dispatch, resume and answers, principal, scope, and the pending list. Findings G-01, G-02, G-03, G-04, G-05, G-09, G-15 and G-18 (the durable answer event belongs to A; its storage path is B's).
-  - Tests stream A still adds: a scoped connection reaching a subagent of an in-scope session (its instance resolves to the root session's key) and refused one of an out-of-scope session; and `artifact.get` refused for another key's artifact.
 - **Stream B:** events, subscribe, cursors and the store schema step. Findings G-06, G-07, G-10, G-12, G-16 and G-17.
 - **Stream C:** the SDK connection layer. Finding G-11 (the SDK side of G-16: no untargeted copy to a slot that has its own subscription).
 - **Last, after A and B:** typed returns, G-13: dataclasses for `inspect`, `events_since`, `resume`, `cancel`, `list_instances`, `instance_history` and `watch`, and streams typed as `AsyncGenerator`.
@@ -76,19 +70,13 @@ One wire-protocol bump closes every gap the reference gateway in [`sdk/python/ex
 
 Each one goes when its finding closes; none may be left.
 
-- `_translate` matching message text (`"too many requests waiting"`, `"is not suspended on interaction"`, `"idempotency key"`): G-05, G-09, G-10. It maps codes instead.
+- `_translate` matching the message text `"too many requests waiting"`: G-10. It maps the code instead.
 - `_NO_STREAM` passed as `stream_id` on `send` and `answer`: G-16 (and G-11).
 - `check_cursor` and `latest_seq` (an extra `inspect` round trip before each read): G-06, G-07.
 - The hold-back and dedup loop in `follow` (`expected`, `held`): G-11, G-16, G-17.
 - `_event` treating only `is_terminal` events as durable: G-17.
 - `events` parsing the Rust enum tag (`next(iter(raw))`): G-12.
-- `AnswerRecord`, `_answers`, `answers()` and `GET /v1/answers` kept in process memory: G-01, G-02. They read the stored `interaction.answered` events instead.
-- `ConnectionLost` on a lost `answer` reply: G-18.
-- The hashed key in `instance_for` as the only isolation: G-03. The gateway connects scoped (`key_prefix` `"u-"`) and passes each request's principal.
-- `pending` reading `inspect` of one instance: G-04, via `list_instances(key=...)`.
-- `cancel` returning the raw `status` string: G-15.
 - `cast(AsyncGenerator, ...)` in `follow` and dict parsing throughout: G-13.
-- The `label` docstring claiming the daemon records it as every approval's answerer: G-01.
 
 ## Why
 

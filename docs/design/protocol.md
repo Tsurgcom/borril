@@ -47,3 +47,23 @@ A coding agent keeps one conversation per user per project, in a database under 
 **Why.** Storing every progress tick and usage figure would multiply writes per step for data that is stale a moment later; a reconnecting client gets the current state instead from inspection, which reports context use, and from the turn ending, which reports the turn's usage and cost. Usage is computed with the model that served the call, so a fallback call is priced correctly. Gating on the protocol version keeps an older SDK from surfacing unknown events to its users. A wire host tool's heartbeat text becomes tool progress like an in-process tool's, so a client sees the same live line wherever the tool runs. Progress goes through the same secret redaction as results, since it is often raw command output.
 
 **Code.** [crates/borrild/src/agent_wire.rs](../../crates/borrild/src/agent_wire.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borril-runtime/src/events.rs](../../crates/borril-runtime/src/events.rs)
+
+## Each request names the person it acts for
+
+**Decision.** A request may carry a top-level `principal` beside `method` and `params`: the end user a backend acts for. The daemon trusts it on host and client connections and records it with each message the request sends and each answer it gives, in the stored `interaction.answered` event and in history, beside the connection's `label`. A message from a client connection is sourced as a client, not the host. The first answer to an interaction wins; a later one is refused with the winning answer, and a retry that carries the winner's idempotency key gets the winner's turn back instead.
+
+**Why.** One backend connection serves many users, so the connection label names the backend, never who approved a payment. A per-request member is read once by the dispatcher, so no method can forget it, and it needs no change to any method's params. Trusting it is no weaker than trusting the connection: the socket is already limited to trusted uids, and a backend that could lie about the principal could act as any user anyway. Storing the answer as a durable event lets an auditor read who answered after the backend restarts, which a record in the backend's memory could not.
+
+**Consequences.** The daemon cannot verify a principal; it is only as honest as the backend that sends it. A `0.15` connection keeps the old error codes and reply shapes.
+
+**Code.** [crates/borrild/src/wire.rs](../../crates/borrild/src/wire.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borril-kernel/src/step.rs](../../crates/borril-kernel/src/step.rs), [crates/borril-runtime/src/runtime.rs](../../crates/borril-runtime/src/runtime.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)
+
+## A connection may be scoped to keys
+
+**Decision.** A connection may ask at hello to reach only some session keys, by a list or a prefix. The dispatcher checks every request once against the session it names, before running it, using a scope column in the method table; a subagent counts as its root session, an artifact as the session that owns it, and `instance.list` is filtered instead of refused. An unscoped connection keeps access to every key, and the docs say so plainly. A daemon below `0.16` refuses a scope, and the SDK refuses to connect when its scope is not echoed.
+
+**Why.** A gateway that hashes user ids into keys keeps users apart only as long as every code path derives the key correctly; one bug reads another user's session. A scope makes the daemon refuse what the backend should never ask for, so a bug fails loudly. Checking once in the dispatcher, from a table every method must fill, means a new method cannot skip the check. Silently ignoring a scope would be worse than refusing it, since the client would believe it was protected.
+
+**Consequences.** A scope bounds the backend, not each end user: the backend still derives each user's key. Methods that act on no session, such as health and stats, are neutral.
+
+**Code.** [crates/borrild/src/methods.rs](../../crates/borrild/src/methods.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [crates/borril-runtime/src/store/mod.rs](../../crates/borril-runtime/src/store/mod.rs), [sdk/python/borril/client.py](../../sdk/python/borril/client.py)

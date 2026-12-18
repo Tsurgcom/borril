@@ -202,6 +202,26 @@ async with BorrilClient.connect_uds("/run/borril/borril.sock", role="client") as
 
 The instance ID is the agent's name and the session key joined by a colon. `role="observer"` reads state and follows events without changing anything.
 
+## Serve many users through one connection
+
+An unscoped client connection sees and drives every user's session: anything that can open the socket can read, message, cancel and answer for every key. A backend that serves end users should connect scoped and say which user each request is for:
+
+```python
+client = BorrilClient.connect_uds(
+    "/run/borril/borril.sock", role="client", scope={"key_prefix": "u-"}
+)
+await client.connect()
+alice = client.acting_as("alice")
+await alice.dispatch("support:u-alice", "chat", "Any news on A-1042?")
+pending = await alice.list_instances(
+    template_id="support", lifecycle="suspended", key="u-alice"
+)
+```
+
+The daemon refuses every request that names a session outside the scope, and `list_instances` returns only sessions inside it. A scope is `{"keys": [...]}` or `{"key_prefix": "..."}`; the client refuses to connect when the daemon does not confirm it. The scope keeps the backend to its own keys; it does not keep one user from another, so derive each session key from the authenticated user, never from the request.
+
+`acting_as` names the end user, the principal, on every request it sends. The daemon stores it with the messages and approval answers that request sends, and shows it in events and history beside the connection's `label`. Give `resume` an `idempotency_key` so a retried answer whose reply was lost applies once, and `cancel` a `turn_id` to stop one turn and learn whether it did. [`examples/gateway`](https://github.com/Tsurgcom/borril/tree/master/sdk/python/examples/gateway) is a complete backend built this way.
+
 ## Attach to an app that owns its database
 
 An agent with a private daemon and a database file serves an attach socket beside it. Another process run by the same Unix user, such as an admin script or a terminal, joins it with `attach`:

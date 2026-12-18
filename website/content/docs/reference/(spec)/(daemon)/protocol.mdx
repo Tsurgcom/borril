@@ -91,6 +91,7 @@ The first request on a connection must be `host.hello`. Before it, only `daemon.
 | `observer` | boolean | — | Older form of `role`: `true` means `observer`. `role` wins. |
 | `label` | string | — | A name other clients see for your answers and messages, such as `"left terminal"`. Control characters are removed and it is cut to 64 characters. |
 | `takeover` | boolean | `false` | Replace a live host connection instead of failing with `-32005`. |
+| `scope` | object | — | From `0.16`: the sessions this connection may reach, `{"keys": ["…"]}` or `{"key_prefix": "…"}`. See [Scope](#scope). Below `0.16` it fails with `-32602`. |
 | `capabilities.ordered_requests` | boolean | `false` | Handle your requests one at a time, in the order sent. |
 | `capabilities.opt_out_notifications` | list of strings | `[]` | Notification methods you never want. |
 | `proactive_cursors` | object | `{}` | For a host: per agent name, the last proactive or scheduled notification `cursor` you handled, to replay later ones. |
@@ -129,18 +130,39 @@ The first request on a connection must be `host.hello`. Before it, only `daemon.
 | `event_log` | Identifies the database's event log, or `null` if the store couldn't report it. Keep it to send back with `proactive_cursors`. |
 | `reaped_orphans` | Turns a previous daemon left unfinished and this one recovered. |
 | `capabilities` | Features of this daemon. |
+| `scope` | The `scope` you asked for, echoed. Refuse to go on when it is missing. |
 
 A version mismatch fails `host.hello` with `-32002`. See [Versioning](#versioning) for how the version is chosen and what it changes.
 
 ## Roles
 
-A connection's role decides which methods it may call. An unknown `role` fails `host.hello` with `-32602`. A method refused by role fails with `-32002` ("method '…' is not permitted on a '…' connection").
+A connection's role decides which methods it may call. An unknown `role` fails `host.hello` with `-32602`. A method refused by role fails with `-32013` and `data` `{"method", "role"}` (`-32002` below `0.16`).
 
 - **host**: registers agents, tools, hooks and providers, and runs tool calls. One host connection is live at a time. A second `host.hello` with role `host` fails with `-32005` ("another host connection is already active") unless it passes `takeover: true`.
 - **client**: talks to agents the host registered. It sends, steers and cancels, answers approvals, undoes and redoes, switches the model and permission mode and runs commands. It can't change tools, templates, plugins, hooks or configuration.
 - **observer**: reads state, history and events, and changes nothing.
 
 A host can call every method, and a client every observer method. The [attach socket](/docs/reference/borrild#attach-socket) accepts only `client` and `observer`. Asking it for `host` fails with `-32004`.
+
+## Scope
+
+An unscoped connection reaches every session of every user: a client reads, messages, cancels and answers for any key. A backend that serves many users should pass `scope` in `host.hello`. The daemon then checks every request against the session it names, once, before running it:
+
+- A method that names `instance_id`, or `template_id` with `key`, is checked against that session's key. A subagent's instance counts as its root session's key. `user.daily_spend` is checked by `key`, and `artifact.get` by the session that owns the artifact. `trace.query` and `metrics.summary` need an `instance_id`. `command.list` is checked only when it names a session.
+- `instance.list` returns only the sessions inside the scope.
+- `host.hello`, `daemon.health`, `daemon.stats`, `registry.list` and `instance.unsubscribe` are not checked.
+
+A request outside the scope fails with `-32014` and `data` `{"method", "instance_id"}` or `{"method", "key"}`.
+
+## Principal
+
+From `0.16` a request may carry a top-level `"principal"` member beside `method` and `params`: the end user a backend acts for. It must be a non-empty string of at most 256 characters, or the request fails with `-32602`.
+
+```json
+{"jsonrpc": "2.0", "id": 7, "principal": "alice", "method": "instance.resume", "params": {…}}
+```
+
+The daemon stores it with the message a request sends and the answer it gives, and shows it as `principal` in `user_message` (and its `source`), `interaction_answered`, the stored `interaction.answered` event and history entries. `by` stays the connection's `label`.
 
 ## Requests and ordering
 
@@ -433,7 +455,7 @@ Sends a message to a session and starts a turn, or queues it behind the running 
 | `payload` | any | required | The message, usually a string or `{"message": "…"}`. |
 | `attachments` | list | `[]` | Content parts such as images. |
 | `host_truth` | any | — | Facts from the host, given to the model with the message. |
-| `idempotency_key` | string | — | A repeat with the same key returns the first turn with `deduplicated: true`. |
+| `idempotency_key` | string | — | A repeat with the same key returns the first turn with `deduplicated: true`. The same key with a different message fails with `-32010`. |
 | `subscribe_deltas` | boolean | `true` | Also stream text deltas. |
 | `stream_id` | string | — | Added to every notification of this turn, to tell streams apart. |
 | `parse_commands` | boolean | `false` | Treat a leading `/name` as a command. |
@@ -446,7 +468,7 @@ Params `instance_id` and `content` (string). Adds the text to the running turn. 
 
 ### instance.cancel
 
-Params `instance_id` and `scope`: `"turn"` (default) cancels the turn, `"tree"` also cancels its subagents. Result: `{"status": "cancelling" | "idle"}`.
+Params `instance_id`, `scope`: `"turn"` (default) cancels the turn, `"tree"` also cancels its subagents, and from `0.16` an optional `turn_id`: cancel only that turn if it is running, suspended or queued, removing a queued one before it starts. Result: `{"cancelled", "turn_id"}`, with `turn_id` `null` when nothing was cancelled. Below `0.16`: `{"status": "cancelling" | "idle"}`.
 
 ### instance.resume
 
@@ -457,6 +479,7 @@ Params `instance_id` and `scope`: `"turn"` (default) cancels the turn, `"tree"` 
 | `decision` | object | required | See below. |
 | `subscribe_deltas` | boolean | `true` |  |
 | `stream_id` | string | — |  |
+| `idempotency_key` | string | — | From `0.16`: a retry with the key of the answer that won returns its turn again with `replayed: true`. |
 
 `decision` has a `kind`:
 
@@ -466,7 +489,7 @@ Params `instance_id` and `scope`: `"turn"` (default) cancels the turn, `"tree"` 
 - `{"kind": "reject", "reason": "…", "source": "user"}`. `source` defaults to `"user"`.
 - `{"kind": "answer", "answers": [{"question_id": "…", "selected": ["…"], "text": "…"}]}` for a dialog.
 
-Result: `{"ok": true, "turn_id"}`, then the turn's notifications.
+Result: `{"turn_id", "replayed"}` (below `0.16`, `{"ok": true, "turn_id"}`), then the turn's notifications. An interaction already answered fails with `-32011` and the winning answer as `data`: `{"interaction_id", "by", "principal", "approved", "decision", "turn_id"}`. One the session is not waiting on fails with `-32012` and `data` `{"interaction_id", "pending_interaction_id"}`. Below `0.16` both are `-32002`.
 
 ### instance.edit
 
@@ -513,7 +536,7 @@ Param `instance_id`. Result: `{"found", "instance", "active_subagents"}`.
 
 ### instance.list
 
-Params `template_id`, `lifecycle`, `resident_only` (default `false`), `limit` (default `100`, at most 1000) and `offset` (default `0`), all optional. Result: `{"instances": […]}`.
+Params `template_id`, `key` (an exact session key), `lifecycle`, `resident_only` (default `false`), `limit` (default `100`, at most 1000) and `offset` (default `0`), all optional. Result: `{"instances": […]}`.
 
 ### instance.fork
 
@@ -778,7 +801,7 @@ Sent to connections that called `instance.watch`. Params: `{"instance_id", "watc
 | `compaction_failed` | `{"detail":"declined","reason":"idle","turn_id":"","type":"compaction_failed"}` |
 | `compaction_started` | `{"reason":"threshold","turn_id":"t1","type":"compaction_started"}` |
 | `gap` | `{"channel":"events","missed":3,"type":"gap"}` |
-| `interaction_answered` | `{"approved":true,"by":"left terminal","interaction_id":"i1","turn_id":"t1","type":"interaction_answered"}` |
+| `interaction_answered` | `{"approved":true,"by":"left terminal","interaction_id":"i1","principal":"alice","turn_id":"t1","type":"interaction_answered"}` |
 | `message_delta` | `{"delta":"Hel","item_id":"m1","stream_gen":0,"turn_id":"t1","type":"message_delta"}` |
 | `message_end` | `{"item_id":"m1","stream_gen":0,"text":"Hello","turn_id":"t1","type":"message_end"}` |
 | `message_start` | `{"item_id":"m1","stream_gen":0,"turn_id":"t1","type":"message_start"}` |
@@ -798,9 +821,9 @@ Sent to connections that called `instance.watch`. Params: `{"instance_id", "watc
 | `turns_redone` | `{"report":{"from_seq":3,"marker_seq":9,"op_id":"op1","side_effects":[],"to_seq":8,"turn_ids":["t1"]},"type":"turns_redone"}` |
 | `turns_undone` | `{"report":{"from_seq":3,"marker_seq":9,"op_id":"op1","side_effects":[],"to_seq":8,"turn_ids":["t1"]},"type":"turns_undone"}` |
 | `usage` | `{"context":{"compaction_threshold":800,"context_window":1000,"tokens":100},"cost_usd":0.5,"model":"model","provider":"scripted","step_index":0,"turn_id":"t1","turn_spend":{"allowance_microdollars":0,"cap_microdollars":null,"ceiling_microdollars":null,"reserved_microdollars":0,"spent_microdollars":0,"wrapping_up":false},"type":"usage","usage":{"cache_write_tokens":0,"cached_read_tokens":0,"input_tokens":10,"output_tokens":5,"reasoning_tokens":0}}` |
-| `user_message` | `{"attachments":[{"filename":"shot.png","kind":"image","media_type":"image/png"}],"source":{"by":"left terminal","kind":"host"},"steer":false,"text":"Fix the bug","turn_id":"t1","type":"user_message"}` |
+| `user_message` | `{"attachments":[{"filename":"shot.png","kind":"image","media_type":"image/png"}],"source":{"by":"left terminal","kind":"client","principal":"alice"},"steer":false,"text":"Fix the bug","turn_id":"t1","type":"user_message"}` |
 
-`turn_finished` carries `outcome` as an object with one key: `Completed` (`output`, `usage`), `BudgetExhausted` (`output`, `usage`), `Suspended` (`interaction`, `usage`), `GateFailed` (`diagnostics`, `last_draft`, `usage`) or `Failed` (`code`, `detail`, `usage`). `user_message.source.kind` is `host` (with `by`: the sending connection's `label`, or `client N` for an unlabelled client), `agent` (with `from`, the sending session), `schedule` or `proactive`. `interaction_answered` for a dialog carries `answers` in the `instance.resume` format. `gap` means `missed` events were dropped on `channel`. Re-read with `instance.events_since`. The Python SDK parses these with `parse_wire_event`. See [Events](/docs/concepts/events).
+`turn_finished` carries `outcome` as an object with one key: `Completed` (`output`, `usage`), `BudgetExhausted` (`output`, `usage`), `Suspended` (`interaction`, `usage`), `GateFailed` (`diagnostics`, `last_draft`, `usage`) or `Failed` (`code`, `detail`, `usage`). `user_message.source.kind` is `host` or `client` (with `by`: the sending connection's `label`, or `client N` for an unlabelled client, and the request's `principal` when it named one), `agent` (with `from`, the sending session), `schedule` or `proactive`. `interaction_answered` for a dialog carries `answers` in the `instance.resume` format. `gap` means `missed` events were dropped on `channel`. Re-read with `instance.events_since`. The Python SDK parses these with `parse_wire_event`. See [Events](/docs/concepts/events).
 
 ## Host callbacks
 
@@ -876,6 +899,11 @@ If the host connection closes while callbacks are pending, they fail with `-3200
 | `-32006` | Timeout | A callback to the host timed out. |
 | `-32007` | Daily spend limit | The user reached their daily spend cap. `data` holds the spend. |
 | `-32008` | Confirmation required | A model switch needs a person's confirmation. `data` holds the dialog. |
+| `-32010` | Idempotency conflict | From `0.16`: an `idempotency_key` reused for a different message. `data`: `{"idempotency_key", "turn_id"}`, the original turn. |
+| `-32011` | Already answered | From `0.16`: the interaction was answered first by someone else. `data` holds the winning answer. |
+| `-32012` | Interaction not pending | From `0.16`: the session is not waiting on that interaction. `data`: `{"interaction_id", "pending_interaction_id"}`. |
+| `-32013` | Role forbidden | From `0.16`: the connection's role may not call the method. `data`: `{"method", "role"}`. |
+| `-32014` | Out of scope | From `0.16`: the request names a session outside the connection's [scope](#scope). `data`: `{"method", "instance_id"}` or `{"method", "key"}`. |
 
 Some `-32002` errors carry `data`: `{"refusal"}` from `instance.undo` and `instance.redo`, and `{"checkpoint"}` from checkpoint methods.
 
