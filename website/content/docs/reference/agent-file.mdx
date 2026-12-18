@@ -1,0 +1,71 @@
+---
+title: Agent file
+description: The JSON format that defines an agent for borril run, borril repl and borril agents without any Python.
+---
+
+An agent file is a JSON object that defines one agent: its model, instructions, skills and plugins. `borril run`, `borril repl`, `borril agents show` and `borril agents history` accept it wherever they take `FILE.json`, so you can run an agent without writing a host program. This page lists every field and check. To run one, see [run and repl](/docs/cli/run-and-repl).
+
+```json title="coach.json"
+{
+  "name": "coach",
+  "model": "anthropic/claude-sonnet-5-5",
+  "purpose": "Help the user train for and finish their first half marathon.",
+  "instructions": "Plan weekly runs and adjust them to how the user feels.",
+  "switchable_models": ["anthropic/claude-opus-5-5"],
+  "plugins": ["python"],
+  "skills": ["skills"],
+  "max_steps": 20
+}
+```
+
+```sh
+borril run coach.json -m "I ran 8 km today and my knee hurts."
+```
+
+`borril` recognises an agent file by its `.json` extension.
+
+## Fields
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | string | required | The agent's name. It identifies the agent across restarts and names its sessions (`coach:ada`). |
+| `model` | string | required | The model as `provider/model`, such as `anthropic/claude-sonnet-5-5`. A value without `/` is an error. `--model` on the command line replaces it. |
+| `purpose` | string | — | One line saying who the agent serves and what for. It goes right after the base rules, ahead of the instructions. |
+| `instructions` | string | — | The agent's system instructions. |
+| `skills` | list of strings | `[]` | Directories of skill folders, relative to the agent file. Every skill found in each directory is added to the agent. |
+| `plugins` | list of strings | `[]` | Built-in plugins to enable by name. |
+| `switchable_models` | list of strings | `[]` | Models, each as `provider/model`, that a session may be switched to. The agent's own model is always allowed. |
+| `max_steps` | whole number | per profile | The most model calls one turn may make. Left out, the profile decides: no cap in development, 50 in production. |
+
+## Plugins
+
+A file agent runs in a runtime that registers these built-in plugins, so `plugins` may name them:
+
+| Name | What it gives the agent |
+| --- | --- |
+| `python` | A sandboxed Python interpreter with no files or network. |
+| `web` | Web tools. |
+| `sandbox` | Shell commands in a bubblewrap sandbox without network. The workspaces live next to the database, in `STEM.borril.db.sandbox`. |
+
+Naming any other plugin makes the agent fail to register.
+
+## Validation
+
+`borril` stops with a message that names the file when:
+
+- the file can't be read or is not valid JSON,
+- `name` or `model` is missing or not a string, or `model` has no `/`,
+- `skills`, `plugins` or `switchable_models` is not a list of strings, or an entry of `switchable_models` has no `/`,
+- a skill directory can't be loaded.
+
+Unknown keys are ignored without a warning, and so are `purpose`, `instructions` and `max_steps` when they have the wrong type (a `max_steps` of `"20"` as a string, for example). Check the spelling of optional fields, because a misspelt one has no effect.
+
+## Where sessions are kept
+
+Unless you pass `--db`, a file agent keeps its users in `STEM.borril.db` beside the file, such as `coach.borril.db` for `coach.json`. When `BORRIL_HOME` is set, the database is `$BORRIL_HOME/STEM.borril.db` instead. `--temp` runs in memory and keeps nothing.
+
+Keep the database out of version control with a `*.borril.db*` line in `.gitignore`.
+
+The runtime behind a file agent also reads `BORRIL_CONFIG` and `BORRIL_PROFILE`, so a [config file](/docs/reference/configuration) sets its limits, permission rules and catalog.
+
+See also: [Environment variables](/docs/reference/environment).

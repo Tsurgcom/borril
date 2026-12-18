@@ -1,0 +1,350 @@
+---
+title: Plugins and evaluation
+description: The built-in plugins in borril-plugins, writing WebAssembly plugins with borril-plugin-guest, and the borril-eval testing API.
+---
+
+This page covers three crates. `borril-plugins` holds the built-in plugins: coding tools, a sandbox, a Python interpreter, web fetching and a WebAssembly plugin loader. `borril-plugin-guest` writes WebAssembly plugins in Rust. `borril-eval` replays agent runs deterministically and grades them in CI. For guides, see [Skills, plugins and commands](/docs/guides/skills-and-plugins) and [Test agents without a model](/docs/guides/testing).
+
+## borril-plugins
+
+Each plugin implements `borril_runtime::Plugin`. Register it on the builder, then enable it per agent by name.
+
+```rust
+use borril_plugins::{
+    Checkpoints, CodingPlugin, OsSandbox, PythonLimits, PythonPlugin, SandboxLimits,
+    SandboxPlugin, WebPlugin,
+};
+use borril_runtime::prelude::*;
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
+        .plugin(
+            CodingPlugin::new("/srv/projects/shop")
+                .os_sandbox(OsSandbox::new())
+                .checkpoints(Checkpoints::new("/var/lib/shop-agent/checkpoints"))
+                .secret_path("**/.env*"),
+        )
+        .plugin(
+            SandboxPlugin::new("/var/lib/shop-agent/sandbox").limits(SandboxLimits {
+                memory: Some(512 * 1024 * 1024),
+                ..SandboxLimits::default()
+            }),
+        )
+        .plugin(PythonPlugin::new().limits(PythonLimits {
+            timeout: Duration::from_secs(2),
+            ..PythonLimits::default()
+        }))
+        .plugin(WebPlugin::new())
+        .agent(
+            AgentDef::new("engineer")
+                .model("anthropic/claude-sonnet-5-5")
+                .plugin("coding")
+                .plugin("web"),
+        )
+        .agent(
+            AgentDef::new("analyst")
+                .model("anthropic/claude-sonnet-5-5")
+                .plugin("sandbox")
+                .plugin("python"),
+        )
+        .build()
+        .await?;
+    runtime.shutdown().await;
+    Ok(())
+}
+```
+
+| Plugin | Name | Tools |
+| --- | --- | --- |
+| `CodingPlugin` | `coding` | `read`, `write`, `edit`, `multi_edit`, `glob`, `grep`, `list`, `bash`, `bash_output`, `bash_stop` |
+| `SandboxPlugin` | `sandbox` | `read_file`, `write_file`, `edit_file`, `list_files`, `bash` |
+| `PythonPlugin` | `python` | `python` |
+| `WebPlugin` | `web` | `web_fetch` |
+| `WasmPlugin` | from its manifest | from its manifest |
+
+For a walkthrough, see [Build a coding agent](/docs/guides/coding-agents) and [Skills and plugins](/docs/guides/skills-and-plugins).
+
+### CodingPlugin
+
+Project tools on the host's own files, bound to one directory. Relative paths resolve against the root. The file tools respect `.gitignore`. Each tool declares its path or command, so rules such as `edit(src/**)` or `bash(cargo test*)` match its calls. Writes outside the root ask for approval, paths that lead through a symbolic link to outside the root are refused, and file and command output is untrusted. `bash` runs as the host's user; a path rule binds the file tools but not `bash`, which has its own rules and the optional OS sandbox.
+
+| Method | Default | Does |
+| --- | --- | --- |
+| `CodingPlugin::new(root)` | | The plugin for the project at `root`, named `coding`. |
+| `named(name)` | `coding` | Another name, for a host with several projects. |
+| `ask_outside_root(bool)` | `false` | Makes reads outside the root ask unless a rule allows them. |
+| `protect_path(path)` | | Refuses writes under `path`, whatever the rules. With the OS sandbox, `bash` sees it read-only too. |
+| `secret_path(pattern)` | | Marks files such as `**/.env*` as secret: `read` and `grep` show them with credentials masked, and the values are recorded as session secrets. |
+| `bash_timeout(Duration)` | 2 min | How long a command runs when the model gives no timeout. |
+| `max_bash_timeout(Duration)` | 10 min | Longest timeout the model may ask for. |
+| `max_output_bytes(usize)` | 16 000 | Bytes of command output the model sees. |
+| `os_sandbox(OsSandbox)` | off | Runs `bash` in bubblewrap with the project writable. |
+| `checkpoints(Checkpoints)` | off | Keeps file checkpoints for `restore_files`. |
+| `instruction_files(bool)` | `true` | Loads `AGENTS.md` (or `CLAUDE.md` where there is none) from the repository root down to the project root, and the user's own file. Each is cut at 32 KiB. |
+| `user_instructions_file(path)`, `no_user_instructions()` | `$XDG_CONFIG_HOME/borril/AGENTS.md` | Where the user's own instructions come from, or none. |
+
+In plan mode the file tools that change files and `bash_stop` are refused, and `bash` runs in the sandbox with the project read-only and no network; without a working sandbox it asks a person before each command.
+
+`OsSandbox::new()` uses `bwrap` from `PATH` without network. `network(bool)`, `bwrap_path(path)` and `writable_path(path)` adjust it, and `check().await` returns the `bwrap` found or why commands would run unsandboxed. When bubblewrap is missing, commands run without it and each result says why.
+
+`Checkpoints::new(dir)` keeps snapshots in a git directory of its own under `dir`, never touching the project's `.git`. It keeps the last 100 turns that changed files, up to 2 GiB, and skips files over 10 MiB: `max_turns(n)`, `max_bytes(n)` and `max_file_bytes(n)` change that. `exclude(path)` leaves a path out, such as a database file. `git_path(path)` sets the `git` program.
+
+### SandboxPlugin
+
+A private workspace per instance, with every `bash` command run in bubblewrap under resource limits. It needs `bwrap` and unprivileged user namespaces. Workspaces live under `<root>/<hash>` and survive restarts.
+
+| Method | Default | Does |
+| --- | --- | --- |
+| `SandboxPlugin::new(root)` | | Workspaces under `root`, created when first needed. |
+| `named(name)` | `sandbox` | Another name, for a variant such as a networked one. |
+| `network(bool)` | `false` | Lets commands use the network. Results are then untrusted. |
+| `bwrap_path(path)` | `bwrap` | The bubblewrap executable. |
+| `timeout(Duration)` | 25 s | Longest a command runs. The runtime's `tool_timeout` also applies. |
+| `max_output_bytes(usize)` | 32 KiB | Output the model sees. Longer output keeps its start and end. |
+| `read_only_path(path)` | | Mounts a host path read-only. Panics if `check_read_only_path` refuses it. |
+| `limits(SandboxLimits)` | see below | Per-process resource limits. |
+| `cgroup(parent)` | | Runs each command in its own cgroup v2 under `parent`, so limits apply to the whole command. |
+| `workspace_quota(bytes)` | 1 GiB | Most bytes a workspace may hold. `None` removes the quota. |
+| `expire_after(Duration)` | 7 days | Unused time before a sweep removes a workspace. `None` keeps them. |
+
+`SandboxLimits` fields are `Option`s; `None` leaves a resource unlimited, and `SandboxLimits::unlimited()` sets all to `None`. Defaults: `cpu_time` 60 s, `memory` 1 GiB, `processes` 256, `file_size` 100 MiB, `open_files` 1024.
+
+The host maintains workspaces with `workspace_dir(&id)`, `lease_workspace(&id)` (a `WorkspaceLease` that keeps a sweep away while you touch files), `remove_workspace(&id)` and `sweep_expired_workspaces()`, which returns a `SweepReport` with `removed`, `in_use`, `kept` and `failed`. A Rust host calls the sweep on its own schedule.
+
+### PythonPlugin
+
+A Python interpreter linked into the process, for calculations and data processing. Each call starts fresh, with no files, environment or network, and a subset of the standard library. The tool takes `code` and returns `{"result": ..., "output": ...}`. Output is trusted.
+
+`PythonPlugin::new()` uses `PythonLimits::default()`, and `limits(PythonLimits)` replaces them.
+
+| `PythonLimits` field | Default | Bounds |
+| --- | --- | --- |
+| `timeout` | 5 s | 100 ms to 10 min |
+| `recursion_depth` | 200 | 1 to 1000 |
+| `max_code_bytes` | 64 KiB | 1 B to 1 MiB |
+| `max_output_bytes` | 32 KiB | 1 B to 8 MiB |
+| `max_concurrency` | 4 | 1 to 256 |
+
+`PythonLimits::validate()` checks the bounds. Memory is not capped per call. Put the process under a cgroup or container limit.
+
+### WebPlugin
+
+`web_fetch` reads a page over HTTP or HTTPS and returns it as text: HTML becomes Markdown. Content is untrusted. The rule subject is the URL's host, so `web_fetch(docs.rs)` matches. A request to a loopback, private or link-local address asks a person first, in every mode, checked after DNS resolution and on every redirect.
+
+| Method | Default |
+| --- | --- |
+| `WebPlugin::new()` | named `web` |
+| `named(name)` | |
+| `max_bytes(usize)` | 2 MiB read per response |
+| `max_chars(usize)` | 100 000 characters to the model |
+| `timeout(Duration)` | 20 s, redirects included |
+| `max_redirects(usize)` | 5 |
+
+### WasmPlugin
+
+Requires the `wasm` feature, on by default. Loads a plugin compiled to WebAssembly and runs it in an interpreter with no WASI, files or network. Each call gets a fresh instance on a blocking thread.
+
+| Item | Does |
+| --- | --- |
+| `WasmPlugin::from_file(path)`, `from_bytes(&[u8])` | Loads a module with default limits. |
+| `from_bytes_with_limits(bytes, WasmLimits)`, `limits(WasmLimits)` | Sets the per-call limits. |
+| `manifest() -> &WasmManifest` | `name`, `version`, `description`, `instructions` and `tools` (`WasmToolInfo`: `name`, `description`, `parameters`, `read_only`). |
+| `abi_version()`, `digest()` | The module's ABI version, 1 or 2, and its SHA-256 in hex. |
+| `call_blocking(tool, &args)` | Runs one tool outside the runtime, for tests. |
+
+| `WasmLimits` field | Default |
+| --- | --- |
+| `fuel` | 10^9, about one unit per instruction |
+| `memory_bytes` | 64 MiB |
+| `timeout` | 10 s |
+| `max_output_bytes` | 1 MiB of JSON |
+| `max_concurrent_calls` | 4 |
+
+`WasmLimits::validate()` returns `WasmPluginError` for values outside the bounds `borrild` accepts. `WASM_ABI_VERSION` is `2`. A trap, panic or exhausted limit becomes a tool error the model sees.
+
+```rust
+use borril_plugins::WasmPlugin;
+use borril_runtime::prelude::*;
+
+fn builder() -> Result<RuntimeBuilder, Box<dyn std::error::Error>> {
+    Ok(BorrilRuntime::builder()
+        .plugin(WasmPlugin::from_file("plugins/unit_convert.wasm")?)
+        .agent(
+            AgentDef::new("helper")
+                .model("anthropic/claude-sonnet-5-5")
+                .plugin("unit-convert"),
+        ))
+}
+```
+
+Agents enable a WebAssembly plugin by the name in its manifest.
+
+## borril-plugin-guest
+
+Write a WebAssembly plugin in Rust. Build the crate with `crate-type = ["cdylib"]`, depending on `borril-plugin-guest`, `serde` (with `derive`) and `schemars`.
+
+```rust title="src/lib.rs"
+use borril_plugin_guest::{PluginDef, log};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+/// Count the words in a text.
+#[derive(Deserialize, JsonSchema)]
+struct CountArgs {
+    /// The text to count.
+    text: String,
+}
+
+fn count_words(args: CountArgs) -> Result<usize, String> {
+    let words = args.text.split_whitespace().count();
+    log!("counted {words} words");
+    Ok(words)
+}
+
+fn plugin() -> PluginDef {
+    PluginDef::new("words", "0.1.0")
+        .description("Text statistics.")
+        .tool("count_words", count_words)
+}
+
+borril_plugin_guest::export!(plugin);
+```
+
+```sh
+cargo build --release --target wasm32-unknown-unknown
+```
+
+| Item | Does |
+| --- | --- |
+| `PluginDef::new(name, version)` | A plugin. Names are 1 to 64 lowercase ASCII letters, digits, `-` and `_`. |
+| `.description(text)`, `.instructions(text)` | The listing description, and text added to the instructions of agents that enable it. |
+| `.tool(name, f)` | Adds a read-only tool. `f` takes the argument type and returns `Result<R, E>`, where `R` serializes and `E` displays as the error the model sees. |
+| `.with_tool(Tool)` | Adds a tool built with `Tool::new(name, f)`, with `.description(text)` and `.mutating()`. |
+| `.manifest()`, `.call(name, args)` | The manifest and a direct call, for native unit tests. |
+| `export!(plugin)` | Exports the ABI functions for a `fn() -> PluginDef`. |
+| `log!(...)`, `log(Level, msg)` | Writes a log line to the host's `tracing` output. `Level` is `Error`, `Warn`, `Info`, `Debug` or `Trace`. The model never sees logs. |
+| `now_ms()` | The host's clock, in milliseconds since the Unix epoch. |
+| `ABI_VERSION` | `2`. |
+
+The doc comment on the argument type becomes the tool description, and field doc comments describe the parameters. A panic fails the call with its message.
+
+## borril-eval
+
+`borril-eval` runs an agent against scripted model replies, records what happened, and grades it against expectations. Runs are deterministic, so a suite can gate CI.
+
+```rust
+use borril_eval::{
+    EvalExpects, RecordingProvider, SuiteReport, build_run_record, collect_turn_events,
+    grade_record,
+};
+use borril_runtime::prelude::*;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let started = Instant::now();
+    let model = Arc::new(RecordingProvider::new(
+        "anthropic",
+        vec![RecordingProvider::text_turn("Orders ship within two working days.")],
+    ));
+    let runtime = BorrilRuntime::builder()
+        .provider(model.clone())
+        .agent(AgentDef::new("support").model("anthropic/claude-sonnet-5-5"))
+        .build()
+        .await?;
+
+    let id = InstanceId::new("support", "eval-shipping");
+    let (_turn_id, mut events) = runtime
+        .dispatch(&id, DEFAULT_PORT_ID, json!("How long does shipping take?"), None, None)
+        .await?;
+    let capture = collect_turn_events(&mut events, Duration::from_secs(5)).await?;
+    let record = build_run_record(&runtime, &id, &capture, &model, None, None).await?;
+
+    let expects = EvalExpects {
+        outcome_kind: Some("completed".into()),
+        response_contains: vec!["two working days".into()],
+        exact_tool_calls: Some(0),
+        ..Default::default()
+    };
+    let mut suite = SuiteReport::new("support");
+    suite.push(grade_record(
+        "shipping_time",
+        "Answers shipping questions without tools",
+        &expects,
+        record,
+        started.elapsed().as_millis() as u64,
+    ));
+    println!("{}", suite.to_markdown_table());
+    runtime.shutdown().await;
+    std::process::exit(suite.exit_code());
+}
+```
+
+```text
+### support — 1/1 passed (100.0%)
+
+| Case | Status | Outcome | Tools | Checks | Duration | Detail |
+| :--- | :---: | :--- | :---: | :---: | ---: | :--- |
+| `shipping_time` | PASS | `completed` | 0 | 5/5 | 32ms | Answers shipping questions without tools |
+```
+
+See [Testing](/docs/guides/testing) and [Evaluation internals](/docs/internals/evaluation).
+
+### RecordingProvider
+
+A `ModelProvider` that plays back scripts like `ScriptedProvider` and also checks every request it receives for wire-format and prompt-prefix problems.
+
+| Item | Does |
+| --- | --- |
+| `RecordingProvider::new(id, scripts)` | Replies in order. |
+| `RecordingProvider::from_turns(id, Vec<ScriptedTurn>)` | Replies from `ScriptedTurn::Immediate(events)`, `Dynamic(fn(&ProjectedRequest) -> events)` or `HoldAfterDeltas { deltas }`. |
+| `new_fallback(id, scripts)`, `with_fallback_flag(flag)` | A provider that serves as the fallback model and records that it was used. |
+| `text_turn`, `text_turn_with_usage`, `tool_call_turn(vec![(call_id, name, args)])`, `tool_call_turn_with_usage`, `refusal_turn`, `truncated_tool_turn`, `error_turn(ProviderError)` | Script builders. |
+| `push_events`, `push_turn`, `with_judge_scripts`, `with_capabilities` | Add replies or change what the provider reports. |
+| `seen_requests`, `seen_judge_requests`, `seen_overrides`, `seen_session_configs`, `reset_reasons`, `compaction_resets`, `call_count`, `was_called`, `fallback_called` | What it received. |
+| `wire_violations`, `prefix_violations` | Problems found in the requests. |
+
+### Running and recording
+
+| Item | Does |
+| --- | --- |
+| `collect_turn_events(&mut EventSubscription, timeout) -> TurnCapture` | Reads a dispatched turn's events until it ends: `streamed_text`, `outcome`, `stream_resets`, `executed_call_ids` and `suspended_interaction`. |
+| `collect_until_suspended(&mut rx, timeout)` | Reads until the turn suspends. |
+| `build_run_record(&rt, &id, &capture, &primary, fallback, tool_log) -> RunRecord` | Combines the capture, the stored history and what the providers saw. |
+| `RunRecord` | `outcome_kind`, `failure_code`, `response_text`, `recorded_tools`, `stream_resets`, `compactions`, `used_fallback`, `suspended_interaction_kind`, `wire_violations`, `prefix_violations` and more. |
+| `RecordingTool::from_fn(name, log, f)`, `RecordingTool::static_ok(name, content, log)`, `RecordingTool::wrap(...)` | Tool handlers that write each call to a shared `RecordingToolLog`. |
+| `extract_tools_from_frame(entries, executed)` | The tool calls in stored history entries. |
+
+### Grading
+
+`EvalExpects` lists what a run must show. Every field is optional, and `Default` asserts nothing. A case with no assertion fails.
+
+| Field | Asserts |
+| --- | --- |
+| `outcome_kind` | `completed`, `suspended`, `gate_failed` or `failed` (`VALID_OUTCOME_KINDS`). A run that ends `BudgetExhausted` records `budget_exhausted`, which `outcome_kind` does not accept. |
+| `failure_code` | The failure code of a failed turn. |
+| `response_contains`, `response_not_contains` | Substrings of the answer. |
+| `tools_used`, `tools_not_used` | Tool names called or not. |
+| `min_tool_calls`, `max_tool_calls`, `exact_tool_calls` | Tool call counts. |
+| `tool_args_contain` | `(tool, substring)` pairs found in a call's arguments. |
+| `min_compactions`, `used_fallback`, `expect_stream_reset` | Runtime behaviour. |
+| `suspended_interaction_kind` | The kind of interaction a suspended turn waits on. |
+| `expect_recalled_in_history` | Text recalled from memory into the history. |
+
+`EvalExpects::from_json_str` and `from_json_value` read expectations from JSON; `validate()` checks them. `EvalCaseSpec` pairs them with an `id`, `description` and `tags`.
+
+| Function | Returns |
+| --- | --- |
+| `evaluate_expects(&expects, &record)` | A `GradeCheck` (`name`, `passed`, `detail`) per assertion. |
+| `grade_record(case_id, description, &expects, record, duration_ms)` | A `CaseReport`. |
+| `evaluate_with_optional_judge(&expects, &record, Option<(&dyn JudgeGrader, &JudgeRubric)>)` | The checks, plus a model-graded check when you implement `JudgeGrader`. |
+
+`SuiteReport::new(name)` collects `CaseReport`s with `push`. It reports `passed_count`, `failed_count`, `pass_rate`, `all_passed`, `trial_summaries` and `pass_pow_k(k)` for repeated trials, renders with `to_markdown_table()` and `to_json()`, and gives `exit_code()`: 0 when every case passed.
+
+### Request checks
+
+`validate_wire_request(&request)`, `validate_prefix_stability(&requests)`, `validate_prefix_after_rewind(...)` and `validate_wire_prefix(&history, &next)` return the problems in requests sent to a provider: malformed tool call pairs, or a prompt prefix that changed when it should have stayed byte-for-byte the same, which breaks prompt caching. `RecordingProvider` runs them on every request.

@@ -1,0 +1,197 @@
+---
+title: Kernel
+description: The pure state machine that decides every turn transition, the events it consumes, the effects it emits and the invariants it keeps.
+---
+
+`borril-kernel` holds every rule about how a [turn](/docs/concepts/turns) proceeds. It is one synchronous function over plain data, and it never touches the outside world. The rest of Borril feeds it events and carries out what it asks for.
+
+## The model
+
+```rust
+pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect>
+```
+
+`step` (`borril-kernel/src/step.rs`) takes the in-memory state of one instance (the stored state behind a session) and one event, updates the state, and returns the effects the runtime must perform. It has no `async`, and the crate depends on no async runtime, HTTP client or database driver. It reads no clock and draws no random numbers. Time arrives as `now_ms` on the events that need it. IDs that must be stable, such as the result of a call repaired after a crash, are derived with UUIDv5 from data already in the state (`deterministic_repair_id` in `borril-kernel/src/frame.rs`).
+
+The runtime drives a loop around it:
+
+```text
+            +------------------------------------------+
+            |               borril-runtime             |
+            |                                          |
+ mailbox -->|  KernelEvent                    Effect   |--> store (fenced write)
+ provider ->|      |                            ^      |--> model call
+ tools  --->|      v                            |      |--> tool batch
+ host   --->|  +---------------------------------+     |--> host event
+            |  | borril-kernel::step(state, ev)  |     |--> timer
+            |  +---------------------------------+     |
+            |      ^                                   |
+            |      +---- ack events (persisted, -------+
+            |            finished, failed, ...)        |
+            +------------------------------------------+
+```
+
+Each effect the runtime performs produces another event. A store write yields `ToolCallsPersisted` or `FenceLost`, a model stream yields `ModelCompleted` or `ModelFailed`, a tool yields `ToolCallFinished`. The runtime appends the effects of that event to its queue and keeps going.
+
+### Why the kernel does no I/O
+
+Agent loops often grow into large files that interleave retries, streaming, tool execution and persistence. In that shape nobody can say what happens when a stream fails halfway through a tool batch. With every decision in one pure function:
+
+- A rule is tested by building a state, calling `step`, and asserting on the returned effects. No mocks, no network, microseconds per test.
+- Randomized event sequences can be thrown at `step` to check invariants (see [Invariants](#invariants)).
+- A turn interrupted by a crash is rebuilt from the stored log, because nothing about the decision lived outside the state.
+
+## State
+
+`InstanceState` (`borril-kernel/src/state.rs`) holds one instance's view of the world:
+
+- `template`: the immutable snapshot of the agent definition the instance loaded.
+- `fence`: the lease fence this process holds. Every write effect carries it.
+- `lifecycle`: `Active`, `Suspended` or `Evicted`.
+- `frame`: the conversation log (`FrameLog`), with hidden ranges and the redo stack.
+- `checkpoint_seq` and `compaction_summary`: where the latest compaction cut the log.
+- `active_turn`: the running turn, if any, with its phase.
+- `suspended`: the snapshot of a turn waiting for a person or the permission judge.
+- `pending_steers` and `pending_notices`: input that arrived while a turn ran.
+- `tree_budget`: the spend shared by the turn and its subagents.
+
+A running turn is always in exactly one `TurnPhase`:
+
+| Phase | Waiting for |
+| --- | --- |
+| `Preparing` | Nothing: the kernel decides whether to compact or call the model. |
+| `Compacting` | A summary of older history. |
+| `CallingModel` | The model stream. Tracks whether output has started. |
+| `BackoffWait` | A retry timer after a transient model error. |
+| `PersistingToolCalls` | The store to acknowledge that the calls are recorded. |
+| `ReviewingToolCalls` | `before_tool` hooks to review the batch. |
+| `ExecutingTools` | Tool results. |
+| `PersistingSuspension` | The store to record a suspension. |
+| `CheckingPortGate` | A verifier gate on the draft output. |
+| `CommittingTurn` | The store to commit the outcome. |
+
+Events that don't match the current phase, such as a `ModelCompleted` for an older `request_id`, are ignored. This is how late results from a cancelled stream or tool are discarded without races.
+
+## The turn loop
+
+```text
+  MailboxPop
+      |
+      v
+  Preparing --(over threshold)--> Compacting --+
+      |                                         |
+      v                                         |
+  CallingModel <--------------------------------+
+      |       \--(transient error)--> BackoffWait --> CallingModel
+      |
+      +--(text only)--> CheckingPortGate? --> CommittingTurn --> TurnCommitted
+      |
+      +--(tool calls)--> PersistingToolCalls
+                              |  ToolCallsPersisted
+                              v
+                        ReviewingToolCalls (before_tool hooks)
+                              |  ToolCallsReviewed
+                              v
+                     decide() per call: run / deny / ask / judge
+                        |                         |
+                        v                         v
+                  ExecutingTools          PersistingSuspension
+                        |  ToolCallFinished       |  SuspensionPersisted
+                        v                         v
+                    Preparing             SuspendAndEvict (turn waits)
+                  (next step)                     |  HostResume / JudgeVerdictReady
+                                                  v
+                                            ExecutingTools
+```
+
+A step is one pass from `CallingModel` back to `Preparing`. The turn ends when the model answers without calling a tool, when it fails, or when it is cancelled.
+
+## Events
+
+`KernelEvent` (`borril-kernel/src/events.rs`) groups into a few families:
+
+| Family | Events |
+| --- | --- |
+| Input | `MailboxPop`, `SteeringArrived`, `NoticeArrived`, `SteersRecovered`, `HostResume`, `CancelRequested` |
+| Store acknowledgements | `ToolCallsPersisted`, `SuspensionPersisted`, `TurnCommitted`, `FenceLost` |
+| Model | `ModelOutputStarted`, `ModelPartialText`, `ModelCompleted`, `ModelFailed`, `ModelCallUnaffordable`, `BackoffElapsed` |
+| Tools | `ToolCallsReviewed`, `ToolCallFinished`, `TimeBudgetElapsed`, `PortGateResult` |
+| Judge | `JudgeVerdictReady`, `JudgeRecovery` |
+| Compaction | `CompactionCompleted`, `CompactionFailed`, `BackgroundCompactionFinished`, `IdleCompactionDue`, `CompactRequested` |
+| Lifecycle | `IdleTimerFired` |
+| Head moves | `UndoRequested`, `RedoRequested`, `EditRequested` |
+
+## Effects
+
+`Effect` is everything the kernel can ask for:
+
+| Family | Effects |
+| --- | --- |
+| Fenced writes | `PersistFrameAppend`, `PersistToolCalls`, `PersistSuspension`, `ClearSuspension`, `CommitTurn`, `PersistCheckpoint`, `PersistHeadMove`, `ArmIdleCompaction` |
+| Model | `CallModel`, `CancelModelStream`, `ScheduleBackoff`, `CompactContext`, `CancelBackgroundCompaction`, `JudgeToolCall` |
+| Tools | `ReviewToolCalls`, `ExecuteToolBatch`, `CancelToolBatch`, `RunPortGate` |
+| Output | `EmitHostEvent`, `SendBusMessage`, `HeadMoveRefused` |
+| Lifecycle | `SuspendAndEvict`, `EvictToHibernation`, `AbortOnFenceLost` |
+
+Every write effect carries `fence`. The store rejects a write whose fence is not the current one, and the runtime turns that rejection into `FenceLost`.
+
+## Rules the kernel owns
+
+### Persist before execute
+
+When the model returns tool calls, the kernel moves to `PersistingToolCalls` and emits `PersistToolCalls` with the assistant entry that holds them. It emits `ExecuteToolBatch` only after `ToolCallsPersisted` comes back. A crash between the two leaves a stored call that never ran, never a call that ran without a record.
+
+### Validation before execution
+
+After the calls are persisted, each one is checked before anything runs. Arguments that failed to parse, such as a stream cut off mid-call, settle as an error result that tells the model to fix them. A truncated call never runs. Calls to unknown tools settle as errors. The guardrails (`borril-kernel/src/guardrails.rs`) refuse a call that repeats an identical failing call or cycles through the same calls.
+
+### Permission decisions
+
+For each surviving call the kernel calls `decide` (`borril-kernel/src/permissions.rs`), which returns `Run`, `RunApproved`, `Deny`, `PlanRefused`, `Ask`, `AskSecret` or `Judge`. `Ask` and `AskSecret` suspend the turn for a person. `Judge` stores the call as a judge wait and emits `JudgeToolCall`. The decision order is described in [Permissions and safety](/docs/internals/permissions-and-safety).
+
+### Model errors and retries
+
+`ModelFailed` carries a classified `ModelError`. The kernel retries rate limits, overload and network errors up to `max_model_retries` (default 3) with exponential backoff (first waits of 2 s, 4 s and 1 s respectively, doubling each time, capped at 120 s), honouring a provider's `retry-after` when given. When retries run out, or the model refuses or is content-filtered, it fails over to the fallback model if the agent has one. A context overflow triggers one compaction and a retry. Authentication and invalid-request errors fail the turn.
+
+### Steering
+
+A steer arriving before the model has produced output restarts the model call with the steer included. Once output has started, or during tools or compaction, the steer joins the next model call. The kernel refuses a steer and tells the client while a suspension is being recorded, a verifier gate runs, the answer is being committed or a forced final answer streams. The person can send it as a new message instead. While the turn waits on a person's approval, the steer is refused too, or cancels the waiting turn if the approval asked for that. While the turn waits on the judge, the steer is held until the verdict.
+
+### Ending with an answer
+
+When a turn reaches its last allowed model call, through its step limit or its spend cap, the model keeps its tools but is told to answer now. Any tool call it makes anyway gets an error result, and the turn ends with the text it wrote. Removing the tools instead would change the start of the request and lose the prompt cache. Spend accounting lives in `borril-kernel/src/budget.rs`: the runtime reserves each call's worst case before sending it, and tells the kernel with `ModelCallUnaffordable` when a call does not fit.
+
+### Undo as a head move
+
+Undo, redo and edit never delete entries. `borril-kernel/src/rewind.rs` appends a rewind marker that hides a range. Projection, compaction and token estimates read only visible entries. See [Persistence](/docs/internals/persistence#undo-moves-a-head).
+
+### Projection
+
+`project_request` (`borril-kernel/src/frame.rs`) turns the log into the request sent to the model, in three layers: a static prefix per template version, an epoch snapshot frozen at the first turn and replaced only at compaction, and an append-only tail. Untrusted tool output is wrapped in an `untrusted_data` mark at projection time, so the bytes are identical on every request.
+
+## Invariants
+
+The kernel's tests in `borril-kernel/tests/it/` pin the rules that recovery and safety depend on. `kernel_invariants.rs` covers, among others:
+
+| Invariant | What it checks |
+| --- | --- |
+| 1 | Tool calls are persisted before any `ExecuteToolBatch`, and `FenceLost` evicts the instance with `AbortOnFenceLost` and no further effects. |
+| 2 | A tool call with truncated arguments is quarantined and never executed. |
+| 3 | A steer before output restarts the call; after output it joins the next call. |
+| 4 | A hard stop keeps partial text and pairs every unfinished tool call with a result. |
+| 6 | A suspension in the middle of a batch evicts and, on resume, runs only the suspended call. |
+| 7 | Guardrails detect cycles and replays. |
+| 8 | A verifier gate retries with rollback and then fails cleanly. |
+| 9 | An unreviewed call never writes the core profile. |
+| 10 | The last allowed step is a final answer that keeps its tools and refuses calls. |
+| 12 | Projection is typed and append-only. |
+| 13 | A compaction cut never separates a tool call from its result. |
+| 14 | A turn fails over to the fallback model once retries are exhausted, or when the reply is filtered with no tool calls. Authentication and invalid-request errors fail the turn instead. |
+
+`fuzz_invariants.rs` drives `step` with random event sequences from a seeded generator and checks, after every step, that each projected request stays well formed for the provider wire formats. Other files cover permission modes (`permission_modes.rs`) and undo and redo (`undo_redo.rs`).
+
+## Limits of the design
+
+- The kernel decides that a verdict, a summary or a price is needed, but cannot produce one. The permission judge, compaction summaries and spend reservations run in the runtime and report back as events.
+- Purity covers decisions, not their execution. A tool that ran is a side effect the kernel can record but not undo.
+- The kernel trusts the store's acknowledgements. Its guarantees hold only if the store honours fencing and atomic commits, which the [conformance suite](/docs/internals/persistence#one-suite-defines-the-contract) checks.

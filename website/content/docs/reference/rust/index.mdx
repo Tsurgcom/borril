@@ -1,0 +1,159 @@
+---
+title: Rust crates
+description: Which Borril crates to depend on, what their cargo features turn on, and what the runtime prelude imports.
+---
+
+Borril ships as a set of Rust crates. A Rust host embeds the runtime directly in its own process, with no daemon. These reference pages cover every item an embedder uses. For the full list of items in each crate, see the API documentation on docs.rs.
+
+## The crates
+
+| Crate | What it holds | Depend on it when |
+| --- | --- | --- |
+| [`borril-runtime`](https://docs.rs/borril-runtime) | `BorrilRuntime`, `RuntimeBuilder`, `AgentDef`, sessions, tools, plugins, hooks, the SQLite and Postgres stores | Always. This is the crate you embed. |
+| [`borril-providers`](https://docs.rs/borril-providers) | The `ModelProvider` trait, the Anthropic, OpenAI Responses and OpenAI-compatible adapters, `ModelCatalog`, pricing, `ScriptedProvider` | You configure a provider in code, write your own, or test with `ScriptedProvider`. |
+| [`borril-kernel`](https://docs.rs/borril-kernel) | The pure turn state machine and its types: `InstanceId`, `TurnOutcome`, `PermissionMode`, `TimeSettings`, `Limit` | You name kernel types the prelude doesn't re-export, such as `StopReason` or `BudgetPolicy`. |
+| [`borril-plugins`](https://docs.rs/borril-plugins) | Built-in plugins: `coding`, `sandbox`, `python`, `web`, and the WebAssembly plugin loader | You give agents file, shell, Python or web tools. |
+| [`borril-plugin-guest`](https://docs.rs/borril-plugin-guest) | Helpers to write a plugin in Rust and compile it to WebAssembly | You write a WebAssembly plugin. Build it for `wasm32-unknown-unknown`, not for your host. |
+| [`borril-eval`](https://docs.rs/borril-eval) | Deterministic replay, `RecordingProvider`, expectations, grading and suite reports | You test agents in CI. |
+| [`borrild`](https://docs.rs/borrild) | The daemon that Python and other languages talk to | You run the daemon. See [borrild](/docs/reference/borrild). |
+
+The dependency direction is `borril-kernel` → `borril-providers` → `borril-runtime` → `borril-plugins` and `borril-eval`. Use the same version of every Borril crate.
+
+```sh
+cargo add borril-runtime borril-providers
+cargo add tokio --features full
+cargo add serde --features derive
+cargo add serde_json schemars
+```
+
+The runtime runs on Tokio. Typed tools derive `serde::Deserialize` and `schemars::JsonSchema` for their arguments, so a host that writes tools also depends on `serde` and `schemars` (version 1).
+
+<Callout type="info">
+Borril follows Cargo's rules for `0.x` versions: a change in the minor version, such as `0.3` to `0.4`, may break the API. Depend on `"0.3"` to get compatible fixes only. See [Versions and stability](/docs/versioning).
+</Callout>
+
+## Cargo features
+
+| Crate | Feature | Default | Turns on |
+| --- | --- | --- | --- |
+| `borril-runtime` | `postgres` | off | `PostgresStore`, `PostgresOptions` and `PostgresOwnerLock`, a store kept in PostgreSQL, with TLS through rustls. |
+| `borril-runtime` | `otel` | off | Export of OpenTelemetry spans to an OTLP HTTP endpoint (`TelemetryConfig::otlp_endpoint`). Without it, telemetry can only be written to a JSON Lines file. |
+| `borril-runtime` | `conformance` | off | The `store::conformance` module, a test suite every `BorrilStore` backend must pass. Use it when you write your own store. |
+| `borril-plugins` | `wasm` | on | `WasmPlugin` and the wasmi interpreter that runs WebAssembly plugins. |
+| `borrild` | `postgres` | off | `--db postgres://…` in the daemon. Turns on `borril-runtime/postgres`. The daemon always builds the runtime with `otel`. |
+
+```toml title="Cargo.toml"
+[dependencies]
+borril-runtime = { version = "0.3", features = ["postgres"] }
+borril-plugins = { version = "0.3", default-features = false }
+```
+
+## The prelude
+
+`use borril_runtime::prelude::*;` imports what most hosts need in one line:
+
+| Group | Items |
+| --- | --- |
+| Runtime | `BorrilRuntime`, `RuntimeBuilder`, `RuntimeConfig`, `RuntimeError` |
+| Agents | `AgentDef`, `DEFAULT_PORT_ID` |
+| Sessions and turns | `Session`, `TurnInput`, `TurnResult`, `TurnStream`, `AgentEvent`, `GapChannel`, `MessageSource`, `ToolProgress` |
+| Tools | `tool_fn`, `FnTool`, `Tool`, `ToolCx`, `ToolError`, `ToolOutput`, `ToolEffect`, `Permission`, `ProgressSink`, `NoticeSink`, `OutputHygiene` |
+| Plugins and hooks | `Plugin`, `PluginRegistrar`, `HookHandler` |
+| Questions and confirmations | `ASK_USER_TOOL`, `ASK_USER_KIND`, `Dialog`, `DialogAnswer`, `DialogOption`, `DialogQuestion`, `Confirmation`, `ConfirmationRequired` |
+| Stores | `SqliteStore`, `SqliteOptions`, `SqliteSynchronous`, `RetentionPolicy`, `GcStats` |
+| Kernel types | `InstanceId`, `TurnOutcome`, `TokenUsage`, `ToolDetail`, `TrustLevel`, `CancelScope`, `PendingInteraction`, `ResumeDecision`, `PermissionMode`, `PermissionRule`, `RuleAction`, `RuleScope`, `RuleSubject`, `TimeSettings`, `ProactiveSettings`, `ActiveHours` |
+| Providers | `ModelProvider`, `ModelCatalog`, `ModelInfo`, `ProviderInfo`, `RemoteCatalogFormat`, `RemoteCatalogSource`, `build_provider`, `build_provider_from_env` |
+| Re-exports | `async_trait`, `futures::StreamExt`, `schemars::JsonSchema`, `serde_json::Value`, `serde_json::json` |
+
+Everything else is exported from the crate root, such as `borril_runtime::BasePrompt`, `borril_runtime::Limit` or `borril_runtime::BorrilStore`. `PostgresStore` is exported from the root when the `postgres` feature is on.
+
+## A complete host
+
+This program registers a support agent with two tools, streams a turn, and approves a refund that the agent asked to make. It keeps its sessions in a SQLite file, so a restart continues every conversation.
+
+```rust title="src/main.rs"
+use borril_runtime::prelude::*;
+use serde::Deserialize;
+
+/// Look up an order by its number.
+#[derive(Deserialize, JsonSchema)]
+struct OrderArgs {
+    /// Order number, such as "A-1001".
+    order_id: String,
+}
+
+/// Refund an order in full.
+#[derive(Deserialize, JsonSchema)]
+struct RefundArgs {
+    /// Order number to refund.
+    order_id: String,
+}
+
+async fn lookup_order(args: OrderArgs, _cx: ToolCx) -> Result<Value, ToolError> {
+    Ok(json!({ "order_id": args.order_id, "status": "delayed", "total_usd": 42.0 }))
+}
+
+async fn refund_order(args: RefundArgs, _cx: ToolCx) -> Result<String, ToolError> {
+    Ok(format!("Refunded {}", args.order_id))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
+        .sqlite_file("support.db")
+        .agent(
+            AgentDef::new("support")
+                .model("anthropic/claude-sonnet-5-5")
+                .instructions("You help customers of a small online shop with their orders.")
+                .with_tool(tool_fn("lookup_order", lookup_order))
+                .with_tool(
+                    tool_fn("refund_order", refund_order)
+                        .mutating()
+                        .permission(Permission::Ask),
+                ),
+        )
+        .build()
+        .await?;
+
+    let session = runtime.session("support", "user-42");
+    let mut stream = session
+        .send("Where is my order A-1001? Refund it if it's late.")
+        .await?;
+    let mut waiting = None;
+    while let Some(event) = stream.next().await {
+        match event {
+            AgentEvent::MessageDelta { delta, .. } => print!("{delta}"),
+            AgentEvent::ToolCallStarted { tool_name, args, .. } => println!("[{tool_name} {args}]"),
+            AgentEvent::Suspended { interaction, .. } => waiting = Some(interaction),
+            _ => {}
+        }
+    }
+
+    if let Some(interaction) = waiting {
+        println!("{}", interaction.prompt);
+        let result = session
+            .approve(interaction.interaction_id)
+            .await?
+            .collect_result()
+            .await?;
+        println!("{}", result.text);
+    }
+
+    runtime.shutdown().await;
+    Ok(())
+}
+```
+
+`providers_from_catalog` registers every built-in provider whose API key is set, so this needs `ANTHROPIC_API_KEY`. To run it without a key, replace that line with `.provider(Arc::new(ScriptedProvider::new("anthropic", ...)))`, as shown in [Providers](/docs/reference/rust/providers#scriptedprovider).
+
+## Pages in this section
+
+<Cards>
+  <Card title="Runtime" href="/docs/reference/rust/runtime">`BorrilRuntime`, `RuntimeBuilder`, sessions, turns and events.</Card>
+  <Card title="Agents" href="/docs/reference/rust/agents">`AgentDef` and every builder method.</Card>
+  <Card title="Tools" href="/docs/reference/rust/tools">`tool_fn`, the `Tool` trait, hooks and plugins.</Card>
+  <Card title="Stores" href="/docs/reference/rust/stores">SQLite, Postgres, retention and schema upgrades.</Card>
+  <Card title="Providers" href="/docs/reference/rust/providers">`ModelProvider`, the adapters, the catalog and `ScriptedProvider`.</Card>
+  <Card title="Plugins and evaluation" href="/docs/reference/rust/plugins">`borril-plugins`, `borril-plugin-guest` and `borril-eval`.</Card>
+</Cards>

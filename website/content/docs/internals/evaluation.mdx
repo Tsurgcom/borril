@@ -1,0 +1,106 @@
+---
+title: Evaluation
+description: How Borril gates behaviour with deterministic replay, grades recorded runs with borril-eval, and measures fleet capacity with the scale sweep.
+---
+
+Borril's behaviour is tested without live models. Scripted provider streams replay the same responses every time, `borril-eval` grades what the runtime did with them, and a regression suite built from those pieces gates every change. A separate example measures what a fleet of agents costs in memory, CPU and disk writes.
+
+## The model
+
+Live models are slow, costly and nondeterministic. A gate built on them either flakes or gets ignored. Because every turn decision lives in the pure [kernel](/docs/internals/kernel), the only nondeterministic input to a turn is the provider stream. Replace that with a script and a run becomes reproducible: the same events go in, the same effects come out, and a regression fails the same way every time.
+
+```text
+   scripted turns  --->  RecordingProvider  --->  BorrilRuntime (real actor,
+   (ProviderEvents)        |   records every        real store, real tools)
+                           |   request it sees            |
+                           v                              v
+                   wire + prefix checks             AgentEvents, history
+                           \                              /
+                            +-----------> RunRecord <----+
+                                             |
+                                             v
+                               grade_record(EvalExpects) --> CaseReport
+```
+
+Live models are used for comparison runs, never as a gate.
+
+## Scripted providers
+
+`ScriptedProvider` (`borril-providers`) returns a fixed sequence of `ProviderEvent`s per call. It is what doctests and the Python SDK's `ProviderSpec.scripted` use.
+
+`RecordingProvider` (`borril-eval/src/runner.rs`) adds what a gate needs. It serves scripted turns, which may be fixed event lists or functions of the request, and separate scripts for the permission judge. It records every request, judge request, session configuration and stream reset. On each request it also validates the wire shape and checks that the request extends an earlier one, collecting any violations so a test can fail on them.
+
+`RecordingTool` records each call a tool receives, so a test can assert on the arguments the runtime actually passed.
+
+## Grading
+
+A run produces a `RunRecord`: the outcome, the final response, the tool calls, compactions, whether the fallback model was used, any suspension and stream resets, and the history. `grade_record` (`borril-eval/src/grader.rs`) checks it against an `EvalExpects` (`borril-eval/src/case.rs`), which can assert:
+
+- the [outcome](/docs/concepts/turns#outcomes) kind and failure code;
+- text the response must or must not contain;
+- tools used or not used, the number of tool calls, and argument contents;
+- a minimum number of compactions;
+- whether the fallback model was used;
+- the kind of a suspension;
+- whether a stream reset happened;
+- that a recalled memory appears in history.
+
+The result is a `CaseReport` listing each check and why it failed. An `EvalCaseSpec` gives a case an ID, description and tags and can be read from JSON. `JudgeGrader` adds an optional rubric graded by a model, for comparison runs only.
+
+## The prefix checks
+
+`borril-eval/src/wire.rs` holds the checks that keep prompt caching correct:
+
+- `validate_wire_request` checks one projected request is well formed for the providers.
+- `validate_prefix_stability` checks a sequence of requests each extend the one before, except across a compaction.
+- `render_for_prefix_check` renders a request through every provider adapter, with cache markers removed, and `validate_wire_prefix` checks that each adapter's body repeats an earlier body byte for byte with only new messages appended. Across a compaction, the tool definitions must stay identical.
+- `validate_prefix_after_rewind` checks the first request after an undo, redo or edit: the kept messages must be an unchanged leading part of the last request, and the request must extend one sent earlier, so the provider can serve it from the cache written at that boundary.
+
+A change that rewrote earlier context, even a timestamp in the system prompt, fails these checks before it costs anyone a cache miss.
+
+## The regression suite
+
+`borril-eval/tests/regression_suite.rs` runs numbered cases through the real runtime with recording providers. Positive cases check that a behaviour happens. Negative cases check that a failure is handled. They include:
+
+- basic completion, no phantom tools, single and batched tool calls in order;
+- artifact spill and `read_artifact`, deferred tool search, lazy skill loading, vault recall;
+- subagents with a clean context and with a warm fork;
+- approval suspend and approve, suspend and reject;
+- verifier gates that retry and that give up;
+- refusals that never commit as completed, and failover to the fallback model on a filtered reply and after exhausted retries;
+- an unreviewed profile write refused, and a mutating tool asking, after the agent read a page;
+- truncated tool calls quarantined, and guardrails halting failure spirals and replay cycles;
+- threshold compaction advancing the checkpoint, and overflow compaction recovering;
+- hooks, provider overrides, and the compaction hooks;
+- automatic recall in history;
+- a poison message dead-lettered after repeated crashes;
+- an aborted turn projected correctly.
+
+The suite also checks the prefix validators themselves, by feeding them mutated requests and asserting they fail. `assert_fails_on_empty_run` guards against a grader that passes a run that did nothing.
+
+The kernel's own invariant and fuzz tests sit below this suite (see [Kernel](/docs/internals/kernel#invariants)), and the store's conformance suite beside it (see [Persistence](/docs/internals/persistence#one-suite-defines-the-contract)).
+
+## The scale sweep
+
+`borril-eval/examples/scale_sweep.rs` measures what Borril costs at fleet scale, using `ScriptedProvider` so no model is called. It reads memory, CPU time and bytes written from `/proc`, so it runs on Linux.
+
+```sh
+cargo run --release -p borril-eval --example scale_sweep -- smoke ./scale-scratch
+cargo run --release -p borril-eval --example scale_sweep -- full ./scale-scratch writes,idle
+```
+
+The first argument is `smoke` or `full`, the second a scratch directory that the sweep deletes when it finishes, and the optional third a comma-separated list of tiers:
+
+| Tier | Measures |
+| --- | --- |
+| `writes` | Bytes written to disk per turn. |
+| `idle` | Writes, memory and CPU of a fleet of hibernated agents over an idle window, in a separate probe process. |
+| `daemon` | Turns driven through `borrild` over stdio, compared with the embedded runtime. |
+| `active` | Many agents running turns at once. |
+| `long` | One long conversation, as its history and compactions grow. |
+
+It prints a JSON report. A watchdog aborts the sweep before the process exceeds its memory limit or the machine runs low on memory or disk. Set `BORRILD` to the path of a `borrild` binary for the daemon tier.
+
+The write budget it measures is also enforced in the test suites: `borril-runtime/tests/it/disk_writes.rs` for SQLite and `borril-runtime/tests/postgres_writes.rs` for Postgres check the per-turn write budget and that an idle fleet writes nothing.
+
+For testing your own agents the same way, see [Testing](/docs/guides/testing).

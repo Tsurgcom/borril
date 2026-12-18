@@ -1,0 +1,235 @@
+---
+title: Schedules and proactive wakes
+description: Tell an agent the time, send it messages later, let it set its own reminders, and let it speak up when something needs the user.
+---
+
+An agent that only answers when spoken to can't remind anyone of anything. Borril gives each session a clock and a durable list of schedules. The host or the agent itself can schedule a message for later. A proactive wake lets the agent check a standing instruction and start a turn only when something needs saying. Every turn that nobody asked for reaches your app through one callback, which decides how the user hears about it.
+
+<Tabs items={['Python', 'Rust']}>
+<Tab value="Python">
+
+```python title="assistant.py"
+import asyncio
+from datetime import timedelta
+
+from borril import Agent, Proactive, Reply, TimeSettings
+
+agent = Agent(
+    name="assistant",
+    model="anthropic/claude-sonnet-5-5",
+    instructions="You are the user's personal assistant. Be brief.",
+    time=TimeSettings(
+        scheduling=True,
+        timezone="Europe/Berlin",
+        proactive=Proactive(
+            every=timedelta(hours=2),
+            instructions="Act if one of the user's tasks is due within two hours.",
+            active_hours=("08:00", "21:00"),
+        ),
+    ),
+    db="assistant.db",
+)
+
+
+@agent.on_reply
+async def deliver(reply: Reply) -> None:
+    if reply.text:
+        print(f"[{reply.source} for {reply.key}] {reply.text}")
+
+
+async def main() -> None:
+    async with agent:
+        session = agent.session("user-42")
+        await session.print("Remind me to call Sam at five.")
+        await session.schedule("Ask how the dentist appointment went.", delay=timedelta(hours=3))
+        await asyncio.Event().wait()
+
+
+asyncio.run(main())
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust title="src/main.rs"
+use borril_kernel::HostEvent;
+use borril_runtime::is_scheduled_turn;
+use borril_runtime::prelude::*;
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
+        .sqlite_file("assistant.db")
+        .agent(
+            AgentDef::new("assistant")
+                .model("anthropic/claude-sonnet-5-5")
+                .instructions("You are the user's personal assistant. Be brief.")
+                .time(TimeSettings {
+                    scheduling: true,
+                    timezone: Some("Europe/Berlin".into()),
+                    proactive: Some(
+                        ProactiveSettings::new(
+                            Duration::from_secs(2 * 3600),
+                            "Act if one of the user's tasks is due within two hours.",
+                        )
+                        .active_hours(ActiveHours::parse("08:00", "21:00")?),
+                    ),
+                    ..TimeSettings::default()
+                }),
+        )
+        .build()
+        .await?;
+
+    let mut cursor = runtime.proactive_boot_cursor().await?;
+    let session = runtime.session("assistant", "user-42");
+    session.run("Remind me to call Sam at five.").await?;
+    session
+        .schedule_once(Duration::from_secs(3 * 3600), "Ask how the dentist appointment went.")
+        .await?;
+
+    loop {
+        for entry in runtime.proactive_events_after(Some("assistant"), cursor, 100).await? {
+            cursor = entry.cursor;
+            let record = entry.record;
+            if let HostEvent::TurnFinished { turn_id, outcome: TurnOutcome::Completed { output, .. } } =
+                record.event
+            {
+                let source = if is_scheduled_turn(&turn_id) { "schedule" } else { "proactive" };
+                println!("[{source} for {}] {output}", record.instance_id);
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+```
+
+</Tab>
+</Tabs>
+
+Use a database file. Schedules are stored with the session, so with the default in-memory database they disappear when the process exits.
+
+## Tell the agent the time
+
+Models can't tell what day it is or how long ago the user last wrote. Borril stamps every message that starts a turn, whether it came from the user, the host or a schedule, with the local date, weekday, time, UTC offset and time zone, and the time since the previous message:
+
+```text
+[2026-12-14 Mon 09:05 +01:00 Europe/Berlin · 3h 12m since last message]
+```
+
+The stamp is written once, when the message is stored, and stays in the history as text. The current time never goes into the system prompt, which would change the cached prompt prefix on every turn. Stamps are on by default; `TimeSettings(timestamps=False)` turns them off, and the agent then gets only the date and time zone when a session starts.
+
+`TimeSettings.timezone` is the zone for new sessions, and `None` means UTC. Users live in different zones, so set each session's zone from your user's profile:
+
+```python
+session = agent.session("user-42", timezone="America/New_York")
+await session.set_timezone("Asia/Tokyo")
+```
+
+The `timezone=` argument is sent before the session's next message. `set_timezone` changes it at once, returns the canonical name and raises `BorrilRpcError` for an unknown zone. Stamps already in the history keep the zone they were written with. In Rust, call `session.set_timezone("Asia/Tokyo")`.
+
+`TimeSettings(turn_budget=timedelta(minutes=10))` limits the wall-clock time of one turn. Each tool result then notes the time used and left, and a turn that runs out answers with what it has. Time spent suspended, waiting for a person, doesn't count.
+
+## Schedule a message from your app
+
+`Session.schedule` sends a message to the session later, once or repeatedly:
+
+```python
+from datetime import datetime, timedelta
+
+await session.schedule("Send the weekly summary.", every=timedelta(days=7))
+await session.schedule("Check whether order A-1042 arrived.", delay=timedelta(days=2))
+await session.schedule("Wish the user a happy new year.", at=datetime(2027, 1, 1, 9, 0))
+```
+
+Give `at` or `delay` for the first firing, and `every` to repeat. With only `every`, the first firing comes after one interval. A naive `datetime` is read as local time of the host process. The interval must be at least one second.
+
+When a schedule fires, its message arrives in the session like any other, wakes it from hibernation if needed, and starts an ordinary turn with the same persistence and recovery. Each firing is recorded before it is sent, so a restart never fires it twice.
+
+- A one-off schedule whose turn fails fires again up to three times, after one, two and four minutes.
+- A repeating schedule that comes due while its previous turn is still queued, running or waiting for an approval skips that firing instead of piling up copies.
+- Firings missed while the daemon was down are not replayed one by one. A schedule that came due during the downtime fires once soon after the restart, and a repeating schedule then continues on its original interval boundaries.
+
+List and cancel schedules with `session.schedules()` and `session.cancel_schedule(schedule.id)`. Each `Schedule` has its `kind` (`"once"` or `"every"`), `next_fire_at`, `interval`, `message`, `fire_count` and `created_by`. In Rust, `Session::schedule_once`, `schedule_every`, `schedules` and `cancel_schedule` do the same; `schedule_once` takes a `Duration` or a `ScheduleAt::EpochMs` time.
+
+## Let the agent schedule its own follow-ups
+
+`TimeSettings(scheduling=True)` gives the model three tools: `schedule_wakeup`, `list_schedules` and `cancel_schedule`. "Remind me at five to call Sam" becomes a wake-up with a message the agent writes to its future self, and when it fires the agent sends the reminder.
+
+The agent can only see and cancel its own session's schedules. A wake-up must be at least 60 seconds away, and the agent can hold at most 32 active wake-ups in each session. Rust hosts change both with `RuntimeBuilder::agent_schedule_limits`.
+
+Scheduling and cancelling a wake-up change something, so they follow the [permission mode](/docs/concepts/permissions): in the default `auto` mode the judge model checks the call against what the user asked for, and in `ask` mode a person approves it. Wake-ups the agent set are listed by `session.schedules()` with `created_by == "agent"`, and you can cancel them from your app.
+
+## Wake the agent proactively
+
+A proactive wake checks a standing instruction, such as "tell the user when a flight they booked is delayed". Each check first asks the model, in a side request that isn't stored, whether anything needs doing now. Only a clear decision to act starts a real turn. A decision not to act leaves no trace in the conversation.
+
+```python
+Proactive(
+    instructions="Tell the user when a flight they booked is delayed or its gate changes.",
+    every=timedelta(hours=1),
+    active_hours=("07:00", "22:00"),
+    max_per_day=4,
+)
+```
+
+| Field | Meaning |
+| --- | --- |
+| `instructions` | What the agent checks for on each wake. |
+| `every` | How often to check, at least one hour. `None` checks only when your app asks. |
+| `active_hours` | Local start and end, `("HH:MM", "HH:MM")`, in the session's time zone. An end before the start wraps past midnight. `None` allows any time. |
+| `max_per_day` | Most wakes that may start a turn per local day. Defaults to 4. |
+
+Proactive messages interrupt people, so the defaults favour fewer of them: off unless you enable them, at most hourly, and quiet outside the active hours. A wake is skipped while a turn runs or the session waits for an approval.
+
+### Check when something happens
+
+An event your app observes is a better trigger than a timer, because the model learns what changed. Pass it to `check_proactive`:
+
+```python
+result = await session.check_proactive("Flight LH 454 is delayed by 40 minutes.")
+```
+
+The model sees the event, at most 4,000 characters, next to the standing instructions, and a turn the check starts gets it too. `result["outcome"]` is `"acted"`, `"declined"`, `"skipped"` (with a `reason` such as `"outside_active_hours"`, `"daily_limit"`, `"busy"` or `"suspended"`) or `"failed"`. `force=True` ignores active hours and the daily cap, but still skips a busy or suspended session. With `every=None`, these calls are the only checks.
+
+### Follow proactive activity
+
+`on_reply` covers proactive turns. For finer detail, `on_proactive` receives a `ProactiveEvent` when a proactive turn starts (`"turn_started"`), stops on a suspension (`"turn_suspended"`) or finishes (`"turn_finished"`), and when a check fails (`"check_failed"`):
+
+```python
+from borril import ProactiveEvent
+
+@agent.on_proactive
+async def log_wake(event: ProactiveEvent) -> None:
+    if event.kind == "check_failed":
+        print(f"proactive check for {event.key} failed: {event.error}")
+```
+
+In Rust, `runtime.subscribe_proactive()` gives a live feed of the same events, including each check's outcome.
+
+## Deliver replies nobody asked for
+
+A scheduled or proactive turn has nobody waiting for its answer, and Borril never contacts users itself. `on_reply` hands your app every such reply, and your app decides whether it becomes a push notification, an email or a message in the chat:
+
+```python
+@agent.on_reply
+async def deliver(reply: Reply) -> None:
+    if reply.outcome == "completed" and reply.text:
+        await push_to_user(reply.key, reply.text)
+    elif reply.outcome == "suspended":
+        await ask_user_to_approve(reply.key, reply.interaction)
+```
+
+`push_to_user` and `ask_user_to_approve` stand for your own code. Each `Reply` has its `source` (`"schedule"` or `"proactive"`), the session `key`, the `outcome` (`"completed"`, `"failed"`, `"gate_failed"` or `"suspended"`), and `text`, `error` or `interaction` to match. Turns your app started with `run`, `stream` or `print` never reach it.
+
+Replies are read from the daemon's store, so none is lost while your app is busy, reconnecting or restarting during a turn, and a reconnect delivers each one once. Delivery starts with what happened since the daemon started. The callback may be a plain function or a coroutine function and runs as its own task, so keep plain functions quick.
+
+In Rust, read the same records with `runtime.proactive_events_after(template_id, cursor, limit)`, starting from `proactive_boot_cursor()`, and keep the last `cursor` you handled. `is_scheduled_turn` and `is_proactive_turn` tell the sources apart by turn ID.
+
+## Next steps
+
+- [Approvals](/docs/guides/approvals): answer a scheduled turn that suspended.
+- [Serve an agent from a web app](/docs/guides/web-apps): run one host and one session per user.
+- [Production](/docs/guides/production): daily spend caps also count scheduled and proactive turns.
+- [`TimeSettings` reference](/docs/reference/python/time-and-dialogs).

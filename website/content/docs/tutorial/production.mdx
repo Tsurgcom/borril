@@ -1,0 +1,462 @@
+---
+title: Prepare for production
+description: Run the support agent under the production profile, cap what each turn and each customer can spend, and share one daemon between processes.
+---
+
+The assistant works. Before real customers use it, decide what one runaway turn or one very chatty customer may cost, and make sure the agent refuses to start in a setup that would lose data. On this page you switch the agent to Borril's production profile, set spend limits, handle a customer who reaches their daily cap, and run `borrild` as its own service.
+
+## Switch to the production profile
+
+Borril has two profiles. `development`, the default, is lenient so you can experiment. `production` sets tighter default limits and checks the setup when the daemon starts and when the agent registers. Add `Profile` to the `from borril import (...)` list in `support.py` and pass the profile to the agent's private daemon:
+
+```python title="support.py"
+agent = Agent(
+    name="support",
+    model=MODEL,
+    instructions=(...),
+    tools=[list_orders, lookup_order, refund_order, schedule_follow_up],
+    db=os.environ.get("SUPPORT_DB", "support.db"),
+    profile=Profile.PRODUCTION,
+    daemon_args=["--no-sandbox"],
+    max_turn_spend_usd=0.50,
+)
+```
+
+In production, Borril refuses a setup that would lose data or money, with a message naming the setting to change. The daemon refuses to start when:
+
+- the database is in memory, because conversations, approvals and schedules would vanish on restart;
+- the sandbox for command-running tools would live in a temporary directory.
+
+Registering the agent fails, so `async with agent` raises `BorrilRpcError`, when:
+
+- the model's provider has no credentials, or the catalog doesn't know the model;
+- the model has no price while a spend cap is set, because the cap could never fire.
+
+This agent runs no commands, so `daemon_args=["--no-sandbox"]` turns the sandbox off. `db` now comes from `SUPPORT_DB`, so the deployment chooses where the file lives. [The production profile](/docs/guides/production) lists every check.
+
+## Set spend limits
+
+The production profile caps cost by default. Each limit is unset, unlimited, or a value, and an agent that leaves a limit unset gets the profile's default:
+
+| Limit | development | production |
+| --- | --- | --- |
+| Steps per turn | unlimited | 50 |
+| Spend per turn, including subagents | $15 | $3 |
+| Spend per customer per day, rolling 24 hours | none | $5 |
+
+A support reply should cost cents, so `max_turn_spend_usd=0.50` caps each turn well below the default. When a turn reaches its cap, Borril tells the model to wrap up and gives it a small allowance to finish, so the turn usually ends with an answer instead of an error. `UNLIMITED` lifts a limit explicitly. See [Run Borril in production](/docs/guides/production) for the other limits and how they combine.
+
+The daily cap counts everything a customer's session key spends: their own turns, follow-ups and proactive turns. The key is the customer's ID, so the cap is per customer. Give a customer a different cap, for example a paid tier, with:
+
+```python
+await agent.set_daily_spend_cap("cust-ada", 20.0)
+```
+
+## Handle a customer at their daily cap
+
+When a customer is at their cap, Borril refuses new turns with `BorrilDailyLimitError` until enough of the last 24 hours' spend leaves the window. A turn that is already running finishes. In `app.py`, the error surfaces while the response streams, so add `BorrilDailyLimitError` to the `from borril import (...)` list, catch it in `events` and tell the customer:
+
+```python title="app.py"
+async def events(stream):
+    try:
+        async for event in stream:
+            if isinstance(event, TextDelta):
+                yield sse({"type": "text", "text": event.text})
+            ...
+    except BorrilDailyLimitError:
+        yield sse(
+            {
+                "type": "limit",
+                "text": "You've reached today's limit. Please try again tomorrow.",
+            }
+        )
+```
+
+To tell the customer exactly when they can continue, read the error's `resets_in` attribute: the seconds until a new turn can start. `agent.daily_spend(key)` returns what a customer spent and the cap that applies.
+
+## Run borrild as a service
+
+The agent's private daemon starts and stops with the web process. To manage the daemon on its own, under a process supervisor, with its own logs and its own environment, run `borrild` yourself and connect the app to its socket:
+
+```sh
+borrild --socket /run/fern-support/borril.sock --db /var/lib/fern-support/support.db \
+  --profile production --no-sandbox
+```
+
+`borrild` reads provider keys from its own environment, so export `ANTHROPIC_API_KEY` for it. The daemon also takes the profile's limits as flags, such as `--daily-spend-per-user-usd 2`.
+
+In `support.py`, replace `db`, `profile` and `daemon_args` with the socket. Those three configure a daemon the agent starts, and `Agent` raises `ValueError` if you pass `profile` or `daemon_args` together with `socket`:
+
+```python title="support.py"
+agent = Agent(
+    name="support",
+    model=MODEL,
+    instructions=(...),
+    tools=[list_orders, lookup_order, refund_order, schedule_follow_up],
+    socket=os.environ["BORRIL_SOCKET"],
+    max_turn_spend_usd=0.50,
+)
+```
+
+Export `BORRIL_SOCKET=/run/fern-support/borril.sock` before you start the web app. The web app now connects to the daemon when it starts and registers the agent and its tools. Tools still run in the web process: the daemon calls back into it for each tool call. Conversations, approvals and schedules live in the daemon's database. [Deploy borrild](/docs/guides/deployment) has a systemd unit, a Docker image and a Compose file.
+
+<Callout type="warn">
+The daemon stores customers' conversations and tool results. Back up the database, and erase a customer's data on request with `agent.delete_user(key)`. See [Upgrades and backups](/docs/guides/upgrades-and-backups) and [Data and privacy](/docs/guides/data-and-privacy).
+</Callout>
+
+## What happened
+
+The tools and the conversation logic didn't change. The production profile made Borril check the setup when the daemon starts and when the agent registers, and the spend limits gave every turn and every customer a budget. Running `borrild` as a service separated the stored state from the web process: the web app registers the agent and runs its tools, and the daemon keeps conversations, approvals and schedules. [How Borril works](/docs/concepts/how-borril-works) shows how the two fit together.
+
+## The complete files
+
+These files run the agent with its private daemon, ready to deploy.
+
+<Accordions>
+<Accordion title="support.py">
+
+```python title="support.py"
+import argparse
+import asyncio
+import os
+import re
+from datetime import timedelta
+
+from borril import (
+    Agent,
+    Permission,
+    Profile,
+    ResumeDecision,
+    Session,
+    Suspended,
+    TextDelta,
+    ToolArgumentError,
+    ToolCall,
+    ToolContext,
+    tool,
+)
+
+MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+
+CUSTOMERS = {
+    "cust-ada": {"name": "Ada", "customer_since": 2024},
+    "cust-grace": {"name": "Grace", "customer_since": 2026},
+}
+
+ORDERS = {
+    "FF-1001": {
+        "customer": "cust-ada",
+        "items": ["Monstera deliciosa, 30 cm", "Terracotta pot, 20 cm"],
+        "total_eur": 54.00,
+        "status": "delivered",
+        "delivered_on": "2026-12-03",
+    },
+    "FF-1002": {
+        "customer": "cust-ada",
+        "items": ["Fiddle-leaf fig, 90 cm"],
+        "total_eur": 89.00,
+        "status": "delayed",
+        "carrier_note": "Held at the Dublin depot after a missed delivery.",
+        "expected_on": "2026-12-22",
+    },
+    "FF-1003": {
+        "customer": "cust-grace",
+        "items": ["Snake plant, 40 cm", "Glazed pot, 15 cm"],
+        "total_eur": 42.50,
+        "status": "shipped",
+        "expected_on": "2026-12-19",
+    },
+}
+
+ORDER_NUMBER = re.compile(r"FF-\d{4}")
+
+
+@tool
+def list_orders(ctx: ToolContext) -> list[dict]:
+    """List the customer's orders, newest first, with their status."""
+    return [
+        {"order_id": order_id, "items": order["items"], "status": order["status"]}
+        for order_id, order in sorted(ORDERS.items(), reverse=True)
+        if order["customer"] == ctx.session_key
+    ]
+
+
+@tool
+def lookup_order(ctx: ToolContext, order_id: str) -> dict:
+    """Look up one of the customer's orders: its items, total, status and dates.
+
+    Args:
+        order_id: The order number from the confirmation email, such as "FF-1002".
+    """
+    order_id = order_id.strip().upper()
+    if not ORDER_NUMBER.fullmatch(order_id):
+        raise ToolArgumentError(
+            f"{order_id!r} is not an order number. Order numbers look like FF-1002."
+        )
+    order = ORDERS.get(order_id)
+    if order is None or order["customer"] != ctx.session_key:
+        raise ToolArgumentError(
+            f"This customer has no order {order_id}. Ask them to check the number."
+        )
+    return {"order_id": order_id, **order}
+
+
+@tool(permission=Permission.ASK)
+def refund_order(ctx: ToolContext, order_id: str, reason: str) -> dict:
+    """Refund one of the customer's orders in full. A member of staff approves
+    every refund before it runs.
+
+    Args:
+        order_id: The order number, such as "FF-1001".
+        reason: Why the customer wants the refund, in one sentence.
+    """
+    order = ORDERS.get(order_id)
+    if order is None or order["customer"] != ctx.session_key:
+        raise ToolArgumentError(f"This customer has no order {order_id}.")
+    order["status"] = "refunded"
+    return {"order_id": order_id, "refunded_eur": order["total_eur"]}
+
+
+@tool(permission=Permission.ALLOW)
+async def schedule_follow_up(ctx: ToolContext, order_id: str, hours: float) -> dict:
+    """Check a delayed order again later and tell the customer what changed.
+
+    Args:
+        order_id: The delayed order, such as "FF-1002".
+        hours: How many hours from now to check, at most 72.
+    """
+    if not 0 < hours <= 72:
+        raise ToolArgumentError("hours must be more than 0 and at most 72.")
+    session = agent.session(ctx.session_key)
+    schedule = await session.schedule(
+        f"Follow-up: check order {order_id} again and tell the customer "
+        "in one or two sentences what changed since you last looked.",
+        delay=timedelta(hours=hours),
+    )
+    return {"order_id": order_id, "check_at": schedule.next_fire_at.isoformat()}
+
+
+agent = Agent(
+    name="support",
+    model=MODEL,
+    instructions=(
+        "You are the customer support assistant for Fern & Field, a small online "
+        "shop that sells houseplants and pots. Answer in two or three friendly "
+        "sentences. We ship within the EU and the UK, orders leave our "
+        "greenhouse in two working days, and returns are free within 30 days. "
+        "Look orders up with your tools before you say anything about them, "
+        "and never guess a status or a date. Offer a refund when an order "
+        "arrived damaged or is more than a week late. When an order is delayed, "
+        "offer to check on it again and use schedule_follow_up if they agree."
+    ),
+    tools=[list_orders, lookup_order, refund_order, schedule_follow_up],
+    db=os.environ.get("SUPPORT_DB", "support.db"),
+    profile=Profile.PRODUCTION,
+    daemon_args=["--no-sandbox"],
+    max_turn_spend_usd=0.50,
+)
+
+
+async def show(stream) -> Suspended | None:
+    async for event in stream:
+        if isinstance(event, ToolCall):
+            print(f"[{event.name} {event.args}]")
+        elif isinstance(event, TextDelta):
+            print(event.text, end="", flush=True)
+        elif isinstance(event, Suspended):
+            print()
+            return event
+    print()
+    return None
+
+
+async def review(session: Session, pending: Suspended) -> None:
+    while pending is not None:
+        args = pending.payload["args"]
+        question = f"staff> Refund {args['order_id']} ({args['reason']})? [y/N] "
+        try:
+            answer = await asyncio.to_thread(input, question)
+        except EOFError:
+            return
+        if answer.strip().lower() == "y":
+            decision = ResumeDecision.approve()
+        else:
+            decision = ResumeDecision.reject("A member of staff declined the refund.")
+        pending = await show(session.resume_stream(pending.interaction_id, decision))
+
+
+async def reply(session: Session, message: str) -> None:
+    customer = CUSTOMERS[session.key]
+    pending = await show(session.stream(message, host_truth={"customer": customer}))
+    await review(session, pending)
+
+
+async def waiting_approval(session: Session) -> Suspended | None:
+    state = await session.inspect()
+    waiting = state["instance"].get("suspended_interaction") if state["found"] else None
+    if waiting is None:
+        return None
+    return Suspended(
+        interaction_id=waiting["interaction_id"],
+        kind=waiting["kind"],
+        payload=waiting["payload"],
+    )
+
+
+async def chat(customer_id: str) -> None:
+    async with agent:
+        session = agent.session(customer_id)
+        await review(session, await waiting_approval(session))
+        while True:
+            try:
+                message = await asyncio.to_thread(input, "> ")
+            except EOFError:
+                break
+            if message.strip():
+                await reply(session, message)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Chat with Fern & Field support.")
+    parser.add_argument("--customer", choices=sorted(CUSTOMERS), default="cust-ada")
+    args = parser.parse_args()
+    asyncio.run(chat(args.customer))
+```
+
+</Accordion>
+<Accordion title="app.py">
+
+```python title="app.py"
+import json
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from borril import (
+    BorrilDailyLimitError,
+    BorrilRpcError,
+    Reply,
+    ResumeDecision,
+    Suspended,
+    TextDelta,
+    ToolCall,
+    TurnCompleted,
+)
+
+from support import CUSTOMERS, agent, waiting_approval
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with agent:
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+INBOX: dict[str, list[str]] = {customer_id: [] for customer_id in CUSTOMERS}
+
+
+@agent.on_reply
+def deliver(reply: Reply) -> None:
+    if reply.outcome == "completed" and reply.text:
+        INBOX[reply.key].append(reply.text)
+
+
+class Message(BaseModel):
+    text: str
+
+
+class Decision(BaseModel):
+    approve: bool
+
+
+def customer_session(customer_id: str):
+    if customer_id not in CUSTOMERS:
+        raise HTTPException(status_code=404, detail="unknown customer")
+    return agent.session(customer_id)
+
+
+def sse(data: dict) -> str:
+    return f"data: {json.dumps(data)}\n\n"
+
+
+async def events(stream):
+    try:
+        async for event in stream:
+            if isinstance(event, TextDelta):
+                yield sse({"type": "text", "text": event.text})
+            elif isinstance(event, ToolCall):
+                yield sse({"type": "tool", "name": event.name})
+            elif isinstance(event, Suspended):
+                yield sse({"type": "waiting_for_staff"})
+            elif isinstance(event, TurnCompleted):
+                yield sse({"type": "done"})
+    except BorrilDailyLimitError:
+        yield sse(
+            {
+                "type": "limit",
+                "text": "You've reached today's limit. Please try again tomorrow.",
+            }
+        )
+
+
+@app.post("/customers/{customer_id}/messages")
+async def send_message(customer_id: str, message: Message) -> StreamingResponse:
+    session = customer_session(customer_id)
+    stream = session.stream(
+        message.text, host_truth={"customer": CUSTOMERS[customer_id]}
+    )
+    return StreamingResponse(events(stream), media_type="text/event-stream")
+
+
+@app.get("/approvals")
+async def list_approvals() -> list[dict]:
+    pending = []
+    for customer_id in CUSTOMERS:
+        waiting = await waiting_approval(agent.session(customer_id))
+        if waiting is not None:
+            pending.append(
+                {
+                    "customer_id": customer_id,
+                    "interaction_id": waiting.interaction_id,
+                    "refund": waiting.payload["args"],
+                }
+            )
+    return pending
+
+
+@app.post("/customers/{customer_id}/approvals/{interaction_id}")
+async def decide(customer_id: str, interaction_id: str, decision: Decision) -> dict:
+    session = customer_session(customer_id)
+    if decision.approve:
+        choice = ResumeDecision.approve()
+    else:
+        choice = ResumeDecision.reject("A member of staff declined the refund.")
+    try:
+        reply = await session.resume(interaction_id, choice)
+    except BorrilRpcError as err:
+        raise HTTPException(status_code=409, detail=err.message)
+    INBOX[customer_id].append(reply.text)
+    return {"reply": reply.text}
+
+
+@app.get("/customers/{customer_id}/inbox")
+async def read_inbox(customer_id: str) -> list[str]:
+    customer_session(customer_id)
+    messages, INBOX[customer_id] = INBOX[customer_id], []
+    return messages
+```
+
+</Accordion>
+</Accordions>
+
+## Next steps
+
+You have used most of what a Borril host does. To go deeper:
+
+- [Durability](/docs/concepts/durability): what survives a crash and why tool calls never repeat silently.
+- [Test agents without a model](/docs/guides/testing): run this tutorial's code offline with `ProviderSpec.scripted`.
+- [Write a good agent](/docs/guides/writing-agents): instructions, tool design and output schemas.
+- [Python reference](/docs/reference/python): every class and method used here.

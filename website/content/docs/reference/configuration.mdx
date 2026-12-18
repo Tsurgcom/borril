@@ -1,0 +1,233 @@
+---
+title: Configuration file
+description: Every key of the Borril config file, with its type, range and built-in default in each profile.
+---
+
+This page lists every key of the config file. The file sets the profile (`development` or `production`), the [model catalog](/docs/reference/model-catalog), each profile's limits and permission rules, MCP servers, the daemon's settings and the coding agent's settings. `borrild`, `borril` and `borril doctor` read it from the path in `BORRIL_CONFIG`, or from `borrild --config FILE`. For how the production profile uses these settings, see [Production](/docs/guides/production).
+
+The file is TOML. A file whose name ends in `.json` is read as JSON with the same keys. Every key is optional. An unknown key, a wrong type or an out-of-range value stops startup with a message that names the key, so a typo never silently removes a cap.
+
+```toml title="borril.toml"
+profile = "production"
+
+[production.limits]
+max_turn_spend_usd = 2
+daily_spend_per_user_usd = 10
+
+[production.permissions]
+rules = ["bash(git status*)", "read(~/.ssh/**)=deny"]
+
+[daemon]
+db = "/var/lib/borril/borril.db"
+sandbox_root = "/var/lib/borril/sandbox"
+```
+
+## Precedence
+
+Limits are layered, lowest first:
+
+1. The built-in table of the active profile, listed under [Limits](#limits).
+2. The config file's `[development.limits]` or `[production.limits]`.
+3. `borrild` flags, such as `--max-steps-per-turn 80`, or the matching `RuntimeBuilder` setting.
+4. The agent's own setting: `Agent(max_steps_per_turn=...)` in Python or `AgentDef::max_steps` in Rust. An agent's own setting always wins.
+
+The profile comes from `borrild --profile`, then `BORRIL_PROFILE`, then the file's `profile` key, then `development`.
+
+For each `[daemon]` key, a `borrild` flag of the same meaning wins. `borril doctor` prints every effective limit and where it came from.
+
+Relative paths in the file (`models_file`, `models_files`, and the `[daemon]` keys `socket`, `sandbox_root`, `db_password_file`, `coding_root` and `models`) are resolved against the directory that holds the config file. `[daemon] db` is used as written.
+
+## Top-level keys
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `profile` | `"development"` or `"production"` | `"development"` | The profile, when neither `--profile` nor `BORRIL_PROFILE` sets one. |
+| `models_files` | list of paths | — | Catalog files layered over the built-in catalog, in order. |
+| `models_file` | path | — | One catalog file, added to `models_files`. |
+| `catalog` | table | — | Providers and models layered over those files, in the [catalog format](/docs/reference/model-catalog). |
+| `development` | table | — | `limits`, `permissions` and `mcp` of the development profile. |
+| `production` | table | — | `limits`, `permissions` and `mcp` of the production profile. |
+| `mcp` | table | — | MCP servers for both profiles. |
+| `daemon` | table | — | Settings of `borrild`. |
+| `agent` | table | — | Settings of the `borril agent` coding agent. |
+
+A profile table accepts only `limits`, `permissions` and `mcp`.
+
+## Catalog
+
+`[catalog]` takes the same keys as a [catalog file](/docs/reference/model-catalog#file-format): `version`, `model_defaults` and `providers`. It is checked strictly: any key the catalog format doesn't define is an error.
+
+```toml
+[catalog.providers.local]
+name = "Local server"
+api = "openai_chat"
+base_url = "http://localhost:8080/v1"
+
+[catalog.providers.local.models.qwen-coder]
+context_window = 32768
+max_output_tokens = 4096
+pricing = { input = 0.10, output = 0.40 }
+```
+
+The catalog is built in this order: the built-in catalog, then `BORRIL_MODELS`, then `models_file` and `models_files`, then `[catalog]`, then `borrild --models` files, then `[daemon] models` files.
+
+## Limits
+
+`[development.limits]` and `[production.limits]` take these keys. Counts take a whole number, dollar amounts a number of dollars such as `2.5`, and the keys marked so take the string `"unlimited"`. The same keys are `borrild` flags with dashes, such as `--max-turn-spend-usd`.
+
+| Key | Type | Range | `"unlimited"` | Development | Production |
+| --- | --- | --- | --- | --- | --- |
+| `max_steps_per_turn` | count | 1 to 4294967294 | yes | `"unlimited"` | `50` |
+| `max_turn_spend_usd` | dollars | 0 or more | yes | `15` | `3` |
+| `daily_spend_per_user_usd` | dollars | 0 or more | yes | `"unlimited"` | `5` |
+| `max_subagent_depth` | count | 0 to 8 | yes | `3` | `3` |
+| `max_concurrent_subagents` | count | 1 to 4294967295 | no | `8` | `3` |
+| `max_turn_model_calls` | count | 1 to 4294967294 | yes | 2 × steps per turn, at least 4 | `100` |
+| `wrap_up_warning_at` | fraction | 0 to 1 | no | `0.8` | `0.8` |
+| `wrap_up_allowance_usd` | dollars | 0 or more | no | `10` | `2.5` |
+| `wrap_up_steps` | count | 0 to 1000 | no | `3` | `3` |
+| `wrap_up_notice_amounts` | `true` or `false` | | no | `false` | `false` |
+| `switch_confirm_context_tokens` | count | 0 to 4294967295 | yes | `100000` | `100000` |
+
+What each limit does:
+
+- **`max_steps_per_turn`**: model calls in one turn. The last allowed call must answer.
+- **`max_turn_spend_usd`**: spend of one turn, counting its subagents, the judge and compaction.
+- **`daily_spend_per_user_usd`**: spend of one user (one session key) across all agents, over a rolling 24 hours.
+- **`max_subagent_depth`**: how deep subagents may nest.
+- **`max_concurrent_subagents`**: subagents running at once under one root session.
+- **`max_turn_model_calls`**: model calls across a turn's whole subagent tree. In development it is left unset and derived as twice `max_steps_per_turn`, and at least 4.
+- **`wrap_up_warning_at`**: the share of the step and spend limits at which every agent in the turn is told to start finishing.
+- **`wrap_up_allowance_usd`**: extra spend the root agent may use to wrap up once `max_turn_spend_usd` is reached. `0` stops the turn strictly at the limit. No call ever passes `max_turn_spend_usd + wrap_up_allowance_usd`.
+- **`wrap_up_steps`**: extra model calls to wrap up once `max_steps_per_turn` is reached. The last one answers without tools.
+- **`wrap_up_notice_amounts`**: `true` tells the model the limit, the spend so far and what remains. `false` keeps dollar amounts out of the notices.
+- **`switch_confirm_context_tokens`**: switching a conversation to another model asks a person first when its context holds at least this many tokens, because the new model reads the whole context uncached. `"unlimited"` never asks and `0` asks before every switch.
+
+An agent can override `max_steps_per_turn`, `max_turn_spend_usd`, `max_turn_model_calls`, `max_subagent_depth` and the four `wrap_up_*` limits. `daily_spend_per_user_usd`, `max_concurrent_subagents` and `switch_confirm_context_tokens` apply to the whole runtime. See [Production](/docs/guides/production) for how the production profile uses them.
+
+## Permission rules
+
+`[development.permissions]` and `[production.permissions]` take one key, `rules`, a list of strings. The rules are tried after a conversation's own rules.
+
+```toml
+[development.permissions]
+rules = [
+  "bash(git status*)",
+  "bash(cargo test*)",
+  "edit(src/**)",
+  "read(~/.ssh/**)=deny",
+  "mcp__github__*=ask",
+]
+```
+
+A rule is `TOOL` or `TOOL(PATTERN)`, optionally followed by `=allow` (the default), `=ask` or `=deny`. A deny rule wins wherever it is. Otherwise the first rule that matches a call decides it.
+
+`PATTERN` matches the argument the tool declares:
+
+- A path: `*` stays within one directory, `**` crosses directories, paths are relative to the tool's root, and `~` is the home directory.
+- A shell command's words: each part of `a && b`, `a | b` or `a; b` must match.
+- Any other value, matched as text.
+
+Both profiles have no rules by default. See [Permissions](/docs/concepts/permissions).
+
+## MCP servers
+
+`[mcp.NAME]` connects an MCP server for both profiles. `[development.mcp.NAME]` and `[production.mcp.NAME]` add servers to one profile, and replace a shared server of the same name. The server's tools are named `mcp__NAME__TOOL`, and agents enable them as the plugin `mcp-NAME`.
+
+```toml
+[mcp.github]
+url = "https://api.githubcopilot.com/mcp/"
+headers = { Authorization = "Bearer ${GITHUB_TOKEN}" }
+tools = { search_issues = "read", create_issue = "ask" }
+
+[mcp.files]
+command = "mcp-files"
+args = ["--root", "/srv/data"]
+env = { LOG_LEVEL = "warn" }
+tools = { read_file = "read" }
+trusted = true
+required = false
+```
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `command` | string | — | The program of a stdio server. |
+| `args` | list of strings | `[]` | Arguments of a stdio server. |
+| `env` | table of strings | `{}` | The environment of a stdio server. It gets nothing else from the daemon's environment. |
+| `cwd` | string | — | Working directory of a stdio server. |
+| `url` | string | — | The endpoint of an HTTP server. |
+| `headers` | table of strings | `{}` | Headers on every request to an HTTP server. |
+| `tools` | table | `{}` | The server's tools agents get: `"read"` for one that only reads and runs without approval, `"ask"` for one that changes something and asks. |
+| `trusted` | boolean | `false` | Whether the server's output is trusted. Untrusted output taints the conversation. |
+| `required` | boolean | `true` | Whether startup stops when the server can't be reached. With `false`, the daemon logs a warning and the plugin has no tools. |
+| `timeout_secs` | positive whole number | — | Seconds one request may take. |
+
+A server has exactly one of `command` and `url`. `headers` applies only to a `url` server, and `args`, `env` and `cwd` only to a `command` server. `${VAR}` in `args`, `env`, `url` and `headers` is read from the daemon's environment at startup, and a variable that is not set stops startup.
+
+## `[daemon]`
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `db` | string | `BORRIL_DB`, then `borril.db` in development | The database: a SQLite path, `sqlite://PATH`, `:memory:` or `postgres://URL`. Production refuses `:memory:` and needs one of them. Flag: `--db`. |
+| `db_password_file` | path | — | File holding the Postgres password, added to the URL so it stays out of the process list. Flag: `--db-password-file`. |
+| `socket` | path | — | Unix socket to listen on. Flag: `--socket`. |
+| `allowed_uids` | list of whole numbers | `[]` | UIDs allowed to connect to the socket besides the daemon's own. Empty allows only the daemon's own UID. Flag: `--allow-uid`. |
+| `sandbox_root` | path | — | Directory of sandbox workspaces. Production needs it, or `sandbox = false`. Flag: `--sandbox-root`. |
+| `sandbox` | boolean | `true` | `false` turns the built-in bubblewrap sandbox off, as where `bwrap` can't create namespaces under Docker's default seccomp profile. Flag: `--no-sandbox`. |
+| `coding_root` | path | — | Project directory of the built-in `coding` plugin. Its tools read, write and run commands there on the host. Without it, no `coding` plugin is offered. Must be a directory. Flag: `--coding-root`. |
+| `coding_sandbox` | boolean | `false` | `true` runs the `coding` plugin's `bash` in bubblewrap with the project writable. Flag: `--coding-sandbox`. |
+| `models` | list of paths | — | More catalog files. They are added after the `--models` files. Flag: `--models`. |
+| `log_format` | `"text"` or `"json"` | `json` in production, `text` in development | Log line format. Flag: `--log-format`. |
+| `log_level` | string | `RUST_LOG`, then `warn,borrild=info,borril_plugins::wasm=info` | Log filter, such as `"warn,borrild=info"`. Flag: `--log-level`. |
+| `confirm_allow_all` | boolean | `false` | `true` lets production register an agent whose permission mode is `allow_all`. Flag: `--confirm-allow-all`. |
+
+`allowed_uids` from the file applies only when no `--allow-uid` flag is given. `confirm_allow_all = true` and `--confirm-allow-all` each turn it on.
+
+## `[agent]`
+
+`[agent]` configures `borril agent`, the coding agent. Flags of `borril agent` override it. See [Coding agent](/docs/cli/coding-agent).
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `model` | string | `$BORRIL_MODEL`, else `anthropic/claude-sonnet-5-5` | The model as `provider/model`. |
+| `effort` | string | the model's default | Reasoning effort: `none`, `low`, `medium`, `high`, `max` or `adaptive`. |
+| `mode` | string | `"ask"` | How much runs without asking: `ask`, `accept-edits`, `auto`, `allow-all` or `plan`. |
+| `secret_paths` | list of strings | see below | Files whose contents are secret. Setting it replaces the default list. |
+| `secret_reads` | string | `"mask"` | What reading a secret file does: `mask` shows `.env` files with each credential masked as `***` and refuses other secret files, `deny` refuses, `ask` asks a person first. |
+| `sandbox` | boolean | `true` | Whether `bash` runs in bubblewrap with only the project and `writable_paths` writable. |
+| `sandbox_network` | boolean | `true` | Whether sandboxed commands may use the network. |
+| `writable_paths` | list of strings | `[]` | More paths sandboxed commands may write, such as a build cache. |
+| `hooks` | list of tables | `[]` | Your own hooks, which run without asking. |
+
+The default `secret_paths` are `**/.env*`, `**/*.pem`, `**/*.key`, `~/.ssh/**`, `~/.aws/**`, `~/.gnupg/**`, `~/.netrc`, `~/.docker/config.json` and `~/.config/gh/hosts.yml`.
+
+Each `[[agent.hooks]]` table takes:
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `event` | string | required | `before_tool` (after the call is stored, before it runs; exit status 2 refuses the call), `after_tool` (before the model sees the result; output is added to it) or `after_turn` (after the turn ends; only observes). |
+| `matcher` | string | every tool | Tool names to run for, with `*` wildcards and `\|` between alternatives. Not allowed on `after_turn`. |
+| `command` | string | required | The shell command to run. |
+| `timeout` | positive whole number | `60` | Seconds the command may take. |
+
+```toml
+[[agent.hooks]]
+event = "after_tool"
+matcher = "edit|write"
+command = "cargo fmt"
+```
+
+## JSON form
+
+A file named `*.json` holds the same keys as JSON objects:
+
+```json title="borril.json"
+{
+  "profile": "production",
+  "production": {
+    "limits": { "max_turn_spend_usd": 2, "daily_spend_per_user_usd": "unlimited" },
+    "permissions": { "rules": ["bash(git status*)"] }
+  },
+  "daemon": { "db": "/var/lib/borril/borril.db", "sandbox_root": "/var/lib/borril/sandbox" }
+}
+```

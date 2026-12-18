@@ -1,0 +1,163 @@
+---
+title: Events
+description: The events a session emits while it works, which of them are stored and replay, and how to follow a session from another process.
+---
+
+While a turn runs, its session emits events: text as the model writes it, each tool call and result, usage per model call, and the outcome at the end. Some events are live only, gone a moment later. Others are stored and replay after a reconnect. Knowing which is which tells you how to build an interface that stays correct when a client drops or the process restarts.
+
+## Stream a turn
+
+<Tabs items={['Python', 'Rust']}>
+<Tab value="Python">
+
+```python
+from borril import TextDelta, ToolCall, ToolResult, TurnCompleted, TurnFailed, Suspended
+
+async for event in session.stream("Where is order A-1001?"):
+    match event:
+        case TextDelta(text=text):
+            print(text, end="", flush=True)
+        case ToolCall(name=name, args=args):
+            print(f"\n[calling {name} {args}]")
+        case ToolResult(name=name, is_error=is_error):
+            print(f"[{name} finished, error={is_error}]")
+        case TurnCompleted(cost=cost):
+            print(f"\n${cost.total_usd:.4f}")
+        case Suspended(kind=kind):
+            print(f"\nwaiting for a person: {kind}")
+        case TurnFailed(code=code, detail=detail):
+            print(f"\nfailed: {code}: {detail}")
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+let mut stream = session.send("Where is order A-1001?").await?;
+while let Some(event) = stream.next().await {
+    match event {
+        AgentEvent::MessageDelta { delta, .. } => print!("{delta}"),
+        AgentEvent::ToolCallStarted { tool_name, args, .. } => println!("\n[calling {tool_name} {args}]"),
+        AgentEvent::ToolCallFinished { tool_name, is_error, .. } => {
+            println!("[{tool_name} finished, error={is_error}]")
+        }
+        AgentEvent::Suspended { interaction, .. } => println!("\nwaiting for a person: {}", interaction.kind),
+        AgentEvent::TurnFinished { outcome, .. } => println!("\n{outcome:?}"),
+        _ => {}
+    }
+}
+```
+
+</Tab>
+</Tabs>
+
+A turn's stream ends after its outcome: a finished turn or a suspension. [Stream a turn](/docs/guides/streaming) shows how to render these events in a terminal and a web page, and the [Python events reference](/docs/reference/python/events) lists every class.
+
+## The events
+
+| What happens | Rust `AgentEvent` | Python class | Stored |
+| --- | --- | --- | --- |
+| A turn starts, with the message that started it | `TurnStarted`, `UserMessage` | `RawEvent` (`turn.started`); the message arrives only through `watch` | no |
+| The model writes text | `MessageStart`, `MessageDelta`, `MessageEnd` | `TextDelta` | no |
+| The model writes reasoning | `ReasoningDelta` | `ReasoningDelta` | no |
+| The model writes a tool call's arguments | `ToolCallArgsDelta` | `ToolArgsDelta` | no |
+| A tool call starts and finishes | `ToolCallStarted`, `ToolCallFinished` | `ToolCall`, `ToolResult` | no |
+| A tool reports progress | `ToolCallProgress` | `ToolProgress` | no |
+| The judge decides on a tool call | `ToolJudged` | `ToolJudged` | no |
+| A model call finishes, with its tokens and cost | `Usage` | `CallUsage` | no |
+| A provider call is retried | `Retrying` | `Retrying` | no |
+| History is compacted | `CompactionStarted`, `Compaction`, `CompactionFailed` | `Compaction` | no |
+| The turn waits for a person | `Suspended` | `Suspended` | yes |
+| Someone answers the question | `InteractionAnswered` | `RawEvent` | no |
+| The turn ends | `TurnFinished` | `TurnCompleted`, `TurnFailed` | yes |
+| Turns are undone or redone | `TurnsUndone`, `TurnsRedone` | `RawEvent` | yes |
+| Events were dropped | `Gap` | `Gap` | no |
+
+Text, reasoning and tool argument deltas are display data. The runtime never acts on them: a tool call runs only with the complete arguments on `ToolCallStarted`. A tool result can carry `details`, such as a diff or a command's exit code, that interfaces show and the model never sees.
+
+## Live events and stored events
+
+Only what decides the state of the conversation is stored: turn endings, suspensions, undo and redo, and failed proactive checks. They have a sequence number in the session's event log and replay after a reconnect.
+
+Everything else is live. Storing every text chunk and progress tick would multiply the writes per step for data that is stale a moment later. A client that reconnects mid-turn doesn't get the missed deltas back. It reads the session's state, then waits for the turn's stored outcome, which carries the turn's total usage and cost.
+
+Under back-pressure, a slow subscriber can miss events. Over the daemon, only text and argument deltas and tool progress can be dropped; usage, retries, compaction events and outcomes always arrive. An in-process Rust subscriber that falls behind can miss any event. Either way the subscriber receives a `Gap` with the number of events it missed, and the stored outcome is still there to read with `events_since`.
+
+### Discard text after a retry
+
+If a provider call fails partway and is retried, or a draft is rejected and rewritten, the text streamed so far is no longer the answer. A `Retrying` event, or a stream reset (`StreamReset` in Rust, a `RawEvent` of type `stream.reset` in Python), tells you to clear the text you have shown for the current message. Each delta carries a `stream_gen`, and a reset names the generation that replaces the earlier ones. The final text is always in the outcome: `TurnCompleted.text` in Python, `MessageEnd` and the `Completed` output in Rust.
+
+## Replay stored events
+
+Every stored event has an `event_seq`. Keep the last one you handled and ask for what came after it.
+
+```python
+page = await agent.client.events_since(session.instance_id, after_seq=last_seq)
+for record in page["events"]:
+    print(record["event_seq"], record["event"])
+```
+
+The records hold the runtime's event as stored, keyed by its variant name, such as `{"TurnFinished": {"outcome": {"Completed": ...}}}`. A suspension is stored as `TurnSuspended`. `latest_seq` in the reply tells you where the log ends. Use this to catch up after a restart, or to find out how a turn ended while nobody was listening.
+
+## Follow a session from anywhere
+
+A turn's stream covers only that turn. To follow everything that happens to a session, whoever started it, subscribe to the session. You get turns sent by any client, scheduled and proactive turns, idle compaction, undo and redo, answers to approvals and permission mode changes.
+
+<Tabs items={['Python', 'Rust']}>
+<Tab value="Python">
+
+```python
+async for event in agent.client.watch("support:user-42"):
+    print(event["type"])
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+let mut events = session.events();
+while let Some(event) = events.recv().await {
+    println!("{event:?}");
+}
+```
+
+</Tab>
+</Tabs>
+
+`watch` yields the runtime's events as dictionaries whose `type` is the snake_case variant name, such as `"message_delta"` or `"turn_finished"`. A subscription doesn't replay earlier events and doesn't keep the session loaded: an idle session still hibernates, and its events reach you again when it next loads.
+
+### Watch from another process
+
+Another process can follow an app's sessions while the app runs. It attaches to the owner of the database through a private socket next to it, and the owner checks that the other process runs as the same OS user.
+
+```python title="watch_support.py"
+import asyncio
+from borril import attach
+
+
+async def main():
+    async with attach("support.db", read_only=True, label="support-dashboard") as client:
+        async for event in client.watch("support:user-42"):
+            print(event["type"])
+
+
+asyncio.run(main())
+```
+
+`read_only=True` attaches as an observer, which only reads. Without it the process attaches as a client, which can also act on sessions. Postgres databases have no attach socket. [Agents and sessions](/docs/concepts/agents-and-sessions#one-owner-many-processes) explains the roles.
+
+## Python event shapes
+
+The Python SDK gives you events in three shapes, depending on where they come from:
+
+| Source | Shape |
+| --- | --- |
+| `Session.stream`, `Agent.stream`, `resume_stream` | Typed classes such as `TextDelta` and `TurnCompleted`. Events without a class arrive as `RawEvent`. |
+| `BorrilClient.watch` | Dictionaries with a snake_case `type`, as the runtime emits them. |
+| `BorrilClient.events_since` | Stored records with `event_seq`, `instance_id`, `turn_id`, `created_at_ms` and `event`, keyed by variant name. |
+
+## Next steps
+
+- [Stream a turn](/docs/guides/streaming): render events in a terminal and a web page.
+- [Python events reference](/docs/reference/python/events): every event class.
+- [Protocol](/docs/reference/protocol): each event on the wire.

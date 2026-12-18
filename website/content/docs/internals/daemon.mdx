@@ -1,0 +1,116 @@
+---
+title: Daemon
+description: How borrild frames JSON-RPC, assigns roles to connections, forwards tool calls to the host and lets other terminals attach to a running agent.
+---
+
+`borrild` is the runtime as a separate process. Python and any other language drive Borril through it, and the `borril` CLI links the same server in-process. This page covers the wire framing, connection roles, how a tool call travels to the host and back, and how attach sockets are secured. For the daemon's options, see [borrild](/docs/reference/borrild). For every method and message, see the [protocol reference](/docs/reference/protocol).
+
+## The model
+
+```text
+   host process (Python app)                 borrild
+   +----------------------+   stdio or    +-----------------------------+
+   | Agent, tools, hooks  |<------------->| server.rs  (connections,    |
+   +----------------------+  Unix socket  |             roles, methods) |
+                                          | bridge.rs  (host callbacks) |
+   other terminals                        |      |                      |
+   +----------------------+  attach       |      v                      |
+   | borril attach / repl |<------------->| BorrilRuntime --> store     |
+   +----------------------+  socket       +-----------------------------+
+                             (client or
+                              observer)
+```
+
+The runtime is written once, in Rust. Rewriting it per language would multiply bugs, so other languages get one protocol and a thin client with no runtime logic. Stdio and owner-only Unix sockets need no ports and no passwords. The host is the only peer that defines agents, and attached clients share its OS user, which socket permissions and the peer's UID prove.
+
+## Framing
+
+Each message is a JSON-RPC 2.0 object preceded by its length (`borrild/src/wire.rs`):
+
+```text
+  +----------------+---------------------------------------+
+  | length: u32 BE | JSON body (length bytes, UTF-8)       |
+  +----------------+---------------------------------------+
+```
+
+- A frame is at most 16 MiB (`MAX_FRAME_BYTES`). A longer length is rejected before any memory is allocated for the body.
+- A zero length is an error.
+- Once the first byte of a header arrives, the rest of the frame must arrive within 30 seconds (`DEFAULT_FRAME_BODY_TIMEOUT`), so a stalled peer cannot hold a half-read frame forever.
+
+A length prefix is simpler and safer to parse than delimiters: no escaping, no scanning for a terminator, and the reader knows the size before it reads.
+
+## The handshake
+
+The first request on a connection is `host.hello`. The peer names a protocol version, optionally a range, and a role. The daemon negotiates the highest version both sides support within its own range, `0.1` to `0.15`, and refuses a version outside it. Features introduced in later protocol versions, such as richer live events, are sent only to peers that negotiated those versions, so an older SDK never receives events it cannot parse.
+
+## Roles
+
+A connection takes one of three roles (`PeerRole` in `borrild/src/server.rs`):
+
+| Role | May |
+| --- | --- |
+| `host` | Everything: register templates, tools, plugins, hooks and developer rules, and serve tool calls. |
+| `client` | Send and steer messages, cancel, answer approvals and dialogs, undo and redo, restore files, switch the model and permission mode, add conversation-scoped rules, run commands, read history. |
+| `observer` | Read state, history and events. Change nothing. |
+
+Every request is checked against the connection's role before it is dispatched. A client asking to add a developer rule, or an observer asking to send a message, gets a validation error that names the role.
+
+Each listener also has a ceiling. The daemon's main socket and stdio accept a host. An attach socket accepts at most `client`. A role above the ceiling is refused in the handshake, so a second process can never become a second host for agents whose tools live elsewhere. The `client` role needs protocol 0.13 or later.
+
+## The host bridge
+
+A tool defined in Python runs in the Python process, but the turn that calls it runs in the daemon. `borrild/src/bridge.rs` connects the two.
+
+```text
+  actor (in borrild)          bridge                    host (Python)
+  ------------------          ------                    -------------
+  ExecuteToolBatch
+    HostTool::call  ---->  host.invoke_tool  -------->  run the function
+                           {call_id, instance_id,
+                            turn_id, tool_name,
+                            args, approved,
+                            timeout_ms, ...}
+                     <----  host.tool_heartbeat <-----  progress (optional)
+                     <----  result or error  <--------  return / raise
+  ToolCallFinished
+```
+
+The daemon sends a JSON-RPC request to the host peer that registered the tool and waits on a pending-callback entry keyed by a fresh request ID. Two deadlines bound the wait:
+
+- **Liveness**: the tool's timeout. A `host.tool_heartbeat` from the host extends it, and its text becomes tool progress for subscribers.
+- **Wall clock**: the longest the call may take, heartbeats or not: 10 minutes, or the tool's timeout if that is longer.
+
+When the turn is cancelled, or a deadline passes, the daemon sends `host.cancel` and `host.cancel_tool` notifications, waits a 250 ms grace window for a result that may already be in flight, then settles the call as an error. If the host connection closes, every pending callback for it fails at once with a host-disconnected error.
+
+The same mechanism carries hooks (`host.invoke_hook`) and verifier gates (`host.invoke_gate`). A host tool's approval policy is part of its registration on the daemon, and the daemon enforces it, not the SDK. An SDK that checked approval itself would only see its own latest registration.
+
+Because a host tool is a proxy for whatever the host currently runs under that name, the template snapshot cannot keep old code running. Each call therefore runs under the stricter of the snapshot's policy and the current registration's (see [Runtime](/docs/internals/runtime#loading-and-the-lease)).
+
+## Sockets and peer credentials
+
+All `unsafe` code and libc calls in Borril live in `borrild/src/sys.rs`.
+
+- **Binding.** The daemon creates its socket under a `umask` of `0o077` and makes sure the parent directory exists with mode `0700`, so only the owning user can connect.
+- **Default path.** `$BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock` when that directory exists and belongs to the user.
+- **Peer check.** On every accepted connection the daemon reads the peer's UID with `SO_PEERCRED`. By default only its own effective UID is accepted. `--allow-uid` adds UIDs for the main socket only.
+- **Single owner.** An exclusive file lock (`<db>.lock` beside the database, and one beside the socket) stops two daemons from serving the same database or socket.
+- **Parent death.** With `--stdio --parent-pid PID`, the daemon asks Linux (`PR_SET_PDEATHSIG`) to send it `SIGTERM` when its parent exits, so an SDK that crashes does not leave an orphaned daemon.
+
+## Attach sockets
+
+The process that holds a SQLite database is its owner, and its connection has the `host` role. The owner is an app embedding Borril, `borrild` serving that app, or a `borril repl` that opened the database itself. Beside the database it serves an attach socket, and any other terminal that opens the same database connects there instead of failing on the lock (`borrild/src/attach.rs`).
+
+- The socket lives in `$XDG_RUNTIME_DIR/borril`, else `/tmp/borril-UID`. The directory must be a real directory owned by the user with mode `0700`, or the owner refuses to use it.
+- The socket's name is `attach-`, 16 hex digits of the SHA-256 of the database's canonical path, and `.sock`, so every spelling of the path finds the same socket and the path stays within the Unix socket length limit.
+- The owner accepts only peers with its own UID, whatever `--allow-uid` grants on the main socket. The client also checks that the socket's process runs as its own user.
+- A socket left by a crashed owner is replaced by whichever process next takes the database lock, since the lock proves nothing else answers there.
+
+There is one owner because the tools live in one process. A second process that opened the database directly would run turns without the host's tools, or run the same turn twice. Every attached client follows the same stream of agent events, so a turn looks the same in every terminal whichever one started it. An approval reaches every client. The first valid answer wins and the others learn who answered.
+
+When the owner exits, an attached terminal that can run the agent itself, such as `borril repl` on an agent file, takes over the database, and recovery resumes the turn the owner left. A client that cannot run the agent reports that the owner went away. Postgres databases have no attach socket: their lock can be contended from several machines, and a Unix socket reaches only one.
+
+## Guarantees and limits
+
+- The socket's permissions and the peer UID check are the only authentication. Attaching is for one user's own terminals. Sharing an agent between users goes through the host.
+- Masking credentials in messages and history keeps them off screens and out of the model's context. It is not access control, since only the same user can attach.
+- Live events such as tool progress and argument pieces may be dropped under back-pressure, with a gap notice. Turn endings, suspensions and undo and redo are stored and replay after a reconnect.

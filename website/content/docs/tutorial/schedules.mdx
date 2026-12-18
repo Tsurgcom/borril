@@ -1,0 +1,439 @@
+---
+title: Follow up on delayed orders
+description: Let the agent schedule a durable check on a delayed order and deliver what it finds to the customer.
+---
+
+Ada's fiddle-leaf fig is stuck at the Dublin depot. A good assistant offers to check again tomorrow and then does it, without Ada asking twice. On this page you give the model a tool that schedules a follow-up in the customer's session, and the app delivers what the follow-up finds to the customer's inbox. Borril stores the schedule in the database, so it fires even if the server restarts in between.
+
+## Schedule a message to the session
+
+`session.schedule` sends a message to a session later. When it fires, Borril starts a turn with that message as if the customer had sent it, and loads the session first if it is hibernated. Wrap it in a tool so the model can decide when a follow-up is worth it:
+
+```python title="support.py"
+@tool(permission=Permission.ALLOW)
+async def schedule_follow_up(ctx: ToolContext, order_id: str, hours: float) -> dict:
+    """Check a delayed order again later and tell the customer what changed.
+
+    Args:
+        order_id: The delayed order, such as "FF-1002".
+        hours: How many hours from now to check, at most 72.
+    """
+    if not 0 < hours <= 72:
+        raise ToolArgumentError("hours must be more than 0 and at most 72.")
+    session = agent.session(ctx.session_key)
+    schedule = await session.schedule(
+        f"Follow-up: check order {order_id} again and tell the customer "
+        "in one or two sentences what changed since you last looked.",
+        delay=timedelta(hours=hours),
+    )
+    return {"order_id": order_id, "check_at": schedule.next_fire_at.isoformat()}
+```
+
+Four choices in this tool matter:
+
+- The message is written for the model, not the customer. When it fires, the model reads it as the next message in the conversation, with the earlier turns about the delay still in context.
+- The tool is async because `session.schedule` is a coroutine. Async tools run on the app's event loop.
+- `permission=Permission.ALLOW` says that a call never needs approval, in every permission mode except plan mode, which refuses tool calls that change things. The tool bounds what the model can do, a delay of at most 72 hours, so nobody needs to review it.
+- `agent` is the module-level `Agent` defined further down. The tool looks it up when the model calls it, by which time it exists.
+
+`session.schedule` also takes `at=` for a fixed time and `every=` for a repeating schedule. `session.schedules()` lists a session's schedules, and `session.cancel_schedule(id)` cancels one. [Schedules and time](/docs/guides/schedules) covers all three.
+
+Add `from datetime import timedelta` to the imports, list the tool in `tools=`, and tell the model to offer follow-ups:
+
+```python title="support.py"
+        "arrived damaged or is more than a week late. When an order is delayed, "
+        "offer to check on it again and use schedule_follow_up if they agree."
+    ),
+    tools=[list_orders, lookup_order, refund_order, schedule_follow_up],
+```
+
+## Deliver replies nobody asked for
+
+When the follow-up fires, no request is waiting for its reply. `agent.on_reply` registers a callback for those turns: every turn a schedule or a proactive check started, but not turns your code started with `stream` or `run`. Borril never contacts customers itself. The callback decides how the reply reaches them. In `app.py`, add `Reply` to the `from borril import (...)` list and register a callback below `INBOX` that puts the reply in the inbox:
+
+```python title="app.py"
+@agent.on_reply
+def deliver(reply: Reply) -> None:
+    if reply.outcome == "completed" and reply.text:
+        INBOX[reply.key].append(reply.text)
+```
+
+`reply.key` is the session key, which is the customer's ID. `reply.outcome` is `"suspended"` when the follow-up turn stopped for an approval, for example because the model offered a refund for a late order. That refund then appears in `GET /approvals` like any other. The daemon reads replies from its store, so a reply for a turn that finished while the app was busy still arrives, once.
+
+## Try it
+
+Start the server, then ask about Ada's delayed order and accept the follow-up in the same message:
+
+```sh
+uvicorn app:app
+```
+
+```sh
+curl -N -X POST localhost:8000/customers/cust-ada/messages \
+  -H 'content-type: application/json' \
+  -d '{"text": "Where is FF-1002? Yes, please check again tomorrow if it is still stuck."}'
+```
+
+```text
+data: {"type": "tool", "name": "lookup_order"}
+
+data: {"type": "tool", "name": "schedule_follow_up"}
+
+data: {"type": "text", "text": "Your fiddle-leaf fig is still held at the Dublin depot. I'll check on it again tomorrow and let you know."}
+
+data: {"type": "done"}
+```
+
+The check fires 24 hours later. To watch one fire sooner, ask for a check "in about a minute": the tool accepts fractions of an hour. Stop the server before it fires and start it again after the time has passed. The daemon runs the overdue schedule as soon as it starts, and the reply lands in the inbox:
+
+```sh
+curl localhost:8000/customers/cust-ada/inbox
+```
+
+```json
+["Quick update on FF-1002: your fiddle-leaf fig is still at the Dublin depot and still expected on 22 December."]
+```
+
+The fig is still stuck because the shop's data is a dict. With a real order system behind `lookup_order`, the follow-up reports whatever changed.
+
+## What happened
+
+The model decided a follow-up was worth it and called your tool, and your tool asked Borril for a schedule. The daemon stored the schedule with the session, not in the web process, so a restart didn't lose it. When the time came, the daemon started a turn in Ada's session with the stored message, and `on_reply` handed the result to your code. [Schedules and time](/docs/guides/schedules) explains how schedules fire and repeat.
+
+<Callout type="info">
+Borril can also give the model built-in `schedule_wakeup`, `list_schedules` and `cancel_schedule` tools with `TimeSettings(scheduling=True)`, and wake an agent at fixed intervals with `Proactive`. Those calls are reviewed under the session's permission mode. [Schedules and time](/docs/guides/schedules) covers both.
+</Callout>
+
+## The complete files
+
+<Accordions>
+<Accordion title="support.py after this page">
+
+```python title="support.py"
+import argparse
+import asyncio
+import os
+import re
+from datetime import timedelta
+
+from borril import (
+    Agent,
+    Permission,
+    ResumeDecision,
+    Session,
+    Suspended,
+    TextDelta,
+    ToolArgumentError,
+    ToolCall,
+    ToolContext,
+    tool,
+)
+
+MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+
+CUSTOMERS = {
+    "cust-ada": {"name": "Ada", "customer_since": 2024},
+    "cust-grace": {"name": "Grace", "customer_since": 2026},
+}
+
+ORDERS = {
+    "FF-1001": {
+        "customer": "cust-ada",
+        "items": ["Monstera deliciosa, 30 cm", "Terracotta pot, 20 cm"],
+        "total_eur": 54.00,
+        "status": "delivered",
+        "delivered_on": "2026-12-03",
+    },
+    "FF-1002": {
+        "customer": "cust-ada",
+        "items": ["Fiddle-leaf fig, 90 cm"],
+        "total_eur": 89.00,
+        "status": "delayed",
+        "carrier_note": "Held at the Dublin depot after a missed delivery.",
+        "expected_on": "2026-12-22",
+    },
+    "FF-1003": {
+        "customer": "cust-grace",
+        "items": ["Snake plant, 40 cm", "Glazed pot, 15 cm"],
+        "total_eur": 42.50,
+        "status": "shipped",
+        "expected_on": "2026-12-19",
+    },
+}
+
+ORDER_NUMBER = re.compile(r"FF-\d{4}")
+
+
+@tool
+def list_orders(ctx: ToolContext) -> list[dict]:
+    """List the customer's orders, newest first, with their status."""
+    return [
+        {"order_id": order_id, "items": order["items"], "status": order["status"]}
+        for order_id, order in sorted(ORDERS.items(), reverse=True)
+        if order["customer"] == ctx.session_key
+    ]
+
+
+@tool
+def lookup_order(ctx: ToolContext, order_id: str) -> dict:
+    """Look up one of the customer's orders: its items, total, status and dates.
+
+    Args:
+        order_id: The order number from the confirmation email, such as "FF-1002".
+    """
+    order_id = order_id.strip().upper()
+    if not ORDER_NUMBER.fullmatch(order_id):
+        raise ToolArgumentError(
+            f"{order_id!r} is not an order number. Order numbers look like FF-1002."
+        )
+    order = ORDERS.get(order_id)
+    if order is None or order["customer"] != ctx.session_key:
+        raise ToolArgumentError(
+            f"This customer has no order {order_id}. Ask them to check the number."
+        )
+    return {"order_id": order_id, **order}
+
+
+@tool(permission=Permission.ASK)
+def refund_order(ctx: ToolContext, order_id: str, reason: str) -> dict:
+    """Refund one of the customer's orders in full. A member of staff approves
+    every refund before it runs.
+
+    Args:
+        order_id: The order number, such as "FF-1001".
+        reason: Why the customer wants the refund, in one sentence.
+    """
+    order = ORDERS.get(order_id)
+    if order is None or order["customer"] != ctx.session_key:
+        raise ToolArgumentError(f"This customer has no order {order_id}.")
+    order["status"] = "refunded"
+    return {"order_id": order_id, "refunded_eur": order["total_eur"]}
+
+
+@tool(permission=Permission.ALLOW)
+async def schedule_follow_up(ctx: ToolContext, order_id: str, hours: float) -> dict:
+    """Check a delayed order again later and tell the customer what changed.
+
+    Args:
+        order_id: The delayed order, such as "FF-1002".
+        hours: How many hours from now to check, at most 72.
+    """
+    if not 0 < hours <= 72:
+        raise ToolArgumentError("hours must be more than 0 and at most 72.")
+    session = agent.session(ctx.session_key)
+    schedule = await session.schedule(
+        f"Follow-up: check order {order_id} again and tell the customer "
+        "in one or two sentences what changed since you last looked.",
+        delay=timedelta(hours=hours),
+    )
+    return {"order_id": order_id, "check_at": schedule.next_fire_at.isoformat()}
+
+
+agent = Agent(
+    name="support",
+    model=MODEL,
+    instructions=(
+        "You are the customer support assistant for Fern & Field, a small online "
+        "shop that sells houseplants and pots. Answer in two or three friendly "
+        "sentences. We ship within the EU and the UK, orders leave our "
+        "greenhouse in two working days, and returns are free within 30 days. "
+        "Look orders up with your tools before you say anything about them, "
+        "and never guess a status or a date. Offer a refund when an order "
+        "arrived damaged or is more than a week late. When an order is delayed, "
+        "offer to check on it again and use schedule_follow_up if they agree."
+    ),
+    tools=[list_orders, lookup_order, refund_order, schedule_follow_up],
+    db="support.db",
+)
+
+
+async def show(stream) -> Suspended | None:
+    async for event in stream:
+        if isinstance(event, ToolCall):
+            print(f"[{event.name} {event.args}]")
+        elif isinstance(event, TextDelta):
+            print(event.text, end="", flush=True)
+        elif isinstance(event, Suspended):
+            print()
+            return event
+    print()
+    return None
+
+
+async def review(session: Session, pending: Suspended) -> None:
+    while pending is not None:
+        args = pending.payload["args"]
+        question = f"staff> Refund {args['order_id']} ({args['reason']})? [y/N] "
+        try:
+            answer = await asyncio.to_thread(input, question)
+        except EOFError:
+            return
+        if answer.strip().lower() == "y":
+            decision = ResumeDecision.approve()
+        else:
+            decision = ResumeDecision.reject("A member of staff declined the refund.")
+        pending = await show(session.resume_stream(pending.interaction_id, decision))
+
+
+async def reply(session: Session, message: str) -> None:
+    customer = CUSTOMERS[session.key]
+    pending = await show(session.stream(message, host_truth={"customer": customer}))
+    await review(session, pending)
+
+
+async def waiting_approval(session: Session) -> Suspended | None:
+    state = await session.inspect()
+    waiting = state["instance"].get("suspended_interaction") if state["found"] else None
+    if waiting is None:
+        return None
+    return Suspended(
+        interaction_id=waiting["interaction_id"],
+        kind=waiting["kind"],
+        payload=waiting["payload"],
+    )
+
+
+async def chat(customer_id: str) -> None:
+    async with agent:
+        session = agent.session(customer_id)
+        await review(session, await waiting_approval(session))
+        while True:
+            try:
+                message = await asyncio.to_thread(input, "> ")
+            except EOFError:
+                break
+            if message.strip():
+                await reply(session, message)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Chat with Fern & Field support.")
+    parser.add_argument("--customer", choices=sorted(CUSTOMERS), default="cust-ada")
+    args = parser.parse_args()
+    asyncio.run(chat(args.customer))
+```
+
+</Accordion>
+<Accordion title="app.py after this page">
+
+```python title="app.py"
+import json
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from borril import (
+    BorrilRpcError,
+    Reply,
+    ResumeDecision,
+    Suspended,
+    TextDelta,
+    ToolCall,
+    TurnCompleted,
+)
+
+from support import CUSTOMERS, agent, waiting_approval
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with agent:
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+INBOX: dict[str, list[str]] = {customer_id: [] for customer_id in CUSTOMERS}
+
+
+@agent.on_reply
+def deliver(reply: Reply) -> None:
+    if reply.outcome == "completed" and reply.text:
+        INBOX[reply.key].append(reply.text)
+
+
+class Message(BaseModel):
+    text: str
+
+
+class Decision(BaseModel):
+    approve: bool
+
+
+def customer_session(customer_id: str):
+    if customer_id not in CUSTOMERS:
+        raise HTTPException(status_code=404, detail="unknown customer")
+    return agent.session(customer_id)
+
+
+def sse(data: dict) -> str:
+    return f"data: {json.dumps(data)}\n\n"
+
+
+async def events(stream):
+    async for event in stream:
+        if isinstance(event, TextDelta):
+            yield sse({"type": "text", "text": event.text})
+        elif isinstance(event, ToolCall):
+            yield sse({"type": "tool", "name": event.name})
+        elif isinstance(event, Suspended):
+            yield sse({"type": "waiting_for_staff"})
+        elif isinstance(event, TurnCompleted):
+            yield sse({"type": "done"})
+
+
+@app.post("/customers/{customer_id}/messages")
+async def send_message(customer_id: str, message: Message) -> StreamingResponse:
+    session = customer_session(customer_id)
+    stream = session.stream(
+        message.text, host_truth={"customer": CUSTOMERS[customer_id]}
+    )
+    return StreamingResponse(events(stream), media_type="text/event-stream")
+
+
+@app.get("/approvals")
+async def list_approvals() -> list[dict]:
+    pending = []
+    for customer_id in CUSTOMERS:
+        waiting = await waiting_approval(agent.session(customer_id))
+        if waiting is not None:
+            pending.append(
+                {
+                    "customer_id": customer_id,
+                    "interaction_id": waiting.interaction_id,
+                    "refund": waiting.payload["args"],
+                }
+            )
+    return pending
+
+
+@app.post("/customers/{customer_id}/approvals/{interaction_id}")
+async def decide(customer_id: str, interaction_id: str, decision: Decision) -> dict:
+    session = customer_session(customer_id)
+    if decision.approve:
+        choice = ResumeDecision.approve()
+    else:
+        choice = ResumeDecision.reject("A member of staff declined the refund.")
+    try:
+        reply = await session.resume(interaction_id, choice)
+    except BorrilRpcError as err:
+        raise HTTPException(status_code=409, detail=err.message)
+    INBOX[customer_id].append(reply.text)
+    return {"reply": reply.text}
+
+
+@app.get("/customers/{customer_id}/inbox")
+async def read_inbox(customer_id: str) -> list[str]:
+    customer_session(customer_id)
+    messages, INBOX[customer_id] = INBOX[customer_id], []
+    return messages
+```
+
+</Accordion>
+</Accordions>
+
+## Next steps
+
+- [Prepare for production](/docs/tutorial/production): spend limits, the production profile and a shared daemon.
+- [Schedules and time](/docs/guides/schedules): fixed times, repeating schedules and proactive turns.

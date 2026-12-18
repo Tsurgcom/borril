@@ -1,0 +1,390 @@
+---
+title: Skills, plugins and commands
+description: Extend an agent with skill folders, reusable plugins, slash commands, hooks, MCP servers and WebAssembly modules.
+---
+
+An agent's tools and instructions are enough for one focused job. As it grows, Borril gives you larger building blocks: skills the model loads only when a task needs them, plugins that bundle tools and instructions for many agents, slash commands for the people who chat with it, hooks that review every tool call, MCP servers, and plugins compiled to WebAssembly.
+
+```python title="support.py"
+from borril import Agent, Command, Plugin, ToolContext, tool
+
+
+@tool
+def order_status(ctx: ToolContext, order_id: str) -> dict:
+    """Look up one of the customer's orders.
+
+    Args:
+        order_id: The order number, such as "A-1042".
+    """
+    return {"order_id": order_id, "status": "shipped"}
+
+
+orders = Plugin(
+    "orders",
+    tools=[order_status],
+    instructions="Look orders up before you answer questions about them.",
+    description="Reads the shop's orders.",
+)
+
+agent = Agent(
+    name="support",
+    model="anthropic/claude-sonnet-5-5",
+    instructions="You are the support assistant for a small online shop.",
+    skills=["./skills"],
+    plugins=[orders, "./plugins/unit_convert.wasm"],
+    commands=[Command.prompt("brief", "Answer in one sentence.")],
+    db="support.db",
+)
+```
+
+## Skills
+
+A skill is a set of instructions for one kind of task, such as the shop's refund policy or a house style for release notes. The model sees every skill's name and description in its prompt. It loads the full instructions with the built-in `load_skill` tool only when a task calls for them, so twenty skills cost twenty lines of prompt until one is needed.
+
+Write a skill as a folder with a `SKILL.md` file in the Agent Skills format:
+
+<Files>
+  <Folder name="skills" defaultOpen>
+    <Folder name="refund-policy" defaultOpen>
+      <File name="SKILL.md" />
+      <Folder name="references" defaultOpen>
+        <File name="exceptions.md" />
+      </Folder>
+    </Folder>
+  </Folder>
+</Files>
+
+```md title="skills/refund-policy/SKILL.md"
+---
+name: refund-policy
+description: The shop's refund rules. Load it before you promise or refuse a refund.
+---
+# Refunds
+
+1. Orders can be refunded within 30 days of delivery.
+2. Read `references/exceptions.md` for items that can't be refunded.
+```
+
+The frontmatter needs `name` and `description`. The name is lowercase words joined by hyphens, at most 64 characters, and matches the folder. The description, at most 1,024 characters, is what the model decides from, so say what the skill is for and when to load it. The file may be at most 16 KiB.
+
+Pass `skills=` a skill folder, a folder of skill folders, or a `Skill` object. `Skill.from_path` reads one folder and `Skill.discover` reads every skill under a path. To build one in code:
+
+```python
+from borril import Skill
+
+tone = Skill(
+    name="tone-of-voice",
+    description="How the shop talks to customers. Load it before writing to a customer.",
+    instructions="Write in plain English. Use the customer's first name once.",
+)
+```
+
+### Resources
+
+Text files under `assets/` and `references/` become the skill's resources: files ending in `.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.tsv` or `.xml`, at most four folders deep, at most 64 files of 64 KiB each. They stay out of the prompt. When the model loads the skill it sees their paths, and it reads one with the built-in `read_skill_resource` tool.
+
+### Pinned skills
+
+`pinned_skills=` puts a skill's instructions in the system prompt from the start. Pin a skill the agent needs in nearly every turn; leave the rest to load on demand.
+
+### Loading and changing skills
+
+A loaded skill stays loaded for the rest of the session, across compaction and restarts. Each skill is also a slash command: a user who types `/refund-policy can I return this?` loads the skill and sends the rest of the line.
+
+Skills given as paths are read from disk again each time the agent starts or reconnects. An edited skill becomes a new version that sessions use once they load again after hibernating; a session already in memory keeps the version it started with.
+
+In Rust, read a folder of skills with `FileSkillCatalog` and add them to the agent:
+
+```rust
+use borril_runtime::prelude::*;
+use borril_runtime::skills::FileSkillCatalog;
+
+let skills = FileSkillCatalog::discover("skills")?;
+let agent = AgentDef::new("support")
+    .model("anthropic/claude-sonnet-5-5")
+    .file_skills(&skills)?;
+```
+
+`file_skills` adds every skill in the catalog to load on demand. To choose, add them one at a time with `file_skill(&skills, name)` or `pinned_file_skill(&skills, name)`; adding the same skill twice is an error.
+
+## Plugins
+
+A plugin bundles tools, skills and an instruction fragment under one name, so several agents can enable the same capability without wiring each part. It is registered with the daemon once per connection and shared by every agent that enables it. Its tools run in your process like the agent's own, its skills join the agent's skills, and its instructions are added to the agent's system prompt below the agent's own.
+
+Build one in code with `Plugin(...)`, as in the example at the top, or keep it in a folder and load it with `Plugin.from_path`:
+
+<Files>
+  <Folder name="plugins" defaultOpen>
+    <Folder name="orders" defaultOpen>
+      <File name="plugin.py" />
+      <File name="INSTRUCTIONS.md" />
+      <Folder name="skills" defaultOpen>
+        <Folder name="order-lookup" defaultOpen>
+          <File name="SKILL.md" />
+        </Folder>
+      </Folder>
+    </Folder>
+  </Folder>
+</Files>
+
+```python title="plugins/orders/plugin.py"
+"""Looks up orders in the shop's database."""
+
+from borril import ToolContext, tool
+
+
+@tool
+def order_status(ctx: ToolContext, order_id: str) -> dict:
+    """Look up one of the customer's orders.
+
+    Args:
+        order_id: The order number, such as "A-1042".
+    """
+    return {"order_id": order_id, "status": "shipped"}
+```
+
+```python
+agent = Agent(name="support", model="anthropic/claude-sonnet-5-5", plugins=[Plugin.from_path("./plugins/orders")])
+```
+
+The folder name is the plugin's name. Every module-level tool in `plugin.py` becomes a plugin tool and the module docstring's first paragraph its description, unless the module defines a `Plugin` called `plugin`, which is used as is. `INSTRUCTIONS.md` holds the instructions and `skills/` the plugin's skills. `plugin.py` is imported as ordinary Python with your app's permissions, so load only plugins you trust.
+
+Plugins built into the daemon, such as `sandbox`, are enabled by name: `plugins=["sandbox"]`. See [Build a coding agent](/docs/guides/coding-agents).
+
+A plugin never changes in place. Registering a changed plugin under the same name adds a new version that agents started afterwards enable, and sessions in memory keep theirs until they hibernate. Registration fails when a plugin's tool or skill has the name of a different tool or skill the agent already has, or when two plugins the agent enables provide a tool of the same name.
+
+In Rust, implement the `Plugin` trait and register it once with the builder:
+
+```rust
+use borril_runtime::prelude::*;
+
+/// Look up one of the customer's orders.
+#[derive(serde::Deserialize, JsonSchema)]
+struct OrderArgs {
+    /// The order number, such as "A-1042".
+    order_id: String,
+}
+
+async fn order_status(args: OrderArgs, _cx: ToolCx) -> Result<serde_json::Value, ToolError> {
+    Ok(json!({ "order_id": args.order_id, "status": "shipped" }))
+}
+
+struct Orders;
+
+impl Plugin for Orders {
+    fn name(&self) -> &str {
+        "orders"
+    }
+
+    fn register(&self, plugin: &mut PluginRegistrar) {
+        plugin
+            .tool(tool_fn("order_status", order_status))
+            .instructions("Look orders up before you answer questions about them.");
+    }
+}
+
+let runtime = BorrilRuntime::builder()
+    .providers_from_catalog()
+    .plugin(Orders)
+    .agent(AgentDef::new("support").model("anthropic/claude-sonnet-5-5").plugin("orders"))
+    .build()
+    .await?;
+```
+
+`PluginRegistrar` also takes skills, hooks and slash commands. A plugin holds no state per session: a tool that needs some derives it from `ToolCx` on each call.
+
+## Slash commands
+
+Slash commands are shortcuts for the person chatting, typed at the start of a line. Every agent has built-in commands such as `/compact`, `/undo`, `/fork` and `/model`, plus one `/skill-name` per skill. Add your own with `commands=`:
+
+```python
+from borril import Agent, Command, command
+
+
+@command
+def refund_status(order_id: str) -> dict:
+    """Show the refund status of an order."""
+    return {"order_id": order_id, "refund": "pending"}
+
+
+agent = Agent(
+    name="support",
+    model="anthropic/claude-sonnet-5-5",
+    commands=[
+        Command.prompt("brief", "Answer in one sentence."),
+        Command.skill("refunds", "refund-policy"),
+        refund_status,
+    ],
+    disabled_commands=["fork"],
+)
+```
+
+| Kind | Built with | What it does |
+| --- | --- | --- |
+| Prompt | `Command.prompt(name, instructions)` | Adds instructions ahead of the rest of the line, then sends it. |
+| Skill | `Command.skill(name, skill)` | Loads a skill under another name, then sends the rest of the line. |
+| Handler | `@command` on a function | Runs your function with typed arguments. The model never sees it. |
+| UI | `Command.ui(name)` | Only listed; your interface handles it. |
+
+A command you register replaces a built-in, skill or plugin command of the same name, and `disabled_commands` removes any command, built-ins included.
+
+Commands are read only from text you pass through `Session.submit` or `submit_stream`. `run`, `stream` and `print` send text as it is, and nothing the model, a tool, a web page or another agent writes is ever run as a command. That keeps a page that says `/delete` from deleting anything.
+
+```python
+session = agent.session("user-42")
+reply = await session.submit("/brief /refunds Can I return order A-1042?")
+result = await session.submit("/refund-status A-1042")
+print(result["result"])
+```
+
+Prompt and skill commands chain, as in the first line, and then send the remaining text as the message. A handler, UI or session command such as `/compact` must stand alone, and `submit` returns its `CommandResult` instead of a turn's reply. `session.commands()` lists every command with its kind, source and argument schema, for building a menu. The `borril` terminal shows the same list.
+
+## Hooks
+
+Hooks let your app review or change what happens during a turn. Register them on the agent's client before it starts:
+
+```python
+@agent.client.hook("before_tool")
+def block_large_refunds(call: dict) -> dict:
+    if call["tool_name"] == "issue_refund" and call["args"].get("amount", 0) > 500:
+        return {"action": "deny", "reason": "Refunds over 500 need a manager."}
+    return {"action": "allow"}
+```
+
+| Hook | Runs | Returns |
+| --- | --- | --- |
+| `before_tool` | Once per tool call, before the permission mode decides | `allow`, `deny` with a `reason`, `edit_args` with new `args`, or `suspend` |
+| `after_tool` | After a tool call returns | |
+| `before_provider_request` | Before each model call | Overrides such as `extra_body`, `extra_headers`, `reasoning_effort`, `max_output_tokens`, or `None` |
+| `on_yield` | When the model gives its answer | `finish`, or `continue` with a `message` to make it go on |
+| `before_compact`, `after_compact` | Around compaction | |
+
+Hooks apply in every permission mode, including `allow_all`. When the model asks for several tools in one step, `before_tool` runs once for each call, in order, before any of them is judged or run, and isn't called again when the call executes. Its input holds the `tool_name`, `args`, `call_id`, `turn_id` and `instance_id`. A denial wins without the judge being asked, and the judge sees the arguments as the hook edited them. A handler may be a plain or async function. `timeout_ms=` bounds how long the daemon waits, and `on_error=` chooses `"deny"` or `"allow"` when the handler fails or times out: `before_tool` denies by default, the others allow. In Rust, implement `HookHandler` and register it with `RuntimeBuilder::hooks` or a plugin's `PluginRegistrar::hooks`.
+
+## MCP servers
+
+`McpServer` connects the daemon to a Model Context Protocol server and offers the tools you list to the agent:
+
+```python
+import os
+
+from borril import Agent, McpServer
+
+github = McpServer(
+    "github",
+    url="https://api.githubcopilot.com/mcp/",
+    headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}"},
+    tools={"search_issues": "read", "create_issue": "ask"},
+)
+
+agent = Agent(name="triage", model="anthropic/claude-sonnet-5-5", plugins=[github])
+```
+
+Give `url` for a streamable HTTP server, or `command` with `args`, `env` and `cwd` for a stdio server that the daemon starts as a subprocess. A stdio server gets only the environment you pass in `env`.
+
+Only the listed tools are offered, so a server that adds a tool later can't hand the agent something nobody reviewed. Mark each `"read"` for one that only reads and runs without approval, or `"ask"` for one that changes something and asks first. The tools are named `mcp__NAME__TOOL`, so permission rules such as `"mcp__github__*=ask"` match them.
+
+MCP servers are other people's code returning other people's data, so their output is untrusted: the model sees it marked as untrusted data and the judge never sees it. Pass `trusted=True` only for a server you control. A server that goes away is reconnected on the next call, and its tools return an error the model reads until it is back. Each request times out after 15 seconds unless you set `timeout=`.
+
+## WebAssembly plugins
+
+A WebAssembly plugin is a single `.wasm` file with its own tools and instructions. The daemon compiles it once and runs each call in a fresh sandboxed instance with no file or network access: a plugin can only compute, write log lines and read the clock. Because nothing untrusted can enter through it, its tools run without review. Any path ending in `.wasm` in `plugins=` loads one:
+
+```python
+agent = Agent(name="support", model="anthropic/claude-sonnet-5-5", plugins=["./plugins/unit_convert.wasm"])
+```
+
+To change the limits a call runs under, create a `WasmPlugin`:
+
+```python
+from borril import WasmPlugin
+
+convert = WasmPlugin("./plugins/unit_convert.wasm", fuel=50_000_000, timeout=2, memory_mb=16)
+```
+
+| Limit | Default | Maximum |
+| --- | --- | --- |
+| `fuel`, roughly the WebAssembly instructions one call may run | 10⁹ | 10¹² |
+| `memory_mb` | 64 MiB | 4096 MiB |
+| `timeout` | 10 seconds | 10 minutes |
+| `max_output_bytes` | 1 MiB | 8 MiB |
+| `max_concurrency`, calls at once across all agents | 4 | 256 |
+
+The daemon's `--wasm-*` flags change the defaults, and `borrild --plugin FILE.wasm` loads a module at startup. Limits belong to the plugin version, so loading the same module with other limits adds a new version for agents started afterwards.
+
+### Write one in Rust
+
+The `borril-plugin-guest` crate turns plain Rust functions into a plugin. A tool's argument type is a `serde` struct, and its doc comments are the descriptions the model reads:
+
+```toml title="Cargo.toml"
+[package]
+name = "words"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+borril-plugin-guest = "0.3"
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+```
+
+```rust title="src/lib.rs"
+use borril_plugin_guest::{PluginDef, log};
+use schemars::JsonSchema;
+use serde::Deserialize;
+
+/// Count the words in a text.
+#[derive(Deserialize, JsonSchema)]
+struct CountArgs {
+    /// The text to count.
+    text: String,
+}
+
+fn count_words(args: CountArgs) -> Result<usize, String> {
+    log!("counting {} bytes", args.text.len());
+    Ok(args.text.split_whitespace().count())
+}
+
+fn plugin() -> PluginDef {
+    PluginDef::new("words", "0.1.0")
+        .description("Text statistics.")
+        .instructions("Use count_words when the user asks how long a text is.")
+        .tool("count_words", count_words)
+}
+
+borril_plugin_guest::export!(plugin);
+```
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --release --target wasm32-unknown-unknown
+```
+
+The module lands in `target/wasm32-unknown-unknown/release/words.wasm`. Its name, `words`, comes from the manifest inside it.
+
+- A tool returns any `Serialize` value, or an error whose text the model reads. A panic becomes a tool error with its message and location.
+- Tools are read-only unless built with `Tool::new(name, f).mutating()` and added with `with_tool`.
+- `log!` lines go to the host's logs and never to the model. The Python SDK logs them to the `borril.daemon` logger, so `logging.basicConfig(level=logging.INFO)` shows them. `now_ms()` returns the host clock.
+- Each call starts fresh, so a plugin keeps no state between calls.
+
+The repository's `examples/wasm-plugins/unit-convert` is a complete plugin with two tools. A Rust host loads a module with `borril_plugins::WasmPlugin::from_file` and registers it like any plugin:
+
+```rust
+let units = borril_plugins::WasmPlugin::from_file("unit_convert.wasm")?;
+let runtime = BorrilRuntime::builder()
+    .providers_from_catalog()
+    .plugin(units)
+    .agent(AgentDef::new("support").model("anthropic/claude-sonnet-5-5").plugin("unit-convert"))
+    .build()
+    .await?;
+```
+
+## Next steps
+
+- [Define tools](/docs/guides/tools): the tools inside skills and plugins.
+- [Writing agents](/docs/guides/writing-agents): when to use a skill instead of instructions.
+- [Extensions for `borril agent`](/docs/cli/extensions): commands, skills and hooks from files.
+- [Extensions reference](/docs/reference/python/extensions).

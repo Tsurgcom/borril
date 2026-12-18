@@ -1,0 +1,335 @@
+---
+title: Runtime
+description: BorrilRuntime, RuntimeBuilder, RuntimeConfig and RuntimeError, sessions, turn input and results, and the AgentEvent stream.
+---
+
+`BorrilRuntime` runs agent turns inside your process. You build one with `RuntimeBuilder`, open a `Session` per user, and send it messages. Every item on this page is in `borril_runtime`, and most are in its [prelude](/docs/reference/rust#the-prelude). For how sessions and turns behave, see [Agents and sessions](/docs/concepts/agents-and-sessions).
+
+```rust
+use borril_providers::ScriptedProvider;
+use borril_runtime::prelude::*;
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = BorrilRuntime::builder()
+        .provider(Arc::new(ScriptedProvider::new(
+            "anthropic",
+            vec![ScriptedProvider::text("Hello! How can I help?")],
+        )))
+        .agent(AgentDef::new("support").model("anthropic/claude-sonnet-5-5"))
+        .build()
+        .await?;
+
+    let session = runtime.session("support", "user-42");
+    let reply = session.run("Hi").await?;
+    assert_eq!(reply.text, "Hello! How can I help?");
+    runtime.shutdown().await;
+    Ok(())
+}
+```
+
+## RuntimeBuilder
+
+`BorrilRuntime::builder()` and `RuntimeBuilder::new()` return a builder with an in-memory SQLite store, the built-in model catalog, the `development` profile and no providers. Every method takes `self` and returns `Self`, except `limit`, which returns `Result<Self, RuntimeError>`.
+
+### Storage
+
+| Method | Does |
+| --- | --- |
+| `sqlite_file(path)` | Keeps state in a SQLite file, created when missing. Without a store, state lives in memory and is lost when the process exits. |
+| `sqlite_synchronous(SqliteSynchronous)` | Sets SQLite's `synchronous` pragma for `sqlite_file`. `Full` by default. |
+| `store(Arc<dyn BorrilStore>)` | Uses a store you opened, such as a `PostgresStore` or a `SqliteStore` with custom options. See [Stores](/docs/reference/rust/stores). |
+| `exclusive_store(bool)` | Declares that this runtime is the only process using its store. |
+| `lease_duration(Duration)` | Sets how long an instance's lease lasts before another process may take it over. 60 seconds by default, at least 1 second. |
+
+### Models
+
+| Method | Does |
+| --- | --- |
+| `providers_from_catalog()` | At build, registers every catalog provider whose credentials are set in the environment: an API key for Anthropic and OpenAI Responses providers and for hosted OpenAI-compatible ones such as `gemini`, and an API key or base URL for local servers such as `ollama`. |
+| `provider(Arc<dyn ModelProvider>)` | Registers one provider. A provider with the same id as a catalog provider replaces it. |
+| `catalog(ModelCatalog)` | Replaces the built-in catalog. |
+| `models_file(path)` | Merges a catalog file into the catalog at build. Repeatable. |
+| `pricing(pattern, ModelPricing)` | Prices models matching `pattern`, so the production profile accepts a spend cap on them. |
+
+When exactly one provider is registered, an agent may name its model without a provider prefix.
+
+### Agents, tools and extensions
+
+| Method | Does |
+| --- | --- |
+| `agent(AgentDef)` | Registers an agent and the tools it carries. See [Agents](/docs/reference/rust/agents). |
+| `template(TemplateSpec)` | Registers an agent from a kernel `TemplateSpec`, the stored form of an `AgentDef`. |
+| `tool(T: Tool)` | Registers a typed tool that agents enable by name with `AgentDef::tool`. |
+| `raw_tool(name, Arc<dyn ToolHandler>)` | Registers an untyped tool handler. |
+| `plugin(impl Plugin)` | Registers a plugin that agents enable with `AgentDef::plugin`. |
+| `hooks(Arc<dyn HookHandler>)` | Installs hooks for every instance. See [Hooks](/docs/reference/rust/tools#hookhandler). |
+| `gate(template_or_port_key, Arc<dyn VerifierGateHandler>)` | Installs an output gate that checks a port's draft answer before the turn completes. |
+| `hygiene(OutputHygiene)` | Sets how credentials are masked and large results spilled. Defaults to `OutputHygiene::from_env()`. |
+| `telemetry(TelemetryExporter)` | Exports spans. Disabled by default. |
+
+### Profile and limits
+
+| Method | Does |
+| --- | --- |
+| `profile(Profile)` | Chooses `Profile::Development` or `Profile::Production`. Without it, the config file's profile applies, else development. The builder never reads `BORRIL_PROFILE`; call `resolve_profile` for that. |
+| `config_file(ConfigFile)` | Applies a config file: its profile when none was chosen, its catalog, its limits and permission rules for the active profile, and its MCP servers. Load one with `ConfigFile::load(path)` or `ConfigFile::from_env()`. |
+| `limit(LimitName, Limit<u64>)` | Sets one limit for every agent that leaves it unset. Overrides the config file. Fails with `RuntimeError::Validation` when the value is out of range. |
+| `confirm_allow_all(bool)` | Lets sessions use the `allow_all` permission mode under the production profile. |
+| `max_subagent_fanout(usize)` | Caps the subagents that run at once under one root instance. |
+| `agent_schedule_limits(max_active, min_delay)` | Bounds the wake-ups an agent sets itself. 32 active and 60 seconds by default. |
+
+A production runtime needs a durable store: `build` fails with an in-memory store, and it opens a SQLite file that needs a schema upgrade only after `borrild upgrade` has run. See [Production](/docs/guides/production).
+
+### Timeouts and sweeps
+
+| Method | Default | Does |
+| --- | --- | --- |
+| `tool_timeout(Duration)` | 30 s | Longest a tool runs when it declares no timeout. |
+| `max_tool_timeout(Duration)` | 30 min | Cap on a timeout a tool declares itself. |
+| `hook_timeout(Duration)` | 10 s | Longest a hook runs. |
+| `hitl_timeout(Duration)` | 300 s | Longest the runtime waits on a host callback for a person's answer. |
+| `max_tool_error_bytes(usize)` | 16 KiB | Longest tool error the model sees. At least 256. |
+| `idle_compaction_sweep_interval(Duration)` | 5 s | How often the runtime looks for idle sessions whose prompt cache is about to expire. |
+| `schedule_sweep_interval(Duration)` | 1 s | How often the runtime looks for due schedules. |
+| `speculative_execution(bool)` | `false` | Starts calls of speculative-safe tools before the model's reply finishes. |
+| `scrub_tags(tags)` | none | XML-like tags removed from the model's streamed text. |
+
+### build
+
+```rust
+pub async fn build(self) -> Result<BorrilRuntime, RuntimeError>
+```
+
+Opens the store, registers providers, tools, plugins and agents, recovers instances that a previous process left mid-turn, and starts the background sweeps. It fails with `RuntimeError::Validation` when an agent names an unknown tool, plugin or provider, two tools of one name differ, a time zone is unknown, or the production profile has no durable store, and with `RuntimeError::Store` when the store can't be opened.
+
+## RuntimeConfig
+
+`runtime.config()` returns a snapshot of the settings the builder sets. All fields are public.
+
+| Field | Type | Default |
+| --- | --- | --- |
+| `lease_ms` | `u64` | `60_000` |
+| `speculative_execution` | `bool` | `false` |
+| `scrub_tags` | `Vec<String>` | empty |
+| `tool_timeout` | `Duration` | 30 s |
+| `max_tool_timeout` | `Duration` | 30 min |
+| `hook_timeout` | `Duration` | 10 s |
+| `hitl_proxy_timeout` | `Duration` | 300 s |
+| `limits` | `EffectiveLimits` | the development profile's limits |
+| `max_tool_error_bytes` | `usize` | 16 384 |
+| `idle_compaction_sweep_interval` | `Duration` | 5 s |
+| `schedule_sweep_interval` | `Duration` | 1 s |
+| `max_agent_schedules` | `usize` | 32 |
+| `min_agent_schedule_delay` | `Duration` | 60 s |
+| `exclusive_store` | `bool` | `false` |
+| `allow_all_confirmed` | `bool` | `false` |
+
+A running runtime changes some of these with `set_tool_timeout`, `set_max_tool_timeout`, `set_hook_timeout`, `set_hitl_proxy_timeout`, `set_max_subagent_fanout`, `set_speculative_execution`, `set_scrub_tags`, `set_exclusive_store`, `set_allow_all_confirmed` and `set_limits`. `limits()` returns the active profile and every limit with where its value came from.
+
+## BorrilRuntime
+
+`BorrilRuntime` is cheap to clone: clones share one runtime. Methods that address one conversation take an `&InstanceId`, which is `InstanceId::new(agent_name, key)`. Most hosts use the same methods through [`Session`](#session) instead.
+
+### Sessions and lifecycle
+
+| Method | Does |
+| --- | --- |
+| `session(agent, key) -> Session` | Returns the session of agent `agent` for `key`. Nothing is loaded or stored until the first message. |
+| `register_agent(AgentDef).await` | Registers or replaces an agent on a running runtime. Sessions loaded afterwards use the new definition. |
+| `shutdown().await` | Stops accepting work, lets running turns reach a safe point, releases leases and stops the sweeps. |
+| `shutdown_with_timeout(Duration).await -> bool` | Shuts down, waiting at most this long for turns to drain. Returns whether they did. |
+| `is_draining() -> bool` | Whether shutdown has started. |
+| `shutdown_signal() -> CancellationToken` | A token cancelled at shutdown, for the host's own tasks. |
+| `resident_count().await`, `active_turn_count().await` | Sessions in memory, and turns running now. |
+
+### Registration
+
+`register_provider`, `register_tool`, `register_tool_with_spec`, `register_tool_with_permission`, `register_typed_tool`, `register_plugin`, `register_shared_plugin`, `replace_plugin`, `register_template`, `register_hooks`, `clear_hooks`, `register_gate` and `register_pricing` do at run time what the builder methods do at build. `list_providers`, `list_plugins`, `list_templates`, `list_pricing` and `catalog()` report what is registered.
+
+### Conversation control
+
+| Method | Does |
+| --- | --- |
+| `dispatch(&id, port, payload, host_truth, idempotency_key).await` | Queues a message and returns the turn id and an `EventSubscription`. `Session::send` is the typed form. |
+| `steer(&id, text).await -> bool` | Adds a message to the running turn. `true` when the model will read it there. |
+| `notify(&id, text).await` | Adds a notice the model reads as a system notice. |
+| `cancel(&id, CancelScope).await` | Cancels the running turn (`Turn`) or the turn and its subagents (`Tree`). |
+| `resume(&id, interaction_id, ResumeDecision).await` | Answers a suspended turn. |
+| `answer`, `approve_plan` | Answer a question the model asked, or approve a plan in plan mode. |
+| `undo(&id, turns)`, `redo(&id)`, `edit(&id, turn_id, ...)` | Move the conversation's head. |
+| `compact(&id, instructions).await` | Summarizes older history now. |
+| `fork(&source, &target).await` | Copies a conversation to a new instance. |
+| `list_checkpoints`, `restore_files` | File checkpoints of a plugin that keeps them, such as `coding`. |
+
+### Models and permissions
+
+| Method | Does |
+| --- | --- |
+| `switch_model(&id, model, effort)`, `reset_model(&id)`, `set_reasoning_effort` | Change the model a session runs on from its next turn, within what its agent allows. Return `RuntimeError::ConfirmationRequired` when a person should confirm first; repeat with the `_confirmed` variant. |
+| `model_status(&id)` | The model and effort the next turn runs on. |
+| `set_template_permission_mode(agent, mode)`, `set_permission_mode(&id, Option<mode>)` | Set the permission mode for an agent's sessions or one session. |
+| `set_template_judge_model(agent, model)` | Sets the model that judges calls in `auto` mode. |
+| `add_permission_rule`, `remove_permission_rule`, `permission_rules`, `set_developer_permission_rules` | Manage rules such as `bash(git status*)` per conversation or for every conversation. |
+| `approve_tool_for_session(&id, tool)` | Lets a tool run without asking again in that session. |
+
+### Data, spend and events
+
+| Method | Does |
+| --- | --- |
+| `inspect(&id)`, `list_instances(query)`, `list_frame_entries(&id, ...)` | Read stored state and history. |
+| `delete_instance(&id)`, `delete_key(key)`, `export_instance(&id)` | Erase or export a user's data. `delete_key` covers every agent. See [Data and privacy](/docs/guides/data-and-privacy). |
+| `gc(&RetentionPolicy) -> GcStats` | Prunes old stored rows. See [Stores](/docs/reference/rust/stores#retentionpolicy). |
+| `daily_spend(key)`, `set_daily_spend_cap(key, cap)` | A user's spend over the last 24 hours, and a per-user cap. |
+| `instance_events(&id) -> InstanceEvents` | Every event of one instance, whatever started the work. `recv().await` or `into_stream()`. |
+| `events_since(&id, cursor, limit)` | Durable events after a cursor, for replay. |
+| `subscribe_proactive()`, `check_proactive(&id)` | Proactive wakes. See [Schedules](/docs/guides/schedules). |
+| `vault_insert`, `vault_recall` | The session's long-term memory. |
+| `query_traces`, `metrics_summary` | Stored traces and usage totals. |
+
+## RuntimeError
+
+| Variant | When |
+| --- | --- |
+| `UnknownTemplate(String)` | No agent of that name is registered. |
+| `UnknownProvider(String)` | A model names a provider that is not registered. |
+| `Validation(String)` | Registration or input is invalid. The message says what. |
+| `SubagentNotAllowed { parent, child }` | An agent spawned a subagent its definition doesn't allow. |
+| `SubagentDepthExceeded { depth, max_depth }` | Subagents nested too deep. |
+| `Draining` | The runtime is shutting down. |
+| `InvalidResume { instance_id, interaction_id }` | The session is not suspended on that interaction. |
+| `Deleting(String)`, `NotFound(String)` | The instance is being deleted, or has nothing stored. |
+| `PluginCleanup { plugin, instance_id, message }` | A plugin couldn't remove an instance's data during deletion. The deletion is retried. |
+| `Store(StoreError)` | The store failed. |
+| `DailySpendLimitReached { key, spent_microdollars, cap_microdollars, resets_in_ms }` | The user reached their daily spend cap. No turn starts until older spend leaves the 24-hour window. |
+| `Checkpoint(CheckpointError)`, `RestoreWhileBusy(String)` | File checkpoints can't be listed or restored. |
+| `HeadMoveRefused(HeadMoveRefusal)` | Undo, redo or edit was refused, for example because a turn is running. |
+| `TurnFailed(Box<TurnResult>)` | Returned by `Session::run` for a failed turn, or one that failed its output gate. The result holds the outcome and usage. |
+| `ConfirmationRequired(Box<ConfirmationRequired>)` | A command waits for a person to confirm it. Nothing was done. |
+
+## Session
+
+A `Session` is one durable conversation: an agent and a key, usually a user ID. It is `Clone` and holds only the runtime and the `InstanceId`, so create one per request if that suits your app. Get it with `runtime.session(agent, key)`.
+
+### Sending messages
+
+| Method | Returns | Does |
+| --- | --- | --- |
+| `send(input)` | `TurnStream` | Queues a turn and streams its events. If a turn is running, the message waits for it. |
+| `send_with_idempotency(input, key)` | `TurnStream` | As `send`, but a second message with the same key starts no second turn. |
+| `run(input)` | `TurnResult` | Sends and waits for the result. A `Failed` or `GateFailed` outcome becomes `RuntimeError::TurnFailed`. A suspended turn is returned as `Ok`. |
+| `steer(text)` | `bool` | Adds a message to the running turn. |
+| `submit(text)` | `SessionInput` | Runs a line the user typed as a slash command, or sends it as a message: `SessionInput::Turn(TurnStream)` or `SessionInput::Command(CommandOutcome)`. |
+| `commands()`, `invoke_command(name, args)` | | List and run slash commands. |
+| `cancel()` | | Cancels the running turn and its subagents (`CancelScope::Tree`). |
+| `cancel_with_scope(CancelScope)` | | `CancelScope::Turn` cancels only the turn; `Tree` also cancels its subagents. |
+| `events()` | `InstanceEvents` | Every event of this session, including turns other clients started. |
+
+`with_port(port_id)` sends to a named port instead of the agent's default, and `with_label(label)` names who answers approvals through this session, which appears as `by` in `AgentEvent::InteractionAnswered`. `instance_id()` returns the `InstanceId`.
+
+### Answering a suspended turn
+
+Each returns the `TurnStream` of the resumed turn.
+
+| Method | Does |
+| --- | --- |
+| `approve(interaction_id)` | Lets the waiting call run. |
+| `reject(interaction_id, reason)` | Refuses it. The model reads the reason. |
+| `approve_for_session(interaction_id, tool)` | Approves and lets this tool run without asking for the rest of the session. |
+| `approve_with_rule(interaction_id, RuleScope, PermissionRule)` | Approves and adds a rule. `suggested_rule(&interaction)` proposes one. |
+| `answer(interaction_id, Vec<DialogAnswer>)` | Answers a question the model asked with `ask_user`. |
+| `approve_plan(interaction_id, Option<PermissionMode>)` | Approves a plan from plan mode and leaves plan mode. |
+| `resume(interaction_id, ResumeDecision)` | Any of the above, including `ResumeDecision::Edit { new_args }`. |
+
+A suspension is stored, so the answer may come from another process or after a restart. See [Approvals](/docs/guides/approvals).
+
+### History, schedules and settings
+
+| Method | Does |
+| --- | --- |
+| `undo(turns)`, `redo()` | Take back the last turns, or bring them back. Return a `HeadMoveReport`. |
+| `edit(turn_id, input)` | Replaces an earlier message and runs from there. |
+| `compact(Option<String>)` | Summarizes older history now, with optional instructions. |
+| `checkpoints()`, `restore_files(RestoreRequest)` | File checkpoints. |
+| `schedule_once(at, input)` | Delivers `input` once, at `ScheduleAt::EpochMs(ms)` or after a `Duration`. Durable across restarts. |
+| `schedule_every(interval, input)` | Delivers `input` every `interval`, at least one second. After downtime, a schedule that came due fires once soon after restart, then keeps its original boundaries. |
+| `schedules()`, `cancel_schedule(id)` | List and cancel schedules, including ones the agent set. |
+| `set_timezone(zone)`, `timezone()` | The IANA zone that stamps this session's messages. |
+| `set_permission_mode(Option<PermissionMode>)`, `permission_mode()` | This session's permission mode. |
+| `add_permission_rule(scope, rule)`, `permission_rules()` | Permission rules. |
+| `subagents()`, `resume_subagent`, `answer_subagent`, `stop_subagent`, `discard_subagent` | This session's subagents. |
+| `check_proactive()`, `check_proactive_with(context, force)` | Runs a proactive check now. |
+| `delete()`, `export()` | Erase or export everything stored for this session and its subagents. |
+
+## TurnInput
+
+What `send`, `run`, `edit` and the schedule methods accept. `&str`, `String` and `serde_json::Value` convert into it.
+
+| Item | Does |
+| --- | --- |
+| `TurnInput::text(message)` | A text message. |
+| `TurnInput::json(payload)` | A JSON payload, for a port with a structured input. |
+| `with_attachments(Vec<ContentPart>)` | Adds images, documents or text files. |
+| `with_host_truth(Value)` | Facts from your app that the model should trust over the conversation, such as the user's plan. See [Prompts and context](/docs/concepts/prompts-and-context). |
+
+Schedules carry a payload only: an input with attachments or host truth fails with `RuntimeError::Validation`.
+
+## TurnResult
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `turn_id` | `String` | The turn. |
+| `text` | `String` | The model's final text. |
+| `output` | `Value` | The output a port with an output schema produced. |
+| `outcome` | `TurnOutcome` | How the turn ended. |
+| `usage` | `TokenUsage` | Tokens used. |
+| `cost` | `f64` | Cost in US dollars, from the catalog's prices. |
+
+`TurnOutcome` has five variants. Each carries `usage`.
+
+| Variant | Meaning |
+| --- | --- |
+| `Completed { output, .. }` | The turn answered. |
+| `Suspended { interaction, .. }` | The turn waits for a person. `interaction` is a `PendingInteraction` with `interaction_id`, `kind`, `prompt` and `payload`. |
+| `GateFailed { last_draft, diagnostics, .. }` | The port's verifier gate rejected every draft. |
+| `Failed { code, detail, .. }` | The turn failed. `code` is a `borril_kernel::FailureCode` (not in the prelude), such as `ModelFatal`, `Cancelled` or `RecoveryRequired`. |
+| `BudgetExhausted { output, .. }` | The turn reached its spend cap plus its wrap-up allowance. `output` is Borril's closing message. |
+
+## TurnStream
+
+A `TurnStream` is a `futures::Stream` of `AgentEvent` for one turn. Iterate it with `StreamExt::next`. It ends after the turn's terminal event: `TurnFinished`, or `Suspended`. If events were dropped because the reader fell behind, it yields a `Gap` and then recovers the terminal event from the store.
+
+| Method | Does |
+| --- | --- |
+| `turn_id()` | The turn this stream follows. |
+| `collect_result().await` | Consumes the stream and returns the `TurnResult`, whether the turn completed, suspended or failed. |
+
+## AgentEvent
+
+`AgentEvent` is serialized with a `type` tag in snake case. Most variants carry `turn_id`. Text events carry `item_id` and `stream_gen`: a `StreamReset` with a newer generation discards text streamed under an older one.
+
+| Variant | Fields | Sent when |
+| --- | --- | --- |
+| `TurnStarted` | `port_id` | A turn starts. |
+| `UserMessage` | `text`, `attachments`, `source: MessageSource`, `steer` | Right after `TurnStarted`, or when a steer is accepted. Known secrets are masked. |
+| `MessageStart`, `MessageDelta { delta }`, `MessageEnd { text }` | | The model writes text. |
+| `ReasoningDelta` | `delta` | The model streams its reasoning. |
+| `ToolCallArgsDelta` | `call_id`, `tool_name`, `index`, `delta` | Arguments stream in. Display only; never redacted or used to run the call. |
+| `ToolCallStarted` | `call_id`, `tool_name`, `args` | A call starts, with its complete arguments. |
+| `ToolCallProgress` | `call_id`, `tool_name`, `progress: ToolProgress` | A tool reports progress. |
+| `ToolCallFinished` | `call_id`, `tool_name`, `result`, `is_error`, `duration_ms`, `details` | A call ends. `details` is display data the model never sees. |
+| `ToolJudged` | `call_id`, `tool_name`, `decision` | The permission judge decided a call. |
+| `Usage` | `step_index`, `provider`, `model`, `usage`, `cost_usd`, `turn_spend`, `context` | A model call finished. |
+| `Retrying` | `attempt`, `delay_ms`, `reason` | A model call is retried. |
+| `StreamReset` | `stream_gen`, `reason` | The model stream restarted. |
+| `CompactionStarted`, `Compaction`, `CompactionFailed` | `reason`, ... | History is summarized. |
+| `SubagentProgress` | `subagent_id`, `status` | A subagent changed state. |
+| `Suspended` | `interaction: PendingInteraction` | The turn waits for an answer. Terminal for the stream. |
+| `InteractionAnswered` | `interaction_id`, `approved`, `answers`, `by` | Someone answered. The first valid answer wins. |
+| `TurnFinished` | `outcome: TurnOutcome` | The turn ended. Terminal. |
+| `PermissionModeChanged` | `mode` | The session's permission mode changed. |
+| `TurnsUndone`, `TurnsRedone` | `report` | Undo or redo moved the head. |
+| `Gap` | `missed`, `channel: GapChannel` | Events were dropped for a slow reader. |
+
+`event.turn_id()` returns the turn an event belongs to, if any. `MessageSource` is `Host { by }`, `Schedule`, `Proactive` or `Agent { from }`. See [Events](/docs/concepts/events) for how live and durable events relate.

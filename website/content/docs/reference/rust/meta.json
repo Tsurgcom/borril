@@ -1,0 +1,12 @@
+{
+  "title": "Rust crates",
+  "pages": [
+    "index",
+    "runtime",
+    "agents",
+    "tools",
+    "stores",
+    "providers",
+    "plugins"
+  ]
+}

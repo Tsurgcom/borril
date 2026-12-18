@@ -1,0 +1,204 @@
+---
+title: The interactive terminal
+description: Keys, slash commands, file mentions, approvals, dialogs, undo and shell completions in borril chat, repl and agent.
+---
+
+`borril chat`, `borril repl` and `borril agent` share one terminal interface. This page lists its keys, slash commands and prompts. It writes into your terminal's own scrollback and redraws only a live region at the bottom: the reply still streaming, running tool calls, the input, its completion menu and a status bar. Search, selection, copy and scrollback work as they do for any other program, and the output stays after you exit.
+
+```text
+support.py · agent support · user ada (login name) · support.borril.db
+/help lists commands · @ attaches a file · Ctrl-G opens $EDITOR · Ctrl-D exits
+┄ earlier messages not shown ┄
+› Refund A-1001, it arrived damaged
+⏺ refund_order A-1001
+  ⎿ refunded A-1001
+Refunded A-1001.
+›
+```
+
+Opening an agent shows a header naming the agent, the user, where the user came from and the database, then the last few exchanges, a marker when older messages are not shown, and any pending approval.
+
+## Keys
+
+### Sending
+
+| Key | Action |
+| --- | --- |
+| Enter | Send the message. While the agent works, steer the running turn with it. |
+| Alt+Enter, Tab | While the agent works, queue the message for after the turn. When idle, Alt+Enter adds a line. |
+| `>>` at the start | Queue the rest of the line for after the turn. |
+| Shift+Enter, Ctrl+J | Add a line. |
+| `\` at the end of the line | Enter adds a line instead of sending. |
+| Ctrl+G | Edit the message in `$VISUAL`, else `$EDITOR`, else `vi`. |
+
+[Turns](/docs/concepts/turns) explains how steering and queued messages differ.
+
+### Control
+
+| Key | Action |
+| --- | --- |
+| Esc | Interrupt the running turn. In a question from the agent, decline it. Closes the completion menu first when it is open. |
+| Ctrl+C | Interrupt the running turn. When idle, clear the input. On an empty input, press it again within two seconds to exit. |
+| Ctrl+D | Exit when the input is empty. Otherwise delete the character under the cursor. |
+| Ctrl+L | Clear the screen. |
+| Ctrl+O | Print the latest tool call's full output. |
+
+### Editing
+
+| Key | Action |
+| --- | --- |
+| ←, →, Ctrl+B, Ctrl+F | Move one character. |
+| Ctrl+←, Ctrl+→, Alt+B, Alt+F | Move one word. |
+| Home, End, Ctrl+A, Ctrl+E | Move to the start or end of the line. |
+| ↑, ↓ | Move between lines of a multi-line message. At the first or last line, recall earlier messages typed in this session. In a menu, move the selection. |
+| Backspace, Delete | Delete a character. |
+| Ctrl+Backspace, Alt+Backspace, Ctrl+W | Delete the word before the cursor. |
+| Alt+D | Delete the word after the cursor. |
+| Ctrl+U | Delete to the start of the line. |
+| Ctrl+K | Delete to the end of the line. |
+| Tab, Enter in a menu | Accept the highlighted command or file. |
+
+## Slash commands
+
+Type `/` to open the command menu. `/help` lists the commands with their arguments and kinds. For a file agent with no commands of its own, it prints:
+
+```text
+commands:
+  /compact        [instructions]   session  Summarize older history now
+  /effort         <effort>         session  Switch the reasoning effort of the current model
+  /exit                                     Leave
+  /export                          session  Export everything stored for this conversation
+  /help                                     List the commands
+  /model          [model [effort]] session  Show or switch the model this conversation uses
+  /reasoning                                Show or hide reasoning
+  /redo                            session  Bring back what the last /undo took back
+  /status                                   Show context, cache and cost
+  /undo           [n]              session  Take back the last turns; tool side effects stay done
+  /clear                                    Clear this agent's conversation and memory
+  /plan                                     Toggle plan mode: the agent reads and plans without changing anything
+  /expand         [n]                       Show a tool call's full output; 1 is the latest (also Ctrl+O)
+```
+
+| Command | What it does |
+| --- | --- |
+| `/help` | List the commands, then the keys. |
+| `/exit`, `/quit` | Leave. |
+| `/status` | Print the model, context use, prompt cache time left, tokens and the cost of the turn and the conversation. |
+| `/model [model [effort]]` | Without arguments, show the current model and those you can switch to. With a `provider/model`, switch this conversation to it. `/model default` goes back to the agent's own. |
+| `/effort LEVEL` | Switch the reasoning effort of the current model. |
+| `/reasoning` | Show or hide the model's reasoning. |
+| `/compact [instructions]` | Summarize older history now, optionally guided by your instructions. |
+| `/undo [n]` | Take back the last `n` turns, 1 by default. Tool side effects stay done, and the terminal lists the calls that ran. |
+| `/redo` | Bring back what the last `/undo` took back. |
+| `/export` | Export everything stored for this conversation. |
+| `/clear` | Ask for confirmation, then delete this user's conversation and memory. The same agent continues empty. |
+| `/plan` | Toggle plan mode: the agent reads and proposes a plan and changes nothing until you approve it. |
+| `/expand [n]` | Print the full output of a tool call; 1 is the latest. |
+
+Session commands (marked `session`) typed during a turn wait until the agent has no running or queued turn, because you mean the conversation as it stands once the reply ends.
+
+```text
+› /model
+model anthropic/claude-sonnet-5-5
+  ▸ anthropic/claude-sonnet-5-5  efforts: low, medium, high, max
+switch with /model NAME [effort], /effort LEVEL, or /model default
+```
+
+```text
+› /status
+anthropic/claude-sonnet-5-5 · ctx 0% of 111.6k · cache 5m00s · in 0 out 0 · cache r 0 w 0 hit 0% · turn $0.0000 · session $0.0000
+```
+
+An agent's own commands (prompt templates, skills and handlers registered by the host) appear in the same menu, tagged with their kind. `borril agent` adds the commands in your and the project's command folders. See [Extensions](/docs/cli/extensions). Each agent keeps one conversation per user, so `/new`, `/fork`, `/sessions`, `/resume` and `/delete` are not available:
+
+```text
+/new is not available here: each agent keeps one conversation per user; /clear empties it
+```
+
+On another user's agent without `--write`, only the read commands work: `/help`, `/exit`, `/quit`, `/status`, `/reasoning`, `/model` without arguments, `/export`, `/checkpoints` and `/expand`.
+
+## Mention files
+
+Type `@` to complete a path from the project, the files under the current directory that `.gitignore` and hidden-file rules don't leave out. Sending a message with `@path` attaches that file:
+
+```text
+› Does @src/orders.py handle partial refunds?
+```
+
+A text file travels as an attachment that wraps its contents in a `<file path="…">` element, and the message stays as you typed it in the history. Credentials in the file are masked as `***` before it is sent. An image (`png`, `jpg`, `jpeg`, `gif`, `webp`) is attached as an image, and you can name it by path without `@`, for example by dropping it onto the terminal. `~/` expands to your home directory.
+
+| Limit | Value |
+| --- | --- |
+| A text file | 256 KiB |
+| An image | 5 MiB |
+| All attachments of one message | 8 MiB |
+
+A file that is too large, unreadable, or neither text nor a supported image is skipped with a warning, and the message is sent without it.
+
+## Approvals
+
+A tool call that needs a person's approval, under the session's [permission mode](/docs/concepts/permissions#permission-modes), suspends the turn. The terminal shows the call, its arguments, a diff for an edit, and the choices:
+
+```text
+? Approve tool 'refund_order'?
+  ⏺ refund_order A-1001
+    {
+      "order_id": "A-1001",
+      "reason": "damaged"
+    }
+  Run refund_order?
+    1. Approve · Run this call once.
+    2. Approve and allow similar calls · Run it, and run matching calls in this conversation without asking.
+    3. Reject · Don't run it. Your words, if any, tell the model why.
+approve? [y]es / [n]o [reason] / [a]lways / [e]xplain › y
+⏺ refund_order A-1001 · 2ms
+  ⎿ refunded A-1001
+Refunded A-1001.
+```
+
+| Answer | Effect |
+| --- | --- |
+| `y`, `yes`, or `1` | Run this call once. |
+| `a`, `always`, or `2` | Run it, and run matching calls in this conversation without asking. |
+| `n` or `no`, optionally followed by a reason, or `3` | Don't run it. The model reads the reason, else "denied by user". |
+| Enter on an empty line | Choose the highlighted option, `1` at first. |
+| `e`, `explain` | Print the call's full arguments and the permission rule that answering `always` would add. |
+
+A plan approval takes `y`, or `n` with feedback for the plan. The approval reaches every attached terminal, and the first answer wins. See [Attach to a running agent](/docs/cli/attach).
+
+## Questions from the agent
+
+When the agent asks you a question, the terminal shows a dialog with numbered options. Answer by number, or in your own words when the question allows it. Type `/decline [reason]` or press Esc to decline.
+
+## Recovery
+
+If a turn stopped during a tool call, for example because the process was killed, the tool may or may not have run. The turn fails with the code `RecoveryRequired`, and Borril never runs the call twice. The terminal says so and asks what to do. Answer `c` or `continue` to send the agent a message asking it to check the tool's effects and carry on, or `d`, `dismiss` or Enter to leave the turn as it ended.
+
+## Undo and file restore
+
+`/undo` moves the conversation back. Tool side effects stay done, and the terminal names the calls that ran:
+
+```text
+↶ undid 1 turn
+  ⚠ refund_order ran and is not undone
+```
+
+In `borril agent`, when the turns you undid changed files, the terminal offers to restore them from checkpoints. Files are restored only when you say so. See [The coding agent](/docs/cli/coding-agent).
+
+## Output
+
+Replies render as Markdown once each block is complete, with code highlighted line by line. Tool calls are compact blocks of a header, a few lines of output or a short diff. `/expand` or Ctrl+O prints one in full. Links print their URL beside their text. The terminal strips control and escape sequences from all model, tool and host text, so that text can't move the cursor or rewrite the screen.
+
+`--no-reasoning` and `--no-tools` hide reasoning and tool calls. `/reasoning` toggles reasoning during a session.
+
+With `NO_COLOR` set, or `TERM=dumb`, the terminal prints plain appended text with no colours and no cursor movement.
+
+## Shell completions
+
+`borril completions SHELL` prints a completion script for `bash`, `elvish`, `fish`, `powershell` or `zsh`:
+
+```sh
+borril completions bash > ~/.local/share/bash-completion/completions/borril
+borril completions zsh > ~/.zfunc/_borril
+borril completions fish > ~/.config/fish/completions/borril.fish
+```

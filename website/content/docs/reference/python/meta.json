@@ -1,0 +1,13 @@
+{
+  "title": "Python SDK",
+  "pages": [
+    "index",
+    "agent",
+    "tools",
+    "events",
+    "extensions",
+    "time-and-dialogs",
+    "client",
+    "types"
+  ]
+}

@@ -1,0 +1,341 @@
+---
+title: Model catalog
+description: The catalog file format that describes providers, models, limits and prices, and the full list of built-in models.
+---
+
+The model catalog tells Borril which providers exist, how to reach them, and each model's context window, output limit, capabilities and price. Borril uses it to build provider clients, size the context, decide when to compact and count spend. You add or change a model with a catalog file, without a new build. This page covers the file format and lists the built-in models. To choose and configure a model, see [Models and providers](/docs/guides/models-and-providers).
+
+## Layers
+
+The catalog is built from layers, each merged field by field over the one before:
+
+1. The built-in catalog, compiled into every binary. Its models are listed [below](#built-in-models).
+2. Files named in `BORRIL_MODELS`, separated by `:`.
+3. The config file's `models_file`, `models_files` and `[catalog]` table. See [Configuration](/docs/reference/configuration#catalog).
+4. `borrild --models` files, then `[daemon] models` files.
+5. In Rust, documents you merge with `ModelCatalog::merge_file`, `merge_document` or `refresh_remote`.
+
+A later layer changes only the fields it sets. A provider or model it doesn't name stays as it was.
+
+## File format
+
+A catalog file is JSON:
+
+```json title="models.json"
+{
+  "version": 1,
+  "providers": {
+    "local": {
+      "name": "Local server",
+      "api": "openai_chat",
+      "base_url": "http://localhost:8080/v1",
+      "options": { "cache_mode": "LocalSlot" },
+      "models": {
+        "qwen-coder": {
+          "context_window": 32768,
+          "max_output_tokens": 4096,
+          "pricing": { "input": 0.10, "output": 0.40 }
+        }
+      }
+    },
+    "anthropic": {
+      "models": {
+        "claude-sonnet-5-5": { "max_output_tokens": 32000 }
+      }
+    }
+  }
+}
+```
+
+With this file, `local/qwen-coder` becomes a model, and `anthropic/claude-sonnet-5-5` keeps every built-in field except its output limit.
+
+### Top level
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `version` | number | — | The format version. The built-in catalog is version `1`. |
+| `model_defaults` | model | — | Fields every model gets unless its provider or the model sets them. |
+| `providers` | object | — | Providers by ID. The ID is the `provider` part of `provider/model`. |
+
+The built-in `model_defaults` are a context window of 128,000 tokens, 16,384 output tokens, tool calls on, text input, and system messages allowed mid-conversation.
+
+### Provider
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | string | — | A display name. |
+| `api` | string | `openai_chat` | The provider's API, see [Provider APIs](#provider-apis). |
+| `base_url` | string | — | The API's base URL. |
+| `base_url_env` | list of strings | — | Variables whose first set value replaces `base_url`. |
+| `api_key_env` | list of strings | — | Variables to read the API key from, first set value wins. |
+| `headers` | object of strings | — | Extra headers on every request. |
+| `options` | object | — | Adapter options, see [Provider options](#provider-options). |
+| `model_defaults` | model | — | Fields every model of this provider gets unless the model sets them. |
+| `models` | object | — | Models by ID. The ID is the `model` part of `provider/model`. |
+
+The built-in file also carries `aliases`, `requires_api_key` and `local` on some providers. The catalog reader ignores them, and the config file's `[catalog]` table rejects them.
+
+A provider whose API is `anthropic_messages` or `openai_responses`, or that has `api_key_env` but no `base_url_env`, is registered only when a key is set. Other providers are registered when a key or URL variable is set. A provider you add yourself with a `base_url` and no key requirement is always registered.
+
+### Model
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `name` | string | — | A display name. |
+| `family` | string | — | The model family, such as `claude-sonnet`. |
+| `aliases` | list of strings | — | Other IDs that resolve to this model. |
+| `context_window` | number | — | Tokens the model reads and writes in one request. |
+| `max_input_tokens` | number | — | The most prompt tokens, when the provider accepts fewer than the context window. |
+| `max_output_tokens` | number | — | The most tokens in one reply. |
+| `pricing` | object | — | Prices, see [Pricing](#pricing). |
+| `capabilities` | object | — | What the model supports, see below. |
+| `knowledge_cutoff` | string | — | A date such as `2026-01-31`. |
+| `release_date` | string | — | A date. |
+| `deprecated` | boolean | — | Marks a model the provider is retiring. |
+| `extra` | any | — | Free-form data kept with the model. |
+
+`capabilities` keys:
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `reasoning` | boolean | — | The model can reason before it answers. |
+| `reasoning_efforts` | list of strings | — | The efforts it accepts, such as `low`, `medium`, `high`, `xhigh` and `max`. |
+| `adaptive_thinking` | boolean | — | The model decides how long to think. |
+| `thinking_always_on` | boolean | — | Reasoning can't be turned off. |
+| `input_modalities` | list of strings | — | `text`, `image`, `pdf` and so on. |
+| `output_modalities` | list of strings | — | What the model produces. |
+| `tool_call` | boolean | — | The model can call tools. |
+| `structured_output` | boolean | — | The model can follow a JSON schema for its answer. |
+| `strict_tools` | boolean | — | The provider enforces tool schemas. |
+| `web_search` | boolean | — | The provider can run a web search with its own search tool. |
+| `prompt_cache` | boolean | — | The provider caches prompts. |
+| `mid_convo_system` | boolean | — | System messages are allowed mid-conversation. |
+| `temperature` | boolean | — | The model accepts a temperature. |
+| `interleaved_reasoning_field` | string | — | The response field that carries reasoning between tool calls. |
+
+### Resolving a model
+
+A model reference is `provider/model`. Matching ignores case and tries, in order: the model ID under the named provider, the same ID under any provider, then aliases. Provider names `google` and `google-ai` mean `gemini`, and `llamacpp` and `llama-cpp` mean `llama_cpp`.
+
+A model the catalog doesn't list still runs with the defaults of its provider and of the catalog, and no price. The production profile refuses to register an agent whose model is unknown, or that has a spend cap while its model has no price. See [Models](/docs/concepts/models).
+
+## Provider APIs
+
+| `api` | Also accepted | Adapter |
+| --- | --- | --- |
+| `anthropic_messages` | `anthropic` | Anthropic Messages API, with explicit cache breakpoints. |
+| `openai_responses` | `openai` | OpenAI Responses API. |
+| `openai_chat` | `openai_compat`, `openai_completions` | OpenAI-compatible Chat Completions, used by most other providers and local servers. |
+
+## Provider options
+
+`options` tunes the adapter. Keys an adapter doesn't use are ignored.
+
+| Option | Applies to | Default | Description |
+| --- | --- | --- | --- |
+| `cache_mode` | all | `ExplicitBreakpoints` for `anthropic_messages`, else `ImplicitPrefix` | How prompt caching works: `ExplicitBreakpoints`, `ImplicitPrefix`, `ExplicitHandle` or `LocalSlot` for a local server. Snake case (`local_slot`) is also accepted. |
+| `cache_ttl_secs` | all | `300` | How long the provider keeps a cached prompt. |
+| `idle_compaction_ttl_secs` | all | — | Compact an idle conversation before its cache would expire after this many seconds. |
+| `utility_model` | all | — | A cheaper model of the same provider that Borril suggests for side work, such as summaries, when it costs less than the main model. |
+| `api_version` | `anthropic_messages` | — | The `anthropic-version` header. |
+| `max_tokens` | `anthropic_messages`, `openai_chat` | — | Output tokens to request when the model sets none. |
+| `stateful_continuation` | `openai_responses` | — | Continue from the previous response on the server instead of resending the conversation. |
+| `max_output_tokens` | `openai_responses` | — | Output tokens to request. |
+| `max_tokens_field` | `openai_chat` | — | `max_completion_tokens` sends the limit under that name instead of `max_tokens`. |
+| `send_prompt_cache_key` | `openai_chat` | `false` | Send a prompt cache key. |
+| `cache_prompt` | `openai_chat` | `false` | Ask a local server to keep the prompt in its slot. |
+| `send_stream_options_usage` | `openai_chat` | `true` | Ask for token usage in the stream. |
+| `replay_reasoning_content` | `openai_chat` | `false` | Send earlier reasoning back as `reasoning_content`. |
+| `replay_reasoning_details` | `openai_chat` | `false` | Send earlier reasoning back as `reasoning_details`. |
+
+## Pricing
+
+Prices are US dollars per million tokens.
+
+| Key | Also accepted | Default | Description |
+| --- | --- | --- | --- |
+| `input` | `input_per_mtok_usd` | — | Uncached prompt tokens. Required for the model to have a price. |
+| `output` | `output_per_mtok_usd` | `0` | Output tokens. |
+| `cache_read` | `cached_read_per_mtok_usd` | the `input` price | Prompt tokens read from the cache. |
+| `cache_write` | `cache_write_per_mtok_usd` | the `input` price | Prompt tokens written to the cache. |
+| `cache_write_1h` |  | — | The price of a one-hour cache write. Accepted and stored. Spend is counted with `cache_write`. |
+| `reasoning` | `reasoning_per_mtok_usd` | — | Reasoning tokens, when they cost more than output. Only the difference from `output` is added. |
+
+A turn's cost is uncached input × `input` + cache reads × `cache_read` + cache writes × `cache_write` + output × `output`, plus reasoning tokens × (`reasoning` − `output`) when `reasoning` is set. Spend limits count in micro-dollars.
+
+A host can also register a price in code, which wins over the catalog: `RuntimeBuilder::pricing` and `BorrilRuntime::register_pricing` in Rust, the `pricing` argument in Python, or `registry.register_pricing` on the wire. Such a price applies to a model ID or to every model whose ID starts with the pattern, longest pattern first.
+
+## Remote catalogs
+
+In Rust, `ModelCatalog::refresh_remote` fetches a catalog over HTTP and merges it. `RemoteCatalogSource` names the URL and a format:
+
+| Format | Source |
+| --- | --- |
+| `borril` | A catalog file in the format above. |
+| `models_dev` | The models.dev API. |
+| `open_router` | OpenRouter's model list. |
+| `open_ai_models` | An OpenAI-style `/models` list, for the provider given with `with_provider_id` (default `openai_compat`). |
+
+With `with_cache_path(path, ttl)` the response is cached on disk and reused for `ttl` (default 6 hours), and later fetches send `If-None-Match` and `If-Modified-Since`. A failed fetch keeps the catalog as it was and reports a warning. See the [providers reference](/docs/reference/rust/providers).
+
+## Built-in models
+
+This table is generated from the built-in catalog. Context and output are in tokens (K = 1,000, M = 1,000,000), with K values rounded down. Prices are dollars per million tokens.
+
+`ollama`, `llama_cpp` and `vllm` list no models: any model your server serves runs as `ollama/NAME` (and so on) with the catalog defaults and a price of zero. Their default URLs and variables are in [Environment variables](/docs/reference/environment#provider-credentials-and-endpoints).
+
+### Anthropic (`anthropic`)
+
+| Model | Context | Max output | Input | Output | Cache read | Cache write | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `anthropic/claude-fable-5` | 1M | 128K | 10 | 50 | 1 | 12.5 |  |
+| `anthropic/claude-fable-5-1` | 1M | 128K | 10 | 50 | 0.25 | 12.5 |  |
+| `anthropic/claude-fable-5-2` | 1M | 128K | 8 | 40 | 0.2 | 10 |  |
+| `anthropic/claude-haiku-4-5` | 200K | 64K | 1 | 5 | 0.1 | 1.25 | aliases: `claude-haiku-4-5-20251001` |
+| `anthropic/claude-haiku-5-5` | 1M | 128K | 0.1 | 0.5 | 0.01 | 0.125 |  |
+| `anthropic/claude-opus-4-5` | 200K | 64K | 5 | 25 | 0.5 | 6.25 | deprecated; aliases: `claude-opus-4-5-20251101` |
+| `anthropic/claude-opus-4-6` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
+| `anthropic/claude-opus-4-7` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
+| `anthropic/claude-opus-4-8` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
+| `anthropic/claude-opus-5` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
+| `anthropic/claude-opus-5-5` | 1M | 128K | 4 | 20 | 0.2 | 5 |  |
+| `anthropic/claude-sonnet-4-5` | 200K | 64K | 3 | 15 | 0.3 | 3.75 | deprecated; aliases: `claude-sonnet-4-5-20250929` |
+| `anthropic/claude-sonnet-4-6` | 1M | 128K | 3 | 15 | 0.3 | 3.75 |  |
+| `anthropic/claude-sonnet-5` | 1M | 128K | 2 | 10 | 0.2 | 2.5 |  |
+| `anthropic/claude-sonnet-5-5` | 1M | 128K | 2 | 10 | 0.1 | 2.5 |  |
+
+### OpenAI (`openai`)
+
+| Model | Context | Max output | Input | Output | Cache read | Cache write | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `openai/gpt-4.1` | 1.04758M | 32K | 2 | 8 | 0.5 | 2 | deprecated |
+| `openai/gpt-4.1-mini` | 1.04758M | 32K | 0.4 | 1.6 | 0.1 | 0.4 | deprecated |
+| `openai/gpt-4o` | 128K | 16K | 2.5 | 10 | 1.25 | 2.5 | deprecated |
+| `openai/gpt-4o-2024-08-06` | 128K | 16K | 2.5 | 10 | 1.25 | 2.5 | deprecated |
+| `openai/gpt-4o-2024-11-20` | 128K | 16K | 2.5 | 10 | 1.25 | 2.5 | deprecated |
+| `openai/gpt-4o-mini` | 128K | 16K | 0.15 | 0.6 | 0.075 | 0.15 | deprecated |
+| `openai/gpt-5.1` | 400K | 128K | 1.25 | 10 | 0.125 | 1.25 | deprecated; max input 272K |
+| `openai/gpt-5.2` | 400K | 128K | 1.75 | 14 | 0.175 | 1.75 | max input 272K |
+| `openai/gpt-5.2-pro` | 400K | 128K | 21 | 168 | 21 | 21 | max input 272K |
+| `openai/gpt-5.3-codex` | 400K | 128K | 1.75 | 14 | 0.175 | 1.75 | deprecated; max input 272K |
+| `openai/gpt-5.4` | 1.05M | 128K | 2.5 | 15 | 0.25 | 2.5 | max input 922K |
+| `openai/gpt-5.4-mini` | 400K | 128K | 0.75 | 4.5 | 0.075 | 0.75 | max input 272K |
+| `openai/gpt-5.4-nano` | 400K | 128K | 0.2 | 1.25 | 0.02 | 0.2 | deprecated; max input 272K |
+| `openai/gpt-5.4-pro` | 1.05M | 128K | 30 | 180 | 30 | 30 | max input 922K |
+| `openai/gpt-5.5` | 1.05M | 128K | 5 | 30 | 0.5 | 5 | max input 922K |
+| `openai/gpt-5.5-pro` | 1.05M | 128K | 30 | 180 | 30 | 30 | max input 922K |
+| `openai/gpt-5.6` | 1.05M | 128K | 5 | 30 | 0.5 | 6.25 | max input 922K |
+| `openai/gpt-5.6-luna` | 1.05M | 128K | 0.2 | 1.2 | 0.02 | 0.25 | max input 922K |
+| `openai/gpt-5.6-sol` | 1.05M | 128K | 5 | 30 | 0.5 | 6.25 | max input 922K |
+| `openai/gpt-5.6-terra` | 1.05M | 128K | 2 | 12 | 0.2 | 2.5 | max input 922K |
+| `openai/gpt-6-astra` | 1.05M | 128K | 10 | 50 | 1 | 12.5 | max input 922K |
+| `openai/gpt-6-astra-healthcare` | 1.05M | 128K | 10 | 50 | 1 | 10 | max input 922K |
+| `openai/gpt-6-luna` | 1.05M | 128K | 0.1 | 0.5 | 0.01 | 0.125 | max input 922K |
+| `openai/gpt-6-luna-healthcare` | 1.05M | 128K | 0.1 | 0.5 | 0.01 | 0.125 | max input 922K |
+| `openai/gpt-6-sol` | 1.05M | 128K | 2 | 10 | 0.2 | 2.5 | max input 922K |
+| `openai/gpt-6.1-sol` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K |
+| `openai/gpt-6.1-sol-healthcare` | 1.05M | 128K | 2 | 10 | 0.1 | 2 | max input 922K |
+| `openai/gpt-6.1-terra` | 1.05M | 128K | 1 | 5 | 0.05 | 1.25 | max input 922K |
+| `openai/gpt-6.1-terra-healthcare` | 1.05M | 128K | 1 | 5 | 0.05 | 1.25 | max input 922K |
+| `openai/gpt-6.2-astra` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K |
+| `openai/gpt-6.2-astra-healthcare` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K |
+| `openai/gpt-6.2-sol` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K |
+| `openai/gpt-6.2-sol-healthcare` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K |
+| `openai/gpt-6.3-astra` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K |
+| `openai/gpt-6.3-astra-healthcare` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K |
+| `openai/gpt-daybreak-blue-latest` | 1.05M | 128K | 5 | 30 | 0.5 | 6.25 | deprecated; max input 922K |
+| `openai/gpt-daybreak-red-latest` | 400K | 128K | 12.5 | 75 | 1.25 | 15.625 | deprecated; max input 272K |
+
+### Google Gemini (`gemini`)
+
+| Model | Context | Max output | Input | Output | Cache read | Cache write | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `gemini/gemini-2.5-flash` | 1.04858M | 65K | 0.3 | 2.5 | 0.03 | 0.3 | deprecated |
+| `gemini/gemini-2.5-flash-lite` | 1.04858M | 65K | 0.1 | 0.4 | 0.01 | 0.1 |  |
+| `gemini/gemini-2.5-pro` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.75 | deprecated |
+| `gemini/gemini-3-flash-preview` | 1.04858M | 65K | 0.5 | 3 | 0.05 | 0.5 |  |
+| `gemini/gemini-3.1-flash-lite` | 1.04858M | 65K | 0.25 | 1.5 | 0.025 | 0.25 | deprecated |
+| `gemini/gemini-3.1-pro-preview` | 1.04858M | 65K | 2 | 12 | 0.2 | 2 |  |
+| `gemini/gemini-3.1-pro-preview-customtools` | 1.04858M | 65K | 2 | 12 | 0.2 | 2 |  |
+| `gemini/gemini-3.5-flash` | 1.04858M | 65K | 1.5 | 9 | 0.15 | 1.5 | deprecated |
+| `gemini/gemini-3.5-flash-lite` | 1.04858M | 65K | 0.3 | 2.5 | 0.03 | 0.3 |  |
+| `gemini/gemini-3.6-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.75 |  |
+| `gemini/gemini-3.7-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.75 | deprecated |
+| `gemini/gemini-3.8-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.75 |  |
+| `gemini/gemini-4-argon` | 1.04858M | 32K | 4 | 20 | 0.2 | 4 | deprecated |
+| `gemini/gemini-4-carbon` | 1.04858M | 32K | 4 | 20 | 0.2 | 4 |  |
+| `gemini/gemini-4-hydrogen` | 1.04858M | 65K | 1.5 | 7.5 | 0.075 | 1.5 |  |
+| `gemini/gemini-4-neon` | 1.04858M | 65K | 3 | 15 | 0.15 | 3 |  |
+| `gemini/gemini-flash-latest` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.75 |  |
+| `gemini/gemini-flash-lite-latest` | 1.04858M | 65K | 0.3 | 2.5 | 0.03 | 0.3 |  |
+| `gemini/gemini-pro-latest` | 1.04858M | 65K | 2 | 12 | 0.2 | 2 |  |
+
+### DeepSeek (`deepseek`)
+
+| Model | Context | Max output | Input | Output | Cache read | Cache write | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `deepseek/deepseek-flash` | 1.04858M | 393K | 0.15 | 0.6 | 0.003 | 0.15 |  |
+| `deepseek/deepseek-v4-flash` | 1.04858M | 393K | 0.15 | 0.6 | 0.003 | 0.15 | deprecated |
+| `deepseek/deepseek-v4-flash-vision-exp` | 1.04858M | 393K | 0.15 | 0.6 | 0.003 | 0.15 | deprecated |
+| `deepseek/deepseek-v4-pro` | 1.04858M | 393K | 0.66 | 1.98 | 0.022 | 0.66 |  |
+
+### OpenRouter (`openrouter`)
+
+| Model | Context | Max output | Input | Output | Cache read | Cache write | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `openrouter/anthropic/claude-fable-5` | 1M | 128K | 10 | 50 | 1 | 12.5 |  |
+| `openrouter/anthropic/claude-fable-5.1` | 1M | 128K | 10 | 50 | 0.25 | 12.5 |  |
+| `openrouter/anthropic/claude-fable-5.2` | 1M | 128K | 8 | 40 | 0.2 | 10 |  |
+| `openrouter/anthropic/claude-haiku-4.5` | 200K | 64K | 1 | 5 | 0.1 | 1.25 |  |
+| `openrouter/anthropic/claude-haiku-5.5` | 1M | 128K | 0.1 | 0.5 | 0.01 | 0.125 |  |
+| `openrouter/anthropic/claude-opus-4.6` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
+| `openrouter/anthropic/claude-opus-4.7` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
+| `openrouter/anthropic/claude-opus-4.8` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
+| `openrouter/anthropic/claude-opus-5` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
+| `openrouter/anthropic/claude-opus-5.5` | 1M | 128K | 4 | 20 | 0.2 | 5 |  |
+| `openrouter/anthropic/claude-sonnet-4.6` | 1M | 128K | 3 | 15 | 0.3 | 3.75 |  |
+| `openrouter/anthropic/claude-sonnet-5` | 1M | 128K | 2 | 10 | 0.2 | 2.5 |  |
+| `openrouter/anthropic/claude-sonnet-5.5` | 1M | 128K | 2 | 10 | 0.1 | 2.5 |  |
+| `openrouter/deepseek/deepseek-v4-pro` | 1.04858M | 393K | 0.89 | 1.5069 | 0.2 | 0.89 |  |
+| `openrouter/google/gemini-2.5-flash-lite` | 1.04858M | 65K | 0.1 | 0.4 | 0.01 | 0.083333 |  |
+| `openrouter/google/gemini-3-flash-preview` | 1.04858M | 65K | 0.5 | 3 | 0.05 | 0.083333 |  |
+| `openrouter/google/gemini-3.1-pro-preview` | 1.04858M | 65K | 2 | 12 | 0.2 | 0.375 |  |
+| `openrouter/google/gemini-3.1-pro-preview-customtools` | 1.04858M | 65K | 2 | 12 | 0.2 | 0.375 |  |
+| `openrouter/google/gemini-3.5-flash-lite` | 1.04858M | 65K | 0.3 | 2.5 | 0.03 | 0.083333 |  |
+| `openrouter/google/gemini-3.6-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.041667 |  |
+| `openrouter/google/gemini-3.8-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.041667 |  |
+| `openrouter/google/gemini-4-carbon` | 1.04858M | 65K | 4 | 20 | 0.2 | 0.375 |  |
+| `openrouter/google/gemini-4-hydrogen` | 1.04858M | 65K | 1.5 | 7.5 | 0.075 | 0.083333 |  |
+| `openrouter/google/gemini-4-neon` | 1.04858M | 65K | 3 | 15 | 0.15 | 0.083333 |  |
+| `openrouter/openai/gpt-5.2` | 400K | 128K | 1.75 | 14 | 0.175 | 1.75 | max input 272K |
+| `openrouter/openai/gpt-5.2-pro` | 400K | 128K | 21 | 168 | 21 | 21 | max input 272K |
+| `openrouter/openai/gpt-5.4` | 1.05M | 128K | 2.5 | 15 | 0.25 | 2.5 | max input 922K |
+| `openrouter/openai/gpt-5.4-mini` | 400K | 128K | 0.75 | 4.5 | 0.075 | 0.75 | max input 272K |
+| `openrouter/openai/gpt-5.4-pro` | 1.05M | 128K | 30 | 180 | 30 | 30 | max input 922K |
+| `openrouter/openai/gpt-5.5` | 1.05M | 128K | 5 | 30 | 0.5 | 5 | max input 922K |
+| `openrouter/openai/gpt-5.5-pro` | 1.05M | 128K | 30 | 180 | 30 | 30 | max input 922K |
+| `openrouter/openai/gpt-5.6-luna` | 1.05M | 128K | 0.2 | 1.2 | 0.02 | 0.25 | max input 922K |
+| `openrouter/openai/gpt-5.6-sol` | 1.05M | 128K | 5 | 30 | 0.5 | 6.25 | max input 922K |
+| `openrouter/openai/gpt-5.6-terra` | 1.05M | 128K | 2 | 12 | 0.2 | 2.5 | max input 922K |
+| `openrouter/openai/gpt-6-astra` | 1.05M | 128K | 10 | 50 | 1 | 12.5 | max input 922K |
+| `openrouter/openai/gpt-6-luna` | 1.05M | 128K | 0.1 | 0.5 | 0.01 | 0.125 | max input 922K |
+| `openrouter/openai/gpt-6-sol` | 1.05M | 128K | 2 | 10 | 0.2 | 2.5 | max input 922K |
+| `openrouter/openai/gpt-6.1-sol` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K |
+| `openrouter/openai/gpt-6.1-terra` | 1.05M | 128K | 1 | 5 | 0.05 | 1.25 | max input 922K |
+| `openrouter/openai/gpt-6.2-astra` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K |
+| `openrouter/openai/gpt-6.2-sol` | 1.05M | 128K | 2 | 10 | 0.1 | 2.5 | max input 922K |
+| `openrouter/openai/gpt-6.3-astra` | 1.05M | 128K | 8 | 40 | 0.4 | 10 | max input 922K |
+
+### Groq (`groq`)
+
+| Model | Context | Max output | Input | Output | Cache read | Cache write | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `groq/llama-3.1-8b-instant` | 131K | 131K | 0.05 | 0.08 | 0.05 | 0.05 | deprecated |
+| `groq/llama-3.3-70b-versatile` | 131K | 32K | 0.59 | 0.79 | 0.59 | 0.59 | deprecated |
+| `groq/openai/gpt-oss-120b` | 131K | 65K | 0.33 | 0.71 | 0.17 | 0.33 |  |
+| `groq/openai/gpt-oss-20b` | 131K | 65K | 0.17 | 0.36 | 0.09 | 0.17 |  |
+| `groq/openai/gpt-oss-safeguard-20b` | 131K | 65K | 0.17 | 0.36 | 0.09 | 0.17 |  |
+| `groq/qwen/qwen3.8-27b` | 131K | 16K | 0.8 | 4 | 0.8 | 0.8 |  |
+
+
+

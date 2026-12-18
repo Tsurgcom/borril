@@ -1,0 +1,15 @@
+{
+  "title": "CLI",
+  "pages": [
+    "index",
+    "chat",
+    "run-and-repl",
+    "agents",
+    "doctor",
+    "attach",
+    "terminal",
+    "coding-agent",
+    "extensions",
+    "configuration"
+  ]
+}

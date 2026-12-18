@@ -1,0 +1,135 @@
+---
+title: Persistence
+description: How Borril stores conversations, fences every write with a lease, keeps one store contract across SQLite and Postgres, and upgrades schemas safely.
+---
+
+Every guarantee Borril makes about crashes and restarts rests on the store. The store keeps an append-only log per instance (the stored state behind a session) and accepts a write only from the process that holds the instance's current lease. This page covers what the store promises, how SQLite and Postgres keep those promises, and how the log stays unrewritten.
+
+## The model
+
+The store holds, per instance: the instance row (lifecycle, fence, lease, counters, checkpoint), an append-only log of frame entries, a durable mailbox, pending steers, suspensions, schedules, durable events, the memory vault, artifacts, traces with cost, and subagent records. All of it sits behind one trait, `BorrilStore` (`borril-runtime/src/store/mod.rs`).
+
+Two rules govern every write:
+
+1. **Persist before execute.** A tool call is stored before it runs.
+2. **Fence every commit.** Every write that changes an instance's state names the fence the writer holds, and the store refuses it if that fence is no longer current.
+
+## Persist before execute
+
+The kernel doesn't emit `ExecuteToolBatch` until the store has acknowledged `PersistToolCalls` (see [Kernel](/docs/internals/kernel#persist-before-execute)). The SQLite store appends the assistant entry with the calls and, in the same transaction, marks the turn's mailbox row as having recorded tool intent.
+
+That flag decides what recovery does with an interrupted turn:
+
+```text
+  turn claimed --> model call --> tool calls stored --> tools run --> commit
+       |               |                 |                  |
+     crash           crash             crash              crash
+       v               v                 v                  v
+   redeliver       redeliver       RecoveryRequired   RecoveryRequired
+   (run again)     (run again)     (never re-run)     (never re-run)
+```
+
+A turn cut off before any tool call was recorded runs again from the start. The worst case is a repeated model call. A turn cut off after is dead-lettered and ends as `Failed` with `RecoveryRequired` and the detail "An interrupted turn may already have run tools. Verify external outcomes before retrying." Borril cannot know whether an external action happened, so it never runs the tool a second time. A message whose turn keeps crashing the process is dead-lettered after five attempts, and the turn fails with `PoisonMessage`.
+
+## Leases and fencing
+
+```text
+  process A                     store                     process B
+  ---------                     -----                     ---------
+  claim  ------------------>  fence 7, lease A
+  write(fence 7) ---------->  ok
+  (stalls past expiry)
+                              lease expired  <---------  claim
+                              fence 8, lease B
+  write(fence 7) ---------->  FenceLost(7, 8)
+  AbortOnFenceLost                                       write(fence 8): ok
+```
+
+`claim_and_hydrate` increments the fence each time an instance changes owner. Every fenced method (`append_frame_fenced`, `pop_mailbox_fenced`, `renew_lease_fenced`, `release_lease_fenced` and the rest) checks the fence inside its transaction. A mismatch returns `StoreError::FenceLost`, the runtime feeds `FenceLost` to the kernel, and the kernel evicts the instance with `AbortOnFenceLost` and no further effects.
+
+A stale process can therefore keep running a tool it started, but it cannot record the result, commit the turn or start another.
+
+## One suite defines the contract
+
+Every method of `BorrilStore` is required. None has a default body. A backend with nothing to do for a method writes the no-op itself. A default that returned an empty list or success would let a new backend compile while it skipped schedules, recovery or deletion.
+
+The contract itself is `run_conformance` in `borril-runtime/src/store/conformance.rs`, generic over the store. A backend implements `ConformanceBackend`, which can open a new store and reopen an existing one as a restarted process would, and calls `run_conformance` from a test. The checks cover persist-before-execute, fencing and lease takeover, mailbox claims, dead letters and idempotency keys, schedules that fire once across a crash, deletion, forks, event cursors, idle-compaction deadlines, recall namespaces and subagent records. Each check starts from an empty store and asserts what was stored, not only that a call succeeded. The checks use nothing but the trait, so a suite written against one backend's tables cannot pass by accident.
+
+SQLite runs the suite in memory and on disk with a restart between steps. Postgres runs it behind the `postgres` cargo feature when `BORRIL_TEST_POSTGRES_URL` is set.
+
+## SQLite
+
+`SqliteStore` (`borril-runtime/src/store/sqlite.rs`) is the default backend. Each connection is opened with:
+
+```text
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = FULL;      -- or NORMAL, via SqliteOptions
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;     -- SqliteOptions::busy_timeout_ms
+PRAGMA temp_store = MEMORY;
+```
+
+WAL lets read-only connections, such as `borril agents list`, read the database while the owner writes. `synchronous = FULL` is the default because an acknowledged commit must survive a power loss. `NORMAL` trades that for throughput when a host opts in.
+
+The memory vault is indexed with an FTS5 virtual table, `vault_fts`, and recall ranks matches by BM25 adjusted by how often an entry was cited.
+
+`borrild` and the CLI hold an exclusive file lock beside the database (`<db>.lock`, in `borrild/src/sys.rs`). That lock makes the process the database's only owner, which is what lets the runtime take over leases from earlier boots at once instead of waiting for them to expire.
+
+## Postgres
+
+`PostgresStore` (`borril-runtime/src/store/postgres.rs`) is built with the `postgres` feature and chosen by giving `--db` a `postgres://` URL. SQLite serialises every write behind one connection. A straight port of its read-then-write steps to a connection pool would race, so Postgres keeps the fence in row locks:
+
+- Each method runs in one `READ COMMITTED` transaction.
+- A fenced write first locks its instance row with `SELECT … FOR UPDATE`, checks the fence and lifecycle under that lock, and commits before releasing it. A claim inserts the row if missing and takes the same lock.
+- Due schedules and idle compactions are claimed with `FOR UPDATE SKIP LOCKED` in the transaction that records the dispatch, so each firing is handed out once.
+- Durable events take a transaction-scoped advisory lock before drawing a cursor from a sequence, so cursors become visible in the order they were assigned and a reader paging by cursor never skips a late commit.
+- One daemon holds a session advisory lock per schema and exits if the connection holding it closes.
+
+Vault search uses a generated `tsvector` column and `websearch_to_tsquery`. Postgres text cannot hold NUL bytes, so artifacts are stored as bytes and NULs in recall entries and summaries are replaced with U+FFFD.
+
+A Postgres schema can be reached from several machines, so its advisory lock proves less than a file lock: a dropped connection frees it while the old process may still run. The runtime therefore waits out other boots' leases instead of taking them over, and Postgres has no attach socket.
+
+## Writes scale with new data
+
+Each durable step appends rows for what it adds and updates small counters on the instance row. Nothing proportional to the history, the summary or the baselines is rewritten. Streamed text, reasoning and tool progress stay in memory and reach the store only as the entry that ends the step. A hibernated instance writes nothing, and a resident one writes only its lease renewal when it has no new data. A resident instance keeps in memory only the entries a reload would read, those from the latest checkpoint on.
+
+`borril-runtime/tests/it/disk_writes.rs` holds SQLite to a per-turn write budget and checks that an idle fleet stays silent. `borril-runtime/tests/postgres_writes.rs` does the same for Postgres, measuring server-wide WAL in a process of its own.
+
+## The log is append-only
+
+History entries are never edited. A request to the model is projected from the log in three layers:
+
+| Layer | Changes when |
+| --- | --- |
+| Static prefix: system prompt and tools | The template is registered again and the instance reloads. |
+| Epoch snapshot: session context, core profile | A compaction starts a new epoch. Frozen at the first turn and persisted. |
+| Tail: messages, tool calls, results, notices | Only by appending. |
+
+Anything that arrives late, such as recalled memories, notices, profile edits, host-truth diffs or a wrap-up instruction, is appended as a new entry, never written into the system prompt. Provider prompt caches pay off only when the request prefix stays byte-identical, so anything that rewrote earlier context would throw the cache away. Models that preserve reasoning also check that each replayed thinking block still follows the exact prefix that produced it.
+
+Compaction moves `checkpoint_seq` forward and leaves the older entries in place. The summary replaces them only in the projection. The checkpoint, summary and baselines are persisted together when the summary is swapped in.
+
+## Undo moves a head
+
+Undo, redo and message editing never delete or rewrite entries (`borril-kernel/src/rewind.rs`):
+
+- **Undo n turns** appends a rewind marker that hides every entry from the first undone turn on. Projection, compaction and token estimates read only visible entries.
+- **Redo** appends a marker that shows the most recently hidden range again. It stays possible until a new entry is appended or a compaction runs.
+- **Edit** rewinds to the point before a turn and queues the edited message as a new turn, in one transaction that also checks nothing else is queued, so a crash cannot separate the two.
+
+Head moves run only when the instance is idle: no running or suspended turn, no pending steers, no queued messages. Otherwise they are refused. Undo stops at the latest compaction's horizon, because the summary already describes those turns.
+
+Below the horizon the summary, checkpoint and baselines are unchanged, so the first request after an undo is byte-identical to the one sent at that boundary and the provider's cache still holds it. Side effects are not undone. Tool calls that ran, subagents, schedules and memory writes stay done, and the undo report lists them. Hidden entries stay stored, and after a crash, replaying the markers rebuilds the head and the redo stack.
+
+## Schema upgrades and backups
+
+Each build knows one schema version, shared by both backends, and an ordered list of upgrade steps (`borril-runtime/src/store/upgrade.rs`).
+
+- **Newer than the build:** always refused, on every path, writable or read-only. A build cannot know what a newer schema means.
+- **Older, in development:** SQLite upgrades on open, after copying the file with `VACUUM INTO` to `<db>.v<old>.bak` and checking that the copy opens at the old version and passes an integrity check. It refuses to overwrite an existing backup.
+- **Older, in production:** refused until an operator runs `borrild upgrade`. That command takes the same backup, runs every step in one transaction, then checks the result with `PRAGMA integrity_check`, `PRAGMA foreign_key_check` and a comparison against the shape of a new database. `--check` reports the versions and pending steps and changes nothing.
+- **Postgres:** steps run in one transaction under a migration advisory lock, so a failed step leaves the schema as it was. Borril cannot copy a Postgres database itself, so take a `pg_dump` first.
+
+Borril never downgrades a schema. The rollback for a bad upgrade is the backup together with the older build. Upgrades are tested against fixtures written by released builds through their public API, holding suspended turns, compacted histories, subagents, schedules and interrupted turns, so the upgrade suite exercises real data rather than what a test author thought of.
+
+For operating procedures, see [Upgrades and backups](/docs/guides/upgrades-and-backups) and [Postgres](/docs/guides/postgres).

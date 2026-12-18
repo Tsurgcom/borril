@@ -1,0 +1,47 @@
+---
+title: Glossary
+description: Every Borril term in one line, with a link to the page that explains it.
+---
+
+Borril uses each of these words with one meaning on every page.
+
+| Term | Meaning |
+| --- | --- |
+| Agent | A definition: model, instructions, tools, skills and plugins. `Agent` in Python, `AgentDef` in Rust. Its `name` identifies it across restarts. See [Agents and sessions](/docs/concepts/agents-and-sessions). |
+| Attach | Connect a second process to the owner of a database, as a client or an observer. The owner itself holds the `host` role. See [borril attach](/docs/cli/attach). |
+| Client | An attached process that can send messages, steer, cancel and answer approvals, but not define agents or tools. |
+| Compaction | Replacing older history with a summary so the conversation keeps fitting the context window. See [Prompts and context](/docs/concepts/prompts-and-context). |
+| Daemon | `borrild`, the runtime as a separate process that Python and other languages talk to. See [borrild](/docs/reference/borrild). |
+| Event | Something a session reports while it works, such as a text delta, a tool call or an outcome. See [Events](/docs/concepts/events). |
+| Fencing | Refusing writes from a process that lost its lease, so it can't overwrite newer state. Every write carries the writer's lease. See [Leases and fencing](/docs/concepts/durability#leases-and-fencing). |
+| Hibernate | Unload an idle session from memory. It costs nothing until its next message. See [Hibernation](/docs/concepts/agents-and-sessions#hibernation). |
+| Host | Your application: the process that registers agents and runs their tools. |
+| Host truth | Facts the host passes with a message that the model reads but can't change. See [Prompts and context](/docs/concepts/prompts-and-context). |
+| Idempotency key | A string you pass with a message so that sending it twice runs it once. See [Idempotent sends](/docs/concepts/durability#idempotent-sends). |
+| Judge | A separate model call that approves, denies or escalates a tool call that needs approval in `auto` mode. See [The judge model](/docs/concepts/permissions#the-judge-model). |
+| Instance | The stored state behind a session, identified as `agent-name:key`. Used where the API does, as in `instance_id` and `instance.watch`. |
+| Kernel | The part of the runtime that decides every transition of a turn. It does no I/O: the runtime carries out what it decides. See [How Borril works](/docs/concepts/how-borril-works#decisions-are-separate-from-io). |
+| Key | The string that names a session, such as `"user-42"`. The same key always reaches the same session. |
+| Lease | A session's claim by one process, renewed while it is loaded, so only one process runs its turns. |
+| Mailbox | The stored queue of messages a session hasn't run yet. A queued message survives a crash. |
+| Message | Text a person or the host sends to a session. It becomes its own turn, after any turn already running. |
+| Needs recovery | A turn that failed with code `RecoveryRequired`: the process stopped while a tool call was in flight, so Borril does not run that tool again. See [Durability](/docs/concepts/durability#handle-a-turn-that-needs-recovery). |
+| Observer | An attached process that only reads history and follows events. |
+| Outcome | How a turn ended: completed, suspended or failed. A failure carries a code such as `Cancelled` or `RecoveryRequired`. See [Outcomes](/docs/concepts/turns#outcomes). |
+| Owner | The process that holds a database and runs its sessions' turns. |
+| Permission mode | `auto`, `ask`, `allow_all` or `plan`: who approves the tool calls that need approval in a session. See [Permission modes](/docs/concepts/permissions#permission-modes). |
+| Permission rule | A pattern such as `bash(git status*)=allow` that allows, asks or denies calls by their arguments. See [Permission rules](/docs/concepts/permissions#permission-rules). |
+| Port | An agent's named input channel, `chat` by default. |
+| Profile | `development` or `production`, which sets default limits and checks. See [Production](/docs/guides/production). |
+| Provider | A model vendor such as Anthropic or OpenAI, and the adapter that calls its API. See [Models](/docs/concepts/models). |
+| Runtime | The Rust engine that runs turns, `BorrilRuntime`. |
+| Session | One durable conversation between an agent and one user or scope, named by a key you choose. |
+| Steer | Text added to the running turn, read by the model at its next call. See [Messages while a turn runs](/docs/concepts/turns#messages-while-a-turn-runs). |
+| Step | One model call within a turn, together with the tool calls it asked for. |
+| Store | The database that holds sessions: SQLite or Postgres. |
+| Suspend | Pause a turn durably, for an approval, a question to a person or a long wait, and resume it later, even after a restart. See [Approvals](/docs/guides/approvals). |
+| Template | The stored, immutable snapshot of an agent definition, named by the agent's `name`. |
+| Utility model | The cheaper model an agent uses for cold-cache compaction, and for the permission judge unless you name a judge model. See [Three roles](/docs/concepts/models#three-roles). |
+| Tool | A function the model can call, with a typed schema. See [Tools](/docs/concepts/tools). |
+| Turn | One message in, the agent's work on it, and one outcome. See [Turns](/docs/concepts/turns). |
+| Undo | Hide the last turns from the conversation without deleting them. Side effects stay. See [Undo, redo and edit](/docs/concepts/turns#undo-redo-and-edit). |

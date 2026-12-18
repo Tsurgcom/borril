@@ -1,0 +1,113 @@
+---
+title: Providers and context
+description: How Borril streams from model providers, retries failures, counts context tokens, compacts long conversations and keeps prompt caches warm.
+---
+
+`borril-providers` turns a projected request into a provider's wire format and the provider's stream back into events. `borril-runtime` decides when context is too large and writes the summary that replaces it. This page covers both halves and the cache rules that shape them.
+
+## The model
+
+Providers, models, capabilities and prices are data, read from a JSON catalog (`borril-providers/data/models.default.json`) that users can layer and override. Only the wire adapters are code: one for Anthropic, one for OpenAI-compatible chat completions and one for the OpenAI Responses API. New models appear every week, and adding one, or pointing at a local server, needs no release.
+
+```text
+  kernel: Effect::CallModel { ProjectedRequest }
+                     |
+                     v
+  runtime: reserve worst-case spend, open provider session
+                     |
+                     v
+  adapter: render body (system, tools, messages, cache markers)
+           POST, read SSE  --> SseParser --> dialect handler
+                     |
+                     v
+  ProviderEvent: TextDelta, ReasoningDelta, ReasoningBlock,
+                 ToolCallStarted, ToolCallArgsDelta, ToolCallReady,
+                 Usage, Completed, Error
+                     |
+                     v
+  runtime: live AgentEvents + KernelEvent::ModelCompleted / ModelFailed
+```
+
+## Streaming
+
+`SseParser` (`borril-providers/src/sse.rs`) is an incremental server-sent events parser. It accepts any line ending, joins multi-line `data:` fields, and refuses an event larger than 16 MiB instead of growing without bound. `drive_sse_stream` (`borril-providers/src/http_common.rs`) feeds its events to a per-provider dialect handler that emits `ProviderEvent`s. A stream that stays silent past the idle timeout (120 s by default) fails. Connecting has its own 15 s timeout.
+
+Tool arguments arrive in pieces. Each piece becomes a `ToolCallArgsDelta`, which the runtime forwards to subscribers as display data so a terminal can show a file being written while the model writes it. The kernel never sees the pieces. It receives the complete call in `ModelCompleted`. If the assembled arguments are not valid JSON, because the stream was cut, `parse_tool_arguments` returns a marker for truncated arguments, and the kernel settles the call as an error without running it.
+
+## Errors and retries
+
+Adapters classify every failure into a `ModelError` (`borril-kernel/src/events.rs`): rate limit, overload, network, context overflow, runaway repetition, content filter, invalid request, or authentication. HTTP status, the `retry-after` and `x-should-retry` headers, and known error texts for quota and context overflow decide the class.
+
+The retry policy lives in the kernel, not in the adapters, so it is the same for every provider and testable without a network:
+
+| Error | Kernel response |
+| --- | --- |
+| Rate limit, overload, network | Retry up to `max_model_retries` (default 3) with exponential backoff, capped at 120 s, honouring `retry-after`. Then fail over to the fallback model, if any. |
+| Context overflow | Compact once and retry. |
+| Content filter | Fail over to the fallback model, else fail. |
+| Runaway repetition | Stop the stream, record a notice, end the turn. |
+| Invalid request, authentication | Fail the turn. |
+
+A retry waits in `BackoffWait` and is driven by a `ScheduleBackoff` effect. It does not count as a step.
+
+## Context accounting
+
+The kernel needs to know how large the next request will be without calling a tokenizer. `FrameLog` (`borril-kernel/src/frame.rs`) keeps two measures:
+
+- A rough estimate from the byte size of each visible entry.
+- A usage anchor: after each model call, the provider's reported input and output tokens, the sequence of the last entry they covered, and the ratio of the real count to the rough estimate, clamped between 0.5 and 1.6.
+
+With an anchor, the estimate is the anchored count plus the rough size of newer entries scaled by the ratio. Without one, as after an undo, a compaction or a reload, it falls back to the rough estimate plus the static prefix. An undo that hides the anchored entries clears the anchor, so a stale count never survives a head move.
+
+The compaction threshold is the model's context window minus a reserve (`compact_reserve_tokens`). The window comes from the catalog or from `max_context_tokens`.
+
+## Compaction
+
+### When it runs
+
+- **In the turn.** A model call that would pass the threshold compacts first. A context overflow from the provider does the same, once per turn.
+- **Ahead, in the background.** A turn that ends within `compact_ahead_percent` of the threshold starts a summary right after its answer is committed. The next message does not wait for it. The summary is swapped in when no turn is running. A turn that reaches the threshold first waits for that summary instead of starting another.
+- **On request.** The host can ask for a summary with instructions for what it keeps. It waits for a running turn and is refused while a turn is suspended.
+- **While idle.** See [Idle compaction](#idle-compaction).
+
+A conversation usually crosses the threshold at the start of a turn, after the user has been away and the cache has expired. Summarizing right after a turn instead uses a warm cache with nobody waiting.
+
+### Where to cut
+
+`select_compaction_cut` walks back from the newest entry until the kept tail holds at least `compact_keep_recent_tokens`. Everything before the tail is a candidate. The cut never separates a tool call from its result: it moves to a point where every call before it has its result before it too. A history too short to cut is left alone.
+
+### How the summary is written
+
+```text
+                     cache probably warm?
+                     /                 \
+                   yes                  no (or overflow,
+                    |                    or warm attempt failed)
+                    v                    v
+   resend the conversation's own   summarize a transcript capped
+   request on the same cache key,  to a token budget, on the
+   with one instruction appended   utility model (the serving
+   (serving model)                 model if the utility fails)
+```
+
+With a warm cache the history is read at the cache price, so a summary costs about two ordinary turns and sees every message verbatim. With a cold cache, resending would pay full price for the whole history, so a capped transcript is cheaper. `borril-runtime/src/compaction.rs` caps each transcript entry and the whole prompt, scaled to the model's window. If no summary can be written at all, a deterministic digest of the cut entries is used.
+
+Compaction moves the checkpoint forward and leaves older entries stored. The checkpoint, summary and baselines are persisted only when the summary is swapped in, so the stored checkpoint always matches the baselines each commit writes. Compaction calls count against the turn's spend cap.
+
+### Idle compaction
+
+After a turn leaves a large context, the runtime persists a deadline shortly before the provider's prompt cache would expire. At that deadline the idle-compaction sweeper wakes the agent, even from hibernation or after a restart, and writes a summary from the warm cache. A message before the deadline cancels it, and a missed deadline is skipped. Idle compaction never uses a transcript, because a cold summary would pay for the whole prefix to save nothing. It is timed by each provider's documented cache lifetime, and a provider without a fixed lifetime is never compacted while idle. No request is ever sent only to keep a cache warm.
+
+## Caching
+
+Every rule about the log serves the prompt cache. The request is projected in three layers, a static prefix, an epoch snapshot and an append-only tail (see [Persistence](/docs/internals/persistence#the-log-is-append-only)), so each request extends the one before it byte for byte. Late context is appended, never inserted. The tool list stays the same for the whole conversation, and a turn at its step limit keeps its tools rather than changing the prefix.
+
+Adapters place cache markers where the provider supports them. The Anthropic adapter marks the system blocks, the last tool definition and the last block of the conversation with `cache_control`, using a one-hour TTL when extended retention is configured. The OpenAI Responses adapter sends a `prompt_cache_key` per conversation. Reasoning blocks from another provider are dropped and an adapter replays only its own.
+
+Switching a conversation's model is an explicit cache epoch: the system prompt, tools and frozen core profile stay identical, so switching back while the old model's cache is warm finds it there. The regression suite renders every request through every adapter and fails if one does not extend an earlier one (see [Evaluation](/docs/internals/evaluation)).
+
+## Limits
+
+- Token counts are estimates between model calls. The reserve and the spend padding absorb the error, and a call that overflows anyway triggers a compaction and a retry.
+- Cache hits depend on the provider honouring its documented lifetime. Borril can keep the prefix stable, but it cannot guarantee the provider stored it.
+- Once a summary is swapped in, nothing before it can be undone.

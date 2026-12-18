@@ -1,0 +1,63 @@
+# Troubleshooting Borril
+
+Start with `borril doctor` (add `--profile production --db PATH --config FILE` to match the daemon). It exits 1 when a check fails; fix `fail` lines first. Then `borril agents show <agent> --user <key> --db <db>` and `borril agents history ...` to see what a session did. Raise daemon logging with `--log-level "info,borril_runtime=debug"`.
+
+Docs: https://borril.com/docs/guides/troubleshooting
+
+## Setup and connection
+
+| Symptom (search for this text) | Cause | Fix |
+| --- | --- | --- |
+| `FileNotFoundError: Could not locate `borrild` binary; set BORRILD_BIN, add it to PATH, ...` | The Python SDK starts `borrild` and can't find it. `pip install borril` doesn't ship it. | Install the binaries; make sure the app process's `PATH` has `borrild` (service managers have short `PATH`s), or set `BORRILD_BIN`, or `Agent(borrild_bin=...)`. |
+| `ValueError: pass name= to an Agent with a database file, socket or client: ...` | `db`, `socket` or `client` without `name`. | Add a stable `name=`. Never rename it later: stored sessions live under it. |
+| `ValueError: sandbox, daemon_args and profile configure the daemon the agent starts; ...` | Daemon options passed together with `socket=` or `client=`. | Set them on the running daemon (flags or config file). |
+| `No UDS socket path available (BORRIL_SOCKET and XDG_RUNTIME_DIR are unset). ...` | Connecting without a path where no default exists. | Pass `socket="/run/borril/borril.sock"` or set `BORRIL_SOCKET`. |
+| `XDG_RUNTIME_DIR is not set and BORRIL_SOCKET is unset; pass --socket PATH, ...` (daemon) | Daemon started under a service account without a socket. | `--socket PATH` or `socket` in `[daemon]`. |
+| `unhealthy: cannot connect to /run/borril/borril.sock: No such file or directory` | Daemon down, still starting, or listening elsewhere. | Check `systemctl status borrild` / `docker logs`; compare the `listening on` log line; share the socket volume between containers. |
+| Daemon logs `borrild rejected unauthorized UDS peer: peer uid N ...`; SDK raises `Refusing to connect to UDS socket ... owned by uid ...` | App runs as a different Unix user than the daemon. | Run the app as the daemon's user (`borril` under systemd, 65532 in the image). |
+| `Borril RPC error -32005: another host connection is already active; pass takeover: true or connect with role: 'observer'` | A second process registered agents/tools on the same daemon (e.g. several web workers, or a reloader). | One host process (single async worker); other processes use `BorrilClient.connect_uds(..., role="client")`. |
+| `unsupported protocol_version '...'; daemon supports '0.1'..='0.15'` | SDK and daemon versions don't overlap. | Upgrade the older side, usually the daemon first. `borril doctor` prints both. |
+| `... resource lock '<db>.lock' is already held by another borrild process` | Another daemon, host app or `borril repl` owns the SQLite file. | Stop it, or connect to it (socket, `attach`, `borril repl` attaches). `borril agents` can still read it. |
+| `borril: X is not your login name, so its agent is read-only; pass --write ...` (exit 2) | `borril run/chat --user X` for another user. | Add `--write`. |
+
+## Startup refusals (production profile)
+
+| Symptom | Fix |
+| --- | --- |
+| `the production profile needs a durable database: pass --db PATH or --db postgres://URL` (or `not :memory:`) | Set `--db`, `[daemon] db` or `BORRIL_DB`. |
+| `the production profile needs a lasting sandbox directory: pass --sandbox-root DIR, or turn the sandbox off with --no-sandbox; ...` | Set `sandbox_root`, or `sandbox = false`. |
+| `... has schema version N and this build uses M; it is not upgraded on open here: run borrild upgrade --db ...` | Stop the daemon, `borrild upgrade --db PATH` (try `--check` first), start again. |
+| `... has schema version N, newer than this build's M: it was written by a newer Borril, ...` | Install the newer binary, or restore the pre-upgrade backup. Never downgrade a database. |
+| `config file ...: unknown key '...'; expected one of ...` / `--max-steps-per-turn: ... takes a whole number or 'unlimited'` / `unsupported --db scheme 'mysql'` | Fix the named key or flag; Borril rejects anything it doesn't understand. |
+| `postgres://...: this borrild was built without PostgreSQL support (cargo feature `postgres`)` | Use `ghcr.io/tsurgcom/borrild` or build with `--features postgres`. |
+| `postgres://...: another borrild is using this database schema` | One daemon per schema; stop the other or use another schema/role. |
+| `BorrilRpcError ... -32002: registration validation failed: production profile: agent 'X' uses provider 'anthropic' for its main model, which has no credentials: set ANTHROPIC_API_KEY` | Set the key in the **daemon's** environment, restart, check `env_providers` in the `listening on` line. |
+| `... which the model catalog does not know; add it to the catalog` | Use a catalog ID (`provider/model`) or add the model with a catalog file. |
+| `... has a spend cap, but its main model '...' has no price, so the cap could never fire; ...` | Add pricing (`ModelPricing`, `RuntimeBuilder::pricing`, catalog file) or set the spend limits to `unlimited`. |
+| `production profile: the allow_all permission mode runs every tool call without asking or judging; confirm it with --confirm-allow-all, ...` | Use another mode, or confirm deliberately. |
+
+## Turns
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| `BorrilSuspendedError: Turn suspended on interaction '...' (tool_approval): ...` | Not a failure: the turn waits for a person (`tool_approval`, `plan_approval`, `ask_user`). It is stored and survives restarts. | Store `err.interaction_id`; answer with `Session.resume(id, ResumeDecision.approve()/reject(...))`, `answer`, or `approve_plan`. In streams this is the `Suspended` event; in Rust `TurnOutcome::Suspended`. `borril agents list` shows it under `WAITING FOR`. |
+| Every mutating call suspends, though you expected a judge | `auto` mode with no usable judge model behaves as `ask`; `permission="ask"` tools always ask (except `allow_all`). | Set `judge_model=` / `set_template_judge_model`, or change the tool's permission or the session's mode. |
+| A state-changing tool runs without review | It is declared read-only (the default). | Declare it `Concurrency.EXCLUSIVE` / `resource_keyed(...)` (Python) or `.mutating()` / `.keyed(..)` (Rust), or set `permission="ask"`. |
+| The model sends a `ctx` argument / `ToolContext` never arrives | The context parameter isn't first or isn't named `ctx`/`context`. | Make it the first parameter, named `ctx` or `context`. |
+| `BorrilTurnError: Turn failed (RecoveryRequired): An interrupted turn may already have run tools. ...` | The process died while a tool call was in flight; Borril won't re-run it. | Check the external effect (did the refund happen?), then send a new message. Make tools idempotent. |
+| `BorrilTurnError ... (ModelFatal)` with `HTTP 401` or `billing/quota exhausted (HTTP 429)` | Provider auth or billing error; not retried, no fallback. | Fix the key/credit in the daemon's environment. Rate limits and 5xx are retried automatically. |
+| Rust: `UnknownProvider("anthropic")` | No provider registered for the model's provider id. | `providers_from_catalog()` with the key set, or `.provider(Arc::new(...))`. |
+| `daily limit reached for user 'K': spent $X of $Y in the last 24 hours, resets in ...` (`BorrilDailyLimitError`, Rust `RuntimeError::DailySpendLimitReached`) | Per-user rolling daily cap ($5 default in production). | Show the message, raise with `set_daily_spend_cap`, or raise `daily_spend_per_user_usd`. |
+| `reply.budget_exhausted` is `True`; answer is a short wrap-up | Turn hit `max_turn_spend_usd` or `max_steps_per_turn`. | Raise the agent's limits, or check `borril agents history` for why it needed so many calls. |
+| `TurnFailed` with code `Cancelled` | The stream was closed (client disconnect) or `cancel()` was called. | For turns that must finish unread, use `agent.client.dispatch_stream` / `dispatch`. |
+| Structured output doesn't match `output_schema` | Borril doesn't validate it. | Validate `reply.output` in your code. |
+| Scheduled messages never fire | No daemon serves the database when they are due (script exited). | Keep a host running or deploy `borrild` as a service; replies arrive via `@agent.on_reply`. |
+| Conversation "forgotten" after restart | `db` left at `:memory:`, `--temp`, a renamed agent `name`, or a different session key. | Use a file/Postgres `db`, keep `name` and keys stable. |
+
+## Tests
+
+| Symptom | Fix |
+| --- | --- |
+| Test hits the network or needs an API key | Inject `provider=ProviderSpec.scripted("anthropic", [...])` (Python) or `.provider(Arc::new(ScriptedProvider::new("anthropic", ...)))` (Rust) with the model's real provider id. |
+| Turn ends with an empty answer | The script ran out: a tool call needs two entries (the call, then the answer). |
+| Python tests fail to start | `borrild` not on `PATH`/`BORRILD_BIN` in CI. |

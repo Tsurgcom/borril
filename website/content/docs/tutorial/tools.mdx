@@ -1,0 +1,237 @@
+---
+title: Give the agent tools
+description: Let the model look up orders with a typed Python function, and return errors it can correct.
+---
+
+The assistant can answer policy questions, but most customers want to know where their order is. On this page you give the model a tool that reads the shop's orders, describe it so the model calls it correctly, and turn bad arguments into errors the model can fix on its own.
+
+## Add the shop's orders
+
+The tool needs something to read. Fern & Field's order system is a dict for now, with two orders for Ada and one for Grace. Add it to `support.py` below `MODEL`:
+
+```python title="support.py"
+ORDERS = {
+    "FF-1001": {
+        "customer": "cust-ada",
+        "items": ["Monstera deliciosa, 30 cm", "Terracotta pot, 20 cm"],
+        "total_eur": 54.00,
+        "status": "delivered",
+        "delivered_on": "2026-12-03",
+    },
+    "FF-1002": {
+        "customer": "cust-ada",
+        "items": ["Fiddle-leaf fig, 90 cm"],
+        "total_eur": 89.00,
+        "status": "delayed",
+        "carrier_note": "Held at the Dublin depot after a missed delivery.",
+        "expected_on": "2026-12-22",
+    },
+    "FF-1003": {
+        "customer": "cust-grace",
+        "items": ["Snake plant, 40 cm", "Glazed pot, 15 cm"],
+        "total_eur": 42.50,
+        "status": "shipped",
+        "expected_on": "2026-12-19",
+    },
+}
+```
+
+## Write the tool
+
+A tool is a function the model can call, with a typed schema. The `@tool` decorator builds the schema from the function's signature, and its docstring becomes the description the model reads.
+
+First update the imports at the top of `support.py`. The tool checks order numbers with `re`, and this page uses three more names from `borril`:
+
+```python title="support.py"
+import asyncio
+import os
+import re
+
+from borril import Agent, TextDelta, ToolArgumentError, ToolCall, tool
+```
+
+Then add the tool below `ORDERS`. It normalises the order number, checks its format and returns the order:
+
+```python title="support.py"
+ORDER_NUMBER = re.compile(r"FF-\d{4}")
+
+
+@tool
+def lookup_order(order_id: str) -> dict:
+    """Look up one order: its items, total, delivery status and dates.
+
+    Args:
+        order_id: The order number from the confirmation email, such as "FF-1002".
+    """
+    order_id = order_id.strip().upper()
+    if not ORDER_NUMBER.fullmatch(order_id):
+        raise ToolArgumentError(
+            f"{order_id!r} is not an order number. Order numbers look like FF-1002."
+        )
+    order = ORDERS.get(order_id)
+    if order is None:
+        raise ToolArgumentError(
+            f"There is no order {order_id}. Ask the customer to check the number."
+        )
+    return {"order_id": order_id, **order}
+```
+
+The model sees the tool's name, the first part of the docstring as its description, and each entry of `Args:` as a parameter description. Those words decide when the model calls the tool and what it passes, so write them for the model:
+
+- Say what the tool returns, so the model knows when calling it will help.
+- Describe each argument's format with an example, such as `"FF-1002"`.
+- Keep implementation details out. The model doesn't need to know the orders sit in a dict.
+
+The return value can be anything that serialises to JSON. The model reads it as the tool's result.
+
+## Return errors the model can fix
+
+Customers type order numbers in every form: `ff 1002`, `#1002`, `FF1002`. When the model passes one that doesn't match, `lookup_order` raises `ToolArgumentError`. Borril doesn't fail the turn. It sends the exception's message back to the model as the tool's result, marked as an error, and the model tries again.
+
+That makes the message part of the tool's interface. Write it as an instruction the model can act on, such as "Order numbers look like FF-1002", not as a stack trace. Any other exception a tool raises reaches the model the same way, but `ToolArgumentError` says the arguments were wrong, not the tool. Borril also raises it itself when the model's arguments don't match the function's types.
+
+## Give the tool to the agent
+
+The model can only call tools the agent lists. Add the tool to `tools=` and append a sentence to the instructions that tells the model when to use it. Then print each tool call as it happens, so you can watch the model work:
+
+```python title="support.py"
+agent = Agent(
+    model=MODEL,
+    instructions=(
+        "..."
+        "Look orders up with lookup_order before you say anything about them, "
+        "and never guess a status or a date."
+    ),
+    tools=[lookup_order],
+)
+
+
+async def main() -> None:
+    async with agent:
+        stream = agent.stream("Where is my fiddle-leaf fig? The order is ff 1002.")
+        async for event in stream:
+            if isinstance(event, ToolCall):
+                print(f"[{event.name} {event.args}]")
+            elif isinstance(event, TextDelta):
+                print(event.text, end="", flush=True)
+        print()
+```
+
+Run it:
+
+```sh
+python support.py
+```
+
+```text
+[lookup_order {'order_id': 'ff 1002'}]
+[lookup_order {'order_id': 'FF-1002'}]
+Your fiddle-leaf fig (order FF-1002) is delayed: it's being held at the Dublin depot after a missed delivery. It's now expected on 22 December ...
+```
+
+The first call failed, the model read the error, and the second call used the right format. The daemon also logs the failed call on stderr. Some models get the format right the first time.
+
+## What happened
+
+The turn took more than one model call. Each model call, together with the tool calls it asks for, is one step of the turn. Here the first step's call failed, the second step's call succeeded, and the third step wrote the answer. Borril writes every tool call to its database before the tool runs, so after a crash it knows which calls ran. [Tools](/docs/concepts/tools) explains schemas, concurrency and timeouts, and [Define tools](/docs/guides/tools) covers async tools, `Annotated` parameter descriptions and other options.
+
+## The complete file
+
+<Accordions>
+<Accordion title="support.py after this page">
+
+```python title="support.py"
+import asyncio
+import os
+import re
+
+from borril import Agent, TextDelta, ToolArgumentError, ToolCall, tool
+
+MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+
+ORDERS = {
+    "FF-1001": {
+        "customer": "cust-ada",
+        "items": ["Monstera deliciosa, 30 cm", "Terracotta pot, 20 cm"],
+        "total_eur": 54.00,
+        "status": "delivered",
+        "delivered_on": "2026-12-03",
+    },
+    "FF-1002": {
+        "customer": "cust-ada",
+        "items": ["Fiddle-leaf fig, 90 cm"],
+        "total_eur": 89.00,
+        "status": "delayed",
+        "carrier_note": "Held at the Dublin depot after a missed delivery.",
+        "expected_on": "2026-12-22",
+    },
+    "FF-1003": {
+        "customer": "cust-grace",
+        "items": ["Snake plant, 40 cm", "Glazed pot, 15 cm"],
+        "total_eur": 42.50,
+        "status": "shipped",
+        "expected_on": "2026-12-19",
+    },
+}
+
+ORDER_NUMBER = re.compile(r"FF-\d{4}")
+
+
+@tool
+def lookup_order(order_id: str) -> dict:
+    """Look up one order: its items, total, delivery status and dates.
+
+    Args:
+        order_id: The order number from the confirmation email, such as "FF-1002".
+    """
+    order_id = order_id.strip().upper()
+    if not ORDER_NUMBER.fullmatch(order_id):
+        raise ToolArgumentError(
+            f"{order_id!r} is not an order number. Order numbers look like FF-1002."
+        )
+    order = ORDERS.get(order_id)
+    if order is None:
+        raise ToolArgumentError(
+            f"There is no order {order_id}. Ask the customer to check the number."
+        )
+    return {"order_id": order_id, **order}
+
+
+agent = Agent(
+    model=MODEL,
+    instructions=(
+        "You are the customer support assistant for Fern & Field, a small online "
+        "shop that sells houseplants and pots. Answer in two or three friendly "
+        "sentences. We ship within the EU and the UK, orders leave our "
+        "greenhouse in two working days, and returns are free within 30 days. "
+        "Look orders up with lookup_order before you say anything about them, "
+        "and never guess a status or a date."
+    ),
+    tools=[lookup_order],
+)
+
+
+async def main() -> None:
+    async with agent:
+        stream = agent.stream("Where is my fiddle-leaf fig? The order is ff 1002.")
+        async for event in stream:
+            if isinstance(event, ToolCall):
+                print(f"[{event.name} {event.args}]")
+            elif isinstance(event, TextDelta):
+                print(event.text, end="", flush=True)
+        print()
+
+
+asyncio.run(main())
+```
+
+</Accordion>
+</Accordions>
+
+## Next steps
+
+Every customer still shares one conversation, and the agent can look up anyone's order.
+
+- [One session per customer](/docs/tutorial/sessions): give each customer a durable conversation of their own.
+- [Define tools](/docs/guides/tools): async tools, `Annotated` parameters and other options.
+- [Tools](/docs/concepts/tools): schemas, concurrency and timeouts.

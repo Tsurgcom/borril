@@ -1,0 +1,199 @@
+---
+title: Agents
+description: AgentDef and every builder method, prompt settings, ports, limits, and time and proactive settings.
+---
+
+`AgentDef` defines an agent: its model, instructions, tools, skills, plugins and limits. You pass it to `RuntimeBuilder::agent` or `BorrilRuntime::register_agent`. The name you give `AgentDef::new` identifies the agent across restarts, and `runtime.session(name, key)` opens its sessions. For how to write instructions and pick limits, see [Write agents that work well](/docs/guides/writing-agents).
+
+```rust
+use borril_runtime::prelude::*;
+use borril_runtime::BasePrompt;
+use std::time::Duration;
+
+let support = AgentDef::new("support")
+    .model("anthropic/claude-sonnet-5-5")
+    .fallback_model("openai/gpt-5.5")
+    .purpose("Help customers of a small online shop with their orders.")
+    .instructions("Look orders up before you answer. Offer a refund only for late orders.")
+    .base_prompt(BasePrompt::Default)
+    .surface("a chat widget on the shop's website")
+    .tools(["lookup_order", "refund_order"])
+    .max_steps(20)
+    .max_turn_spend_microdollars(500_000)
+    .time(TimeSettings {
+        scheduling: true,
+        timezone: Some("Europe/Berlin".into()),
+        ..TimeSettings::default()
+    })
+    .idle_evict(Duration::from_secs(600));
+```
+
+Every builder method takes `self` and returns `Self`, except `file_skill`, `pinned_file_skill` and `file_skills`, which return `Result<Self, FileSkillError>`. Registration checks the definition and fails with `RuntimeError::Validation` naming the problem.
+
+## Constructors
+
+| Method | Does |
+| --- | --- |
+| `AgentDef::new(name)` | An empty agent. Version `"1"`, no model, no tools. |
+| `AgentDef::personal(name)` | A continuing personal assistant: Borril's personal instructions, automatic recall from the session's memory, and switchable to every priced catalog model. |
+| `AgentDef::work(name)` | Borril's instructions for task-scoped work. |
+| `id()` | Returns the name. |
+| `version(v)` | Sets the version stored with the agent's template. |
+
+## Model
+
+| Method | Does |
+| --- | --- |
+| `model(m)` | Sets the main model. `"anthropic/claude-sonnet-5-5"` sets provider and model. A bare model name uses the only registered provider. Required. |
+| `provider_model(provider, model)` | Sets them separately. |
+| `reasoning_effort(ReasoningEffort)` | `None`, `Low`, `Medium`, `High`, `Max` or `Adaptive`, for models that support it. |
+| `fallback_model(m)` | A model the turn moves to when the main model fails. |
+| `utility_model(m)` | The model that summarizes history for compaction. Defaults to the cheap model the catalog names for the main model's provider, such as `claude-haiku-5-5` for `anthropic`. |
+| `switchable_models(iter)` | Models the host or the user may switch a session to. The main and fallback models are always allowed. The model never switches itself. |
+| `switchable_to_every_model()` | Allows every priced catalog model whose provider is registered. |
+
+## Prompt
+
+The system prompt is built in layers: Borril's base rules, the purpose, the instructions, skills and deferred tools, plugin and project instructions, and an environment block. See [Prompts and context](/docs/concepts/prompts-and-context).
+
+| Method | Does |
+| --- | --- |
+| `instructions(text)` | The agent's own instructions. `system(text)` is the same. |
+| `purpose(text)` | One line on who the agent serves and what for, placed right after the base rules. |
+| `base_prompt(BasePrompt)` | `Default`, `Minimal` (identity, persistence, tool errors and untrusted data), `None`, or `Custom(String)`. |
+| `project_instructions(source, text)` | Adds instructions such as the contents of an `AGENTS.md`, ranked below the agent's own. Repeatable. |
+| `environment(EnvironmentPrompt)` | The closing environment block: `Default`, `None` or `Custom(String)`. |
+| `surface(text)` | Where the agent is used, such as `a chat app`, shown in the default environment block. |
+| `prompt_settings(PromptSettings)` | Replaces all of the above except the instructions at once. |
+
+## Tools, skills and plugins
+
+| Method | Does |
+| --- | --- |
+| `with_tool(tool)` | Registers a typed tool and enables it, in one step. See [Tools](/docs/reference/rust/tools). |
+| `tool(name)`, `tools(iter)` | Enables tools registered on the builder, or built-in tools by name: `ask_user` (`ASK_USER_TOOL`, in the prelude), `propose_plan` (`borril_runtime::PROPOSE_PLAN_TOOL`, not in the prelude), `web_search`, `read_artifact` and `recall_vault`. An unknown name fails registration. |
+| `tool_spec(ToolSpec)` | Adds a tool from a kernel spec, such as one the host runs over a callback. |
+| `plugin(name)` | Enables a plugin registered with `RuntimeBuilder::plugin`. Its tools and skills join the agent's. |
+| `pinned_skill(SkillSummary)`, `available_skill(SkillSummary)` | Adds a skill whose instructions are always in the prompt, or that the model loads on demand with `load_skill`. |
+| `file_skill(&catalog, name)`, `pinned_file_skill(&catalog, name)`, `file_skills(&catalog)` | Adds skills from `SKILL.md` folders found with `skills::FileSkillCatalog::discover`, with their resource files. |
+| `command(Command)`, `disable_command(name)` | Adds or removes a slash command. |
+
+Several agents may attach clones of one tool. Registration fails when two tools of one name differ in schema, description or policy.
+
+## Subagents
+
+| Method | Does |
+| --- | --- |
+| `subagents(iter)` | Names the agents this one may spawn with `spawn_subagent`. |
+| `max_subagent_depth(impl Into<Limit<u8>>)` | Caps nesting depth. |
+| `manage_subagents(bool)` | Adds `list_subagents`, `resume_subagent` and `discard_subagent`. Fails registration when no subagents are allowed. |
+
+See [Subagents](/docs/guides/subagents).
+
+## Limits
+
+`max_steps`, `max_turn_spend_microdollars` and `max_turn_model_calls` take `impl Into<Limit<T>>`: a plain number becomes `Limit::At(n)`, and `Limit::Unlimited` lifts the cap. The `wrap_up_*` methods take a plain value. A limit left unset (`Limit::Unset`) takes the value from the runtime's builder, then the config file, then the active profile.
+
+| Method | Development | Production | Does |
+| --- | --- | --- | --- |
+| `max_steps(n)` | unlimited | 50 | Model calls in one turn. The last allowed call is told to answer. At least 1. |
+| `max_turn_spend_microdollars(n)` | $15 | $3 | Spend of one turn across its subagent tree, the judge and compaction. |
+| `max_turn_model_calls(n)` | two per step | 100 | Model calls of one turn's whole subagent tree. |
+| `wrap_up_warning_at(share)` | 0.8 | 0.8 | Share of the step and spend limits, 0 to 1, at which the agents are told to finish. |
+| `wrap_up_allowance_microdollars(n)` | $10 | $2.50 | Extra spend the root agent may use to finish after the cap. 0 stops at the cap. |
+| `wrap_up_steps(n)` | 3 | 3 | Extra model calls to finish after the step limit. The last runs without tools. |
+| `wrap_up_notice_amounts(bool)` | `false` | `false` | Whether the limit notices tell the model the dollar amounts. |
+
+`budget_policy(BudgetPolicy)` sets all of these at once from the kernel struct. `idle_evict(Duration)` sets how long a session stays in memory with no work before it hibernates.
+
+One micro-dollar is a millionth of a US dollar: `500_000` is $0.50. Daily spend per user is a runtime-wide limit. See `LimitName::DailySpend` and [Production](/docs/guides/production).
+
+## Memory
+
+| Method | Does |
+| --- | --- |
+| `auto_recall_vault(bool)` | Before each turn, recalls entries from the session's memory that match the message. |
+| `auto_recall_limit(n)` | How many entries to recall. 5 by default, at least 1. |
+| `background_review(bool)` | After each turn, saves durable facts to memory. In `allow_all` every fact is saved. In `auto` the judge approves each, and without a judge model nothing is saved. In `ask` and `plan` nothing is saved. |
+| `core_profile_schema(CoreProfileSchema)` | The slots of the session's core profile, which tools update with `ToolOutput::with_profile_patch`. |
+
+## Ports
+
+A port is a named input channel with its own output rules. Without a `port` call an agent has one port, `"ask"` (`DEFAULT_PORT_ID`), that streams text. (Agents defined through the Python SDK use `"chat"`.)
+
+```rust
+use borril_kernel::{PortSpec, StreamMode};
+use borril_runtime::prelude::*;
+
+let triage = AgentDef::new("triage")
+    .model("anthropic/claude-sonnet-5-5")
+    .port(PortSpec {
+        id: "classify".into(),
+        output_schema: Some(json!({
+            "type": "object",
+            "properties": { "category": { "type": "string" } },
+            "required": ["category"]
+        })),
+        stream_mode: StreamMode::BufferedGated,
+        has_verifier_gate: false,
+        max_gate_retries: 0,
+        reasoning_effort: None,
+    });
+```
+
+`PortSpec` fields: `id`, `output_schema` (a JSON schema for the answer, added to the system prompt and sent to the provider as strict structured output where the provider supports it; Borril does not validate the answer against it, and the answer arrives in `TurnResult::output`), `stream_mode` (`LiveText`, `BufferedGated` or `LiveWithRollback`), `has_verifier_gate` with `max_gate_retries` (a `VerifierGateHandler` registered with `RuntimeBuilder::gate` checks each draft; a turn whose drafts it keeps rejecting ends as `GateFailed`), and `reasoning_effort`. Send to a port with `session.with_port("classify")`.
+
+## Time
+
+`time(TimeSettings)` sets how the agent keeps time.
+
+| Field | Default | Does |
+| --- | --- | --- |
+| `scheduling` | `false` | Gives the model `schedule_wakeup`, `list_schedules` and `cancel_schedule`. |
+| `timestamps` | `true` | Prefixes each message that starts a turn with its local date and time and the time since the previous message. |
+| `timezone` | `None` (UTC) | IANA zone for new sessions, such as `Europe/Berlin`. `Session::set_timezone` overrides it per session. |
+| `turn_budget` | `None` | Wall-clock time a turn may run before it must answer. At least 1 second. |
+| `proactive` | `None` | Proactive wakes, below. |
+
+`ProactiveSettings` describes a standing instruction the agent checks on its own:
+
+| Item | Does |
+| --- | --- |
+| `ProactiveSettings::new(every, instructions)` | Checks every `every`, at least one hour. |
+| `ProactiveSettings::on_demand(instructions)` | Checks only when the host calls `check_proactive`. |
+| `.active_hours(ActiveHours)` | Restricts wakes to local hours. `ActiveHours::parse("08:00", "21:00")`. An end before the start wraps past midnight. |
+| `.max_per_day(n)` | Most wakes that may start a turn per local day. 4 by default, at least 1. |
+
+```rust
+use borril_runtime::prelude::*;
+use std::time::Duration;
+
+let coach = AgentDef::new("coach")
+    .model("anthropic/claude-sonnet-5-5")
+    .time(TimeSettings {
+        timezone: Some("Europe/Paris".into()),
+        proactive: Some(
+            ProactiveSettings::new(
+                Duration::from_secs(4 * 3600),
+                "If the user has not logged a run in three days, encourage them.",
+            )
+            .active_hours(ActiveHours::parse("08:00", "21:00").unwrap())
+            .max_per_day(1),
+        ),
+        ..TimeSettings::default()
+    });
+```
+
+See [Schedules and proactive agents](/docs/guides/schedules).
+
+## into_template_spec
+
+```rust
+pub fn into_template_spec(
+    self,
+    registered_specs: &HashMap<String, ToolSpec>,
+    default_provider: Option<&str>,
+) -> Result<TemplateSpec, RuntimeError>
+```
+
+Resolves the definition into the stored `TemplateSpec` without registering it. The builder calls it for you. Use it to inspect the tools and prompt an agent will get, for example in a test.

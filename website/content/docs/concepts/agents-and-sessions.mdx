@@ -1,0 +1,138 @@
+---
+title: Agents and sessions
+description: How an agent definition, a session key and a stored conversation relate, and how sessions load, hibernate and are shared between processes.
+---
+
+An agent is a definition you write in code: a model, instructions, tools, skills and plugins. A session is one durable conversation between that agent and one user, named by a key you choose. One agent serves any number of sessions, and each session keeps its own history, approvals, schedules and memory.
+
+```text
+Agent "support"  ──►  session "user-42"   (history, approvals, schedules, memory)
+                 ──►  session "user-77"
+                 ──►  session "user-1093"
+```
+
+## Define an agent
+
+<Tabs items={['Python', 'Rust']}>
+<Tab value="Python">
+
+```python
+from borril import Agent
+
+agent = Agent(
+    name="support",
+    model="anthropic/claude-sonnet-5-5",
+    instructions="You answer questions about orders for an online shop.",
+    tools=[order_status],
+    db="support.db",
+)
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+let runtime = BorrilRuntime::builder()
+    .providers_from_catalog()
+    .sqlite_file("support.db")
+    .agent(
+        AgentDef::new("support")
+            .model("anthropic/claude-sonnet-5-5")
+            .instructions("You answer questions about orders for an online shop.")
+            .with_tool(tool_fn("order_status", order_status)),
+    )
+    .build()
+    .await?;
+```
+
+</Tab>
+</Tabs>
+
+The host, your application, is the only place agents are defined. Borril has no configuration server or user accounts of its own: your app registers the agent each time it starts, and decides which user gets which session.
+
+### The name is the agent's identity
+
+Every session is stored under the agent's name, so the name is what connects the conversations in the database to the definition in your code. Keep it stable. You can change the model, instructions and tools, and existing sessions continue under the new definition. If you rename the agent, its old sessions stay in the database under the old name and the new name starts empty.
+
+In Python, `name` is required whenever sessions can outlive the process or share a daemon: with a `db` file, a `socket` or a shared `client`. Only an agent that keeps everything in memory may leave it out, and it is then called `agent`. Borril won't generate a name, because a generated one would orphan every conversation on the next start.
+
+Registering an agent again with the same name replaces its definition. A session that is loaded keeps the definition it loaded with until it hibernates, then picks up the new one. Changes that tighten security, such as making a tool ask for approval, apply to loaded sessions at once.
+
+## Sessions and keys
+
+<Tabs items={['Python', 'Rust']}>
+<Tab value="Python">
+
+```python
+session = agent.session("user-42")
+reply = await session.run("Where is order A-1001?")
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+let session = runtime.session("support", "user-42");
+let reply = session.run("Where is order A-1001?").await?;
+```
+
+</Tab>
+</Tabs>
+
+The same key always reaches the same session. Creating a session object is free: nothing is loaded or written until you send it something, and the first message creates the stored conversation. Pass your own user ID as the key, or another stable scope such as a team or a ticket. `Agent.run` and `Agent.stream` without a `session` argument use the key `"default"`.
+
+Inside Borril a session is stored as an *instance*, identified as `agent-name:key`, such as `support:user-42`. You meet that form where the API names it, as `session.instance_id` or in `BorrilClient` methods.
+
+### One session per user
+
+A session belongs to one user. Give each user their own session rather than sharing one between several people: the history, the memory and the approvals granted in it are all that user's. The host already knows who the user is and what they may see, so it chooses the key.
+
+A session keeps one continuous conversation. It doesn't start over between visits. As it grows, older history is compacted into a summary so it keeps fitting the model's context window. See [Prompts and context](/docs/concepts/prompts-and-context#compaction).
+
+### Other operations on a session
+
+- `session.history()` reads the visible conversation, and `session.inspect()` reads its state without loading it.
+- `session.fork("user-42-draft")` copies the history into a new session key.
+- `session.delete()` stops the session and erases everything stored for it. `agent.delete_user(key)` does the same for a user across every agent. See [Data and privacy](/docs/guides/data-and-privacy).
+
+## Hibernation
+
+A session is loaded into memory when something arrives for it: a message, an approval, a scheduled wake. Once it has been idle for 30 seconds it hibernates: the runtime drops it from memory and keeps only what is in the database. The next message loads it again, from the same state.
+
+Hibernation is why a deployment can hold one agent per user. A hibernated session costs disk space and nothing else. It uses no memory and writes nothing, and it still fires its schedules, because the runtime finds due work in the database. A suspended turn waiting for an approval hibernates too, and resumes when the answer arrives.
+
+Change the idle time with `idle_evict_ms` on a Python `Agent`, or `AgentDef::idle_evict` in Rust.
+
+## One owner, many processes
+
+The process that opens a database is its owner: your app, the `borrild` daemon serving it, or `borril repl`. It runs every session's turns, because the tools live in that process. A Python agent's tools are Python functions in your app, so a second process opening the same database could not run them, and might run the same turn twice. The owner holds a lock on the database file so that this can't happen.
+
+Other processes of the same OS user can still join. The owner serves a private socket beside a SQLite database, and another process attaches to it as a **client** or an **observer**:
+
+| Role | Can do |
+| --- | --- |
+| Owner | Everything, including registering agents, tools, plugins and hooks. |
+| Client | Send and steer messages, cancel, answer approvals, undo and redo, switch the model or permission mode, read history and follow events. |
+| Observer | Read history and follow events. |
+
+On the wire the owner's connection has the `host` role; [Protocol](/docs/reference/protocol) lists what each role may call.
+
+```python
+from borril import attach
+
+async with attach("support.db", label="support-console") as client:
+    turn_id = await client.dispatch(
+        "support:user-42", "chat", {"message": "Any update on A-1001?"}
+    )
+    record = await client.wait_turn("support:user-42", turn_id)
+```
+
+An approval reaches every attached process. The first valid answer wins, and every process learns who gave it. When the owner exits, an attached terminal that can run the agent itself, such as `borril repl` on the same agent file, takes over the database, and recovery resumes the turn the owner left.
+
+The socket accepts only processes of the owner's OS user, so attaching is for your own terminals and tools, not for sharing an agent between people. Postgres databases have no attach socket. See [borril attach](/docs/cli/attach) and [Web apps](/docs/guides/web-apps).
+
+## Next steps
+
+- [Turns](/docs/concepts/turns): what happens when a session receives a message.
+- [Durability](/docs/concepts/durability): what a stored session survives.
+- [Web apps](/docs/guides/web-apps): one agent and many users in a web server.

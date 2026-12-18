@@ -1,0 +1,224 @@
+---
+title: Serve an agent from a web app
+description: Give every user of a web application their own durable conversation, from one agent object, a shared daemon or another process.
+---
+
+A web app embeds Borril the same way a script does: it creates one agent when it starts and sends each request to the session of the user who made it. Conversations live in the database, not in the web process, so a deploy or crash loses nothing and idle users cost no memory.
+
+<Tabs items={['Python', 'Rust']}>
+<Tab value="Python">
+
+```python title="app.py"
+import json
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Header
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from borril import Agent, Suspended, TextDelta, ToolContext, TurnCompleted, TurnFailed, tool
+
+
+@tool
+def order_status(ctx: ToolContext, order_id: str) -> dict:
+    """Look up one of the customer's orders.
+
+    Args:
+        order_id: The order number, such as "A-1042".
+    """
+    return {"order_id": order_id, "customer": ctx.session_key, "status": "shipped"}
+
+
+agent = Agent(
+    name="support",
+    model="anthropic/claude-sonnet-5-5",
+    instructions="You answer questions about the customer's orders.",
+    tools=[order_status],
+    db="support.db",
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with agent:
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+class Message(BaseModel):
+    text: str
+
+
+@app.post("/chat")
+async def chat(message: Message, x_user_id: str = Header()):
+    reply = await agent.run(message.text, session=x_user_id)
+    return {"text": reply.text, "cost_usd": reply.cost.total_usd}
+
+
+@app.post("/chat/stream")
+async def chat_stream(message: Message, x_user_id: str = Header()):
+    async def events():
+        async with agent.stream(message.text, session=x_user_id) as stream:
+            async for event in stream:
+                if isinstance(event, TextDelta):
+                    yield f"event: text\ndata: {json.dumps(event.text)}\n\n"
+                elif isinstance(event, (TurnCompleted, TurnFailed, Suspended)):
+                    yield f"event: end\ndata: {json.dumps(type(event).__name__)}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream")
+```
+
+```sh
+ANTHROPIC_API_KEY=... uvicorn app:app
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust title="src/main.rs"
+use borril_runtime::prelude::*;
+
+async fn handle_message(
+    runtime: BorrilRuntime,
+    user_id: String,
+    text: String,
+) -> Result<String, RuntimeError> {
+    let reply = runtime.session("support", user_id).run(text).await?;
+    Ok(reply.text)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
+        .sqlite_file("support.db")
+        .agent(
+            AgentDef::new("support")
+                .model("anthropic/claude-sonnet-5-5")
+                .instructions("You answer questions about the customer's orders."),
+        )
+        .build()
+        .await?;
+
+    let alice = tokio::spawn(handle_message(runtime.clone(), "user-41".into(), "Where is A-1041?".into()));
+    let bob = tokio::spawn(handle_message(runtime.clone(), "user-42".into(), "Where is A-1042?".into()));
+    println!("{}", alice.await??);
+    println!("{}", bob.await??);
+
+    runtime.shutdown().await;
+    Ok(())
+}
+```
+
+`BorrilRuntime` and `Session` are cheap to clone. Build the runtime once, store it in your web framework's shared state, and call `runtime.session("support", user_id)` in each handler.
+
+</Tab>
+</Tabs>
+
+The `X-User-Id` header keeps the example short. In a real app, take the key from your authenticated user, never from a value the browser chooses: the key is the only thing that separates one user's conversation from another's. Borril has no authentication of its own, because your app already knows who the user is.
+
+## One agent, one session per user
+
+Create the `Agent` once per process and start it when the app starts, as the `lifespan` handler does. Starting it launches a private `borrild` over stdio and registers the agent's tools. Starting one per request would start a daemon per request.
+
+Each distinct key passed as `session=` is its own durable conversation. The first message to a key creates it. Later messages, after a restart too, continue it. An idle session hibernates and is loaded again when its next message arrives, so a million users who aren't talking cost only disk.
+
+Give the agent a `name` whenever it uses a database file or a shared daemon. Sessions are stored under that name, and the SDK refuses to guess one, because a name that changed between deploys would orphan every stored conversation. See [Agents and sessions](/docs/concepts/agents-and-sessions).
+
+Tools receive the session key in `ToolContext.session_key`. Use it to scope database queries to the user, so a model can't ask for another customer's order by guessing its number.
+
+## Concurrent requests
+
+Different sessions run in parallel. One `Agent` serves any number of concurrent requests; each `await agent.run(...)` waits only for its own turn.
+
+Within one session, turns run one at a time. A message that arrives while the agent is still working on the previous one is stored and becomes the next turn, so a user who sends twice quickly gets two answers in order. To add to the running turn instead, call `steer` on its `TurnStream`. [Turns](/docs/concepts/turns) explains when a steer is accepted.
+
+A turn that needs a person, such as a tool approval, ends with a `Suspended` event in a stream and raises `BorrilSuspendedError` from `run`. Store the interaction ID, show the question in your UI and answer it from the next request with `Session.resume`. The turn waits durably, across restarts. See [Approvals](/docs/guides/approvals).
+
+If the browser disconnects, the server stops iterating and `async with` closes the `TurnStream`, which cancels the turn. When a turn must finish even if nobody reads it, start it with the agent's client instead. Closing a `dispatch_stream` iterator only stops reading: the turn keeps running and its reply is stored in the session.
+
+```python
+session = agent.session(x_user_id)
+async for event in agent.client.dispatch_stream(session.instance_id, "chat", message.text):
+    if event.text_delta:
+        yield f"event: text\ndata: {json.dumps(event.text_delta)}\n\n"
+```
+
+`agent.client.dispatch` starts a turn without reading it at all and returns its turn ID; `agent.client.wait_turn` waits for that turn to finish or suspend.
+
+## Run one host process
+
+A daemon accepts one host: the process that registered the agent's tools and runs them. A second process that starts the same `Agent` against the same daemon fails with:
+
+```text
+Borril RPC error -32005: another host connection is already active; pass takeover: true or connect with role: 'observer'
+```
+
+So run the web app as a single process with an async server, such as `uvicorn app:app` with its default single worker, and let asyncio handle concurrency. A database file also belongs to one process at a time: a private daemon holds its lock for as long as the agent runs.
+
+To serve several agents from one process, start the first and pass its connection to the others with `client=`:
+
+```python
+support = Agent(name="support", model="anthropic/claude-sonnet-5-5", db="shop.db")
+async with support:
+    billing = Agent(name="billing", model="anthropic/claude-sonnet-5-5", client=support.client)
+    async with billing:
+        await billing.run("Is invoice 7781 paid?", session="user-42")
+```
+
+## Connect to a daemon you run
+
+In production, run `borrild` as its own service with a socket and a database, and point the agent at the socket. The daemon then outlives deploys of the web app, keeps running scheduled turns while the app restarts, and is managed by systemd or a container like any other service.
+
+```sh
+borrild --socket /run/borril/borril.sock --db /var/lib/borril/borril.db
+```
+
+```python
+agent = Agent(
+    name="support",
+    model="anthropic/claude-sonnet-5-5",
+    tools=[order_status],
+    socket="/run/borril/borril.sock",
+)
+```
+
+With `socket=`, the `db`, `sandbox` and `profile` arguments belong to the daemon's command line instead. If the socket drops while a turn stream is open or an `on_reply` or `on_proactive` callback is registered, the client reconnects, registers the agent again and resubscribes. [Deploy borrild](/docs/guides/deployment) covers the service files, socket permissions and Docker image.
+
+## Send messages from other processes
+
+A worker that only needs to send messages and read replies, such as a queue consumer, connects with the `client` role. It never registers tools, so it doesn't conflict with the host, and tool calls still run in the host process.
+
+```python
+from borril import BorrilClient
+
+async with BorrilClient.connect_uds("/run/borril/borril.sock", role="client") as client:
+    async for event in client.dispatch_stream("support:user-42", "chat", "Any news on A-1042?"):
+        if event.text_delta:
+            print(event.text_delta, end="")
+```
+
+The instance ID is the agent's name and the session key joined by a colon. `role="observer"` reads state and follows events without changing anything.
+
+## Attach to an app that owns its database
+
+An agent with a private daemon and a database file serves an attach socket beside it. Another process run by the same Unix user, such as an admin script or a terminal, joins it with `attach`:
+
+```python
+from borril import attach
+
+async with attach("support.db", read_only=True) as observer:
+    async for event in observer.watch("support:user-42"):
+        print(event["type"])
+```
+
+`watch` follows every event of a session, whatever started the turn: a web request, a schedule or another terminal. Without `read_only`, the attached client can also send messages, answer approvals and undo turns, but it never registers tools. From a shell, `borril repl` and `borril agent` attach the same way; see [Attach terminals](/docs/cli/attach).
+
+## Next steps
+
+- [Stream a turn](/docs/guides/streaming) to render tool calls and reasoning, not only text.
+- [Schedules and proactive wakes](/docs/guides/schedules) deliver messages the user didn't ask for.
+- [Deploy borrild](/docs/guides/deployment) as a service.
+- [Delete a user's data](/docs/guides/data-and-privacy) when they ask.

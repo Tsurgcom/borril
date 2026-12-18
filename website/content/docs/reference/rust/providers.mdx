@@ -1,0 +1,286 @@
+---
+title: Providers
+description: The ModelProvider trait, ProviderEvent, ScriptedProvider, the three HTTP adapters, ModelCatalog, build_provider and remote catalogs, from borril-providers.
+---
+
+`borril-providers` connects the runtime to model APIs. A provider implements `ModelProvider`, and the runtime calls it for every model request. Three adapters cover the Anthropic Messages API, the OpenAI Responses API and OpenAI-compatible chat completions. `ModelCatalog` holds the models, their limits and prices as data. For how to pick and configure models, see [Choose and configure models](/docs/guides/models-and-providers). Everything on this page is in `borril_providers`, and the prelude of `borril-runtime` re-exports `ModelProvider`, `ModelCatalog`, `ModelInfo`, `ProviderInfo`, `RemoteCatalogFormat`, `RemoteCatalogSource`, `build_provider` and `build_provider_from_env`.
+
+## Registering providers
+
+Most hosts let the runtime build providers from the catalog and the environment:
+
+```rust
+use borril_runtime::prelude::*;
+
+let builder = BorrilRuntime::builder().providers_from_catalog();
+```
+
+At build, this registers every catalog provider whose credentials are set: `ANTHROPIC_API_KEY` for `anthropic`, `OPENAI_API_KEY` for `openai`, `GEMINI_API_KEY` for `gemini`, `OLLAMA_URL` for `ollama`, and so on. The [model catalog reference](/docs/reference/model-catalog) lists every provider and its variables.
+
+To configure a provider in code, build it yourself and pass it to `RuntimeBuilder::provider`:
+
+```rust
+use borril_providers::{AnthropicConfig, AnthropicMessagesProvider, ModelCatalog, build_provider};
+use borril_runtime::prelude::*;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = AnthropicConfig::new(std::env::var("SUPPORT_ANTHROPIC_KEY")?);
+    config.max_tokens = 8_000;
+    config.transport.idle_stream_timeout = Duration::from_secs(60);
+
+    let catalog = ModelCatalog::with_builtin_defaults();
+    let ollama = catalog.provider("ollama").expect("built-in provider");
+    let local = build_provider(&ollama, &catalog, |name| match name {
+        "OLLAMA_URL" => Some("http://127.0.0.1:11434/v1".into()),
+        _ => None,
+    })?;
+
+    let runtime = BorrilRuntime::builder()
+        .catalog(catalog)
+        .provider(Arc::new(AnthropicMessagesProvider::new(config)))
+        .provider(local)
+        .agent(AgentDef::new("support").model("anthropic/claude-sonnet-5-5"))
+        .build()
+        .await?;
+    runtime.shutdown().await;
+    Ok(())
+}
+```
+
+A provider's `id()` is the prefix in model references such as `anthropic/claude-sonnet-5-5`. See [Models and providers](/docs/guides/models-and-providers).
+
+## ModelProvider
+
+```rust
+#[async_trait]
+pub trait ModelProvider: Send + Sync {
+    fn id(&self) -> &str;
+    fn capabilities(&self, model: &str) -> ProviderCapabilities;
+    async fn open_session(
+        &self,
+        cfg: SessionConfig,
+    ) -> Result<Box<dyn ProviderSession>, ProviderError>;
+    async fn web_search(
+        &self,
+        request: NativeSearchRequest,
+        cancel: CancellationToken,
+    ) -> Result<NativeSearchResponse, ProviderError>; // default: InvalidRequest
+}
+```
+
+| Method | Does |
+| --- | --- |
+| `id` | The provider's name in model references. |
+| `capabilities(model)` | Context window, output limit and caching behaviour of a model, as `ProviderCapabilities`. |
+| `open_session(SessionConfig)` | Opens a session for one conversation. `SessionConfig` has `model`, `prompt_cache_key` and `cache_retention` (`Standard`, `Extended` or `None`). |
+| `web_search` | Runs the provider's own search tool for the `web_search` built-in tool. The default returns `InvalidRequest`. |
+
+`ProviderSession` streams requests:
+
+| Method | Does |
+| --- | --- |
+| `stream(ProjectedRequest, CancellationToken)` | Sends one request and returns a stream of `ProviderEvent`. |
+| `stream_with_overrides(request, ProviderRequestOverrides, cancel)` | The same, with overrides from a `before_provider_request` hook: `extra_body`, `extra_headers`, `reasoning_effort`, `max_output_tokens` and `purpose` (`Conversation` or `Judge`). Defaults to `stream`. |
+| `reset_continuation(reason)` | Tells a stateful session that the next request does not extend the last one. After undo, redo or edit, `reason` is `HEAD_MOVED_RESET`. |
+
+### ProviderCapabilities
+
+| Field | Type |
+| --- | --- |
+| `max_context_tokens`, `max_output_tokens` | `u32` |
+| `cache_mode` | `CacheMode`: `ExplicitBreakpoints`, `ImplicitPrefix`, `ExplicitHandle` or `LocalSlot` |
+| `default_cache_ttl_secs` | `u32` |
+| `idle_compaction_ttl_secs` | `Option<u32>`: the cache lifetime idle compaction is timed against. `None` turns idle compaction off. |
+| `max_cache_breakpoints` | `u8` |
+| `supports_ws_continuation`, `supports_mid_convo_system_deltas`, `supports_incremental_tools` | `bool` |
+
+## ProviderEvent
+
+What a provider stream yields:
+
+| Variant | Meaning |
+| --- | --- |
+| `TextDelta(String)` | A piece of the answer. |
+| `ReasoningDelta(String)`, `ReasoningBlock(ReasoningBlock)` | Reasoning text, and a complete reasoning block to replay. |
+| `ToolCallStarted { index, call_id, name }` | A tool call begins. |
+| `ToolCallArgsDelta { index, delta }` | A piece of its JSON arguments. |
+| `ToolCallReady { index, call_id, name, args }` | A complete tool call. |
+| `Usage(TokenUsage)` | Token counts so far. |
+| `Completed { stop_reason, usage }` | The reply ended. `StopReason` is in `borril_kernel`, such as `EndTurn` or `ToolUse`. |
+| `Error(ProviderError)` | The request failed. |
+
+## ProviderError
+
+| Variant | Retried |
+| --- | --- |
+| `TransientRateLimit { retry_after_ms }` | Yes |
+| `TransientNetwork { detail }` | Yes |
+| `ContextOverflow { limit_tokens, detail }` | No. The runtime compacts the history and tries again. |
+| `ContentFiltered { detail }` | No |
+| `InvalidRequest { detail }` | No |
+| `AuthFatal { detail }` | No |
+
+`is_retryable()` is `true` for the two transient variants, and `is_overloaded()` for a network error that says the provider is overloaded.
+
+## ScriptedProvider
+
+A provider that plays back scripted replies, for tests and examples that must not call a model API. Each script is one model reply. The provider answers requests in order. Once the scripts run out, each reply is an empty completed reply.
+
+```rust
+use borril_providers::ScriptedProvider;
+use borril_runtime::prelude::*;
+use std::sync::Arc;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = Arc::new(ScriptedProvider::new(
+        "anthropic",
+        vec![
+            ScriptedProvider::tool_calls([("lookup_order", json!({"order_id": "A-1001"}))]),
+            ScriptedProvider::text("Order A-1001 ships tomorrow."),
+        ],
+    ));
+    let runtime = BorrilRuntime::builder()
+        .provider(model.clone())
+        .agent(
+            AgentDef::new("support")
+                .model("anthropic/claude-sonnet-5-5")
+                .with_tool(tool_fn("lookup_order", |_args: Value, _cx| async move {
+                    Ok(json!({ "status": "packed" }))
+                })),
+        )
+        .build()
+        .await?;
+
+    let reply = runtime.session("support", "user-42").run("Where is A-1001?").await?;
+    assert_eq!(reply.text, "Order A-1001 ships tomorrow.");
+    assert_eq!(model.seen_requests().len(), 2);
+    runtime.shutdown().await;
+    Ok(())
+}
+```
+
+Give the provider the id your agents' models use, here `anthropic`, so the same agent definition runs against the real provider in production.
+
+| Item | Does |
+| --- | --- |
+| `ScriptedProvider::new(id, scripts)` | A provider with replies in order. |
+| `ScriptedProvider::text(text)` | A reply that answers with `text`. |
+| `ScriptedProvider::tool_calls([(name, args), ...])` | A reply that calls tools in parallel. |
+| `push_script(events)` | Adds a reply at the end. |
+| `with_judge_scripts(scripts)` | Answers permission-judge requests from their own scripts. Without them, a judge request fails and the call goes to a person. |
+| `with_search_responses(responses)` | Answers `web_search` requests. |
+| `with_context_window(model, tokens)` | Reports a context window for `model`. 128 000 by default. |
+| `with_token_delay(Duration)` | Waits before each event, to simulate streaming. |
+| `without_recording()` | Stops keeping requests, for long load runs. |
+| `seen_requests()`, `seen_judge_requests()`, `seen_session_configs()`, `seen_overrides()`, `seen_searches()` | What the provider received. |
+| `open_session_count()`, `reset_reasons()` | Sessions opened, and continuation resets. |
+
+For assertions on whole runs, `borril-eval`'s `RecordingProvider` adds more checks. See [Testing](/docs/guides/testing) and [borril-eval](/docs/reference/rust/plugins#borril-eval).
+
+## The HTTP adapters
+
+Each adapter takes a config struct with public fields and has `new(config)`, `with_catalog(config, catalog)` (model limits come from that catalog instead of the built-in one) and `with_client(reqwest::Client)`.
+
+### AnthropicMessagesProvider
+
+`AnthropicConfig::new(api_key)` fills in the catalog's `anthropic` entry. `AnthropicConfig::from_env()` reads `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`.
+
+| Field | Default |
+| --- | --- |
+| `id` | `"anthropic"` |
+| `base_url` | `https://api.anthropic.com` |
+| `api_key` | the key given |
+| `api_version` | the catalog's `api_version` option, `2026-10-21` |
+| `max_tokens` | `64_000` |
+| `extra_headers` | none |
+| `transport` | `HttpTransportConfig::default()` |
+| `strict_tools` | `None` |
+| `eager_input_streaming` | `false` |
+
+### OpenAiResponsesProvider
+
+`OpenAiResponsesConfig::new(api_key)` and `OpenAiResponsesConfig::from_env()`, which reads `OPENAI_API_KEY` and `OPENAI_BASE_URL`.
+
+| Field | Default |
+| --- | --- |
+| `id` | `"openai"` |
+| `base_url` | `https://api.openai.com/v1` |
+| `stateful_continuation` | `true`: continues from the previous response instead of resending history |
+| `max_output_tokens` | `None` |
+| `extra_headers`, `extra_body` | empty |
+| `transport` | `HttpTransportConfig::default()` |
+| `strict_tools` | `None` |
+
+### OpenAiCompatProvider
+
+For any server that speaks OpenAI chat completions: Gemini, DeepSeek, OpenRouter, Groq, Ollama, llama.cpp and vLLM in the built-in catalog, or your own. Build the config with `OpenAiCompatConfig::from_provider_info(&info, api_key)`, which reads the catalog entry's options, then change fields as needed: `base_url`, `api_key`, `cache_mode`, `max_tokens`, `use_max_completion_tokens`, `extra_headers`, `extra_body`, `transport` and the reasoning replay flags.
+
+### HttpTransportConfig
+
+| Field | Default |
+| --- | --- |
+| `connect_timeout` | 15 s |
+| `idle_stream_timeout` | 120 s: a stream with no data for this long fails as a transient network error |
+| `pool_idle_timeout` | 90 s |
+| `tcp_keepalive` | 30 s |
+
+All adapters honour the usual proxy environment variables.
+
+## ModelCatalog
+
+The catalog maps provider and model names to API kinds, limits, capabilities and prices. It is cheap to clone, and clones share one catalog.
+
+| Method | Does |
+| --- | --- |
+| `ModelCatalog::with_builtin_defaults()` | The built-in catalog. The runtime uses this unless you call `RuntimeBuilder::catalog`. |
+| `ModelCatalog::builtin_shared()` | The same, shared process-wide. |
+| `ModelCatalog::empty()` | No providers or models. |
+| `ModelCatalog::from_env()` | The built-in catalog with the files in `BORRIL_MODELS` merged. Returns warnings for files that failed. |
+| `merge_file(path)`, `merge_json_str(json)`, `merge_document(&CatalogDocument)` | Merge a catalog file. Later entries override earlier ones field by field. |
+| `upsert_provider(id, ProviderPatch)`, `upsert_model(...)`, `upsert_model_info(ModelInfo)` | Change one entry. |
+| `provider(id) -> Option<ProviderInfo>`, `providers()` | Provider entries. |
+| `all_models()`, `resolve_model(provider_hint, model) -> ModelInfo` | Model entries. An unknown model resolves to defaults with `known: false`. |
+| `set_default_context_window(tokens)` | Context window assumed for unknown models. |
+| `refresh_remote(&RemoteCatalogSource, &reqwest::Client).await -> RefreshOutcome` | Fetches and merges a remote catalog. |
+
+The file format is described in [Model catalog](/docs/reference/model-catalog).
+
+`ProviderInfo` has `id`, `name`, `api` (`ProviderApi::AnthropicMessages`, `OpenAiResponses` or `OpenAiChat`), `base_url`, `base_url_env`, `api_key_env`, `headers`, `options`, `model_defaults` and `models`. `ModelInfo` has `id`, `provider`, `name`, `context_window`, `max_input_tokens`, `max_output_tokens`, `pricing: Option<ModelPricing>`, `capabilities`, `deprecated` and `known`, among others. `ModelPricing` gives US dollars per million tokens: `input_per_mtok_usd`, `cached_read_per_mtok_usd`, `cache_write_per_mtok_usd`, `output_per_mtok_usd` and `reasoning_per_mtok_usd`.
+
+### Remote catalogs
+
+```rust
+use borril_providers::{RemoteCatalogFormat, RemoteCatalogSource};
+use std::time::Duration;
+
+let source = RemoteCatalogSource::new(
+    "https://models.example.com/catalog.json",
+    RemoteCatalogFormat::Borril,
+)
+.with_cache_path("/var/cache/support/models.json", Duration::from_secs(3600));
+```
+
+`RemoteCatalogFormat` is `Borril`, `ModelsDev`, `OpenRouter` or `OpenAiModels`. `with_provider_id(id)` names the provider the fetched models belong to, for formats that list one provider's models. Without a cache path the TTL is 6 hours. `RefreshOutcome` reports `updated`, `from_cache`, `not_modified` and `warnings`. A failed fetch falls back to the cached copy.
+
+## build_provider
+
+```rust
+pub fn build_provider<F>(
+    info: &ProviderInfo,
+    catalog: &ModelCatalog,
+    env_lookup: F,
+) -> Result<Arc<dyn ModelProvider>, ProviderError>
+where
+    F: Fn(&str) -> Option<String>;
+
+pub fn build_provider_from_env(
+    info: &ProviderInfo,
+    catalog: &ModelCatalog,
+) -> Result<Arc<dyn ModelProvider>, ProviderError>;
+```
+
+Builds the adapter a catalog entry names, looking up its `api_key_env` and `base_url_env` variables through `env_lookup`. `build_provider_from_env` reads the process environment. It fails with `AuthFatal` when an Anthropic or OpenAI Responses provider has no key, and `InvalidRequest` when there is no base URL.

@@ -1,0 +1,320 @@
+---
+title: One session per customer
+description: Give each customer a durable conversation stored in a database file, and pass the host's facts about them with every message.
+---
+
+Until now every message went to the same conversation, and the agent forgot it when the program exited. On this page each customer gets their own session, stored in a SQLite file. Ada and Grace never see each other's orders, and the assistant remembers both after a restart. You also turn `support.py` into an interactive chat.
+
+## Name the agent and give it a database
+
+A session is one durable conversation between an agent and one user, named by a key you choose. The same key always reaches the same session. For sessions to outlast the program, the agent needs a stable name and a place to store them. Add two arguments to `Agent`:
+
+```python title="support.py"
+agent = Agent(
+    name="support",
+    model=MODEL,
+    instructions=(...),
+    tools=[list_orders, lookup_order],
+    db="support.db",
+)
+```
+
+- `db` is the SQLite file the daemon stores conversations in. Without it, the agent keeps everything in memory and loses it when the program stops.
+- `name` identifies the agent across restarts. A restarted program with the same name finds the same stored sessions, even after you change the instructions or the tools.
+
+The agent gets a second tool in the next section, so change "Look orders up with lookup_order" in the instructions to "Look orders up with your tools". This page also needs more imports. Replace the imports at the top of the file:
+
+```python title="support.py"
+import argparse
+import asyncio
+import os
+import re
+
+from borril import (
+    Agent,
+    Session,
+    TextDelta,
+    ToolArgumentError,
+    ToolCall,
+    ToolContext,
+    tool,
+)
+```
+
+## Scope the tools to the customer
+
+The session key is the customer's ID, so the tools can use it to decide what the customer may see. A tool that takes a parameter annotated `ToolContext` receives the context of the call, and `ctx.session_key` says whose conversation the call came from. The model never sees that parameter, so it can't pretend to be another customer.
+
+Add a tool that lists the customer's orders, and make `lookup_order` refuse orders that belong to someone else:
+
+```python title="support.py"
+@tool
+def list_orders(ctx: ToolContext) -> list[dict]:
+    """List the customer's orders, newest first, with their status."""
+    return [
+        {"order_id": order_id, "items": order["items"], "status": order["status"]}
+        for order_id, order in sorted(ORDERS.items(), reverse=True)
+        if order["customer"] == ctx.session_key
+    ]
+
+
+@tool
+def lookup_order(ctx: ToolContext, order_id: str) -> dict:
+    """Look up one of the customer's orders: its items, total, status and dates.
+
+    Args:
+        order_id: The order number from the confirmation email, such as "FF-1002".
+    """
+    order_id = order_id.strip().upper()
+    if not ORDER_NUMBER.fullmatch(order_id):
+        raise ToolArgumentError(
+            f"{order_id!r} is not an order number. Order numbers look like FF-1002."
+        )
+    order = ORDERS.get(order_id)
+    if order is None or order["customer"] != ctx.session_key:
+        raise ToolArgumentError(
+            f"This customer has no order {order_id}. Ask them to check the number."
+        )
+    return {"order_id": order_id, **order}
+```
+
+Your code decides who the customer is and what they may see. The model only chooses which tool to call.
+
+## Tell the agent who it's talking to
+
+The assistant should greet Ada by name, but the model shouldn't learn her name from the chat, where anyone can type anything. Pass it as host truth: facts your application supplies with a message, which the model treats as true and can't change. Add a small customer table below `MODEL`:
+
+```python title="support.py"
+CUSTOMERS = {
+    "cust-ada": {"name": "Ada", "customer_since": 2024},
+    "cust-grace": {"name": "Grace", "customer_since": 2026},
+}
+```
+
+Then send each message to the customer's session with `host_truth`:
+
+```python title="support.py"
+async def reply(session: Session, message: str) -> None:
+    customer = CUSTOMERS[session.key]
+    stream = session.stream(message, host_truth={"customer": customer})
+    async for event in stream:
+        if isinstance(event, ToolCall):
+            print(f"[{event.name} {event.args}]")
+        elif isinstance(event, TextDelta):
+            print(event.text, end="", flush=True)
+    print()
+```
+
+`agent.session(key)` returns a `Session`, and `session.stream` works like `agent.stream` did, for that customer only. Borril sends the model only what changed since the session last saw it, so passing the same dict with every message adds nothing to the context. [Prompts and context](/docs/concepts/prompts-and-context) explains where it appears in the model's context.
+
+## Chat in the terminal
+
+To talk to one customer's session at a time, replace `main` and the `asyncio.run(main())` line with a chat loop that picks the customer from the command line:
+
+```python title="support.py"
+async def chat(customer_id: str) -> None:
+    async with agent:
+        session = agent.session(customer_id)
+        while True:
+            try:
+                message = await asyncio.to_thread(input, "> ")
+            except EOFError:
+                break
+            if message.strip():
+                await reply(session, message)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Chat with Fern & Field support.")
+    parser.add_argument("--customer", choices=sorted(CUSTOMERS), default="cust-ada")
+    args = parser.parse_args()
+    asyncio.run(chat(args.customer))
+```
+
+`input` blocks, so the loop runs it in a thread with `asyncio.to_thread`. That keeps the event loop free for the daemon's tool calls.
+
+## Restart and continue
+
+Now check that the conversation survives a restart. Talk to Ada's session, then press Ctrl-D to quit:
+
+```sh
+python support.py --customer cust-ada
+```
+
+```text
+> Hi, I'm waiting on a plant. Any news?
+[list_orders {}]
+Hi Ada, your fiddle-leaf fig (FF-1002) is delayed: it's held at the Dublin depot after a missed delivery, and it's now expected on 22 December.
+```
+
+Start the program again and carry on where you stopped:
+
+```sh
+python support.py --customer cust-ada
+```
+
+```text
+> Sorry, which plant was that again?
+That's your fiddle-leaf fig, order FF-1002, the one held at the Dublin depot.
+```
+
+The second run answered without calling a tool: the earlier turn, with its tool result, came back from `support.db`. Now try Grace:
+
+```sh
+python support.py --customer cust-grace
+```
+
+```text
+> What's the status of FF-1002?
+[lookup_order {'order_id': 'FF-1002'}]
+I couldn't find an order FF-1002 on your account. Could you check the number? Your recent order is FF-1003 ...
+```
+
+Grace's session has no history with Ada, and the tool refused Ada's order.
+
+## What happened
+
+Each customer ID named a separate session, and the daemon stored every turn in `support.db` under it. When the second run sent a message with the same key, Borril loaded that session from the file and the conversation carried on. Borril loads a session when its first message arrives and unloads it from memory when it goes quiet. A hibernated session costs nothing until its next message, so you can keep one per customer without counting them. [Agents and sessions](/docs/concepts/agents-and-sessions) explains how.
+
+To start a customer over while you experiment, delete `support.db`. In an application, `session.delete()` erases one customer's conversation, and `agent.delete_user(key)` erases everything stored under their key.
+
+## The complete file
+
+<Accordions>
+<Accordion title="support.py after this page">
+
+```python title="support.py"
+import argparse
+import asyncio
+import os
+import re
+
+from borril import (
+    Agent,
+    Session,
+    TextDelta,
+    ToolArgumentError,
+    ToolCall,
+    ToolContext,
+    tool,
+)
+
+MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+
+CUSTOMERS = {
+    "cust-ada": {"name": "Ada", "customer_since": 2024},
+    "cust-grace": {"name": "Grace", "customer_since": 2026},
+}
+
+ORDERS = {
+    "FF-1001": {
+        "customer": "cust-ada",
+        "items": ["Monstera deliciosa, 30 cm", "Terracotta pot, 20 cm"],
+        "total_eur": 54.00,
+        "status": "delivered",
+        "delivered_on": "2026-12-03",
+    },
+    "FF-1002": {
+        "customer": "cust-ada",
+        "items": ["Fiddle-leaf fig, 90 cm"],
+        "total_eur": 89.00,
+        "status": "delayed",
+        "carrier_note": "Held at the Dublin depot after a missed delivery.",
+        "expected_on": "2026-12-22",
+    },
+    "FF-1003": {
+        "customer": "cust-grace",
+        "items": ["Snake plant, 40 cm", "Glazed pot, 15 cm"],
+        "total_eur": 42.50,
+        "status": "shipped",
+        "expected_on": "2026-12-19",
+    },
+}
+
+ORDER_NUMBER = re.compile(r"FF-\d{4}")
+
+
+@tool
+def list_orders(ctx: ToolContext) -> list[dict]:
+    """List the customer's orders, newest first, with their status."""
+    return [
+        {"order_id": order_id, "items": order["items"], "status": order["status"]}
+        for order_id, order in sorted(ORDERS.items(), reverse=True)
+        if order["customer"] == ctx.session_key
+    ]
+
+
+@tool
+def lookup_order(ctx: ToolContext, order_id: str) -> dict:
+    """Look up one of the customer's orders: its items, total, status and dates.
+
+    Args:
+        order_id: The order number from the confirmation email, such as "FF-1002".
+    """
+    order_id = order_id.strip().upper()
+    if not ORDER_NUMBER.fullmatch(order_id):
+        raise ToolArgumentError(
+            f"{order_id!r} is not an order number. Order numbers look like FF-1002."
+        )
+    order = ORDERS.get(order_id)
+    if order is None or order["customer"] != ctx.session_key:
+        raise ToolArgumentError(
+            f"This customer has no order {order_id}. Ask them to check the number."
+        )
+    return {"order_id": order_id, **order}
+
+
+agent = Agent(
+    name="support",
+    model=MODEL,
+    instructions=(
+        "You are the customer support assistant for Fern & Field, a small online "
+        "shop that sells houseplants and pots. Answer in two or three friendly "
+        "sentences. We ship within the EU and the UK, orders leave our "
+        "greenhouse in two working days, and returns are free within 30 days. "
+        "Look orders up with your tools before you say anything about them, "
+        "and never guess a status or a date."
+    ),
+    tools=[list_orders, lookup_order],
+    db="support.db",
+)
+
+
+async def reply(session: Session, message: str) -> None:
+    customer = CUSTOMERS[session.key]
+    stream = session.stream(message, host_truth={"customer": customer})
+    async for event in stream:
+        if isinstance(event, ToolCall):
+            print(f"[{event.name} {event.args}]")
+        elif isinstance(event, TextDelta):
+            print(event.text, end="", flush=True)
+    print()
+
+
+async def chat(customer_id: str) -> None:
+    async with agent:
+        session = agent.session(customer_id)
+        while True:
+            try:
+                message = await asyncio.to_thread(input, "> ")
+            except EOFError:
+                break
+            if message.strip():
+                await reply(session, message)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Chat with Fern & Field support.")
+    parser.add_argument("--customer", choices=sorted(CUSTOMERS), default="cust-ada")
+    args = parser.parse_args()
+    asyncio.run(chat(args.customer))
+```
+
+</Accordion>
+</Accordions>
+
+## Next steps
+
+- [Approve refunds](/docs/tutorial/approvals): let the assistant issue refunds, but only with a person's approval.
+- [Agents and sessions](/docs/concepts/agents-and-sessions): how sessions load, hibernate and stay apart.
+- [Data and privacy](/docs/guides/data-and-privacy): delete a customer's conversation or everything stored under their key.

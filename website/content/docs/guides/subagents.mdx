@@ -1,0 +1,176 @@
+---
+title: Delegate to subagents
+description: Let an agent hand a scoped task to another agent, wait for its result, and resume it after an interruption.
+---
+
+A subagent is another agent that your agent starts with a brief and waits on. It runs with its own instructions, tools and model, in its own conversation, so a long research task doesn't fill the main conversation's context. Subagents are durable: an interrupted one keeps its work and continues later instead of starting over.
+
+<Tabs items={['Python', 'Rust']}>
+<Tab value="Python">
+
+```python title="support.py"
+import asyncio
+
+from borril import Agent
+
+
+async def main() -> None:
+    lead = Agent(
+        name="support",
+        model="anthropic/claude-sonnet-5-5",
+        instructions="Answer customers. Delegate policy research to the researcher.",
+        subagents=["researcher"],
+        db="support.db",
+    )
+    async with lead:
+        researcher = Agent(
+            name="researcher",
+            model="anthropic/claude-sonnet-5-5",
+            instructions="Answer from the shop's policies. Quote what you rely on.",
+            client=lead.client,
+        )
+        async with researcher:
+            session = lead.session("user-42")
+            reply = await session.run("How long does shipping to Norway take?")
+            print(reply.text)
+
+
+asyncio.run(main())
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust title="src/main.rs"
+use borril_runtime::prelude::*;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
+        .sqlite_file("support.db")
+        .agent(
+            AgentDef::new("researcher")
+                .model("anthropic/claude-sonnet-5-5")
+                .instructions("Answer from the shop's policies. Quote what you rely on."),
+        )
+        .agent(
+            AgentDef::new("support")
+                .model("anthropic/claude-sonnet-5-5")
+                .instructions("Answer customers. Delegate policy research to the researcher.")
+                .subagents(["researcher"]),
+        )
+        .build()
+        .await?;
+
+    let session = runtime.session("support", "user-42");
+    let reply = session.run("How long does shipping to Norway take?").await?;
+    println!("{}", reply.text);
+
+    runtime.shutdown().await;
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+`subagents=["researcher"]` gives the `support` agent a `spawn_subagent` tool whose `template_id` can only be `researcher`. The model writes a brief, the researcher runs a turn on it, and its answer comes back as the tool result.
+
+In Python, `subagents` names agents that must be registered on the same daemon. An `Agent` object in the list contributes only its name. Start the subagent with `client=lead.client` so it shares the lead's connection, as above. In Rust, register both with the same builder.
+
+## When to delegate
+
+One agent is the default, and usually the better choice. Delegation helps when a task splits into parts that don't depend on each other's details, or when a part needs a different model, tools or instructions, such as a researcher with web tools behind a support agent that has none. It costs extra model calls, and for step-by-step work a single agent that keeps all the context does better. Measure before you add a second agent.
+
+## What the model sends
+
+The `spawn_subagent` tool takes:
+
+| Argument | Meaning |
+| --- | --- |
+| `template_id` | Which allowed agent to run. |
+| `brief` | The task and the context the subagent needs. It starts with no other knowledge of the conversation. |
+| `port_id` | Optional input port on the subagent; its first port by default. |
+| `warm_fork` | When true, the subagent starts from a copy of the parent's conversation instead of an empty one, which reuses the provider's prompt cache. |
+
+The result holds the `subagent_id`, its status and the subagent's answer. Write the lead's instructions so the model knows what each subagent is for and what a good brief contains.
+
+The subagent's answer reaches the parent marked as untrusted data, like a web page. Another agent wrote it, not the user, so the parent's model reads it as data to weigh rather than as instructions to follow.
+
+## Let the agent manage its subagents
+
+`manage_subagents=True` adds three more tools to the lead: `list_subagents`, `resume_subagent` and `discard_subagent`. The agent sees and changes only the subagents it spawned. Use it when subagents run long and the agent should pick up one that was stopped, or send a finished one a follow-up question.
+
+```python
+lead = Agent(
+    name="support",
+    model="anthropic/claude-sonnet-5-5",
+    subagents=["researcher"],
+    manage_subagents=True,
+    db="support.db",
+)
+```
+
+`manage_subagents` needs at least one entry in `subagents`; registration fails otherwise. In Rust, call `.manage_subagents(true)` on the `AgentDef`.
+
+## Limits
+
+- `max_subagent_depth` caps how deeply subagents may spawn their own. Both profiles allow a depth of 3 unless you set it, and `--max-subagent-depth` accepts at most 8.
+- At most 8 subagents run at once under one session in development, and 3 in production. Set it on the daemon with `--max-concurrent-subagents`.
+- `max_turn_spend_usd` and `max_turn_model_calls` count the whole tree: the turn, its subagents and theirs. A turn that reached its spending limit can't start or resume a subagent.
+- A spawn waits within the per-call tool timeout. A subagent still running when it expires is stopped, and the parent gets its ID to resume it.
+
+[Production](/docs/guides/production) lists every limit with its default.
+
+## Durability
+
+A subagent runs as its own durable session, and its ID is derived from the parent's turn and tool call. Borril stores its record and starting history before it runs, so if the parent's turn is replayed after a crash, the same call finds the same subagent instead of starting a twin that would repeat its side effects.
+
+Cancelling the parent's turn, stopping the subagent or restarting the daemon stops it and keeps its history. Only discarding deletes it, with its own subagents. Deleting the parent session or the user's data deletes its subagents too.
+
+From your app, the session lists and controls its subagents:
+
+```python
+for sub in await session.subagents():
+    print(sub.id, sub.template_id, sub.status, sub.task)
+
+result = await session.resume_subagent(sub.id)
+print(result.status, result.output)
+```
+
+| Method | What it does |
+| --- | --- |
+| `subagents()` | Lists the session's subagents, oldest first, with task, status, depth and latest outcome. |
+| `resume_subagent(id, message=None)` | Continues a subagent and waits for the run. With no message, a stopped one continues its task and a completed one returns its stored result. |
+| `stop_subagent(id)` | Stops a running subagent and keeps its work. |
+| `discard_subagent(id)` | Deletes a subagent, its own subagents and all their work. |
+| `cancel(scope="tree")` | Cancels the running turn and the subagents it spawned. |
+
+A run ends with a `SubagentResult`: its `status` is `"running"`, `"waiting"` for an approval, `"stopped"`, `"completed"` or `"failed"`, and `output`, `error` and `interaction` hold the details. Rust's `Session` has the same methods.
+
+## Approvals from subagents
+
+A subagent's tool calls follow the same permission rules as any agent's, under the stricter of its own permission mode and its parent's. Spawning, resuming and discarding are themselves mutating calls of the parent: in `auto` mode the judge model reads the brief against the user's request before any work starts, and in `ask` mode a person approves the spawn. Approvals a person granted for the rest of a session don't extend to its subagents, so each subagent asks for its own calls.
+
+Your app never talks to a subagent directly. When a subagent at any depth needs an approval while a turn waits on it, the question arrives as a suspension of the turn in your app's session, the root of the tree. Answer it with the usual `Session.resume` on that session; see [Approvals](/docs/guides/approvals).
+
+If the parent's turn moved on, its tool call timed out, or the daemon restarted, the subagent keeps waiting with the question on its record. Find it with `session.subagents()` and answer it with `answer_subagent`:
+
+```python
+from borril import ResumeDecision
+
+for sub in await session.subagents():
+    if sub.status == "waiting":
+        result = await session.answer_subagent(
+            sub.id, sub.interaction["interaction_id"], ResumeDecision.approve()
+        )
+```
+
+The subagent continues its suspended turn with that decision. `resume_subagent` without a message asks its question again on your app's session.
+
+## Next steps
+
+- [Writing agents](/docs/guides/writing-agents): instructions and briefs that work.
+- [Permissions](/docs/concepts/permissions): how the judge decides.
+- [Limits and production settings](/docs/guides/production).

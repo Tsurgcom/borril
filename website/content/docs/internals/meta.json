@@ -1,0 +1,13 @@
+{
+  "title": "Internals",
+  "pages": [
+    "index",
+    "kernel",
+    "runtime",
+    "persistence",
+    "daemon",
+    "permissions-and-safety",
+    "providers-and-context",
+    "evaluation"
+  ]
+}

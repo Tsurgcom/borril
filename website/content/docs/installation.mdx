@@ -1,0 +1,144 @@
+---
+title: Installation
+description: Install the borril and borrild binaries, the Python SDK or the Rust crates, and check your setup with borril doctor.
+---
+
+Borril ships as two binaries, a Python package and a set of Rust crates. Which ones you need depends on how you use it:
+
+| You use | You need |
+| --- | --- |
+| The Python SDK | The `borril` package and the `borrild` binary |
+| Rust | The `borril-runtime` crate. No binaries. |
+| The command line | The `borril` binary. It contains its own runtime. |
+
+## Supported platforms
+
+Release binaries exist for Linux on amd64 and arm64. The Python SDK needs Python 3.10 or later and uses only the standard library. The Rust crates build wherever their dependencies build, but Borril is tested on Linux.
+
+## Install the binaries
+
+The install script downloads `borril` and `borrild` for your architecture, checks them against the release's `SHA256SUMS` file and puts them in `~/.local/bin`:
+
+```sh
+curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh
+```
+
+The script needs `curl`, `tar`, `awk` and `sha256sum` (or `shasum`). If `~/.local/bin` isn't on your `PATH`, it prints the line to add.
+
+Pass options after `sh -s --`:
+
+```sh
+curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh -s -- --version v0.3
+curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh -s -- --prefix /usr/local/bin
+```
+
+| Option | Environment variable | Meaning |
+| --- | --- | --- |
+| `--version TAG` | `BORRIL_VERSION` | Install exactly this release, such as `v0.3`. |
+| `--channel stable\|main` | `BORRIL_CHANNEL` | `stable` (the default) is the newest release. `main` is the newest development build. |
+| `--prefix DIR` | `BORRIL_PREFIX` | Where the binaries go. Defaults to `~/.local/bin`. |
+
+Check the result:
+
+```sh
+borril --version
+```
+
+## Install the Python SDK
+
+<Tabs items={['pip', 'uv']}>
+  <Tab value="pip">
+    ```sh
+    pip install borril
+    ```
+  </Tab>
+  <Tab value="uv">
+    ```sh
+    uv add borril
+    ```
+  </Tab>
+</Tabs>
+
+The SDK runs your agent through `borrild`. It looks for the binary in this order:
+
+1. The `borrild_bin=` argument of `Agent` or `BorrilClient.local`.
+2. The `BORRILD_BIN` environment variable.
+3. `borrild` on your `PATH`.
+
+If none of these finds it, starting an agent raises `FileNotFoundError`.
+
+## Add the Rust crates
+
+```sh
+cargo add borril-runtime schemars
+cargo add serde --features derive
+cargo add tokio --features full
+```
+
+`borril-runtime` is the only Borril crate most applications need. Its `prelude` module has the names you use day to day. `serde` and `schemars` derive the argument types of your tools, and Tokio runs the runtime. The other crates are `borril-providers` (model adapters and `ScriptedProvider` for tests), `borril-kernel`, `borril-plugins`, `borril-plugin-guest`, `borril-eval` and `borrild`. The [Rust reference](/docs/reference/rust) explains when to add each.
+
+## Run the daemon in a container
+
+The `borrild` image is published at `ghcr.io/tsurgcom/borrild`, tagged `0.3` and `latest`:
+
+```sh
+docker pull ghcr.io/tsurgcom/borrild:0.3
+```
+
+The image runs `borrild` in the production profile and serves a Unix socket at `/run/borril/borril.sock`. It keeps no database until you configure one. [Deploy borrild](/docs/guides/deployment) shows a complete setup.
+
+## Set an API key
+
+Borril reads provider credentials from the environment. Set the key for the provider your agent's model uses:
+
+```sh
+export ANTHROPIC_API_KEY=sk-ant-...
+```
+
+Each provider has its own variable, such as `OPENAI_API_KEY`, `GEMINI_API_KEY` or `OPENROUTER_API_KEY`. `borril doctor` lists every provider and the variables it reads. [Models and providers](/docs/guides/models-and-providers) covers local servers and custom catalogs.
+
+## Check your setup
+
+`borril doctor` checks the Python interpreter and SDK, the providers that have credentials, the database, the profile and the sandbox. It names credentials and never shows their values:
+
+```sh
+borril doctor
+```
+
+```text
+borril 0.3.0 (protocol 0.15)
+  python     python3 (Python 3.12.3, borril SDK protocol 0.15)
+  profile    development (from default)
+  config     -
+  db         ~/.local/share/borril/chat.db (from chat)
+  schema     no database yet (created at v19)
+  sandbox    bwrap at /usr/bin/bwrap
+  ...
+
+providers
+  anthropic   ready  ANTHROPIC_API_KEY=set ANTHROPIC_BASE_URL=unset
+  openai      off    OPENAI_API_KEY=unset OPENAI_BASE_URL=unset
+  ...
+```
+
+It ends with a `problems` list, each line marked `warn` or `fail` with what to change, and exits with status 1 when a check fails. [borril doctor](/docs/cli/doctor) explains every check.
+
+## Uninstall
+
+The installer records the files it wrote. `uninstall.sh` removes exactly those files and keeps your data:
+
+```sh
+curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/uninstall.sh | sh
+```
+
+To delete Borril's data directories too (`$BORRIL_HOME`, `~/.local/share/borril` and `~/.config/borril`), add `--purge`. The script lists what it will delete and asks first, unless you also pass `--yes`:
+
+```sh
+curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/uninstall.sh | sh -s -- --purge
+```
+
+<Callout type="warn">
+  `--purge` deletes conversations kept by `borril chat` and `borril agent`. Databases you created yourself, such as `support.db` or files named `NAME.borril.db` beside your agent files, are never touched.
+</Callout>
+
+To remove the SDK, run `pip uninstall borril` or `uv remove borril`.

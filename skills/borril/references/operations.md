@@ -1,0 +1,144 @@
+# Running borrild in production
+
+In development the Python SDK starts a private `borrild` per process over stdio. In production run one `borrild` as a service; the app connects to its Unix socket with `Agent(name=..., socket=...)`. The daemon owns the database, so conversations, approvals and schedules outlive app deploys. Rust hosts embed the runtime and need no daemon, but the profile, limits, storage and upgrade rules below apply to them too.
+
+Docs: https://borril.com/docs/guides/deployment, https://borril.com/docs/guides/production, https://borril.com/docs/guides/upgrades-and-backups, https://borril.com/docs/guides/postgres, https://borril.com/docs/guides/observability, https://borril.com/docs/reference/borrild, https://borril.com/docs/reference/configuration.
+
+## Minimal command
+
+```sh
+ANTHROPIC_API_KEY=sk-ant-... borrild --profile production \
+  --db /var/lib/borril/borril.db \
+  --socket /run/borril/borril.sock \
+  --sandbox-root /var/lib/borril/sandbox
+```
+
+Prefer a config file plus keys in the environment:
+
+```toml
+# /etc/borril/borril.toml
+profile = "production"
+
+[daemon]
+db = "/var/lib/borril/borril.db"
+socket = "/run/borril/borril.sock"
+sandbox_root = "/var/lib/borril/sandbox"   # or: sandbox = false
+log_format = "json"
+log_level = "warn,borrild=info"
+
+[production.limits]
+max_steps_per_turn = 80
+max_turn_spend_usd = 5
+daily_spend_per_user_usd = 20
+```
+
+```sh
+borrild --config /etc/borril/borril.toml     # or BORRIL_CONFIG=/etc/borril/borril.toml
+borrild health --socket /run/borril/borril.sock   # exit 0 when healthy
+```
+
+- Settings layer, lowest first: profile built-ins, config file, `borrild` flags, the agent's own settings. Unknown config keys and bad values stop startup with a message naming the key.
+- The ready log line `listening on ... env_providers=["anthropic"]` lists providers with credentials. Keys must be in the daemon's environment, not the app's.
+- Socket path: `--socket`, else `BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock`. Service accounts lack the latter two: always set it.
+- `SIGTERM`/`SIGINT` shut down cleanly; a second signal exits with 130. Interrupted turns resume on the next start, except a tool call that was in flight, which ends `RecoveryRequired`.
+
+## Socket permissions
+
+The socket is the only authentication. `borrild` binds it `0600`, requires its parent directory to be owned by the daemon's user, and accepts only peers with its own UID (`SO_PEERCRED`). `--allow-uid UID` / `allowed_uids = [...]` admits others, but the Python SDK refuses a socket or daemon owned by another user, so **run the Python app as the daemon's user**. One host connection (the process registering tools) per daemon; extra processes connect with `role="client"` or `"observer"`.
+
+## systemd
+
+The repository's `deploy/systemd` folder ships `borrild.service`, a `sysusers.d` entry for user `borril`, `borril.toml` and `borrild.env.example`.
+
+```sh
+install -D -m 0644 borril.sysusers.conf /etc/sysusers.d/borril.conf && systemd-sysusers
+install -m 0755 borrild /usr/local/bin/borrild
+install -m 0644 borrild.service /etc/systemd/system/
+install -d -m 0750 -g borril /etc/borril
+install -m 0640 -g borril borrild.env.example /etc/borril/borrild.env   # put ANTHROPIC_API_KEY=... here
+install -m 0640 -g borril borril.toml /etc/borril/borril.toml
+systemctl daemon-reload && systemctl enable --now borrild
+journalctl -u borrild
+```
+
+Key unit settings: `User=borril`, `EnvironmentFile=-/etc/borril/borrild.env`, `StateDirectory=borril borril/sandbox`, `RuntimeDirectory=borril` (mode 0700), `ExecStart=/usr/local/bin/borrild --profile production --config /etc/borril/borril.toml`, an `ExecStartPost` loop on `borrild health`, `Restart=on-failure`. It leaves `RestrictNamespaces`/`PrivateUsers` off (bubblewrap needs user namespaces) and `MemoryDenyWriteExecute` off (WASM plugins). The app must run as `borril`.
+
+## Docker
+
+Image `ghcr.io/tsurgcom/borrild` (tags `0.3`, `latest`): built with Postgres support, distroless, UID/GID 65532, entrypoint `borrild --profile production`, `BORRIL_CONFIG=/etc/borril/borril.toml`, volumes `/var/lib/borril` and `/run/borril`, health check `borrild health --socket /run/borril/borril.sock`. The baked config sets the socket, JSON logs and `sandbox = false` (Docker's seccomp blocks bubblewrap), and no database.
+
+```sh
+docker run -d --name borrild \
+  -e BORRIL_DB=/var/lib/borril/borril.db \
+  -e ANTHROPIC_API_KEY \
+  -v borril-data:/var/lib/borril \
+  -v borril-run:/run/borril \
+  ghcr.io/tsurgcom/borrild:0.3
+```
+
+The app container mounts the same `borril-run` volume, runs as `65532:65532` and sets `BORRIL_SOCKET=/run/borril/borril.sock`. The repository's `deploy/compose` runs Postgres + borrild + an app (`docker compose -p borril-deploy up -d --build`; `--profile test` adds a mock model server).
+
+## App side
+
+```python
+import os
+
+from borril import Agent
+
+# look_up_order: a @tool as in references/python.md
+
+agent = Agent(
+    name="support",                     # stable forever: sessions are stored under it
+    model="anthropic/claude-sonnet-5-5",
+    tools=[look_up_order],
+    socket=os.environ.get("BORRIL_SOCKET", "/run/borril/borril.sock"),
+)
+```
+
+Don't pass `db`, `sandbox` or `profile` with `socket=`; they are the daemon's.
+
+## Production profile
+
+Choose it explicitly: `--profile production`, `BORRIL_PROFILE=production`, `profile = "production"` in the config, `Agent(profile=Profile.PRODUCTION)` for a private daemon, `RuntimeBuilder::profile(Profile::Production)` in Rust. Nothing infers it.
+
+| Limit (config key) | development | production |
+| --- | --- | --- |
+| `max_steps_per_turn` | unlimited | 50 |
+| `max_turn_spend_usd` | $15 | $3 |
+| `daily_spend_per_user_usd` (rolling 24 h, per session key across agents) | unlimited | $5 |
+| `max_subagent_depth` | 3 | 3 |
+| `max_concurrent_subagents` | 8 | 3 |
+| `max_turn_model_calls` (whole subagent tree) | 2 × steps | 100 |
+| `wrap_up_allowance_usd` | $10 | $2.50 |
+
+A limit is unset (profile decides), `"unlimited"`/`UNLIMITED`/`Limit::Unlimited`, or a value. Flags: `--max-turn-spend-usd 5`, `--daily-spend-per-user-usd unlimited`, etc. The agent's own setting wins over all.
+
+Production refuses, at startup or agent registration: no database or `:memory:`; a temporary sandbox directory (set `--sandbox-root DIR` or `--no-sandbox`); an older schema (run `borrild upgrade`); a model whose provider has no key; a model unknown to the catalog; an unpriced model while a spend cap is set (add pricing or set caps `unlimited`); `allow_all` mode without `--confirm-allow-all`. Python sees `BorrilRpcError ... registration validation failed: ...`; Rust `RuntimeError::Validation`. It also logs JSON.
+
+Check everything: `BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile production --db /var/lib/borril/borril.db`.
+
+## Upgrades and backups
+
+- Development opens an older SQLite file by copying it to `<db>.v<old>.bak`, verifying, then upgrading. Production refuses until you upgrade. No build opens a newer database; Borril never downgrades.
+- Procedure: install new binaries → `borrild upgrade --db PATH --check` (safe while running) → stop the daemon → `borrild upgrade --db PATH` (backup + one transaction + integrity checks; refuses to overwrite an existing `.bak`) → start → `borril doctor`. Postgres: `pg_dump` first, add `--db-password-file`.
+- Roll back: stop, restore the `.bak` (remove `-wal`/`-shm` files beside it) or the dump, start the old build.
+- Routine SQLite backups: `sqlite3 /var/lib/borril/borril.db "VACUUM INTO '/var/backups/borril/borril-$(date +%F).db'"`, never `cp` of a live WAL database. Also back up `--sandbox-root` if agents keep work there.
+- SDK/daemon protocol: 0.3 speaks `0.15`, accepts down to `0.1`. Upgrade the daemon first, then the SDK.
+
+## Postgres
+
+- Needs a `borrild` built with the `postgres` feature (the image has it; `cargo install borrild --features postgres`).
+- `--db postgres://borril@host:5432/borril?sslmode=require --db-password-file /etc/borril/db-password` (password never in the URL; TLS always verifies). Tables go in the first schema of the role's `search_path`; the first connection creates them.
+- One daemon per schema (advisory lock): a second exits with `another borrild is using this database schema`. Losing the lock connection exits with status 1: run under a supervisor.
+- Differences from SQLite: crash recovery waits one lease (60 s) before resuming turns; no attach socket (`borril attach`/`repl` can't join); `--sandbox-root` or `--no-sandbox` required; no automatic backup before upgrades; `borril agents` and `borril doctor --db` don't read Postgres.
+
+## Observability
+
+- Logs to stderr; production JSON, development text (`--log-format`). Filter default `warn,borrild=info,borril_plugins::wasm=info`; change with `--log-level "info,borril_runtime=debug"`, `log_level`, or `RUST_LOG`.
+- OpenTelemetry spans (`chat <model>`, `execute_tool <tool>`, `compact`, GenAI attributes plus `borril.cost_usd`, no message text): `--otel-file FILE` / `BORRIL_OTEL_FILE` / `Agent(otel_file=...)` writes OTLP JSON lines; `OTEL_EXPORTER_OTLP_ENDPOINT` (+ `OTEL_EXPORTER_OTLP_HEADERS`) in the daemon's environment posts to a collector. Rust hosts need the `otel` feature for the endpoint.
+- Cost: `TurnReply.usage` / `.cost` per turn; `await agent.daily_spend(user)`.
+- Inspection: `borril agents list|show|history --db /var/lib/borril/borril.db` as the daemon's user.
+
+## Data and privacy
+
+`await agent.delete_user(key)` (Python) / `runtime.delete_key(key)` (Rust) erases a user's sessions across agents; `session.export()` exports one. Restoring an old backup brings deleted data back: repeat deletions after a restore. Retention: `RetentionPolicy` with `runtime.gc(..)` in Rust. Details: https://borril.com/docs/guides/data-and-privacy.

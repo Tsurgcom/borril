@@ -1,0 +1,99 @@
+---
+title: Environment variables
+description: Every environment variable that borril, borrild, the runtime, the providers and the Python SDK read, and what each one changes.
+---
+
+This page lists every environment variable Borril reads, with the component that reads it and its effect. An empty or blank value counts as unset unless a row says otherwise. Flags and explicit arguments always take precedence over the variable. To set up provider keys for the first time, see [Installation](/docs/installation#set-an-api-key).
+
+Components:
+
+- **borrild**: the daemon, including the daemon that `borril` and the Python SDK start for you.
+- **borril**: the CLI.
+- **runtime**: `borril-runtime`, which every process above embeds. Rust hosts read these too.
+- **providers**: `borril-providers`, which builds model clients from the [model catalog](/docs/reference/model-catalog).
+- **Python SDK**: the `borril` package.
+
+## Borril settings
+
+| Variable | Read by | Default | Description |
+| --- | --- | --- | --- |
+| `BORRIL_CONFIG` | runtime (borrild, borril, `borril doctor`) | — | Path of the [config file](/docs/reference/configuration). `borrild --config` takes precedence. |
+| `BORRIL_PROFILE` | runtime (borrild, borril) | — | The profile, `development` or `production`. Ranks below `--profile` and above the config file's `profile` key. Any other value stops startup. |
+| `BORRIL_DB` | borrild, Python SDK CLI host | — | The database when `--db` and the config file's `[daemon] db` are unset: a path, `sqlite://PATH`, `:memory:` or `postgres://URL`. Without any of them, development uses `borril.db` in the working directory and production refuses to start. |
+| `BORRIL_SOCKET` | borrild, Python SDK | — | The daemon's Unix socket when `--socket` is not given. The SDK connects to the same path. |
+| `BORRIL_MODELS` | providers (borrild, borril, Rust hosts using `ModelCatalog::from_env`) | — | Catalog files layered over the built-in catalog, separated like `PATH` (`:`). A file that fails to load is skipped with a warning. |
+| `BORRIL_OTEL_FILE` | runtime | — | Writes OpenTelemetry spans as JSON lines to this file. `borrild --otel-file` takes precedence. |
+| `BORRIL_ALLOWED_API_KEY_ENVS` | borrild | — | Comma-separated variable names a host may name as `api_key_env` in `registry.register_provider`, added to the built-in list. Same as repeating `--allow-api-key-env`. |
+| `BORRIL_ALLOWED_API_KEY_BASE_URLS` | borrild | — | Comma-separated base URLs that may be paired with an `api_key_env` key, added to the built-in list. Compared by scheme, host and port. Same as repeating `--allow-api-key-base-url`. |
+| `BORRIL_HOME` | borril, borrild (project databases) | — | Data directory. The chat agent keeps `chat.db` there, file agents keep `STEM.borril.db` there, and the coding agent keeps one database per project under `projects/`. |
+| `BORRIL_MODEL` | borril | `anthropic/claude-sonnet-5-5` | Default model for `borril chat` and `borril agent` as `provider/model`. For `borril agent`, the config file's `[agent] model` ranks above it. |
+| `BORRIL_PYTHON` | borril | — | Python interpreter for Python agent files. Ranks below `--python`, above the active virtual environment and `python3`. |
+| `BORRILD_BIN` | Python SDK | — | The `borrild` binary the SDK starts. Ranks below the `borrild_bin=` argument and above `borrild` on `PATH`. When it is unset, `borril` sets it for the Python process it starts to the `borrild` installed beside itself. |
+| `BORRIL_CLI_BIN` | Python SDK | — | The native `borril` binary the SDK uses for the terminal chat. When it is set but not a native executable, the SDK uses its own line chat. |
+| `BORRIL_REPL` | Python SDK | — | `python` makes `Agent.repl()` use the SDK's own line chat instead of the native terminal chat. `borril` sets it for the Python process it starts. |
+
+<Callout type="info">
+`borrild` reads the credentials in its own environment at startup and masks their values in tool output before the model sees it. See [Secrets](/docs/guides/secrets).
+</Callout>
+
+## Provider credentials and endpoints
+
+The built-in catalog names these variables. A provider is registered when its key variable is set, and a keyless local provider when its URL variable is set. A URL variable replaces the provider's `base_url`. A custom catalog can name any other variable in `api_key_env` and `base_url_env`.
+
+| Provider | Key variables (first set one wins) | URL variable | Default base URL |
+| --- | --- | --- | --- |
+| `anthropic` | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` |
+| `openai` | `OPENAI_API_KEY` | `OPENAI_BASE_URL` | `https://api.openai.com/v1` |
+| `gemini` | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY` | | `https://generativelanguage.googleapis.com/v1beta/openai` |
+| `deepseek` | `DEEPSEEK_API_KEY` | | `https://api.deepseek.com/v1` |
+| `openrouter` | `OPENROUTER_API_KEY` | | `https://openrouter.ai/api/v1` |
+| `groq` | `GROQ_API_KEY` | | `https://api.groq.com/openai/v1` |
+| `ollama` | | `OLLAMA_URL` | `http://127.0.0.1:11434/v1` |
+| `llama_cpp` | | `LLAMA_CPP_URL` | `http://127.0.0.1:8080/v1` |
+| `vllm` | `VLLM_API_KEY` (optional) | `VLLM_URL` | `http://127.0.0.1:8000/v1` |
+
+Besides the catalog's own variables, a host may name these in `registry.register_provider` without extra configuration: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `TOGETHER_API_KEY`, `FIREWORKS_API_KEY`, `COHERE_API_KEY`, `PERPLEXITY_API_KEY` and `CEREBRAS_API_KEY`.
+
+## Telemetry
+
+| Variable | Read by | Default | Description |
+| --- | --- | --- | --- |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | runtime | — | Exports spans to this OTLP endpoint. |
+| `OTEL_EXPORTER_OTLP_HEADERS` | runtime | — | Headers for the OTLP exporter, as `name=value` pairs separated by commas. |
+| `OTEL_SERVICE_NAME` | runtime | — | The service name on exported spans. |
+| `RUST_LOG` | borrild | `warn,borrild=info,borril_plugins::wasm=info` | The log filter when `--log-level` and `[daemon] log_level` are unset. An invalid filter is ignored with a warning. |
+
+## Standard variables
+
+| Variable | Read by | Default | Description |
+| --- | --- | --- | --- |
+| `XDG_RUNTIME_DIR` | borrild, Python SDK | — | The default socket is `$XDG_RUNTIME_DIR/borril.sock`, and attach sockets live in `$XDG_RUNTIME_DIR/borril/`. Unset, the socket falls back to `/run/user/UID/borril.sock` and attach sockets to `/tmp/borril-UID/`. |
+| `XDG_DATA_HOME` | borril, borrild | — | Data directory `$XDG_DATA_HOME/borril` when `BORRIL_HOME` is unset. |
+| `XDG_CONFIG_HOME` | coding plugin | — | The user's own instructions file is `$XDG_CONFIG_HOME/borril/AGENTS.md`, else `~/.config/borril/AGENTS.md`. |
+| `HOME` | borril, borrild, coding plugin, runtime | — | Data directory `~/.local/share/borril` when the two above are unset. Expands `~` in permission rules and secret paths. |
+| `USER`, `LOGNAME` | borril, Python SDK | — | The default user for `borril chat`, `run` and `repl`, first `USER`, then `LOGNAME`. With neither, pass `--user`. |
+| `VIRTUAL_ENV` | borril | — | The active virtual environment. Its Python runs Python agent files when `--python` and `BORRIL_PYTHON` are unset. |
+| `PATH` | borril, Python SDK, sandbox and coding plugins | — | Finds `borrild`, `borril`, `bwrap` and Python. |
+| `TMPDIR` | borrild | — | Temporary sandbox and checkpoint directories for an in-memory database. |
+| `VISUAL`, `EDITOR` | borril | — | The editor the terminal chat opens to write a message, `VISUAL` first, else `vi`. |
+| `NO_COLOR` | borril, Python SDK | — | Any non-empty value turns colour off. In `borril`, it also stops the live region from redrawing in place. |
+| `FORCE_COLOR` | Python SDK | — | Any non-empty value turns colour on even when output is not a terminal. `NO_COLOR` wins. |
+| `TERM` | borril | — | `dumb` gives plain appended text, as `NO_COLOR` does. |
+
+## Variables in config files
+
+The `[mcp.NAME]` tables of a config file expand `${VAR}` in `args`, `env`, `url` and `headers` from the environment when the daemon starts. A reference to a variable that is not set stops startup. See [Configuration](/docs/reference/configuration#mcp-servers).
+
+## Install script
+
+`install.sh` and `uninstall.sh` read these:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `BORRIL_CHANNEL` | `stable` | `stable` or `main`. Same as `--channel`. |
+| `BORRIL_VERSION` | — | Install this release tag, such as `v0.3`. Same as `--version`. Overrides the channel. |
+| `BORRIL_REPO` | — | The GitHub repository as `OWNER/NAME`. Same as `--repo`. |
+| `BORRIL_PREFIX` | `~/.local/bin` | Where the binaries go. Same as `--prefix`. |
+| `BORRIL_GITHUB_API` | `https://api.github.com` | The GitHub API base URL. |
+| `GITHUB_TOKEN`, `GH_TOKEN` | — | A token for downloads that need authentication. |
+| `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `BORRIL_HOME` | — | Where the install manifest lives, and what `uninstall.sh --purge` deletes. |

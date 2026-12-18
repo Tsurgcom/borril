@@ -1,0 +1,49 @@
+---
+title: Python SDK
+description: The borril package at a glance, with every public name and the page that documents it.
+---
+
+The `borril` package is the Python SDK for Borril. It uses the standard library only, needs Python 3.10 or later, and talks to the `borrild` daemon, which it starts for you unless you connect to one that is already running. Install it with `pip install borril` or `uv add borril`, and make sure `borrild` is on `PATH` (or set `BORRILD_BIN`, or pass `borrild_bin=`).
+
+Every public name is importable from the top-level package:
+
+```python
+from borril import Agent, ProviderSpec, tool
+```
+
+## Which class to use
+
+| You want to | Use |
+| --- | --- |
+| Define an agent and run it | [`Agent`](/docs/reference/python/agent#agent) |
+| Hold one conversation per user | [`Session`](/docs/reference/python/agent#session), from `agent.session(key)` |
+| Show a turn as it runs | [`TurnStream`](/docs/reference/python/agent#turnstream) and the [event classes](/docs/reference/python/events) |
+| Give the model a function to call | [`@tool`](/docs/reference/python/tools#tool) |
+| Add instructions the model loads on demand | [`Skill`](/docs/reference/python/extensions#skill) |
+| Bundle tools, skills and commands | [`Plugin`](/docs/reference/python/extensions#plugin), [`McpServer`](/docs/reference/python/extensions#mcpserver), [`WasmPlugin`](/docs/reference/python/extensions#wasmplugin) |
+| Let users type slash commands | [`Command`](/docs/reference/python/extensions#command), [`@command`](/docs/reference/python/extensions#command-1) |
+| Schedule turns or wake the agent on its own | [`TimeSettings`](/docs/reference/python/time-and-dialogs#timesettings), [`Schedule`](/docs/reference/python/time-and-dialogs#schedule), [`Proactive`](/docs/reference/python/time-and-dialogs#proactive) |
+| Answer a question the agent asked a person | [`DialogAnswer`](/docs/reference/python/time-and-dialogs#dialoganswer), [`ResumeDecision`](/docs/reference/python/types#resumedecision) |
+| Use a custom endpoint or a scripted model | [`ProviderSpec`](/docs/reference/python/types#providerspec) |
+| Share a daemon, add hooks, or call daemon methods directly | [`BorrilClient`](/docs/reference/python/client#borrilclient) |
+| Join another process's agents | [`attach`](/docs/reference/python/client#attach) |
+
+## Import map
+
+| Page | Names |
+| --- | --- |
+| [Agent and Session](/docs/reference/python/agent) | `Agent`, `Session`, `TurnStream`, `Repl` |
+| [Tools](/docs/reference/python/tools) | `tool`, `Tool`, `ToolContext`, `ToolArgumentError`, `infer_tool_params_schema`, `Trust`, `Permission`, `ToolGroup` |
+| [Events](/docs/reference/python/events) | `AgentEvent`, `TextDelta`, `ReasoningDelta`, `ToolArgsDelta`, `ToolCall`, `ToolJudged`, `ToolProgress`, `ToolResult`, `Retrying`, `Compaction`, `Gap`, `Suspended`, `TurnCompleted`, `TurnFailed`, `RawEvent`, `TurnReply`, `CallUsage`, `Usage`, `Cost`, `parse_wire_event`, `TOOL_DETAIL_TYPES`, `BorrilEvent` |
+| [Skills, plugins and commands](/docs/reference/python/extensions) | `Skill`, `Plugin`, `McpServer`, `WasmPlugin`, `Command`, `command`, `CommandInfo`, `CommandResult`, `CustomPrompt`, `Sandbox`, `Subagent`, `SubagentResult` |
+| [Time, schedules and dialogs](/docs/reference/python/time-and-dialogs) | `TimeSettings`, `Proactive`, `ProactiveEvent`, `Schedule`, `Reply`, `Dialog`, `DialogQuestion`, `DialogOption`, `DialogAnswer`, `Confirmation`, `interaction_dialog`, `ASK_USER_TOOL`, `PLAN_APPROVAL_KIND`, `PROPOSE_PLAN_TOOL` |
+| [BorrilClient](/docs/reference/python/client) | `BorrilClient`, `attach`, `attach_socket_path`, `VALID_HOOK_NAMES`, `TerminalPrinter` |
+| [Types and errors](/docs/reference/python/types) | `ProviderSpec`, `ModelRef`, `ModelPolicy`, `ModelPricing`, `BudgetPolicy`, `Profile`, `UNLIMITED`, `Unlimited`, `PermissionMode`, `RuleScope`, `ScopedRule`, `ReasoningEffort`, `StreamMode`, `Concurrency`, `OnSteerPolicy`, `ResumeDecision`, `SuspendResult`, `ContentPart`, `DailySpend`, `UsageSummary`, `ContextUsage`, `CompactionReport`, `InstanceInspection`, `Template`, `Port`, `CoreProfileSchema`, `CoreProfileSlot`, `GateContext`, `GateResult`, `BorrilRpcError`, `BorrilTurnError`, `BorrilSuspendedError`, `BorrilDailyLimitError`, `BorrilConfirmationRequired` |
+
+## Conventions on these pages
+
+- Signatures are copied from the code. `Optional[X]` means the value may be `None`. A parameter after `*` is keyword-only.
+- `required` in a parameter table means the caller must pass it. "—" in a field table means the field has no default.
+- `Limit` is an `int`, `UNLIMITED` or `None`; `MoneyLimit` is a dollar amount as `float`, `UNLIMITED` or `None`. `None` leaves the value to the daemon's profile.
+- Methods shown as `async def` are coroutines and must be awaited.
+- An instance ID is written `template_id:key`, such as `support:user-42`.

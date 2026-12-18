@@ -1,0 +1,228 @@
+---
+title: Quickstart
+description: Build an agent with one typed tool, talk to it, restart it and see that it remembers the conversation.
+---
+
+In about five minutes you build a support agent for a small online shop. It has one tool that looks up an order, keeps each customer's conversation in a database file, and remembers that conversation after the program exits and starts again.
+
+## Before you start
+
+- For Python: Python 3.10 or later, the `borril` package and the `borrild` binary. For Rust: a recent stable toolchain. [Installation](/docs/installation) covers both.
+- An Anthropic API key in `ANTHROPIC_API_KEY`. The example uses `anthropic/claude-sonnet-5-5`. To use another provider, change the model and set that provider's key, for example `openai/gpt-6-luna` with `OPENAI_API_KEY`.
+
+```sh
+export ANTHROPIC_API_KEY=sk-ant-...
+```
+
+## Write the agent
+
+<Tabs items={['Python', 'Rust']}>
+  <Tab value="Python">
+    Create a project and add the SDK:
+
+    ```sh
+    mkdir support-desk && cd support-desk
+    uv init --bare
+    uv add borril
+    ```
+
+    Save this as `support.py`:
+
+    ```python title="support.py"
+    import sys
+
+    from borril import Agent, tool
+
+    ORDERS = {
+        "1042": {"status": "shipped", "carrier": "DHL", "eta": "Thursday"},
+        "1043": {"status": "packing", "carrier": None, "eta": "next week"},
+    }
+
+
+    @tool
+    def look_up_order(order_id: str) -> dict:
+        """Look up the shipping status of an order.
+
+        Args:
+            order_id: The order number, such as "1042".
+        """
+        order = ORDERS.get(order_id)
+        if order is None:
+            return {"order_id": order_id, "found": False}
+        return {"order_id": order_id, "found": True, **order}
+
+
+    agent = Agent(
+        name="support",
+        model="anthropic/claude-sonnet-5-5",
+        db="support.db",
+        instructions=(
+            "You are the support assistant for a small online shop. "
+            "Use look_up_order before you answer any question about an order."
+        ),
+        tools=[look_up_order],
+    )
+
+    if __name__ == "__main__":
+        agent.ask(sys.argv[1], session="customer-ana", stream=True)
+    ```
+
+    - `@tool` turns the function into a tool. Borril builds its schema from the type hints, and the docstring becomes the description the model reads.
+    - `db="support.db"` keeps every session in a SQLite file. Without it, the agent keeps everything in memory and forgets it on exit.
+    - `name="support"` identifies the agent across restarts. Sessions are stored under this name, so an agent with a database file must have one.
+    - `agent.ask` starts a private `borrild`, sends one message to the session `customer-ana` and prints the reply as it streams.
+  </Tab>
+  <Tab value="Rust">
+    Create a project and add the crates:
+
+    ```sh
+    cargo new support-desk && cd support-desk
+    cargo add borril-runtime schemars
+    cargo add serde --features derive
+    cargo add tokio --features full
+    ```
+
+    Replace `src/main.rs`:
+
+    ```rust title="src/main.rs"
+    use borril_runtime::prelude::*;
+    use serde::{Deserialize, Serialize};
+
+    /// Look up the shipping status of an order.
+    #[derive(Deserialize, JsonSchema)]
+    struct OrderArgs {
+        /// The order number, such as "1042".
+        order_id: String,
+    }
+
+    #[derive(Serialize)]
+    struct OrderStatus {
+        order_id: String,
+        found: bool,
+        status: Option<&'static str>,
+        eta: Option<&'static str>,
+    }
+
+    async fn look_up_order(args: OrderArgs, _cx: ToolCx) -> Result<OrderStatus, ToolError> {
+        let (status, eta) = match args.order_id.as_str() {
+            "1042" => (Some("shipped"), Some("Thursday")),
+            "1043" => (Some("packing"), Some("next week")),
+            _ => (None, None),
+        };
+        Ok(OrderStatus {
+            found: status.is_some(),
+            order_id: args.order_id,
+            status,
+            eta,
+        })
+    }
+
+    #[tokio::main]
+    async fn main() -> Result<(), Box<dyn std::error::Error>> {
+        let message = std::env::args().nth(1).ok_or("usage: support-desk <message>")?;
+
+        let runtime = BorrilRuntime::builder()
+            .providers_from_catalog()
+            .sqlite_file("support.db")
+            .agent(
+                AgentDef::new("support")
+                    .model("anthropic/claude-sonnet-5-5")
+                    .instructions(
+                        "You are the support assistant for a small online shop. \
+                         Use look_up_order before you answer any question about an order.",
+                    )
+                    .with_tool(tool_fn("look_up_order", look_up_order)),
+            )
+            .build()
+            .await?;
+
+        let reply = runtime.session("support", "customer-ana").run(message).await?;
+        println!("{}", reply.text);
+
+        runtime.shutdown().await;
+        Ok(())
+    }
+    ```
+
+    - `tool_fn` turns the async function into a tool. The `///` comments on `OrderArgs` and its fields become the tool and parameter descriptions the model reads.
+    - `providers_from_catalog()` registers every provider in the built-in catalog that has credentials in the environment. Without `ANTHROPIC_API_KEY` the run fails with `UnknownProvider("anthropic")`.
+    - `sqlite_file("support.db")` keeps every session in a SQLite file. Without it, the runtime keeps everything in memory.
+    - `runtime.session("support", "customer-ana")` names the session by agent and key, and `run` sends one message and waits for the reply.
+  </Tab>
+</Tabs>
+
+## Talk to it
+
+Send the first message. The agent calls the tool, then answers:
+
+<Tabs items={['Python', 'Rust']}>
+  <Tab value="Python">
+    ```sh
+    uv run support.py "Hi, I'm Ana. Where is my order 1042?"
+    ```
+
+    ```text
+    → look_up_order(order_id="1042")
+      ← {"order_id": "1042", "found": true, "status": "shipped", "carrier": "DHL", "eta": "Thursday"}
+    Hi Ana, order 1042 shipped with DHL and should arrive on Thursday.
+    ```
+  </Tab>
+  <Tab value="Rust">
+    ```sh
+    cargo run -q -- "Hi, I'm Ana. Where is my order 1042?"
+    ```
+
+    ```text
+    Hi Ana, order 1042 has shipped and should arrive on Thursday.
+    ```
+  </Tab>
+</Tabs>
+
+The model writes its own words, so your reply will differ. The tool result is the same every time.
+
+## Restart and continue
+
+The program has exited, and nothing is running. Start it again with a question that only makes sense if the agent remembers:
+
+<Tabs items={['Python', 'Rust']}>
+  <Tab value="Python">
+    ```sh
+    uv run support.py "What was my name, and which order did I ask about?"
+    ```
+  </Tab>
+  <Tab value="Rust">
+    ```sh
+    cargo run -q -- "What was my name, and which order did I ask about?"
+    ```
+  </Tab>
+</Tabs>
+
+```text
+You're Ana, and you asked about order 1042, which is on its way and due Thursday.
+```
+
+The new process opened `support.db`, found the session `customer-ana` of the agent `support`, and loaded its history before the turn. A different key, such as `customer-ben`, would start an empty conversation.
+
+The `borril` command can read the same file without changing it:
+
+```sh
+borril agents history support --user customer-ana --db support.db
+```
+
+```text
+you: Hi, I'm Ana. Where is my order 1042?
+agent: Hi Ana, order 1042 shipped with DHL and should arrive on Thursday.
+you: What was my name, and which order did I ask about?
+agent: You're Ana, and you asked about order 1042, which is on its way and due Thursday.
+```
+
+<Callout type="info">
+  To run this example without an API key, give the agent a scripted model that plays back fixed replies: `ProviderSpec.scripted` in Python or `ScriptedProvider` in Rust. Tools, sessions and the database stay real. [Test agents](/docs/guides/testing) shows how.
+</Callout>
+
+## Next steps
+
+- [Tutorial](/docs/tutorial): grow this agent into a multi-user support desk with approvals and schedules.
+- [Define tools](/docs/guides/tools): arguments, errors the model can fix, permissions and timeouts.
+- [Agents and sessions](/docs/concepts/agents-and-sessions): names, keys and hibernation.
+- [Stream a turn](/docs/guides/streaming): show text and tool calls as they happen.

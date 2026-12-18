@@ -1,0 +1,178 @@
+---
+title: Your first agent
+description: Install Borril, define a support agent for the shop and stream its first reply.
+---
+
+You start by installing Borril and asking the Fern & Field assistant one question. Then you give it the shop's policies and stream its answer to your terminal as the model writes it, which is how a support chat should feel.
+
+## Install Borril
+
+Borril has two parts. The `borril` Python package is the SDK you import. It talks to `borrild`, the daemon that runs the agent loop and stores conversations. Your program starts its own private `borrild`, so the binary only has to be on your `PATH`.
+
+<Steps>
+<Step>
+
+Install `borril` and `borrild` into `~/.local/bin`:
+
+```sh
+curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh
+```
+
+Check that `borrild` is on your `PATH` with `borrild --help`. If you keep it elsewhere, set `BORRILD_BIN` to its path.
+
+</Step>
+<Step>
+
+Create a project and install the Python package. It uses only the standard library.
+
+```sh
+mkdir fern-support && cd fern-support
+python3 -m venv .venv && . .venv/bin/activate
+pip install borril
+```
+
+</Step>
+<Step>
+
+Export your API key, as described in the [tutorial overview](/docs/tutorial#before-you-start):
+
+```sh
+export ANTHROPIC_API_KEY=...
+```
+
+</Step>
+</Steps>
+
+[Installation](/docs/installation) covers other platforms, the Docker image and `borril doctor`, which checks your setup.
+
+## Ask one question
+
+First, check that the model answers. An `Agent` is a definition: the model, the instructions and, later, the tools. Create `support.py`:
+
+```python title="support.py"
+import os
+
+from borril import Agent
+
+agent = Agent(
+    model=os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5"),
+    instructions=(
+        "You are the customer support assistant for Fern & Field, "
+        "a small online shop that sells houseplants and pots."
+    ),
+)
+
+print(agent.ask("Hi! Do you ship to Ireland?"))
+```
+
+Run it:
+
+```sh
+python support.py
+```
+
+```text
+Yes, Fern & Field can send orders to Ireland. Delivery times depend on ...
+```
+
+`agent.ask` starts the daemon, runs one turn and returns the reply text. A turn is one message in, the agent's work on it, and one outcome. The model doesn't know the shop's policies yet, so its answer is vague. The next version tells it.
+
+## Stream the reply
+
+`ask` blocks until the turn ends. A support chat should show the reply as the model writes it, so switch to `agent.stream`, which yields the turn's events as they happen. At the same time, put the shop's policies in the instructions. Replace `support.py` with:
+
+```python title="support.py"
+import asyncio
+import os
+
+from borril import Agent, TextDelta
+
+MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+
+agent = Agent(
+    model=MODEL,
+    instructions=(
+        "You are the customer support assistant for Fern & Field, a small online "
+        "shop that sells houseplants and pots. Answer in two or three friendly "
+        "sentences. We ship within the EU and the UK, orders leave our "
+        "greenhouse in two working days, and returns are free within 30 days."
+    ),
+)
+
+
+async def main() -> None:
+    async with agent:
+        stream = agent.stream("Hi! Do you ship to Ireland, and how long does it take?")
+        async for event in stream:
+            if isinstance(event, TextDelta):
+                print(event.text, end="", flush=True)
+        print()
+
+
+asyncio.run(main())
+```
+
+```sh
+python support.py
+```
+
+```text
+Yes, we ship to Ireland. Orders leave our greenhouse within two working days ...
+```
+
+The answer now states the shop's policy, and it appears a few words at a time.
+
+## What happened
+
+Three things changed:
+
+- The instructions carry the shop's policies. Borril puts them in the agent's system prompt, after its own base rules. [Prompts and context](/docs/concepts/prompts-and-context) shows the whole prompt.
+- `async with agent` starts the daemon and registers the agent. Inside an `asyncio` program, use it instead of `ask`. Leaving the block stops the private daemon.
+- `agent.stream` yields the turn's events. `TextDelta` events carry pieces of the answer. Other events report tool calls, usage, and how the turn ended. The stream ends after the turn's last event. [Events](/docs/concepts/events) lists them all.
+
+## The complete file
+
+<Accordions>
+<Accordion title="support.py after this page">
+
+```python title="support.py"
+import asyncio
+import os
+
+from borril import Agent, TextDelta
+
+MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+
+agent = Agent(
+    model=MODEL,
+    instructions=(
+        "You are the customer support assistant for Fern & Field, a small online "
+        "shop that sells houseplants and pots. Answer in two or three friendly "
+        "sentences. We ship within the EU and the UK, orders leave our "
+        "greenhouse in two working days, and returns are free within 30 days."
+    ),
+)
+
+
+async def main() -> None:
+    async with agent:
+        stream = agent.stream("Hi! Do you ship to Ireland, and how long does it take?")
+        async for event in stream:
+            if isinstance(event, TextDelta):
+                print(event.text, end="", flush=True)
+        print()
+
+
+asyncio.run(main())
+```
+
+</Accordion>
+</Accordions>
+
+## Next steps
+
+The agent forgets everything when the program exits, and it can't see any orders yet.
+
+- [Give the agent tools](/docs/tutorial/tools): let the model look up orders.
+- [Events](/docs/concepts/events): every event a turn can stream.
+- [Prompts and context](/docs/concepts/prompts-and-context): what the model sees on each turn.

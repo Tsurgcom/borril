@@ -1,0 +1,350 @@
+---
+title: Tools
+description: tool_fn, FnTool and the Tool trait, ToolCx, ToolOutput and ToolError, permissions, hooks, plugins and output hygiene.
+---
+
+A tool is a function the model can call, with arguments checked against a JSON schema. In Rust you write one with `tool_fn` or by implementing `Tool`, and Borril derives the schema from the argument type. For a walkthrough, see [Define tools](/docs/guides/tools).
+
+## tool_fn
+
+```rust
+pub fn tool_fn<A, F, Fut, R>(name: impl Into<String>, handler: F) -> FnTool<A>
+where
+    A: DeserializeOwned + JsonSchema + Send + 'static,
+    F: Fn(A, ToolCx) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<R, ToolError>> + Send + 'static,
+    R: IntoToolOutput,
+```
+
+Builds a tool from a name and an async function or closure. The `///` doc comment on the argument type becomes the tool description, and each field's doc comment describes that parameter to the model. `R` is any `Serialize` value, a `String`, or a `ToolOutput`.
+
+```rust
+use borril_runtime::prelude::*;
+use serde::Deserialize;
+use std::time::Duration;
+
+/// Cancel an order that has not shipped.
+#[derive(Deserialize, JsonSchema)]
+struct CancelArgs {
+    /// Order number, such as "A-1001".
+    order_id: String,
+}
+
+let cancel = tool_fn("cancel_order", |args: CancelArgs, cx: ToolCx| async move {
+    cx.notices.send(format!("Order {} was cancelled.", args.order_id));
+    Ok(format!("cancelled {}", args.order_id))
+})
+.mutating()
+.permission(Permission::Ask)
+.timeout(Duration::from_secs(20));
+```
+
+A new tool is read-only, trusted and needs no approval. `?` converts `String`, `&str`, `std::io::Error`, `serde_json::Error` and `Box<dyn Error + Send + Sync>` into errors the model sees. Use `.map_err(ToolError::model)` for other error types.
+
+## FnTool
+
+`FnTool<A>` is what `tool_fn` returns. It is `Clone`, and implements `Tool`. Its modifiers each return `Self`:
+
+| Modifier | Does |
+| --- | --- |
+| `description(text)` | Replaces the description taken from the argument type's doc comment. |
+| `read_only()` | Side-effect free: calls may run in parallel. The default. |
+| `mutating()` | Changes state: calls run one at a time and, unless the permission is `Allow`, are reviewed. |
+| `keyed(key)` | Calls run one at a time with other calls that share `key`, and in parallel with the rest. |
+| `effect(ToolEffect)` | Sets one of the three above directly. |
+| `permission(Permission)` | When a call waits for approval. See [Permission](#permission). |
+| `trust(TrustLevel)` | `Trusted` or `UntrustedExternal`. |
+| `untrusted()` | Marks output as untrusted external content: the model sees it marked as data, and the permission judge never sees it. |
+| `deferred()` | Lists the tool by name only. The model finds it with `search_tools` and runs it with `call_tool`. |
+| `speculative_safe()` | Lets the runtime start a read-only call before the model's reply finishes, when speculative execution is on. |
+| `runs_in_plan_mode()` | Declares that the tool keeps plan mode's promise itself, so plan mode runs its calls instead of refusing them. It must change nothing while `cx.plan_mode` is set, or suspend to ask. |
+| `sends_data()` | Declares that a call can send data off the machine. A call that carries a secret the conversation read then asks a person first, in every mode. |
+| `rule_subject(RuleSubject)` | Names the argument permission rule patterns match, such as the path in `edit(src/**)`. |
+| `timeout(Duration)` | Longest a call may run, in place of the runtime's `tool_timeout` and capped by its `max_tool_timeout`. |
+
+## Tool
+
+Implement `Tool` when a tool carries state or computes its name or schema.
+
+```rust
+#[async_trait]
+pub trait Tool: Send + Sync + 'static {
+    type Args: DeserializeOwned + JsonSchema + Send;
+    fn name(&self) -> &str;
+    async fn call(&self, args: Self::Args, cx: ToolCx) -> Result<ToolOutput, ToolError>;
+    // Provided methods, with their defaults:
+    fn description(&self) -> &str { "" }
+    fn effect(&self) -> ToolEffect { ToolEffect::ReadOnly }
+    fn trust(&self) -> TrustLevel { TrustLevel::Trusted }
+    fn permission(&self) -> Permission { Permission::AskIfMutating }
+    fn deferred(&self) -> bool { false }
+    fn speculative_safe(&self) -> bool { false }
+    fn runs_in_plan_mode(&self) -> bool { false }
+    fn sends_data(&self) -> bool { false }
+    fn rule_subject(&self) -> Option<RuleSubject> { None }
+    fn timeout(&self) -> Option<Duration> { None }
+    fn parameters(&self) -> Value { /* args_schema::<Self::Args>().0 */ }
+}
+```
+
+An empty `description()` makes Borril use the doc comment on `Args`. `Arc<T>` implements `Tool` for any `T: Tool`.
+
+```rust
+use borril_runtime::prelude::*;
+use serde::Deserialize;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Search the help center for articles that answer a question.
+#[derive(Deserialize, JsonSchema)]
+struct SearchArgs {
+    /// Words to search for.
+    query: String,
+    /// Most articles to return. Defaults to 5.
+    #[serde(default)]
+    limit: Option<u32>,
+}
+
+struct HelpCenter {
+    articles: Arc<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl Tool for HelpCenter {
+    type Args = SearchArgs;
+
+    fn name(&self) -> &str {
+        "search_help"
+    }
+
+    fn timeout(&self) -> Option<Duration> {
+        Some(Duration::from_secs(10))
+    }
+
+    async fn call(&self, args: SearchArgs, cx: ToolCx) -> Result<ToolOutput, ToolError> {
+        cx.progress.send_text("Searching the help center");
+        let limit = args.limit.unwrap_or(5) as usize;
+        let hits: Vec<_> = self
+            .articles
+            .iter()
+            .filter(|(title, _)| title.to_lowercase().contains(&args.query.to_lowercase()))
+            .take(limit)
+            .map(|(title, url)| json!({ "title": title, "url": url }))
+            .collect();
+        if hits.is_empty() {
+            return Err(ToolError::model("No articles matched. Try fewer words."));
+        }
+        Ok(ToolOutput::json(json!(hits)).with_details(json!({ "articles": hits.len() })))
+    }
+}
+```
+
+Register it with `RuntimeBuilder::tool(HelpCenter { .. })` and enable it with `AgentDef::tool("search_help")`, or attach it with `AgentDef::with_tool`.
+
+Two free functions expose what Borril derives: `tool_spec_of(&tool) -> ToolSpec` builds the spec providers see, and `args_schema::<A>() -> (Value, Option<String>)` returns the argument schema and the type's doc comment, with `$schema`, `title` and the top-level `description` removed.
+
+## ToolCx
+
+What a call knows about itself. All fields are public.
+
+| Field | Type | Holds |
+| --- | --- | --- |
+| `call_id` | `String` | The call, unique within the turn. |
+| `turn_id` | `String` | The turn. |
+| `instance_id` | `InstanceId` | The instance whose model made the call. For a subagent, its own. |
+| `session` | `InstanceId` | The session the host talks to. For a subagent's call, the session that started it, so `cx.session.key` names the user whose data to use. |
+| `session_turn_id` | `String` | The session's turn. |
+| `cancel` | `CancellationToken` | Cancelled when the turn is cancelled or the call times out. |
+| `progress` | `ProgressSink` | Sends progress to the host while the call runs. |
+| `notices` | `NoticeSink` | Sends notices the model reads at its next call, even after this call returned. |
+| `secrets` | `SecretSink` | Records secret values the call read: `cx.secrets.record(source, values)`. They are masked in later results, and a call that would send one off the machine asks a person first. |
+| `permission_rules` | `Arc<Vec<ScopedRule>>` | The session's rules when the call started. |
+| `approved` | `bool` | A person, the judge or the host approved this call. |
+| `approved_by_person` | `bool` | A person or the host approved this specific call, not a rule, grant or the judge. |
+| `plan_mode` | `bool` | The call runs in plan mode. |
+
+`cx.rule_verdict(tool_name, &args, subject)` applies the session's rules to arguments you resolved further, such as a path through a symbolic link. `cx.known_secret_values()` returns the values the runtime masks, longest first.
+
+`ProgressSink` has `send(ToolProgress)`, `send_text(message)` and `send_json(data)`. `ToolProgress` is `{ message: Option<String>, data: Value }`, built with `ToolProgress::text`, `ToolProgress::json` and `with_data`. Progress reaches subscribers as `AgentEvent::ToolCallProgress`. `NoticeSink::send(text)` is best-effort; keep notices short and free of untrusted text, because the model reads them as the host speaking.
+
+## ToolOutput
+
+| Item | Does |
+| --- | --- |
+| `content: Value` | What the model reads. |
+| `details: Value` | Display data for interfaces, never sent to the model. Arrives in `AgentEvent::ToolCallFinished::details`. |
+| `profile_patch: Option<ProfilePatch>` | A change to the session's core profile, kept only when the call was approved. |
+| `ToolOutput::text(s)`, `ToolOutput::json(v)` | Constructors. `String`, `&str` and `Value` convert with `into()`. |
+| `with_details(Value)` | Replaces the details. |
+| `with_detail(ToolDetail)` | Adds one detail from the shared vocabulary. A second one turns the details into an array. |
+| `with_profile_patch(ProfilePatch)` | Asks for a core profile change. |
+
+`ToolDetail` is the vocabulary interfaces render: `Diff { path, diff }`, `File { path, start_line, end_line }`, `Command { command, exit_code, duration_ms }` and `Truncated { original_bytes, artifact_id }`. Details over 64 KiB (`MAX_TOOL_DETAILS_BYTES`) are stored as an artifact and replaced by a `Truncated` detail.
+
+## ToolError
+
+| Variant | Constructor | Effect |
+| --- | --- | --- |
+| `Model(String)` | `ToolError::model(msg)` | The model sees the message as the tool result and can correct its call. |
+| `Fatal(String)` | `ToolError::fatal(msg)` | The turn ends as failed. The model doesn't see it. |
+| `Suspend(PendingInteraction)` | `ToolError::suspend(interaction)` | The turn suspends to ask a person. Once approved, the tool runs again with `cx.approved` set. |
+
+Arguments that fail the schema never reach your function: the model gets a validation error naming the field. Error text the model sees is masked and cut to `max_tool_error_bytes`.
+
+## ToolEffect
+
+`ReadOnly`, `Mutating` or `Keyed(String)`. It decides which calls in one model reply run in parallel, and whether a call counts as mutating for review.
+
+## Permission
+
+When a call waits for approval:
+
+| Variant | Behaviour |
+| --- | --- |
+| `Allow` | Every call runs without review. |
+| `AskIfMutating` | The default. A mutating call is reviewed as the session's permission mode says (the judge in `auto`, a person in `ask`); a read-only call runs. |
+| `Ask` | Every call asks a person, in every mode except `allow_all`. |
+
+Permission rules and modes are described in [Permissions](/docs/concepts/permissions).
+
+## HookHandler
+
+Hooks let the host inspect or change the agent loop. Implement only the methods you need. Each has a default that changes nothing. Install hooks for every instance with `RuntimeBuilder::hooks`, or for the agents that enable a plugin with `PluginRegistrar::hooks`.
+
+| Method | Default | Runs |
+| --- | --- | --- |
+| `before_provider_request(BeforeProviderRequestInput) -> Option<ProviderRequestOverrides>` | `None` | Before each model call. Overrides add body fields or headers, or change reasoning effort or output tokens. |
+| `before_tool(BeforeToolInput) -> BeforeToolDecision` | `Allow` | Before a call runs. `Allow`, `EditArgs { args }`, `Deny { reason }` or `Suspend { interaction }`. |
+| `after_tool(AfterToolInput, ToolExecutionOutcome) -> ToolExecutionOutcome` | unchanged | After a call. May rewrite the result. |
+| `on_yield(OnYieldInput) -> OnYieldDecision` | `Finish` | When the model answers. `Continue { message }` sends it back to work. |
+| `before_compact(BeforeCompactInput) -> BeforeCompactDecision` | `Proceed` | Before compaction. `Decline`, or `CustomSummary { summary }`. |
+| `after_compact(AfterCompactInput)` | | After compaction. |
+| `after_turn(AfterTurnInput)` | | After a turn ends and is stored, not when it suspends. The instance's next turn waits for it. |
+| `after_suspend(SuspendInput)`, `before_resume(SuspendInput)` | | When a turn suspends, and when an answer arrives. |
+| `after_head_move(HeadMoveInput)` | | After undo, redo or edit. |
+
+Each hook runs for at most the runtime's `hook_timeout`, 10 seconds by default. `ComposedHooks::new(vec![...])` runs several handlers as one, in order.
+
+```rust
+use borril_runtime::prelude::*;
+use borril_runtime::{BeforeToolDecision, BeforeToolInput};
+use std::sync::Arc;
+
+struct PauseRefunds;
+
+#[async_trait]
+impl HookHandler for PauseRefunds {
+    async fn before_tool(&self, input: BeforeToolInput) -> BeforeToolDecision {
+        if input.tool_name == "refund_order" {
+            return BeforeToolDecision::Deny {
+                reason: "Refunds are paused during the stock count.".into(),
+            };
+        }
+        BeforeToolDecision::Allow
+    }
+}
+
+let builder = BorrilRuntime::builder().hooks(Arc::new(PauseRefunds));
+```
+
+## Plugin
+
+A plugin is a named bundle of tools, skills, hooks and instructions that agents enable by name. The runtime calls `register` once and shares the result with every agent that enables it, so a plugin holds no per-instance state. A tool that needs some derives it from `cx.instance_id`.
+
+```rust
+pub trait Plugin: Send + Sync + 'static {
+    fn name(&self) -> &str;
+    fn register(&self, plugin: &mut PluginRegistrar);
+    fn description(&self) -> &str { "" }
+    fn on_instance_deleted(
+        &self,
+        instance: &InstanceId,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> { Ok(()) }
+}
+```
+
+Names are lowercase ASCII letters, digits, `-` and `_`, at most 64 characters. `on_instance_deleted` removes data the plugin keeps outside the store when an instance is deleted; it runs on a blocking thread and must succeed when there is nothing left to remove.
+
+```rust
+use borril_runtime::prelude::*;
+
+/// Roll a die.
+#[derive(serde::Deserialize, JsonSchema)]
+struct RollArgs {
+    /// Number of sides.
+    sides: u32,
+}
+
+async fn roll(args: RollArgs, _cx: ToolCx) -> Result<u32, ToolError> {
+    Ok(args.sides.max(1))
+}
+
+struct Dice;
+
+impl Plugin for Dice {
+    fn name(&self) -> &str {
+        "dice"
+    }
+
+    fn register(&self, plugin: &mut PluginRegistrar) {
+        plugin
+            .tool(tool_fn("roll", roll))
+            .instructions("Roll a die whenever the user asks for a random number.");
+    }
+}
+
+let builder = BorrilRuntime::builder()
+    .plugin(Dice)
+    .agent(AgentDef::new("game").model("anthropic/claude-sonnet-5-5").plugin("dice"));
+```
+
+### PluginRegistrar
+
+Each method returns `&mut Self`.
+
+| Method | Adds |
+| --- | --- |
+| `tool(T: Tool)` | A typed tool. |
+| `raw_tool(ToolSpec, Arc<dyn ToolHandler>)`, `raw_tool_with_permission(spec, handler, Permission)` | A tool whose schema is known only at run time. Arguments are validated against the spec first. |
+| `skill(SkillSummary)`, `pinned_skill(SkillSummary)` | A skill loaded on demand, or always in the prompt. |
+| `skill_resources(skill_id, files)` | Text files a skill reads with `read_skill_resource`. At most 64 files of 64 KiB. |
+| `file_skills(&FileSkillCatalog)` | Every skill in a catalog of `SKILL.md` folders. |
+| `instructions(text)` | Instructions in a `<plugin>` block, ranked below the agent's own. |
+| `project_instructions(source, text)` | Project instructions, such as an `AGENTS.md`. |
+| `environment(text)` | Lines for the environment block, fixed for the life of the process. |
+| `session_context(source)` | A function called at the start of each context epoch, for state that changes during a session. Lines are frozen until the next compaction. |
+| `judge_guidance(text)` | Guidance for the judge that decides this plugin's calls in `auto` mode. |
+| `secret_source(source)` | A function that recovers the secrets a conversation read from its stored tool calls, after a restart. |
+| `hooks(Arc<dyn HookHandler>)` | Hooks for the agents that enable the plugin. |
+| `file_checkpoints(Arc<dyn FileCheckpoints>)` | File checkpoints the host restores with `restore_files`. One per agent. |
+| `command(Command)` | A slash command. |
+
+`runtime.list_plugins()` returns a `PluginInfo` per plugin: `name`, `description`, `tools`, `skills`, `instructions` and `hooks`.
+
+## ToolHandler
+
+The untyped interface the runtime calls. Use it with `raw_tool` when a schema is only known at run time.
+
+```rust
+#[async_trait]
+pub trait ToolHandler: Send + Sync {
+    async fn execute(&self, ctx: &ActorContext, args: Value, approved: bool) -> ToolExecutionOutcome;
+    fn timeout(&self) -> Option<Duration> { None }
+}
+```
+
+## OutputHygiene
+
+Controls how the runtime masks credentials and spills large results. Pass it to `RuntimeBuilder::hygiene`.
+
+| Item | Does |
+| --- | --- |
+| `max_inline_bytes: usize` | Results larger than this are stored as an artifact and the model sees a preview. 24 KiB by default. |
+| `secret_values: Vec<String>` | Values masked everywhere, including in what the model and people wrote. |
+| `learned: LearnedSecrets` | Values tools recorded with `cx.secrets` while the runtime runs. |
+| `OutputHygiene::from_env()` | The default the builder uses: masks credentials found in the process environment. |
+| `with_env(vars)` | Adds the credentials among `(name, value)` pairs. |
+| `mask_str`, `mask_value` | Mask tool output: known values plus every credential pattern Borril recognizes. |
+| `redact_str`, `redact_value` | Mask text the model or a person wrote: known values only. |
+
+Masked values appear as `***`. See [Secrets](/docs/guides/secrets).

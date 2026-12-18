@@ -1,0 +1,187 @@
+---
+title: Troubleshooting
+description: Find the error message you are seeing, learn what causes it and fix it.
+---
+
+Most Borril errors name their cause and the setting to change. This page lists the common ones by where they appear, each as the exact error text, its cause and its fix. Start with `borril doctor`. It checks the Python SDK, provider credentials, the database, the profile and the sandbox in one run.
+
+```sh
+borril doctor
+```
+
+## Read borril doctor
+
+`borril doctor` prints what it found, the effective limits, the providers and a `problems` section. It exits 1 when any check fails.
+
+```text
+problems
+  warn  python: python3 cannot import the borril SDK, which agents in .py files need; install it or set BORRIL_PYTHON
+  fail  providers: no provider credentials in the environment, such as ANTHROPIC_API_KEY
+
+some checks failed
+```
+
+- A `fail` line stops agents from working. Fix it first.
+- A `warn` line affects only some uses, such as running `.py` agent files from the CLI.
+- In the `providers` table, `ready` means the provider has the credentials it needs. Each environment variable shows as `set` or `unset`; values are never printed.
+
+Run it with the same environment, config file and profile as your daemon, or it checks a different setup. To check a production database, run `borril doctor --profile production --db /var/lib/borril/borril.db`. [borril doctor](/docs/cli/doctor) explains every check.
+
+## The SDK can't start or reach the daemon
+
+### borrild not found
+
+```text
+FileNotFoundError: Could not locate `borrild` binary; set BORRILD_BIN, add it to PATH, or run `cargo build --bin borrild`.
+```
+
+The Python SDK starts `borrild` itself unless you pass `socket=`. Install the binaries (see [Installation](/docs/installation)) and make sure `borrild` is on the `PATH` of the process that runs your application, not only your shell's. A service manager often has a shorter `PATH`. Or set `BORRILD_BIN=/usr/local/bin/borrild` or pass `borrild_bin=` to `Agent`.
+
+### No socket path
+
+```text
+No UDS socket path available (BORRIL_SOCKET and XDG_RUNTIME_DIR are unset). Use BorrilClient.local() / Agent(...) for embedded --stdio mode, or pass socket= explicitly.
+```
+
+A client asked to connect to a running daemon without a path, in an environment with no default. Pass `socket="/run/borril/borril.sock"` or set `BORRIL_SOCKET`. The daemon prints a matching error, `XDG_RUNTIME_DIR is not set and BORRIL_SOCKET is unset; pass --socket PATH, …`, when started without `--socket` under a service account.
+
+### Connection refused, or the socket is missing
+
+```text
+unhealthy: cannot connect to /run/borril/borril.sock: No such file or directory (os error 2)
+```
+
+The daemon isn't running, is still starting, or listens elsewhere. Check `systemctl status borrild` or `docker logs borrild`, and compare the socket path in its `listening on …` log line with the one your application uses. In containers, both services must mount the same volume at the socket's directory.
+
+### The daemon rejects your process
+
+The daemon logs:
+
+```text
+borrild rejected unauthorized UDS peer: peer uid 1001 is not authorized to connect to this borrild instance
+```
+
+`borrild` accepts only processes running as its own user. Run your application as the daemon's user. `--allow-uid 1001` or `allowed_uids = [1001]` in `[daemon]` lets the daemon accept another user, but the Python SDK applies its own rule and still raises `Refusing to connect to UDS socket '…' owned by uid …` or `Refusing the process on UDS socket '…': it runs as uid …` when the socket or the daemon belongs to another user.
+
+### Protocol mismatch
+
+```text
+unsupported protocol_version '…'; daemon supports '0.1'..='0.15'
+```
+
+The SDK and the daemon share no protocol version. Upgrade the older of the two, usually the daemon. `borril doctor` prints the protocol of the binary and of the Python SDK it finds. See [Upgrades and backups](/docs/guides/upgrades-and-backups#sdk-and-daemon-versions).
+
+## The daemon won't start
+
+### Another process holds the database
+
+```text
+/var/lib/borril/borril.db: resource lock '/var/lib/borril/borril.db.lock' is already held by another borrild process
+```
+
+Only one process at a time owns a SQLite database. Another daemon, a host application or a `borril repl` has it open. Stop that process, or connect to it instead of opening the database again: applications connect to the daemon's socket, and terminals attach with `borril attach`. `borril run` and `borril chat -m` fail at once on a held database rather than attaching. `borril agents` reads a held database without the lock.
+
+On Postgres the message is `another borrild is using this database schema`. See [Use Postgres](/docs/guides/postgres#one-daemon-per-schema).
+
+### Production refuses its setup
+
+```text
+the production profile needs a durable database: pass --db PATH or --db postgres://URL
+the production profile needs a lasting sandbox directory: pass --sandbox-root DIR, or turn the sandbox off with --no-sandbox; a temporary directory loses the workspaces on restart
+```
+
+Production refuses an in-memory database and a temporary sandbox directory, because both lose data on restart. Set `db` and `sandbox_root` (or `sandbox = false`) in `[daemon]`. [Run Borril in production](/docs/guides/production#what-production-refuses) lists every refusal.
+
+### The database schema is older or newer
+
+```text
+… has schema version 18 and this build uses 19; it is not upgraded on open here: run borrild upgrade --db … (add --check to see the steps first), then start again
+… has schema version 20, newer than this build's 19: it was written by a newer Borril, so upgrade Borril to use it
+```
+
+The first means you installed a newer Borril: run `borrild upgrade`. The second means an older binary opened a database a newer one already upgraded: install the newer binary, or restore the backup taken before the upgrade. See [Upgrades and backups](/docs/guides/upgrades-and-backups).
+
+### A config key or flag is wrong
+
+```text
+config file /etc/borril/borril.toml: unknown key 'production.limits.max_step_per_turn'; expected one of max_steps_per_turn, …
+--max-steps-per-turn: max_steps_per_turn takes a whole number or 'unlimited'; got 'lots'
+unsupported --db scheme 'mysql': use a file path, sqlite://PATH, :memory: or postgres://
+```
+
+Borril refuses any setting it doesn't understand rather than ignoring it. Fix the named key or flag. [Configuration](/docs/reference/configuration) and [borrild](/docs/reference/borrild) list the valid ones.
+
+### Postgres support is missing
+
+```text
+postgres://…: this borrild was built without PostgreSQL support (cargo feature `postgres`)
+```
+
+Use the `ghcr.io/tsurgcom/borrild` image or build with `--features postgres`.
+
+## An agent is refused when it registers
+
+In production, `Agent(...)` raises `BorrilRpcError` on the first call when its setup can't work:
+
+```text
+Borril RPC error -32002: registration validation failed: production profile: agent 'support' uses provider 'anthropic' for its main model, which has no credentials: set ANTHROPIC_API_KEY
+```
+
+The key has to be in the daemon's environment, not your application's. After setting it, restart the daemon and check the `env_providers` list in its `listening on` log line. Other refusals in this family name an unknown model, a model with no price while a spend cap is set, or the `allow_all` permission mode; [Run Borril in production](/docs/guides/production#what-production-refuses) shows how to fix each.
+
+## A turn doesn't finish as expected
+
+### The daily limit is reached
+
+```text
+daily limit reached for user 'user-42': spent $5.20 of $5 in the last 24 hours, resets in 3h 12m
+```
+
+The user spent their daily cap across all agents in the last 24 hours, so new turns are refused with `BorrilDailyLimitError` (Python) or `RuntimeError::DailySpendLimitReached` (Rust). Show the message to the user, raise their cap with `set_daily_spend_cap`, or raise `daily_spend_per_user_usd`. Production sets it to $5 by default. See [Daily spend per user](/docs/guides/production#daily-spend-per-user).
+
+### The turn ends early with a closing message
+
+In Python, `reply.budget_exhausted` is `True`.
+
+The turn reached its spend cap or its step limit, wrapped up and ended. Raise `max_turn_spend_usd` or `max_steps_per_turn` for the agent, or find out why it needs so many calls. `borril agents history` shows what it did.
+
+### The turn is suspended
+
+```text
+BorrilSuspendedError
+```
+
+The turn is waiting for a person: a tool approval, a plan approval or an `ask_user` question. This is not a failure. Borril stores the turn, and it waits as long as needed, across restarts. Answer it with `Session.resume` (approve or reject), `Session.approve_plan` or `Session.answer`, passing the error's `interaction_id`; [Approvals](/docs/guides/approvals) shows how. `borril agents list` shows every waiting session in its `WAITING FOR` column.
+
+### The turn failed with RecoveryRequired
+
+```text
+An interrupted turn may already have run tools. Verify external outcomes before retrying.
+```
+
+The process running the turn stopped, by a crash or a forced kill, while a tool call was in flight. Borril can't know whether the tool finished, so it doesn't run it again on its own. `BorrilTurnError.code` is `RecoveryRequired`. Check the tool's effect in your own system, such as whether the refund went through, then send a new message if work remains. Turns interrupted at any other point resume by themselves on the next start. [Durability](/docs/concepts/durability) explains which.
+
+### The provider rejects the request
+
+```text
+HTTP 401: …
+billing/quota exhausted (HTTP 429): …
+```
+
+The turn failed with code `ModelFatal` and one of these details: the provider returned an authentication or billing error. Borril doesn't retry these, and doesn't switch to the fallback model. Check that the key in the daemon's environment is valid and that the account has credit. `borril doctor` shows which variable each provider reads. Borril does retry rate limits and server errors.
+
+## Still stuck
+
+Raise the log level to see what the runtime does:
+
+```sh
+borrild --config /etc/borril/borril.toml --log-level "info,borril_runtime=debug"
+```
+
+Then look at the session itself with `borril agents show` and `borril agents history`. See [Observability](/docs/guides/observability).
+
+## Next steps
+
+- [borril doctor](/docs/cli/doctor): every check it runs.
+- [Deploy borrild](/docs/guides/deployment): sockets, permissions and service setup.
+- [Upgrades and backups](/docs/guides/upgrades-and-backups): schema and protocol versions.

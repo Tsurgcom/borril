@@ -1,0 +1,81 @@
+---
+title: Internals
+description: How Borril is built, which crate owns which decision, and the principles that hold the design together.
+---
+
+These pages explain how Borril works inside, for engineers who need to reason about its guarantees or change its code. They describe the shipped design and the reason for each decision. For how to use Borril, start at [How Borril works](/docs/concepts/how-borril-works).
+
+## The crates
+
+Borril is a Rust workspace. Each crate depends only on crates above it in this graph:
+
+```text
+  borril-kernel        pure state machine, no I/O
+        |
+        v
+  borril-providers     ModelProvider, SSE adapters, catalog
+        |
+        v
+  borril-runtime       actors, stores, tools, plugins, compaction
+        |
+        +------------> borril-eval      replay and regression gates
+        |
+        v
+  borril-plugins       coding, sandbox, WebAssembly, Python, web
+        |
+        +------------> borrild          daemon: JSON-RPC over stdio
+        |                                or a Unix socket
+        v
+  borril-agent         the coding agent behind `borril agent`
+        |
+        v
+  borril               the CLI; links borrild and borril-agent
+
+  Python SDK  ---- length-prefixed JSON-RPC ---->  borrild
+```
+
+| Crate | Owns |
+| --- | --- |
+| `borril-kernel` | Every turn rule: `step(&mut InstanceState, KernelEvent) -> Vec<Effect>`, permission decisions, rule matching, the shell classifier, credential detection, undo and redo, budgets. |
+| `borril-providers` | The `ModelProvider` trait, the SSE adapters for Anthropic, OpenAI-compatible chat completions and the OpenAI Responses API, the model catalog and pricing. |
+| `borril-runtime` | One Tokio actor per instance that feeds events to the kernel and carries out its effects; the `BorrilStore` trait with SQLite and Postgres backends; tools, hooks, plugins, compaction, the permission judge and the embedder API (`BorrilRuntime`, `RuntimeBuilder`). |
+| `borrild` | The daemon: wire framing, connections and roles, the bridge that forwards tool calls to the host, attach sockets. |
+| `borril-plugins` | Built-in plugins: project coding tools, the bubblewrap sandbox, WebAssembly plugins, the Python interpreter and web tools. |
+| `borril-agent` | The coding agent that `borril agent` runs: its commands, hooks and extensions. |
+| `borril-eval` | Deterministic replay, graders and the regression suite that gates behaviour; the scale sweep. |
+
+The Python SDK is a thin client. It contains no runtime logic and talks only to `borrild`.
+
+## Design principles
+
+### Decisions are pure, effects are not
+
+The kernel decides every turn transition in one synchronous function and does no I/O: no async runtime, no network, no database, no file system, no clock and no randomness. Time enters as `now_ms` on events. Side effects leave as `Effect` values that the runtime carries out. This keeps each rule testable in microseconds without mocks, lets randomized event sequences check invariants, and lets a crashed turn be rebuilt from stored state. See [Kernel](/docs/internals/kernel).
+
+### Persist before execute, fence every commit
+
+A tool call is written to the store before it runs, so a crash can never lose the record that a side effect may have happened. Every state write carries the fence of the lease the writing actor holds, so a stale process that lost its lease cannot overwrite newer state. See [Persistence](/docs/internals/persistence).
+
+### One instance per user, loaded on demand
+
+An instance is the stored state behind a session. It is identified by a template and a key and serves one user or scope. It loads when a message arrives and hibernates to zero memory when idle. Chats, approvals, long waits and subagents all use one primitive: suspend, persist, resume. See [Runtime](/docs/internals/runtime).
+
+### The log is append-only
+
+History entries are never edited. Compaction moves a checkpoint forward, undo appends a marker that hides entries, and late context such as recalled memories is appended rather than written into the system prompt. This keeps provider prompt caches valid and every turn auditable. See [Providers and context](/docs/internals/providers-and-context).
+
+### Permission depends on the call, not on what was read
+
+Whether a tool call runs is a function of the call, the permission mode, the rules, session grants and recorded secrets. What the conversation read earlier never changes it. See [Permissions and safety](/docs/internals/permissions-and-safety).
+
+### Context is explicit
+
+The runtime passes an `ActorContext` (`borril-runtime/src/context.rs`) to tools and hooks instead of using task-locals or process globals. Task-local state is lost across `tokio::spawn`, and ambient state can leak one session's secrets or settings into another.
+
+### The host owns users and policy
+
+Borril has no gateway and no user authentication of its own. The host process registers agents, tools and rules in code. Other processes of the same OS user can attach to it as clients or observers. See [Daemon](/docs/internals/daemon).
+
+### Behaviour is gated by replay
+
+Regression tests replay scripted provider streams, never live models. Live models are slow, costly and nondeterministic, so a gate built on them either flakes or gets ignored. See [Evaluation](/docs/internals/evaluation).

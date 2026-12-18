@@ -1,0 +1,22 @@
+{
+  "title": "Borril",
+  "pages": [
+    "---Get started---",
+    "index",
+    "installation",
+    "quickstart",
+    "cli-quickstart",
+    "versioning",
+    "ai-agents",
+    "---Learn---",
+    "tutorial",
+    "concepts",
+    "...guides",
+    "---CLI---",
+    "...cli",
+    "---Reference---",
+    "...reference",
+    "---Internals---",
+    "...internals"
+  ]
+}

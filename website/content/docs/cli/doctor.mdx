@@ -1,0 +1,167 @@
+---
+title: borril doctor
+description: Check the Python SDK, model providers, database, profile limits and sandbox, and learn what to do about each problem it reports.
+---
+
+`borril doctor` checks your setup: the Python SDK, the model providers that have credentials, the database, the profile and its limits, and the sandbox. It names credential variables without showing their values, and masks any secret that appears in its report, so you can paste the output into a bug report.
+
+```sh
+borril doctor
+```
+
+```text
+borril 0.3.0 (protocol 0.15)
+  python     ~/projects/support-desk/.venv/bin/python (Python 3.10.21, borril SDK protocol 0.15)
+  profile    development (from default)
+  config     -
+  db         ~/.local/share/borril/chat.db (from chat)
+  schema     no database yet (created at v19)
+  sandbox    bwrap at /usr/bin/bwrap
+  agent bash sandboxed by bubblewrap: borril agent's commands can write only the project
+  agent config none
+  agent extensions none
+
+limits (development)
+  max_steps_per_turn             unlimited             built-in
+  max_turn_spend_usd             $15                   built-in
+  daily_spend_per_user_usd       unlimited             built-in
+  max_subagent_depth             3                     built-in
+  max_concurrent_subagents       8                     built-in
+  max_turn_model_calls           2 × steps per turn    built-in
+  wrap_up_warning_at             0.8                   built-in
+  wrap_up_allowance_usd          $10                   built-in
+  wrap_up_steps                  3                     built-in
+  wrap_up_notice_amounts         false                 built-in
+  switch_confirm_context_tokens  100000                built-in
+  turn_spend_ceiling             $25                   spend per turn + wrap-up allowance
+
+permission rules (development)
+  none in the config file
+
+providers
+  anthropic   off    ANTHROPIC_API_KEY=unset ANTHROPIC_BASE_URL=unset
+  deepseek    off    DEEPSEEK_API_KEY=unset
+  gemini      off    GEMINI_API_KEY=unset GOOGLE_API_KEY=unset GOOGLE_GENERATIVE_AI_API_KEY=unset
+  groq        off    GROQ_API_KEY=unset
+  llama_cpp   off    LLAMA_CPP_URL=unset
+  ollama      off    OLLAMA_URL=unset
+  openai      off    OPENAI_API_KEY=unset OPENAI_BASE_URL=unset
+  openrouter  off    OPENROUTER_API_KEY=unset
+  vllm        off    VLLM_API_KEY=unset VLLM_URL=unset
+
+problems
+  fail  providers: no provider credentials in the environment, such as ANTHROPIC_API_KEY
+
+some checks failed
+```
+
+The last line is `ok` when nothing failed.
+
+## Options
+
+| Option | Description |
+| --- | --- |
+| `--json` | Print the report as JSON. |
+| `--python PATH` | Python interpreter to check. Default: `$BORRIL_PYTHON`, the active virtual environment, or `python3`. |
+| `--db PATH` | Database path to check. Default: the chat database. |
+| `--profile PROFILE` | Profile to report: `development` or `production`. Default: `BORRIL_PROFILE`, then the config file, then `development`. |
+| `--config PATH` | Config file to check. Default: `BORRIL_CONFIG`. |
+
+Check the database and profile your deployment uses, not the defaults:
+
+```sh
+borril doctor --db /var/lib/borril/borril.db --profile production --config /etc/borril/borril.toml
+```
+
+## What it reports
+
+- **python**: the interpreter, its version, and the protocol version of the `borril` package it imports. Only agents in `.py` files need it.
+- **profile** and **config**: the profile in effect, where that choice came from, and the config file read.
+- **db** and **schema**: the database path, where the path came from, and its schema version against the build's.
+- **sandbox**: where `bwrap` is, for the sandbox plugin.
+- **agent bash**, **agent config**, **agent extensions**: whether `borril agent` runs `bash` in bubblewrap, the user config file with its `[agent]` table, and the command and skill folders found for the current project. See [The coding agent](/docs/cli/coding-agent) and [Extensions](/docs/cli/extensions).
+- **limits**: each limit of the profile, its value and where it was set, such as `built-in`. [Production](/docs/guides/production) explains each limit.
+- **permission rules**: the rules the config file sets for this profile.
+- **providers**: every provider in the model catalog, `on` when its credentials are in the environment, and each variable it reads as set or `unset`.
+
+## Problems and what to do
+
+Each problem is a `fail` or a `warn`, with the name of the check:
+
+| Check | Status | Message | What to do |
+| --- | --- | --- | --- |
+| `providers` | fail | no provider credentials in the environment, such as ANTHROPIC_API_KEY | Export the API key of the provider you use. See [Models and providers](/docs/guides/models-and-providers). |
+| `python` | warn | PATH cannot import the borril SDK, which agents in .py files need; install it or set BORRIL_PYTHON | Install the SDK into that interpreter (`pip install borril`), or point `BORRIL_PYTHON` or `--python` at one that has it. |
+| `python` | warn | PATH: error; only .json agents will run | The interpreter doesn't exist or can't start. Set `BORRIL_PYTHON`. |
+| `protocol` | warn | the Python SDK speaks protocol X and borril Y; install matching versions | Install matching versions of the `borril` package and the binaries. |
+| `config` | fail | the config file's error | Fix the file `BORRIL_CONFIG` or `--config` names. The message names the key. |
+| `runtime` | fail | the runtime's error | The runtime could not start. The message says why. |
+| `db` | fail with `--db`, warn otherwise | the directory for database PATH does not exist; create DIR | Create the directory, or choose another path. |
+| `db` | fail with `--db`, warn otherwise | the directory for database PATH is not writable: DIR | Fix the directory's permissions. |
+| `db` | warn | no place for the chat database; set BORRIL_HOME | Neither `BORRIL_HOME`, `XDG_DATA_HOME` nor `HOME` is set. Set `BORRIL_HOME`. |
+| `schema` | warn | schema version X is upgraded to Y on next open, after a backup to PATH.vX.bak | Nothing, in development. The next open backs up and upgrades the database. |
+| `schema` | fail | production refuses to start on schema version X: run borrild upgrade --db PATH | Run `borrild upgrade`. See [Upgrades and backups](/docs/guides/upgrades-and-backups). |
+| `schema` | fail | the database has schema version X, newer than this build's Y: upgrade Borril | A newer Borril wrote this database. Install that version or newer; Borril never downgrades a database. |
+| `schema` | warn | the error reading the schema | The file is not a Borril database, or can't be read. |
+| `sandbox` | warn | bwrap is not on PATH, so the sandbox plugin cannot run commands | Install bubblewrap (`bwrap`). |
+| `agent bash` | warn | borril agent runs bash without a sandbox: REASON | Fix what the reason names, usually by installing bubblewrap, so `borril agent` can sandbox its commands. |
+| `agent config` | fail | the `[agent]` table's error | Fix the `[agent]` table of your config file. |
+| `agent extensions` | warn or fail | a skipped command, skill or link, or a folder that can't be read | Fix or remove the file the message names. |
+
+## JSON report
+
+`--json` prints the same report as one pretty-printed object. Its shape, with long lists shortened:
+
+```json
+{
+  "version": "0.3.0",
+  "protocol_version": "0.15",
+  "ok": false,
+  "checks": [
+    {
+      "name": "providers",
+      "status": "fail",
+      "detail": "no provider credentials in the environment, such as ANTHROPIC_API_KEY"
+    }
+  ],
+  "python": {
+    "path": "~/projects/support-desk/.venv/bin/python",
+    "version": "3.10.21",
+    "sdk": true,
+    "sdk_protocol_version": "0.15"
+  },
+  "profile": {
+    "name": "development",
+    "source": "default",
+    "config_file": null,
+    "limits": [
+      { "key": "max_turn_spend_usd", "value": "$15", "source": "built-in" }
+    ],
+    "permissions": []
+  },
+  "providers": [
+    {
+      "id": "anthropic",
+      "name": "Anthropic",
+      "registered": false,
+      "api_key_env": { "ANTHROPIC_API_KEY": false },
+      "base_url_env": { "ANTHROPIC_BASE_URL": false },
+      "models": ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
+    }
+  ],
+  "db": {
+    "path": "~/.local/share/borril/chat.db",
+    "source": "chat",
+    "schema": { "exists": false, "build": 19 }
+  },
+  "sandbox": { "bwrap": "/usr/bin/bwrap" },
+  "agent_bash": { "sandboxed": true },
+  "agent": { "config": null, "extensions": [] }
+}
+```
+
+`ok` is `false` when any check has `status` `fail`. Each credential variable maps to `true` when it is set and `false` when it isn't, never to its value. For an existing database, `schema` also has `version`, `upgrade_pending`, `newer_than_build` and `production_refuses`.
+
+## Exit status
+
+`borril doctor` exits with `1` when any check fails and `0` otherwise. Warnings don't change the exit status.

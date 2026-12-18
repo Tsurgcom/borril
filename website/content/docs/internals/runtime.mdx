@@ -1,0 +1,126 @@
+---
+title: Runtime
+description: How borril-runtime runs one actor per instance, executes the kernel's effects, hibernates idle agents and recovers work after a crash.
+---
+
+`borril-runtime` is the asynchronous half of Borril. It owns everything the [kernel](/docs/internals/kernel) refuses to touch: the store, model streams, tool execution, timers and the embedder API. It feeds events to `step`, carries out the effects that come back, and makes that loop survive restarts.
+
+## The model: a virtual actor per instance
+
+An instance is the stored state behind one [session](/docs/concepts/agents-and-sessions). It is named by an `InstanceId`, a template ID (the agent's name) and a key (`support:user-42`). Each instance is a virtual actor: it exists in the store whether or not it is in memory. The runtime loads it when something needs it and unloads it when it goes idle.
+
+```text
+                         BorrilRuntime
+   dispatch / steer /    +----------------------------------------------+
+   resume / cancel  ---> | residents: InstanceId -> actor handle        |
+                         |                                              |
+                         |   +-------------------+   +----------------+ |
+                         |   | actor             |   | actor          | |
+                         |   | support:user-42   |   | support:user-7 | |
+                         |   |  InstanceState    |   |  ...           | |
+                         |   |  command channel  |   +----------------+ |
+                         |   |  lease timer      |                      |
+                         |   +---------+---------+                      |
+                         |             |                                |
+                         |  background sweepers: recovery (1 s),        |
+                         |  schedules (1 s), idle compaction (5 s)      |
+                         +-------------|--------------------------------+
+                                       v
+                                  BorrilStore
+              (instances, frame log, mailbox, schedules, events, ...)
+```
+
+Most agents are idle most of the time, so idle cost decides how many one deployment can hold. A hibernated instance costs no memory and no writes. Chats, approvals, long waits and subagents all use one mechanism, suspend, persist and resume, instead of separate engines that could disagree about state.
+
+## Loading and the lease
+
+When the runtime needs an instance that is not resident, it calls `claim_and_hydrate` on the store. In one transaction the store:
+
+1. Takes the instance's lease if it is free: hibernated, suspended, or held by a lease that has expired.
+2. Increments the instance's `fence` and records this process's boot ID and the lease's expiry.
+3. Returns the stored state: the log from the latest checkpoint on, the suspension snapshot if any, and counters.
+
+The fence is the instance's ownership token. Every write the actor makes carries it, and the store rejects a write whose fence is no longer current. A process that loses its lease, because it stalled past expiry and another process claimed the instance, finds out at its next write and stops.
+
+The default lease is 60 seconds (`RuntimeConfig::lease_ms`). A resident actor's renewal timer ticks every third of that period. Fenced writes extend the lease as part of their own transaction, and both they and the timer write a new expiry only when less than two thirds of the lease is left, so an active instance writes almost no extra lease updates.
+
+When the store is exclusive to one process, as a SQLite database is while `borrild` holds its file lock, any lease left by another boot belongs to a process that is gone. The runtime then takes those leases over at once instead of waiting for them to expire (`RuntimeConfig::exclusive_store`). On Postgres it waits one lease period.
+
+The instance also takes one immutable snapshot of its template when it loads: tools, approval settings, hooks and plugins. It keeps that snapshot until it hibernates, so every step of a turn sees the same view without holding a lock. Each tool call still runs under the stricter of the snapshot and the current registration (`borril-runtime/src/policy.rs`): untrusted beats trusted, exclusive beats parallel, and asking beats not asking. A registration that tightens security therefore applies at once, and one that loosens it waits for the next load.
+
+## The actor loop
+
+Each resident instance runs one Tokio task (`borril-runtime/src/actor.rs`). It owns the `InstanceState` and waits on several sources at once, in priority order:
+
+1. Control commands, such as cancel.
+2. Internal events: model stream results, tool results, store acknowledgements, timers.
+3. Commands from the runtime API: dispatch, steer, resume, undo, compact.
+4. The lease renewal timer.
+5. The idle timer, which also pops the next queued message when no turn is running.
+
+Every input becomes a `KernelEvent`. The actor calls `step`, then runs `drive_effects` over the returned list:
+
+```text
+  event --> step(state, event) --> [effects]
+                                       |
+               +-----------------------+
+               v
+         for each effect:
+           fenced store write ----> Ok: ack event --> step --> more effects
+                               \--> FenceLost   --> step --> AbortOnFenceLost
+           model call ----------> spawn stream; events arrive later
+           tool batch ----------> spawn tools;  events arrive later
+           host event ----------> broadcast to subscribers
+           evict ---------------> release lease, drop the actor
+```
+
+Store writes are awaited inline and their acknowledgement is fed straight back to `step`, so the kernel never runs ahead of what is durable. Model calls and tool batches run as spawned tasks under the turn's cancellation token, and their results come back on the internal channel. Store errors are retried with backoff. A persistent error fails the turn.
+
+## The mailbox
+
+Messages reach an instance through a durable mailbox table, not an in-memory queue. `dispatch` enqueues an envelope with an optional idempotency key, so a repeated dispatch with the same key returns the existing turn. The actor pops the next row with a fenced claim when no turn is running.
+
+A popped row stays `claimed` until its turn commits. That is what makes recovery possible:
+
+- If the process dies while the turn is calling the model, the row is still claimed. The next owner redelivers it and the turn runs again. Each crash counts as an attempt. After five (`DEFAULT_MAILBOX_MAX_ATTEMPTS`) the row is dead-lettered and the turn fails with `PoisonMessage`.
+- When the assistant entry holding tool calls is appended, the same transaction marks the mailbox row `tool_intent_recorded`. If the process dies after that, the row is dead-lettered on recovery and the turn fails with `RecoveryRequired`. A tool may already have acted, and Borril never runs it twice.
+
+A clean shutdown in the middle of a turn, such as a deploy, leaves the turn as a crash would and releases the lease, so the next owner recovers it immediately. Only an explicit cancel by a person or the host cancels a turn, with the code `Cancelled`.
+
+## Hibernation
+
+An instance with no running turn records when it became idle. The idle timer fires every quarter of `idle_evict_ms` (clamped between 10 ms and 500 ms). When the instance has been idle for `idle_evict_ms` (default 30 seconds) and no background summary is being written, the kernel emits `EvictToHibernation`. The actor parks any undelivered notices in the runtime, releases its lease with the store, and exits.
+
+A turn that suspends for a person evicts at once with `SuspendAndEvict`, after the suspension is persisted. An approval can take hours, and holding memory for it would defeat hibernation. The answer, through `resume`, loads the instance again and continues the turn from its snapshot.
+
+A hibernated instance writes nothing. The background sweepers only read the store until something is due.
+
+## Background sweepers
+
+`BorrilRuntime` starts three loops when it is built inside a Tokio runtime:
+
+| Sweeper | Cadence | Work |
+| --- | --- | --- |
+| Recovery | 1 s, and on demand | Finishes interrupted deletions, reaps leases orphaned by dead boots, and wakes instances that have queued mailbox rows. |
+| Schedules | `schedule_sweep_interval`, default 1 s | Claims due schedules and enqueues their messages with a stable dispatch ID, so a restart never fires one twice. |
+| Idle compaction | `idle_compaction_sweep_interval`, default 5 s | Wakes instances whose idle-compaction deadline has passed, to summarize before the provider's prompt cache expires. |
+
+Recovery wakes an instance only when its template is registered in this process, because a turn cannot run without its tools. A host that registers its agents after start-up gets its recovered turns when it registers them.
+
+## Tools and context
+
+When the kernel emits `ExecuteToolBatch`, the actor runs each call with an `ActorContext` (`borril-runtime/src/context.rs`). It carries the instance and root instance, the fence, the turn and root turn, the subagent depth, the call ID, the shared tree budget, a cancellation token, the template generation, whether the call runs in plan mode, and whether a person approved it. Tools and hooks read what they need from it. Nothing is passed through task-locals or globals.
+
+Calls that the kernel classified as parallel run together, and exclusive calls run alone. Each call runs under a timeout: the tool's own declared timeout if it has one, else `RuntimeConfig::tool_timeout`, never above `max_tool_timeout`. Every result passes through the runtime's output hygiene before the kernel, the store or any event sees it. That is where credentials are masked and oversized output is spilled to an artifact (see [Permissions and safety](/docs/internals/permissions-and-safety#credential-masking)).
+
+## Events
+
+The actor emits `HostEvent`s as effects, and the runtime turns them into `AgentEvent`s for subscribers. `watch` (`borril-runtime/src/watch.rs`) gives a subscriber every event of one instance in order, whatever started the work, across hibernation and reloads. A subscriber that falls behind gets an `AgentEvent::Gap` with the number of events it missed. Only turn endings, suspensions, undo and redo, and failed proactive checks are written to the durable event log. Streaming text, tool progress and usage stay in memory, because storing them would multiply writes for data that is stale a moment later.
+
+## Guarantees and limits
+
+- **One writer per instance.** Two processes can both believe they own an instance for at most one lease period, and only the one with the current fence can commit.
+- **No lost decisions.** Every decision that leads to a side effect is in the store before the side effect starts.
+- **No repeated tools.** A turn interrupted after its tool calls were recorded fails with `RecoveryRequired`. The host decides whether to retry. Borril does not guess whether an external action happened.
+- **Model calls may repeat.** A turn interrupted while calling the model runs again, so a crash can cost a second model call.
+- **Notices are memory only.** A host notice that arrives while a turn waits on an approval is held in memory until it is written. A restart in between loses it.

@@ -1,0 +1,184 @@
+---
+title: borril agents
+description: List the agents a database holds, show one agent's status and pending approval, and print its recent conversation, while a host keeps serving it.
+---
+
+`borril agents` inspects the agents in a SQLite database without changing anything. Each row is one agent and one user, which is the session [key](/docs/concepts/agents-and-sessions). It opens the file read-only, with no lock, no schema upgrade, no runtime and no background work, so it works while your app or `borrild` serves the same database. Use it to see which users wait for an approval, what an agent last said, or what a user has cost.
+
+```sh
+borril agents list support.py
+```
+
+```text
+AGENT    USER  STATUS   LAST ACTIVE  ENTRIES  COST     WAITING FOR
+support  ada   waiting  just now     14       $0.0006  tool_approval
+```
+
+The commands refuse a database whose schema version differs from the build's. For an older database they name `borrild upgrade`. See [Upgrades and backups](/docs/guides/upgrades-and-backups). Changes to a live agent, such as deleting a user or cancelling a turn, belong to the host that serves it.
+
+## Choosing the database
+
+Each subcommand finds its database the same way:
+
+1. `--db PATH`, if given.
+2. The database of the agent file you name: the one a Python agent sets with `Agent(db=...)`, else `STEM.borril.db` beside the file (or under `BORRIL_HOME`).
+3. Otherwise the [chat database](/docs/cli/chat#where-the-conversation-lives).
+
+For a Python file, `borril` starts Python to read the agent's name and database, using `--python`, else `$BORRIL_PYTHON`, the active virtual environment or `python3`. An agent that keeps its data in memory or in Postgres has nothing these commands can read, and they say so.
+
+## agents list
+
+```sh
+borril agents list [OPTIONS] [FILE]
+```
+
+Lists every agent and user in the database, most recently active first. With `FILE`, it reads that file's database and lists only its agent.
+
+| Option | Description |
+| --- | --- |
+| `FILE` | An agent file to list the agent of. |
+| `--db PATH` | Database to read. Default: `FILE`'s, else the chat database. |
+| `--python PATH` | Python interpreter to load a Python `FILE` with. |
+| `--json` | Print JSON. |
+
+| Column | Meaning |
+| --- | --- |
+| `AGENT` | The agent's name. |
+| `USER` | The user, which is the session key. |
+| `STATUS` | `running` while a turn runs, `waiting` while a turn waits for a person, otherwise the stored lifecycle, such as `hibernated`. |
+| `LAST ACTIVE` | `just now`, `45s ago`, `12m ago`, `3h ago`, `4d ago` or `never`. |
+| `ENTRIES` | Entries in the conversation log. |
+| `COST` | What the conversation has cost, in US dollars. |
+| `WAITING FOR` | The kind of request a suspended turn waits on, such as `tool_approval`, or `-`. |
+
+`--json` prints an array with one object per agent:
+
+```json
+[
+  {
+    "agent": "support",
+    "user": "ada",
+    "instance_id": "support:ada",
+    "status": "waiting",
+    "lifecycle": "suspended",
+    "last_active_at_ms": 1797558193567,
+    "entries": 14,
+    "cost_usd": 0.00063,
+    "model_override": null,
+    "waiting_for": {
+      "interaction_id": "approve_call_52df…",
+      "kind": "tool_approval",
+      "prompt": "Approve tool 'refund_order'?"
+    }
+  }
+]
+```
+
+`model_override` is the model a person or the host switched this conversation to, if any. `waiting_for` is the pending request's `interaction_id`, `kind` and `prompt`, or `null`.
+
+## agents show
+
+```sh
+borril agents show [OPTIONS] FILE|NAME
+```
+
+Shows one agent's status, usage and pending approval. Name the agent by file, or by name, such as `chat` for the personal agent.
+
+| Option | Description |
+| --- | --- |
+| `FILE\|NAME` | The agent: `FILE.py`, `FILE.py:VARIABLE`, `FILE.json`, or an agent name such as `chat`. |
+| `--user ID` | The user. Default: your login name. |
+| `--db PATH` | Database to read. Default: `FILE`'s, else the chat database. |
+| `--python PATH` | Python interpreter to load a Python `FILE` with. |
+| `--json` | Print JSON. |
+
+```sh
+borril agents show support.py
+```
+
+```text
+agent     support
+user      ada
+status    waiting (suspended)
+active    just now
+log       14 entries
+usage     in 140 out 35 · $0.0006
+model     the agent's own
+queued    0 waiting, 1 running
+waiting   tool_approval: Approve tool 'refund_order'?
+```
+
+The `status` line shows the one-word state and the stored lifecycle in parentheses. `queued` appears when the agent's mailbox holds work, and `waiting` when a turn waits for a person.
+
+`--json` prints the full inspection of the stored instance. Its main fields:
+
+```json
+{
+  "instance_id": "support:ada",
+  "template_id": "support",
+  "lifecycle": "hibernated",
+  "resident": false,
+  "active_turn": null,
+  "suspended_interaction": null,
+  "frame_entry_count": 20,
+  "last_active_at_ms": 1797557532363,
+  "model": null,
+  "model_override": null,
+  "permission_mode": null,
+  "mailbox_queued": 0,
+  "mailbox_claimed": 0,
+  "mailbox_dead_letter": 0,
+  "active_subagents": 0,
+  "compaction_summary": null,
+  "last_turn_usage": { "total_calls": 2, "total_cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0, "…": "…" },
+  "usage_summary": { "total_calls": 10, "total_cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0, "…": "…" },
+  "…": "…"
+}
+```
+
+## agents history
+
+```sh
+borril agents history [OPTIONS] FILE|NAME
+```
+
+Prints the agent's recent conversation: what the user said and what the agent answered.
+
+| Option | Description |
+| --- | --- |
+| `FILE\|NAME` | The agent: `FILE.py`, `FILE.py:VARIABLE`, `FILE.json`, or an agent name such as `chat`. |
+| `--user ID` | The user. Default: your login name. |
+| `--db PATH` | Database to read. Default: `FILE`'s, else the chat database. |
+| `--python PATH` | Python interpreter to load a Python `FILE` with. |
+| `--json` | Print JSON. |
+| `-n`, `--last N` | How many recent exchanges to print. Default: `10`. |
+
+```sh
+borril agents history support.py -n 2
+```
+
+```text
+┄ earlier messages not shown ┄
+you: Refund it, it arrived damaged
+agent: Refunded A-1001.
+you: Refund it
+agent: Refunded A-1001.
+```
+
+```sh
+borril agents history support.py -n 1 --json
+```
+
+```json
+{
+  "agent": "support",
+  "user": "ada",
+  "summarized": false,
+  "messages": [
+    { "seq": 17, "speaker": "user", "text": "Refund it" },
+    { "seq": 20, "speaker": "agent", "text": "Refunded A-1001." }
+  ]
+}
+```
+
+`summarized` is `true` when compaction has replaced earlier history with a summary. `seq` is the entry's position in the conversation log.

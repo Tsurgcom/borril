@@ -1,0 +1,335 @@
+---
+title: Serve it from a web app
+description: Put the support agent behind FastAPI, stream replies as server-sent events, and give staff an endpoint to approve refunds.
+---
+
+A terminal chat serves one customer at a time. On this page you add `app.py`, a FastAPI app that serves every customer at once: each customer's messages go to their own session, replies stream back as server-sent events, and staff approve refunds through their own endpoints. `support.py` stays as it is and still works as a terminal chat.
+
+## Install FastAPI
+
+The app uses FastAPI and the Uvicorn server:
+
+```sh
+pip install fastapi uvicorn
+```
+
+Any async web framework works the same way. The Borril calls are the ones you used in `support.py`.
+
+## Start the agent with the app
+
+Create `app.py` next to `support.py`. It imports the agent and the shop's data, and starts the agent in FastAPI's lifespan, so the daemon runs exactly as long as the web server:
+
+```python title="app.py"
+import json
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from borril import (
+    BorrilRpcError,
+    ResumeDecision,
+    Suspended,
+    TextDelta,
+    ToolCall,
+    TurnCompleted,
+)
+
+from support import CUSTOMERS, agent, waiting_approval
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with agent:
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+```
+
+The imports cover everything this page uses. `support.py` only starts a chat when you run it as a script, so importing it from `app.py` gives you the agent without the terminal loop.
+
+The endpoints take two small request bodies, one for a customer's message and one for a staff decision:
+
+```python title="app.py"
+class Message(BaseModel):
+    text: str
+
+
+class Decision(BaseModel):
+    approve: bool
+```
+
+## Stream a reply as server-sent events
+
+A customer's browser posts a message and reads the reply as it streams. `events` translates the turn's events into small JSON messages for the page, and the endpoint sends them as server-sent events:
+
+```python title="app.py"
+def sse(data: dict) -> str:
+    return f"data: {json.dumps(data)}\n\n"
+
+
+async def events(stream):
+    async for event in stream:
+        if isinstance(event, TextDelta):
+            yield sse({"type": "text", "text": event.text})
+        elif isinstance(event, ToolCall):
+            yield sse({"type": "tool", "name": event.name})
+        elif isinstance(event, Suspended):
+            yield sse({"type": "waiting_for_staff"})
+        elif isinstance(event, TurnCompleted):
+            yield sse({"type": "done"})
+
+
+@app.post("/customers/{customer_id}/messages")
+async def send_message(customer_id: str, message: Message) -> StreamingResponse:
+    session = customer_session(customer_id)
+    stream = session.stream(
+        message.text, host_truth={"customer": CUSTOMERS[customer_id]}
+    )
+    return StreamingResponse(events(stream), media_type="text/event-stream")
+```
+
+The page shows `tool` events as "Looking up your order…" and `waiting_for_staff` as "A member of our team will review this." Send only what the customer should see. Tool arguments and results stay on the server.
+
+`customer_session` turns the URL's customer ID into a session and rejects IDs the shop doesn't know:
+
+```python title="app.py"
+def customer_session(customer_id: str):
+    if customer_id not in CUSTOMERS:
+        raise HTTPException(status_code=404, detail="unknown customer")
+    return agent.session(customer_id)
+```
+
+<Callout type="warn">
+In this tutorial the customer ID comes from the URL, so anyone can post as any customer. In your app, take it from the logged-in user. Borril has no authentication of its own: the session key you pass is the user, and every tool trusts `ctx.session_key`.
+</Callout>
+
+## Let staff approve refunds
+
+Staff need two things: a list of refunds waiting for a decision, and a way to decide. The list reuses `waiting_approval` from `support.py` for each customer:
+
+```python title="app.py"
+@app.get("/approvals")
+async def list_approvals() -> list[dict]:
+    pending = []
+    for customer_id in CUSTOMERS:
+        waiting = await waiting_approval(agent.session(customer_id))
+        if waiting is not None:
+            pending.append(
+                {
+                    "customer_id": customer_id,
+                    "interaction_id": waiting.interaction_id,
+                    "refund": waiting.payload["args"],
+                }
+            )
+    return pending
+```
+
+The decision resumes the customer's turn. The customer's request ended when the turn suspended, so nobody is reading a stream for the rest of the turn. Wait for the whole reply with `session.resume` instead, and put it in the customer's inbox, which their page polls:
+
+```python title="app.py"
+INBOX: dict[str, list[str]] = {customer_id: [] for customer_id in CUSTOMERS}
+```
+
+Put `INBOX` right below `app = FastAPI(...)`. Then add the decision and inbox endpoints:
+
+```python title="app.py"
+@app.post("/customers/{customer_id}/approvals/{interaction_id}")
+async def decide(customer_id: str, interaction_id: str, decision: Decision) -> dict:
+    session = customer_session(customer_id)
+    if decision.approve:
+        choice = ResumeDecision.approve()
+    else:
+        choice = ResumeDecision.reject("A member of staff declined the refund.")
+    try:
+        reply = await session.resume(interaction_id, choice)
+    except BorrilRpcError as err:
+        raise HTTPException(status_code=409, detail=err.message)
+    INBOX[customer_id].append(reply.text)
+    return {"reply": reply.text}
+
+
+@app.get("/customers/{customer_id}/inbox")
+async def read_inbox(customer_id: str) -> list[str]:
+    customer_session(customer_id)
+    messages, INBOX[customer_id] = INBOX[customer_id], []
+    return messages
+```
+
+`session.resume` raises `BorrilRpcError` when the turn isn't waiting on that interaction, for example when two members of staff answer the same refund. The first answer wins, and the endpoint returns 409 Conflict to the second. A real shop keeps the inbox in its database or sends an email. The dict keeps the tutorial self-contained.
+
+## Run it
+
+Start the server with one worker process. The agent's private daemon owns `support.db`. The [last page](/docs/tutorial/production) shows how several processes share one daemon instead.
+
+```sh
+uvicorn app:app
+```
+
+In a second terminal, play Ada. `curl -N` prints the events as they arrive:
+
+```sh
+curl -N -X POST localhost:8000/customers/cust-ada/messages \
+  -H 'content-type: application/json' \
+  -d '{"text": "FF-1001 arrived with a broken pot. Can I get a refund?"}'
+```
+
+```text
+data: {"type": "tool", "name": "lookup_order"}
+
+data: {"type": "text", "text": "I'm sorry the pot arrived broken, Ada. "}
+
+data: {"type": "text", "text": "I've asked our team to approve a full refund of €54.00."}
+
+data: {"type": "waiting_for_staff"}
+```
+
+Now play the member of staff. List the waiting refunds and approve Ada's:
+
+```sh
+curl localhost:8000/approvals
+```
+
+```json
+[{"customer_id":"cust-ada","interaction_id":"approve_call_6f0c…","refund":{"order_id":"FF-1001","reason":"The pot arrived broken."}}]
+```
+
+```sh
+curl -X POST localhost:8000/customers/cust-ada/approvals/approve_call_6f0c… \
+  -H 'content-type: application/json' -d '{"approve": true}'
+```
+
+```json
+{"reply":"Good news, Ada: your refund of €54.00 for FF-1001 has been approved."}
+```
+
+Ada's page finds the same reply in her inbox at `GET /customers/cust-ada/inbox`. Stop the server between the two requests and start it again: the refund is still waiting, because the suspended turn lives in `support.db`, not in the web process.
+
+## What happened
+
+The host changed, but the agent didn't. One `Agent` object serves every customer, and requests for different customers run concurrently, each in its own [session](/docs/concepts/agents-and-sessions). Two messages for the same customer queue: the second becomes its own turn when the first ends. The customer's request and the staff decision are separate HTTP requests, and the suspended turn bridges them because Borril stores it, not the web process.
+
+## The complete files
+
+`support.py` is unchanged from the [previous page](/docs/tutorial/approvals#the-complete-file).
+
+<Accordions>
+<Accordion title="app.py after this page">
+
+```python title="app.py"
+import json
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+from borril import (
+    BorrilRpcError,
+    ResumeDecision,
+    Suspended,
+    TextDelta,
+    ToolCall,
+    TurnCompleted,
+)
+
+from support import CUSTOMERS, agent, waiting_approval
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with agent:
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+INBOX: dict[str, list[str]] = {customer_id: [] for customer_id in CUSTOMERS}
+
+
+class Message(BaseModel):
+    text: str
+
+
+class Decision(BaseModel):
+    approve: bool
+
+
+def customer_session(customer_id: str):
+    if customer_id not in CUSTOMERS:
+        raise HTTPException(status_code=404, detail="unknown customer")
+    return agent.session(customer_id)
+
+
+def sse(data: dict) -> str:
+    return f"data: {json.dumps(data)}\n\n"
+
+
+async def events(stream):
+    async for event in stream:
+        if isinstance(event, TextDelta):
+            yield sse({"type": "text", "text": event.text})
+        elif isinstance(event, ToolCall):
+            yield sse({"type": "tool", "name": event.name})
+        elif isinstance(event, Suspended):
+            yield sse({"type": "waiting_for_staff"})
+        elif isinstance(event, TurnCompleted):
+            yield sse({"type": "done"})
+
+
+@app.post("/customers/{customer_id}/messages")
+async def send_message(customer_id: str, message: Message) -> StreamingResponse:
+    session = customer_session(customer_id)
+    stream = session.stream(
+        message.text, host_truth={"customer": CUSTOMERS[customer_id]}
+    )
+    return StreamingResponse(events(stream), media_type="text/event-stream")
+
+
+@app.get("/approvals")
+async def list_approvals() -> list[dict]:
+    pending = []
+    for customer_id in CUSTOMERS:
+        waiting = await waiting_approval(agent.session(customer_id))
+        if waiting is not None:
+            pending.append(
+                {
+                    "customer_id": customer_id,
+                    "interaction_id": waiting.interaction_id,
+                    "refund": waiting.payload["args"],
+                }
+            )
+    return pending
+
+
+@app.post("/customers/{customer_id}/approvals/{interaction_id}")
+async def decide(customer_id: str, interaction_id: str, decision: Decision) -> dict:
+    session = customer_session(customer_id)
+    if decision.approve:
+        choice = ResumeDecision.approve()
+    else:
+        choice = ResumeDecision.reject("A member of staff declined the refund.")
+    try:
+        reply = await session.resume(interaction_id, choice)
+    except BorrilRpcError as err:
+        raise HTTPException(status_code=409, detail=err.message)
+    INBOX[customer_id].append(reply.text)
+    return {"reply": reply.text}
+
+
+@app.get("/customers/{customer_id}/inbox")
+async def read_inbox(customer_id: str) -> list[str]:
+    customer_session(customer_id)
+    messages, INBOX[customer_id] = INBOX[customer_id], []
+    return messages
+```
+
+</Accordion>
+</Accordions>
+
+## Next steps
+
+- [Follow up on delayed orders](/docs/tutorial/schedules): the assistant checks a delayed order again on its own and writes to the customer's inbox.
+- [Build a multi-user web app](/docs/guides/web-apps): concurrency and sharing a daemon in more depth.
+- [Stream a turn](/docs/guides/streaming): every event you can forward.

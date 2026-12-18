@@ -1,0 +1,2392 @@
+---
+title: BorrilClient
+description: "The low-level connection to borrild: register definitions, dispatch turns, subscribe to events and inspect stored sessions."
+---
+
+
+`BorrilClient` is one connection to a `borrild` daemon. `Agent` creates and uses one for you. Use the client directly to share one connection between several agents, register hooks and gates, attach to another process's database, or call daemon methods that `Agent` and `Session` don't wrap. To serve agents from one process to many users, see [Serve an agent from a web app](/docs/guides/web-apps).
+
+Most methods take an `instance_id`, the session's instance written as `template_id:key`, such as `support:user-42`. Methods that take `template_id` and `key` separately name the same thing. All methods that talk to the daemon are coroutines. Methods whose name starts with `add_` only queue a definition; the client registers it when it connects. The `register_` methods send it right away.
+
+## BorrilClient
+
+```python
+BorrilClient(
+    socket: Optional[str] = None,
+    *,
+    host_id: str = 'borril-py',
+    role: Optional[str] = None,
+    takeover: bool = False,
+    ordered_requests: bool = False,
+    opt_out_notifications: Optional[list[str]] = None,
+    rpc_timeout: float = 30.0,
+    stream_idle_timeout: Optional[float] = 120.0,
+    stream_queue_size: int = 512,
+    auto_reconnect: bool = False,
+    max_reconnect_attempts: int = 5,
+    label: Optional[str] = None,
+)
+```
+
+A connection to a `borrild` daemon.
+
+Most applications use `Agent`, which starts or shares a client and registers its agent. Use `BorrilClient` directly to register providers, templates, tools, gates and hooks, dispatch turns, subscribe to events and inspect what the daemon stores. Create one with `BorrilClient.local()` for a private daemon, `BorrilClient.connect_uds()` or `attach()` for a running one, or construct it with a socket path, then connect with `async with` or `await connect()`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `socket` | `Optional[str]` | `None` | Path of the daemon's Unix socket. `None` uses `BORRIL_SOCKET`, then `$XDG_RUNTIME_DIR/borril.sock`, then `/run/user/<uid>/borril.sock` when the client connects. |
+| `host_id` | `str` | `'borril-py'` | Name the client gives the daemon. |
+| `role` | `Optional[str]` | `None` | `"host"`, `"client"` or `"observer"`. `None` picks `"host"` when the client started its own daemon or when tools, templates, hooks or other definitions were added to it, else `"observer"`. |
+| `takeover` | `bool` | `False` | Replace another active host connection instead of failing the handshake. |
+| `ordered_requests` | `bool` | `False` | Handle daemon requests one at a time, in order. |
+| `opt_out_notifications` | `Optional[list[str]]` | `None` | Notification names sent to the daemon in the handshake as ones this client does not want. |
+| `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
+| `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before the client checks whether its turn is still running or queued. |
+| `stream_queue_size` | `int` | `512` | Size of each subscriber's event queue. Values below 16 are raised to 16. |
+| `auto_reconnect` | `bool` | `False` | Reconnect and resubscribe after a lost socket while subscribers or callbacks are registered. |
+| `max_reconnect_attempts` | `int` | `5` | Reconnect attempts before giving up. Values below 1 are raised to 1. |
+| `label` | `Optional[str]` | `None` | The name other terminals see when this client answers an approval. |
+
+```python
+async with BorrilClient.local() as client:
+    stats = await client.daemon_stats()
+```
+
+### BorrilClient.add_mcp_server()
+
+```python
+BorrilClient.add_mcp_server(server: McpServer) -> None
+```
+
+Queues an MCP server to register when the client connects.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `server` | `McpServer` | required | The server to connect, as `register_mcp_server` does. |
+
+### BorrilClient.add_permission_rule()
+
+```python
+async def BorrilClient.add_permission_rule(
+    template_id: str,
+    key: str,
+    rule: str,
+    *,
+    scope: RuleScope = RuleScope.CONVERSATION,
+) -> bool
+```
+
+Adds an allow, ask or deny rule on a tool and its argument.
+
+A rule is `TOOL` or `TOOL(PATTERN)`, optionally followed by `=allow` (the default), `=ask` or `=deny`, such as `bash(git status*)`, `edit(src/**)` or `read(~/.ssh/**)=deny`. A deny rule wins wherever it is; otherwise the first rule that matches a call decides it, trying the conversation's rules and then the developer's. Rules are held in memory, never stored. Only the host adds rules; nothing the model, a tool or a message sends can.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `rule` | `str` | required | The rule. |
+| `scope` | `RuleScope` | `RuleScope.CONVERSATION` | `CONVERSATION` for this session, or `DEVELOPER` for every session in the daemon. |
+
+**Returns:** Whether the rule was new.
+
+**Raises:**
+
+- `BorrilRpcError`: The rule or the scope doesn't parse.
+
+### BorrilClient.add_plugin()
+
+```python
+BorrilClient.add_plugin(plugin: Plugin) -> None
+```
+
+Adds a plugin to register with the daemon on connect.
+
+Its tools and skills are added to the client as well. Adding the same plugin again sends nothing new, including an equal one loaded separately, such as the same directory passed to two agents. A changed plugin under the same name replaces the one added before, and `register_plugin` sends it to the daemon as a new version.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `plugin` | `Plugin` | required | The plugin. Templates enable it by `plugin.name`. |
+
+### BorrilClient.add_pricing()
+
+```python
+BorrilClient.add_pricing(model_pattern: str, pricing: ModelPricing) -> None
+```
+
+Queues model prices to register with the daemon on connect.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `model_pattern` | `str` | required | A model name, `provider:model` or prefix pattern; matching ignores case and a trailing `*`. |
+| `pricing` | `ModelPricing` | required | Prices per million tokens. |
+
+### BorrilClient.add_provider()
+
+```python
+BorrilClient.add_provider(spec: ProviderSpec) -> None
+```
+
+Queues a provider to register with the daemon on connect.
+
+Replaces any provider already added under the same `spec.id`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `spec` | `ProviderSpec` | required | The provider to register. |
+
+### BorrilClient.add_skill()
+
+```python
+BorrilClient.add_skill(skill: Skill) -> None
+```
+
+Adds a skill to register with the daemon on connect.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `skill` | `Skill` | required | The skill. Templates refer to it by `skill.name`. |
+
+### BorrilClient.add_template()
+
+```python
+BorrilClient.add_template(template: Template) -> None
+```
+
+Queues an agent template to register with the daemon on connect.
+
+Replaces any template added before under the same `template.id`. A port with `has_verifier_gate=True` needs a matching `@gate` handler when the client connects.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template` | `Template` | required | The template to register. |
+
+### BorrilClient.add_tool()
+
+```python
+BorrilClient.add_tool(tool_or_fn: Tool | Callable[..., Any]) -> Tool
+```
+
+Adds a tool to the client so it is registered with the daemon on connect.
+
+A plain function is wrapped with `Tool`. Replaces any tool already added under the same name.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `tool_or_fn` | `Tool \| Callable[..., Any]` | required | A `Tool` or a function to wrap. |
+
+**Returns:** The `Tool` added.
+
+**Raises:**
+
+- `ValueError`: A tool option is invalid.
+
+### BorrilClient.bus_send()
+
+```python
+async def BorrilClient.bus_send(
+    from_instance_id: str,
+    target_instance_id: str,
+    port_id: str,
+    payload: Any,
+) -> str
+```
+
+Sends a message from one agent instance to another's input port.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `from_instance_id` | `str` | required | Sending instance, as `template_id:key`. |
+| `target_instance_id` | `str` | required | Receiving instance, as `template_id:key`. |
+| `port_id` | `str` | required | The target template's input port. |
+| `payload` | `Any` | required | The message or structured input payload. |
+
+**Returns:** The turn id queued on the target instance.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request, for example an invalid instance id or an instance being deleted.
+
+### BorrilClient.cancel()
+
+```python
+async def BorrilClient.cancel(
+    instance_id: str,
+    *,
+    scope: str = 'turn',
+) -> dict[str, Any]
+```
+
+Cancels a session's running turn.
+
+Also cancels pending host callbacks for the instance.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `scope` | `str` | `'turn'` | `"turn"` cancels the current turn; `"tree"` also cancels subagents it spawned. |
+
+**Returns:** The daemon's reply, with `status` set to `"cancelling"` when the session was resident or `"idle"` otherwise.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.checkpoints()
+
+```python
+async def BorrilClient.checkpoints(instance_id: str) -> list[dict[str, Any]]
+```
+
+Lists the turns of an instance whose files can be restored.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+
+**Returns:** The checkpoints described in `Session.checkpoints`.
+
+**Raises:**
+
+- `BorrilRpcError`: The agent keeps no file checkpoints, or they can't work here. `data["checkpoint"]` is `"unavailable"`.
+
+### BorrilClient.close()
+
+```python
+async def BorrilClient.close(*, drain_timeout: float = 2.0) -> None
+```
+
+Closes the connection and stops a managed daemon.
+
+Cancels in-flight host callbacks and tool, gate and hook handlers, waits up to `drain_timeout` seconds for them to finish, stops the reader, fails pending requests and subscribers with `ConnectionError`, and stops a private `borrild` process started by `local()`. Safe to call more than once.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `drain_timeout` | `float` | `2.0` | Seconds to wait for cancelled callbacks before closing the transport. |
+
+### BorrilClient.command_invoke()
+
+```python
+async def BorrilClient.command_invoke(
+    instance_id: str,
+    name: str,
+    args: Any = None,
+) -> CommandResult
+```
+
+Runs a session, handler or UI command by name.
+
+Prompt and skill commands start a turn, so send them with `dispatch_line` instead.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `name` | `str` | required | Command name without the `/`. |
+| `args` | `Any` | `None` | Arguments matching the command's `args_schema`. |
+
+**Returns:** The command's result.
+
+**Raises:**
+
+- `BorrilRpcError`: The command is unknown, starts a turn, or its arguments are invalid.
+
+### BorrilClient.command_list()
+
+```python
+async def BorrilClient.command_list(
+    *,
+    template_id: Optional[str] = None,
+    instance_id: Optional[str] = None,
+) -> list[CommandInfo]
+```
+
+Lists the slash commands of a template or of a session's template.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `Optional[str]` | `None` | The template. |
+| `instance_id` | `Optional[str]` | `None` | A session, as `template_id:key`; its template's current commands are listed. |
+
+**Returns:** Every command, sorted by name, built-ins and skills included.
+
+**Raises:**
+
+- `BorrilRpcError`: Neither argument was given, or the template is not registered. With both, `template_id` is used.
+
+### BorrilClient.connect()
+
+```python
+async def BorrilClient.connect() -> dict[str, Any]
+```
+
+Connects to the daemon and registers this client's queued definitions.
+
+Closes any existing connection first, starts a private `borrild` when the client was created with `local()`, or connects to the Unix socket. It then performs the protocol handshake and, when the role is `"host"`, registers added providers, pricing, skills, tools, plugins, MCP servers, templates and hooks. Handshake details are stored on `daemon_boot_id`, `conn_id`, `reaped_orphans`, `server_capabilities` and `negotiated_protocol_version`.
+
+**Returns:** The daemon's handshake reply, with the negotiated `protocol_version`, `host_id`, `role`, `conn_id`, `daemon_boot_id`, `event_log`, `reaped_orphans` and `capabilities`.
+
+**Raises:**
+
+- `ValueError`: A template port has `has_verifier_gate=True` without a matching `@gate` handler.
+- `PermissionError`: The socket or the daemon on it belongs to another user.
+- `BorrilRpcError`: The daemon rejected the handshake or a registration, such as when another host is active without `takeover`.
+- `OSError`: The socket cannot be reached.
+- `RuntimeError`: No default socket path was found or the managed daemon did not start.
+
+### BorrilClient.connect_uds()
+
+```python
+@classmethod
+BorrilClient.connect_uds(
+    socket_path: Optional[str | Path] = None,
+    *,
+    host_id: str = 'borril-py',
+    role: Optional[str] = None,
+    takeover: bool = False,
+    auto_reconnect: bool = True,
+    rpc_timeout: float = 30.0,
+    stream_idle_timeout: Optional[float] = 120.0,
+    ordered_requests: bool = False,
+) -> BorrilClient
+```
+
+Creates a client that connects to a running `borrild` Unix socket.
+
+The client is not connected until `await connect()` or `async with`. With `socket_path` omitted it uses `BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/<uid>/borril.sock`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `socket_path` | `Optional[str \| Path]` | `None` | The daemon's Unix socket path, or `None` for the default socket. |
+| `host_id` | `str` | `'borril-py'` | Name the client gives the daemon. |
+| `role` | `Optional[str]` | `None` | `"host"`, `"client"` or `"observer"`; `None` picks `"host"` when tools, templates, hooks or other definitions were added to the client, else `"observer"`. |
+| `takeover` | `bool` | `False` | Replace another active host connection instead of failing the handshake. |
+| `auto_reconnect` | `bool` | `True` | Reconnect and resubscribe after a lost socket while subscribers or callbacks are registered. |
+| `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
+| `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before checking whether its turn is still running or queued. |
+| `ordered_requests` | `bool` | `False` | Handle daemon requests one at a time, in order. |
+
+**Returns:** A client that is not connected yet.
+
+**Raises:**
+
+- `RuntimeError`: At connect time, when no socket path was given and no default socket path can be found.
+
+### BorrilClient.daemon_stats()
+
+```python
+async def BorrilClient.daemon_stats() -> dict[str, Any]
+```
+
+Returns runtime statistics of the connected daemon.
+
+**Returns:** The daemon's reply, with `status` (`"ok"` or `"draining"`), `profile`, `version`, `protocol_version`, `daemon_boot_id`, `pid`, `uptime_ms`, `connected_peers`, `callback_peer_id`, `resident_instances`, `active_turns`, `active_subagents`, `pending_host_callbacks`, `reaped_orphans`, `active_hooks` and `registered_counts`.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.dispatch()
+
+```python
+async def BorrilClient.dispatch(
+    instance_id: str,
+    port: str,
+    payload: Any,
+    *,
+    attachments: Optional[list[ContentPart]] = None,
+    host_truth: Optional[dict[str, Any]] = None,
+    idempotency_key: Optional[str] = None,
+    subscribe_deltas: bool = True,
+    stream_id: Optional[str] = None,
+) -> str
+```
+
+Queues a message for a session's input port and returns its turn id.
+
+The turn runs asynchronously. Follow its events with a subscription, `dispatch_stream` or `wait_turn`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `port` | `str` | required | The template's input port. |
+| `payload` | `Any` | required | The message or structured input payload. |
+| `attachments` | `Optional[list[ContentPart]]` | `None` | Images, PDFs or text files sent with the message. |
+| `host_truth` | `Optional[dict[str, Any]]` | `None` | Host-provided facts the model should treat as true. |
+| `idempotency_key` | `Optional[str]` | `None` | Deduplicates retries of the same message. |
+| `subscribe_deltas` | `bool` | `True` | Also forward text and reasoning deltas. |
+| `stream_id` | `Optional[str]` | `None` | Send the turn's events to this stream id, or `None` to deliver them to all of this client's subscribers for the instance. |
+
+**Returns:** The new turn's id.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the dispatch, for example an invalid instance id, a conflicting idempotency key or a session being deleted.
+- `BorrilDailyLimitError`: The user reached their daily spend cap.
+
+### BorrilClient.dispatch_line()
+
+```python
+async def BorrilClient.dispatch_line(
+    instance_id: str,
+    port: str,
+    text: str,
+    *,
+    idempotency_key: Optional[str] = None,
+    subscribe_deltas: bool = True,
+    stream_id: Optional[str] = None,
+) -> dict[str, Any]
+```
+
+Sends a line a user typed, running it as a command if it is one.
+
+Only lines sent this way are read as commands. Text that reaches the session any other way, such as a plain dispatch, a scheduled wake or a tool result, is never a command, even when it starts with `/`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `port` | `str` | required | The template's input port. |
+| `text` | `str` | required | The line as the user typed it. |
+| `idempotency_key` | `Optional[str]` | `None` | Deduplicates retries of the same line. |
+| `subscribe_deltas` | `bool` | `True` | Also stream text and reasoning deltas. |
+| `stream_id` | `Optional[str]` | `None` | Stream that receives the turn's events. |
+
+**Returns:** `{"turn_id": ...}` when the line started a turn, or `{"turn_id": None, "command": CommandResult}` when it ran a session, handler or UI command.
+
+**Raises:**
+
+- `BorrilRpcError`: The line names an unknown command, chains a command that must stand alone, or its arguments are invalid.
+
+### BorrilClient.dispatch_stream()
+
+```python
+async def BorrilClient.dispatch_stream(
+    instance_id: str,
+    port: str,
+    payload: Any,
+    *,
+    attachments: Optional[list[ContentPart]] = None,
+    host_truth: Optional[dict[str, Any]] = None,
+    idempotency_key: Optional[str] = None,
+    subscribe_deltas: bool = True,
+    idle_timeout: Optional[float] = None,
+) -> AsyncIterator[BorrilEvent]
+```
+
+Dispatches a message and yields the events of its turn.
+
+Registers a temporary subscription, dispatches with `subscribe_deltas` and yields `BorrilEvent`s for the new turn until a terminal event (`is_terminal`). The subscription is removed when the stream ends or closes.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `port` | `str` | required | The template's input port. |
+| `payload` | `Any` | required | The message or structured input payload. |
+| `attachments` | `Optional[list[ContentPart]]` | `None` | Images, PDFs or text files sent with the message. |
+| `host_truth` | `Optional[dict[str, Any]]` | `None` | Host-provided facts the model should treat as true. |
+| `idempotency_key` | `Optional[str]` | `None` | Deduplicates retries of the same message. |
+| `subscribe_deltas` | `bool` | `True` | Also yield text and reasoning deltas. |
+| `idle_timeout` | `Optional[float]` | `None` | Seconds without an event before checking whether the turn still runs or is queued; defaults to the client's `stream_idle_timeout`. |
+
+**Yields:** Each `BorrilEvent` of the turn, including its terminal event.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the dispatch.
+- `BorrilDailyLimitError`: The user reached their daily spend cap.
+- `TimeoutError`: The stream was idle and the turn is no longer running or queued.
+- `ConnectionError`: The connection closed before the turn completed.
+
+### BorrilClient.edit()
+
+```python
+async def BorrilClient.edit(
+    instance_id: str,
+    turn_id: str,
+    port: str,
+    payload: Any,
+    *,
+    attachments: Optional[list[ContentPart]] = None,
+    host_truth: Optional[dict[str, Any]] = None,
+    subscribe_deltas: bool = True,
+    stream_id: Optional[str] = None,
+) -> dict[str, Any]
+```
+
+Replaces the user message of an earlier turn and starts the new turn.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `turn_id` | `str` | required | The turn whose user message is replaced. |
+| `port` | `str` | required | Port of the new message. |
+| `payload` | `Any` | required | The new message. |
+| `attachments` | `Optional[list[ContentPart]]` | `None` | Files or images sent with the message. |
+| `host_truth` | `Optional[dict[str, Any]]` | `None` | The host's current state for the model. |
+| `subscribe_deltas` | `bool` | `True` | Also forward text and reasoning deltas. |
+| `stream_id` | `Optional[str]` | `None` | Forward the new turn's events to this stream. |
+
+**Returns:** `turn_id` of the new turn and `undone`, the report `undo` returns.
+
+**Raises:**
+
+- `BorrilRpcError`: The turn cannot be edited now.
+
+### BorrilClient.events_since()
+
+```python
+async def BorrilClient.events_since(
+    instance_id: str,
+    after_seq: int = 0,
+    limit: int = 100,
+) -> dict[str, Any]
+```
+
+Returns a session's durable events after a sequence number.
+
+Durable events include turn endings, suspensions, undo/redo and failed proactive checks.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `after_seq` | `int` | `0` | Return events with a sequence number greater than this. |
+| `limit` | `int` | `100` | Most events to return. |
+
+**Returns:** `{"events": [...], "latest_seq": int}`. Each record has `instance_id`, `event_seq`, `turn_id`, `event` and `created_at_ms`; failed proactive checks are marked `"proactive": True`.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.fork()
+
+```python
+async def BorrilClient.fork(
+    source_instance_id: str,
+    target_instance_id: str,
+) -> dict[str, Any]
+```
+
+Copies a session's stored state and history into a new session.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `source_instance_id` | `str` | required | Instance to copy from, as `template_id:key`. |
+| `target_instance_id` | `str` | required | New instance, as `template_id:key`; it must not exist yet. |
+
+**Returns:** The daemon's reply, `{"ok": True}`.
+
+**Raises:**
+
+- `BorrilRpcError`: The source is missing, has an actively running turn or is being deleted, the target already exists, or an instance id is invalid.
+
+### BorrilClient.gate()
+
+```python
+BorrilClient.gate(
+    template_id: str,
+    port_id: str,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]
+```
+
+Registers a verifier gate handler for a template port.
+
+Use it as a decorator on a function that takes a `GateContext` and the draft output. The template's port must set `has_verifier_gate=True`. A handler may be sync or async and returns a `GateResult`, a verdict dict with `"verdict"`, or any other value to accept the draft with that value as `normalized_output`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template the port belongs to. |
+| `port_id` | `str` | required | Port whose drafts the gate checks. |
+
+**Returns:** A decorator that registers the handler and returns it unchanged.
+
+### BorrilClient.get_artifact()
+
+```python
+async def BorrilClient.get_artifact(
+    artifact_id: str,
+    *,
+    byte_offset: int = 0,
+    max_bytes: int = 1048576,
+) -> dict[str, Any]
+```
+
+Returns one stored artifact, or a byte range of its content.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `artifact_id` | `str` | required | Id of the artifact. |
+| `byte_offset` | `int` | `0` | Byte offset in the content to start at. |
+| `max_bytes` | `int` | `1048576` | Most content bytes to return. |
+
+**Returns:** `{"found": False, "artifact": None}` when there is no such artifact, else `{"found": True, "artifact": {...}}` with the artifact's metadata and `content`, `byte_offset`, `truncated` and `next_offset`.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.hook()
+
+```python
+BorrilClient.hook(
+    hook_name: str,
+    *,
+    timeout_ms: Optional[int] = None,
+    on_error: Optional[str] = None,
+) -> Callable[[Callable[..., Any]], Callable[..., Any]]
+```
+
+Registers a hook handler that the daemon runs during turns.
+
+Use it as a decorator on a function taking one hook input dictionary. The handler may be sync or async. Valid hooks are `before_provider_request`, `before_tool`, `after_tool`, `on_yield`, `before_compact` and `after_compact`. `before_tool` returns an action such as `{"action": "allow"}`, `{"action": "edit_args", "args": ...}`, `{"action": "deny", "reason": ...}` or `{"action": "suspend", ...}`; `before_provider_request` returns request overrides such as `extra_body`, `extra_headers`, `reasoning_effort` and `max_output_tokens`, or `None`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `hook_name` | `str` | required | Name of the hook; one of the six supported hooks. |
+| `timeout_ms` | `Optional[int]` | `None` | Milliseconds the daemon waits for this hook before treating it as failed; `None` keeps the default timeout. |
+| `on_error` | `Optional[str]` | `None` | What the daemon does when the handler fails or times out: `"deny"` or `"allow"`. `"deny"` is the default for `before_tool` and `"allow"` for the other hooks. |
+
+**Returns:** A decorator that registers the handler and returns it unchanged.
+
+**Raises:**
+
+- `ValueError`: `hook_name` is unknown, or `on_error` is not `"deny"` or `"allow"`.
+
+### BorrilClient.inspect()
+
+```python
+async def BorrilClient.inspect(instance_id: str) -> dict[str, Any]
+```
+
+Reads a session's state without loading it into memory.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+
+**Returns:** `{"found": bool, "instance": {...}, "active_subagents": int}`. `instance` is `None` when nothing is stored; otherwise it holds the session's lifecycle, residency, active turn, suspended interaction, usage, context, model and other state fields.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request, for example an invalid instance id.
+
+### BorrilClient.instance_compact()
+
+```python
+async def BorrilClient.instance_compact(
+    template_id: str,
+    key: str,
+    *,
+    instructions: Optional[str] = None,
+) -> dict[str, Any]
+```
+
+Replaces a session's older history with a summary now.
+
+Waits for a running turn to end first. If a summary is already being written, waits for that one instead of starting a second.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `instructions` | `Optional[str]` | `None` | Added to the summary prompt, for example what to keep. |
+
+**Returns:** The report: `status` (`"compacted"`, `"nothing_to_compact"` or `"failed"`), `joined` (`True` when it waited for a summary already running, whose instructions were used instead), `checkpoint_seq`, and `detail` when it failed.
+
+**Raises:**
+
+- `BorrilRpcError`: The session is suspended on an interaction.
+
+### BorrilClient.instance_delete()
+
+```python
+async def BorrilClient.instance_delete(template_id: str, key: str) -> dict[str, Any]
+```
+
+Deletes everything stored for a session and its subagents.
+
+Stops the session and its subagents, then removes their history, queued messages, approvals, schedules, vault memories, artifacts, traces and plugin data such as sandbox workspaces. A later message starts a new, empty conversation. Deleting a session with nothing stored succeeds.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+
+**Returns:** What was removed: `instance_id`, `existed`, the counts `history_entries`, `messages`, `events`, `vault_entries`, `artifacts`, `traces` and `schedules`, and `subagents`, the IDs of the subagent instances removed with it.
+
+**Raises:**
+
+- `BorrilRpcError`: The session did not stop in time, a plugin could not remove its data, or the store failed. Retrying is safe.
+
+### BorrilClient.instance_delete_key()
+
+```python
+async def BorrilClient.instance_delete_key(key: str) -> list[dict[str, Any]]
+```
+
+Deletes everything stored under a key in every agent of the daemon.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `key` | `str` | required | Session key, such as a user id. |
+
+**Returns:** One deletion report, as returned by `instance_delete`, for each session that had data stored.
+
+**Raises:**
+
+- `BorrilRpcError`: A deletion failed. Sessions before it are already deleted; retrying finishes the rest.
+
+### BorrilClient.instance_export()
+
+```python
+async def BorrilClient.instance_export(
+    template_id: str,
+    key: str,
+) -> Optional[dict[str, Any]]
+```
+
+Returns everything stored for a session and its subagents.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+
+**Returns:** The export, or `None` when nothing is stored. It holds `state`, `history`, `messages`, `events`, `vault`, `schedules`, `artifacts` and `traces`, and `subagents`, each with its `record` and its own `export`. Files a plugin keeps, such as a sandbox workspace, are not included.
+
+### BorrilClient.instance_history()
+
+```python
+async def BorrilClient.instance_history(
+    instance_id: str,
+    *,
+    after_seq: int = 0,
+    limit: int = 100,
+) -> dict[str, Any]
+```
+
+Returns a session's stored history entries after a position.
+
+Clients and observers receive user messages and steers with credentials masked.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `after_seq` | `int` | `0` | Return entries after this history position. |
+| `limit` | `int` | `100` | Most entries to return. |
+
+**Returns:** `{"entries": [...], "latest_seq": int}`.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request, for example an invalid instance id.
+
+### BorrilClient.list_artifacts()
+
+```python
+async def BorrilClient.list_artifacts(
+    instance_id: str,
+    *,
+    turn_id: Optional[str] = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]
+```
+
+Lists the artifacts stored for a session.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `turn_id` | `Optional[str]` | `None` | Only artifacts of this turn. |
+| `limit` | `int` | `100` | Most artifacts to return. |
+
+**Returns:** Each artifact's summary dictionary with its ids, content type, byte length, sha256 and creation time.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.list_instances()
+
+```python
+async def BorrilClient.list_instances(
+    *,
+    template_id: Optional[str] = None,
+    lifecycle: Optional[str] = None,
+    resident_only: bool = False,
+    limit: int = 100,
+    offset: int = 0,
+) -> list[dict[str, Any]]
+```
+
+Lists stored sessions, most recently active first.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `Optional[str]` | `None` | Only sessions of this template. |
+| `lifecycle` | `Optional[str]` | `None` | Only sessions in this lifecycle, such as `"active"` or `"hibernated"`. |
+| `resident_only` | `bool` | `False` | Only sessions currently loaded in memory. |
+| `limit` | `int` | `100` | Most sessions to return. |
+| `offset` | `int` | `0` | Number of sessions to skip. |
+
+**Returns:** Each session's inspection dictionary, as `inspect` reports under `instance`.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.load_wasm_plugin()
+
+```python
+async def BorrilClient.load_wasm_plugin(
+    plugin: WasmPlugin | str | os.PathLike[str],
+) -> WasmPlugin
+```
+
+Loads a WebAssembly plugin into the connected daemon.
+
+The daemon compares the module's content and limits with the loaded version of the plugin its manifest names. The same content and limits, from any path, change nothing. Anything else becomes a new version of the plugin, which templates registered afterwards use, such as agents started after this call; agents already started keep the version they were registered with. The plugin is loaded again after a reconnect.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `plugin` | `WasmPlugin \| str \| os.PathLike[str]` | required | A `WasmPlugin` or the path to a `.wasm` file. |
+
+**Returns:** The plugin, with `name` set from its manifest. Templates enable it by that name.
+
+**Raises:**
+
+- `BorrilRpcError`: The file cannot be read, is not a valid plugin, a built-in or host plugin already has its name, or a limit is out of bounds.
+
+### BorrilClient.local()
+
+```python
+@classmethod
+BorrilClient.local(
+    db: str | Path = ':memory:',
+    *,
+    socket: Optional[str | Path] = None,
+    borrild_bin: Optional[str | Path] = None,
+    otel_file: Optional[str | Path] = None,
+    host_id: str = 'borril-py',
+    rpc_timeout: float = 30.0,
+    stream_idle_timeout: Optional[float] = 120.0,
+    ordered_requests: bool = False,
+    sandbox: Optional[Sandbox] = None,
+    daemon_args: Sequence[str] = (),
+    profile: Optional[Profile | str] = None,
+) -> BorrilClient
+```
+
+Creates a client that starts its own `borrild` when it connects.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `db` | `str \| Path` | `':memory:'` | SQLite path for the daemon, or `:memory:`. |
+| `socket` | `Optional[str \| Path]` | `None` | Serve on this Unix socket instead of over stdio. |
+| `borrild_bin` | `Optional[str \| Path]` | `None` | Path to the `borrild` binary. Found on `PATH`, through `BORRILD_BIN` or in a Borril checkout by default. |
+| `otel_file` | `Optional[str \| Path]` | `None` | File the daemon appends OpenTelemetry spans to. |
+| `host_id` | `str` | `'borril-py'` | Name the client gives the daemon. |
+| `rpc_timeout` | `float` | `30.0` | Seconds to wait for a daemon reply. |
+| `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may go without events. |
+| `ordered_requests` | `bool` | `False` | Handle daemon requests one at a time, in order. |
+| `sandbox` | `Optional[Sandbox]` | `None` | Limits, quota, expiry and network for the daemon's built-in sandbox. `None` keeps the daemon's defaults, with no network. |
+| `daemon_args` | `Sequence[str]` | `()` | Extra `borrild` command-line flags, added after the others. |
+| `profile` | `Optional[Profile \| str]` | `None` | The daemon's profile, `Profile.DEVELOPMENT` or `Profile.PRODUCTION`. `None` leaves it to `BORRIL_PROFILE`, then the config file `BORRIL_CONFIG` names, then development. |
+
+**Returns:** A client that is not connected yet.
+
+**Raises:**
+
+- `TypeError`: `sandbox` is not a `Sandbox`, or `daemon_args` is not a sequence of strings.
+- `ValueError`: `profile` names no profile.
+- `FileNotFoundError`: No `borrild` binary was found.
+
+### BorrilClient.metrics_summary()
+
+```python
+async def BorrilClient.metrics_summary(
+    *,
+    instance_id: Optional[str] = None,
+    template_id: Optional[str] = None,
+    root_turn_id: Optional[str] = None,
+    since_ms: Optional[int] = None,
+    until_ms: Optional[int] = None,
+    group_by: Optional[str] = None,
+) -> dict[str, Any]
+```
+
+Summarizes model usage and cost from stored traces.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `Optional[str]` | `None` | Only usage of this instance. |
+| `template_id` | `Optional[str]` | `None` | Only usage of sessions of this template. |
+| `root_turn_id` | `Optional[str]` | `None` | Only usage of this root turn, subagents included. |
+| `since_ms` | `Optional[int]` | `None` | Only usage created at or after this epoch time in milliseconds. |
+| `until_ms` | `Optional[int]` | `None` | Only usage created at or before this epoch time in milliseconds. |
+| `group_by` | `Optional[str]` | `None` | Group breakdown dimension: `"model"`, `"provider"` or `"instance"`. |
+
+**Returns:** Totals with `total_calls`, token counts, `cache_hit_rate`, `avg_latency_ms`, `cost_microdollars` and `total_cost_usd`, and `groups` with the same metrics per key when `group_by` is set.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.model_status()
+
+```python
+async def BorrilClient.model_status(template_id: str, key: str) -> dict[str, Any]
+```
+
+Returns the model a session runs on and the models it may switch to.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+
+**Returns:** `current` and `definition` as `{"provider", "model", "reasoning_effort"}`, `overridden`, and `allowed`, the models the agent allows with their reasoning efforts and whether they are priced.
+
+**Raises:**
+
+- `BorrilRpcError`: The template is unknown.
+
+### BorrilClient.on_proactive()
+
+```python
+BorrilClient.on_proactive(template_id: str, callback: ProactiveCallback) -> None
+```
+
+Calls `callback` for each proactive event of a template's sessions.
+
+The daemon keeps the end and suspension of proactive turns and failed checks until a host that registered the template is connected, so events from while the host was away, or from recovery after a restart, arrive once it registers the template. Events that arrive before the template's first callback is registered are passed to that callback. After a reconnect the client asks for the events it missed, and each event reaches the callbacks once. If the daemon came back with another store, such as a new in-memory one or one restored from a backup, the client starts over with that store's events. A failed check that the daemon could not store arrives without a `cursor`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template whose proactive turns to receive. |
+| `callback` | `ProactiveCallback` | required | Function or coroutine function taking a `ProactiveEvent`. It runs as its own task on the client's event loop, so a slow callback does not hold up other messages. |
+
+### BorrilClient.on_reply()
+
+```python
+BorrilClient.on_reply(template_id: str, callback: ReplyCallback) -> None
+```
+
+Calls `callback` with the reply of each turn of a template's sessions that the host did not start: turns started by schedules and by proactive checks.
+
+Replies are delivered from the daemon's store like proactive events: those that arrive before the template's first callback is registered are passed to that callback, and after a reconnect each reply reaches the callbacks once.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template whose replies to receive. |
+| `callback` | `ReplyCallback` | required | Function or coroutine function taking a `Reply`. It runs as its own task on the client's event loop. |
+
+### BorrilClient.permission_mode()
+
+```python
+async def BorrilClient.permission_mode(template_id: str, key: str) -> PermissionMode
+```
+
+Returns the permission mode a session's next call is decided in.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+
+**Returns:** The session's own mode if the host set one, else its template's.
+
+### BorrilClient.permission_rules()
+
+```python
+async def BorrilClient.permission_rules(template_id: str, key: str) -> list[ScopedRule]
+```
+
+Returns the permission rules in effect for a session, in the order they are tried.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+
+**Returns:** The conversation's rules, then the developer's.
+
+### BorrilClient.prewarm()
+
+```python
+async def BorrilClient.prewarm(instance_id: str) -> dict[str, Any]
+```
+
+Loads a session into memory ahead of its first message.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+
+**Returns:** The daemon's reply, with `status` set to `"ready"`.
+
+**Raises:**
+
+- `BorrilRpcError`: The instance id is invalid or the session could not be loaded.
+
+### BorrilClient.proactive_check()
+
+```python
+async def BorrilClient.proactive_check(
+    template_id: str,
+    key: str,
+    *,
+    context: Optional[str] = None,
+    force: bool = False,
+) -> dict[str, Any]
+```
+
+Runs a proactive check for a session now, outside its schedule.
+
+The check follows the same rules as a scheduled one: active hours, the daily cap, and no check while a turn runs or the session waits for an approval.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `context` | `Optional[str]` | `None` | An event the host just observed, at most 4000 characters. The model sees it next to the standing instructions, and a turn the check starts gets it too. |
+| `force` | `bool` | `False` | Ignore active hours and the daily cap. A busy or suspended session is still skipped. |
+
+**Returns:** The daemon's reply. `outcome` is `"acted"` (with `turn_id` and `message`), `"declined"` (with `well_formed`), `"skipped"` (with `reason`: `"outside_active_hours"`, `"daily_limit"`, `"busy"`, `"suspended"` or `"disabled"`) or `"failed"` (with `error`).
+
+**Raises:**
+
+- `BorrilRpcError`: If the template is not registered or `context` is too long.
+
+### BorrilClient.query_traces()
+
+```python
+async def BorrilClient.query_traces(
+    *,
+    instance_id: Optional[str] = None,
+    root_turn_id: Optional[str] = None,
+    turn_id: Optional[str] = None,
+    event_type: Optional[str] = None,
+    since_ms: Optional[int] = None,
+    until_ms: Optional[int] = None,
+    after_id: Optional[int] = None,
+    limit: int = 100,
+) -> dict[str, Any]
+```
+
+Queries stored model-call traces.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `Optional[str]` | `None` | Only traces of this instance. |
+| `root_turn_id` | `Optional[str]` | `None` | Only traces of this root turn, subagents included. |
+| `turn_id` | `Optional[str]` | `None` | Only traces of this turn. |
+| `event_type` | `Optional[str]` | `None` | Only traces of this event type. |
+| `since_ms` | `Optional[int]` | `None` | Only traces created at or after this epoch time in milliseconds. |
+| `until_ms` | `Optional[int]` | `None` | Only traces created at or before this epoch time in milliseconds. |
+| `after_id` | `Optional[int]` | `None` | Only traces with an id greater than this, for paging. |
+| `limit` | `int` | `100` | Most traces to return. |
+
+**Returns:** `{"traces": [...], "next_after_id": int | None}` where each trace has its id, instance and turn ids, step index, event type, provider, model, token counts, cost, latency, payload and creation time.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.redo()
+
+```python
+async def BorrilClient.redo(instance_id: str) -> dict[str, Any]
+```
+
+Brings back the turns the last undo took back.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+
+**Returns:** The report described in `Session.undo`.
+
+**Raises:**
+
+- `BorrilRpcError`: There is nothing to redo, or the instance is busy.
+
+### BorrilClient.register_hooks()
+
+```python
+async def BorrilClient.register_hooks(
+    hooks: Optional[list[str]] = None,
+    *,
+    timeout_ms: Optional[int] = None,
+    hook_timeouts_ms: Optional[dict[str, int]] = None,
+    on_error: Optional[dict[str, str]] = None,
+) -> dict[str, Any]
+```
+
+Registers this client's hook handlers on the connected daemon.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `hooks` | `Optional[list[str]]` | `None` | Hook names to enable; `None` enables every hook registered with `@hook`. |
+| `timeout_ms` | `Optional[int]` | `None` | Default milliseconds the daemon waits for each hook handler; `None` uses the client's default of 15000. |
+| `hook_timeouts_ms` | `Optional[dict[str, int]]` | `None` | Per-hook timeout overrides in milliseconds, merged with timeouts set in `@hook`. |
+| `on_error` | `Optional[dict[str, str]]` | `None` | Per-hook failure policy, `"deny"` or `"allow"`, merged with policies set in `@hook`. |
+
+**Returns:** The daemon's reply, with `ok`, the sorted `hooks` list and the default `timeout_ms`.
+
+**Raises:**
+
+- `ValueError`: A hook name is not one of the supported hooks.
+- `BorrilRpcError`: The daemon rejected the registration, for example an invalid policy or a connection that cannot register hooks.
+
+### BorrilClient.register_mcp_server()
+
+```python
+async def BorrilClient.register_mcp_server(server: McpServer) -> dict[str, Any]
+```
+
+Connects the daemon to an MCP server and offers its tools to agents.
+
+The server becomes a plugin named `mcp-NAME`, which templates enable like any other plugin. It is registered again after a reconnect; the same settings keep the daemon's running connection.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `server` | `McpServer` | required | The server to connect. |
+
+**Returns:** The daemon's reply: `changed` is false when the same settings were already registered, and `tools` lists the qualified tool names when it connected.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon could not reach the server, the server does not offer a listed tool, or a setting is invalid.
+
+### BorrilClient.register_plugin()
+
+```python
+async def BorrilClient.register_plugin(plugin: Plugin) -> dict[str, Any]
+```
+
+Registers a plugin, with its tools and skills, on the connected daemon.
+
+A plugin is sent once per connection: registering the same plugin again, for example from a second agent sharing this client, does nothing. A plugin that changed since this client last sent it, such as one loaded again from an edited directory, becomes a new version: templates registered afterwards enable it, and templates and sessions loaded before keep the version they have.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `plugin` | `Plugin` | required | The plugin. Templates enable it by `plugin.name`. |
+
+**Returns:** The daemon's reply.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected a tool, a skill or the plugin, for example because a plugin built into the daemon or loaded from WebAssembly has that name.
+
+### BorrilClient.register_pricing()
+
+```python
+async def BorrilClient.register_pricing(
+    model_pattern: str,
+    pricing: ModelPricing,
+) -> dict[str, Any]
+```
+
+Registers model prices on the connected daemon and keeps them for reconnects.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `model_pattern` | `str` | required | A model name, `provider:model` or prefix pattern; matching ignores case and a trailing `*`. |
+| `pricing` | `ModelPricing` | required | Prices per million tokens. |
+
+**Returns:** The daemon's reply, with `ok` and `model_pattern`.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.register_provider()
+
+```python
+async def BorrilClient.register_provider(spec: ProviderSpec) -> dict[str, Any]
+```
+
+Registers a provider with the connected daemon and keeps it for reconnects.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `spec` | `ProviderSpec` | required | The provider to register. |
+
+**Returns:** The daemon's reply, with `ok`, `id` and `kind`.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the provider, for example an unknown kind, a missing API key, a disallowed environment variable or invalid scripted replies.
+
+### BorrilClient.register_skill()
+
+```python
+async def BorrilClient.register_skill(skill: Skill) -> dict[str, Any]
+```
+
+Registers a skill with the connected daemon.
+
+Registering the same skill again does nothing. A changed skill under the same name becomes a new version: templates registered afterwards use it, and templates registered before keep the version they were registered with. Sessions already loaded keep theirs until they hibernate.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `skill` | `Skill` | required | The skill. Templates refer to it by `skill.name`. |
+
+**Returns:** The daemon's reply, with the skill's `id`, the `sha256` of its instructions, the `digest` of the whole version and whether it `changed` the current version.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the skill, for example because a resource path is invalid.
+
+### BorrilClient.register_template()
+
+```python
+async def BorrilClient.register_template(template: Template) -> dict[str, Any]
+```
+
+Registers an agent template on the connected daemon.
+
+Replaces any template with the same id. A template is an immutable snapshot: new sessions use the new registration, while loaded sessions keep the snapshot they started with until they hibernate. Allowed tools given as `ToolGroup`, `Tool`, callable or name are resolved to tool names.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template` | `Template` | required | The template to register. |
+
+**Returns:** The daemon's reply, with `ok` and the template's `id`.
+
+**Raises:**
+
+- `ValueError`: A port has `has_verifier_gate=True` without a matching `@gate` handler.
+- `TypeError`: An `allowed_tools` entry is unsupported.
+- `BorrilRpcError`: The daemon rejected the template, for example because it names an unregistered tool, skill or mount, or this connection cannot register templates.
+
+### BorrilClient.register_tool()
+
+```python
+async def BorrilClient.register_tool(
+    tool_or_fn: Tool | Callable[..., Any],
+) -> dict[str, Any]
+```
+
+Registers a host tool on the connected daemon.
+
+Adds the tool to the client as `add_tool` does, then sends its definition so the daemon can invoke it on this connection.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `tool_or_fn` | `Tool \| Callable[..., Any]` | required | A `Tool` or a function to wrap. |
+
+**Returns:** The daemon's reply, with `ok` and the tool's `name`.
+
+**Raises:**
+
+- `ValueError`: A tool option is invalid.
+- `BorrilRpcError`: The daemon rejected the tool or this connection cannot register tools.
+
+### BorrilClient.registry_list()
+
+```python
+async def BorrilClient.registry_list(
+    *,
+    include: Optional[list[str]] = None,
+) -> dict[str, Any]
+```
+
+Lists what the connected daemon has registered.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `include` | `Optional[list[str]]` | `None` | Section names to include, or `None` for all standard sections. Sections are `providers`, `skills`, `tools`, `mounts`, `templates`, `plugins`, `pricing` and `hooks`; `catalog` adds the model catalog providers. |
+
+**Returns:** A dictionary keyed by section name with lists of entries.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.remove_permission_rule()
+
+```python
+async def BorrilClient.remove_permission_rule(
+    template_id: str,
+    key: str,
+    rule: str,
+    *,
+    scope: RuleScope = RuleScope.CONVERSATION,
+) -> bool
+```
+
+Removes a permission rule.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `rule` | `str` | required | The rule, as added. |
+| `scope` | `RuleScope` | `RuleScope.CONVERSATION` | Where it was added. |
+
+**Returns:** Whether the rule was there.
+
+**Raises:**
+
+- `BorrilRpcError`: The rule or the scope doesn't parse.
+
+### BorrilClient.reset_model()
+
+```python
+async def BorrilClient.reset_model(
+    template_id: str,
+    key: str,
+    *,
+    confirm: Optional[Confirmation] = None,
+) -> dict[str, Any]
+```
+
+Puts a session back on its agent's model and effort, from its next turn.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `confirm` | `Optional[Confirmation]` | `None` | The person's answer to the confirmation an earlier attempt raised. |
+
+**Returns:** The switch, as `switch_model` returns it.
+
+**Raises:**
+
+- `BorrilConfirmationRequired`: The switch waits for a person to confirm it, as with `switch_model`.
+- `BorrilRpcError`: The session is waiting on an approval.
+
+### BorrilClient.restore_files()
+
+```python
+async def BorrilClient.restore_files(
+    instance_id: str,
+    *,
+    to: Optional[dict[str, str]] = None,
+    dry_run: bool = False,
+    force: Optional[list[str]] = None,
+) -> dict[str, Any]
+```
+
+Puts an instance's project files back to a checkpoint.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `to` | `Optional[dict[str, str]]` | `None` | `{"turn_id": ..., "side": "before" \| "after"}`, or `None` to follow the conversation's head. |
+| `dry_run` | `bool` | `False` | Only report what would change. |
+| `force` | `Optional[list[str]]` | `None` | Paths to restore even though they changed outside the agent. |
+
+**Returns:** The plan described in `Session.restore_files`.
+
+**Raises:**
+
+- `BorrilRpcError`: See `Session.restore_files`.
+
+### BorrilClient.resume()
+
+```python
+async def BorrilClient.resume(
+    instance_id: str,
+    interaction_id: str,
+    decision: ResumeDecision,
+    *,
+    subscribe_deltas: bool = True,
+    stream_id: Optional[str] = None,
+) -> dict[str, Any]
+```
+
+Answers a suspended interaction and lets the turn continue.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `interaction_id` | `str` | required | The interaction the session is suspended on. |
+| `decision` | `ResumeDecision` | required | What to do, built with `ResumeDecision.approve()`, `.reject()`, `.edit()`, `.answer()` or `.approve_plan()`. |
+| `subscribe_deltas` | `bool` | `True` | Also forward text and reasoning deltas. |
+| `stream_id` | `Optional[str]` | `None` | Send the resumed turn's events to this stream id, or `None` to deliver them to all of this client's subscribers for the instance. |
+
+**Returns:** The daemon's reply, with `ok` and the resumed turn's `turn_id`.
+
+**Raises:**
+
+- `BorrilRpcError`: The interaction is unknown or the decision does not fit it.
+
+### BorrilClient.resume_stream()
+
+```python
+async def BorrilClient.resume_stream(
+    instance_id: str,
+    interaction_id: str,
+    decision: ResumeDecision,
+    *,
+    subscribe_deltas: bool = True,
+    idle_timeout: Optional[float] = None,
+) -> AsyncIterator[BorrilEvent]
+```
+
+Resumes a suspended turn and yields the events of its resumed turn.
+
+Registers a temporary subscription, calls `resume` and yields the resumed turn's `BorrilEvent`s until a terminal event. The subscription is removed when the stream ends or closes.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `interaction_id` | `str` | required | The interaction the session is suspended on. |
+| `decision` | `ResumeDecision` | required | What to do, built with `ResumeDecision.approve()`, `.reject()`, `.edit()`, `.answer()` or `.approve_plan()`. |
+| `subscribe_deltas` | `bool` | `True` | Also yield text and reasoning deltas. |
+| `idle_timeout` | `Optional[float]` | `None` | Seconds without an event before checking whether the turn still runs or is queued; defaults to the client's `stream_idle_timeout`. |
+
+**Yields:** Each `BorrilEvent` of the resumed turn, including its terminal event.
+
+**Raises:**
+
+- `BorrilRpcError`: The interaction is unknown or the decision does not fit it.
+- `TimeoutError`: The stream was idle and the turn is no longer running or queued.
+- `ConnectionError`: The connection closed before the turn completed.
+
+### BorrilClient.sandbox_workspace()
+
+```python
+async def BorrilClient.sandbox_workspace(template_id: str, key: str) -> Path
+```
+
+Returns a session's sandbox workspace directory, creating it if needed.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+
+**Returns:** The directory on the daemon's machine that the sandbox mounts at `/workspace` for this session.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon has no built-in sandbox, the template is not registered, or it uses neither `sandbox` nor `sandbox-net`.
+
+### BorrilClient.schedule_cancel()
+
+```python
+async def BorrilClient.schedule_cancel(
+    template_id: str,
+    key: str,
+    schedule_id: str,
+) -> bool
+```
+
+Cancels a session's schedule so it never fires again.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `schedule_id` | `str` | required | ID of the schedule to cancel. |
+
+**Returns:** True if an active schedule was cancelled, False if none matched.
+
+### BorrilClient.schedule_create()
+
+```python
+async def BorrilClient.schedule_create(
+    template_id: str,
+    key: str,
+    message: Any,
+    *,
+    at: Optional[datetime] = None,
+    delay: Optional[Interval] = None,
+    every: Optional[Interval] = None,
+    port_id: Optional[str] = None,
+) -> Schedule
+```
+
+Creates a durable schedule that sends `message` to a session later.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the target session. |
+| `key` | `str` | required | Key of the target session. |
+| `message` | `Any` | required | Text, or a JSON payload as passed to `dispatch`. |
+| `at` | `Optional[datetime]` | `None` | Time of the first firing. |
+| `delay` | `Optional[Interval]` | `None` | Delay until the first firing, as a timedelta or seconds. |
+| `every` | `Optional[Interval]` | `None` | Repeat interval, as a timedelta or seconds. Without `at` or `delay`, the first firing comes after one interval. |
+| `port_id` | `Optional[str]` | `None` | Port that receives the message. Defaults to the template's port. |
+
+**Returns:** The created schedule.
+
+**Raises:**
+
+- `ValueError`: If both `at` and `delay` are given, or none of the three.
+- `BorrilRpcError`: If the daemon rejects the schedule, for example because the template is not registered or the interval is under one second.
+
+### BorrilClient.schedule_list()
+
+```python
+async def BorrilClient.schedule_list(template_id: str, key: str) -> list[Schedule]
+```
+
+Lists a session's active schedules, soonest first.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+
+**Returns:** Active schedules, including wake-ups the agent set itself.
+
+### BorrilClient.set_permission_mode()
+
+```python
+async def BorrilClient.set_permission_mode(
+    template_id: str,
+    key: str,
+    mode: Optional[PermissionMode],
+) -> PermissionMode
+```
+
+Sets the permission mode one session runs in.
+
+Only the host sets a mode; nothing the model, a tool or another session sends can change it. Undo, redo and edit keep it. The session does not need to exist yet.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `mode` | `Optional[PermissionMode]` | required | The session's mode, or `None` to follow its template. |
+
+**Returns:** The mode the session's next call is decided in.
+
+**Raises:**
+
+- `BorrilRpcError`: The template is unknown or the session is being deleted.
+
+### BorrilClient.set_reasoning_effort()
+
+```python
+async def BorrilClient.set_reasoning_effort(
+    template_id: str,
+    key: str,
+    effort: ReasoningEffort,
+) -> dict[str, Any]
+```
+
+Changes the reasoning effort of a session's model, from its next turn.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `effort` | `ReasoningEffort` | required | An effort the model catalog lists for the model. |
+
+**Returns:** The switch, as `switch_model` returns it.
+
+**Raises:**
+
+- `BorrilRpcError`: The model does not support the effort, or a port of the agent sets its own effort.
+
+### BorrilClient.set_template_permission_mode()
+
+```python
+async def BorrilClient.set_template_permission_mode(
+    template_id: str,
+    mode: PermissionMode,
+    *,
+    judge_model: Optional[str] = None,
+) -> None
+```
+
+Sets the permission mode a template's sessions default to.
+
+Loaded sessions pick it up at their next model call. The daemon keeps it in memory: pass `permission_mode` to `upsert_template` to have it set again whenever the template is registered.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | The template. |
+| `mode` | `PermissionMode` | required | Mode for sessions that have none of their own. |
+| `judge_model` | `Optional[str]` | `None` | Model that judges calls in auto mode, as `provider/model`, or `None` to use the template's utility model. |
+
+**Raises:**
+
+- `BorrilRpcError`: `judge_model` is not `provider/model`.
+
+### BorrilClient.set_timezone()
+
+```python
+async def BorrilClient.set_timezone(
+    template_id: str,
+    key: str,
+    timezone: Optional[str],
+) -> Optional[str]
+```
+
+Sets the time zone that stamps a session's future messages.
+
+The zone overrides the template's `TimeSettings.timezone` for this session. Stamps already in the history keep their zone. The session does not need to exist yet.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `timezone` | `Optional[str]` | required | IANA time zone such as `Europe/Berlin`, matched without regard to case, or `None` to fall back to the template's zone. |
+
+**Returns:** The canonical zone name, or `None` when cleared.
+
+**Raises:**
+
+- `BorrilRpcError`: The zone or the template is unknown.
+
+### BorrilClient.steer()
+
+```python
+async def BorrilClient.steer(instance_id: str, content: str) -> dict[str, Any]
+```
+
+Adds a message to a running turn.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `content` | `str` | required | The message for the model. |
+
+**Returns:** The daemon's reply: `{"action": ..., "applied": bool}`. `applied` is `True` when the model will read the message in the current turn, and `False` when no turn could take it, such as when none is running or the turn is suspended.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.subagent_answer()
+
+```python
+async def BorrilClient.subagent_answer(
+    template_id: str,
+    key: str,
+    subagent_id: str,
+    interaction_id: str,
+    decision: ResumeDecision,
+    *,
+    timeout: Optional[float] = None,
+) -> SubagentResult
+```
+
+Answers the approval a waiting subagent of a session asks for and waits for its run.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `subagent_id` | `str` | required | ID of the subagent. |
+| `interaction_id` | `str` | required | ID of the approval it waits for. |
+| `decision` | `ResumeDecision` | required | Whether to approve, edit or reject the call. |
+| `timeout` | `Optional[float]` | `None` | Seconds to wait for the run, or `None` to wait until it ends. With `ordered_requests`, the connection answers nothing else until the run ends. |
+
+**Returns:** How the run ended.
+
+**Raises:**
+
+- `BorrilRpcError`: The session has no such subagent, it isn't waiting for `interaction_id`, or a turn of the session still waits on it.
+
+### BorrilClient.subagent_discard()
+
+```python
+async def BorrilClient.subagent_discard(
+    template_id: str,
+    key: str,
+    subagent_id: str,
+) -> bool
+```
+
+Deletes a subagent of a session, its own subagents and all of their work.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `subagent_id` | `str` | required | ID of the subagent. |
+
+**Returns:** True if the subagent was deleted, False if the session has no such subagent.
+
+### BorrilClient.subagent_list()
+
+```python
+async def BorrilClient.subagent_list(template_id: str, key: str) -> list[Subagent]
+```
+
+Lists the subagents a session's agent spawned, oldest first.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+
+**Returns:** The session's subagents with their task, status and latest outcome. A subagent whose run was interrupted is reported as `"stopped"`.
+
+### BorrilClient.subagent_resume()
+
+```python
+async def BorrilClient.subagent_resume(
+    template_id: str,
+    key: str,
+    subagent_id: str,
+    message: Optional[str] = None,
+    *,
+    timeout: Optional[float] = None,
+) -> SubagentResult
+```
+
+Continues one of a session's subagents and waits for the run to end.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `subagent_id` | `str` | required | ID of the subagent. |
+| `message` | `Optional[str]` | `None` | Instructions for a new turn after the subagent's history. Without one, a stopped subagent continues its task, a waiting one asks for its approval again on the session, and a completed one returns its result. |
+| `timeout` | `Optional[float]` | `None` | Seconds to wait for the run, or `None` to wait until it ends. With `ordered_requests`, the connection answers nothing else, such as the approval a waiting subagent asks for, until the run ends. |
+
+**Returns:** How the run ended.
+
+**Raises:**
+
+- `BorrilRpcError`: The session has no such subagent, it is already running, or the message is too long.
+
+### BorrilClient.subagent_stop()
+
+```python
+async def BorrilClient.subagent_stop(
+    template_id: str,
+    key: str,
+    subagent_id: str,
+) -> bool
+```
+
+Stops a running subagent of a session and keeps its work.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `subagent_id` | `str` | required | ID of the subagent. |
+
+**Returns:** True if the subagent was running and has stopped, False if it was not running.
+
+**Raises:**
+
+- `BorrilRpcError`: The session has no such subagent.
+
+### BorrilClient.subscribe()
+
+```python
+async def BorrilClient.subscribe(
+    instance_id: str,
+    *,
+    after_seq: int = 0,
+    turn_id: Optional[str] = None,
+    subscribe_deltas: bool = True,
+    until_terminal: bool = False,
+    stream_id: Optional[str] = None,
+) -> dict[str, Any]
+```
+
+Subscribes to a session's events on the connected daemon.
+
+Creates a daemon subscription whose events are forwarded on this connection, optionally tagged with `stream_id`. Call `unsubscribe` with the returned `subscription_id` when done.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `after_seq` | `int` | `0` | Replay stored events after this sequence number first; `0` starts from the beginning. |
+| `turn_id` | `Optional[str]` | `None` | Only events of this turn. |
+| `subscribe_deltas` | `bool` | `True` | Also forward text and reasoning deltas. |
+| `until_terminal` | `bool` | `False` | Stop after the first turn ends or suspends. |
+| `stream_id` | `Optional[str]` | `None` | Stream that receives the events, or `None`. |
+
+**Returns:** The daemon's reply, with `subscription_id`, `instance_id`, `after_seq`, `latest_seq` and `active_turn_id`.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request or the instance id is invalid.
+
+### BorrilClient.subscribe_stream()
+
+```python
+async def BorrilClient.subscribe_stream(
+    instance_id: str,
+    *,
+    after_seq: int = 0,
+    turn_id: Optional[str] = None,
+    subscribe_deltas: bool = True,
+    until_terminal: bool = False,
+    idle_timeout: Optional[float] = None,
+) -> AsyncIterator[BorrilEvent]
+```
+
+Yields an instance's stored and live events, oldest first.
+
+Most hosts want `Agent.on_reply` instead, which delivers the replies of turns the host did not start.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `after_seq` | `int` | `0` | Replay stored events after this sequence number first; `0` replays the whole history. |
+| `turn_id` | `Optional[str]` | `None` | Only events of this turn. |
+| `subscribe_deltas` | `bool` | `True` | Also yield text and reasoning deltas. |
+| `until_terminal` | `bool` | `False` | Stop after the first turn ends or suspends. |
+| `idle_timeout` | `Optional[float]` | `None` | Seconds without an event, while no turn runs or waits in the queue, before giving up with `TimeoutError`. A subscription for one turn or `until_terminal` defaults to the client's `stream_idle_timeout`; one that waits for any number of future turns never times out unless this is set. |
+
+**Yields:** Each event.
+
+**Raises:**
+
+- `TimeoutError`: The subscription was idle for `idle_timeout`.
+- `ConnectionError`: The connection closed and could not be restored.
+
+### BorrilClient.suggest_rule()
+
+```python
+async def BorrilClient.suggest_rule(
+    template_id: str,
+    key: str,
+    tool_name: str,
+    args: Any,
+) -> Optional[str]
+```
+
+Suggests the rule an "always allow" answer to an approval would add.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `tool_name` | `str` | required | The tool the approval is for. |
+| `args` | `Any` | required | The call's arguments. |
+
+**Returns:** A rule such as `bash(git status*)=allow`, or `None` for a shell command with several parts or one no prefix rule describes safely.
+
+### BorrilClient.switch_model()
+
+```python
+async def BorrilClient.switch_model(
+    template_id: str,
+    key: str,
+    model: str,
+    effort: Optional[ReasoningEffort] = None,
+    *,
+    confirm: Optional[Confirmation] = None,
+) -> dict[str, Any]
+```
+
+Switches a session to another model its agent allows, from its next turn.
+
+A running turn finishes on its model first. The choice is stored with the session and survives restarts. Only the host or the user switches models; the model itself cannot. A switch to another model of a conversation whose context reaches `switch_confirm_context_tokens` asks a person first: it raises `BorrilConfirmationRequired`, and the same call with `confirm` set goes ahead.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | Template of the session. |
+| `key` | `str` | required | Key of the session. |
+| `model` | `str` | required | `provider/model`, or a model name only one allowed model has. |
+| `effort` | `Optional[ReasoningEffort]` | `None` | Reasoning effort for the new model, or `None` for the one the agent gives it. |
+| `confirm` | `Optional[Confirmation]` | `None` | The person's answer to the confirmation an earlier attempt raised. |
+
+**Returns:** The switch: `previous`, `current`, `overridden`, `context` measured against the new model, `compacts_before_next_turn`, and the uncached prompt the next turn sends as `cold_prefix_tokens` and `cold_prefix_cost_microdollars`.
+
+**Raises:**
+
+- `BorrilConfirmationRequired`: The switch waits for a person to confirm it.
+- `BorrilRpcError`: The agent does not allow the model or effort, the session is waiting on an approval, or the person chose to keep the current model.
+
+### BorrilClient.template_permission_mode()
+
+```python
+async def BorrilClient.template_permission_mode(template_id: str) -> PermissionMode
+```
+
+Returns the permission mode a template's sessions default to.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `template_id` | `str` | required | The template. |
+
+**Returns:** The mode sessions without one of their own are decided in.
+
+### BorrilClient.tool()
+
+```python
+BorrilClient.tool(fn: Optional[Callable[..., Any]] = None, **options: Any) -> Any
+```
+
+Registers a function as a tool on this client.
+
+Works like `borril.tool`, bare or with options, and also adds the tool to the client so it is registered with the daemon on connect.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `fn` | `Optional[Callable[..., Any]]` | `None` | The function, when used as a bare `@client.tool`. |
+| `**options` | `Any` | required | Keyword options of `Tool`. |
+
+**Returns:** The `Tool`, or a decorator that makes one.
+
+### BorrilClient.tool_group()
+
+```python
+BorrilClient.tool_group(prefix: str) -> ToolGroup
+```
+
+Returns a group that registers tools under a shared name prefix.
+
+Each tool in the group is named `<prefix>_<name>`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `prefix` | `str` | required | The name prefix; trailing `_` and `.` are stripped. |
+
+**Returns:** A new `ToolGroup` bound to this client.
+
+### BorrilClient.undo()
+
+```python
+async def BorrilClient.undo(instance_id: str, *, turns: int = 1) -> dict[str, Any]
+```
+
+Takes back the last turns of an instance.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `turns` | `int` | `1` | How many of the latest turns to take back. |
+
+**Returns:** The report described in `Session.undo`.
+
+**Raises:**
+
+- `BorrilRpcError`: The turns cannot be undone now.
+
+### BorrilClient.unsubscribe()
+
+```python
+async def BorrilClient.unsubscribe(subscription_id: str) -> dict[str, Any]
+```
+
+Cancels a subscription created by `subscribe`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `subscription_id` | `str` | required | The subscription id returned by `subscribe`. |
+
+**Returns:** The daemon's reply, with `ok` and `removed`; `removed` is `False` when no subscription with that id belongs to this connection.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.upsert_template()
+
+```python
+async def BorrilClient.upsert_template(
+    *,
+    id: str,
+    model: str,
+    instructions: str = '',
+    tools: Optional[list[str | Tool | Callable[..., Any]]] = None,
+    skills: Optional[list[str | Skill]] = None,
+    pinned_skills: Optional[list[str | Skill]] = None,
+    fallback_model: Optional[str] = None,
+    switchable_models: Optional[list[str]] = None,
+    reasoning_effort: Optional[ReasoningEffort] = None,
+    port_id: str = 'chat',
+    stream_mode: StreamMode = StreamMode.LIVE_TEXT,
+    output_schema: Optional[dict[str, Any]] = None,
+    max_steps_per_turn: Limit = None,
+    max_turn_spend_usd: MoneyLimit = None,
+    max_turn_model_calls: Limit = None,
+    wrap_up_warning_at: Optional[float] = None,
+    wrap_up_allowance_usd: Optional[float] = None,
+    wrap_up_steps: Optional[int] = None,
+    wrap_up_notice_amounts: Optional[bool] = None,
+    max_subagent_depth: Limit = None,
+    max_context_tokens: Optional[int] = None,
+    idle_evict_ms: Optional[int] = None,
+    version: str = '0.1.0',
+    time: Optional[TimeSettings] = None,
+    plugins: Optional[list[str | Plugin | WasmPlugin]] = None,
+    subagents: Optional[list[str]] = None,
+    manage_subagents: bool = False,
+    commands: Optional[list[Command]] = None,
+    disabled_commands: Optional[list[str]] = None,
+    permission_mode: Optional[PermissionMode] = None,
+    judge_model: Optional[str] = None,
+    purpose: Optional[str] = None,
+    base_prompt: PromptChoice = 'default',
+    project_instructions: Optional[Mapping[str, str]] = None,
+    environment: PromptChoice = 'default',
+    surface: Optional[str] = None,
+) -> dict[str, Any]
+```
+
+Creates or replaces a template from a model and a list of tools.
+
+Tools and skills given as objects are registered first if needed.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `id` | `str` | required | Template id that sessions are created from. |
+| `model` | `str` | required | Model as `provider/model`. |
+| `instructions` | `str` | `''` | System instructions. |
+| `tools` | `Optional[list[str \| Tool \| Callable[..., Any]]]` | `None` | Tools by name or object. |
+| `skills` | `Optional[list[str \| Skill]]` | `None` | Skills the model loads on demand, by name or object. |
+| `pinned_skills` | `Optional[list[str \| Skill]]` | `None` | Skills always included in the prompt. |
+| `fallback_model` | `Optional[str]` | `None` | Model used when the primary model fails. |
+| `switchable_models` | `Optional[list[str]]` | `None` | Models, as `provider/model`, that the host or the user may switch a session to with `switch_model`. The primary and fallback models are always allowed. |
+| `reasoning_effort` | `Optional[ReasoningEffort]` | `None` | Reasoning effort for models that support it. |
+| `port_id` | `str` | `'chat'` | Name of the template's input port. |
+| `stream_mode` | `StreamMode` | `StreamMode.LIVE_TEXT` | How the reply is streamed. |
+| `output_schema` | `Optional[dict[str, Any]]` | `None` | JSON Schema the final reply must match. |
+| `max_steps_per_turn` | `Limit` | `None` | Most model calls in one turn. `None` leaves it to the daemon's profile: no limit in development, 50 in production. `UNLIMITED` lifts it. |
+| `max_turn_spend_usd` | `MoneyLimit` | `None` | Dollars one turn may spend across its subagents, the permission judge and compaction. `None` leaves it to the profile: $15 in development, $3 in production. |
+| `max_turn_model_calls` | `Limit` | `None` | Model calls one turn's whole subagent tree may make. `None` leaves it to the profile. |
+| `wrap_up_warning_at` | `Optional[float]` | `None` | Share of the step and spend limits, from 0 to 1, at which the turn's agents are told it is getting close to its limit. `None` leaves it to the profile. |
+| `wrap_up_allowance_usd` | `Optional[float]` | `None` | Dollars the root agent may spend to wrap up once the turn reaches its spend limit. 0 stops strictly at the limit. `None` leaves it to the profile. |
+| `wrap_up_steps` | `Optional[int]` | `None` | Extra model calls to wrap up once the turn reaches its step limit. `None` leaves it to the profile. |
+| `wrap_up_notice_amounts` | `Optional[bool]` | `None` | Whether the limit notices tell the model the dollar amounts. `None` leaves it to the profile. |
+| `max_subagent_depth` | `Limit` | `None` | How deep subagents may nest. `None` leaves it to the profile. |
+| `max_context_tokens` | `Optional[int]` | `None` | Context window budget. |
+| `idle_evict_ms` | `Optional[int]` | `None` | Idle time before an instance hibernates. |
+| `version` | `str` | `'0.1.0'` | Template version. |
+| `time` | `Optional[TimeSettings]` | `None` | Scheduling tools, message stamps, the default time zone, a turn budget and proactive wakes. `None` keeps the defaults: stamps on, UTC, no scheduling tools. |
+| `plugins` | `Optional[list[str \| Plugin \| WasmPlugin]]` | `None` | Plugins to enable, by name for plugins built into the daemon or already loaded, or as `Plugin` or `WasmPlugin` objects, which are registered or loaded first if needed. |
+| `subagents` | `Optional[list[str]]` | `None` | Template ids the model may delegate to with the built-in `spawn_subagent` tool. |
+| `manage_subagents` | `bool` | `False` | Also give the model `list_subagents`, `resume_subagent` and `discard_subagent` for the subagents it spawned. Needs `subagents`. Spawning, resuming and discarding are mutating calls, so they are judged in `auto` and ask a person in `ask`. |
+| `commands` | `Optional[list[Command]]` | `None` | Slash commands for the template. One with the name of a built-in, skill or plugin command replaces it. Handler commands are registered first if needed. |
+| `disabled_commands` | `Optional[list[str]]` | `None` | Names of commands to remove, whatever their source. |
+| `permission_mode` | `Optional[PermissionMode]` | `None` | Mode the template's sessions run in unless one has its own. `None` keeps the daemon's current default, which starts as `PermissionMode.AUTO`. |
+| `judge_model` | `Optional[str]` | `None` | Model that judges calls in auto mode, as `provider/model`. `None` keeps the current one, which starts as the template's utility model. |
+| `purpose` | `Optional[str]` | `None` | One line saying who the agent serves and what for, shown right after the base rules. |
+| `base_prompt` | `PromptChoice` | `'default'` | The harness rules at the start of the system prompt: `"default"`, `"minimal"`, `"none"` or a `CustomPrompt`. |
+| `project_instructions` | `Optional[Mapping[str, str]]` | `None` | Project or app instructions by source, such as `{"AGENTS.md": text}`, ranked below the base rules and `instructions`. |
+| `environment` | `PromptChoice` | `'default'` | The environment block at the end of the system prompt: `"default"`, `"none"` or a `CustomPrompt`. |
+| `surface` | `Optional[str]` | `None` | Where the agent is used, such as `"a chat app"`, named in the default environment block. |
+
+**Returns:** The daemon's reply.
+
+**Raises:**
+
+- `ValueError`: Two handler commands' names differ only in `-`, `_` or `.`, or `base_prompt` or `environment` is not a known mode or a `CustomPrompt`.
+- `BorrilRpcError`: The daemon rejected the template, for example because it names an unregistered tool or skill.
+
+### BorrilClient.user_daily_spend()
+
+```python
+async def BorrilClient.user_daily_spend(key: str) -> DailySpend
+```
+
+Returns what a user spent in the last 24 hours and their daily cap.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `key` | `str` | required | The user's session key, counted across all agents. |
+
+**Returns:** The spend, the cap that applies and when it resets.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon could not read the spend.
+
+### BorrilClient.user_set_daily_spend_cap()
+
+```python
+async def BorrilClient.user_set_daily_spend_cap(
+    key: str,
+    cap_usd: MoneyLimit,
+) -> DailySpend
+```
+
+Overrides a user's daily spend cap, such as for a paid tier.
+
+The override is stored by the daemon and survives restarts.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `key` | `str` | required | The user's session key. |
+| `cap_usd` | `MoneyLimit` | required | The cap in dollars, `UNLIMITED` to lift it, or None to remove the override so the daemon's limit applies again. |
+
+**Returns:** The user's spend under the new cap.
+
+**Raises:**
+
+- `BorrilRpcError`: The key was empty or the cap could not be stored.
+
+### BorrilClient.vault_insert()
+
+```python
+async def BorrilClient.vault_insert(
+    *,
+    entry_id: str,
+    instance_id: str,
+    content: str,
+    source_turn_id: str,
+    category: str = 'episodic',
+    confidence: float = 1.0,
+    created_at_ms: int = 0,
+    namespace: str | None = None,
+) -> dict[str, Any]
+```
+
+Stores or replaces a memory entry in a session's vault.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `entry_id` | `str` | required | Id of the entry. |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `content` | `str` | required | Text to store and make searchable. |
+| `source_turn_id` | `str` | required | Turn the memory came from. |
+| `category` | `str` | `'episodic'` | Memory category, such as `"episodic"`. |
+| `confidence` | `float` | `1.0` | Confidence from 0 to 1. |
+| `created_at_ms` | `int` | `0` | Creation time in epoch milliseconds. |
+| `namespace` | `str \| None` | `None` | Vault namespace; defaults to `vault:<instance_id>`, or `instance_id` itself when it already starts with `vault:`. |
+
+**Returns:** The daemon's reply, with `ok` and the entry's `id`.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the entry, for example an invalid namespace or a session being deleted.
+
+### BorrilClient.vault_recall()
+
+```python
+async def BorrilClient.vault_recall(
+    instance_id: str,
+    query: str,
+    limit: int = 10,
+) -> list[dict[str, Any]]
+```
+
+Searches a session's vault for memories matching a query.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`; searches its `vault:<instance_id>` namespace. |
+| `query` | `str` | required | Search text. |
+| `limit` | `int` | `10` | Most entries to return. |
+
+**Returns:** Matching entries, ranked by relevance and citations, each with `id`, `namespace`, `category`, `content`, `source_turn_id`, `confidence`, `citation_count`, `last_cited_at_ms` and `created_at_ms`.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request, for example an invalid instance id.
+
+### BorrilClient.vault_record_citation()
+
+```python
+async def BorrilClient.vault_record_citation(entry_id: str) -> dict[str, Any]
+```
+
+Records that a vault memory was cited, incrementing its citation count.
+
+Also sets the entry's `last_cited_at_ms` to the current time.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `entry_id` | `str` | required | Id of the vault entry. |
+
+**Returns:** The daemon's reply, `{"ok": True}`.
+
+**Raises:**
+
+- `BorrilRpcError`: The daemon rejected the request.
+
+### BorrilClient.wait_turn()
+
+```python
+async def BorrilClient.wait_turn(
+    instance_id: str,
+    turn_id: str,
+    *,
+    after_seq: int = 0,
+    poll_interval: float = 0.2,
+    timeout: float = 120.0,
+) -> dict[str, Any]
+```
+
+Waits for a turn to finish or suspend by polling its stored events.
+
+Polls `events_since` from `after_seq` until it finds a stored `TurnFinished` or `TurnSuspended` event for `turn_id`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | Instance as `template_id:key`. |
+| `turn_id` | `str` | required | The turn to wait for. |
+| `after_seq` | `int` | `0` | Only scan events after this sequence number. |
+| `poll_interval` | `float` | `0.2` | Seconds between polls. |
+| `timeout` | `float` | `120.0` | Seconds to wait before giving up. |
+
+**Returns:** The stored event record for the turn's terminal or suspension event.
+
+**Raises:**
+
+- `TimeoutError`: No such event was stored within `timeout` seconds.
+- `BorrilRpcError`: The daemon rejected a poll request.
+
+### BorrilClient.watch()
+
+```python
+async def BorrilClient.watch(instance_id: str) -> AsyncIterator[dict[str, Any]]
+```
+
+Follows every event of an instance, whatever started the work.
+
+Turns started by any client, scheduled and proactive turns, compaction, answers to approvals and permission mode changes all arrive, as the runtime's event objects with a `type` such as `"message_delta"` or `"interaction_answered"`. Needs a daemon that speaks protocol 0.13.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | required | The instance to follow, as `"template:key"`. |
+
+**Returns:** An async iterator of event dictionaries that ends when the connection closes.
+
+**Raises:**
+
+- `BorrilRpcError`: If the daemon refuses, such as when it is older than 0.13.
+
+## attach()
+
+```python
+attach(
+    db_path: str | Path,
+    *,
+    read_only: bool = False,
+    label: Optional[str] = None,
+    rpc_timeout: float = 30.0,
+) -> BorrilClient
+```
+
+Returns a client of the process that holds a SQLite database, such as a running app or `borril repl`.
+
+The client joins that process's agents: it can send and steer messages, answer approvals, undo and redo, switch models and follow every event with `BorrilClient.watch`, but never register tools, templates or plugins. Connect it with `async with`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `db_path` | `str \| Path` | required | The database the other process holds. |
+| `read_only` | `bool` | `False` | Join as an observer that reads state and events and changes nothing. |
+| `label` | `Optional[str]` | `None` | The name other terminals see when this client answers an approval. |
+| `rpc_timeout` | `float` | `30.0` | Seconds to wait for each reply. |
+
+**Returns:** A client that is not connected yet.
+
+**Raises:**
+
+- `FileNotFoundError`: If the database does not exist.
+
+## attach_socket_path()
+
+```python
+attach_socket_path(db_path: str | Path) -> str
+```
+
+Returns the attach socket of the process that holds a SQLite database.
+
+The socket lives in `$XDG_RUNTIME_DIR/borril`, else in `/tmp/borril-UID`, and is named after a hash of the database's canonical path, the same way `borrild` and the `borril` CLI name it.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `db_path` | `str \| Path` | required | The database file. |
+
+**Returns:** The socket's path.
+
+**Raises:**
+
+- `FileNotFoundError`: If the database does not exist.
+
+## VALID_HOOK_NAMES
+
+```python
+VALID_HOOK_NAMES = frozenset({'before_compact', 'after_tool', 'on_yield', 'after_compact', 'before_provider_request', 'before_tool'})
+```
+
+## TerminalPrinter
+
+```python
+TerminalPrinter(
+    out: Optional[TextIO] = None,
+    *,
+    reasoning: bool = True,
+    tools: bool = True,
+    usage: bool = False,
+    color: Optional[bool] = None,
+)
+```
+
+Renders agent events to a text stream as a terminal-friendly transcript.
+
+Pass an `AgentEvent` to `handle` to show streamed reasoning and answer text, tool calls and results, retries, failures and suspensions. Use `start_turn` before each turn and `style` or `line` to print your own lines in the same format.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `out` | `Optional[TextIO]` | `None` | Text stream to write to. `None` writes to stdout. |
+| `reasoning` | `bool` | `True` | Show the model's reasoning. |
+| `tools` | `bool` | `True` | Show tool calls and their results. |
+| `usage` | `bool` | `False` | Show tokens and cost after each turn. |
+| `color` | `Optional[bool]` | `None` | Use ANSI colors. `None` turns them off when `NO_COLOR` is set, on when `FORCE_COLOR` is set, and otherwise on only when the stream is a terminal. |
+
+### TerminalPrinter.end_line()
+
+```python
+TerminalPrinter.end_line() -> None
+```
+
+Ends the current line with a newline if text is still open on it.
+
+### TerminalPrinter.handle()
+
+```python
+TerminalPrinter.handle(event: AgentEvent) -> None
+```
+
+Prints an agent event according to the printer's options.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `event` | `AgentEvent` | required | The event to render. Text and reasoning deltas stream in place; tool calls, results, retries and terminals appear as lines. Events the printer does not display are ignored. |
+
+### TerminalPrinter.line()
+
+```python
+TerminalPrinter.line(text: str = '') -> None
+```
+
+Writes a complete line, finishing any partial line first.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `text` | `str` | `''` | Text for the line; omit for a blank line. |
+
+### TerminalPrinter.start_turn()
+
+```python
+TerminalPrinter.start_turn() -> None
+```
+
+Resets per-turn display state before a new turn begins.
+
+### TerminalPrinter.style()
+
+```python
+TerminalPrinter.style(text: str, *codes: str) -> str
+```
+
+Wraps text in ANSI style codes when color output is enabled.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `text` | `str` | required | Text to style. |
+| `*codes` | `str` | required | ANSI escape sequences to apply, such as dim or bold. |
+
+**Returns:** The styled text, or `text` unchanged when color is off or no codes are given.
+
+### TerminalPrinter.write()
+
+```python
+TerminalPrinter.write(text: str) -> None
+```
+
+Writes text to the output stream without adding a newline.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `text` | `str` | required | Text to write; an empty string is ignored. |

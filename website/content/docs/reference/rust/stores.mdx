@@ -1,0 +1,165 @@
+---
+title: Stores
+description: The BorrilStore trait, SqliteStore and its options, PostgresStore, schema upgrades, RetentionPolicy and GcStats.
+---
+
+A store keeps everything durable: sessions and their history, queued messages, suspended turns, schedules, memory, artifacts and traces. Borril ships two stores, `SqliteStore` and `PostgresStore`, behind the `BorrilStore` trait. Most hosts never call a store directly: they pass one to the builder and let the runtime use it. To run on PostgreSQL, see [Use Postgres](/docs/guides/postgres).
+
+```rust
+use borril_runtime::prelude::*;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let store = SqliteStore::open_file_with_options(
+        "support.db",
+        SqliteOptions {
+            synchronous: SqliteSynchronous::Normal,
+            busy_timeout_ms: 10_000,
+            ..SqliteOptions::default()
+        },
+    )?;
+    let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
+        .store(Arc::new(store))
+        .agent(AgentDef::new("support").model("anthropic/claude-sonnet-5-5"))
+        .build()
+        .await?;
+
+    let cutoff = SystemTime::now() - Duration::from_secs(30 * 24 * 3600);
+    let cutoff_ms = cutoff.duration_since(UNIX_EPOCH)?.as_millis() as u64;
+    let stats = runtime.gc(&RetentionPolicy::all_older_than(cutoff_ms)).await?;
+    println!("removed {} artifacts", stats.artifacts_deleted);
+
+    runtime.shutdown().await;
+    Ok(())
+}
+```
+
+`RuntimeBuilder::sqlite_file(path)` is a shorter way to get a `SqliteStore` with default options.
+
+## BorrilStore
+
+`BorrilStore` is an `async_trait` with methods for every durable operation the runtime makes. Every write that changes an instance is fenced: it carries the lease fence the writer holds, and the store refuses it with `StoreError::FenceLost` if another process has taken the instance over since. That is what makes it safe to run more than one process against one database. See [Durability](/docs/concepts/durability) and [Persistence](/docs/internals/persistence).
+
+To write your own backend, implement the trait and run the conformance suite against it: turn on the `conformance` feature of `borril-runtime`, implement `store::conformance::ConformanceBackend` and call `store::conformance::run_conformance` from a test. The full method list is on [docs.rs](https://docs.rs/borril-runtime/latest/borril_runtime/store/trait.BorrilStore.html).
+
+## SqliteStore
+
+The default store. It uses WAL mode and keeps one database file.
+
+| Function | Does |
+| --- | --- |
+| `SqliteStore::open_file(path)` | Opens or creates a database file with default options. |
+| `SqliteStore::open_file_with_synchronous(path, SqliteSynchronous)` | The same, with a `synchronous` setting. |
+| `SqliteStore::open_file_with_options(path, SqliteOptions)` | The same, with every option. |
+| `SqliteStore::open_file_read_only(path)` | Opens an existing file for reading only, without locking or upgrading it. Safe while another process serves the database. |
+| `SqliteStore::open_in_memory()` | A store that lasts as long as the process. The builder uses this when you give it no store. |
+| `SqliteStore::schema_status(path) -> SchemaStatus` | Reads a file's schema version without opening it as a store. |
+| `SqliteStore::upgrade_file(path) -> UpgradeReport` | Upgrades a file to this build's schema, as `borrild upgrade` does. |
+| `with_max_attempts(n)` | How many times a queued message is tried before it is set aside. 5 by default. |
+| `schema_version().await` | The open database's schema version. |
+
+All return `Result<_, StoreError>`.
+
+### SqliteOptions
+
+| Field | Type | Default | Does |
+| --- | --- | --- | --- |
+| `synchronous` | `SqliteSynchronous` | `Full` | `Full` syncs on every commit. `Normal` syncs less often, so a power loss may lose the last commits. |
+| `busy_timeout_ms` | `u32` | `5_000` | How long a write waits for a lock held by another connection. |
+| `upgrade` | `UpgradePolicy` | `Automatic` | What opening a file with an older schema does. |
+
+### UpgradePolicy
+
+| Variant | Does |
+| --- | --- |
+| `Automatic` | Upgrades on open. A SQLite file is first copied to `<path>.v<old>.bak` and the copy is checked. The development profile uses this. |
+| `Explicit` | Refuses to open until `borrild upgrade` has run. The production profile uses this: `RuntimeBuilder::build` sets it for `sqlite_file` under `Profile::Production`. |
+
+A store newer than the build is always refused, and an empty file is always created at the current version. `upgrade_file` copies and checks the file, runs every step in one transaction, then runs `PRAGMA integrity_check`, `PRAGMA foreign_key_check` and compares the result with a freshly created database. See [Upgrades and backups](/docs/guides/upgrades-and-backups).
+
+`SchemaStatus` has `current` (0 for a file with no Borril tables) and `target`. `UpgradeReport` has `from`, `to`, `backup: Option<PathBuf>` and `steps: Vec<String>`.
+
+## PostgresStore
+
+Requires the `postgres` feature of `borril-runtime`.
+
+```toml title="Cargo.toml"
+[dependencies]
+borril-runtime = { version = "0.3", features = ["postgres"] }
+```
+
+```rust
+use borril_runtime::{BorrilRuntime, PostgresOptions, PostgresStore, RuntimeBuilder};
+use std::sync::Arc;
+
+async fn postgres_builder() -> Result<RuntimeBuilder, borril_runtime::StoreError> {
+    let store = PostgresStore::connect_with_options(
+        "postgres://borril@db.internal/borril?sslmode=require",
+        PostgresOptions {
+            schema: Some("support".into()),
+            ..PostgresOptions::default()
+        },
+    )
+    .await?;
+    Ok(BorrilRuntime::builder().store(Arc::new(store)))
+}
+```
+
+| Function | Does |
+| --- | --- |
+| `PostgresStore::connect(url).await` | Connects and brings the schema up to date. |
+| `PostgresStore::connect_with_options(url, PostgresOptions).await` | The same, with options. |
+| `PostgresStore::schema_status(url, &options).await` | Reads the schema version without changing it. |
+| `PostgresStore::upgrade(url, &options).await` | Upgrades the schema in one transaction under a migration lock, and checks the result against a freshly created schema. It takes no backup: run `pg_dump` first. |
+| `lock_exclusive().await -> PostgresOwnerLock` | Claims the store for this process alone with a session advisory lock. Fails with `StoreError::AlreadyLeased` when another process holds it. The claim ends when the lock is dropped; `lost().await` waits until its connection closes. |
+
+Every fenced write locks its instance row with `SELECT … FOR UPDATE` in a READ COMMITTED transaction. The URL accepts `sslmode` (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`) and `sslrootcert`. TLS always verifies the server certificate, against `sslrootcert` when given and the Mozilla roots otherwise. Error messages never contain the password.
+
+### PostgresOptions
+
+| Field | Type | Default | Does |
+| --- | --- | --- | --- |
+| `schema` | `Option<String>` | `None` | The schema for Borril's tables, created when missing. `None` uses the first schema on the `search_path`. ASCII letters, digits and underscores only. |
+| `max_connections` | `usize` | `8` | Most connections kept open at once. |
+| `upgrade` | `UpgradePolicy` | `Automatic` | What connecting to an older schema does. |
+
+See [Postgres](/docs/guides/postgres).
+
+## StoreError
+
+| Variant | When |
+| --- | --- |
+| `FenceLost { instance_id, expected, observed }` | Another process took over the instance. The runtime stops writing to it. |
+| `AlreadyLeased { instance_id }` | Another live process holds the instance or the store. |
+| `IdempotencyConflict { instance_id }` | An idempotency key was reused for a different message. |
+| `ScheduleLimit { instance_id, limit }` | The instance has too many active schedules. |
+| `MailboxBusy { instance_id, pending }` | Too many messages are waiting. |
+| `Busy(String)` | The database is busy or locked. `is_transient()` returns `true` for this one only. |
+| `Db(String)` | Any other database error. |
+| `Serde(serde_json::Error)` | Stored JSON could not be read. |
+
+## RetentionPolicy
+
+What `BorrilRuntime::gc` removes. All fields are public, and `Default` removes nothing.
+
+| Field | Type | Removes |
+| --- | --- | --- |
+| `older_than_ms` | `Option<u64>` | Only rows created before this time, in milliseconds since the Unix epoch. It is a cutoff, not an age. |
+| `instance_id` | `Option<String>` | Only rows of this instance, written as `InstanceId::canonical()` returns it: `agent:key`. |
+| `prune_artifacts` | `bool` | Stored artifacts, such as spilled tool results. |
+| `prune_traces` | `bool` | Traces. Traces from the last 24 hours are always kept. |
+| `prune_durable_events` | `bool` | Durable events used for replay. |
+| `prune_done_mailbox` | `bool` | Messages whose turns finished. |
+| `prune_compacted_frames` | `bool` | History entries that compaction replaced with a summary. |
+| `prune_finished_schedules` | `bool` | Schedules that fired or were cancelled. |
+
+`RetentionPolicy::all_older_than(cutoff_ms)` turns on everything except `prune_compacted_frames`.
+
+## GcStats
+
+What `gc` removed: `artifacts_deleted`, `traces_deleted`, `durable_events_deleted`, `mailbox_rows_deleted`, `frame_entries_deleted` and `schedules_deleted`, each a `u64`.
+
+To remove one user's data entirely, use `Session::delete` or `BorrilRuntime::delete_key` instead. See [Data and privacy](/docs/guides/data-and-privacy).

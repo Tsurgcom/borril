@@ -1,0 +1,156 @@
+---
+title: Data and privacy
+description: Find out what Borril stores, export or erase one user's data, and prune old records.
+---
+
+Borril keeps everything about a session in its database so a conversation survives restarts: the history, queued messages, approvals, schedules, memories and the cost of every model call. This guide shows where that data lives, how to export or erase one user's data, and how to prune records you no longer need.
+
+```python
+deleted = await agent.delete_user("user-42")
+```
+
+## What Borril stores
+
+| Data | Where | Removed by |
+| --- | --- | --- |
+| Conversation history, including tool calls and results | database | deletion |
+| Queued and finished messages | database | deletion; retention prunes finished ones |
+| Pending approvals and suspended turns | database | deletion |
+| Schedules and proactive wakes | database | deletion; retention prunes finished ones |
+| Vault memories and their search index | database | deletion |
+| Artifacts the agent produced | database | deletion, retention |
+| Durable events for watchers | database | deletion, retention |
+| Traces: model, tokens and cost of every call | database | deletion, retention (never the last 24 hours) |
+| A user's daily spend cap override | database | deletion of the user |
+| Sandbox workspaces | sandbox directory | deletion |
+| File checkpoints of the coding plugin | next to the SQLite database, or `--coding-checkpoints DIR` | deletion |
+| OpenTelemetry spans | the `--otel-file` file, or your collector | your own rotation |
+| Logs | standard error | your own rotation |
+
+The database is a SQLite file (`--db`, next to it a `.lock`, and the WAL files `-wal` and `-shm`) or a Postgres schema. A session is stored under its agent's `name` and its key, such as `support:user-42`.
+
+Borril masks credentials it recognises before it stores a message, a steer or a tool result; see [Secrets](/docs/guides/secrets). Everything else a user writes is stored as written.
+
+## Erase a user
+
+Delete everything one user has, across every agent, with the user's session key:
+
+<Tabs items={['Python', 'Rust']}>
+<Tab value="Python">
+```python
+deleted = await agent.delete_user("user-42")
+for report in deleted:
+    print(report["instance_id"], report["history_entries"], report["traces"])
+```
+</Tab>
+<Tab value="Rust">
+```rust
+let deleted = runtime.delete_key("user-42").await?;
+for report in &deleted {
+    println!("{} {} {}", report.instance_id, report.history_entries, report.traces);
+}
+```
+</Tab>
+</Tabs>
+
+`delete_user` deletes the session with that key in every agent the daemon has registered and every agent the database still holds data for, not only the agent you call it on. It returns one report for each session that had data:
+
+```python
+[{'instance_id': 'support:user-42', 'existed': True, 'history_entries': 4,
+  'messages': 2, 'events': 2, 'vault_entries': 0, 'artifacts': 0,
+  'traces': 2, 'schedules': 0, 'subagents': []}]
+```
+
+To delete one session only, call `delete()` on it (Python) or `delete_instance` (Rust):
+
+```python
+await agent.session("user-42").delete()
+```
+
+### What a deletion does
+
+1. It refuses new messages, resumes, subagents and schedule firings for the session and its subagents.
+2. It stops the session and every subagent, and waits for them to end.
+3. It marks them as being deleted in the store.
+4. Each plugin removes what it keeps outside the store, such as the sandbox workspace.
+5. One transaction removes every row of the session and its subagents: history, messages, approvals, schedules, memories and their search index, artifacts, events, traces and subagent records.
+
+Because the last step is one transaction, a crash leaves either everything or nothing. If a deletion fails or is cut off after the mark, the daemon finishes it on a later recovery sweep, so nothing uses a half-deleted session. Retrying a failed call is safe.
+
+The session stays usable: its next message starts a new, empty conversation. No tombstone keeps the key, so you can reuse it.
+
+<Callout type="warn">
+Forks (`Session.fork`) and sessions copied to another key are independent and are not deleted with their source. Logs, OpenTelemetry files and your own backups are outside the store too; remove or expire them yourself.
+</Callout>
+
+### Export before you erase
+
+For a data access request, export a session first. The export holds its state, full history, messages, events, memories, schedules, artifacts with their content and traces, and the same for each subagent, as JSON-serialisable data. Files a plugin keeps outside the store, such as a sandbox workspace, aren't included.
+
+<Tabs items={['Python', 'Rust']}>
+<Tab value="Python">
+```python
+import json
+
+export = await agent.session("user-42").export()
+if export is not None:
+    with open("user-42-support.json", "w") as f:
+        json.dump(export, f)
+```
+</Tab>
+<Tab value="Rust">
+```rust
+use borril_kernel::InstanceId;
+
+let id = InstanceId::new("support", "user-42");
+if let Some(export) = runtime.export_instance(&id).await? {
+    std::fs::write("user-42-support.json", serde_json::to_vec(&export)?)?;
+}
+```
+</Tab>
+</Tabs>
+
+Export is per session. Repeat it for each agent that holds data for the user.
+
+## Prune old records
+
+Rows accumulate: finished messages, traces, durable events, artifacts and finished schedules. A Rust host prunes them with `BorrilRuntime::gc` and a `RetentionPolicy`. Retention never prunes conversation history. It stays until you delete the session.
+
+```rust
+use borril_runtime::RetentionPolicy;
+
+const THIRTY_DAYS_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+
+let now_ms = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)?
+    .as_millis() as u64;
+let stats = runtime
+    .gc(&RetentionPolicy::all_older_than(now_ms - THIRTY_DAYS_MS))
+    .await?;
+println!("{} traces, {} events pruned", stats.traces_deleted, stats.durable_events_deleted);
+```
+
+`older_than_ms` is a cut-off time in milliseconds since the Unix epoch. `gc` prunes rows older than it. `RetentionPolicy::all_older_than` turns on every kind except compacted frames. Set the fields yourself for finer control:
+
+| Field | Prunes |
+| --- | --- |
+| `older_than_ms` | only rows older than this time; `None` prunes regardless of age |
+| `instance_id` | only this session's rows, as `agent:key`; `None` for all |
+| `prune_artifacts` | artifacts |
+| `prune_traces` | traces of model and tool calls |
+| `prune_durable_events` | durable events kept for watchers |
+| `prune_done_mailbox` | finished messages |
+| `prune_compacted_frames` | context entries already folded into a compaction summary |
+| `prune_finished_schedules` | completed and cancelled schedules |
+
+`gc` returns a `GcStats` with a count per kind: `artifacts_deleted`, `traces_deleted`, `durable_events_deleted`, `mailbox_rows_deleted`, `frame_entries_deleted` and `schedules_deleted`.
+
+`gc` never prunes traces from the last 24 hours, whatever the policy says, because the daily spend cap counts them.
+
+The daemon doesn't run retention on its own and the wire protocol has no method for it, so a deployment that uses `borrild` keeps its records until it deletes them. [Stores](/docs/reference/rust/stores) documents `RetentionPolicy` and `GcStats`.
+
+## Next steps
+
+- [Secrets](/docs/guides/secrets): what Borril masks before it stores anything.
+- [Upgrades and backups](/docs/guides/upgrades-and-backups): backups hold deleted data too.
+- [Observability](/docs/guides/observability): what traces record.

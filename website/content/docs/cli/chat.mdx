@@ -1,0 +1,139 @@
+---
+title: borril chat
+description: Talk to Borril's built-in personal agent from a terminal or a script, with no agent file.
+---
+
+`borril chat` opens Borril's personal agent. It needs no file and no Python. It keeps one conversation per user and remembers across runs: tell it something today and ask about it next week. Use it to try Borril with only an API key, or as a terminal assistant.
+
+```sh
+export ANTHROPIC_API_KEY=sk-ant-...
+borril chat
+```
+
+In a terminal this opens the [interactive chat](/docs/cli/terminal). With `-m`, piped input, or a resume flag such as `--approve`, it runs one turn and exits:
+
+```sh
+borril chat -m "I prefer window seats on long flights."
+borril chat -m "Which seat do I like?"
+echo "Summarize what you know about me." | borril chat
+```
+
+## The personal agent
+
+The agent is Borril's personal preset. It has a general assistant prompt that treats memories as fallible, and it recalls from its memory vault on every turn. You can switch it to any model in the catalog with `/model`. Its name in the database is `chat`, so `borril agents show chat` inspects it.
+
+The model is `--model`, else `BORRIL_MODEL`, else `anthropic/claude-sonnet-5-5`. Before the first turn, `chat` checks that the model's provider has credentials in the environment and stops with status 2 if not:
+
+```text
+borril: no credentials for the "anthropic" provider of anthropic/claude-sonnet-5-5; set its API key (for Anthropic, ANTHROPIC_API_KEY) or choose another with --model or BORRIL_MODEL. `borril doctor` lists the providers it found
+```
+
+[Models and providers](/docs/guides/models-and-providers) lists the key each provider needs.
+
+## Where the conversation lives
+
+Each user's conversation is kept in one database:
+
+1. `$BORRIL_HOME/chat.db`, if `BORRIL_HOME` is set.
+2. Otherwise `$XDG_DATA_HOME/borril/chat.db`, if `XDG_DATA_HOME` is set.
+3. Otherwise `~/.local/share/borril/chat.db`.
+
+Borril creates the directory private to your user. `--db PATH` uses another file, and `--temp` keeps nothing at all.
+
+The user is your login name unless you pass `--user`. A conversation from before `--user` existed is stored under the user `default`. Open it with `--user default --write`. [Users and databases](/docs/cli#an-agent-is-a-definition-and-a-user) explains `--user`, `--write` and `--temp`.
+
+## Options
+
+| Option | Description |
+| --- | --- |
+| `-m`, `--message MESSAGE` | Send `MESSAGE` as one turn and exit. |
+| `--user ID` | The user whose agent to open. Default: your login name. |
+| `--write` | Allow sending to another user's agent. |
+| `--temp` | Keep nothing: run in memory and leave no database. |
+| `--model PROVIDER/MODEL` | Model as `provider/model`. Default: `$BORRIL_MODEL`, else `anthropic/claude-sonnet-5-5`. |
+| `--db PATH` | Database to keep the conversation in. Default: the chat database. |
+| `--json` | Print the result as one JSON object. |
+| `--jsonl` | Stream the turn as JSON lines. Can't be combined with `--json`. |
+| `--approve` | Approve the agent's suspended tool call instead of sending a message. |
+| `--reject REASON` | Reject the agent's suspended tool call, telling the model why. |
+| `--answer QUESTION=OPTION[,OPTION]` | Answer a question of the dialog the turn waits on by choosing options. Repeat for each question. |
+| `--answer-text QUESTION=TEXT` | Answer a question of the dialog the turn waits on in your own words. |
+| `--usage` | Print the turn's tokens and cost to stderr. |
+| `--no-reasoning` | Hide the model's reasoning. |
+| `--no-tools` | Hide tool calls. |
+
+The one-turn options behave as they do for `borril run`. [One-turn options](/docs/cli/run-and-repl#one-turn-options) describes approvals and dialog answers in detail.
+
+## Output
+
+Without output flags, the reply goes to stdout and tool calls and reasoning go to stderr:
+
+```sh
+borril chat -m "I prefer window seats on long flights."
+```
+
+```text
+Noted: you prefer window seats.
+```
+
+`--json` prints one object when the turn ends. `--usage` adds a usage line on stderr:
+
+```sh
+borril chat -m "Which seat do I like?" --json --usage
+```
+
+```text
+in 20 out 5 · cache r 0 w 0 · $0.0001
+```
+
+```json
+{
+  "cost_usd": 0.00009,
+  "instance_id": "chat:ada",
+  "output": "You prefer window seats.",
+  "status": "completed",
+  "template_id": "chat",
+  "text": "You prefer window seats.",
+  "turn_id": "turn_a36bdc7b…",
+  "usage": {
+    "cache_write_tokens": 0,
+    "cached_read_tokens": 0,
+    "input_tokens": 20,
+    "output_tokens": 5,
+    "reasoning_tokens": 0
+  },
+  "user": "ada"
+}
+```
+
+The output on this page is pretty-printed for reading. `borril` prints each object on one line.
+
+`--jsonl` streams the same turn while it runs: a `start` line, one `event` line per agent event, then a `result` line that holds every field of the `--json` report:
+
+```sh
+borril chat -m "Which seat do I like?" --jsonl
+```
+
+```text
+{"agent":"chat","borril_version":"0.3.0","model":"anthropic/claude-sonnet-5-5","protocol_version":"0.15","type":"start","user":"ada"}
+{"event":{"port_id":"ask","turn_id":"turn_4949…","type":"turn_started"},"type":"event"}
+{"event":{"source":{"kind":"host"},"steer":false,"text":"Which seat do I like?","turn_id":"turn_4949…","type":"user_message"},"type":"event"}
+{"event":{"item_id":"msg_turn_4949…_1","stream_gen":1,"turn_id":"turn_4949…","type":"message_start"},"type":"event"}
+{"event":{"delta":"You prefer window seats.","item_id":"msg_turn_4949…_1","stream_gen":1,"turn_id":"turn_4949…","type":"message_delta"},"type":"event"}
+{"event":{"item_id":"msg_turn_4949…_1","stream_gen":1,"text":"You prefer window seats.","turn_id":"turn_4949…","type":"message_end"},"type":"event"}
+{"event":{"context":{…},"cost_usd":0.00009,"model":"claude-sonnet-5-5","provider":"anthropic","step_index":1,"turn_id":"turn_4949…","turn_spend":{…},"type":"usage","usage":{…}},"type":"event"}
+{"event":{"outcome":{"Completed":{"output":"You prefer window seats.","usage":{…}}},"turn_id":"turn_4949…","type":"turn_finished"},"type":"event"}
+{"cost_usd":0.00009,"instance_id":"chat:ada","output":"You prefer window seats.","status":"completed","template_id":"chat","text":"You prefer window seats.","turn_id":"turn_4949…","type":"result","usage":{…},"user":"ada"}
+```
+
+[JSON output](/docs/cli/run-and-repl#json-output) describes both formats field by field, including the `suspended` and `failed` reports.
+
+## Interactive chat
+
+`borril chat` in a terminal draws the chat inline: the last few exchanges, a header naming the agent, the user and the database, then a prompt. [The interactive terminal](/docs/cli/terminal) lists its keys and slash commands. If another terminal already has your chat open, this one attaches to it and both see the same turns. See [Attach to a running agent](/docs/cli/attach).
+
+A one-turn `borril chat -m` never attaches. On a database another process holds, it fails at once and says so.
+
+## Exit status
+
+In one-turn mode, `borril chat` exits with the statuses `borril run` uses: `0` completed, `1` failed, `2` usage or configuration error, `3` suspended and waiting for a person, `130` interrupted. See [Exit status](/docs/cli#exit-status).

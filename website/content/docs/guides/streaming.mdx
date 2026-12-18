@@ -1,0 +1,287 @@
+---
+title: Stream a turn
+description: Show the model's text, reasoning and tool calls as they happen, in a terminal or a web page, and steer or cancel the turn while it runs.
+---
+
+A turn can take many model calls and tool calls. Streaming lets your interface show the answer as the model writes it, each tool call as it starts and finishes, and an approval the moment the turn suspends.
+
+<Tabs items={['Python', 'Rust']}>
+<Tab value="Python">
+
+```python title="stream.py"
+import asyncio
+
+from borril import (
+    Agent,
+    Suspended,
+    TextDelta,
+    ToolCall,
+    ToolResult,
+    TurnCompleted,
+    TurnFailed,
+)
+
+agent = Agent(name="support", model="anthropic/claude-sonnet-5-5", db="support.db")
+
+
+async def main() -> None:
+    async with agent:
+        session = agent.session("user-42")
+        async with session.stream("Where is my order A-1042?") as stream:
+            async for event in stream:
+                if isinstance(event, TextDelta):
+                    print(event.text, end="", flush=True)
+                elif isinstance(event, ToolCall):
+                    print(f"\n-> {event.name}({event.args})")
+                elif isinstance(event, ToolResult):
+                    print(f"<- {event.name} {'failed' if event.is_error else 'ok'}")
+                elif isinstance(event, Suspended):
+                    print(f"\nwaiting: {event.prompt}")
+                elif isinstance(event, TurnCompleted):
+                    print(f"\n[{event.usage.output_tokens} tokens out, ${event.cost.total_usd:.4f}]")
+                elif isinstance(event, TurnFailed):
+                    print(f"\nfailed: {event.code}: {event.detail}")
+
+
+asyncio.run(main())
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust title="src/main.rs"
+use borril_runtime::prelude::*;
+use std::io::Write;
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = BorrilRuntime::builder()
+        .sqlite_file("support.db")
+        .agent(AgentDef::new("support").model("anthropic/claude-sonnet-5-5"))
+        .build()
+        .await?;
+
+    let session = runtime.session("support", "user-42");
+    let mut stream = session.send("Where is my order A-1042?").await?;
+    while let Some(event) = stream.next().await {
+        match event {
+            AgentEvent::MessageDelta { delta, .. } => {
+                print!("{delta}");
+                std::io::stdout().flush()?;
+            }
+            AgentEvent::ToolCallStarted { tool_name, args, .. } => println!("\n-> {tool_name}({args})"),
+            AgentEvent::ToolCallFinished { tool_name, is_error, .. } => {
+                println!("<- {tool_name} {}", if is_error { "failed" } else { "ok" });
+            }
+            AgentEvent::Suspended { interaction, .. } => println!("\nwaiting: {}", interaction.prompt),
+            AgentEvent::TurnFinished { outcome, .. } => println!("\n[{outcome:?}]"),
+            _ => {}
+        }
+    }
+    runtime.shutdown().await;
+    Ok(())
+}
+```
+
+</Tab>
+</Tabs>
+
+The stream ends after its terminal event: a completed or failed turn, or a suspension. In Python, `session.stream(...)` returns a `TurnStream`. The turn starts when you begin iterating, and `async with` guarantees cleanup. In Rust, `Session::send` starts the turn and returns a `TurnStream`, a `futures::Stream` of `AgentEvent`. `TurnStream::collect_result()` drains it and returns the `TurnResult`, which is what `Session::run` does.
+
+`agent.stream(message, session="user-42")` is a shortcut for `agent.session("user-42").stream(message)`. `session.resume_stream(...)` and `submit_stream(...)` return the same kind of stream for a resumed turn and for a typed line that may hold slash commands.
+
+## Read the events
+
+| What happens | Python | Rust `AgentEvent` |
+| --- | --- | --- |
+| A piece of the answer | `TextDelta` (`text`, `stream_gen`) | `MessageDelta` (`delta`), between `MessageStart` and `MessageEnd` |
+| A piece of reasoning | `ReasoningDelta` (`text`) | `ReasoningDelta` (`delta`) |
+| A piece of a tool call's arguments | `ToolArgsDelta` (`name`, `call_id`, `delta`) | `ToolCallArgsDelta` |
+| A tool call starts, with full arguments | `ToolCall` (`name`, `args`, `call_id`) | `ToolCallStarted` |
+| A tool reports progress | `ToolProgress` (`message`, `data`) | `ToolCallProgress` |
+| A tool call ends | `ToolResult` (`is_error`, `content`, `details`) | `ToolCallFinished` (`result`, `is_error`, `duration_ms`, `details`) |
+| The judge decided a call | `ToolJudged` (`verdict`, `reason`) | `ToolJudged` |
+| One model call's tokens and cost | `CallUsage` (`usage`, `cost`, `context`) | `Usage` |
+| A failed model call is retried | `Retrying` (`attempt`, `reason`, `delay_ms`) | `Retrying`, `StreamReset` |
+| The history is compacted | `Compaction` (`phase`) | `CompactionStarted`, `Compaction`, `CompactionFailed` |
+| The turn waits for a person | `Suspended` | `Suspended` |
+| The turn ends | `TurnCompleted` or `TurnFailed` | `TurnFinished` (`outcome`) |
+| Events were dropped under load | `Gap` | `Gap` |
+
+Python delivers events it has no class for as `RawEvent`, with the wire `type` and `data`; ignore those you don't need. The [Python events reference](/docs/reference/python/events) and [Rust runtime reference](/docs/reference/rust/runtime) list every field, and [Events](/docs/concepts/events) explains which events are stored and replayed and which are live only.
+
+A few rules make rendering correct:
+
+- **Treat the final text as the answer.** A failed model call may be retried after some text already streamed. In Python, `TextDelta.stream_gen` increases for the new attempt and a `Retrying` event arrives; discard the partial text when either happens. In Rust, `StreamReset` and `Retrying` mean the same. `TurnCompleted.text` (or `TurnResult.text`) is always the committed answer, so replace what you streamed with it at the end.
+- **Argument deltas are display data.** They let you show a long file write as the model writes it. They may stop short and are never used to run the call; the complete arguments arrive on `ToolCall` / `ToolCallStarted`.
+- **`ToolResult.content` in Python** holds the result of a tool that your process ran and that succeeded. For a failed call, and for tools that run inside the daemon, it is `None`, so use `is_error` and `details`. The SDK fills `content` from your function's return value before Borril masks secrets in it, so don't send it to a browser or log it unfiltered.
+- **`details` are for people.** A tool's display details, such as a diff, arrive on the finished event and never reach the model. See [Define tools](/docs/guides/tools#return-a-result).
+- **A cancelled turn** ends with `TurnFailed` whose `code` is `"Cancelled"` in Python, and with a failed `TurnOutcome` in Rust.
+
+## Render in a terminal
+
+`TerminalPrinter` renders any Python event stream as a readable transcript: answer text, dimmed reasoning, tool calls with arrows, retries, failures and approvals.
+
+```python
+from borril import TerminalPrinter
+
+printer = TerminalPrinter(reasoning=True, tools=True, usage=True)
+printer.start_turn()
+async for event in session.stream("Find me a blue mug under 20 EUR."):
+    printer.handle(event)
+```
+
+```text
+→ search_products(query="blue mug")
+  ← Harbour mug, 14 EUR, in stock in blue
+The Harbour mug is 14 EUR and comes in blue.
+1,204 in · 38 out · $0.0042
+```
+
+`session.print(message)` and `agent.print(message, session=...)` do the same in one call and return the `TurnReply`; `agent.ask(message, stream=True)` does it from synchronous code. The printer uses color when the output is a terminal, honours `NO_COLOR` and `FORCE_COLOR`, and strips control characters from model text.
+
+## Stream to a web page
+
+Server-sent events fit a turn's stream: one HTTP response, one event per line, and the browser's `EventSource` or `fetch` reads them. This example uses Starlette, but any async framework with a streaming response works the same way.
+
+```python title="app.py"
+import json
+from contextlib import asynccontextmanager
+
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import StreamingResponse
+from starlette.routing import Route
+
+from borril import Agent, Suspended, TextDelta, ToolCall, ToolResult, TurnCompleted, TurnFailed
+
+agent = Agent(name="support", model="anthropic/claude-sonnet-5-5", db="support.db")
+
+
+def sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+
+async def chat(request: Request) -> StreamingResponse:
+    user_id = request.headers["x-user-id"]
+    message = (await request.json())["message"]
+
+    async def events():
+        async with agent.stream(message, session=user_id) as stream:
+            async for event in stream:
+                if isinstance(event, TextDelta):
+                    yield sse("text", {"text": event.text, "gen": event.stream_gen})
+                elif isinstance(event, ToolCall):
+                    yield sse("tool", {"name": event.name, "args": event.args})
+                elif isinstance(event, ToolResult):
+                    yield sse("tool_done", {"name": event.name, "error": event.is_error})
+                elif isinstance(event, Suspended):
+                    yield sse("approval", {"id": event.interaction_id, "prompt": event.prompt})
+                elif isinstance(event, TurnCompleted):
+                    yield sse("done", {"text": event.text})
+                elif isinstance(event, TurnFailed):
+                    yield sse("error", {"code": event.code, "detail": event.detail})
+
+    return StreamingResponse(events(), media_type="text/event-stream")
+
+
+@asynccontextmanager
+async def lifespan(app: Starlette):
+    async with agent:
+        yield
+
+
+app = Starlette(routes=[Route("/chat", chat, methods=["POST"])], lifespan=lifespan)
+```
+
+A request for a short answer produces:
+
+```text
+event: tool
+data: {"name": "look_up_order", "args": {"order_id": "A-1042"}}
+
+event: tool_done
+data: {"name": "look_up_order", "error": false}
+
+event: text
+data: {"text": "Your order A-1042 was delivered.", "gen": 1}
+
+event: done
+data: {"text": "Your order A-1042 was delivered."}
+```
+
+Read the user id from your own authentication, not from a header the browser sets. It is the session key, so it decides whose conversation the message joins. One `Agent` serves every user: each request opens its own stream on its own session.
+
+<Callout type="warn">
+Leaving the `async with` block closes the stream, and closing a stream cancels its turn if it has not finished. When the browser disconnects mid-turn, the framework stops the generator and the turn is cancelled. To let turns finish without a listener, run them with `session.run(...)` in a background task and have the page follow them separately; [Build a web app](/docs/guides/web-apps) shows the patterns.
+</Callout>
+
+When the stream sends `approval`, the page shows the question and posts the answer to another route that calls `session.resume_stream(...)` and streams the rest of the turn the same way. See [Ask a person before acting](/docs/guides/approvals).
+
+## Steer or cancel a running turn
+
+A person often types while the agent works: a correction ("only blue ones"), or a new request. Send a correction into the running turn with `steer`:
+
+<Tabs items={['Python', 'Rust']}>
+<Tab value="Python">
+
+```python
+async with session.stream("Find me a mug under 20 EUR.") as stream:
+    async for event in stream:
+        if isinstance(event, ToolCall) and event.name == "search_products":
+            result = await stream.steer("Only blue ones, please.")
+            if not result["applied"]:
+                await session.run("Only blue ones, please.")
+```
+
+`session.steer(text)` does the same from code that doesn't hold the stream, such as another request handler.
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+let applied = session.steer("Only blue ones, please.").await?;
+if !applied {
+    session.run("Only blue ones, please.").await?;
+}
+```
+
+</Tab>
+</Tabs>
+
+A steer is accepted only when the running turn will read it in another model call. If the model hasn't produced output yet, its call restarts with the steer; otherwise the steer joins the next call. Borril refuses a steer, and reports `applied` as false, when no turn is running, the turn waits on an approval, or its final answer is already being committed. Send the text as a normal message then: a message never interrupts, and always becomes its own turn after the current one.
+
+To stop a turn:
+
+<Tabs items={['Python', 'Rust']}>
+<Tab value="Python">
+
+```python
+await stream.cancel()                 # this turn
+await stream.cancel(scope="tree")     # this turn and the subagents it spawned
+await session.cancel()                # the session's running turn, from anywhere
+```
+
+</Tab>
+<Tab value="Rust">
+
+```rust
+session.cancel().await;                                // the turn and its subagents
+session.cancel_with_scope(CancelScope::Turn).await;    // the turn only
+```
+
+</Tab>
+</Tabs>
+
+Python's default scope is `"turn"`; Rust's `Session::cancel` cancels the whole tree. A tool that is running when the turn is cancelled sees its cancellation token fire (Rust) or its task cancelled (Python). The turn's history up to the cancellation stays, so the next message continues from it.
+
+## Watch a session you didn't start
+
+A turn started by a schedule, a proactive wake or another process doesn't come with a stream in your hands. Subscribe to the session instead: `BorrilClient.subscribe_stream(instance_id, ...)` in Python and `Session::events()` in Rust deliver the same events for every turn of the session. [Events](/docs/concepts/events) and [Attach to a running app](/docs/cli/attach) cover following a session from elsewhere.
+
+## Next steps
+
+- [Ask a person before acting](/docs/guides/approvals): answer the `Suspended` events your stream shows.
+- [Build a web app](/docs/guides/web-apps): many users, one agent, a shared daemon.
+- [Events](/docs/concepts/events): live and stored events, gaps and replay.
+- [Python events reference](/docs/reference/python/events).
