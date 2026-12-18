@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +13,16 @@ from borril import Agent, BorrilClient, BorrilRpcError, PermissionMode, Sandbox
 
 MODEL = "anthropic_mock/claude-sonnet-4-5"
 PROBE = "ulimit -St; ulimit -n; grep -c : /proc/net/dev"
+RESULT_HEADER_KEYS = {
+    "id",
+    "status",
+    "exit_code",
+    "signal",
+    "timed_out",
+    "cancelled",
+    "sandboxed",
+    "running_secs",
+}
 
 
 def bash_output(body: dict, call_id: str) -> list[str]:
@@ -24,7 +33,10 @@ def bash_output(body: dict, call_id: str) -> list[str]:
         content = content[
             content.index(">\n") + 2 : content.rindex("\n</untrusted_data>")
         ]
-    return json.loads(content)["output"].split()
+    lines = str(content).split("\n")
+    if lines and lines[0].split(":", 1)[0] in RESULT_HEADER_KEYS:
+        lines = lines[1:]
+    return "\n".join(lines).split()
 
 
 class TestSandboxSettings(unittest.TestCase):
