@@ -4,7 +4,7 @@ use crate::link::{
 };
 use crate::ui::{HostLink, Ready};
 use borril_runtime::BorrilRuntime;
-use borrild::launch::{DaemonOptions, launch};
+use borrild::launch::DaemonOptions;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -171,7 +171,7 @@ pub async fn serve_host<R, W>(
         let args = daemon_args.clone();
         async move {
             let opts = daemon_options(args).map_err(Box::<dyn std::error::Error>::from)?;
-            launch(opts).await
+            crate::connect::launch_with_store(opts).await
         }
     })
     .await;

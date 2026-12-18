@@ -58,6 +58,7 @@ enum LocalAction {
     Reasoning,
     Plan,
     Clear,
+    Connect,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -171,6 +172,17 @@ const COMMANDS: &[CommandSpec] = &[
         .ui()
         .read_only()
         .action(LocalAction::Expand),
+    CommandSpec::new("connect")
+        .menu(
+            "Store a model provider's API key and use it; the key is asked for, never typed \
+             after the command",
+            None,
+        )
+        .added()
+        .ui()
+        .offline()
+        .read_only()
+        .action(LocalAction::Connect),
     CommandSpec::new("clear")
         .menu("Clear this agent's conversation and memory", None)
         .ui()
@@ -636,6 +648,7 @@ struct Ui<W: Write> {
     listing_files: bool,
     last_interrupt: Option<Instant>,
     exit: bool,
+    connect_requested: bool,
 }
 
 fn model_value_name(model: &Value) -> String {
@@ -1537,8 +1550,63 @@ impl<W: Write> Ui<W> {
                 let refusal = self.refusal();
                 self.say(refusal, Tone::Notice);
             }
+            LocalAction::Connect if !rest.trim().is_empty() => self.say(
+                "✗ /connect takes no arguments: it asks for the key without showing it, so the \
+                 key stays out of the input history, the transcript and /export",
+                Tone::Error,
+            ),
+            LocalAction::Connect => match &self.backend {
+                Some(Backend::Local(_)) => self.connect_requested = true,
+                Some(Backend::Remote(_)) => self.say(
+                    "/connect works only in the terminal that runs the agent: this one is \
+                     attached to another process, and a key never crosses the attach socket. \
+                     Run /connect there, or `borril connect PROVIDER` and restart it",
+                    Tone::Notice,
+                ),
+                None => self.say("/connect is available once the agent is ready", Tone::Dim),
+            },
         }
         true
+    }
+
+    async fn connected(&mut self, connected: crate::connect::Connected) {
+        let Some(Backend::Local(runtime)) = self.backend.clone() else {
+            return;
+        };
+        if let Err(e) = crate::connect::apply(&runtime, &connected).await {
+            self.say(format!("✗ {}", clean_line(&e)), Tone::Error);
+            return;
+        }
+        self.say(
+            format!("connected {}", clean_line(&connected.provider)),
+            Tone::Dim,
+        );
+        let registered: Vec<String> = runtime
+            .list_providers()
+            .await
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        let current = self.status.model.as_ref().map(|m| m.provider.clone());
+        if current.as_ref().is_some_and(|p| registered.contains(p)) {
+            return;
+        }
+        match crate::connect::model_for(runtime.catalog(), &connected.provider) {
+            Some(model) => {
+                if let Some(session) = self.session.clone() {
+                    self.say(format!("switching to {}", clean_line(&model)), Tone::Dim);
+                    self.queue_job(Job::Submit(session, format!("/model {model}")));
+                }
+            }
+            None => self.say(
+                format!(
+                    "{} lists no models; choose one with /model {}/MODEL",
+                    clean_line(&connected.provider),
+                    clean_line(&connected.provider)
+                ),
+                Tone::Dim,
+            ),
+        }
     }
 
     fn set_plan(&mut self, plan: bool) {
@@ -2506,6 +2574,7 @@ pub async fn run<W: Write>(
         listing_files: false,
         last_interrupt: None,
         exit: false,
+        connect_requested: false,
     };
     ui.refresh();
     ui.screen.frame()?;
@@ -2534,6 +2603,34 @@ pub async fn run<W: Write>(
                         }
                     } else {
                         ui.on_action(action).await;
+                    }
+                    if std::mem::take(&mut ui.connect_requested) {
+                        drop(keys);
+                        let _ = ui.screen.finish();
+                        crate::terminal::restore();
+                        let catalog = match &ui.backend {
+                            Some(Backend::Local(runtime)) => runtime.catalog().clone(),
+                            _ => borril_providers::ModelCatalog::builtin_shared(),
+                        };
+                        let suggested = ui.status.model.as_ref().map(|m| m.provider.clone());
+                        let outcome = tokio::task::spawn_blocking(move || {
+                            let creds = crate::credentials::Credentials::from_env(|n| {
+                                std::env::var(n).ok()
+                            })?;
+                            crate::connect::setup_interactive(&catalog, &creds, suggested.as_deref())
+                        })
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r);
+                        let resumed = crate::terminal::resume();
+                        keys = EventStream::new();
+                        ui.screen.invalidate();
+                        resumed?;
+                        match outcome {
+                            Ok(Some(connected)) => ui.connected(connected).await,
+                            Ok(None) => ui.say("/connect cancelled", Tone::Dim),
+                            Err(e) => ui.say(format!("✗ {}", clean_line(&e)), Tone::Error),
+                        }
                     }
                     ui.list_files();
                     now_frame = true;

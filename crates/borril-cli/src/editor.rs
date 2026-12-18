@@ -141,6 +141,13 @@ impl Editor {
         if line.trim().is_empty() || self.history.last().map(String::as_str) == Some(line) {
             return;
         }
+        if line
+            .trim_start()
+            .strip_prefix("/connect")
+            .is_some_and(|rest| rest.starts_with(char::is_whitespace) && !rest.trim().is_empty())
+        {
+            return;
+        }
         self.history.push(line.to_string());
     }
 
@@ -608,6 +615,21 @@ mod tests {
         assert_eq!(e.text(), "/c");
         typed(&mut e, "x");
         assert!(e.menu().is_none());
+    }
+
+    #[test]
+    fn a_key_typed_after_connect_never_reaches_the_history() {
+        let mut e = editor();
+        typed(&mut e, "first");
+        e.handle(key(KeyCode::Enter));
+        e.set_text("/connect sk-ant-typed-0123456789");
+        e.handle(key(KeyCode::Enter));
+        e.set_text("/connect");
+        e.handle(key(KeyCode::Enter));
+        e.handle(key(KeyCode::Up));
+        assert_eq!(e.text(), "/connect");
+        e.handle(key(KeyCode::Up));
+        assert_eq!(e.text(), "first");
     }
 
     #[test]

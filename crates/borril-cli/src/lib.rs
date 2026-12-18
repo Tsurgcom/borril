@@ -9,6 +9,8 @@
 pub mod agent_file;
 pub mod agents;
 pub mod cli;
+pub mod connect;
+pub mod credentials;
 pub mod dialog;
 pub mod diff;
 pub mod editor;

@@ -115,6 +115,21 @@ pub enum Command {
             Exits with 1 when a check fails."
     )]
     Doctor(DoctorArgs),
+    /// Store a model provider's API key
+    #[command(
+        long_about = "Store a model provider's API key, or a local provider's base URL, in \
+            Borril's credential store.\n\n\
+            The key is read from stdin, one line, never from the command line; in a terminal \
+            it is not echoed. It goes to the OS keychain when one answers, else to \
+            credentials.toml in Borril's data directory ($BORRIL_HOME, else \
+            $XDG_DATA_HOME/borril, else ~/.local/share/borril), a file only you can read. \
+            borril reads provider keys only from this store, never from the environment.",
+        after_help = "Examples:\n  borril connect anthropic\n  \
+            pass show anthropic | borril connect anthropic\n  \
+            borril connect ollama --base-url http://127.0.0.1:11434/v1\n  \
+            borril connect --list\n  borril connect --remove anthropic"
+    )]
+    Connect(ConnectArgs),
     /// Print a shell completion script
     #[command(long_about = "Print a completion script for SHELL to stdout.\n\n\
             For example: borril completions bash > ~/.local/share/bash-completion/completions/borril")]
@@ -426,6 +441,31 @@ pub struct DoctorArgs {
     /// or ~/.config/borril/borril.toml); doctor connects to the MCP servers it configures
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     pub config: Option<PathBuf>,
+}
+
+/// Flags of `borril connect`.
+#[derive(Debug, Args)]
+pub struct ConnectArgs {
+    /// The provider, such as anthropic or openai (`--list` shows them)
+    #[arg(
+        value_name = "PROVIDER",
+        required_unless_present_any = ["list", "remove"],
+        conflicts_with_all = ["list", "remove"]
+    )]
+    pub provider: Option<String>,
+    /// List the providers and whether each has a stored key, without showing keys
+    #[arg(long, conflicts_with = "remove")]
+    pub list: bool,
+    /// Remove what is stored for PROVIDER
+    #[arg(long, value_name = "PROVIDER")]
+    pub remove: Option<String>,
+    /// Where to keep the key: keychain or file (default: [credentials] store in the config
+    /// file, else the keychain when one answers, else the file)
+    #[arg(long, value_name = "STORE")]
+    pub store: Option<String>,
+    /// Store a base URL for a local provider that needs no key, instead of reading a key
+    #[arg(long, value_name = "URL")]
+    pub base_url: Option<String>,
 }
 
 /// Flags of the hidden `borril attach`.
