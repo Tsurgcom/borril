@@ -598,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn agents_commands_only_read() {
+    fn agents_commands_read_except_delete() {
         let Command::Agents(AgentsCommand::List(list)) =
             parse(&["agents", "list", "coach.py", "--json"])
                 .unwrap()
@@ -618,9 +618,17 @@ mod tests {
         assert_eq!(history.agent.agent, "chat");
         assert_eq!(history.agent.user.as_deref(), Some("ada"));
         assert_eq!(history.last, 3);
+        let Command::Agents(AgentsCommand::Delete(delete)) =
+            parse(&["agents", "delete", "chat", "--user", "bob", "--write", "-y"])
+                .unwrap()
+                .command
+        else {
+            panic!("not agents delete");
+        };
+        assert!(delete.write && delete.yes && !delete.all_users);
         assert_eq!(
-            kind(&["agents", "delete", "chat"]),
-            ErrorKind::InvalidSubcommand
+            kind(&["agents", "delete", "chat", "--all-users", "--user", "bob"]),
+            ErrorKind::ArgumentConflict
         );
         assert_eq!(
             kind(&["agents", "show", "chat", "--write"]),
