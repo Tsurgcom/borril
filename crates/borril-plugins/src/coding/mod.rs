@@ -227,7 +227,7 @@ struct BashStopArgs {
 ///     .plugin(CodingPlugin::new("/home/me/src/app").os_sandbox(OsSandbox::new()))
 ///     .build()
 ///     .await?;
-/// rt.register_agent(AgentDef::new("coder").model("anthropic/claude-sonnet-4-5").plugin("coding"))
+/// rt.register_agent(AgentDef::new("coder").model("anthropic/claude-sonnet-5-5").plugin("coding"))
 ///     .await?;
 /// # Ok(())
 /// # }

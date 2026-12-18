@@ -53,7 +53,7 @@ struct FetchArgs {
 /// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
 /// let rt = BorrilRuntime::builder()
 ///     .plugin(WebPlugin::new())
-///     .agent(AgentDef::new("researcher").model("anthropic/claude-sonnet-4-5").plugin("web"))
+///     .agent(AgentDef::new("researcher").model("anthropic/claude-sonnet-5-5").plugin("web"))
 ///     .build()
 ///     .await?;
 /// # let _ = rt;

@@ -38,6 +38,12 @@ name, for example `Agent(plugins=["sandbox"])` in Python.
   `write_file`, `edit_file`, `list_files`, and `bash` running inside
   [bubblewrap](https://github.com/containers/bubblewrap) under resource limits. Needs `bwrap`
   installed and unprivileged user namespaces. See [The sandbox](#the-sandbox).
+- `web` ([`WebPlugin`]): `web_fetch` reads an http or https page as readable text, turning
+  HTML into markdown and cutting long pages. Its rule subject is the URL's host, so rules such
+  as `web_fetch(docs.rs)` match. A request to a loopback, private, link-local or otherwise
+  internal address asks a person first, in every permission mode, after DNS resolution and
+  again on every redirect; the connection goes to the checked address. Fetched content is
+  untrusted, so the model sees it inside an `untrusted_data` mark and the judge never sees it.
 - WebAssembly plugins ([`WasmPlugin`], cargo feature `wasm`, on by default): tools written in
   any language that compiles to WebAssembly, loaded from a `.wasm` file. See below.
 
@@ -151,8 +157,11 @@ new one. Hosts that touch workspace files themselves can hold a [`WorkspaceLease
 `SandboxPlugin::lease_workspace`.
 
 `SandboxPlugin::remove_workspace` deletes one instance's workspace, waiting for calls that
-are using it. The runtime calls it through `Plugin::on_instance_deleted` when an instance is
-deleted, and hosts that remove data themselves can call it directly.
+are using it. When an instance is deleted with
+[`BorrilRuntime::delete_instance`](borril_runtime::BorrilRuntime::delete_instance),
+[`BorrilRuntime::delete_key`](borril_runtime::BorrilRuntime::delete_key) or
+[`Session::delete`](borril_runtime::Session::delete), the runtime calls it through
+`Plugin::on_instance_deleted`; hosts that remove data themselves can call it directly.
 
 ### Network per template
 
