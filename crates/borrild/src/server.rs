@@ -711,6 +711,7 @@ enum PostReplyForward {
         until_terminal: bool,
         fanout_rx: broadcast::Receiver<FanoutEvent>,
         sub_cancel: CancellationToken,
+        check_cursor: bool,
     },
 }
 
@@ -4864,6 +4865,7 @@ async fn handle_subscribe(
         until_terminal: p.until_terminal,
         fanout_rx,
         sub_cancel,
+        check_cursor: checked,
     };
     (Ok(reply), Some(fwd))
 }
@@ -5802,6 +5804,7 @@ fn spawn_event_forwarder(
                     conn_shutdown,
                     peer_closed,
                     None,
+                    false,
                 )
                 .await;
             }
@@ -5817,6 +5820,7 @@ fn spawn_event_forwarder(
                 until_terminal,
                 fanout_rx,
                 sub_cancel,
+                check_cursor,
             } => {
                 forward_fanout_to_peer(
                     state.clone(),
@@ -5831,6 +5835,7 @@ fn spawn_event_forwarder(
                     conn_shutdown,
                     peer_closed,
                     Some(sub_cancel),
+                    check_cursor,
                 )
                 .await;
 
@@ -5943,6 +5948,7 @@ async fn forward_fanout_to_peer(
     conn_shutdown: CancellationToken,
     peer_closed: CancellationToken,
     sub_cancel: Option<CancellationToken>,
+    check_cursor: bool,
 ) {
     let model_info = state.runtime.template_primary_model(&template_id).await;
     let parsed_id = parse_instance_id(&instance_id).ok();
@@ -5966,18 +5972,22 @@ async fn forward_fanout_to_peer(
 
     if explicit_subscription {
         loop {
-            let Some(page) = replay_page_cancellable(
-                &replay,
-                &mut outbox_cursor,
-                stop_on_terminal || filter_turn_id.is_some(),
-                cancellation(),
-            )
-            .await
-            else {
-                return;
+            let page = tokio::select! {
+                biased;
+                () = cancellation() => return,
+                page = replay.checked_page(
+                    &mut outbox_cursor,
+                    stop_on_terminal || filter_turn_id.is_some(),
+                    check_cursor,
+                ) => page,
             };
             match page {
                 OutboxPage::Terminal => return,
+                OutboxPage::Expired => {
+                    send_stream_gap(&state, &peer, &instance_id, "", "events", 0, outbox_cursor)
+                        .await;
+                    return;
+                }
                 OutboxPage::More => {}
                 OutboxPage::Drained => break,
             }
@@ -6382,6 +6392,7 @@ enum OutboxPage {
     More,
     Drained,
     Terminal,
+    Expired,
 }
 
 struct StreamPeer {
@@ -6431,6 +6442,15 @@ struct OutboxReplay<'a> {
 
 impl OutboxReplay<'_> {
     async fn page(&self, cursor: &mut u64, stop_on_terminal: bool) -> OutboxPage {
+        self.checked_page(cursor, stop_on_terminal, false).await
+    }
+
+    async fn checked_page(
+        &self,
+        cursor: &mut u64,
+        stop_on_terminal: bool,
+        check_cursor: bool,
+    ) -> OutboxPage {
         let Some(id) = self.parsed_id else {
             return OutboxPage::Drained;
         };
@@ -6442,6 +6462,15 @@ impl OutboxReplay<'_> {
         else {
             return OutboxPage::Drained;
         };
+        if check_cursor {
+            let still_stored = match CursorBounds::of(self.state, id).await {
+                Ok(bounds) => bounds.check(*cursor).is_ok(),
+                Err(_) => false,
+            };
+            if !still_stored {
+                return OutboxPage::Expired;
+            }
+        }
         let starting_seq = *cursor;
         let has_more = events.len() == OUTBOX_PAGE_SIZE;
         for record in events {
