@@ -132,7 +132,7 @@ git log --oneline v0.2..HEAD | borril run writer.json
 `borril run` never attaches to another process. If a terminal or an app holds the database, it exits with status 2 instead of waiting. For a Python agent it says:
 
 ```text
-borril: borril run can't attach to another process yet
+borril: the database is held by another process; use borril repl or borril attach for interactive use
 ```
 
 For a JSON agent the message names the database's lock, which another process holds.

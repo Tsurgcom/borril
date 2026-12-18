@@ -1374,7 +1374,10 @@ async fn run_target(target: Target, who: Who, opts: OneTurn) -> ExitCode {
             let key = ready.who.user.clone();
             let Backend::Local(runtime) = ready.backend.clone() else {
                 started.stop().await;
-                return turn_error(output, "borril run can't attach to another process yet");
+                return turn_error(
+                    output,
+                    "the database is held by another process; use borril repl or borril attach for interactive use",
+                );
             };
             if output == Output::Jsonl {
                 let model = runtime
