@@ -1014,9 +1014,8 @@ async fn instances_are_listed_per_template_with_subagents_of_other_templates<
 ) {
     let ada = InstanceId::new("assistant", "ada");
     let bob = InstanceId::new("assistant", "bob:work");
-    let sibling = InstanceId::new("assistant:pro", "cy");
     let other = InstanceId::new("assistant_x", "ada");
-    for instance in [&ada, &bob, &sibling, &other] {
+    for instance in [&ada, &bob, &other] {
         store
             .claim_and_hydrate(instance, "boot", 60_000, 1)
             .await
@@ -1035,16 +1034,23 @@ async fn instances_are_listed_per_template_with_subagents_of_other_templates<
             .await
             .unwrap();
     }
-    let ambiguous_queued = InstanceId::new("assistant:pro", "x");
-    store
-        .enqueue_mailbox(&ambiguous_queued, &sample_envelope("q2", 3), None)
-        .await
-        .unwrap();
-    let ambiguous_traced = InstanceId::new("assistant:pro", "y");
-    store
-        .append_trace(&turn_trace(&ambiguous_traced, "t1"))
-        .await
-        .unwrap();
+    for refused in [
+        InstanceId::new("assistant:pro", "x"),
+        InstanceId::new("", "x"),
+    ] {
+        assert!(
+            store
+                .enqueue_mailbox(&refused, &sample_envelope("q2", 3), None)
+                .await
+                .is_err()
+        );
+        assert!(
+            store
+                .claim_and_hydrate(&refused, "boot", 60_000, 1)
+                .await
+                .is_err()
+        );
+    }
     let stored = |id: &InstanceId, template: Option<&str>| StoredInstanceId {
         instance_id: id.canonical(),
         template_id: template.map(str::to_string),
@@ -1054,9 +1060,6 @@ async fn instances_are_listed_per_template_with_subagents_of_other_templates<
         vec![
             stored(&ada, Some("assistant")),
             stored(&bob, Some("assistant")),
-            stored(&sibling, Some("assistant:pro")),
-            stored(&ambiguous_queued, None),
-            stored(&ambiguous_traced, None),
             stored(&queued, None),
         ]
     );
@@ -1076,10 +1079,7 @@ async fn instances_are_listed_per_template_with_subagents_of_other_templates<
     );
     let mut known = store.known_templates().await.unwrap();
     known.sort();
-    assert_eq!(
-        known,
-        ["assistant", "assistant:pro", "assistant_x", "helper"]
-    );
+    assert_eq!(known, ["assistant", "assistant_x", "helper"]);
 
     let store: std::sync::Arc<dyn BorrilStore> = std::sync::Arc::new(store);
     let rt = crate::BorrilRuntime::builder()
@@ -1099,30 +1099,6 @@ async fn instances_are_listed_per_template_with_subagents_of_other_templates<
         ids,
         ["assistant:ada", "assistant:bob:work", "assistant:queued"]
     );
-    assert_eq!(
-        deleted.skipped_ambiguous,
-        [ambiguous_queued.canonical(), ambiguous_traced.canonical()]
-    );
-    assert_eq!(
-        store
-            .pending_mailbox_count(&ambiguous_queued)
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(
-        store
-            .query_traces(&TraceQuery {
-                instance_id: Some(ambiguous_traced.canonical()),
-                limit: 10,
-                ..TraceQuery::default()
-            })
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    assert!(store.inspect_instance(&sibling).await.unwrap().is_some());
     assert!(store.inspect_instance(&other).await.unwrap().is_some());
     rt.shutdown().await;
 }

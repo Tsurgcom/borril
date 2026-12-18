@@ -1019,7 +1019,6 @@ class TestSdkSurface(GatewayCase):
         await client.connect()
         self.addAsyncCleanup(client.close)
 
-    @unittest.expectedFailure
     async def test_colon_agent_names_are_refused(self) -> None:
         """Colon ban: an agent name with a colon is refused before it reaches the wire."""
         with self.assertRaises(ValueError):

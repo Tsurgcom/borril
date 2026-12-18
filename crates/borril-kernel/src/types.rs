@@ -9,7 +9,55 @@ pub struct InstanceId {
     pub key: String,
 }
 
+/// Checks that `name` can name an agent or template: non-empty and without `:`.
+///
+/// An instance id is `{agent}:{key}` split at the first colon, so a colon in the agent
+/// name would make another agent's key ambiguous. Keys may contain colons.
+///
+/// # Errors
+///
+/// Returns a message naming the problem when `name` is empty or contains `:`.
+pub fn validate_agent_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("invalid agent name: must not be empty".into());
+    }
+    if name.contains(':') {
+        return Err(format!(
+            "invalid agent name '{name}': must not contain ':', which separates an agent from a key"
+        ));
+    }
+    Ok(())
+}
+
 impl InstanceId {
+    /// Builds an instance id from untrusted input, refusing an agent name that
+    /// [`validate_agent_name`] rejects or an empty key.
+    ///
+    /// # Errors
+    ///
+    /// Returns the validator's message, or one for an empty key.
+    pub fn try_new(template_id: impl Into<String>, key: impl Into<String>) -> Result<Self, String> {
+        let id = Self::new(template_id, key);
+        id.validate()?;
+        Ok(id)
+    }
+
+    /// Checks the agent name with [`validate_agent_name`] and that the key is non-empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the problem.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_agent_name(&self.template_id)?;
+        if self.key.is_empty() {
+            return Err(format!(
+                "invalid instance id for agent '{}': the key must not be empty",
+                self.template_id
+            ));
+        }
+        Ok(())
+    }
+
     pub fn new(template_id: impl Into<String>, key: impl Into<String>) -> Self {
         Self {
             template_id: template_id.into(),

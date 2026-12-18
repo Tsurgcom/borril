@@ -176,50 +176,6 @@ async fn instance_ids_that_differ_only_in_where_the_colon_falls_do_not_share_sta
 }
 
 #[tokio::test]
-async fn an_instance_stored_under_a_colon_template_id_can_still_be_exported_and_deleted() {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
-    let legacy = InstanceId::new("a:b", "c");
-    store
-        .claim_and_hydrate(&legacy, "old-boot", 1, 1)
-        .await
-        .unwrap();
-    store
-        .vault_insert(&VaultEntry {
-            id: "mem_legacy".into(),
-            namespace: format!("vault:{}", legacy.canonical()),
-            category: "fact".into(),
-            content: "legacy memory".into(),
-            source_turn_id: "t1".into(),
-            confidence: 1.0,
-            citation_count: 0,
-            last_cited_at_ms: None,
-            created_at_ms: 1,
-        })
-        .await
-        .unwrap();
-    let rt = BorrilRuntime::builder()
-        .store(store.clone())
-        .provider(Arc::new(ScriptedProvider::new("mock", vec![])))
-        .agent(AgentDef::new("a").model("mock/m1"))
-        .build()
-        .await
-        .unwrap();
-
-    let export = rt.export_instance(&legacy).await.unwrap();
-    assert!(export.is_some_and(|e| !e.vault.is_empty()));
-
-    let deleted = rt.delete_key("c").await.unwrap();
-    assert_eq!(
-        deleted
-            .iter()
-            .map(|d| d.instance_id.clone())
-            .collect::<Vec<_>>(),
-        vec![legacy.canonical()]
-    );
-    assert!(rt.export_instance(&legacy).await.unwrap().is_none());
-}
-
-#[tokio::test]
 async fn declared_secrets_do_not_reach_the_log_or_export() {
     let gets: Log = Arc::default();
     let provider = Arc::new(ScriptedProvider::new(

@@ -328,6 +328,7 @@ impl PostgresStore {
         idempotency_key: Option<&str>,
         max_attempts: u32,
     ) -> Result<EnqueueResult, StoreError> {
+        instance_id.validate().map_err(StoreError::InvalidId)?;
         let id_str = instance_id.canonical();
         let env_json = serde_json::to_string(envelope)?;
         let max_att = i64::from(max_attempts.max(1));
@@ -1220,6 +1221,7 @@ impl BorrilStore for PostgresStore {
         lease_ms: u64,
         now_ms: u64,
     ) -> Result<HydratedInstance, StoreError> {
+        instance_id.validate().map_err(StoreError::InvalidId)?;
         let id_str = instance_id.canonical();
         let now = now_ms as i64;
         let mut client = self.pool.get().await?;
