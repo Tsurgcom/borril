@@ -1,6 +1,7 @@
 mod agent_wire;
 pub mod attach;
 pub mod bridge;
+pub mod credentials;
 pub mod db;
 pub mod launch;
 pub mod methods;
@@ -10,6 +11,7 @@ mod wasm;
 pub mod wire;
 
 pub use agent_wire::wire_agent_event;
+pub use credentials::{GivenCredentials, ProviderCredentials};
 pub use db::{DatabaseHeld, OpenStore, StoreLocation};
 pub use server::{
     DaemonConfig, DaemonState, EnvPolicy, PeerRole, serve_connection, serve_connection_as,
@@ -60,6 +62,11 @@ pub struct BuiltinPlugins {
     /// The project directory of the `coding` plugin, which is registered only when this is
     /// set, because its tools read, write and run commands on the host.
     pub coding_root: Option<PathBuf>,
+    /// Paths `coding` seals from every tool call, approved ones included, such as the
+    /// host's credential store.
+    pub coding_sealed_paths: Vec<PathBuf>,
+    /// Keychain services whose entries `coding`'s `bash` may never read.
+    pub coding_sealed_keychain_services: Vec<String>,
     /// Whether `coding`'s `bash` runs in bubblewrap, using [`Self::sandbox_bwrap`], with the
     /// network as [`Self::sandbox_network`] says.
     pub coding_sandbox: bool,
@@ -104,6 +111,8 @@ impl BuiltinPlugins {
             sandbox_read_only_paths: Vec::new(),
             python_limits: PythonLimits::default(),
             coding_root: None,
+            coding_sealed_paths: Vec::new(),
+            coding_sealed_keychain_services: Vec::new(),
             coding_sandbox: false,
             coding_checkpoints: None,
             coding_checkpoints_off: false,
@@ -323,6 +332,12 @@ pub async fn register_builtin_plugins(
     if let Some(root) = &plugins.coding_root {
         let mut coding =
             CodingPlugin::new(root).instruction_files(!plugins.coding_instructions_off);
+        for path in &plugins.coding_sealed_paths {
+            coding = coding.seal_path(path);
+        }
+        for service in &plugins.coding_sealed_keychain_services {
+            coding = coding.seal_keychain_service(service);
+        }
         if plugins.coding_sandbox {
             coding = coding.os_sandbox(
                 OsSandbox::new()

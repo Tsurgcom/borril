@@ -16,7 +16,7 @@ pub const CONFIG_ENV: &str = "BORRIL_CONFIG";
 /// The environment variable naming the profile.
 pub const PROFILE_ENV: &str = "BORRIL_PROFILE";
 
-const TOP_LEVEL_KEYS: [&str; 10] = [
+const TOP_LEVEL_KEYS: [&str; 11] = [
     "profile",
     "permissions",
     "mcp",
@@ -27,6 +27,7 @@ const TOP_LEVEL_KEYS: [&str; 10] = [
     "production",
     "daemon",
     "agent",
+    "credentials",
 ];
 
 /// A config file that could not be used. Startup stops on it rather than running without it.
@@ -84,6 +85,8 @@ pub struct ConfigFile {
     pub daemon: Map<String, Value>,
     /// The `[agent]` table, which the `borril agent` coding agent reads and checks itself.
     pub agent: Map<String, Value>,
+    /// The `[credentials]` table, which the `borril` CLI reads and checks itself.
+    pub credentials: Map<String, Value>,
     /// MCP servers from the `[mcp.NAME]` tables, for both profiles.
     pub mcp: Vec<ConfigMcpServer>,
     /// MCP servers from `[development.mcp.NAME]`, which replace a shared one of the same name.
@@ -306,6 +309,12 @@ impl ConfigFile {
                         .as_object()
                         .cloned()
                         .ok_or_else(|| invalid("agent must be a table".into()))?;
+                }
+                "credentials" => {
+                    out.credentials = val
+                        .as_object()
+                        .cloned()
+                        .ok_or_else(|| invalid("credentials must be a table".into()))?;
                 }
                 other => {
                     return Err(invalid(format!(

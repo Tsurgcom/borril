@@ -258,12 +258,20 @@ impl RuntimeInner {
     }
 
     pub(crate) fn secrets_of(&self, session: &InstanceId) -> BTreeMap<String, String> {
-        self.secret_flow
+        let mut known = self
+            .host_secrets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(flow) = self
+            .secret_flow
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&session.canonical())
-            .cloned()
-            .unwrap_or_default()
+        {
+            known.extend(flow.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        known
     }
 
     pub(crate) fn permission_scope(
