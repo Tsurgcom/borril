@@ -61,11 +61,11 @@ Hidden entries stay stored. `history` leaves them out, `export` includes them ma
 
 ## Context is passed explicitly
 
-**Decision.** The runtime passes an explicit context to every function. New code adds no task-locals or ambient process state; existing exceptions are the `NEXT_PROXY_TOKEN` and `NEXT_REGISTRATION` atomic counters in `subagent.rs`, the `UMASK_LOCK` mutex in `borrild`'s `sys.rs`, the process-wide built-in catalog cache in `borril-providers`, and the single-threaded WebAssembly guest's `thread_local!` ABI buffers and panic slot and function-local `INSTALL` `Once` panic-hook guard in `borril-plugin-guest`.
+**Decision.** The runtime passes an explicit context to every function. New code adds no task-locals, thread-locals or ambient process state; `AGENTS.md` lists the few existing exceptions.
 
 **Why.** Task-local state is silently lost across `tokio::spawn`, and ambient state has leaked secrets and profiles between sessions in other harnesses. Explicit context makes data flow visible in the signatures.
 
-**Code.** [crates/borril-runtime/src/context.rs](../../crates/borril-runtime/src/context.rs), [crates/borril-runtime/src/subagent.rs](../../crates/borril-runtime/src/subagent.rs), [crates/borrild/src/sys.rs](../../crates/borrild/src/sys.rs), [crates/borril-providers/src/catalog.rs](../../crates/borril-providers/src/catalog.rs), [crates/borril-plugin-guest/src/lib.rs](../../crates/borril-plugin-guest/src/lib.rs)
+**Code.** [crates/borril-runtime/src/context.rs](../../crates/borril-runtime/src/context.rs)
 
 ## A turn ends with an answer
 

@@ -7,8 +7,7 @@ use crate::actor::{
 use crate::compaction::{
     COMPACTION_UNAFFORDABLE, CompactionPipeline, CompactionPipelineError, CompactionReserveOutcome,
     compaction_custom_span, compaction_failure_span, compaction_success_span,
-    derive_compaction_plan, emit_compaction_failed, emit_compaction_finished,
-    emit_compaction_started, reserve_compaction_spend, run_after_compact_hook,
+    derive_compaction_plan, reserve_compaction_spend, run_after_compact_hook,
     run_before_compact_hook, run_compaction_pipeline, settle_compaction_cost,
     transcript_retry_target,
 };
@@ -2699,8 +2698,6 @@ impl ChildLoop {
         new_checkpoint_seq: u64,
     ) -> Result<String, String> {
         let start_ns = now_unix_nano();
-        let bus = self.progress.events.as_ref();
-        emit_compaction_started(bus, &turn_id, reason);
         let conversation_model = match self.template.model_policy.fallback.as_ref() {
             Some(fb) if use_fallback => fb.clone(),
             _ => self.template.model_policy.primary.clone(),
@@ -2719,7 +2716,6 @@ impl ChildLoop {
                     None,
                     None,
                 ));
-                emit_compaction_failed(bus, &turn_id, reason, &detail);
                 return Err(detail);
             }
         };
@@ -2743,7 +2739,6 @@ impl ChildLoop {
                     Some(&conversation_model.provider),
                     Some(&conversation_model.model),
                 ));
-                emit_compaction_failed(bus, &turn_id, reason, &detail);
                 return Err(detail);
             }
         };
@@ -2762,7 +2757,7 @@ impl ChildLoop {
             self.last_model_call_ms,
             now_epoch_ms(),
             conversation_caps.default_cache_ttl_secs,
-            conversation_caps.max_context_tokens,
+            conversation_caps.max_context_tokens.max(transcript_window),
             retry_transcript.is_some(),
         );
         let gate = crate::spend_gate::SpendGate {
@@ -2796,7 +2791,6 @@ impl ChildLoop {
                     Some(&conversation_model.provider),
                     Some(&conversation_model.model),
                 ));
-                emit_compaction_failed(bus, &turn_id, reason, &detail);
                 return Err(detail);
             }
         };
@@ -2818,7 +2812,7 @@ impl ChildLoop {
         else {
             return Err("cancelled".into());
         };
-        let (summary, degraded, cost_usd, out) = match decision {
+        let (summary, _, cost_usd, out) = match decision {
             BeforeCompactDecision::Decline => {
                 let detail = "declined by before_compact hook".to_string();
                 if let Some(held) = held.take() {
@@ -2833,7 +2827,6 @@ impl ChildLoop {
                     None,
                     None,
                 ));
-                emit_compaction_failed(bus, &turn_id, reason, &detail);
                 return Err(detail);
             }
             BeforeCompactDecision::CustomSummary { summary } => {
@@ -2877,7 +2870,6 @@ impl ChildLoop {
                             None,
                             None,
                         ));
-                        emit_compaction_failed(bus, &turn_id, reason, &detail);
                         return Err(detail);
                     }
                 };
@@ -2924,14 +2916,6 @@ impl ChildLoop {
                 start_ns,
             )),
         }
-        emit_compaction_finished(
-            bus,
-            &turn_id,
-            reason,
-            new_checkpoint_seq,
-            degraded,
-            summary.chars().count(),
-        );
         Ok(summary)
     }
 }

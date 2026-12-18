@@ -20,6 +20,7 @@ from typing import (
     Any,
     AsyncGenerator,
     AsyncIterator,
+    Awaitable,
     Callable,
     Mapping,
     Optional,
@@ -1353,9 +1354,23 @@ class BorrilClient:
                 unknown kind, a missing API key, a disallowed environment
                 variable or invalid scripted replies.
         """
-        reply = await self._rpc("registry.register_provider", spec.to_wire())
-        self._providers[spec.id] = spec
-        return reply
+        return await self._cache_unless_rejected(
+            self._rpc("registry.register_provider", spec.to_wire()),
+            lambda: self._providers.__setitem__(spec.id, spec),
+        )
+
+    async def _cache_unless_rejected(
+        self, send: Awaitable[Any], cache: Callable[[], object]
+    ) -> Any:
+        rejected = False
+        try:
+            return await send
+        except BorrilRpcError:
+            rejected = True
+            raise
+        finally:
+            if not rejected:
+                cache()
 
     async def register_pricing(
         self, model_pattern: str, pricing: ModelPricing
@@ -1373,12 +1388,13 @@ class BorrilClient:
         Raises:
             BorrilRpcError: The daemon rejected the request.
         """
-        reply = await self._rpc(
-            "registry.register_pricing",
-            {"model_pattern": model_pattern, "pricing": pricing.to_wire()},
+        return await self._cache_unless_rejected(
+            self._rpc(
+                "registry.register_pricing",
+                {"model_pattern": model_pattern, "pricing": pricing.to_wire()},
+            ),
+            lambda: self._pricing.__setitem__(model_pattern, pricing),
         )
-        self._pricing[model_pattern] = pricing
-        return reply
 
     async def register_skill(self, skill: Skill) -> dict[str, Any]:
         """Registers a skill with the connected daemon.
@@ -1401,9 +1417,10 @@ class BorrilClient:
             BorrilRpcError: The daemon rejected the skill, for example because
                 a resource path is invalid.
         """
-        reply = await self._rpc("registry.register_skill", skill.to_wire())
-        self._skills[skill.name] = skill
-        return reply
+        return await self._cache_unless_rejected(
+            self._rpc("registry.register_skill", skill.to_wire()),
+            lambda: self._skills.__setitem__(skill.name, skill),
+        )
 
     async def register_tool(
         self, tool_or_fn: Tool | Callable[..., Any]
@@ -1425,9 +1442,9 @@ class BorrilClient:
                 cannot register tools.
         """
         tool_obj = _normalize_tool(tool_or_fn)
-        reply = await self._send_register_tool(tool_obj)
-        self.add_tool(tool_obj)
-        return reply
+        return await self._cache_unless_rejected(
+            self._send_register_tool(tool_obj), lambda: self.add_tool(tool_obj)
+        )
 
     def _cache_plugin(
         self, plugin: Plugin, *, content: tuple[Any, ...] | None = None
@@ -1474,8 +1491,10 @@ class BorrilClient:
             await self.register_tool(t)
         for sk in [*plugin.skills, *plugin.pinned_skills]:
             await self.register_skill(sk)
-        reply = await self._rpc("registry.register_plugin", plugin.to_wire())
-        self._cache_plugin(plugin, content=content)
+        reply = await self._cache_unless_rejected(
+            self._rpc("registry.register_plugin", plugin.to_wire()),
+            lambda: self._cache_plugin(plugin, content=content),
+        )
         self._plugins_sent.add(plugin.name)
         return reply
 
@@ -1571,18 +1590,18 @@ class BorrilClient:
         """
         self._validate_template_gates(template)
         resolved = self._resolve_template_tools(template)
-        reply = await self._rpc(
-            "registry.register_template", template.to_wire(resolved)
+        return await self._cache_unless_rejected(
+            self._rpc("registry.register_template", template.to_wire(resolved)),
+            lambda: self._templates.__setitem__(template.id, template),
         )
-        self._templates[template.id] = template
-        return reply
 
     async def _send_upsert_template(
         self, template_id: str, params: dict[str, Any]
     ) -> dict[str, Any]:
-        reply = await self._rpc("template.upsert", params)
-        self._simple_templates[template_id] = params
-        return reply
+        return await self._cache_unless_rejected(
+            self._rpc("template.upsert", params),
+            lambda: self._simple_templates.__setitem__(template_id, params),
+        )
 
     async def upsert_template(
         self,

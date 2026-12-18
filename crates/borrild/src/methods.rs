@@ -54,7 +54,6 @@ impl Roles {
     const CLIENT: Self = Self(2);
     const OBSERVER: Self = Self(4);
     pub const ALL: Self = Self(7);
-    pub const CLIENT_AND_OBSERVER: Self = Self(6);
     pub const CLIENT_ONLY: Self = Self(2);
 
     pub const fn contains(self, role: PeerRole) -> bool {
@@ -508,10 +507,6 @@ impl Notification {
 
     pub fn name(self) -> &'static str {
         self.spec().name
-    }
-
-    pub fn since(self) -> &'static str {
-        self.spec().since
     }
 }
 

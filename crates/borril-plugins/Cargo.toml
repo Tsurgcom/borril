@@ -7,12 +7,12 @@ description = "Built-in plugins for Borril agents: project tools for coding agen
 
 [features]
 default = ["wasm"]
-wasm = ["dep:wasmi", "dep:tokio-util"]
+wasm = ["dep:wasmi", "dep:tokio-util", "dep:borril-plugin-guest"]
 
 [dependencies]
 async-trait.workspace = true
 borril-kernel = { path = "../borril-kernel", version = "0.2.0" }
-borril-plugin-guest = { path = "../borril-plugin-guest", version = "0.2.0" }
+borril-plugin-guest = { path = "../borril-plugin-guest", version = "0.2.0", optional = true }
 borril-runtime = { path = "../borril-runtime", version = "0.2.0" }
 borril-providers = { path = "../borril-providers", version = "0.2.0" }
 cap-std = "4.0"

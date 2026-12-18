@@ -1,6 +1,7 @@
 //! Resolution of Borril's home, data and configuration directories.
 //!
-//! Environment values are trimmed; empty or relative directory paths are ignored. Data lives
+//! Environment values are trimmed and empty ones are ignored. `BORRIL_HOME` is an explicit
+//! override and may be relative; relative `HOME` and XDG directories are ignored. Data lives
 //! under `BORRIL_HOME`, else `XDG_DATA_HOME/borril`, else `~/.local/share/borril`. Config
 //! lives under `XDG_CONFIG_HOME/borril`, else `~/.config/borril`.
 
@@ -33,9 +34,9 @@ pub fn home_dir(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     env_path(&var, "HOME")
 }
 
-/// Returns the Borril home directory from `BORRIL_HOME`, when it is absolute.
+/// Returns the Borril home directory from `BORRIL_HOME`, when it is set and not blank.
 pub fn borril_home(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
-    env_path(&var, "BORRIL_HOME")
+    env_value(&var, "BORRIL_HOME").map(PathBuf::from)
 }
 
 /// Returns Borril's data directory: `BORRIL_HOME`, else `XDG_DATA_HOME/borril`, else
@@ -105,6 +106,10 @@ mod tests {
                 ("HOME", "/h")
             ])),
             Some(PathBuf::from("/x/borril"))
+        );
+        assert_eq!(
+            data_dir(from(&[("BORRIL_HOME", "data"), ("HOME", "/h")])),
+            Some(PathBuf::from("data"))
         );
         assert_eq!(
             data_dir(from(&[("XDG_DATA_HOME", "relative"), ("HOME", "/h"),])),

@@ -2037,6 +2037,7 @@ impl<'a> ActorDriver<'a> {
                     Err(StoreError::FenceLost {
                         expected, observed, ..
                     }) => {
+                        effects.truncate(idx);
                         effects.extend(borril_kernel::step(
                             state,
                             KernelEvent::FenceLost { expected, observed },
@@ -2183,16 +2184,18 @@ impl<'a> ActorDriver<'a> {
                 let (effective_provider, effective_model, effective_session_slot) = match resolved {
                     Ok(resolved) => resolved,
                     Err(error) => {
-                        let _ = self
-                            .kernel_bridge_tx
-                            .send(KernelEvent::ModelFailed {
-                                request_id,
-                                error: ModelError::InvalidRequest {
-                                    detail: error.to_string(),
-                                },
-                                now_ms: now_epoch_ms(),
-                            })
-                            .await;
+                        let tx = self.kernel_bridge_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = tx
+                                .send(KernelEvent::ModelFailed {
+                                    request_id,
+                                    error: ModelError::InvalidRequest {
+                                        detail: error.to_string(),
+                                    },
+                                    now_ms: now_epoch_ms(),
+                                })
+                                .await;
+                        });
                         return EffectStep::Done;
                     }
                 };
@@ -2787,15 +2790,17 @@ impl<'a> ActorDriver<'a> {
                             None,
                             None,
                         ));
-                        let _ = self
-                            .internal_tx
-                            .send(ActorInternalEvent::CompactionTaskDone {
-                                turn_id,
-                                reason,
-                                new_checkpoint_seq,
-                                outcome: CompactionTaskOutcome::Failed { detail },
-                            })
-                            .await;
+                        let tx = self.internal_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = tx
+                                .send(ActorInternalEvent::CompactionTaskDone {
+                                    turn_id,
+                                    reason,
+                                    new_checkpoint_seq,
+                                    outcome: CompactionTaskOutcome::Failed { detail },
+                                })
+                                .await;
+                        });
                         return EffectStep::Done;
                     }
                 };
@@ -2821,15 +2826,17 @@ impl<'a> ActorDriver<'a> {
                                 Some(&conversation_model.provider),
                                 Some(&conversation_model.model),
                             ));
-                            let _ = self
-                                .internal_tx
-                                .send(ActorInternalEvent::CompactionTaskDone {
-                                    turn_id,
-                                    reason,
-                                    new_checkpoint_seq,
-                                    outcome: CompactionTaskOutcome::Failed { detail },
-                                })
-                                .await;
+                            let tx = self.internal_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = tx
+                                    .send(ActorInternalEvent::CompactionTaskDone {
+                                        turn_id,
+                                        reason,
+                                        new_checkpoint_seq,
+                                        outcome: CompactionTaskOutcome::Failed { detail },
+                                    })
+                                    .await;
+                            });
                             return EffectStep::Done;
                         }
                     };
@@ -2848,7 +2855,7 @@ impl<'a> ActorDriver<'a> {
                     self.exec.last_model_call_ms,
                     now_epoch_ms(),
                     conversation_caps.default_cache_ttl_secs,
-                    conversation_caps.max_context_tokens,
+                    conversation_caps.max_context_tokens.max(transcript_window),
                     retry_transcript.is_some(),
                 );
                 let hook = self.handles.hooks.snapshot().await;

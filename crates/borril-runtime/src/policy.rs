@@ -120,7 +120,7 @@ pub(crate) fn tool_policies(
     let mut subjects = HashMap::new();
     for spec in &base.tools {
         let mut effective = spec.clone();
-        let builtin = crate::builtins::builtin_metadata(&spec.name).filter(|meta| meta.builtin);
+        let builtin = crate::builtins::builtin_metadata(&spec.name);
         let (mut permission, mut safe, mut in_plan, mut sends, mut subject) =
             match pinned.get(&spec.name) {
                 Some(p) => (

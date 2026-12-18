@@ -2193,9 +2193,9 @@ impl BorrilRuntime {
                 .map(|s| (s.id.clone(), (s.summary.clone(), s.body_md.clone())))
                 .collect();
             if !has_load_skill {
-                template.tools.push(
-                    crate::builtins::tool_spec(LOAD_SKILL_TOOL).expect("load_skill has a spec"),
-                );
+                template
+                    .tools
+                    .push(crate::tools::BorrilLoadSkillHandler::tool_spec());
             }
             if !builtins.contains_key(LOAD_SKILL_TOOL) {
                 builtins.insert(

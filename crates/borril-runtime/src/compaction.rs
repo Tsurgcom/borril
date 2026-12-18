@@ -67,7 +67,6 @@ pub(crate) const COMPACTION_UNAFFORDABLE: &str =
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CompactionPlan {
-    pub(crate) cache_cold: bool,
     pub(crate) reuse_cache: bool,
     pub(crate) attempts: u32,
     pub(crate) window_bound: u32,
@@ -90,17 +89,16 @@ pub(crate) fn derive_compaction_plan(
     last_model_call_ms: Option<u64>,
     now_ms: u64,
     cache_ttl_secs: u32,
-    conversation_window: u32,
+    summary_window: u32,
     has_retry_transcript: bool,
 ) -> CompactionPlan {
     let cache_cold = prompt_cache_cold(last_model_call_ms, now_ms, cache_ttl_secs);
     let reuse_cache = idle || (reason != CompactionReason::Overflow && !cache_cold);
     let attempts = u32::from(reuse_cache) + 1 + u32::from(has_retry_transcript);
     CompactionPlan {
-        cache_cold,
         reuse_cache,
         attempts,
-        window_bound: conversation_window / 2 + 1_024,
+        window_bound: summary_window / 2 + 1_024,
     }
 }
 

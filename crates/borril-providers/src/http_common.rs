@@ -54,23 +54,18 @@ pub fn try_build_http_client(cfg: &HttpTransportConfig) -> Result<reqwest::Clien
         })
 }
 
-pub fn build_http_client() -> reqwest::Client {
-    try_build_http_client(&HttpTransportConfig::default())
-        .unwrap_or_else(|_| reqwest::Client::new())
-}
-
 pub fn build_http_client_or_default(cfg: &HttpTransportConfig) -> reqwest::Client {
     try_build_http_client(cfg).unwrap_or_else(|_| reqwest::Client::new())
 }
 
-pub fn env_non_empty(var: &str) -> Option<String> {
+pub(crate) fn env_non_empty(var: &str) -> Option<String> {
     std::env::var(var)
         .ok()
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
 }
 
-pub fn required_env_non_empty(var: &str) -> Result<String, ProviderError> {
+pub(crate) fn required_env_non_empty(var: &str) -> Result<String, ProviderError> {
     env_non_empty(var).ok_or_else(|| ProviderError::AuthFatal {
         detail: format!("{var} environment variable is not set"),
     })
@@ -129,7 +124,7 @@ pub fn redact_secret(secret: &str) -> &'static str {
     }
 }
 
-pub struct RedactedSecret<'a>(pub &'a str);
+pub(crate) struct RedactedSecret<'a>(pub &'a str);
 
 impl fmt::Debug for RedactedSecret<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -137,7 +132,7 @@ impl fmt::Debug for RedactedSecret<'_> {
     }
 }
 
-pub struct RedactedOptionalSecret<'a>(pub Option<&'a str>);
+pub(crate) struct RedactedOptionalSecret<'a>(pub Option<&'a str>);
 
 impl fmt::Debug for RedactedOptionalSecret<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -149,7 +144,7 @@ impl fmt::Debug for RedactedOptionalSecret<'_> {
     }
 }
 
-pub struct RedactedHeaders<'a>(pub &'a [(String, String)]);
+pub(crate) struct RedactedHeaders<'a>(pub &'a [(String, String)]);
 
 impl fmt::Debug for RedactedHeaders<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -157,7 +152,7 @@ impl fmt::Debug for RedactedHeaders<'_> {
     }
 }
 
-pub struct RedactedBodyKeys<'a>(pub &'a Map<String, Value>);
+pub(crate) struct RedactedBodyKeys<'a>(pub &'a Map<String, Value>);
 
 impl fmt::Debug for RedactedBodyKeys<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -378,7 +373,7 @@ pub async fn read_error_body(
     }
 }
 
-pub async fn response_error_parts(
+pub(crate) async fn response_error_parts(
     resp: reqwest::Response,
     cancel: &CancellationToken,
 ) -> Result<(reqwest::StatusCode, HeaderMap, String), ProviderError> {
@@ -388,7 +383,7 @@ pub async fn response_error_parts(
     Ok((status, headers, body))
 }
 
-pub async fn send_post_json_checked(
+pub(crate) async fn send_post_json_checked(
     client: &reqwest::Client,
     url: &str,
     headers: &HeaderMap,
@@ -403,7 +398,7 @@ pub async fn send_post_json_checked(
     Err(classify_http_error(status, &headers, &body))
 }
 
-pub fn endpoint_url(base_url: &str, path: &str) -> String {
+pub(crate) fn endpoint_url(base_url: &str, path: &str) -> String {
     format!(
         "{}/{}",
         base_url.trim_end_matches('/'),
@@ -411,7 +406,7 @@ pub fn endpoint_url(base_url: &str, path: &str) -> String {
     )
 }
 
-pub fn build_sse_headers(
+pub(crate) fn build_sse_headers(
     provider_headers: &[(HeaderName, HeaderValue)],
     extra_headers: &[(String, String)],
     override_headers: &[(String, String)],
@@ -427,18 +422,18 @@ pub fn build_sse_headers(
     headers
 }
 
-pub fn prompt_cache_key_for_retention(session_cfg: &SessionConfig) -> Option<String> {
+pub(crate) fn prompt_cache_key_for_retention(session_cfg: &SessionConfig) -> Option<String> {
     match session_cfg.cache_retention {
         CacheRetention::None => Some(format!("ephemeral_{}", uuid::Uuid::new_v4().simple())),
         CacheRetention::Standard | CacheRetention::Extended => session_cfg.prompt_cache_key.clone(),
     }
 }
 
-pub fn json_u32(value: &Value, pointer: &str) -> u32 {
+pub(crate) fn json_u32(value: &Value, pointer: &str) -> u32 {
     json_opt_u32(value, pointer).unwrap_or(0)
 }
 
-pub fn json_opt_u32(value: &Value, pointer: &str) -> Option<u32> {
+pub(crate) fn json_opt_u32(value: &Value, pointer: &str) -> Option<u32> {
     value
         .pointer(pointer)
         .and_then(Value::as_u64)
@@ -446,7 +441,7 @@ pub fn json_opt_u32(value: &Value, pointer: &str) -> Option<u32> {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AnthropicUsageFields {
+pub(crate) struct AnthropicUsageFields {
     pub input_tokens: Option<u32>,
     pub cached_read_tokens: Option<u32>,
     pub cache_write_tokens: Option<u32>,
@@ -498,7 +493,7 @@ impl AnthropicUsageFields {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OpenAiUsageFields {
+pub(crate) struct OpenAiUsageFields {
     pub input_tokens: Option<u32>,
     pub cached_read_tokens: Option<u32>,
     pub output_tokens: Option<u32>,

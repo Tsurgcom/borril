@@ -6,9 +6,9 @@ from typing import Any
 from unittest import mock
 
 import borril.client as client_module
-from borril import BorrilClient
+from borril import BorrilClient, ModelPricing, tool
 from borril.client import _SubscriberSlot, _WatchSlot
-from borril.types import BorrilEvent
+from borril.types import BorrilEvent, BorrilRpcError
 
 
 class TestReconnectState(unittest.IsolatedAsyncioTestCase):
@@ -201,3 +201,44 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _lookup(path: str) -> str:
+    """Look up a path.
+
+    Args:
+        path: Path to look up.
+    """
+    return path
+
+
+class TestRegistrationCache(unittest.IsolatedAsyncioTestCase):
+    async def test_registration_lost_to_a_dropped_connection_is_kept_for_reconnect(
+        self,
+    ) -> None:
+        client = BorrilClient()
+
+        async def dropped(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            raise ConnectionError("connection lost")
+
+        client._rpc = dropped  # type: ignore[method-assign]
+        with self.assertRaises(ConnectionError):
+            await client.register_tool(tool(_lookup))
+        with self.assertRaises(ConnectionError):
+            await client.register_pricing("m", ModelPricing(1.0, 0.1, 1.25, 5.0))
+        self.assertIn("_lookup", client._tools)
+        self.assertIn("m", client._pricing)
+
+    async def test_registration_the_daemon_rejects_is_not_replayed(self) -> None:
+        client = BorrilClient()
+
+        async def rejected(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            raise BorrilRpcError(-32602, "invalid")
+
+        client._rpc = rejected  # type: ignore[method-assign]
+        with self.assertRaises(BorrilRpcError):
+            await client.register_tool(tool(_lookup))
+        with self.assertRaises(BorrilRpcError):
+            await client.register_pricing("m", ModelPricing(1.0, 0.1, 1.25, 5.0))
+        self.assertNotIn("_lookup", client._tools)
+        self.assertNotIn("m", client._pricing)

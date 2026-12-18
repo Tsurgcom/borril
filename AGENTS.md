@@ -91,13 +91,13 @@ Dependency direction: `borril-kernel` is at the base; `borril-providers` and `bo
 
 ## Git
 
-`master` is the trunk on `origin` and holds finished work. A checkout may sit on another branch (for example `dev`); for ordinary edits, work directly in the repository root on the current branch and leave the changes uncommitted for the user to inspect. Do not create a worktree, commit, push or open a pull request for every message.
+`master` is the trunk on `origin` and holds finished work. The main checkout may sit on another branch (for example `dev`); call the branch it is on the base branch. For ordinary edits, work directly in the repository root on the base branch and leave the changes uncommitted for the user to inspect. Do not create a worktree, commit, push or open a pull request for every message.
 
 - **Default workflow.** Edit the repository root directly. Run the checks relevant to what you touched while working; run the full Commands list only before a commit, push or release, or when the user asks.
-- **When to use a worktree.** Isolate a task with a sibling worktree such as `git worktree add ../worktrees/borril/<topic> -b <prefix>/<topic> master` only when it is useful: the task is large or risky, the user asks for a branch or worktree, the main checkout is busy with someone else's work, or the task depends on an unmerged branch. Use the prefixes `feat/`, `fix/`, `docs/`, `refactor/`, `test/` and `chore/`. Never run `git switch` in a checkout another agent may be using.
+- **When to use a worktree.** Isolate a task with a sibling worktree such as `git worktree add ../worktrees/borril/<topic> -b <prefix>/<topic> <base>` only when it is useful: the task is large or risky, the user asks for a branch or worktree, the main checkout is busy with someone else's work, or the task depends on an unmerged branch. Use the prefixes `feat/`, `fix/`, `docs/`, `refactor/`, `test/` and `chore/`. Never run `git switch` in a checkout another agent may be using.
 - **On the main checkout.** Do not switch branches there. Do not overwrite or stash another agent's uncommitted changes. If a pull conflicts with local work, ask before stashing; then pull and pop.
 - **Committing.** Commit only when the user asks, or when finishing work they asked you to commit. Stage explicit paths only. Before each commit, check `git branch --show-current`. Commit subjects are imperative and in sentence case, with no prefix.
-- **Finishing a worktree branch.** Rebase onto `master`, run the relevant checks, then fast-forward `master` from the main checkout with `git merge --ff-only <prefix>/<topic>`, and remove the worktree and branch. Merge only branches you created. If the work was done directly on `master`, there is nothing to merge.
+- **Finishing a worktree branch.** Rebase onto the base branch, run the relevant checks, then fast-forward the base branch from the main checkout with `git merge --ff-only <prefix>/<topic>`, and remove the worktree and branch. Merge only branches you created. If the work was done directly on the base branch, there is nothing to merge.
 - **Off limits unless the user asks.** Pushing, force-pushing, tags, pull requests, merging other agents' branches, `reset --hard`, `clean`, `stash` and `--no-verify`.
 - **Each worktree has its own `target`.** Build `borrild` there before running the Python tests.
 
@@ -106,4 +106,4 @@ Dependency direction: `borril-kernel` is at the base; `borril-providers` and `bo
 1. Don't reset, revert, move or delete anything.
 2. Run `git reflog -30`. It lists the checkouts and commits made in that checkout in order, so it shows who switched branches and when. Also run `git worktree list` and `git log --oneline --graph --all -20`.
 3. Work out which branch each commit belongs on: the branch its author created, even if the commit landed elsewhere.
-4. Report the reflog lines and your findings to the user. Repair only once the user agrees and the other agent has stopped, by cherry-picking onto a fresh branch from `master`.
+4. Report the reflog lines and your findings to the user. Repair only once the user agrees and the other agent has stopped, by cherry-picking onto a fresh branch from the base branch.
