@@ -86,12 +86,16 @@ pub fn parse(text: &str, base: &Path) -> Result<AgentDef, String> {
     match value.get("max_steps") {
         None | Some(Value::Null) => {}
         Some(Value::Number(number)) => {
-            let steps = number.as_u64().ok_or_else(|| {
-                format!("'max_steps' must be a non-negative integer, got {number}")
-            })?;
-            let steps = u32::try_from(steps)
-                .map_err(|_| format!("'max_steps' must be at most {}, got {steps}", u32::MAX))?;
-            agent = agent.max_steps(steps);
+            let steps = number
+                .as_u64()
+                .ok_or_else(|| format!("'max_steps' must be a positive integer, got {number}"))?;
+            let max = u64::from(u32::MAX - 1);
+            if !(1..=max).contains(&steps) {
+                return Err(format!(
+                    "'max_steps' must be between 1 and {max}, got {steps}"
+                ));
+            }
+            agent = agent.max_steps(steps as u32);
         }
         Some(_) => return Err("'max_steps' must be an integer".into()),
     }
@@ -149,6 +153,14 @@ mod tests {
                 "max_steps",
             ),
             (
+                r#"{"name": "x", "model": "a/b", "max_steps": 4294967295}"#,
+                "max_steps",
+            ),
+            (
+                r#"{"name": "x", "model": "a/b", "max_steps": 0}"#,
+                "max_steps",
+            ),
+            (
                 r#"{"name": "x", "model": "a/b", "max_steps": "20"}"#,
                 "max_steps",
             ),
@@ -175,6 +187,15 @@ mod tests {
             parse("[]", Path::new(".")).unwrap_err(),
             "agent definition must be a JSON object"
         );
+        for steps in [1_u64, 4294967294] {
+            assert!(
+                parse(
+                    &format!(r#"{{"name": "x", "model": "a/b", "max_steps": {steps}}}"#),
+                    Path::new(".")
+                )
+                .is_ok()
+            );
+        }
     }
 
     #[test]

@@ -43,7 +43,7 @@ from borril import (
 
 ## Scope the tools to the customer
 
-The session key is the customer's ID, so the tools can use it to decide what the customer may see. A tool that takes a parameter annotated `ToolContext` receives the context of the call, and `ctx.session_key` says whose conversation the call came from. The model never sees that parameter, so it can't pretend to be another customer.
+The session key is the customer's ID, so the tools can use it to decide what the customer may see. A tool receives the context of the call through its first parameter when that parameter is named `ctx` or `context`, and `ctx.session_key` says whose conversation the call came from. The model never sees that parameter, so it can't pretend to be another customer.
 
 Add a tool that lists the customer's orders, and make `lookup_order` refuse orders that belong to someone else:
 

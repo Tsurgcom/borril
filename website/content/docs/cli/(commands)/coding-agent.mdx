@@ -221,7 +221,7 @@ command = "cargo fmt"
 | `secret_reads` | string | `"mask"` | | `mask`, `deny` or `ask`, as described under [Secret files](#secret-files). |
 | `sandbox` | boolean | `true` | `--no-sandbox` | Run `bash` in bubblewrap. |
 | `sandbox_network` | boolean | `true` | | Let sandboxed commands use the network. |
-| `writable_paths` | list of strings | `[]` | | More paths sandboxed commands may write, such as a build cache. Give absolute paths. `~` is not expanded. |
+| `writable_paths` | list of strings | `[]` | | More paths sandboxed commands may write, such as a build cache. Give absolute paths; a leading `~/` expands to your home folder. |
 | `hooks` | list of tables | `[]` | | Your own hooks. See [Hooks](/docs/cli/extensions#hooks). |
 
 An unknown key, a wrong type or an unknown value stops the agent with a message that names the key, because an ignored typo in `mode` or `secret_paths` would change what runs without asking:

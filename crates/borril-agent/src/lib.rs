@@ -67,7 +67,7 @@ pub fn is_secret_path(path: &Path, home: Option<&Path>) -> bool {
 
 fn expand_home(raw: &str, home: Option<&Path>) -> Option<PathBuf> {
     match raw.strip_prefix("~/") {
-        Some(rest) => home.map(|home| home.join(rest)),
+        Some(rest) => home.map(|home| home.join(rest.trim_start_matches('/'))),
         None => Some(PathBuf::from(raw)),
     }
 }
@@ -491,6 +491,14 @@ mod tests {
             [expanded, PathBuf::from("relative/cache")]
         );
         assert_eq!(expand_home("~/.cache/pip", None), None);
+        assert_eq!(
+            expand_home("~/.cache/pip", Some(Path::new("/home/u"))),
+            Some(PathBuf::from("/home/u/.cache/pip"))
+        );
+        assert_eq!(
+            expand_home("~//cache", Some(Path::new("/home/u"))),
+            Some(PathBuf::from("/home/u/cache"))
+        );
         assert_eq!(
             expand_home("~other/cache", Some(Path::new("/home/u"))),
             Some(PathBuf::from("~other/cache"))

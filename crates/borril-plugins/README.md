@@ -42,8 +42,11 @@ name, for example `Agent(plugins=["sandbox"])` in Python.
   HTML into markdown and cutting long pages. Its rule subject is the URL's host, so rules such
   as `web_fetch(docs.rs)` match. A request to a loopback, private, link-local or otherwise
   internal address asks a person first, in every permission mode, after DNS resolution and
-  again on every redirect; the connection goes to the checked address. Fetched content is
-  untrusted, so the model sees it inside an `untrusted_data` mark and the judge never sees it.
+  again on every redirect; the direct connection goes to the checked address. Only a
+  developer rule with no wildcard that names the address itself, such as
+  `web_fetch(127.0.0.1)`, skips the question. Through a proxy, the proxy resolves the name, so
+  the check sees this machine's DNS answer. Fetched content is untrusted, so the model sees
+  it inside an `untrusted_data` mark and the judge never sees it.
 - WebAssembly plugins ([`WasmPlugin`], cargo feature `wasm`, on by default): tools written in
   any language that compiles to WebAssembly, loaded from a `.wasm` file. See below.
 

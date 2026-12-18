@@ -49,6 +49,6 @@ Follow [`WRITING.md`](WRITING.md). Every code example must run against the curre
 
 ## Deploying
 
-The site is a TanStack Start server app built with Vite and Nitro: the search API, the Markdown negotiation in `src/start.ts`, the `.md` routes, the OG image generator and the `/skills` route need a server. Nitro picks its output from the build environment: on Vercel it writes a Vercel deployment, elsewhere a Node server that `bun run start` serves behind a reverse proxy. Build it from this folder inside the repository, because `/skills` bundles `../skills` at build time.
+The site is a TanStack Start server app built with Vite and Nitro: the search API, the Markdown negotiation in `src/start.ts`, the `.md` routes and the `/skills` route need a server. The Open Graph images are prerendered at build time, one per page in `content/docs/`. Nitro picks its output from the build environment: on Vercel it writes a Vercel deployment, elsewhere a Node server that `bun run start` serves behind a reverse proxy. Build it from this folder inside the repository, because `/skills` bundles `../skills` at build time.
 
 Production runs at `https://borril.com`. The URL is set in `src/lib/shared.ts` and used for metadata, the sitemap and `robots.txt`.

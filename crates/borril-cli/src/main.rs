@@ -1376,7 +1376,7 @@ async fn run_target(target: Target, who: Who, opts: OneTurn) -> ExitCode {
                 started.stop().await;
                 return turn_error(
                     output,
-                    "the database is held by another process; use borril repl or borril attach for interactive use",
+                    "the database is held by another process; use borril chat, borril agent or borril repl for interactive use",
                 );
             };
             if output == Output::Jsonl {

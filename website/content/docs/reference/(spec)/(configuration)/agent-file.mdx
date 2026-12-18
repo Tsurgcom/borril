@@ -53,12 +53,15 @@ Naming any other plugin makes the agent fail to register.
 
 `borril` stops with a message that names the file when:
 
-- the file can't be read or is not valid JSON,
+- the file can't be read, is not valid JSON, or is not a JSON object,
 - `name` or `model` is missing or not a string, or `model` has no `/`,
+- `purpose` or `instructions` is not a string,
+- `max_steps` is not a whole number from 1 to 4294967294,
 - `skills`, `plugins` or `switchable_models` is not a list of strings, or an entry of `switchable_models` has no `/`,
-- a skill directory can't be loaded.
+- a skill directory can't be loaded,
+- there is an unknown key.
 
-Unknown keys are ignored without a warning, and so are `purpose`, `instructions` and `max_steps` when they have the wrong type (a `max_steps` of `"20"` as a string, for example). Check the spelling of optional fields, because a misspelt one has no effect.
+Unknown keys and wrongly typed values are rejected so a typo never silently changes the agent; the error names the key.
 
 ## Where sessions are kept
 

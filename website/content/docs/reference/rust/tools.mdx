@@ -203,7 +203,7 @@ When a call waits for approval:
 | --- | --- |
 | `Allow` | Every call runs without review. |
 | `AskIfMutating` | The default. A mutating call is reviewed as the session's permission mode says (the judge in `auto`, a person in `ask`); a read-only call runs. |
-| `Ask` | Every call asks a person, in every mode except `allow_all`. |
+| `Ask` | An existing approval or matching session grant runs the call. Otherwise every call asks a person, in every mode except `allow_all`. |
 
 Permission rules and modes are described in [Permissions](/docs/concepts/permissions).
 

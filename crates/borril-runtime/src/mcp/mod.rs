@@ -509,7 +509,7 @@ impl Shared {
 /// .await?;
 /// let rt = BorrilRuntime::builder()
 ///     .plugin(github.clone())
-///     .agent(AgentDef::new("helper").model("anthropic/claude-sonnet-4-5").plugin("mcp-github"))
+///     .agent(AgentDef::new("helper").model("anthropic/claude-sonnet-5-5").plugin("mcp-github"))
 ///     .build()
 ///     .await?;
 /// # let _ = rt;

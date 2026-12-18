@@ -26,7 +26,7 @@ def refund_order(ctx: ToolContext, order_id: str, reason: str) -> dict:
     return {"order_id": order_id, "refunded_eur": order["total_eur"]}
 ```
 
-`permission=Permission.ASK` means every call needs a person's approval before the function runs, in every permission mode except `allow_all`, which this tutorial doesn't use. When the model calls `refund_order`, Borril stores the call, suspends the turn and reports what it is waiting for. The function body runs only after someone approves.
+`permission=Permission.ASK` means every call needs a person's approval before the function runs, in every permission mode except `allow_all`, which this tutorial doesn't use. An existing approval or a matching session grant lets the call run without asking again. When the model calls `refund_order`, Borril stores the call, suspends the turn and reports what it is waiting for. The function body runs only after someone approves.
 
 The read-only tools from the earlier pages keep the default permission and run without asking. [Permissions](/docs/concepts/permissions) explains the other levels and the permission modes that decide who answers.
 

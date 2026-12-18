@@ -129,13 +129,13 @@ git log --oneline v0.2..HEAD | borril run writer.json
 
 `--model` changes the model the agent is registered with for this run. `--no-reasoning` and `--no-tools` only affect text output.
 
-`borril run` never attaches to another process. If a terminal or an app holds the database, it exits with status 2 instead of waiting. For a Python agent it says:
+`borril run` never attaches to another process. If a terminal or an app holds the database, it exits with status 2 instead of waiting. When a Python agent's host attaches to the running owner and can't run the turn, it says:
 
 ```text
-borril: the database is held by another process; use borril repl or borril attach for interactive use
+borril: the database is held by another process; use borril chat, borril agent or borril repl for interactive use
 ```
 
-For a JSON agent the message names the database's lock, which another process holds.
+For a JSON agent the message names the database's lock, which another process holds. If the holder doesn't answer on its attach socket, the error says so.
 
 ## One-turn options
 
