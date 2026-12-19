@@ -12,6 +12,7 @@ pub(crate) struct Project {
     pub(crate) guarded: Vec<PathBuf>,
     pub(crate) sealed: Arc<super::sealed::Sealed>,
     pub(crate) guard: Option<Guard>,
+    pub(crate) rev_key: super::files::RevKey,
 }
 
 #[derive(Clone, Debug)]
@@ -162,6 +163,7 @@ mod tests {
                     .contains("/secrets")
                     .then(|| "read(secrets/**)=deny".to_string())
             })),
+            rev_key: [0; 32],
         };
         std::fs::create_dir_all(dir.join("proj/secrets")).unwrap();
         std::os::unix::fs::symlink(dir.join("proj/secrets"), dir.join("proj/alias")).unwrap();
@@ -200,6 +202,7 @@ mod tests {
             guarded: Vec::new(),
             sealed: Arc::default(),
             guard: None,
+            rev_key: [0; 32],
         };
         let outside_env = canonical_root(&dir.join("outside")).join(".env");
         assert_eq!(project.resolve_real("link"), outside_env);
