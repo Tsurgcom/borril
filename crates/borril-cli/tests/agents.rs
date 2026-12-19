@@ -721,8 +721,8 @@ fn agents_and_doctor_never_print_database_passwords() {
         let stderr = String::from_utf8_lossy(&listed.stderr);
         assert!(stderr.contains("SQLite files only"), "{stderr}");
         let leaks = |text: &str| text.contains("s3cret") || text.contains("s3/cr");
-        assert!(!leaks(&*stderr), "{stderr}");
-        assert!(!leaks(&*String::from_utf8_lossy(&listed.stdout)));
+        assert!(!leaks(&stderr), "{stderr}");
+        assert!(!leaks(&String::from_utf8_lossy(&listed.stdout)));
 
         let doctor = Command::new(env!("CARGO_BIN_EXE_borril"))
             .args(["doctor", "--json", "--db", url])
@@ -734,7 +734,7 @@ fn agents_and_doctor_never_print_database_passwords() {
             .unwrap();
         let stdout = String::from_utf8_lossy(&doctor.stdout);
         let stderr = String::from_utf8_lossy(&doctor.stderr);
-        assert!(!leaks(&*stdout) && !leaks(&*stderr), "{doctor:?}");
+        assert!(!leaks(&stdout) && !leaks(&stderr), "{doctor:?}");
         let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
         assert!(
             report["db"]["path"]

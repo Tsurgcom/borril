@@ -3850,15 +3850,15 @@ pub async fn run<W: Write>(
                                         }
                                     }
                                 }
-                                MouseEventKind::ScrollDown => {
-                                    if hit.is_some() && ui.editor.scroll_menu(true) {
-                                        now_frame = true;
-                                    }
+                                MouseEventKind::ScrollDown
+                                    if hit.is_some() && ui.editor.scroll_menu(true) =>
+                                {
+                                    now_frame = true;
                                 }
-                                MouseEventKind::ScrollUp => {
-                                    if hit.is_some() && ui.editor.scroll_menu(false) {
-                                        now_frame = true;
-                                    }
+                                MouseEventKind::ScrollUp
+                                    if hit.is_some() && ui.editor.scroll_menu(false) =>
+                                {
+                                    now_frame = true;
                                 }
                                 _ => {}
                             }
@@ -4941,7 +4941,7 @@ mod tests {
 
     #[test]
     fn menu_columns_stay_fixed_when_scrolling_or_filtering() {
-        let commands = vec![
+        let commands = [
             MenuItem {
                 name: "connect".into(),
                 hint: Some("[K]".into()),

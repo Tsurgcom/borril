@@ -56,12 +56,11 @@ fn hunk_start(line: &str) -> Option<Hunk> {
             let (start, count) = parse_range(rest)?;
             old_starts.push(start);
             old_counts.push(count);
-        } else if let Some(rest) = token.strip_prefix('+') {
+        } else {
+            let rest = token.strip_prefix('+')?;
             let (start, count) = parse_range(rest)?;
             new_start = Some(start);
             new_count = Some(count);
-        } else {
-            return None;
         }
     }
     if old_counts.is_empty() || new_start.is_none() || new_count.is_none() {
@@ -190,10 +189,10 @@ fn parsed(diff: &str) -> Vec<(Option<u64>, char, &str)> {
                 } else {
                     Some(new_number)
                 };
-                if sign != '+' {
-                    if let Some(old) = old_numbers.first_mut() {
-                        *old = old.saturating_add(1);
-                    }
+                if sign != '+'
+                    && let Some(old) = old_numbers.first_mut()
+                {
+                    *old = old.saturating_add(1);
                 }
                 if sign != '-' {
                     new_number = new_number.saturating_add(1);

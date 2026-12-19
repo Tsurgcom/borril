@@ -253,7 +253,7 @@ fn list_meta_lines(map: &serde_json::Map<String, Value>) -> Vec<String> {
             Value::String(text) => clean_line(text),
             Value::Array(items) => items
                 .iter()
-                .map(|item| scalar_text(item))
+                .map(scalar_text)
                 .filter(|text| !text.trim().is_empty())
                 .collect::<Vec<_>>()
                 .join(", "),
@@ -280,7 +280,7 @@ fn list_meta_lines(map: &serde_json::Map<String, Value>) -> Vec<String> {
             Value::Array(items) => {
                 let names: Vec<String> = items
                     .iter()
-                    .map(|item| scalar_text(item))
+                    .map(scalar_text)
                     .filter(|text| !text.trim().is_empty())
                     .collect();
                 (!names.is_empty()).then(|| names.join(", "))
@@ -2106,7 +2106,7 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("from bob in terminal 7"))
         );
-        entries.truncate(0);
+        entries.clear();
     }
 
     #[test]
