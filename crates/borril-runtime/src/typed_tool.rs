@@ -531,11 +531,39 @@ fn collect_object_shape<'a>(
     if let Some(items) = schema.get("items") {
         shape.items.push(items);
     }
-    for key in ["allOf", "anyOf", "oneOf"] {
-        if let Some(branches) = schema.get(key).and_then(Value::as_array) {
-            for branch in branches {
-                collect_object_shape(root, branch, shape, depth + 1);
+    if let Some(branches) = schema.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            collect_object_shape(root, branch, shape, depth + 1);
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        let Some(branches) = schema.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        let alternatives: Vec<ObjectShape<'a>> = branches
+            .iter()
+            .map(|branch| {
+                let mut alt = ObjectShape::default();
+                collect_object_shape(root, branch, &mut alt, depth + 1);
+                alt
+            })
+            .collect();
+        for alt in &alternatives {
+            for name in &alt.required {
+                if alternatives
+                    .iter()
+                    .filter(|other| other.properties.contains_key(name))
+                    .all(|other| other.required.contains(name))
+                {
+                    shape.required.insert(*name);
+                }
             }
+        }
+        for alt in alternatives {
+            for (name, schemas) in alt.properties {
+                shape.properties.entry(name).or_default().extend(schemas);
+            }
+            shape.items.extend(alt.items);
         }
     }
 }
@@ -1241,6 +1269,9 @@ mod tests {
             target: Option<String>,
         },
         Stop,
+        Jump {
+            n: u32,
+        },
     }
 
     #[test]
@@ -1269,5 +1300,22 @@ mod tests {
         let kept =
             strip_null_optional_fields(&schema, &schema, &json!({ "action": { "kind": null } }));
         assert_eq!(kept, json!({ "action": { "kind": null } }));
+    }
+
+    #[test]
+    fn strip_null_optional_fields_ignores_required_in_sibling_variant() {
+        let (schema, _) = args_schema::<VariantArgs>();
+        let stripped = strip_null_optional_fields(
+            &schema,
+            &schema,
+            &json!({ "action": { "kind": "Seek", "n": null } }),
+        );
+        assert_eq!(stripped, json!({ "action": { "kind": "Seek" } }));
+        assert!(validate_json_schema(&schema, &stripped).is_ok());
+
+        let jump = json!({ "action": { "kind": "Jump", "n": 3 } });
+        let parsed: VariantArgs =
+            serde_json::from_value(strip_null_optional_fields(&schema, &schema, &jump)).unwrap();
+        assert!(matches!(parsed.action, VariantAction::Jump { n: 3 }));
     }
 }
