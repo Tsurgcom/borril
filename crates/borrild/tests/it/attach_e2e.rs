@@ -476,20 +476,29 @@ async fn history_hides_from_clients_the_secrets_the_live_view_hides() {
             .unwrap_or_else(|| panic!("no user entry: {history}"))
     };
     let query = json!({"instance_id": "tiny:u1"});
+    let export_params = json!({"template_id": "tiny", "key": "u1"});
+    let mut by_host = owner
+        .host
+        .rpc("instance.export", export_params.clone())
+        .await
+        .unwrap();
+    by_host["export"]["exported_at_ms"] = Value::Null;
+    by_host["export"]["history"] = Value::Null;
     for conn in [&mut b, &mut watcher] {
         let shown = user_text(&conn.rpc("instance.history", query.clone()).await.unwrap());
         assert!(!shown.contains(SECRET), "{shown}");
         assert!(shown.contains("my key is ***"), "{shown}");
-        let exported = conn
-            .rpc(
-                "instance.export",
-                json!({"template_id": "tiny", "key": "u1"}),
-            )
+        let mut exported = conn
+            .rpc("instance.export", export_params.clone())
             .await
-            .unwrap()
-            .to_string();
-        assert!(!exported.contains(SECRET), "{exported}");
-        assert!(exported.contains("my key is ***"), "{exported}");
+            .unwrap();
+        let history = exported["export"]["history"].to_string();
+        assert!(!history.contains(SECRET), "{history}");
+        assert!(history.contains("my key is ***"), "{history}");
+        assert_eq!(exported["export"]["key"], "u1");
+        exported["export"]["exported_at_ms"] = Value::Null;
+        exported["export"]["history"] = Value::Null;
+        assert_eq!(exported, by_host, "only the history is masked");
     }
     let raw = user_text(&owner.host.rpc("instance.history", query).await.unwrap());
     assert!(

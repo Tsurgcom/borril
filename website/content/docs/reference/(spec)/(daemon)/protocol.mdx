@@ -567,7 +567,7 @@ Params `source_instance_id` and `target_instance_id`. Result: `{"ok": true}`.
 
 ### instance.export
 
-Params `template_id` and `key`. Result: `{"instance_id", "export"}`, everything stored for the session. For a client or observer, credentials in every string of the export are masked, as `instance.history` masks the user's messages.
+Params `template_id` and `key`. Result: `{"instance_id", "export"}`, everything stored for the session. For a client or observer, credentials in the user's messages, steers and text attachments are masked in the history of the session and of each subagent, as `instance.history` masks them.
 
 ### trace.query
 

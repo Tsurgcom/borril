@@ -603,4 +603,17 @@ impl BorrilRuntime {
             .export_instance(instance_id, now_epoch_ms())
             .await?)
     }
+
+    /// Masks credentials in the user's messages, steers and text attachments of `export` and
+    /// of every subagent's export in it, with
+    /// [`redact_user_messages`](Self::redact_user_messages).
+    ///
+    /// For an export shown to someone other than the host, so it never shows what history
+    /// hides from them.
+    pub fn redact_export(&self, export: &mut InstanceExport) {
+        self.redact_user_messages(&mut export.history);
+        for subagent in &mut export.subagents {
+            self.redact_export(&mut subagent.export);
+        }
+    }
 }

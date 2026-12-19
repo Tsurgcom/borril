@@ -4392,14 +4392,15 @@ async fn handle_instance_export(
     params: Value,
 ) -> Result<Value, RpcError> {
     let id = InstanceKeyParams::parse(params)?;
-    let export = state
+    let mut export = state
         .runtime
         .export_instance(&id)
         .await
         .map_err(runtime_rpc_error)?;
-    let mut export = serde_json::to_value(export).map_err(|e| RpcError::internal(e.to_string()))?;
-    if session.role() != PeerRole::Host {
-        export = state.runtime.mask_for_viewer(export);
+    if session.role() != PeerRole::Host
+        && let Some(export) = export.as_mut()
+    {
+        state.runtime.redact_export(export);
     }
     Ok(json!({ "instance_id": id.canonical(), "export": export }))
 }

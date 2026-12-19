@@ -4157,14 +4157,6 @@ impl BorrilRuntime {
         }
     }
 
-    /// Masks credentials in every string of `value` with [`OutputHygiene::mask_value`], for
-    /// stored data shown to someone other than the host, such as an export an attached
-    /// terminal reads, so it never shows what [`redact_user_messages`](Self::redact_user_messages)
-    /// hides from history.
-    pub fn mask_for_viewer(&self, value: Value) -> Value {
-        self.inner.hygiene.mask_value(value)
-    }
-
     pub async fn query_traces(&self, query: &TraceQuery) -> Result<Vec<TraceRecord>, RuntimeError> {
         Ok(self.inner.store.query_traces(query).await?)
     }

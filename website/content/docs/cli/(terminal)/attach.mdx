@@ -55,8 +55,10 @@ A connection to the runtime has one of three roles: `host`, `client` or `observe
 | Role | Can |
 | --- | --- |
 | host | Everything a client can, and register or replace tools, agents, plugins, hooks, developer rules and configuration. |
-| client | Send and steer messages, cancel, answer approvals and plan approvals, undo and redo, restore files, switch the model and the permission mode, add conversation rules, run commands and read history. |
+| client | Send and steer messages, cancel, answer approvals and plan approvals, undo and redo, restore files, switch the model and the permission mode, add and remove conversation rules, run commands, read history and delete the conversation. |
 | observer | Read history, status, settings, checkpoints, model status, exports and usage, and follow events. Nothing else. |
+
+History and exports read by a client or an observer show credentials in your messages masked, as the live view does.
 
 A terminal opened on your own user attaches as a client. A terminal opened on another user's agent without `--write` attaches as an observer, and the owner enforces that as well:
 
