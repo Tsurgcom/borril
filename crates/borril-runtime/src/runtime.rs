@@ -315,6 +315,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) tasks: TaskTracker,
     recovery_cancel: CancellationToken,
     recovery_notify: Arc<Notify>,
+    templates_changed: Notify,
     recovery_pass: Mutex<()>,
     pub(crate) providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     pub(crate) search_backend: RwLock<Option<Arc<dyn crate::search::SearchBackend>>>,
@@ -1371,6 +1372,7 @@ impl BorrilRuntime {
                     tasks: TaskTracker::new(),
                     recovery_cancel: CancellationToken::new(),
                     recovery_notify: Arc::new(Notify::new()),
+                    templates_changed: Notify::new(),
                     recovery_pass: Mutex::new(()),
                     providers: RwLock::new(HashMap::new()),
                     search_backend: RwLock::new(None),
@@ -1994,6 +1996,22 @@ impl BorrilRuntime {
             .map(|e| e.generation)
     }
 
+    /// Waits until a template is registered and returns the generation of its registration.
+    ///
+    /// Returns at once when it is already registered. Wrap the call in a timeout or a
+    /// `select!` to give up waiting.
+    pub async fn wait_template_registered(&self, template_id: &str) -> u64 {
+        loop {
+            let changed = self.inner.templates_changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if let Some(generation) = self.template_generation(template_id).await {
+                return generation;
+            }
+            changed.await;
+        }
+    }
+
     /// Returns the generations of a template that loaded instances still run under.
     ///
     /// The current registration's generation is always included while the template is
@@ -2353,6 +2371,7 @@ impl BorrilRuntime {
         self.inner.templates.write().await.insert(id, entry);
         self.inner.bump_registry_generation();
         self.inner.recovery_notify.notify_one();
+        self.inner.templates_changed.notify_waiters();
         Ok(())
     }
 

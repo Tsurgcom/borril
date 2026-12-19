@@ -89,14 +89,9 @@ async fn wait_registered(
     template_id: &str,
     gone: &CancellationToken,
 ) -> bool {
-    loop {
-        if runtime.template_generation(template_id).await.is_some() {
-            return true;
-        }
-        tokio::select! {
-            () = gone.cancelled() => return false,
-            () = tokio::time::sleep(Duration::from_millis(10)) => {}
-        }
+    tokio::select! {
+        () = gone.cancelled() => false,
+        _ = runtime.wait_template_registered(template_id) => true,
     }
 }
 
