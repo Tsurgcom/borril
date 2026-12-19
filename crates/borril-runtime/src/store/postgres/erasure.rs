@@ -10,6 +10,8 @@ use super::{
     SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, TRACE_COLUMNS, artifact_from_row, frame_from_row,
     lock_instances, schedule_from_row, subagent_from_row, trace_from_row, u64_of, vault_from_row,
 };
+pub(super) use crate::store::shared::parse_instance_ids as parse_ids;
+use crate::store::shared::vault_namespace;
 use crate::store::{
     DurableEventRecord, ExportedInstanceState, ExportedMessage, ExportedSubagent, InstanceDeletion,
     InstanceExport, StoreError, SubagentRecord,
@@ -49,10 +51,6 @@ const INSTANCES_OF_TEMPLATE: &str = "SELECT id FROM (SELECT DISTINCT u.id AS id 
                         WHERE r.template_id = $1::text)
      ) c
      ORDER BY id COLLATE \"C\"";
-
-fn vault_namespace(instance_id: &str) -> String {
-    format!("vault:{instance_id}")
-}
 
 async fn strings<C: GenericClient>(
     client: &C,
@@ -105,15 +103,6 @@ async fn lock_tree(tx: &Transaction<'_>, root: &str) -> Result<Vec<String>, Stor
         lock_instances(tx, &ids).await?;
         locked = Some(tree);
     }
-}
-
-pub(super) fn parse_ids(ids: Vec<String>) -> Vec<InstanceId> {
-    ids.into_iter()
-        .filter_map(|id| {
-            id.split_once(':')
-                .map(|(template_id, key)| InstanceId::new(template_id, key))
-        })
-        .collect()
 }
 
 async fn lifecycle_for_write(tx: &Transaction<'_>, instance_id: &str) -> Result<bool, StoreError> {

@@ -83,6 +83,14 @@ pub(crate) fn split_canonical(canonical: &str) -> Option<InstanceId> {
         .map(|(tpl, key)| InstanceId::new(tpl, key))
 }
 
+pub(crate) fn parse_instance_ids(ids: Vec<String>) -> Vec<InstanceId> {
+    ids.iter().filter_map(|id| split_canonical(id)).collect()
+}
+
+pub(crate) fn vault_namespace(instance_id: &str) -> String {
+    format!("vault:{instance_id}")
+}
+
 pub(crate) fn interrupted_tool_outcome() -> TurnOutcome {
     TurnOutcome::Failed {
         code: FailureCode::RecoveryRequired,

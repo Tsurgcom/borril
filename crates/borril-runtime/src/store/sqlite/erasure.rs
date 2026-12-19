@@ -2,6 +2,8 @@ use super::{
     SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, map_sql_err, parse_schedule_row, parse_subagent_row,
     schedule_from_row, subagent_from_row,
 };
+pub(super) use crate::store::shared::parse_instance_ids as parse_ids;
+use crate::store::shared::vault_namespace;
 use crate::store::{
     ArtifactRecord, DurableEventRecord, ExportedInstanceState, ExportedMessage, ExportedSubagent,
     InstanceDeletion, InstanceExport, Schedule, StoreError, SubagentRecord, TraceRecord,
@@ -50,10 +52,6 @@ const INSTANCES_OF_TEMPLATE: &str = "SELECT DISTINCT u.id AS id FROM (
                         WHERE r.template_id = ?1)
      ORDER BY u.id";
 
-fn vault_namespace(instance_id: &str) -> String {
-    format!("vault:{instance_id}")
-}
-
 fn strings(conn: &Connection, sql: &str, arg: &str) -> Result<Vec<String>, StoreError> {
     let mut stmt = conn.prepare_cached(sql).map_err(map_sql_err)?;
     stmt.query_map(params![arg], |r| r.get::<_, String>(0))
@@ -83,15 +81,6 @@ pub(super) fn subagent_tree(
         }
     }
     Ok(tree)
-}
-
-pub(super) fn parse_ids(ids: Vec<String>) -> Vec<InstanceId> {
-    ids.into_iter()
-        .filter_map(|id| {
-            id.split_once(':')
-                .map(|(template_id, key)| InstanceId::new(template_id, key))
-        })
-        .collect()
 }
 
 pub(super) fn remove_unrecorded_subagent_rows(conn: &Connection) -> Result<(), StoreError> {
