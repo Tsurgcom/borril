@@ -1,0 +1,33 @@
+name: Borril release assets
+description: Gather the packaged binaries, the install scripts and their SHA256SUMS into one directory for a GitHub release. Check out the repository first.
+
+inputs:
+  dir:
+    description: The directory to fill; it is emptied first
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Clear assets from earlier runs
+      shell: bash
+      env:
+        DIR: ${{ inputs.dir }}
+      run: rm -rf "$DIR"
+
+    - name: Download binaries
+      uses: actions/download-artifact@v8
+      with:
+        pattern: binaries-*
+        merge-multiple: true
+        path: ${{ inputs.dir }}
+
+    - name: Add the install scripts and checksums
+      shell: bash
+      env:
+        DIR: ${{ inputs.dir }}
+      run: |
+        cp scripts/install.sh scripts/uninstall.sh "$DIR/"
+        cd "$DIR"
+        sha256sum -- *.tar.gz install.sh uninstall.sh > SHA256SUMS
+        sha256sum --check SHA256SUMS

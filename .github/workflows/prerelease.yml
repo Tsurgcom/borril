@@ -15,7 +15,6 @@ permissions:
 
 env:
   IMAGE: ghcr.io/tsurgcom/borrild
-  KEEP: "10"
 
 jobs:
   gate:
@@ -44,11 +43,11 @@ jobs:
           version="$(.github/scripts/check-versions.sh)"
           sha="$(git rev-parse HEAD)"
           short="${sha:0:7}"
-          minor="$(cut -d. -f1-2 <<<"$version")"
+          tag="$(.github/scripts/github-release.sh prerelease-tag "$version" "$sha")"
           {
             echo "sha=$sha"
             echo "short=$short"
-            echo "tag=v$minor.$short"
+            echo "tag=$tag"
             echo "version=$version-$short"
           } >> "$GITHUB_OUTPUT"
 
@@ -151,22 +150,10 @@ jobs:
           ref: ${{ needs.gate.outputs.sha }}
           clean: false
 
-      - name: Clear assets from earlier runs
-        run: rm -rf "$RUNNER_TEMP/assets"
-
-      - name: Download binaries
-        uses: actions/download-artifact@v8
+      - name: Gather the binaries, install scripts and checksums
+        uses: ./.github/actions/release-assets
         with:
-          pattern: binaries-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/assets
-
-      - name: Add the install scripts and checksums
-        run: |
-          cp scripts/install.sh scripts/uninstall.sh "$RUNNER_TEMP/assets/"
-          cd "$RUNNER_TEMP/assets"
-          sha256sum -- *.tar.gz install.sh uninstall.sh > SHA256SUMS
-          sha256sum --check SHA256SUMS
+          dir: ${{ runner.temp }}/assets
 
       - name: Publish the pre-release
         env:
@@ -178,4 +165,4 @@ jobs:
       - name: Keep only the newest master pre-releases
         env:
           GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/github-release.sh prune "$KEEP"
+        run: .github/scripts/github-release.sh prune

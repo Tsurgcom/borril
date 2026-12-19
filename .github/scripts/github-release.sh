@@ -3,17 +3,32 @@
 #
 #   github-release.sh absent TAG
 #   github-release.sh publish TAG SHA TITLE release|prerelease DIR
-#   github-release.sh prune KEEP
+#   github-release.sh prune
+#   github-release.sh prerelease-tag VERSION SHA
 #
-# Needs GH_TOKEN and GITHUB_REPOSITORY; GITHUB_API_URL defaults to https://api.github.com.
+# All but prerelease-tag need GH_TOKEN and GITHUB_REPOSITORY; GITHUB_API_URL defaults to https://api.github.com.
 
 set -euo pipefail
 
 api="${GITHUB_API_URL:-https://api.github.com}"
 uploads="${GITHUB_UPLOADS_URL:-https://uploads.github.com}"
-repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
-: "${GH_TOKEN:?GH_TOKEN is not set}"
 prerelease_tag='^v[0-9]+\.[0-9]+\.[0-9a-f]{7}$'
+prerelease_keep=10
+
+need_api() {
+	repo="${GITHUB_REPOSITORY:?GITHUB_REPOSITORY is not set}"
+	: "${GH_TOKEN:?GH_TOKEN is not set}"
+}
+
+prerelease_tag_for() {
+	local version="$1" sha="$2" tag
+	tag="v$(cut -d. -f1-2 <<<"$version").${sha:0:7}"
+	if ! [[ "$tag" =~ $prerelease_tag ]]; then
+		echo "::error::$tag is not a pre-release tag" >&2
+		return 1
+	fi
+	echo "$tag"
+}
 
 request() {
 	local method="$1" url="$2"
@@ -114,11 +129,12 @@ prune() {
 command="${1:-}"
 shift || true
 case "$command" in
-absent) [ $# -eq 1 ] && absent "$@" ;;
-publish) [ $# -eq 5 ] && publish "$@" ;;
-prune) [ $# -eq 1 ] && prune "$@" ;;
+absent) [ $# -eq 1 ] && need_api && absent "$@" ;;
+publish) [ $# -eq 5 ] && need_api && publish "$@" ;;
+prune) [ $# -eq 0 ] && need_api && prune "$prerelease_keep" ;;
+prerelease-tag) [ $# -eq 2 ] && prerelease_tag_for "$@" ;;
 *)
-	sed -n '2,8p' "$0" >&2
+	sed -n '2,9p' "$0" >&2
 	exit 2
 	;;
 esac

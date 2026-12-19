@@ -180,22 +180,10 @@ jobs:
         with:
           clean: false
 
-      - name: Clear assets from earlier runs
-        run: rm -rf "$RUNNER_TEMP/assets"
-
-      - name: Download binaries
-        uses: actions/download-artifact@v8
+      - name: Gather the binaries, install scripts and checksums
+        uses: ./.github/actions/release-assets
         with:
-          pattern: binaries-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/assets
-
-      - name: Add the install scripts and checksums
-        run: |
-          cp scripts/install.sh scripts/uninstall.sh "$RUNNER_TEMP/assets/"
-          cd "$RUNNER_TEMP/assets"
-          sha256sum -- *.tar.gz install.sh uninstall.sh > SHA256SUMS
-          sha256sum --check SHA256SUMS
+          dir: ${{ runner.temp }}/assets
 
       - name: Publish the release
         env:
