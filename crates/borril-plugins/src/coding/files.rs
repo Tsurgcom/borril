@@ -13,12 +13,9 @@ use std::path::Path;
 pub(crate) type RevKey = [u8; 32];
 
 pub(crate) fn new_rev_key() -> RevKey {
-    use std::hash::BuildHasher;
-    let state = std::hash::RandomState::new();
     let mut key = [0u8; 32];
-    for (i, chunk) in key.chunks_mut(8).enumerate() {
-        chunk.copy_from_slice(&state.hash_one(i).to_le_bytes());
-    }
+    key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     key
 }
 
