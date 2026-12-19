@@ -14,8 +14,8 @@ cargo add serde_json
 cargo add --dev borril-providers   # ScriptedProvider for tests (add as a normal dependency to configure providers in code)
 ```
 
-- Use the same `0.3` version for every Borril crate. Cargo treats `0.3` → `0.4` as breaking.
-- `schemars` must be version 1. The prelude re-exports `JsonSchema`, `Value`, `json!`, `async_trait` and `StreamExt`.
+- Use the same `1.0` version for every Borril crate. Cargo treats `1.x` → `2.0` as breaking.
+- `schemars` must be version 1. `borril_runtime::prelude::*` brings in the builder, `AgentDef`, `Session`, `TurnInput`, `TurnOutcome`, `AgentEvent`, the tool types (`tool_fn`, `ToolCx`, `ToolError`, `ToolOutput`, `Permission`), `PermissionMode`, `ResumeDecision`, `DialogAnswer`, `PendingInteraction`, `SqliteStore`, `RetentionPolicy`, `ModelProvider`, plus `JsonSchema`, `Value`, `json!`, `async_trait` and `StreamExt`. Import `Limit`, `LimitName`, `Profile`, `ReasoningEffort`, `UpgradePolicy`, `PostgresStore` and `PostgresOptions` from `borril_runtime` itself, and `PortSpec` from `borril_kernel`.
 - Features on `borril-runtime`: `postgres` (`PostgresStore`), `otel` (OTLP HTTP export), `conformance` (store test suite). All off by default.
 - Other crates: `borril-plugins` (coding, sandbox, python, web tools, WASM loader), `borril-eval` (recording, replay, grading), `borril-kernel` (types the prelude doesn't re-export, such as `FailureCode`, `BudgetPolicy`).
 
@@ -134,18 +134,20 @@ let lookup = tool_fn("look_up_order", move |args: OrderArgs, _cx: ToolCx| {
 });
 ```
 
+- `ToolOutput::json(..)`, and `.with_image(..)`, `.with_attachment(borril_kernel::ContentPart)` for multimodal results. `ToolError::suspend(PendingInteraction)` lets a tool stop the turn and wait for a person. `tool_fn(..).description(..)` overrides the doc-comment description.
 - Share a tool between agents: `RuntimeBuilder::tool(tool_fn(..))` once, then `AgentDef::tool("look_up_order")` by name. Implement the `Tool` trait (`type Args`, `name`, `effect`, `call`) for tools that are types with fields.
 - Built-ins enabled by name: `.tool(ASK_USER_TOOL)` (model asks the user questions), `.tool(PROPOSE_PLAN_TOOL)` (plan mode; `borril_runtime::PROPOSE_PLAN_TOOL`).
 
 ## AgentDef essentials
 
-`AgentDef::new(name)` then: `.model("provider/model")`, `.instructions(..)`, `.purpose(..)`, `.surface(..)`, `.fallback_model(..)`, `.utility_model(..)`, `.switchable_models(..)`, `.reasoning_effort(..)`, `.with_tool(..)`, `.tool(name)`, `.plugin(name)`, `.pinned_skill(..)`, `.available_skill(..)`, `.file_skills(dir)`, `.subagents(..)`, `.max_steps(n)`, `.max_turn_spend_microdollars(n)` (money is micro-dollars: `3_000_000` = $3), `.max_subagent_depth(Limit::..)`, `.idle_evict(..)`, `.port(PortSpec { .. })`, `.time(..)`. Limits are `Limit::Unset` (profile decides), `Limit::Unlimited` or a value. The judge model is set with `runtime.set_template_judge_model(agent, model)`; the permission mode with `runtime.set_template_permission_mode(agent, mode)` or `session.set_permission_mode(Some(PermissionMode::Ask))`.
+`AgentDef::new(name)` then: `.model("provider/model")`, `.instructions(..)`, `.purpose(..)`, `.surface(..)`, `.fallback_model(..)`, `.utility_model(..)`, `.switchable_models(..)`, `.reasoning_effort(ReasoningEffort::..)`, `.with_tool(..)`, `.tool(name)`, `.plugin(name)`, `.pinned_skill(..)`, `.available_skill(..)`, `.file_skills(&FileSkillCatalog::discover(dir)?)?` (`borril_runtime::skills::FileSkillCatalog`; `.file_skill`/`.pinned_file_skill` add one), `.subagents(..)`, `.max_steps(n)`, `.max_turn_spend_microdollars(n)` (money is micro-dollars: `3_000_000` = $3), `.max_subagent_depth(Limit::..)`, `.idle_evict(..)`, `.port(PortSpec { .. })`, `.time(..)`. Limits are `Limit::Unset` (profile decides), `Limit::Unlimited` or a value. The judge model is set with `runtime.set_template_judge_model(agent, model)`; the permission mode with `runtime.set_template_permission_mode(agent, mode)` or `session.set_permission_mode(Some(PermissionMode::Ask))`.
 
 ## Sessions and turns
 
 - `session.run(input).await? -> TurnResult` (`text`, `output`, `outcome`, usage). `session.send(input).await? -> TurnStream` (a `futures::Stream<Item = AgentEvent>`; `collect_result()` drains it). Input is `&str`, `String` or `TurnInput::text(..)` with `.with_host_truth(json!(..))`, `.with_attachments(..)`.
 - Events: `MessageDelta`, `ReasoningDelta`, `ToolCallArgsDelta`, `ToolCallStarted`, `ToolCallProgress`, `ToolCallFinished`, `ToolJudged`, `Usage`, `Retrying`/`StreamReset` (discard partial text), `Suspended`, `TurnFinished { outcome }`, `Gap`. Use `TurnResult.text` as the final answer.
-- `TurnOutcome`: `Completed`, `BudgetExhausted` (hit its spend or step cap and wrapped up), `Suspended { interaction, .. }`, `Failed` (with a `FailureCode` such as `Cancelled`, `RecoveryRequired`, `ModelFatal`), `GateFailed`. `Session::run` returns `Err` only for errors (e.g. `RuntimeError::DailySpendLimitReached`).
+- `TurnOutcome`: `Completed`, `BudgetExhausted` (hit its spend or step cap and wrapped up), `Suspended { interaction, .. }`, `Failed { code, detail, .. }` (a `FailureCode` such as `Cancelled`, `RecoveryRequired`, `ModelFatal`, `ContentFiltered`), `GateFailed`. `Session::run` returns `Ok` for the first three and `Err(RuntimeError::TurnFailed(result))` for `Failed` and `GateFailed`, besides errors such as `RuntimeError::DailySpendLimitReached`. `send(..).await?.collect_result().await?` returns every outcome as `Ok`.
+- `session.send_with_idempotency(input, key)` deduplicates a retried request for the same turn. `TurnInput::json(value)` sends structured input. `session.events()` subscribes to every event of the session's agent, whatever started the work (another tab, a schedule).
 - Other session methods: `steer`, `cancel`, `undo`, `redo`, `edit`, `compact`, `schedule_once(Duration | SystemTime, input)`, `schedule_every(Duration, input)`, `schedules`, `cancel_schedule`, `set_timezone`, `set_permission_mode`, `delete`, `export`, `with_port(port)`.
 - Runtime-level: `runtime.delete_key(user)` erases a user across agents; `set_daily_spend_cap(user, Some(Limit::At(25_000_000)))`; `switch_model(..)` may return `RuntimeError::ConfirmationRequired`, then retry with `switch_model_confirmed`.
 
@@ -173,7 +175,7 @@ Answer with `approve`, `reject(id, reason)`, `approve_for_session(id, tool)` (Ru
 // SQLite file (WAL). One process owns the file at a time.
 BorrilRuntime::builder().sqlite_file("support.db");
 
-// Postgres: borril-runtime = { version = "0.3", features = ["postgres"] }
+// Postgres: borril-runtime = { version = "1.0", features = ["postgres"] }
 use std::sync::Arc;
 use borril_runtime::{BorrilRuntime, PostgresOptions, PostgresStore};
 
@@ -187,7 +189,7 @@ let runtime = BorrilRuntime::builder().store(Arc::new(store)).build().await?;
 
 - Schema upgrades: `SqliteOptions::upgrade` / `PostgresOptions::upgrade` take `UpgradePolicy::Automatic` (default) or `UpgradePolicy::Explicit`; `SqliteStore::upgrade_file` / `PostgresStore::upgrade` do what `borrild upgrade` does.
 - Retention: `runtime.gc(&RetentionPolicy { .. })`.
-- Production: `.profile(Profile::Production)` (the builder never reads `BORRIL_PROFILE`; call `borril_runtime::resolve_profile` for that), `.limit(LimitName, Limit)`, `.confirm_allow_all(true)` only when intended.
+- Production: `.profile(Profile::Production)` (the builder never reads `BORRIL_PROFILE`; call `borril_runtime::resolve_profile` for that), `.limit(LimitName::StepsPerTurn, Limit::At(80))?` (it returns a `Result`), `.confirm_allow_all(true)` only when intended.
 
 ## Models
 

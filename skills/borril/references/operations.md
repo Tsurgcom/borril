@@ -4,6 +4,10 @@ In development the Python SDK starts a private `borrild` per process over stdio.
 
 Docs: https://borril.com/docs/guides/deployment, https://borril.com/docs/guides/production, https://borril.com/docs/guides/upgrades-and-backups, https://borril.com/docs/guides/postgres, https://borril.com/docs/guides/observability, https://borril.com/docs/reference/borrild, https://borril.com/docs/reference/configuration.
 
+## Install
+
+`curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh -s -- --version v1.0` installs `borril` and `borrild`. Without `--version` it takes the newest release (`--channel main` takes the newest build of `master`); `--prefix` defaults to `~/.local/bin`. `uninstall.sh`, published beside it in each release, removes them.
+
 ## Minimal command
 
 ```sh
@@ -38,6 +42,7 @@ borrild health --socket /run/borril/borril.sock   # exit 0 when healthy
 ```
 
 - Settings layer, lowest first: profile built-ins, config file, `borrild` flags, the agent's own settings. Unknown config keys and bad values stop startup with a message naming the key.
+- Besides `[daemon]` and `[<profile>.limits]`, the config file takes `models_files` and `[catalog]` (custom models and their pricing), `[permissions]` and `[<profile>.permissions]` (rules), `[mcp.NAME]` (MCP servers whose tools agents can get), and the CLI's `[agent]`, `[credentials]` and `[ui]`. The annotated example of every key is `crates/borrild/borril.example.toml` in the repository; `borrild --help` lists the flags.
 - The ready log line `listening on ... env_providers=["anthropic"]` lists providers with credentials. Keys must be in the daemon's environment, not the app's.
 - Socket path: `--socket`, else `BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock`. Service accounts lack the latter two: always set it.
 - `SIGTERM`/`SIGINT` shut down cleanly; a second signal exits with 130. Interrupted turns resume on the next start, except a tool call that was in flight, which ends `RecoveryRequired`.
@@ -61,11 +66,11 @@ systemctl daemon-reload && systemctl enable --now borrild
 journalctl -u borrild
 ```
 
-Key unit settings: `User=borril`, `EnvironmentFile=-/etc/borril/borrild.env`, `StateDirectory=borril borril/sandbox`, `RuntimeDirectory=borril` (mode 0700), `ExecStart=/usr/local/bin/borrild --profile production --config /etc/borril/borril.toml`, an `ExecStartPost` loop on `borrild health`, `Restart=on-failure`. It leaves `RestrictNamespaces`/`PrivateUsers` off (bubblewrap needs user namespaces) and `MemoryDenyWriteExecute` off (WASM plugins). The app must run as `borril`.
+Key unit settings: `User=borril`, `Group=borril`, `EnvironmentFile=-/etc/borril/borrild.env`, `Environment=BORRIL_PROFILE=production`, `Environment=BORRIL_CONFIG=/etc/borril/borril.toml`, `StateDirectory=borril borril/sandbox`, `RuntimeDirectory=borril` (mode 0700), `ConfigurationDirectory=borril`, `ExecStart=/usr/local/bin/borrild`, an `ExecStartPost` loop on `borrild health`, `Restart=on-failure`. It leaves `RestrictNamespaces`/`PrivateUsers` off (bubblewrap needs user namespaces) and `MemoryDenyWriteExecute` off (WASM plugins). The app must run as `borril`.
 
 ## Docker
 
-Image `ghcr.io/tsurgcom/borrild` (tags `0.3`, `latest`): built with Postgres support, distroless, UID/GID 65532, entrypoint `borrild --profile production`, `BORRIL_CONFIG=/etc/borril/borril.toml`, volumes `/var/lib/borril` and `/run/borril`, health check `borrild health --socket /run/borril/borril.sock`. The baked config sets the socket, JSON logs and `sandbox = false` (Docker's seccomp blocks bubblewrap), and no database.
+Image `ghcr.io/tsurgcom/borrild` (tags `1.0`, `latest`): built with Postgres support, distroless, UID/GID 65532, entrypoint `borrild --profile production`, `BORRIL_CONFIG=/etc/borril/borril.toml`, volumes `/var/lib/borril` and `/run/borril`, health check `borrild health --socket /run/borril/borril.sock`. The baked config sets the socket, JSON logs and `sandbox = false` (Docker's seccomp blocks bubblewrap), and no database.
 
 ```sh
 docker run -d --name borrild \
@@ -73,7 +78,7 @@ docker run -d --name borrild \
   -e ANTHROPIC_API_KEY \
   -v borril-data:/var/lib/borril \
   -v borril-run:/run/borril \
-  ghcr.io/tsurgcom/borrild:0.3
+  ghcr.io/tsurgcom/borrild:1.0
 ```
 
 The app container mounts the same `borril-run` volume, runs as `65532:65532` and sets `BORRIL_SOCKET=/run/borril/borril.sock`. The repository's `deploy/compose` runs Postgres + borrild + an app (`docker compose -p borril-deploy up -d --build`; `--profile test` adds a mock model server).
@@ -123,7 +128,7 @@ Check everything: `BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile
 - Procedure: install new binaries → `borrild upgrade --db PATH --check` (safe while running) → stop the daemon → `borrild upgrade --db PATH` (backup + one transaction + integrity checks; refuses to overwrite an existing `.bak`) → start → `borril doctor`. Postgres: `pg_dump` first, add `--db-password-file`.
 - Roll back: stop, restore the `.bak` (remove `-wal`/`-shm` files beside it) or the dump, start the old build.
 - Routine SQLite backups: `sqlite3 /var/lib/borril/borril.db "VACUUM INTO '/var/backups/borril/borril-$(date +%F).db'"`, never `cp` of a live WAL database. Also back up `--sandbox-root` if agents keep work there.
-- SDK/daemon protocol: 0.3 speaks `0.15`, accepts down to `0.1`. Upgrade the daemon first, then the SDK.
+- SDK/daemon protocol: a 1.0 daemon speaks `0.16` and accepts clients down to `0.15`; a 1.0 Python SDK needs `0.16`, so it refuses an older daemon. Upgrade the daemon first, then the SDK.
 
 ## Postgres
 

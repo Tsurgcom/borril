@@ -16,7 +16,9 @@ export ANTHROPIC_API_KEY=sk-ant-...   # the SDK and borrild read the environment
 
 The `borril` CLI (`borril run app.py`, `borril repl app.py`) ignores key variables; store keys for it with `borril connect anthropic`. See [cli.md](cli.md).
 
-`borrild` must be on the app process's `PATH`, or set `BORRILD_BIN=/path/to/borrild`, or pass `Agent(borrild_bin=...)`. Otherwise: `FileNotFoundError: Could not locate `borrild` binary`.
+`borrild` must be on the app process's `PATH`, or set `BORRILD_BIN=/path/to/borrild`, or pass `Agent(borrild_bin=...)`; inside a Borril checkout the SDK also finds `target/{release,debug}/borrild`. Otherwise: ``FileNotFoundError: Could not locate `borrild` binary; set BORRILD_BIN, add it to PATH, or run `cargo build --bin borrild`.``
+
+Runnable starting points: https://github.com/Tsurgcom/borril/tree/master/sdk/python/examples (minimal agent, release notes, personal assistant, coding agent, custom plugin, shared daemon, gateway).
 
 ## Tools
 
@@ -107,10 +109,13 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+- `run`/`stream` also take `host_truth=`, `attachments=[...]` (images or PDFs as `ContentPart`s) and `idempotency_key=` (deduplicates a retried request for the same turn).
 - Shortcuts: `await agent.run(text, session="user-42")`, `agent.stream(text, session=...)`. Synchronous scripts: `agent.ask(text, session="user-42", stream=True)` returns the text and starts the agent if needed; `agent.repl()` opens a line chat.
 - `TurnReply`: `text`, `output`, `usage`, `cost`, `turn_id`, `instance_id`, `budget_exhausted` (the turn hit its spend or step cap and wrapped up).
 - Useful `Agent` options: `fallback_model`, `switchable_models`, `judge_model`, `reasoning_effort=ReasoningEffort.MEDIUM`, `permission_mode=PermissionMode.ASK`, `max_steps_per_turn`, `max_turn_spend_usd` (dollars; `None` = profile default, `UNLIMITED` = no cap), `output_schema` (not validated by Borril), `purpose`, `surface`, `ask_user=True`, `propose_plan=True`, `profile=Profile.PRODUCTION`, `otel_file`.
-- Session methods: `run`, `stream`, `resume`, `answer`, `approve_plan`, `approve_always`, `steer`, `cancel`, `undo`, `redo`, `edit`, `history`, `inspect`, `schedule`, `set_permission_mode`, `switch_model`, `compact`, `fork`, `delete`, `export`.
+- Session methods: `run`, `stream`, `resume`, `answer`, `approve_plan`, `approve_always`, `steer`, `cancel`, `undo`, `redo`, `edit`, `history`, `inspect`, `schedule`, `schedules`, `cancel_schedule`, `set_permission_mode`, `add_permission_rule`, `permission_rules`, `switch_model`, `set_reasoning_effort`, `compact`, `fork`, `delete`, `export`. Streaming variants: `resume_stream`, `submit_stream`, `edit_stream`.
+- Connection options on `Agent`: `rpc_timeout` (30 s), `reconnect_timeout` (30 s), `stream_idle_timeout` (120 s). A daemon that goes away for longer raises `BorrilConnectionLost`.
+- Subagents: `Agent(subagents=[researcher])`, with other `Agent`s or their template ids, lets the model delegate to them; `session.subagents()`, `resume_subagent`, `answer_subagent` and `stop_subagent` manage them. Guide: https://borril.com/docs/guides/subagents.
 - Several agents in one process: start the first, pass `client=first.client` to the others.
 - Per-user spend: `await agent.daily_spend(key)`, `await agent.set_daily_spend_cap(key, 25.0)`; over the cap, turns raise `BorrilDailyLimitError`. Erasure: `await agent.delete_user(key)`.
 
@@ -121,7 +126,7 @@ from borril import Suspended, TextDelta, ToolCall, ToolResult, TurnCompleted, Tu
 
 
 async def chat(session, text: str) -> None:
-    async with session.stream(text) as stream:      # turn starts when you iterate
+    async with session.stream(text) as stream:      # the turn starts here
         async for event in stream:
             if isinstance(event, TextDelta):
                 print(event.text, end="", flush=True)
@@ -165,15 +170,16 @@ async def refund_flow(agent) -> None:
 async def resume_later(agent) -> None:
     """After a restart, or from another request: find what the session waits on."""
     session = agent.session("user-7")
-    state = (await session.inspect())["instance"]
-    if state["lifecycle"] == "suspended":
-        waiting = state["suspended_interaction"]
+    state = (await session.inspect()).instance
+    if state is not None and state.lifecycle == "suspended" and state.suspended_interaction:
+        waiting = state.suspended_interaction
         print(waiting["kind"], waiting["prompt"], waiting["payload"])
         reply = await session.resume(waiting["interaction_id"], ResumeDecision.approve())
         print(reply.text)
 ```
 
-- `ResumeDecision.edit({...})` approves with changed arguments. `session.approve_always(id, session.suggest_rule(err.suspended))` approves and adds a matching rule.
+- `ResumeDecision.edit({...})` approves with changed arguments; `ResumeDecision.answer([...])` and `ResumeDecision.approve_plan(mode)` answer dialogs and plans through `resume`.
+- "Always allow": `rule = await session.suggest_rule(err.suspended)`, then, when it is not `None`, `await session.approve_always(err.interaction_id, rule)` approves and adds the rule (scope `RuleScope.CONVERSATION` by default).
 - Dialog form: `err.suspended.dialog` has `title` and `questions` (options `approve`, `always`, `reject`); answer with `session.answer(id, [DialogAnswer(question_id="decision", selected=("reject",), text="reason")])`.
 - `Agent(ask_user=True)`: the model asks multiple-choice questions; kind `"ask_user"`; answer with `DialogAnswer.choose(q.id, option_id)`. An answer never approves a tool call.
 - `Agent(propose_plan=True, permission_mode=PermissionMode.PLAN)`: kind `"plan_approval"`, plan in `payload["plan"]`; `await session.approve_plan(id, mode=PermissionMode.ASK)`.
@@ -271,11 +277,11 @@ agent = Agent(
 - `Plugin.from_path(dir)` imports `dir/plugin.py` (module-level tools), `INSTRUCTIONS.md` and `skills/`. It runs as ordinary Python: load only trusted plugins.
 - `McpServer("github", url=..., headers=..., tools={"search_issues": "read", "create_issue": "ask"})` adds MCP tools.
 - `await session.submit("/brief Can I return A-1042?")` runs slash commands from a typed line.
-- Hooks: `@agent.client.hook("before_tool")` returning `{"action": "allow"}` or `{"action": "deny", "reason": ...}`.
+- Hooks: `@agent.client.hook("before_tool")` returning `{"action": "allow"}`, `{"action": "deny", "reason": ...}`, `{"action": "edit_args", "args": ...}` or `{"action": "suspend", ...}`; `timeout_ms=` and `on_error=` (`before_tool` denies on error by default). The other hooks are `before_provider_request`, `after_tool`, `on_yield`, `before_compact` and `after_compact`.
 
 ## Connect to a shared daemon
 
-In production run one `borrild` as a service and point the app at its socket. `db`, `sandbox` and `profile` then belong to the daemon's command line (`sandbox`, `profile` or `daemon_args` together with `socket=` raise `ValueError`), and API keys must be in the daemon's environment.
+In production run one `borrild` as a service and point the app at its socket. `db`, `sandbox` and `profile` then belong to the daemon's command line (`sandbox`, `profile`, `daemon_args` or `coding_secret_paths` together with `socket=` or `client=` raise `ValueError`), and API keys must be in the daemon's environment.
 
 ```python
 import os
@@ -378,7 +384,7 @@ if __name__ == "__main__":
 | Tools | `tool`, `Tool`, `ToolContext`, `ToolResult`, `ToolArgumentError`, `Permission`, `Concurrency`, `Trust` |
 | Events | `TextDelta`, `ReasoningDelta`, `ToolCall`, `ToolArgsDelta`, `ToolProgress`, `ToolResult`, `ToolJudged`, `CallUsage`, `Retrying`, `Compaction`, `Suspended`, `TurnCompleted`, `TurnFailed`, `Gap`, `RawEvent` |
 | Answers | `ResumeDecision`, `DialogAnswer`, `PermissionMode`, `Confirmation` |
-| Errors | `BorrilSuspendedError`, `BorrilTurnError`, `BorrilRpcError`, `BorrilDailyLimitError`, `BorrilConfirmationRequired` |
+| Errors | `BorrilSuspendedError`, `BorrilTurnError`, `BorrilRpcError`, `BorrilDailyLimitError`, `BorrilConfirmationRequired`, `BorrilConnectionLost` |
 | Models | `ProviderSpec` (`.scripted`), `ReasoningEffort`, `ModelPricing` |
 | Time | `TimeSettings`, `Proactive`, `Schedule`, `Reply`, `ProactiveEvent` |
 | Extensions | `Skill`, `Plugin`, `McpServer`, `WasmPlugin`, `Command`, `command`, `Sandbox`, `Subagent` |

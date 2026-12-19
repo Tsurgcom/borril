@@ -1,6 +1,8 @@
-# The borril CLI while developing
+# Running Borril from the command line
 
-`borril` runs agents defined in files, inspects databases, and checks the setup. It never needs a host program. Flags below follow `--help` (v0.3); some descriptions are shortened. Docs: https://borril.com/docs/cli.
+`borril` runs agents defined in files, inspects databases, and checks the setup. It never needs a host program, so it serves both for trying an agent while developing and for using Borril as a tool on its own. Flags below follow `--help` (v1.0); some descriptions are shortened. Docs: https://borril.com/docs/cli.
+
+To serve agents to programs instead of a terminal, run the daemon on its own: `borrild --db PATH --socket PATH` (see [operations.md](operations.md)). Python apps connect with `Agent(socket=...)`, and any other language speaks the wire protocol on that socket: https://borril.com/docs/reference/protocol.
 
 ## Commands
 
@@ -9,6 +11,7 @@
 | `borril run FILE` | Run one turn of an agent file and exit. Scriptable. |
 | `borril repl FILE` | Chat with an agent file in the terminal. |
 | `borril agents list\|show\|history` | Read a database without changing it, even while a host serves it. |
+| `borril agents delete` | Delete an agent's stored conversation and memory for one user or all users. Irreversible. |
 | `borril doctor` | Check the Python SDK, provider credentials, database, profile and sandbox. |
 | `borril connect PROVIDER` | Store a provider's API key for the CLI (read from stdin). `--list`, `--remove PROVIDER`, `--base-url URL` for local providers, `--store keychain\|file`. |
 | `borril chat` | Talk to the built-in personal agent (no file). |
@@ -16,6 +19,13 @@
 | `borril completions SHELL` | Print a completion script (`bash`, `elvish`, `fish`, `powershell`, `zsh`). |
 
 **Keys.** The CLI never reads provider keys from the environment: `ANTHROPIC_API_KEY` and the other catalog key variables are ignored (a terminal offers a one-time import) and removed before any child process starts. Store keys with `borril connect PROVIDER` or `/connect` in the TUI; they live in the OS keychain, else in an owner-only `credentials.toml` in the data directory. A run with no stored key for its model's provider exits 2 and names the `borril connect` command. The CLI passes stored keys to the catalog providers of a Python agent file; a custom provider the file registers with `api_key_env` naming a catalog variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...) gets the stored key only for that provider's own API and origin, so a gateway needs a variable of its own, read from the environment. `borrild`, the Python SDK run directly and Rust embedders still read the environment.
+
+```sh
+borril connect anthropic                                    # paste the key; not echoed
+pass show anthropic | borril connect anthropic              # or pipe it from a password manager
+borril connect ollama --base-url http://127.0.0.1:11434/v1  # a local provider: a base URL, no key
+borril connect --list                                       # what is stored, never the values
+```
 
 `FILE` is `FILE.py`, `FILE.py:VARIABLE` or `FILE.json`. A Python file is loaded with the interpreter from `--python`, else `$BORRIL_PYTHON`, the active virtual environment, or `python3`; that interpreter must import `borril`.
 
@@ -84,7 +94,9 @@ Opens the agent, shows the last exchanges and continues the conversation. If a h
 }
 ```
 
-`name` and `model` (with a `/`) are required. `plugins` may name only `python`, `web` and `sandbox`. Unknown keys and mistyped optional fields are ignored silently, so check spelling. Full format: https://borril.com/docs/reference/agent-file.
+`name` and `model` (with a `/`) are required. `plugins` may name `python`, `web` and `sandbox`. The file is checked strictly: an unknown key (`unknown key '…'; expected one of name, model, ...`), a wrongly typed field or a `switchable_models` entry without a `/` is an error. Full format: https://borril.com/docs/reference/agent-file.
+
+For tools of your own, write a Python file instead: any file that defines a module-level `Agent` with its `@tool` functions runs with `borril run app.py` and `borril repl app.py` unchanged (`--agent NAME` picks one when it defines several).
 
 ## borril agents
 
@@ -104,6 +116,8 @@ borril agents history support --user user-42 --db support.db --last 5
 
 `list` columns: `AGENT USER STATUS LAST ACTIVE ENTRIES COST WAITING FOR`. A suspended session shows `waiting` and the interaction kind. Postgres databases are not supported here.
 
+`borril agents delete <FILE|NAME> [--user ID --write | --all-users] [-y]` is the one subcommand that writes. It deletes the agent's conversation, memory, schedules, approvals, artifacts, usage records and subagents, never the agent file, and cannot be undone. It asks first; pass `--yes` when stdin is not a terminal. When another process holds the database, it deletes through that process if it runs the agent, otherwise it exits 2.
+
 ## borril doctor
 
 ```text
@@ -112,12 +126,13 @@ borril doctor [OPTIONS]
       --python <PATH>     Python interpreter to check
       --db <PATH>         Database path to check (default: the chat database)
       --profile <PROFILE> development or production (default: BORRIL_PROFILE, then the config file, then development)
-      --config <PATH>     Config file to check (default: BORRIL_CONFIG)
+      --config <PATH>     Config file to check (default: BORRIL_CONFIG, else ~/.config/borril/borril.toml)
 ```
 
-Prints versions and protocol (binary and Python SDK), profile, config, database schema, sandbox, effective limits with their source, the key store (`keychain` or `file`), providers (`ready`/`off` from the credential store, never values), key variables it ignored, and a `problems` list (including a `session bus` warning when D-Bus listens on an abstract socket the sandbox can't hide). `fail` lines break agents; `warn` lines affect some uses. Exits 1 when a check fails.
+Prints versions and protocol (binary and Python SDK), profile, config, database schema, sandbox, effective limits with their source, the key store (`keychain` or `file`), providers (`ready`/`off` from the credential store, never values), key variables it ignored, and a `problems` list (including a `session bus` warning when D-Bus listens on an abstract socket the sandbox can't hide). `fail` lines break agents; `warn` lines affect some uses. Exits 1 when a check fails. Doctor connects to the MCP servers the config file names, so it makes network requests.
 
 ## borril chat and borril agent (briefly)
 
 - `borril chat [-m MESSAGE] [--user ID] [--write] [--temp] [--model PROVIDER/MODEL] [--db PATH] [--json|--jsonl] [--approve|--reject REASON] [--answer ...] [--usage]`: the built-in personal agent; default model `$BORRIL_MODEL`, else `anthropic/claude-sonnet-5-5`; data in `chat.db`.
-- `borril agent [-m MESSAGE] [--model ...] [--effort none|low|medium|high|max|adaptive] [--mode ask|accept-edits|auto|allow-all|plan] [--plan] [--no-sandbox] [--db PATH] ...`: the coding agent for the current git work tree; one conversation per user per project; settings from the `[agent]` table of the file `BORRIL_CONFIG` names. `accept-edits` is a mode of this command only.
+- `borril agent [-m MESSAGE] [--model ...] [--effort none|low|medium|high|max|adaptive] [--mode ask|accept-edits|auto|allow-all|plan] [--plan] [--no-sandbox] [--db PATH] ...`: the coding agent for the current git work tree; one conversation per user per project, kept under `$BORRIL_HOME/projects`; a second terminal attaches to the running agent. Settings come from the `[agent]` table of the config file (`BORRIL_CONFIG`, else `~/.config/borril/borril.toml`). `accept-edits` is a mode of this command only. In every mode `.env` files show with secret values masked and files such as `~/.ssh` are refused, unless `[agent]` says otherwise.
+- `--theme THEME` on `run`, `repl`, `chat` and `agent` sets the terminal colours (default: `$BORRIL_THEME`, then `[ui] theme`, then `ansi`).

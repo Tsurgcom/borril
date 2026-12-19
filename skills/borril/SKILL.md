@@ -1,47 +1,60 @@
 ---
 name: borril
-description: Integrate Borril v0.3, the durable agent harness, into an application. Use this skill whenever the codebase imports the `borril` Python package, depends on the `borril-runtime` (or other `borril-*`) Rust crates, runs `borrild` or the `borril` CLI, has `*.borril.db` files, or when the user asks to add a persistent, per-user, approval-gated or scheduled AI agent with Borril, even if they only say "add an agent to this app" in a project that already uses Borril. Covers Python and Rust APIs, tools, sessions, streaming, approvals, testing without a model, and deploying borrild.
+description: Build applications on Borril v1.0, the durable agent harness, and run Borril agents from the command line. Use this skill whenever the codebase imports the `borril` Python package, depends on the `borril-runtime` (or other `borril-*`) Rust crates, runs `borrild` or the `borril` CLI, has `*.borril.db` files, or when the user asks to add a persistent, per-user, approval-gated or scheduled AI agent with Borril, even if they only say "add an agent to this app" in a project that already uses Borril. Covers getting started, the Python SDK and Rust runtime APIs, tools, sessions, streaming, approvals, testing without a model, running agents with the `borril` CLI, deploying borrild, and fetching the full docs.
 ---
 
 # Borril
 
-Borril is an agent harness you embed in your own application: you register agents, typed tools and models in code, and Borril runs each agent's turns durably. Every conversation (a session) is stored in a database, idle sessions hibernate to zero memory, and a turn suspended on an approval resumes where it stopped, even after a restart. A pure kernel decides every turn step; Rust hosts embed the runtime directly, and Python talks to the `borrild` daemon, which the SDK starts for you.
+Borril is an agent harness you embed in your own application: you register agents, typed tools and models in code, and Borril runs each agent's turns durably. Every conversation (a session) is stored in a database, idle sessions hibernate to zero memory, and a turn suspended on an approval resumes where it stopped, even after a restart. A pure kernel decides every turn step; Rust hosts embed the runtime directly, and Python talks to the `borrild` daemon, which the SDK starts for you. The `borril` CLI runs agents without any host program.
 
-Docs: https://borril.com/docs (add `.md` to any page URL for Markdown; https://borril.com/llms.txt indexes every page).
+## References
 
-## Pick the path
+| Read | For |
+| --- | --- |
+| [references/getting-started.md](references/getting-started.md) | Installing, picking Python, Rust or the CLI, and starting points to copy. Read it first in a project without Borril. |
+| [references/python.md](references/python.md) | The Python SDK |
+| [references/rust.md](references/rust.md) | The Rust runtime |
+| [references/cli.md](references/cli.md) | Running agents with the `borril` CLI |
+| [references/operations.md](references/operations.md) | Deploying `borrild` |
+| [references/troubleshooting.md](references/troubleshooting.md) | Errors by symptom |
 
-| The codebase is... | Use | Read |
-| --- | --- | --- |
-| Python (3.10+) | `pip install borril` / `uv add borril`, plus the `borrild` binary | [references/python.md](references/python.md) |
-| Rust (Tokio) | `cargo add borril-runtime`; no daemon | [references/rust.md](references/rust.md) |
-| Any language, or no code yet | `borril run` / `borril repl` on an agent file, `borril agents` to inspect | [references/cli.md](references/cli.md) |
-| Being deployed | `borrild` as a service or the `ghcr.io/tsurgcom/borrild` image | [references/operations.md](references/operations.md) |
-| Failing with an error | symptom table | [references/troubleshooting.md](references/troubleshooting.md) |
+This skill describes Borril 1.0; check which version the project pins before writing code.
 
-Other languages talk to `borrild` over its wire protocol: https://borril.com/docs/reference/protocol. Release binaries exist for Linux (amd64, arm64): `curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh` installs `borril` and `borrild` into `~/.local/bin`.
-
-Before writing code, check which version the project pins (`pyproject.toml`, `uv.lock`, `Cargo.toml`). This skill describes 0.3. Use the same version for every Borril crate.
-
-## Add an agent: the workflow
+## Add an agent to an application
 
 1. **Define tools.** A tool is a typed function in the host. Its docstring (Python) or `///` doc comments on the `JsonSchema` args struct (Rust) are the descriptions the model reads, so write them for the model: what the tool does, what each parameter means, with an example value. Declare every tool that changes state as mutating (`concurrency=Concurrency.EXCLUSIVE` in Python, `.mutating()` in Rust), otherwise its calls run unreviewed. Use `permission="ask"` / `Permission::Ask` for calls a person must approve.
 2. **Define the agent** with a stable `name` and a durable database: `Agent(name="support", model=..., db="support.db", tools=[...])` in Python, `AgentDef::new("support")` plus `RuntimeBuilder::sqlite_file("support.db")` in Rust. The name is the key every stored conversation lives under; renaming it orphans them.
 3. **Create the agent once per process** (app startup, `async with agent:` in a lifespan handler; `BorrilRuntime` built once and cloned into handlers). Never per request: in Python each `Agent` start launches a daemon.
 4. **One session per user.** Pass your authenticated user's ID as the session key: `agent.session(user_id)` / `runtime.session("support", user_id)`. Never take the key from a value the client controls. Inside tools, scope data by `ctx.session_key` (Python) or `cx.session.key` (Rust).
-5. **Run or stream a turn.** `await session.run(text)` returns a reply; `session.stream(text)` / `Session::send` yields events. Pass facts the app owns (plan, account state) as `host_truth`, not in the message.
+5. **Run or stream a turn.** `await session.run(text)` returns a reply; `session.stream(text)` / `Session::send` yields events. Pass facts the app owns (plan, account state) as `host_truth`, not in the message. When a web request may be retried, pass an idempotency key (`idempotency_key=` in Python, `send_with_idempotency` in Rust).
 6. **Handle suspensions.** A turn waiting on a person is not an error to swallow. Store its `interaction_id`, show the question, and later call `session.resume(id, ResumeDecision.approve())` (or `.reject(reason)`, `answer`, `approve_plan`). Any process that opens the same database and agent name can resume it.
 7. **Test offline** with a scripted model (below), then verify.
 
-## Rules agents get wrong
+## Run Borril as a tool
+
+The `borril` binary runs agents with no host program, keeps each user's conversation in a database, and inspects databases that apps write.
+
+```sh
+borril connect anthropic                          # store the key once, read from stdin
+borril run coach.json -m "Plan this week's runs"  # one turn; the next run continues the conversation
+borril repl coach.json                            # chat in the terminal
+borril repl app.py                                # any Python file with a module-level Agent, tools included
+borril chat                                       # the built-in personal agent
+borril agent                                      # the built-in coding agent, in the current git project
+borril doctor                                     # check SDK, keys, database and sandbox
+```
+
+A minimal agent file is `{"name": "coach", "model": "anthropic/claude-sonnet-5-5", "instructions": "..."}`; unknown keys are an error. `borril run` is scriptable: `--json` or `--jsonl` for machine output, exit status `3` when the turn waits for a person, then `--approve`, `--reject REASON` or `--answer` to resume. The CLI ignores key variables such as `ANTHROPIC_API_KEY` and uses only keys stored with `borril connect`. To serve agents to programs in other languages, run `borrild` itself (`borrild --db PATH --socket PATH`) and speak the wire protocol to its socket. Details: [references/cli.md](references/cli.md), [references/operations.md](references/operations.md).
+
+## Things to know
 
 - **Tool context parameter (Python).** To receive a `ToolContext`, the *first* parameter must be named exactly `ctx` or `context`. Any other name, or another position, makes it a model-visible argument. In Rust every tool function takes `(args, cx: ToolCx)`.
 - **`name` is required with persistence.** Python raises `ValueError: pass name= to an Agent with a database file, socket or client` when `db`, `socket` or `client` is given without `name`. Without `db` the agent uses `:memory:` and forgets everything on exit.
 - **`borrild` must be findable.** The Python SDK starts `borrild` itself (unless given `socket=` or `client=`). It must be on the `PATH` of the process running the app, or set `BORRILD_BIN`, or pass `borrild_bin=`. `pip install borril` does not install it.
 - **Tool errors (Python).** Any exception a tool raises becomes the tool's error result and the model reads `str(exc)` and may retry; the turn does not fail. Raise `ToolArgumentError` for bad arguments the model can fix (the SDK raises it itself on schema mismatches). Keep secrets and stack details out of messages. In Rust, `ToolError::model(..)` goes to the model; `ToolError::fatal(..)` ends the turn.
-- **Suspensions differ by API.** Python `run`/`resume`/`answer` raise `BorrilSuspendedError` (with `.interaction_id`, `.kind`, `.prompt`, `.payload`, `.suspended`); a Python stream ends with a `Suspended` event instead. Rust `Session::run` returns `Ok` with `TurnOutcome::Suspended`; only failures are `Err`. A failed Python turn raises `BorrilTurnError` (`.code`, such as `Cancelled`, `RecoveryRequired`, `ModelFatal`).
+- **Suspensions and failures differ by API.** Python `run`/`resume`/`answer` raise `BorrilSuspendedError` (with `.interaction_id`, `.kind`, `.prompt`, `.payload`, `.suspended`); a Python stream ends with a `Suspended` event instead. A failed Python turn raises `BorrilTurnError` (`.code`, such as `Cancelled`, `RecoveryRequired`, `ModelFatal`). Rust `Session::run` returns `Ok` for completed, budget-exhausted and suspended turns (`TurnOutcome::Suspended`), and `Err(RuntimeError::TurnFailed(result))` for failed ones; `send(..)` then `collect_result()` returns every outcome as `Ok`.
 - **`output_schema` is not validated.** It is added to the prompt and sent as structured output where the provider supports it. Validate `reply.output` yourself.
-- **Model IDs are `provider/model` from the catalog**, such as `anthropic/claude-sonnet-5-5` (default), `anthropic/claude-haiku-4-5`, `openai/gpt-4.1`, `gemini/gemini-2.5-pro`. Do not invent IDs; check `crates/borril-providers/data/models.default.json` in the release or https://borril.com/docs/reference/model-catalog. The provider's key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...) must be in the environment of whatever runs the model: the daemon when connecting over a socket. The `borril` CLI is the exception: it ignores key variables and uses keys stored with `borril connect PROVIDER`.
+- **Model IDs are `provider/model` from the catalog**, such as `anthropic/claude-sonnet-5-5` (default), `anthropic/claude-haiku-4-5`, `openai/gpt-4.1`, `gemini/gemini-2.5-pro`. Do not invent IDs; check `crates/borril-providers/data/models.default.json` in the release or https://borril.com/docs/reference/model-catalog. The provider's key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...) must be in the environment of whatever runs the model: the daemon when connecting over a socket. The `borril` CLI is the exception: it uses keys stored with `borril connect PROVIDER`.
 - **Permission modes** for the runtime are `ask`, `auto` (default: a judge model reviews mutating calls), `allow_all` and `plan`. `accept-edits` exists only in the `borril agent` CLI. Only the host changes the mode; the model cannot.
 - **Tool timeouts.** Python `timeout_ms` defaults to 60 s and counts from the last `await ctx.heartbeat(...)`; call it in long tools. Rust tools default to 30 s (`RuntimeBuilder::tool_timeout`), capped at 30 min.
 - **One host per daemon.** A daemon accepts one host connection (the one registering tools). A second process registering the same agent fails with RPC error `-32005`. Run the web app as one async process, or connect extra workers with `role="client"` / `"observer"`. A SQLite database file belongs to one process at a time.
@@ -80,11 +93,25 @@ Verify an integration in this order:
 
 Only call a real model when the user asks and a key is set.
 
-## Docs to link or fetch
+## Documentation
 
-- Quickstart: https://borril.com/docs/quickstart
+The full docs are at https://borril.com/docs, in forms an agent can fetch:
+
+| Fetch | For |
+| --- | --- |
+| https://borril.com/llms.txt | An index of every page with its title, description and URL, grouped by section |
+| https://borril.com/llms-full.txt | The full text of every page in one file; each section also has its own, such as https://borril.com/docs/guides/llms-full.txt |
+| Any page URL plus `.md` | That page as Markdown, such as https://borril.com/docs/quickstart.md |
+| https://borril.com/skills/borril/SKILL.md | This skill; its reference files are under https://borril.com/skills/borril/references/ |
+
+Offline, the docs' sources are the MDX files under `website/content/docs/` in https://github.com/Tsurgcom/borril, the Python API is documented in its docstrings (`python -m pydoc borril.Agent`), and the Rust API in `cargo doc -p borril-runtime --open`.
+
+Pages to start from:
+
+- Quickstart: https://borril.com/docs/quickstart · Tutorial: https://borril.com/docs/tutorial
 - Tools: https://borril.com/docs/guides/tools · Approvals: https://borril.com/docs/guides/approvals · Streaming: https://borril.com/docs/guides/streaming
-- Web apps: https://borril.com/docs/guides/web-apps · Schedules: https://borril.com/docs/guides/schedules · Skills: https://borril.com/docs/guides/skills · Plugins: https://borril.com/docs/guides/plugins
+- Web apps: https://borril.com/docs/guides/web-apps · Schedules: https://borril.com/docs/guides/schedules · Skills: https://borril.com/docs/guides/skills · Plugins: https://borril.com/docs/guides/plugins · Subagents: https://borril.com/docs/guides/subagents
 - Testing: https://borril.com/docs/guides/testing · Writing agents: https://borril.com/docs/guides/writing-agents
+- CLI: https://borril.com/docs/cli · Agent file: https://borril.com/docs/reference/agent-file
 - Production: https://borril.com/docs/guides/production · Deployment: https://borril.com/docs/guides/deployment · Troubleshooting: https://borril.com/docs/guides/troubleshooting
-- Python reference: https://borril.com/docs/reference/python · Rust reference: https://borril.com/docs/reference/rust
+- Python reference: https://borril.com/docs/reference/python · Rust reference: https://borril.com/docs/reference/rust · Configuration: https://borril.com/docs/reference/configuration
