@@ -10,12 +10,36 @@ use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-pub(crate) fn file_rev(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
+pub(crate) type RevKey = [u8; 32];
+
+pub(crate) fn new_rev_key() -> RevKey {
+    use std::hash::BuildHasher;
+    let state = std::hash::RandomState::new();
+    let mut key = [0u8; 32];
+    for (i, chunk) in key.chunks_mut(8).enumerate() {
+        chunk.copy_from_slice(&state.hash_one(i).to_le_bytes());
+    }
+    key
+}
+
+fn keyed_hasher(key: &RevKey) -> Sha256 {
+    let mut hasher = Sha256::new();
+    hasher.update(key);
+    hasher
+}
+
+fn rev_hex(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
     format!(
         "{:02x}{:02x}{:02x}{:02x}",
         digest[0], digest[1], digest[2], digest[3]
     )
+}
+
+pub(crate) fn file_rev(key: &RevKey, bytes: &[u8]) -> String {
+    let mut hasher = keyed_hasher(key);
+    hasher.update(bytes);
+    rev_hex(hasher)
 }
 
 struct HashingReader<R> {
@@ -24,19 +48,15 @@ struct HashingReader<R> {
 }
 
 impl<R> HashingReader<R> {
-    fn new(inner: R) -> Self {
+    fn new(key: &RevKey, inner: R) -> Self {
         Self {
             inner,
-            hasher: Sha256::new(),
+            hasher: keyed_hasher(key),
         }
     }
 
     fn finish_rev(self) -> String {
-        let digest = self.hasher.finalize();
-        format!(
-            "{:02x}{:02x}{:02x}{:02x}",
-            digest[0], digest[1], digest[2], digest[3]
-        )
+        rev_hex(self.hasher)
     }
 }
 
@@ -296,7 +316,10 @@ pub(crate) fn read(
     let start = offset.unwrap_or(1).max(1);
     let limit = limit.unwrap_or(DEFAULT_READ_LINES).max(1);
     let end = start.saturating_add(limit);
-    let mut reader = BufReader::new(HashingReader::new(std::io::Cursor::new(head).chain(file)));
+    let mut reader = BufReader::new(HashingReader::new(
+        &project.rev_key,
+        std::io::Cursor::new(head).chain(file),
+    ));
     let mut content = String::new();
     let mut total = 0usize;
     let mut last = start.saturating_sub(1);
@@ -558,7 +581,7 @@ pub(crate) fn write(
         check_masked_write(&shown, old, content, mask, known)?;
     }
     let created = write_atomically(project, &resolved.real, content)?;
-    let rev = file_rev(content.as_bytes());
+    let rev = file_rev(&project.rev_key, content.as_bytes());
     let result = json!({
         "path": shown,
         "rev": rev,
@@ -599,8 +622,14 @@ fn line_byte_spans(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-fn check_rev(shown: &str, text: &str, expected: &str, label: &str) -> Result<(), ToolError> {
-    let actual = file_rev(text.as_bytes());
+fn check_rev(
+    key: &RevKey,
+    shown: &str,
+    text: &str,
+    expected: &str,
+    label: &str,
+) -> Result<(), ToolError> {
+    let actual = file_rev(key, text.as_bytes());
     if expected.trim() != actual {
         return Err(ToolError::model(format!(
             "{label}revision mismatch for {shown}: expected {}, current is {actual}. \
@@ -775,7 +804,7 @@ pub(crate) fn edit(
     let (updated, replaced) = apply(&text, edit, &shown, None)?;
     check_masked_write(&shown, &text, &updated, mask, known)?;
     write_atomically(project, &resolved.real, &updated)?;
-    let rev = file_rev(updated.as_bytes());
+    let rev = file_rev(&project.rev_key, updated.as_bytes());
     let result = json!({ "path": shown, "rev": rev, "replacements": replaced });
     Ok(with_diff(
         result,
@@ -799,14 +828,14 @@ pub(crate) fn edit_lines(
     let resolved = project.resolve_for_write(raw)?;
     let shown = project.show(&resolved.real);
     let text = read_text(project, &resolved.real)?;
-    check_rev(&shown, &text, rev, "")?;
+    check_rev(&project.rev_key, &shown, &text, rev, "")?;
     let end_line = end_line.unwrap_or(start_line);
     let mask = masker(&resolved.real, secret(&resolved.real));
     let (updated, span) = apply_line_range(&text, start_line, end_line, new_string, &shown, "")?;
     check_secret_range(&shown, &text, span, mask, known)?;
     check_masked_write(&shown, &text, &updated, mask, known)?;
     write_atomically(project, &resolved.real, &updated)?;
-    let next_rev = file_rev(updated.as_bytes());
+    let next_rev = file_rev(&project.rev_key, updated.as_bytes());
     let result = json!({
         "path": shown,
         "rev": next_rev,
@@ -850,7 +879,7 @@ pub(crate) fn multi_edit(
     check_masked_write(&shown, &original, &text, mask, known)
         .map_err(|e| ToolError::model(format!("{e} No edit was made: the file is unchanged.")))?;
     write_atomically(project, &resolved.real, &text)?;
-    let rev = file_rev(text.as_bytes());
+    let rev = file_rev(&project.rev_key, text.as_bytes());
     let result =
         json!({ "path": shown, "rev": rev, "edits": edits.len(), "replacements": replaced });
     Ok(with_diff(
@@ -1009,6 +1038,7 @@ mod tests {
             guarded: Vec::new(),
             sealed: std::sync::Arc::default(),
             guard: None,
+            rev_key: new_rev_key(),
         };
         (root, project)
     }
@@ -1279,6 +1309,39 @@ mod tests {
         .unwrap_err();
         let anchor_msg = anchor_err.to_string();
         assert!(anchor_msg.contains("line 3"), "{anchor_msg}");
+    }
+
+    #[test]
+    fn rev_of_masked_file_is_keyed_and_still_detects_secret_changes() {
+        let (root, project) = temp_project("rev-keyed");
+        let raw = "DB_PASSWORD=summer2024\nPORT=3000\n";
+        std::fs::write(root.join(".env"), raw).unwrap();
+        let is_env = |p: &Path| p.file_name().is_some_and(|n| n == ".env");
+
+        let out = read(&project, ".env", None, None, &is_env, &[]).unwrap();
+        let rev = out.content["rev"].as_str().unwrap().to_string();
+        assert!(!out.content.to_string().contains("summer2024"));
+        let digest = Sha256::digest(raw.as_bytes());
+        let unkeyed = format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        );
+        assert_ne!(rev, unkeyed);
+
+        let other = Project {
+            rev_key: new_rev_key(),
+            ..project.clone()
+        };
+        let other_rev = read(&other, ".env", None, None, &is_env, &[]).unwrap();
+        assert_ne!(other_rev.content["rev"].as_str().unwrap(), rev);
+
+        let again = read(&project, ".env", None, None, &is_env, &[]).unwrap();
+        assert_eq!(again.content["rev"].as_str().unwrap(), rev);
+
+        std::fs::write(root.join(".env"), "DB_PASSWORD=winter2025\nPORT=3000\n").unwrap();
+        let stale =
+            edit_lines(&project, ".env", &rev, 2, None, "PORT=8080", &is_env, &[]).unwrap_err();
+        assert!(stale.to_string().contains("revision mismatch"), "{stale}");
     }
 
     #[test]

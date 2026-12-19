@@ -1007,6 +1007,7 @@ mod tests {
                 guarded: Vec::new(),
                 sealed: Arc::default(),
                 guard: None,
+                rev_key: [0; 32],
             },
             Duration::from_secs(5),
             Duration::from_secs(5),

@@ -272,6 +272,7 @@ pub struct CodingPlugin {
     user_instructions: Option<Option<PathBuf>>,
     shell: std::sync::Mutex<Option<Arc<Shell>>>,
     store: std::sync::Mutex<Option<Arc<checkpoints::Store>>>,
+    rev_key: files::RevKey,
 }
 
 impl CodingPlugin {
@@ -297,6 +298,7 @@ impl CodingPlugin {
             user_instructions: None,
             shell: std::sync::Mutex::new(None),
             store: std::sync::Mutex::new(None),
+            rev_key: files::new_rev_key(),
         }
     }
 
@@ -463,6 +465,7 @@ impl CodingPlugin {
             guarded,
             sealed: Arc::new(self.sealed.clone()),
             guard: None,
+            rev_key: self.rev_key,
         }
     }
 
