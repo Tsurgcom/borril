@@ -197,6 +197,9 @@ impl PostgresStore {
             "the PostgreSQL schema {}",
             options.schema.as_deref().unwrap_or("search_path")
         );
+        if version == 0 {
+            return Err(StoreError::Db(crate::store::upgrade::empty_message(&what)));
+        }
         if version < SCHEMA_VERSION {
             return Err(StoreError::Db(crate::store::upgrade::older_message(
                 &what, version,
@@ -2664,6 +2667,7 @@ impl BorrilStore for PostgresStore {
                         seq: row.get::<_, i64>(0) as u64,
                         content: row.get(2),
                         timestamp_ms: row.get::<_, i64>(3) as u64,
+                        sender: None,
                     },
                 )
             })

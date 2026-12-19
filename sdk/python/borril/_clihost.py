@@ -98,9 +98,9 @@ def _resolve_db(flag: Optional[str]) -> tuple[Optional[str], str]:
     return None, "agent"
 
 
-def _check_db_path(db: str) -> Optional[str]:
+def _check_db_path(db: str, read_only: bool = False) -> Optional[str]:
     """Returns a problem with the database path, or `None` when it is usable."""
-    if db == ":memory:":
+    if db == ":memory:" or read_only:
         return None
     parent = Path(db).expanduser().resolve().parent
     if not parent.is_dir():
@@ -125,6 +125,7 @@ def _prepare(
     db: Optional[str],
     model: Optional[str],
     default_db: Optional[str] = None,
+    read_only: bool = False,
 ) -> Optional[str]:
     """Applies command-line overrides to a loaded agent and returns its db path."""
     agent = loaded.agent
@@ -153,7 +154,7 @@ def _prepare(
     ):
         resolved = default_db
     if resolved is not None:
-        problem = _check_db_path(resolved)
+        problem = _check_db_path(resolved, read_only)
         if problem:
             raise _UsageError(f"{problem}")
         client._managed_db = resolved
@@ -322,6 +323,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--describe", action="store_true")
     parser.add_argument("--no-reasoning", action="store_true")
     parser.add_argument("--no-tools", action="store_true")
+    parser.add_argument("--read-only", action="store_true")
     if argv is None:
         argv = sys.argv[1:]
     if "--line-repl" in argv:
@@ -330,7 +332,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         loaded = _find_agent(args.target, args.agent)
-        db = _prepare(loaded, db=args.db, model=args.model, default_db=args.default_db)
+        db = _prepare(
+            loaded,
+            db=args.db,
+            model=args.model,
+            default_db=args.default_db,
+            read_only=args.read_only,
+        )
     except _UsageError as err:
         _write_line(write_fd, {"error": err.message})
         return 2

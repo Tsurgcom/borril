@@ -376,3 +376,36 @@ fn a_models_flag_file_is_layered_over_the_config_file_models() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_launch_creates_no_checkpoint_repository() {
+    let dir =
+        std::env::temp_dir().join(format!("borrild_ro_ckpt_{}", uuid::Uuid::new_v4().simple()));
+    let project = dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::write(project.join("a.txt"), "a").unwrap();
+    let checkpoints = dir.join("checkpoints");
+    let db = dir.join("missing.db");
+    let opts = DaemonOptions::parse(
+        [
+            "--db",
+            db.to_str().unwrap(),
+            "--no-sandbox",
+            "--coding-root",
+            project.to_str().unwrap(),
+            "--coding-checkpoints",
+            checkpoints.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string()),
+    )
+    .unwrap()
+    .expect("not --help");
+    let launched = borrild::launch::launch_read_only(opts).await.unwrap();
+    assert_eq!(launched.temporary_checkpoints, None);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(!checkpoints.exists());
+    assert!(!db.exists());
+    drop(launched);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

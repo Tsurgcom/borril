@@ -458,6 +458,9 @@ impl PythonHost {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         apply_target_args(&mut command, target);
+        if target.who.as_ref().is_some_and(|who| !who.writable) {
+            command.arg("--read-only");
+        }
         let mut child = command.spawn()?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");

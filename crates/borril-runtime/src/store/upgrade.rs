@@ -46,6 +46,12 @@ pub(crate) fn newer_message(what: &str, version: i32) -> String {
     )
 }
 
+pub(crate) fn empty_message(what: &str) -> String {
+    format!(
+        "{what} is missing or holds no Borril store, so there is nothing to read: start the agent once with write access to create it"
+    )
+}
+
 pub(crate) fn older_message(what: &str, version: i32) -> String {
     format!(
         "{what} has schema version {version} and needs upgrading to {SCHEMA_VERSION}: run borrild upgrade --db {what}, or open it once with a development borrild or borril repl, which back it up and upgrade it"

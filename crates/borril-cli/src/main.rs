@@ -742,6 +742,7 @@ async fn register_coding(
     let file = launched.prepared.config_file.as_ref();
     let profile = launched.prepared.profile;
     let checkpoints = match &launched.db {
+        _ if !who.writable => None,
         borrild::StoreLocation::Sqlite(path) => path
             .parent()
             .map(|dir| borril_plugins::Checkpoints::new(dir.join("checkpoints")).exclude(path)),
