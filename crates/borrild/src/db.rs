@@ -405,27 +405,59 @@ impl fmt::Display for StoreLocation {
     }
 }
 
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let hex = |b: u8| char::from(b).to_digit(16);
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(high), Some(low)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
+        {
+            out.push(u8::try_from(high * 16 + low).unwrap_or(b'%'));
+            i += 3;
+            continue;
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Whether `key`, a query parameter name from a database URL, names a password once it is
+/// percent-decoded, so the parameter's value must never be shown.
+pub fn is_secret_url_key(key: &str) -> bool {
+    let key = percent_decode(key);
+    let key = key.trim();
+    ["password", "sslpassword"]
+        .iter()
+        .any(|secret| key.eq_ignore_ascii_case(secret))
+}
+
 fn redact_url(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
-    let (authority, tail) = match rest.find(['/', '?', '#']) {
-        Some(at) => rest.split_at(at),
-        None => (rest, ""),
+    let query_at = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (userinfo, rest) = match rest[..query_at].rfind('@') {
+        Some(at) => (Some(&rest[..at]), &rest[at + 1..]),
+        None => (None, rest),
     };
-    let authority = match authority.rsplit_once('@') {
-        Some((userinfo, host)) => match userinfo.split_once(':') {
+    let (host, tail) = rest.split_at(rest.find(['/', '?', '#']).unwrap_or(rest.len()));
+    let authority = match userinfo {
+        Some(userinfo) => match userinfo.split_once(':') {
             Some((user, _)) => format!("{user}:***@{host}"),
             None => format!("{userinfo}@{host}"),
         },
-        None => authority.to_string(),
+        None => host.to_string(),
     };
     let tail = match tail.split_once('?') {
         Some((path, query)) => {
             let query: Vec<String> = query
                 .split('&')
                 .map(|pair| match pair.split_once('=') {
-                    Some((key, _)) if key.eq_ignore_ascii_case("password") => format!("{key}=***"),
+                    Some((key, _)) if is_secret_url_key(key) => format!("{key}=***"),
                     _ => pair.to_string(),
                 })
                 .collect();
@@ -539,6 +571,13 @@ mod tests {
         );
         assert_eq!(shown("postgres://db/borril"), "postgres://db/borril");
         assert_eq!(shown("postgres://a:b:c@d@host"), "postgres://a:***@host");
+        assert_eq!(
+            shown("postgres://app:s3/cr@et@db/borril?pass%77ord=s3&SSLPASSWORD=s3"),
+            "postgres://app:***@db/borril?pass%77ord=***&SSLPASSWORD=***"
+        );
+        assert!(is_secret_url_key("%70assword"));
+        assert!(!is_secret_url_key("passwor%2"));
+        assert_eq!(percent_decode("pass%77ord%2+x"), "password%2 x");
     }
 
     #[cfg(not(feature = "postgres"))]

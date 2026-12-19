@@ -105,8 +105,8 @@ pub enum Removal {
     Nothing,
     /// Everything stored for the provider is gone.
     Removed,
-    /// The file entry is gone but the keychain entry could not be deleted, for the reason
-    /// given.
+    /// The key and base URL are gone from the file but the keychain entry could not be
+    /// deleted, for the reason given; the file still names it, so removing again retries.
     KeychainLeft(String),
 }
 
@@ -548,13 +548,25 @@ impl Credentials {
         let Some(entry) = doc.providers.remove(provider) else {
             return Ok(Removal::Nothing);
         };
-        self.write(&doc)?;
-        if entry.keychain
-            && let Err(e) = self.keychain.delete(provider)
-        {
-            return Ok(Removal::KeychainLeft(e));
+        let left = if entry.keychain {
+            self.keychain.delete(provider).err()
+        } else {
+            None
+        };
+        if left.is_some() {
+            doc.providers.insert(
+                provider.to_string(),
+                Entry {
+                    keychain: true,
+                    ..Entry::default()
+                },
+            );
         }
-        Ok(Removal::Removed)
+        self.write(&doc)?;
+        Ok(match left {
+            Some(e) => Removal::KeychainLeft(e),
+            None => Removal::Removed,
+        })
     }
 }
 
@@ -728,7 +740,8 @@ mod tests {
     #[test]
     fn removing_reports_a_keychain_entry_it_could_not_delete() {
         let dir = Dir::new("left-behind");
-        let open = store(&dir, Arc::new(MemoryKeychain::default()), None);
+        let keychain = Arc::new(MemoryKeychain::default());
+        let open = store(&dir, keychain.clone(), None);
         open.save_key(
             "anthropic",
             "sk-ant-keychain-0123456789",
@@ -741,6 +754,10 @@ mod tests {
             Removal::KeychainLeft(_)
         ));
         assert!(locked.load().unwrap().stored.is_empty());
+        assert!(keychain.get("anthropic").unwrap().is_some());
+        assert_eq!(open.remove("anthropic").unwrap(), Removal::Removed);
+        assert_eq!(keychain.get("anthropic").unwrap(), None);
+        assert_eq!(open.remove("anthropic").unwrap(), Removal::Nothing);
     }
 
     #[test]

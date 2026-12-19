@@ -54,7 +54,7 @@ pub fn provider_ready(info: &ProviderInfo, given: &GivenCredentials) -> bool {
 
 /// Whether `info` is a local server that takes a base URL instead of a key.
 pub fn is_local(info: &ProviderInfo) -> bool {
-    !borrild::credentials::requires_api_key(info) && !info.base_url_env.is_empty()
+    !borrild::credentials::requires_api_key(info)
 }
 
 /// Reads one line from stdin; on a terminal the typed characters are not echoed. The
@@ -401,11 +401,11 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
             Removal::Nothing => Ok(Some(format!("nothing was stored for {shown}"))),
             Removal::KeychainLeft(e) => Err((
                 format!(
-                    "removed {shown} from the credential file, but its key was left behind \
-                     in the OS keychain ({}); delete the \"{}\" entry of service \"{}\" by hand \
-                     or retry once the keychain is unlocked",
+                    "removed {shown}'s settings from the credential file, but its key was left \
+                     behind in the OS keychain ({}); run `borril connect --remove {shown}` again \
+                     once the keychain is unlocked, or delete the \"{shown}\" entry of service \
+                     \"{}\" by hand",
                     clean_line(&e),
-                    shown,
                     crate::credentials::SERVICE
                 ),
                 1,
@@ -434,6 +434,30 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
         return Ok(Some(format!(
             "stored the base URL of {} in {}",
             clean_line(&info.id),
+            creds.path().display()
+        )));
+    }
+    if is_local(&info) {
+        let url = match read_line(&format!(
+            "Base URL of {} [{}]: ",
+            clean_line(&info.id),
+            clean_line(&info.base_url)
+        )) {
+            Ok(url) if !url.trim().is_empty() => url.trim().to_string(),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(None),
+            _ => info.base_url.clone(),
+        };
+        if url.trim().is_empty() {
+            return Err(usage(format!(
+                "{} needs no key but has no default base URL; pass --base-url URL",
+                clean_line(&info.id)
+            )));
+        }
+        store(&creds, &info, None, Some(&url), kind).map_err(failed)?;
+        return Ok(Some(format!(
+            "{} needs no key; stored its base URL {} in {}",
+            clean_line(&info.id),
+            clean_line(&url),
             creds.path().display()
         )));
     }
@@ -710,6 +734,48 @@ mod tests {
         );
         assert!(
             listed.contains("add a key with: borril connect PROVIDER"),
+            "{listed}"
+        );
+    }
+
+    #[test]
+    fn keyless_providers_are_local_with_or_without_a_base_url_variable() {
+        let catalog = ModelCatalog::with_builtin_defaults();
+        catalog
+            .merge_json_str(
+                r#"{
+                    "providers": {
+                        "local-responses": {
+                            "api": "openai_responses",
+                            "base_url": "http://127.0.0.1:18080/v1",
+                            "api_key_env": []
+                        },
+                        "local-chat": {
+                            "api": "openai_chat",
+                            "base_url": "http://127.0.0.1:18081/v1",
+                            "api_key_env": []
+                        }
+                    }
+                }"#,
+            )
+            .unwrap();
+        for id in ["local-responses", "local-chat", "ollama"] {
+            assert!(is_local(&catalog.provider(id).unwrap()), "{id}");
+        }
+        for id in ["openai", "anthropic"] {
+            assert!(!is_local(&catalog.provider(id).unwrap()), "{id}");
+        }
+        let creds = Credentials::with_keychain(
+            std::env::temp_dir().join("borril-unused-credentials.toml"),
+            None,
+            None,
+            std::sync::Arc::new(crate::credentials::MemoryKeychain::default()),
+        );
+        let listed = list(&catalog, &creds, &Loaded::default());
+        assert!(
+            listed
+                .lines()
+                .any(|line| line.contains("local-chat") && line.contains("local, no base URL")),
             "{listed}"
         );
     }
