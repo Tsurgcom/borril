@@ -1394,7 +1394,7 @@ mod tests {
     #[test]
     fn old_files_without_a_header_stay_readable_and_gain_one_on_append() {
         let dir =
-            std::env::temp_dir().join(format!("borril-history-legacy-{}", std::process::id()));
+            std::env::temp_dir().join(format!("borril-history-headerless-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let user = "a-legacy-user-name-longer-than-the-file-name";
         let legacy = path(&dir, "agent", user, "db");
