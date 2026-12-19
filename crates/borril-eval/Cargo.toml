@@ -2,7 +2,7 @@
 name = "borril-eval"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Deterministic trajectory replay evaluation harness and CI regression gate for Borril"
 
 [dependencies]

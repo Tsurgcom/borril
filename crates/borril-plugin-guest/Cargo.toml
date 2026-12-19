@@ -2,7 +2,7 @@
 name = "borril-plugin-guest"
 version.workspace = true
 edition = "2024"
-license.workspace = true
+license = "MIT"
 description = "Write Borril plugins in Rust and compile them to WebAssembly"
 
 [dependencies]

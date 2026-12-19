@@ -27,6 +27,7 @@ Workspace members: `crates/borril-kernel`, `crates/borril-providers`, `crates/bo
 - `unsafe` and libc FFI live only in `crates/borrild/src/sys.rs`, except the owner-approved `unsafe extern "C"` host import declarations and `#[unsafe(no_mangle)]` exports in `crates/borril-plugin-guest/src/lib.rs`. Do not add `unsafe` anywhere else.
 - Pass `&ActorContext` or explicit handles; do not add new `task_local!` or ambient process state. Existing exceptions: the `NEXT_PROXY_TOKEN` and `NEXT_REGISTRATION` atomic counters in `crates/borril-runtime/src/subagent.rs`, the `UMASK_LOCK` mutex in `crates/borrild/src/sys.rs`, the process-wide `SHARED_BUILTIN_CATALOG` `OnceLock` in `crates/borril-providers/src/catalog.rs`, and in `crates/borril-plugin-guest/src/lib.rs` the `thread_local!` guest ABI buffers and panic slot and the function-local `INSTALL` `Once` panic-hook guard (single-threaded wasm guest).
 - The Python SDK is standard library only and targets Python 3.10 (also checked by mypy with `python_version = "3.10"`).
+- Licensing: the repository is PolyForm Shield 1.0.0 (root `LICENSE`), except the MIT parts with their own `LICENSE`: `sdk/python`, `crates/borril-plugin-guest`, `examples` and the probe fixture. Do not copy code from Shield parts into MIT parts, and keep the MIT parts free of dependencies on Shield crates.
 
 ## API documentation
 

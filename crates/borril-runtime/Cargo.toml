@@ -2,7 +2,7 @@
 name = "borril-runtime"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Tokio Virtual-Actor runtime, SQLite WAL + FTS5 store, and tool execution engine for Borril"
 
 [features]

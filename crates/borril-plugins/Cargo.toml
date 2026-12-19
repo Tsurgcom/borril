@@ -2,7 +2,7 @@
 name = "borril-plugins"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Built-in plugins for Borril agents: project tools for coding agents, a bubblewrap sandbox and a WebAssembly plugin loader"
 
 [features]

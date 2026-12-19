@@ -2,7 +2,7 @@
 name = "borril-cli"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "The borril command: a terminal chat interface for Borril agents"
 
 [[bin]]

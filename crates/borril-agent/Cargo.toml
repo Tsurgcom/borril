@@ -2,7 +2,7 @@
 name = "borril-agent"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "The borril agent: a coding agent's prompt, tools, permission defaults and settings, built on the Borril runtime"
 
 [dependencies]

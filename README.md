@@ -6,7 +6,7 @@
   <a href="https://github.com/Tsurgcom/borril/actions/workflows/ci.yml"><img alt="CI workflow" src="https://img.shields.io/badge/CI-GitHub_Actions-33464c?style=flat-square&amp;logo=githubactions"></a>
   <a href="sdk/python/pyproject.toml"><img alt="Python 3.10 or later" src="https://img.shields.io/badge/Python-3.10%2B-0b7970?style=flat-square"></a>
   <a href="Cargo.toml"><img alt="Rust edition 2024" src="https://img.shields.io/badge/Rust-edition_2024-0b7970?style=flat-square"></a>
-  <a href="LICENSE"><img alt="Apache License 2.0" src="https://img.shields.io/badge/License-Apache_2.0-0b7970?style=flat-square"></a>
+  <a href="LICENSE"><img alt="PolyForm Shield 1.0.0" src="https://img.shields.io/badge/License-PolyForm_Shield_1.0.0-0b7970?style=flat-square"></a>
 </p>
 
 <p align="center">
@@ -132,4 +132,6 @@ Start with the [design decisions](docs/design/README.md) and [open goals](docs/g
 
 ## License
 
-Borril is licensed under the [Apache License 2.0](LICENSE).
+Borril is licensed under the [PolyForm Shield License 1.0.0](LICENSE). You can use it for any purpose, commercial included, except to provide a product that competes with Borril.
+
+The parts that end up in your own code are licensed under the MIT License: the [Python SDK](sdk/python/LICENSE), the [plugin guest crate](crates/borril-plugin-guest/LICENSE) and the [examples](examples/LICENSE).

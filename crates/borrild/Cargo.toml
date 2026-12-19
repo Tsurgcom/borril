@@ -2,7 +2,7 @@
 name = "borrild"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Private bidirectional Unix Domain Socket (UDS) daemon for the Borril Virtual-Actor AI Agent Microkernel"
 
 [features]
