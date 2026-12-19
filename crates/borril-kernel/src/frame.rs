@@ -802,7 +802,34 @@ fn is_already_stubbed(content: &Value) -> bool {
     };
     obj.get("compacted_observation").and_then(Value::as_bool) == Some(true)
         || obj.contains_key("spilled_to_artifact")
-        || obj.contains_key("deduplicated_prior_call_id")
+        || dedup_stub_reference(content).is_some()
+}
+
+pub(crate) fn dedup_stub_reference(content: &Value) -> Option<&str> {
+    let obj = content.as_object()?;
+    obj.get("deduplicated_prior_call_id")
+        .or_else(|| obj.get("identical_to_call_id"))
+        .and_then(Value::as_str)
+}
+
+pub(crate) fn dedup_reference_visible(
+    frame: &FrameLog,
+    checkpoint_seq: u64,
+    call_id: &str,
+) -> bool {
+    let edits = active_context_edits(frame.entries(), checkpoint_seq);
+    frame
+        .entries()
+        .iter()
+        .filter(|e| e.seq > checkpoint_seq)
+        .any(|e| match &e.kind {
+            FrameEntryKind::ToolResult(res) => {
+                res.call_id == call_id
+                    && !edits.contains_key(&e.seq)
+                    && !is_already_stubbed(&res.content)
+            }
+            _ => false,
+        })
 }
 
 /// Returns a compact deduplication stub when an identical, unpruned result for the same
@@ -909,8 +936,16 @@ pub fn select_mechanical_pruning(
     let mut call_args: HashMap<&str, (&str, &Value)> = HashMap::new();
     let mut latest_file_touch: HashMap<String, u64> = HashMap::new();
     let mut latest_list_touch: HashMap<String, u64> = HashMap::new();
+    let mut referenced: HashSet<&str> = HashSet::new();
 
     for entry in &active {
+        if let FrameEntryKind::ToolResult(res) = &entry.kind
+            && !edits.contains_key(&entry.seq)
+            && let Some(prior) = dedup_stub_reference(&res.content)
+        {
+            referenced.insert(prior);
+            continue;
+        }
         if let FrameEntryKind::AssistantToolCalls { calls, .. } = &entry.kind {
             for call in calls {
                 call_args.insert(call.call_id.as_str(), (call.tool_name.as_str(), &call.args));
@@ -953,6 +988,7 @@ pub fn select_mechanical_pruning(
         if edits.contains_key(&entry.seq)
             || res.tool_name == "load_skill"
             || is_already_stubbed(&res.content)
+            || referenced.contains(res.call_id.as_str())
         {
             continue;
         }
