@@ -74,6 +74,67 @@ impl ProgressMasker {
     }
 }
 
+pub(crate) fn clean_terminal_noise(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut stripped = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    i += 2;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b']' => {
+                    i += 2;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        stripped.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if !stripped.contains('\r') {
+        return stripped;
+    }
+
+    let mut out = String::with_capacity(stripped.len());
+    for chunk in stripped.split_inclusive('\n') {
+        let (body, nl) = match chunk.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (chunk, ""),
+        };
+        let body = body.strip_suffix('\r').unwrap_or(body);
+        if let Some((_, last)) = body.rsplit_once('\r') {
+            out.push_str(last);
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(nl);
+    }
+    out
+}
+
 pub(crate) fn collect_output(
     mut reader: impl Read,
     max: usize,
@@ -110,15 +171,15 @@ pub(crate) fn collect_output(
     let tail: Vec<u8> = tail.into();
     if total <= max {
         head.extend_from_slice(&tail);
-        return (String::from_utf8_lossy(&head).into_owned(), total);
+        return (clean_terminal_noise(&String::from_utf8_lossy(&head)), total);
     }
     if !align_lines {
         return (
             format!(
                 "{}\n[output truncated: {} of {total} bytes omitted]\n{}",
-                String::from_utf8_lossy(&head),
+                clean_terminal_noise(&String::from_utf8_lossy(&head)),
                 total - head.len() - tail.len(),
-                String::from_utf8_lossy(&tail)
+                clean_terminal_noise(&String::from_utf8_lossy(&tail))
             ),
             total,
         );
@@ -135,9 +196,9 @@ pub(crate) fn collect_output(
     let (head, tail) = (&head[..head_end], &tail[tail_start..]);
     let text = format!(
         "{}\n[output truncated: {} of {total} bytes omitted]\n{}",
-        String::from_utf8_lossy(head),
+        clean_terminal_noise(&String::from_utf8_lossy(head)),
         total - head.len() - tail.len(),
-        String::from_utf8_lossy(tail)
+        clean_terminal_noise(&String::from_utf8_lossy(tail))
     );
     (text, total)
 }
@@ -163,5 +224,17 @@ mod tests {
             tail.len()
         );
         assert!(tail.contains("line-0200-payload-content"));
+    }
+
+    #[test]
+    fn clean_terminal_noise_strips_ansi_and_collapses_cr_progress_bars() {
+        let raw = "\x1b[1;32mCompiling\x1b[0m app v1.0\r\n\
+                   Downloading 10%\rDownloading 50%\rDownloading 100%\n\
+                   \x1b]0;window title\x07\x1b[31merror\x1b[0m: failed\n";
+        let (cleaned, _) = collect_output(raw.as_bytes(), 4096, true, |_| {});
+        assert_eq!(
+            cleaned,
+            "Compiling app v1.0\nDownloading 100%\nerror: failed\n"
+        );
     }
 }

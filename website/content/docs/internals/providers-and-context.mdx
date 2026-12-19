@@ -27,7 +27,7 @@ Tool arguments arrive in pieces. Each piece becomes a `ToolCallArgsDelta`, which
 
 ## Wire tool-result projection
 
-Tool results stay structured JSON in the durable frame log and in `ProjectedBlock::ToolResult`, but `format_value_text` (`borril-providers/src/http_common.rs`) renders common multiline tool payloads as plain text with real newlines and compact metadata headers when building provider requests: file reads (with leading line-number padding stripped), command outputs (`bash`/`bash_output`), search result lists (`grep`/`glob`/`list`), compacted observation stubs, and structured objects with multiline text fields. For results wrapped in `<untrusted_data>`, the rendered body is re-passed through tag neutralization before re-wrapping so untrusted content can never spoof wrapper tags.
+Tool results stay structured JSON in the durable frame log and in `ProjectedBlock::ToolResult`, but `format_value_text` (`borril-providers/src/http_common.rs`) renders common multiline tool payloads as plain text with real newlines and compact metadata headers when building provider requests: file reads (with leading line-number padding stripped and `rev=...` in the header), command outputs (`bash`/`bash_output`, with ANSI escape sequences stripped and `\r` progress bars collapsed), search result lists (`grep` matches grouped by file path when multiple lines match in the same file, plus `glob`/`list`), compacted observation stubs, unchanged-observation deduplication stubs, and structured objects with multiline text fields. For results wrapped in `<untrusted_data>`, the rendered body is re-passed through tag neutralization before re-wrapping so untrusted content can never spoof wrapper tags.
 
 ## Errors and retries
 

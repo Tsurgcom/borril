@@ -60,10 +60,10 @@ The agent has these tools:
 
 | Tool | What it does |
 | --- | --- |
-| `read` | Read a text file, with line numbers, a page at a time. |
-| `write` | Create a file or replace its content. |
-| `edit` | Replace one exact piece of text in a file. |
-| `multi_edit` | Make several exact replacements in one file, all or nothing. |
+| `read` | Read a text file, with line numbers and a short content revision (`rev`), a page at a time. |
+| `write` | Create a file or replace its content, returning its new `rev`. |
+| `edit` | Replace exact text or a revision-guarded line range (`rev` + `start_line`/`end_line`) in a file. |
+| `multi_edit` | Make several exact or non-overlapping line-range replacements in one file, all or nothing. |
 | `glob` | Find files by name pattern, skipping what `.gitignore` excludes. |
 | `grep` | Search file contents with a regular expression. |
 | `list` | List a directory. |

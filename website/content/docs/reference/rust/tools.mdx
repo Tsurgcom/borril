@@ -141,7 +141,7 @@ impl Tool for HelpCenter {
 
 Register it with `RuntimeBuilder::tool(HelpCenter { .. })` and enable it with `AgentDef::tool("search_help")`, or attach it with `AgentDef::with_tool`.
 
-Two free functions expose what Borril derives: `tool_spec_of(&tool) -> ToolSpec` builds the spec providers see, and `args_schema::<A>() -> (Value, Option<String>)` returns the argument schema and the type's doc comment, with `$schema`, `title` and the top-level `description` removed.
+Two free functions expose what Borril derives: `tool_spec_of(&tool) -> ToolSpec` builds the spec providers see, and `args_schema::<A>() -> (Value, Option<String>)` returns the compacted argument schema and the type's doc comment (with `$schema`, `title`, top-level `description`, redundant integer `format` annotations, and `"null"` branches on optional properties removed; `TypedToolAdapter` still tolerates explicit `null` values on optional fields).
 
 ## ToolCx
 

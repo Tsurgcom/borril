@@ -693,7 +693,83 @@ fn scalar_field(v: &Value) -> Option<String> {
     }
 }
 
+fn parse_grep_content_line(line: &str) -> Option<(&str, char, &str)> {
+    let bytes = line.as_bytes();
+    for sep in *b":-" {
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == sep && i > 0 {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 && j < bytes.len() && bytes[j] == sep {
+                    return Some((&line[..i], sep as char, &line[i + 1..]));
+                }
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+fn render_grouped_results(arr: &[Value], out: &mut String) {
+    let items: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+    let mut i = 0;
+    while i < items.len() {
+        if let Some((path, _, _)) = parse_grep_content_line(items[i]) {
+            let mut end = i + 1;
+            while end < items.len() {
+                if let Some((next_path, _, _)) = parse_grep_content_line(items[end])
+                    && next_path == path
+                {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if end - i >= 2 {
+                out.push_str(path);
+                out.push_str(":\n");
+                for line in &items[i..end] {
+                    if let Some((_, _, rest)) = parse_grep_content_line(line) {
+                        out.push_str(rest);
+                        out.push('\n');
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
+        out.push_str(items[i]);
+        out.push('\n');
+        i += 1;
+    }
+}
+
 fn render_structured_tool_object(map: &Map<String, Value>) -> Option<String> {
+    if let Some(prior_id) = map
+        .get("deduplicated_prior_call_id")
+        .and_then(Value::as_str)
+    {
+        let tool = map.get("tool").and_then(Value::as_str).unwrap_or("tool");
+        let bytes = map
+            .get("original_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let mut line = format!("[unchanged observation: tool={tool}");
+        if let Some(target) = map.get("target").and_then(Value::as_str) {
+            line.push_str(&format!(" target={target}"));
+        }
+        if let Some(rev) = map.get("rev").and_then(Value::as_str) {
+            line.push_str(&format!(" rev={rev}"));
+        }
+        line.push_str(&format!(
+            " bytes={bytes} — identical to earlier call_id={prior_id} in context above]"
+        ));
+        return Some(line);
+    }
+
     if map.get("compacted_observation").and_then(Value::as_bool) == Some(true)
         && let Some(artifact_id) = map.get("artifact_id").and_then(Value::as_str)
     {
@@ -736,6 +812,9 @@ fn render_structured_tool_object(map: &Map<String, Value>) -> Option<String> {
         let last = map.get("last_line").and_then(Value::as_u64).unwrap_or(0);
         let total = map.get("total_lines").and_then(Value::as_u64).unwrap_or(0);
         let mut header = format!("path: {path} (lines {first}-{last} of {total}");
+        if let Some(rev) = map.get("rev").and_then(Value::as_str) {
+            header.push_str(&format!("; rev={rev}"));
+        }
         if let Some(next) = map.get("next_offset").and_then(Value::as_u64) {
             header.push_str(&format!("; next_offset={next}"));
         }
@@ -821,10 +900,14 @@ fn render_structured_tool_object(map: &Map<String, Value>) -> Option<String> {
                 out.push_str(&meta.join(" | "));
                 out.push('\n');
             }
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    out.push_str(s);
-                    out.push('\n');
+            if list_key == "results" {
+                render_grouped_results(arr, &mut out);
+            } else {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        out.push_str(s);
+                        out.push('\n');
+                    }
                 }
             }
             for line in extra_lines {
@@ -1955,5 +2038,51 @@ mod tests {
         assert!(safe.ends_with("\n</untrusted_data>\n\n[turn time: 5s elapsed]"));
         assert_eq!(safe.matches("</untrusted_data>").count(), 1);
         assert!(!safe.contains("<system_notice>"));
+    }
+
+    #[test]
+    fn format_value_text_renders_read_rev_dedup_stub_and_grouped_grep() {
+        let read_val = serde_json::json!({
+            "path": "src/lib.rs",
+            "rev": "a3f91c2b",
+            "first_line": 1,
+            "last_line": 2,
+            "total_lines": 2,
+            "content": "     1\tpub fn a() {}\n     2\tpub fn b() {}\n"
+        });
+        let rendered = format_value_text(&read_val);
+        assert!(rendered.starts_with("path: src/lib.rs (lines 1-2 of 2; rev=a3f91c2b)\n"));
+
+        let dedup_val = serde_json::json!({
+            "deduplicated_prior_call_id": "c_1",
+            "tool": "read",
+            "target": "src/lib.rs",
+            "rev": "a3f91c2b",
+            "original_bytes": 12400
+        });
+        let dedup_rendered = format_value_text(&dedup_val);
+        assert_eq!(
+            dedup_rendered,
+            "[unchanged observation: tool=read target=src/lib.rs rev=a3f91c2b bytes=12400 — identical to earlier call_id=c_1 in context above]"
+        );
+
+        let grep_val = serde_json::json!({
+            "truncated": false,
+            "results": [
+                "crates/borril-runtime/src/store/postgres/schema.rs:12:fn migrate() {",
+                "crates/borril-runtime/src/store/postgres/schema.rs-13-    let sql = \"...\";",
+                "crates/borril-runtime/src/store/postgres/schema.rs:48:fn check() {",
+                "src/other.rs:9:let z = 1;"
+            ]
+        });
+        let grouped = format_value_text(&grep_val);
+        assert_eq!(
+            grouped,
+            "crates/borril-runtime/src/store/postgres/schema.rs:\n\
+             12:fn migrate() {\n\
+             13-    let sql = \"...\";\n\
+             48:fn check() {\n\
+             src/other.rs:9:let z = 1;"
+        );
     }
 }

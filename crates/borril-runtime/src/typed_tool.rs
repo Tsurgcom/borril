@@ -338,11 +338,162 @@ impl<T: Serialize> IntoToolOutput for T {
     }
 }
 
-/// Returns the JSON schema of a tool's arguments and the description written on the type.
+const STRIPPED_INT_FORMATS: &[&str] = &[
+    "uint", "uint8", "uint16", "uint32", "uint64", "int", "int8", "int16", "int32", "int64",
+];
+
+fn collapse_nullable_property(node: &mut Value) {
+    let Some(map) = node.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(types)) = map.get("type") {
+        let non_null: Vec<Value> = types
+            .iter()
+            .filter(|t| t.as_str() != Some("null"))
+            .cloned()
+            .collect();
+        if non_null.len() != types.len() {
+            match non_null.as_slice() {
+                [single] => {
+                    map.insert("type".into(), single.clone());
+                }
+                many if !many.is_empty() => {
+                    map.insert("type".into(), Value::Array(non_null));
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(Value::Array(branches)) = map.get("anyOf") {
+        let non_null: Vec<Value> = branches
+            .iter()
+            .filter(|b| {
+                !b.as_object().is_some_and(|m| {
+                    m.len() == 1 && m.get("type").and_then(Value::as_str) == Some("null")
+                })
+            })
+            .cloned()
+            .collect();
+        if non_null.len() == 1
+            && non_null.len() < branches.len()
+            && let Value::Object(branch_map) = non_null.into_iter().next().unwrap()
+        {
+            map.remove("anyOf");
+            for (k, v) in branch_map {
+                map.entry(k).or_insert(v);
+            }
+        }
+    }
+    if map.get("default").is_some_and(Value::is_null) {
+        map.remove("default");
+    }
+}
+
+fn compact_tool_schema(node: &mut Value) {
+    let Some(map) = node.as_object_mut() else {
+        return;
+    };
+    if let Some(fmt) = map.get("format").and_then(Value::as_str)
+        && STRIPPED_INT_FORMATS.contains(&fmt)
+    {
+        map.remove("format");
+    }
+    let required: std::collections::HashSet<String> = map
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(Value::Object(props)) = map.get_mut("properties") {
+        for (name, prop_schema) in props.iter_mut() {
+            if !required.contains(name) {
+                collapse_nullable_property(prop_schema);
+            }
+            compact_tool_schema(prop_schema);
+        }
+    }
+    if let Some(items) = map.get_mut("items") {
+        compact_tool_schema(items);
+    }
+    for key in ["$defs", "definitions"] {
+        if let Some(Value::Object(defs)) = map.get_mut(key) {
+            for def in defs.values_mut() {
+                compact_tool_schema(def);
+            }
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(arr)) = map.get_mut(key) {
+            for sub in arr.iter_mut() {
+                compact_tool_schema(sub);
+            }
+        }
+    }
+}
+
+fn resolve_schema_ref<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
+    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str)
+        && let Some(pointer) = ref_str.strip_prefix('#')
+        && !pointer.is_empty()
+        && let Some(target) = root.pointer(pointer)
+    {
+        return target;
+    }
+    schema
+}
+
+fn strip_null_optional_fields(root: &Value, schema: &Value, value: &Value) -> Value {
+    let schema = resolve_schema_ref(root, schema);
+    match value {
+        Value::Object(map) => {
+            let required: std::collections::HashSet<&str> = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let props = schema.get("properties").and_then(Value::as_object);
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if v.is_null()
+                    && !required.contains(k.as_str())
+                    && props.is_some_and(|p| p.contains_key(k))
+                {
+                    continue;
+                }
+                let next = match props.and_then(|p| p.get(k)) {
+                    Some(prop_schema) => strip_null_optional_fields(root, prop_schema, v),
+                    None => v.clone(),
+                };
+                out.insert(k.clone(), next);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => {
+            if let Some(item_schema) = schema.get("items") {
+                Value::Array(
+                    items
+                        .iter()
+                        .map(|item| strip_null_optional_fields(root, item_schema, item))
+                        .collect(),
+                )
+            } else {
+                value.clone()
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+/// Returns the compacted JSON schema of a tool's arguments and the description written on the type.
 ///
-/// The schema is what providers receive as the tool's parameters: `$schema`, `title` and the
-/// top-level `description` are removed. The description is the `///` doc comment on the type,
-/// and field doc comments stay in the schema as parameter descriptions.
+/// The schema is what providers receive as the tool's parameters: `$schema`, `title`, the
+/// top-level `description`, redundant integer `format` tags and `"null"` branches on optional
+/// properties are removed. The description is the `///` doc comment on the type, and field doc
+/// comments stay in the schema as parameter descriptions.
 ///
 /// # Examples
 ///
@@ -372,6 +523,7 @@ pub fn args_schema<A: JsonSchema>() -> (Value, Option<String>) {
             description = Some(text);
         }
     }
+    compact_tool_schema(&mut schema);
     (schema, description)
 }
 
@@ -803,13 +955,14 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
         args: Value,
         approved: bool,
     ) -> ToolExecutionOutcome {
-        if let Err(errors) = validate_json_schema(&self.schema, &args) {
+        let normalized_args = strip_null_optional_fields(&self.schema, &self.schema, &args);
+        if let Err(errors) = validate_json_schema(&self.schema, &normalized_args) {
             return ToolExecutionOutcome::Error {
                 message: format_validation_error(self.tool.name(), &errors, &args),
             };
         }
 
-        let typed_args: T::Args = match T::Args::deserialize(&args) {
+        let typed_args: T::Args = match T::Args::deserialize(&normalized_args) {
             Ok(parsed) => parsed,
             Err(e) => {
                 return ToolExecutionOutcome::Error {
@@ -891,5 +1044,88 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
             },
             Err(ToolError::Suspend(interaction)) => ToolExecutionOutcome::Suspend { interaction },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool_fn;
+    use borril_kernel::InstanceId;
+    use tokio_util::sync::CancellationToken;
+
+    /// Sample tool with optional parameters.
+    #[derive(serde::Deserialize, JsonSchema)]
+    struct OptArgs {
+        /// Required path.
+        path: String,
+        /// Optional offset.
+        #[serde(default)]
+        offset: Option<usize>,
+        /// Optional flag.
+        #[serde(default)]
+        replace_all: bool,
+    }
+
+    #[test]
+    fn args_schema_compacts_optional_nullable_types_and_int_formats() {
+        let (schema, desc) = args_schema::<OptArgs>();
+        assert_eq!(
+            desc.as_deref(),
+            Some("Sample tool with optional parameters.")
+        );
+        let offset = &schema["properties"]["offset"];
+        assert_eq!(offset["type"], "integer");
+        assert!(offset.get("format").is_none());
+        assert!(offset.get("default").is_none());
+        let flag = &schema["properties"]["replace_all"];
+        assert_eq!(flag["type"], "boolean");
+    }
+
+    #[tokio::test]
+    async fn typed_tool_adapter_tolerates_null_for_optional_fields_only() {
+        let adapter = TypedToolAdapter::new(tool_fn(
+            "opt_tool",
+            |args: OptArgs, _cx: ToolCx| async move {
+                Ok(json!({
+                    "path": args.path,
+                    "offset": args.offset,
+                    "replace_all": args.replace_all,
+                }))
+            },
+        ));
+        let id = InstanceId::new("a", "1");
+        let ctx = ActorContext::new(
+            id.clone(),
+            id,
+            1,
+            "t1".into(),
+            "t1".into(),
+            0,
+            1,
+            Some("c1".into()),
+            Arc::new(borril_kernel::ExecutionTreeBudget::new(8)),
+            CancellationToken::new(),
+            false,
+            false,
+        );
+        let ok = adapter
+            .execute(
+                &ctx,
+                json!({ "path": "src/lib.rs", "offset": null, "replace_all": null }),
+                false,
+            )
+            .await;
+        match ok {
+            ToolExecutionOutcome::Ok { content, .. } => {
+                assert_eq!(content["path"], "src/lib.rs");
+                assert!(content["offset"].is_null());
+                assert_eq!(content["replace_all"], false);
+            }
+            other => panic!("expected Ok, got {other:?}"),
+        }
+
+        let bad = adapter.execute(&ctx, json!({ "path": null }), false).await;
+        assert!(matches!(bad, ToolExecutionOutcome::Error { .. }));
     }
 }

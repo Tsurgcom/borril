@@ -48,8 +48,9 @@ class TestCodingPlugin(unittest.IsolatedAsyncioTestCase):
                 ) as agent:
                     await agent.run("Read the notes.")
                 read = result_text(mock_llm.seen_bodies[-1], "toolu_r")
-                self.assertEqual(
-                    read, "path: notes.txt (lines 1-1 of 1)\n1\tfrom the project"
+                self.assertRegex(
+                    read,
+                    r"^path: notes\.txt \(lines 1-1 of 1; rev=[0-9a-f]{8}\)\n1\tfrom the project$",
                 )
             finally:
                 await mock_llm.stop()

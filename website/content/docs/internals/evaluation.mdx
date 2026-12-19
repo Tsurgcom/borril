@@ -66,7 +66,7 @@ A change that rewrote earlier context, even a timestamp in the system prompt, fa
 - refusals that never commit as completed, and failover to the fallback model on a filtered reply and after exhausted retries;
 - an unreviewed profile write refused, and a mutating tool asking, after the agent read a page;
 - truncated tool calls quarantined, and guardrails halting failure spirals and replay cycles;
-- threshold compaction advancing the checkpoint, overflow compaction recovering, Stage 1 mechanical compaction pruning observations with zero LLM summary calls and verbatim `read_artifact` recovery, and Stage 2 structured compaction retaining `## Recoverable Bookmarks` and facts;
+- threshold compaction advancing the checkpoint, overflow compaction recovering, Stage 1 mechanical compaction pruning observations with zero LLM summary calls and verbatim `read_artifact` recovery, Stage 2 structured compaction retaining `## Recoverable Bookmarks` and facts, and append-only deduplication of identical read-only observations with zero prefix violations;
 - hooks, provider overrides, and the compaction hooks;
 - automatic recall in history;
 - a poison message dead-lettered after repeated crashes;

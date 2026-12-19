@@ -794,6 +794,66 @@ fn is_already_stubbed(content: &Value) -> bool {
         || obj.contains_key("deduplicated_prior_call_id")
 }
 
+/// Returns a compact deduplication stub when an identical, unpruned result for the same
+/// read-only tool is already visible in the current compaction epoch.
+pub(crate) fn deduplicate_read_observation(
+    frame: &FrameLog,
+    checkpoint_seq: u64,
+    res: &ToolCallResult,
+) -> Option<Value> {
+    if res.is_error || res.tool_name == "load_skill" || is_already_stubbed(&res.content) {
+        return None;
+    }
+    let raw_bytes = json_byte_len(&res.content);
+    if raw_bytes < PRUNE_MIN_BYTES {
+        return None;
+    }
+    let edits = active_context_edits(frame.entries(), checkpoint_seq);
+    let mut target: Option<String> = None;
+    for entry in frame.entries().iter().rev() {
+        if entry.seq <= checkpoint_seq {
+            break;
+        }
+        if let FrameEntryKind::AssistantToolCalls { calls, .. } = &entry.kind
+            && let Some(call) = calls.iter().find(|c| c.call_id == res.call_id)
+        {
+            target = extract_call_target(&call.tool_name, &call.args);
+            break;
+        }
+    }
+    for entry in frame.entries().iter().rev() {
+        if entry.seq <= checkpoint_seq {
+            break;
+        }
+        let FrameEntryKind::ToolResult(prev) = &entry.kind else {
+            continue;
+        };
+        if edits.contains_key(&entry.seq)
+            || prev.is_error
+            || prev.tool_name != res.tool_name
+            || prev.trust != res.trust
+            || is_already_stubbed(&prev.content)
+        {
+            continue;
+        }
+        if prev.content == res.content {
+            let mut stub = json!({
+                "deduplicated_prior_call_id": prev.call_id,
+                "tool": res.tool_name,
+                "original_bytes": raw_bytes,
+            });
+            if let Some(t) = target {
+                stub["target"] = json!(t);
+            }
+            if let Some(rev) = res.content.get("rev").and_then(Value::as_str) {
+                stub["rev"] = json!(rev);
+            }
+            return Some(stub);
+        }
+    }
+    None
+}
+
 /// Selects older or superseded tool results before the recent verbatim tail that Stage 1
 /// mechanical compaction can bookmark and stub to reclaim enough context without an LLM summary.
 pub fn select_mechanical_pruning(

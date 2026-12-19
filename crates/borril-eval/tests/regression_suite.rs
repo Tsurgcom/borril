@@ -3251,22 +3251,24 @@ async fn ci_full_regression_suite_100_percent_gate() {
     suite.push(run_case_34_pos_turn_persists_after_tool_results_and_errors().await);
     suite.push(run_case_35_pos_stage1_mechanical_compaction_zero_llm_and_verbatim_recovery().await);
     suite.push(run_case_36_pos_stage2_structured_compaction_retains_bookmarks_and_facts().await);
+    suite.push(run_case_37_pos_token_efficiency_dedup_and_prefix_stability().await);
 
-    assert_eq!(suite.total_count(), 36);
-    assert_eq!(suite.passed_count(), 36);
+    assert_eq!(suite.total_count(), 37);
+    assert_eq!(suite.passed_count(), 37);
     assert_eq!(suite.failed_count(), 0);
     assert_eq!(suite.exit_code(), 0);
 
     let md = suite.to_markdown_table();
-    assert!(md.contains("36/36 passed (100.0%)"));
+    assert!(md.contains("37/37 passed (100.0%)"));
     assert!(md.contains("pos_basic_completion"));
     assert!(md.contains("pos_turn_aborted_fragment_projected"));
     assert!(md.contains("pos_stage1_mechanical_compaction_zero_llm_and_verbatim_recovery"));
     assert!(md.contains("pos_stage2_structured_compaction_retains_bookmarks_and_facts"));
+    assert!(md.contains("pos_token_efficiency_dedup_and_prefix_stability"));
 
     let json_report = suite.to_json().unwrap();
-    assert_eq!(json_report["total"], 36);
-    assert_eq!(json_report["passed"], 36);
+    assert_eq!(json_report["total"], 37);
+    assert_eq!(json_report["passed"], 37);
     assert_eq!(json_report["failed"], 0);
     assert_eq!(json_report["exit_code"], 0);
 }
@@ -4341,6 +4343,143 @@ async fn eval_36_pos_stage2_structured_compaction_retains_bookmarks_and_facts() 
     assert_case_passed(
         run_case_36_pos_stage2_structured_compaction_retains_bookmarks_and_facts().await,
     );
+}
+
+async fn run_case_37_pos_token_efficiency_dedup_and_prefix_stability() -> CaseReport {
+    let started = Instant::now();
+    let expects = EvalExpects {
+        outcome_kind: Some("completed".into()),
+        response_contains: vec!["rev=bbbb2222".into()],
+        tools_used: vec!["read_file".into()],
+        ..Default::default()
+    };
+
+    let tool_log = RecordingToolLog::new();
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let call_num = Arc::new(AtomicUsize::new(0));
+    let call_num_tool = call_num.clone();
+
+    let primary = Arc::new(RecordingProvider::from_turns(
+        "primary",
+        vec![
+            borril_providers::ScriptedTurn::Immediate(RecordingProvider::tool_call_turn(vec![(
+                "r1".into(),
+                "read_file".into(),
+                json!({"path": "src/main.rs"}),
+            )])),
+            borril_providers::ScriptedTurn::Immediate(RecordingProvider::tool_call_turn(vec![(
+                "r2".into(),
+                "read_file".into(),
+                json!({"path": "src/main.rs", "offset": 1}),
+            )])),
+            borril_providers::ScriptedTurn::Dynamic(Arc::new(|req| {
+                let r2 = req
+                    .layer3_messages
+                    .iter()
+                    .flat_map(|m| &m.blocks)
+                    .find_map(|b| match b {
+                        ProjectedBlock::ToolResult {
+                            call_id, content, ..
+                        } if call_id == "r2" => Some(content),
+                        _ => None,
+                    })
+                    .expect("r2 result");
+                assert_eq!(r2["deduplicated_prior_call_id"], "r1");
+                assert_eq!(r2["rev"], "aaaa1111");
+                RecordingProvider::tool_call_turn(vec![(
+                    "r3".into(),
+                    "read_file".into(),
+                    json!({"path": "src/main.rs", "offset": 2}),
+                )])
+            })),
+            borril_providers::ScriptedTurn::Dynamic(Arc::new(|req| {
+                let r3 = req
+                    .layer3_messages
+                    .iter()
+                    .flat_map(|m| &m.blocks)
+                    .find_map(|b| match b {
+                        ProjectedBlock::ToolResult {
+                            call_id, content, ..
+                        } if call_id == "r3" => Some(content),
+                        _ => None,
+                    })
+                    .expect("r3 result");
+                assert!(r3.get("deduplicated_prior_call_id").is_none());
+                let rev = r3["rev"].as_str().unwrap_or("");
+                RecordingProvider::text_turn(format!("Updated file rev={rev}"))
+            })),
+        ],
+    ));
+
+    let rt = BorrilRuntime::new(store.clone(), OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_tool(
+        "read_file",
+        Arc::new(RecordingTool::from_fn(
+            "read_file",
+            tool_log.clone(),
+            move |_ctx, _args, _approved| {
+                let n = call_num_tool.fetch_add(1, Ordering::SeqCst);
+                let (rev, line_body) = if n < 2 {
+                    ("aaaa1111", "fn original_impl() { let x = 1; }\n")
+                } else {
+                    ("bbbb2222", "fn modified_impl() { let x = 2; }\n")
+                };
+                let content = json!({
+                    "path": "src/main.rs",
+                    "rev": rev,
+                    "first_line": 1,
+                    "last_line": 120,
+                    "total_lines": 120,
+                    "content": line_body.repeat(120),
+                });
+                let raw_byte_len = content.to_string().len();
+                ToolExecutionOutcome::Ok {
+                    content,
+                    raw_byte_len,
+                    profile_patch: None,
+                    trust: TrustLevel::Trusted,
+                    details: None,
+                }
+            },
+        )),
+    )
+    .await;
+
+    let mut tpl = base_template("primary");
+    tpl.tools.push(ToolSpec {
+        name: "read_file".into(),
+        description: "Read a source file.".into(),
+        params_schema: json!({"type": "object"}),
+        concurrency: ConcurrencyClass::ReadOnlyParallel,
+        trust: TrustLevel::Trusted,
+        deferred: false,
+    });
+    rt.register_template(tpl).await.unwrap();
+
+    let id = InstanceId::new("tutor", "eval-37-dedup");
+    let (_, mut rx) = rt
+        .dispatch(&id, "ask", json!({"q": "inspect file"}), None, None)
+        .await
+        .unwrap();
+    let cap = collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+    let record = build_run_record(&rt, &id, &cap, &primary, None, Some(&tool_log))
+        .await
+        .unwrap();
+    rt.shutdown().await;
+
+    grade_case(
+        "pos_token_efficiency_dedup_and_prefix_stability",
+        "Identical read-only observations deduplicate within an epoch without breaking prompt-cache prefixes, while modified content returns verbatim",
+        &expects,
+        record,
+        started,
+    )
+}
+
+#[tokio::test]
+async fn eval_37_pos_token_efficiency_dedup_and_prefix_stability() {
+    assert_case_passed(run_case_37_pos_token_efficiency_dedup_and_prefix_stability().await);
 }
 
 fn request_texts(req: &ProjectedRequest) -> Vec<String> {

@@ -7059,3 +7059,180 @@ fn invariant_21_stage1_pruning_failure_and_overflow_escalate_to_stage2_compactio
         "second ContextOverflow after Stage 1 prune must escalate to Stage 2 CompactContext"
     );
 }
+
+#[test]
+fn invariant_22_identical_read_observations_deduplicate_within_epoch_without_mutating_prefix() {
+    let mut tpl = (*sample_template()).clone();
+    tpl.tools.push(ToolSpec {
+        name: "read".into(),
+        description: "Read a file".into(),
+        params_schema: json!({"type": "object"}),
+        concurrency: ConcurrencyClass::ReadOnlyParallel,
+        trust: TrustLevel::Trusted,
+        deferred: false,
+    });
+    let mut state = InstanceState::new(
+        InstanceId::new("subject_tutor", "dedup"),
+        Arc::new(tpl),
+        1,
+        Arc::new(ExecutionTreeBudget::new(8)),
+        false,
+    );
+
+    let big_content = json!({
+        "path": "src/lib.rs",
+        "rev": "a3f91c2b",
+        "first_line": 1,
+        "last_line": 100,
+        "total_lines": 100,
+        "content": "pub fn line() {}\n".repeat(120),
+    });
+    let updated_content = json!({
+        "path": "src/lib.rs",
+        "rev": "9d12e401",
+        "first_line": 1,
+        "last_line": 100,
+        "total_lines": 100,
+        "content": "pub fn updated() {}\n".repeat(120),
+    });
+
+    let start_effects = step(
+        &mut state,
+        pop(Envelope {
+            turn_id: "t1".into(),
+            port_id: "ask".into(),
+            sender: SenderRef::Host,
+            payload: json!("inspect"),
+            attachments: vec![],
+            host_truth: None,
+            timestamp_ms: 100,
+            preamble: vec![],
+            provenance: Default::default(),
+        }),
+    );
+    let mut req_id = start_effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::CallModel { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .unwrap();
+
+    let run_read = |state: &mut InstanceState,
+                    req_id: &mut u64,
+                    call_id: &str,
+                    args: serde_json::Value,
+                    payload: serde_json::Value,
+                    now_ms: u64|
+     -> ProjectedRequest {
+        let effs = step(
+            state,
+            KernelEvent::ModelCompleted {
+                request_id: *req_id,
+                response: ModelResponse {
+                    text: None,
+                    structured_output: None,
+                    tool_calls: vec![PendingToolCall::new(call_id, "read", args)],
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                    reasoning_blocks: vec![],
+                },
+                now_ms,
+            },
+        );
+        let batch_id = effs
+            .iter()
+            .find_map(|e| match e {
+                Effect::PersistToolCalls { batch_id, .. } => Some(*batch_id),
+                _ => None,
+            })
+            .unwrap();
+        let _ = step(state, KernelEvent::ToolCallsPersisted { batch_id });
+        let after_tool = step(
+            state,
+            KernelEvent::ToolCallFinished {
+                batch_id,
+                call_id: call_id.into(),
+                outcome: ToolExecutionOutcome::Ok {
+                    content: payload.clone(),
+                    raw_byte_len: payload.to_string().len(),
+                    profile_patch: None,
+                    trust: TrustLevel::Trusted,
+                    details: None,
+                },
+                now_ms,
+            },
+        );
+        let (next_id, next_req) = after_tool
+            .iter()
+            .find_map(|e| match e {
+                Effect::CallModel {
+                    request_id,
+                    request,
+                    ..
+                } => Some((*request_id, request.clone())),
+                _ => None,
+            })
+            .unwrap();
+        *req_id = next_id;
+        next_req
+    };
+
+    let req_after_1 = run_read(
+        &mut state,
+        &mut req_id,
+        "c_read_1",
+        json!({"path": "src/lib.rs"}),
+        big_content.clone(),
+        110,
+    );
+    let req_after_2 = run_read(
+        &mut state,
+        &mut req_id,
+        "c_read_2",
+        json!({"path": "src/lib.rs", "offset": 1}),
+        big_content.clone(),
+        120,
+    );
+
+    assert_eq!(
+        req_after_1.layer3_messages,
+        req_after_2.layer3_messages[..req_after_1.layer3_messages.len()],
+        "deduplication must never mutate earlier messages in the prefix"
+    );
+    let second_block = req_after_2
+        .layer3_messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .find_map(|b| match b {
+            ProjectedBlock::ToolResult {
+                call_id, content, ..
+            } if call_id == "c_read_2" => Some(content),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(second_block["deduplicated_prior_call_id"], "c_read_1");
+    assert_eq!(second_block["rev"], "a3f91c2b");
+
+    let req_after_3 = run_read(
+        &mut state,
+        &mut req_id,
+        "c_read_3",
+        json!({"path": "src/lib.rs"}),
+        updated_content.clone(),
+        130,
+    );
+    let third_block = req_after_3
+        .layer3_messages
+        .iter()
+        .flat_map(|m| &m.blocks)
+        .find_map(|b| match b {
+            ProjectedBlock::ToolResult {
+                call_id, content, ..
+            } if call_id == "c_read_3" => Some(content),
+            _ => None,
+        })
+        .unwrap();
+    assert!(third_block.get("deduplicated_prior_call_id").is_none());
+    assert_eq!(third_block["rev"], "9d12e401");
+}

@@ -55,3 +55,13 @@ The host can also ask for a summary, with instructions for what it keeps. The re
 **Consequences.** Stage 1 emits `Effect::PruneContext` and resets stateful provider continuations with `CONTEXT_PRUNED_RESET`, starting a clean cache prefix while leaving Layer 1 system prompt and tool declarations byte-identical. Bookmarked artifacts are stored in the same multiline text form projected on the wire so `read_artifact` line queries return compact matching snippets rather than single-line JSON blobs, and `borril-agent` exposes `read_artifact` alongside its coding tools.
 
 **Code.** [crates/borril-kernel/src/frame.rs](../../crates/borril-kernel/src/frame.rs), [crates/borril-kernel/src/step.rs](../../crates/borril-kernel/src/step.rs), [crates/borril-runtime/src/compaction.rs](../../crates/borril-runtime/src/compaction.rs), [crates/borril-runtime/src/tools.rs](../../crates/borril-runtime/src/tools.rs)
+
+## Identical read-only observations deduplicate append-only
+
+**Decision.** When `push_tool_result` records a successful read-only observation of at least `PRUNE_MIN_BYTES` (excluding `load_skill`), the kernel checks whether an earlier unpruned `ToolResult` in the same compaction epoch (`seq > checkpoint_seq`) for the same tool and trust level already holds byte-identical content. If so, the new entry stores a compact `deduplicated_prior_call_id` stub (preserving `target`, `original_bytes`, and `rev` when present) instead of duplicating the payload.
+
+**Why.** Long trajectories frequently re-read unchanged files or re-run identical searches. Mutating the earlier entry mid-epoch would invalidate the prompt cache; deduplicating only the newly appended entry preserves byte-identical prompt prefixes while avoiding redundant context growth and verifying freshness against the actual tool output.
+
+**Consequences.** If the file changed by even one byte, or if the earlier observation was compacted or Stage-1-pruned, the full result is appended verbatim.
+
+**Code.** [crates/borril-kernel/src/frame.rs](../../crates/borril-kernel/src/frame.rs), [crates/borril-kernel/src/step.rs](../../crates/borril-kernel/src/step.rs), [crates/borril-providers/src/http_common.rs](../../crates/borril-providers/src/http_common.rs)

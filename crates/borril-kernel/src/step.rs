@@ -8,8 +8,9 @@ use crate::events::{
 use crate::frame::{
     BudgetNotice, ContextEditReplacement, EntryMetadata, FrameEntry, FrameEntryKind,
     ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole, PruneCandidate,
-    compute_host_truth_diff, estimate_entry_tokens, estimate_static_overhead_tokens,
-    project_request, select_compaction_cut, select_mechanical_pruning,
+    compute_host_truth_diff, deduplicate_read_observation, estimate_entry_tokens,
+    estimate_static_overhead_tokens, project_request, select_compaction_cut,
+    select_mechanical_pruning,
 };
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
 use crate::permissions::{
@@ -1175,6 +1176,20 @@ pub(crate) fn estimate_current_tokens(state: &InstanceState, port_id: &str) -> u
     )
 }
 
+fn is_read_only_for_dedup(template: &TemplateSpec, tool_name: &str) -> bool {
+    if matches!(
+        tool_name,
+        "read" | "list" | "glob" | "grep" | "web_fetch" | "read_artifact"
+    ) {
+        return true;
+    }
+    template
+        .tools
+        .iter()
+        .find(|t| t.name == tool_name)
+        .is_some_and(|t| t.concurrency == ConcurrencyClass::ReadOnlyParallel)
+}
+
 fn push_tool_result(
     state: &mut InstanceState,
     turn_id: &str,
@@ -1182,6 +1197,11 @@ fn push_tool_result(
     interrupted: bool,
 ) -> FrameEntry {
     let tool_details = res.details.take();
+    if is_read_only_for_dedup(&state.template, &res.tool_name)
+        && let Some(stub) = deduplicate_read_observation(&state.frame, state.checkpoint_seq, &res)
+    {
+        res.content = stub;
+    }
     let principal = state
         .active_turn
         .as_ref()

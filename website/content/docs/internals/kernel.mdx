@@ -159,6 +159,7 @@ The kernel's tests in `borril-kernel/tests/it/` pin the rules that recovery and 
 | 14 | A turn fails over to the fallback model once retries are exhausted, or when the reply is filtered with no tool calls. Authentication and invalid-request errors fail the turn instead. |
 | 20 | Stage 1 mechanical pruning prioritizes superseded reads, skips `load_skill` and the recent verbatim tail, and proceeds to `CallModel` with zero LLM summary calls. |
 | 21 | Stage 1 pruning failure or a second `ContextOverflow` after Stage 1 pruning escalates cleanly to Stage 2 `CompactContext`. |
+| 22 | Identical read-only observations in the same unpruned epoch deduplicate append-only without mutating earlier messages in the prompt prefix. |
 
 `fuzz_invariants.rs` drives `step` with random event sequences from a seeded generator and checks, after every step, that each projected request stays well formed for the provider wire formats. Other files cover permission modes (`permission_modes.rs`) and undo and redo (`undo_redo.rs`).
 

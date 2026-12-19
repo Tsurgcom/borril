@@ -32,59 +32,69 @@ use std::time::Duration;
 const CALL_MARGIN: Duration = Duration::from_secs(5);
 const SNAPSHOT_LIMIT: Duration = Duration::from_secs(600);
 
-/// Read a text file in the project as numbered lines (`line<TAB>text`), starting at `offset`
-/// for up to `limit` lines (`next_offset` is returned when more lines follow). Reads up to 2000
-/// lines or 16 KiB per call; long lines are truncated at 2000 chars and binary files are refused.
-/// For large files, locate the relevant region with `grep` first and pass `offset`/`limit`.
-/// Oversized outputs spill to an artifact you can search or page with `read_artifact`. Masked
-/// secrets appear as `***` and must be left unchanged when editing.
+/// Read a text file as numbered lines (`line<TAB>text`) with a short file revision (`rev`).
+/// Reads up to 2000 lines or 16 KiB per call (`next_offset` marks more lines). Use `grep` to
+/// locate regions first and pass `offset`/`limit` on large files. Masked secrets show as `***`.
 #[derive(Deserialize, JsonSchema)]
 struct ReadArgs {
-    /// The file, relative to the project root, or absolute. `~` is the home directory.
+    /// File path (relative to project root or absolute; `~` is home).
     path: String,
-    /// The 1-based line to start at. Defaults to 1.
+    /// 1-based start line (default 1).
     #[serde(default)]
     offset: Option<usize>,
-    /// The most lines to return. Defaults to 2000.
+    /// Maximum lines to return (default 2000).
     #[serde(default)]
     limit: Option<usize>,
 }
 
-/// Create a file in the project, or replace all of its content. Missing parent directories
-/// are created. Prefer edit to change part of an existing file, and read a file before
-/// replacing it.
+/// Create or replace a whole file. Missing parent directories are created. Prefer `edit` for
+/// partial changes.
 #[derive(Deserialize, JsonSchema)]
 struct WriteArgs {
-    /// The file, relative to the project root, or absolute.
+    /// File path (relative to project root or absolute).
     path: String,
-    /// The whole new content of the file.
+    /// Full new file content.
     content: String,
 }
 
-/// Replace exact text in a project file. `old_string` must match the file verbatim, including
-/// whitespace and indentation, and occur once unless `replace_all` is true. Omit the `line<TAB>`
-/// prefix from `read`. Read the file first; use `multi_edit` for multiple edits in one file.
+/// Edit a project file by either (1) exact text (`old_string` + `new_string`) or (2) a
+/// revision-guarded line range (`rev` from `read`/prior edit + `start_line` and optional
+/// `end_line` + `new_string`, avoiding repeating long existing blocks; empty `new_string` deletes
+/// lines). Omit `line<TAB>` prefixes. Use `multi_edit` for multiple edits to one file.
 #[derive(Deserialize, JsonSchema)]
 struct EditArgs {
-    /// The file, relative to the project root, or absolute.
+    /// File path (relative to project root or absolute).
     path: String,
-    /// The exact text to replace. It must occur exactly once unless `replace_all` is true.
-    old_string: String,
-    /// The text to put in its place. It must differ from `old_string`.
+    /// Exact verbatim text to replace. Omit when using `start_line` + `rev`.
+    #[serde(default)]
+    old_string: Option<String>,
+    /// Replacement text (empty string deletes the matched text or line range).
     new_string: String,
-    /// Replace every occurrence instead of exactly one. Defaults to false.
+    /// Replace every occurrence of `old_string` (default false).
     #[serde(default)]
     replace_all: bool,
+    /// 1-based start line (inclusive) for line-range replacement; requires `rev`.
+    #[serde(default)]
+    start_line: Option<usize>,
+    /// 1-based end line (inclusive); defaults to `start_line`.
+    #[serde(default)]
+    end_line: Option<usize>,
+    /// File revision (`rev`) from the latest `read` or edit when using `start_line`.
+    #[serde(default)]
+    rev: Option<String>,
 }
 
-/// Make several exact replacements in one project file, all or nothing. The edits apply in
-/// order, each to the result of the one before, with the same rules as edit. If any edit
-/// fails, none is made and the file is unchanged.
+/// Apply multiple edits to one file atomically (all or nothing). Supports either exact-text
+/// replacements or non-overlapping line-range edits against a top-level `rev` (applied bottom-up
+/// so `read` line numbers stay exact).
 #[derive(Deserialize, JsonSchema)]
 struct MultiEditArgs {
-    /// The file, relative to the project root, or absolute.
+    /// File path (relative to project root or absolute).
     path: String,
-    /// The edits, applied in order.
+    /// File revision (`rev`) applied to line-range edits in `edits`.
+    #[serde(default)]
+    rev: Option<String>,
+    /// Edits to apply.
     edits: Vec<Replacement>,
 }
 
@@ -803,6 +813,9 @@ impl Plugin for CodingPlugin {
                     old_string: args.old_string,
                     new_string: args.new_string,
                     replace_all: args.replace_all,
+                    start_line: args.start_line,
+                    end_line: args.end_line,
+                    rev: args.rev,
                 };
                 let known = cx.known_secret_values().to_vec();
                 let result = spawn_blocking_tool(move || {
@@ -837,7 +850,14 @@ impl Plugin for CodingPlugin {
                 let known = cx.known_secret_values().to_vec();
                 let result = spawn_blocking_tool(move || {
                     let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
-                    files::multi_edit(&p, &args.path, &args.edits, &secret, &known)
+                    files::multi_edit(
+                        &p,
+                        &args.path,
+                        &args.edits,
+                        args.rev.as_deref(),
+                        &secret,
+                        &known,
+                    )
                 })
                 .await?;
                 Ok::<_, ToolError>(result)
