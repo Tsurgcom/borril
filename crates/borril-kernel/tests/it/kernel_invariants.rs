@@ -7410,3 +7410,72 @@ fn invariant_guardrail_dedup_stub_target_is_never_pruned() {
         "original_bytes": 8_030,
     }));
 }
+
+fn assert_compaction_keeps_stub_target(stub: serde_json::Value) {
+    let mut frame = FrameLog::new();
+    let user = |text: String| FrameEntryKind::UserInput {
+        port_id: "ask".into(),
+        payload: json!(text),
+        attachments: vec![],
+    };
+    let calls = |ids: &[&str]| FrameEntryKind::AssistantToolCalls {
+        text: None,
+        reasoning_blocks: vec![],
+        calls: ids
+            .iter()
+            .map(|id| PendingToolCall::new(*id, "read", json!({"path": "src/lib.rs"})))
+            .collect(),
+    };
+    let result = |id: &str, content: serde_json::Value| {
+        FrameEntryKind::ToolResult(ToolCallResult::new(
+            id,
+            "read",
+            content,
+            false,
+            TrustLevel::Trusted,
+            None,
+        ))
+    };
+    let text = |t: &str| FrameEntryKind::AssistantText {
+        text: t.into(),
+        reasoning_blocks: vec![],
+    };
+    for kind in [
+        user("inspect".into()),
+        calls(&["c_1"]),
+        result("c_1", json!({"content": "x".repeat(8_000)})),
+        text("read it"),
+        user("p".repeat(16_000)),
+        calls(&["c_2"]),
+        result("c_2", stub),
+        text("done"),
+    ] {
+        frame.push("t0", kind, EntryMetadata::default());
+    }
+    let (_, slice) = select_compaction_cut(&frame, 0, 1_000).expect("an earlier cut remains");
+    assert!(
+        !slice.iter().any(|e| matches!(
+            &e.kind,
+            FrameEntryKind::ToolResult(r) if r.call_id == "c_1"
+        )),
+        "compaction must not summarise away a result a live dedup stub points at"
+    );
+}
+
+#[test]
+fn invariant_compaction_keeps_read_dedup_stub_target() {
+    assert_compaction_keeps_stub_target(json!({
+        "deduplicated_prior_call_id": "c_1",
+        "tool": "read",
+        "original_bytes": 8_030,
+    }));
+}
+
+#[test]
+fn invariant_compaction_keeps_guardrail_dedup_stub_target() {
+    assert_compaction_keeps_stub_target(json!({
+        "deduplicated": true,
+        "identical_to_call_id": "c_1",
+        "original_bytes": 8_030,
+    }));
+}
