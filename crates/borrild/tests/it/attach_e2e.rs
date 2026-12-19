@@ -665,6 +665,22 @@ async fn an_attached_client_talks_to_agents_but_never_configures_them() {
     )
     .await
     .unwrap();
+    assert!(
+        b.rpc(
+            "instance.remove_permission_rule",
+            json!({"template_id": "coder", "key": "u1", "scope": "developer", "rule": "edit"}),
+        )
+        .await
+        .is_err()
+    );
+    let removed = b
+        .rpc(
+            "instance.remove_permission_rule",
+            json!({"template_id": "coder", "key": "u1", "scope": "conversation", "rule": "edit"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removed["removed"], true, "{removed}");
 
     let (reader, writer) = attach::connect(&owner.socket).await.unwrap().into_split();
     let mut usurper = Conn::new(reader, writer);

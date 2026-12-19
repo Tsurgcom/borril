@@ -770,6 +770,7 @@ struct Ui<W: Write> {
     exit: bool,
     connect_requested: bool,
     history_path: Option<PathBuf>,
+    history_user: Option<String>,
     dialog_draft: Option<String>,
     pending_trust: Option<TrustPrompt>,
 }
@@ -2226,6 +2227,7 @@ impl<W: Write> Ui<W> {
             let loaded = crate::input_history::load_checked(&path);
             self.editor.load_history(loaded.lines);
             self.history_path = Some(path);
+            self.history_user = Some(who.user.clone());
             if let Some(problem) = loaded.cleanup_error {
                 self.say(format!("⚠ {}", clean_line(&problem)), Tone::Notice);
             }
@@ -2734,7 +2736,10 @@ impl<W: Write> Ui<W> {
 
     fn remember_input(&self, line: &str) {
         if let Some(path) = &self.history_path {
-            let _ = crate::input_history::append(path, line);
+            let _ = match &self.history_user {
+                Some(user) => crate::input_history::append_for(path, user, line),
+                None => crate::input_history::append(path, line),
+            };
         }
     }
 
@@ -3608,6 +3613,15 @@ impl<W: Write> Ui<W> {
         self.reload_commands().await;
     }
 
+    fn on_paste(&mut self, text: &str) {
+        let before = self.editor.text();
+        self.editor.paste(text);
+        if self.editor.text() != before {
+            self.sync_completions();
+        }
+        self.list_files();
+    }
+
     fn list_files(&mut self) {
         if self.listing_files || !self.editor.wants_files() {
             return;
@@ -3763,6 +3777,7 @@ pub async fn run<W: Write>(
         exit: false,
         connect_requested: false,
         history_path: None,
+        history_user: None,
         dialog_draft: None,
         pending_trust: None,
     };
@@ -3819,12 +3834,7 @@ pub async fn run<W: Write>(
                     now_frame = true;
                 }
                 Some(Ok(Event::Paste(text))) => {
-                    let before = ui.editor.text();
-                    ui.editor.paste(&text);
-                    if ui.editor.text() != before {
-                        ui.sync_completions();
-                    }
-                    ui.list_files();
+                    ui.on_paste(&text);
                     now_frame = true;
                 }
                 Some(Ok(Event::Mouse(mouse))) => {
@@ -5108,6 +5118,7 @@ mod tests {
             exit: false,
             connect_requested: false,
             history_path: None,
+            history_user: None,
             dialog_draft: None,
             pending_trust: None,
         };
@@ -6750,5 +6761,30 @@ mod tests {
             "{text:?}"
         );
         assert!(text.contains("draft: draft sentence"), "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn pasting_an_at_sign_starts_listing_the_project_files() {
+        let (mut ui, _writer) = test_ui(Output::Rich { color: false }, 24);
+        let (files, mut listed) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
+        ui.files = files;
+        ui.on_paste("no mention here");
+        assert!(!ui.listing_files);
+        ui.on_paste(" see @");
+        assert!(ui.listing_files);
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(30), listed.recv())
+            .await
+            .expect("the file listing was never sent");
+        assert!(sent.is_some());
+    }
+
+    #[tokio::test]
+    async fn clearing_the_conversation_leaves_the_editor_idle() {
+        let (mut ui, _writer) = test_ui(Output::Plain, 24);
+        ui.editor.set_busy(true);
+        ui.busy_since = Some(std::time::Instant::now());
+        ui.reload_after_clear().await;
+        assert!(!ui.editor.is_busy());
+        assert!(ui.busy_since.is_none());
     }
 }

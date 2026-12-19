@@ -235,7 +235,7 @@ The table lists all 72 methods with the least role that may call them. "Before h
 | [`instance.set_permission_mode`](#instanceset_permission_mode) | client | Set a session's permission mode. |
 | [`instance.permission_mode`](#instancepermission_mode) | observer | Read a session's permission mode. |
 | [`instance.add_permission_rule`](#instanceadd_permission_rule) | client | Add a permission rule. |
-| [`instance.remove_permission_rule`](#instanceremove_permission_rule) | host | Remove a permission rule. |
+| [`instance.remove_permission_rule`](#instanceremove_permission_rule) | client | Remove a permission rule. |
 | [`instance.permission_rules`](#instancepermission_rules) | observer | List a session's permission rules. |
 | [`instance.suggest_rule`](#instancesuggest_rule) | client | Suggest a rule that would allow a call. |
 | [`instance.model`](#instancemodel) | observer | Read a session's model and the models it may use. |
@@ -658,7 +658,7 @@ Params `template_id`, `key`, `scope` (`conversation` or `developer`) and `rule`,
 
 ### instance.remove_permission_rule
 
-The same params. Result: `{"ok": true, "removed"}`.
+The same params. A client may only remove `conversation` rules. Result: `{"ok": true, "removed"}`.
 
 ### instance.permission_rules
 

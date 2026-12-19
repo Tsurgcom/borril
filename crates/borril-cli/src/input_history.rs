@@ -1,7 +1,8 @@
 //! The input history kept between sessions of one conversation.
 //!
 //! Each line is stored as one JSON string, so a multi-line prompt or a line with unusual
-//! characters round-trips without splitting the file. The file is private to the user and
+//! characters round-trips without splitting the file. A first record that is a JSON object
+//! names the user the file belongs to. The file is private to the user and
 //! never holds a `/connect` line that carries a key.
 
 use crate::sanitize::clean;
@@ -19,6 +20,8 @@ pub const MAX_LINE_CHARS: usize = 8_000;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const TAIL_BYTES: u64 = 128 * 1024;
 const O_NOFOLLOW: i32 = nofollow_flag();
+const HEADER_KEY: &str = "history_user";
+const MAX_HEADER_BYTES: u64 = 64 * 1024;
 
 const fn nofollow_flag() -> i32 {
     if cfg!(any(target_os = "linux", target_os = "android")) {
@@ -258,8 +261,9 @@ pub fn remove(data_dir: &Path, template: &str, user: &str, db: &str) -> std::io:
     remove_file(&path(data_dir, template, user, db))
 }
 
-/// The users who have a history file for `template` in `db` under `data_dir`, found from the
-/// file names, so only users whose names appear unchanged in them; sorted.
+/// The users who have a history file for `template` in `db` under `data_dir`, sorted. A file
+/// names its user in its first record; an older file without one is found only when the
+/// user's name appears unchanged in the file name.
 pub fn stored_users(data_dir: &Path, template: &str, db: &str) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(data_dir.join("history")) else {
         return Vec::new();
@@ -268,9 +272,13 @@ pub fn stored_users(data_dir: &Path, template: &str, db: &str) -> Vec<String> {
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let name = entry.file_name().into_string().ok()?;
-            let (user, _) = name.strip_suffix(".jsonl")?.rsplit_once('-')?;
-            (safe_name(user) == user && path(data_dir, template, user, db) == entry.path())
-                .then(|| user.to_string())
+            let (named, _) = name.strip_suffix(".jsonl")?.rsplit_once('-')?;
+            let user = match read_header(&entry.path()) {
+                Some(user) => user,
+                None if safe_name(named) == named => named.to_string(),
+                None => return None,
+            };
+            (path(data_dir, template, &user, db) == entry.path()).then_some(user)
         })
         .collect();
     users.sort();
@@ -379,6 +387,38 @@ fn open_read_nofollow(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
+fn header_record(user: &str) -> io::Result<String> {
+    let mut header = serde_json::Map::new();
+    header.insert(HEADER_KEY.to_string(), serde_json::Value::from(user));
+    serde_json::to_string(&serde_json::Value::Object(header)).map_err(io::Error::other)
+}
+
+fn parse_header(line: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(line).ok()?;
+    let object = value.as_object()?;
+    if object.len() != 1 {
+        return None;
+    }
+    object.get(HEADER_KEY)?.as_str().map(str::to_owned)
+}
+
+fn read_first_header(file: &mut File) -> io::Result<Option<String>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut head = Vec::new();
+    file.take(MAX_HEADER_BYTES).read_to_end(&mut head)?;
+    let Some(end) = head.iter().position(|b| *b == b'\n') else {
+        return Ok(None);
+    };
+    Ok(std::str::from_utf8(&head[..end])
+        .ok()
+        .and_then(parse_header))
+}
+
+fn read_header(path: &Path) -> Option<String> {
+    let mut file = open_read_nofollow(path).ok()?;
+    read_first_header(&mut file).ok().flatten()
+}
+
 fn load_unlocked(path: &Path) -> io::Result<(Vec<String>, bool)> {
     let mut file = open_read_nofollow(path)?;
     tighten_permissions(&file)?;
@@ -403,7 +443,10 @@ fn load_unlocked(path: &Path) -> io::Result<(Vec<String>, bool)> {
     };
     let mut needs_rewrite = truncated || overflow;
     let mut valid = Vec::new();
-    for line in text.lines() {
+    for (index, line) in text.lines().enumerate() {
+        if index == 0 && !truncated && parse_header(line).is_some() {
+            continue;
+        }
         let Some(parsed) = serde_json::from_str::<String>(line).ok() else {
             needs_rewrite = true;
             continue;
@@ -441,8 +484,9 @@ fn rewrite_locked(path: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
         Ok(_) => {}
     }
+    let header = read_header(path);
     let (kept, _) = load_unlocked(path)?;
-    let body = serialize_records(&kept)?;
+    let body = serialize_records(header.as_deref(), &kept)?;
     borril_plugins::fsutil::write_atomic(
         path,
         &body,
@@ -558,6 +602,21 @@ fn count_lines(file: &mut File) -> io::Result<(usize, bool)> {
 /// Returns an error when the folder or file cannot be written, is a symlink, or is not
 /// owned by the current user.
 pub fn append(path: &Path, line: &str) -> std::io::Result<()> {
+    append_entry(path, None, line)
+}
+
+/// Appends `line` to the history of `user` at `path`, recording the user's name in the
+/// file so `stored_users` finds it whatever the name is.
+///
+/// # Errors
+///
+/// Returns an error when the folder or file cannot be written, is a symlink, or is not
+/// owned by the current user.
+pub fn append_for(path: &Path, user: &str, line: &str) -> std::io::Result<()> {
+    append_entry(path, Some(user), line)
+}
+
+fn append_entry(path: &Path, user: Option<&str>, line: &str) -> std::io::Result<()> {
     let comparable = clean(line);
     if !valid_line(line) || !valid_line(&comparable) {
         return Ok(());
@@ -612,17 +671,21 @@ pub fn append(path: &Path, line: &str) -> std::io::Result<()> {
     if append_match(&mut file, &comparable)? {
         return Ok(());
     }
+    let header = read_first_header(&mut file)?;
     let (lines, ends_newline) = count_lines(&mut file)?;
+    let records = lines.saturating_sub(usize::from(header.is_some()));
     let len = file.metadata()?.len();
     let over_bytes = len.saturating_add(record.len() as u64) > MAX_FILE_BYTES;
-    if lines >= MAX_LINES || over_bytes {
+    let needs_header = user.is_some() && header.is_none() && len > 0;
+    if records >= MAX_LINES || over_bytes || needs_header {
+        let owner = user.map(str::to_owned).or(header);
         let (mut kept, _) = load_unlocked(path)?;
         if kept.len() >= MAX_LINES {
             kept.drain(..kept.len() - (MAX_LINES - 1));
         }
         kept.push(line.to_owned());
         trim_to_file_cap(&mut kept);
-        let body = serialize_records(&kept)?;
+        let body = serialize_records(owner.as_deref(), &kept)?;
         return borril_plugins::fsutil::write_atomic(
             path,
             &body,
@@ -632,6 +695,14 @@ pub fn append(path: &Path, line: &str) -> std::io::Result<()> {
     file.seek(SeekFrom::End(0))?;
     if !ends_newline {
         file.write_all(b"\n")?;
+    }
+    if len == 0
+        && let Some(user) = user
+    {
+        let mut first = header_record(user)?;
+        first.push('\n');
+        first.push_str(&record);
+        return file.write_all(first.as_bytes());
     }
     file.write_all(record.as_bytes())
 }
@@ -646,8 +717,12 @@ fn trim_to_file_cap(lines: &mut Vec<String>) {
     lines.drain(..drop_count);
 }
 
-fn serialize_records(lines: &[String]) -> std::io::Result<Vec<u8>> {
+fn serialize_records(user: Option<&str>, lines: &[String]) -> std::io::Result<Vec<u8>> {
     let mut body = Vec::new();
+    if let Some(user) = user {
+        body.extend_from_slice(header_record(user)?.as_bytes());
+        body.push(b'\n');
+    }
     for line in lines {
         let encoded = serde_json::to_string(line).map_err(std::io::Error::other)?;
         body.extend_from_slice(encoded.as_bytes());
@@ -1283,6 +1358,89 @@ mod tests {
         remove(&dir, "agent", "ada", "db").unwrap();
         assert_eq!(stored_users(&dir, "agent", "db"), ["bob-2"]);
         assert!(stored_users(&dir.join("missing"), "agent", "db").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stored_users_recovers_long_and_unicode_names_from_the_header() {
+        let dir =
+            std::env::temp_dir().join(format!("borril-history-header-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let long = "a-very-long-user-name-that-is-over-twenty-four-characters";
+        let unicode = "zoë: ünïcode/name";
+        let long_path = path(&dir, "agent", long, "db");
+        append_for(&long_path, long, "first").unwrap();
+        append_for(&long_path, long, "second").unwrap();
+        append_for(&path(&dir, "agent", unicode, "db"), unicode, "hi").unwrap();
+        append_for(&path(&dir, "agent", "ada", "db"), "ada", "hi").unwrap();
+        assert_eq!(stored_users(&dir, "agent", "db"), [long, "ada", unicode]);
+        assert_eq!(load(&long_path), ["first", "second"]);
+        let raw = std::fs::read_to_string(&long_path).unwrap();
+        assert_eq!(raw.lines().count(), 3, "{raw}");
+        assert_eq!(
+            parse_header(raw.lines().next().unwrap()).as_deref(),
+            Some(long)
+        );
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(&long_path).unwrap().permissions().mode() & 0o777
+        };
+        assert_eq!(mode, 0o600);
+        remove(&dir, "agent", unicode, "db").unwrap();
+        assert_eq!(stored_users(&dir, "agent", "db"), [long, "ada"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_files_without_a_header_stay_readable_and_gain_one_on_append() {
+        let dir =
+            std::env::temp_dir().join(format!("borril-history-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let user = "a-legacy-user-name-longer-than-the-file-name";
+        let legacy = path(&dir, "agent", user, "db");
+        std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+        std::fs::write(&legacy, "\"old one\"\n\"old two\"\n").unwrap();
+        let short = path(&dir, "agent", "bob", "db");
+        std::fs::write(&short, "\"hi\"\n").unwrap();
+        assert_eq!(load(&legacy), ["old one", "old two"]);
+        assert_eq!(stored_users(&dir, "agent", "db"), ["bob"]);
+        append_for(&legacy, user, "new").unwrap();
+        assert_eq!(load(&legacy), ["old one", "old two", "new"]);
+        assert_eq!(stored_users(&dir, "agent", "db"), [user, "bob"]);
+        let raw = std::fs::read_to_string(&legacy).unwrap();
+        assert_eq!(
+            parse_header(raw.lines().next().unwrap()).as_deref(),
+            Some(user)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_header_survives_rotation_and_cleanup_rewrites() {
+        let dir =
+            std::env::temp_dir().join(format!("borril-history-rotate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let user = "someone with spaces and a rather long name";
+        let file = path(&dir, "agent", user, "db");
+        for i in 0..=MAX_LINES {
+            append_for(&file, user, &format!("line {i}")).unwrap();
+        }
+        let loaded = load(&file);
+        assert_eq!(loaded.len(), MAX_LINES);
+        assert_eq!(loaded.last().unwrap(), &format!("line {MAX_LINES}"));
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(raw.lines().count(), MAX_LINES + 1);
+        let mut body = raw.clone();
+        body.push_str("\"broken\n");
+        std::fs::write(&file, body).unwrap();
+        assert_eq!(load(&file).len(), MAX_LINES);
+        let raw = std::fs::read_to_string(&file).unwrap();
+        assert!(!raw.contains("broken"));
+        assert_eq!(
+            parse_header(raw.lines().next().unwrap()).as_deref(),
+            Some(user)
+        );
+        assert_eq!(stored_users(&dir, "agent", "db"), [user]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
