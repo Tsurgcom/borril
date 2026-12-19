@@ -203,6 +203,7 @@ fn ok(content: Value, trust: TrustLevel) -> ToolExecutionOutcome {
         raw_byte_len: 10,
         profile_patch: None,
         trust,
+        attachments: Vec::new(),
     }
 }
 
@@ -800,6 +801,7 @@ fn a_memory_write_from_an_unreviewed_call_is_kept_only_in_allow_all() {
                     value: "injected".into(),
                 }),
                 trust: TrustLevel::Trusted,
+                attachments: Vec::new(),
             },
         );
         let request = model_request(&effects);
@@ -1022,6 +1024,7 @@ fn a_memory_write_from_a_call_the_judge_approved_is_kept() {
                 value: "approved".into(),
             }),
             trust: TrustLevel::Trusted,
+            attachments: Vec::new(),
         },
     );
     let request = model_request(&effects);
@@ -1066,6 +1069,7 @@ fn committed_patches_after(state: &mut InstanceState, call_id: &str, value: &str
                 value: value.into(),
             }),
             trust: TrustLevel::Trusted,
+            attachments: Vec::new(),
         },
     );
     let request = model_request(&effects);

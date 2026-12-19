@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Optional, Sequence, Union
 
 from .dialogs import Dialog, interaction_dialog
+
+if TYPE_CHECKING:
+    from .types import ContentPart
 
 
 @dataclass(frozen=True)
@@ -158,7 +161,9 @@ class ToolCall:
 class ToolResult:
     """A tool call's result, as a tool returns it or as a stream reports it.
 
-    A tool may return a `ToolResult` to attach display details to its content.
+    A tool may return a `ToolResult` to attach multimodal `attachments`
+    (images, documents or audio), display `details`, or a `profile_patch` to
+    its content.
 
     Attributes:
         content: The result the model reads. On a stream it is the settled
@@ -184,6 +189,8 @@ class ToolResult:
             list of them, or any other JSON. See `TOOL_DETAIL_TYPES`. Details
             over 64 KiB are kept as an artifact and replaced by
             `{"type": "truncated", "original_bytes": n, "artifact_id": id}`.
+        attachments: Multimodal `ContentPart` items (images, documents or
+            audio) sent to the model alongside `content`.
     """
 
     content: Any = None
@@ -196,6 +203,7 @@ class ToolResult:
     instance_id: str = ""
     event_seq: int = 0
     details: Any = None
+    attachments: Sequence["ContentPart"] = ()
 
     @property
     def output(self) -> Any:
@@ -216,6 +224,11 @@ class ToolResult:
             out["profile_patch"] = self.profile_patch
         if self.details is not None:
             out["details"] = self.details
+        if self.attachments:
+            out["attachments"] = [
+                part.to_wire() if hasattr(part, "to_wire") else part
+                for part in self.attachments
+            ]
         return out
 
 

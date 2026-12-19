@@ -793,16 +793,17 @@ class ReasoningEffort(str, Enum):
 
 @dataclass(frozen=True)
 class ContentPart:
-    """One text, image or document part of a user message.
+    """One text, image, document or audio part of a user message or tool result.
 
     Usually built with the factory classmethods rather than directly.
 
     Attributes:
-        type: Part kind: `"text"`, `"image"` or `"document"`.
+        type: Part kind: `"text"`, `"image"`, `"document"` or `"audio"`.
         text: The text for a `"text"` part.
-        media_type: MIME type for an image or document, such as `"image/png"`
-            or `"application/pdf"`.
-        data_or_url: For an image or document, a URL or base64-encoded data.
+        media_type: MIME type for an image, document or audio part, such as
+            `"image/png"`, `"application/pdf"` or `"audio/wav"`.
+        data_or_url: For an image, document or audio part, a URL or
+            base64-encoded data.
         filename: Optional file name for a document part, kept on the wire.
     """
 
@@ -814,7 +815,7 @@ class ContentPart:
 
     @classmethod
     def from_text(cls, text: str) -> "ContentPart":
-        """Returns a text part for a message.
+        """Returns a text part for a message or tool result.
 
         Args:
             text: The text to include.
@@ -857,6 +858,20 @@ class ContentPart:
         return cls(type="image", media_type=mt, data_or_url=b64)
 
     @classmethod
+    def image_bytes(cls, data: bytes, media_type: str = "image/png") -> "ContentPart":
+        """Returns an image part that embeds in-memory bytes as base64 data.
+
+        Args:
+            data: Raw encoded image bytes (such as PNG, JPEG, GIF or WebP).
+            media_type: MIME type of the image. Defaults to `"image/png"`.
+
+        Returns:
+            An image `ContentPart` holding the base64-encoded bytes.
+        """
+        b64 = base64.b64encode(data).decode("ascii")
+        return cls(type="image", media_type=media_type, data_or_url=b64)
+
+    @classmethod
     def pdf_file(cls, path: str | Path) -> "ContentPart":
         """Returns a PDF document part that embeds a local file as base64 data.
 
@@ -867,14 +882,94 @@ class ContentPart:
         Returns:
             A document `ContentPart` with media type `"application/pdf"`.
         """
+        return cls.document_file(path, media_type="application/pdf")
+
+    @classmethod
+    def document_file(
+        cls,
+        path: str | Path,
+        media_type: Optional[str] = None,
+        filename: Optional[str] = None,
+    ) -> "ContentPart":
+        """Returns a document part that embeds a local file as base64 data.
+
+        Args:
+            path: Path to the document file to read.
+            media_type: MIME type of the document. When `None`, guessed from
+                the file extension, falling back to `"application/pdf"`.
+            filename: Optional file name to send on the wire. Defaults to the
+                file's basename.
+
+        Returns:
+            A document `ContentPart` holding the file's base64 bytes.
+        """
         p = Path(path)
+        mt = media_type or mimetypes.guess_type(str(p))[0] or "application/pdf"
         b64 = base64.b64encode(p.read_bytes()).decode("ascii")
         return cls(
             type="document",
-            media_type="application/pdf",
+            media_type=mt,
             data_or_url=b64,
-            filename=p.name,
+            filename=filename if filename is not None else p.name,
         )
+
+    @classmethod
+    def document_bytes(
+        cls,
+        data: bytes,
+        media_type: str = "application/pdf",
+        filename: Optional[str] = None,
+    ) -> "ContentPart":
+        """Returns a document part that embeds in-memory bytes as base64 data.
+
+        Args:
+            data: Raw document bytes.
+            media_type: MIME type of the document. Defaults to `"application/pdf"`.
+            filename: Optional file name to send on the wire.
+
+        Returns:
+            A document `ContentPart` holding the base64-encoded bytes.
+        """
+        b64 = base64.b64encode(data).decode("ascii")
+        return cls(
+            type="document",
+            media_type=media_type,
+            data_or_url=b64,
+            filename=filename,
+        )
+
+    @classmethod
+    def audio_file(
+        cls, path: str | Path, media_type: Optional[str] = None
+    ) -> "ContentPart":
+        """Returns an audio part that embeds a local file as base64 data.
+
+        Args:
+            path: Path to the audio file to read.
+            media_type: MIME type of the audio clip. When `None`, guessed from
+                the file extension, falling back to `"audio/wav"`.
+
+        Returns:
+            An audio `ContentPart` holding the file's base64 bytes.
+        """
+        p = Path(path)
+        mt = media_type or mimetypes.guess_type(str(p))[0] or "audio/wav"
+        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        return cls(type="audio", media_type=mt, data_or_url=b64)
+
+    @classmethod
+    def audio_bytes(cls, data: bytes, media_type: str = "audio/wav") -> "ContentPart":
+        """Returns an audio part that embeds in-memory bytes as base64 data.
+
+        Args:
+            data: Raw audio bytes (such as WAV, MP3, OGG, FLAC, MP4 or WebM).
+            media_type: MIME type of the audio clip. Defaults to `"audio/wav"`.
+
+        Returns:
+            An audio `ContentPart` holding the base64-encoded bytes.
+        """
+        b64 = base64.b64encode(data).decode("ascii")
+        return cls(type="audio", media_type=media_type, data_or_url=b64)
 
     def to_wire(self) -> dict[str, Any]:
         """Returns this part as the wire dictionary sent to the daemon.
@@ -889,6 +984,12 @@ class ContentPart:
             return {
                 "type": "image",
                 "media_type": self.media_type or "image/png",
+                "data_or_url": self.data_or_url or "",
+            }
+        if self.type == "audio":
+            return {
+                "type": "audio",
+                "media_type": self.media_type or "audio/wav",
                 "data_or_url": self.data_or_url or "",
             }
         out: dict[str, Any] = {

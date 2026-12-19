@@ -16,19 +16,33 @@ const MAX_MATCH_LINE_CHARS: usize = 500;
 const MAX_CONTEXT: usize = 10;
 const MAX_GREP_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-pub(crate) fn walker(base: &Path) -> WalkBuilder {
+pub(crate) fn walker(base: &Path, include_ignored: bool) -> WalkBuilder {
     let mut builder = WalkBuilder::new(base);
     builder
         .hidden(false)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .ignore(true)
+        .git_ignore(!include_ignored)
+        .git_global(!include_ignored)
+        .git_exclude(!include_ignored)
+        .ignore(!include_ignored)
         .parents(true)
         .require_git(false)
         .follow_links(false)
         .filter_entry(|entry| entry.file_name() != ".git");
     builder
+}
+
+fn static_glob_prefix(pattern: &str) -> Option<PathBuf> {
+    let mut prefix = PathBuf::new();
+    for segment in pattern.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." || segment.contains(['*', '?', '[', ']', '{', '}']) {
+            break;
+        }
+        prefix.push(segment);
+    }
+    (!prefix.as_os_str().is_empty()).then_some(prefix)
 }
 
 fn matcher(pattern: &str) -> Result<GlobMatcher, ToolError> {
@@ -59,6 +73,7 @@ pub(crate) fn glob(
     project: &Project,
     pattern: &str,
     raw: Option<&str>,
+    include_ignored: bool,
     protected: &dyn Fn(&Path) -> bool,
 ) -> Result<Value, ToolError> {
     let resolved = project.resolve(raw.unwrap_or("."))?;
@@ -72,7 +87,7 @@ pub(crate) fn glob(
     let glob = matcher(pattern)?;
     let mut found: Vec<(SystemTime, PathBuf)> = Vec::new();
     let mut truncated = false;
-    for entry in walker(base).build() {
+    for entry in walker(base, include_ignored).build() {
         let Ok(entry) = entry else { continue };
         if !entry
             .file_type()
@@ -97,6 +112,29 @@ pub(crate) fn glob(
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let files: Vec<String> = found.iter().map(|(_, p)| project.show(p)).collect();
     let mut result = json!({ "files": files, "truncated": truncated });
+    if found.is_empty() && !include_ignored {
+        let probe_root = static_glob_prefix(pattern)
+            .map(|prefix| base.join(prefix))
+            .filter(|candidate| candidate.exists())
+            .or_else(|| {
+                raw.filter(|p| !p.is_empty() && *p != ".")
+                    .map(|_| base.clone())
+            });
+        if let Some(probe) = probe_root {
+            let has_ignored = walker(&probe, true)
+                .build()
+                .filter_map(Result::ok)
+                .any(|e| {
+                    e.file_type().is_some_and(|t| t.is_file() || t.is_symlink())
+                        && glob.is_match(relative(base, e.path()))
+                });
+            if has_ignored {
+                result["ignored_hint"] = json!(
+                    "Matched files are excluded by .gitignore/.ignore; pass include_ignored: true to include them."
+                );
+            }
+        }
+    }
     let marked: Vec<String> = found
         .iter()
         .filter(|(_, p)| protected(p))
@@ -128,6 +166,7 @@ pub(crate) struct GrepQuery<'a> {
     pub(crate) glob: Option<&'a str>,
     pub(crate) mode: OutputMode,
     pub(crate) case_insensitive: bool,
+    pub(crate) include_ignored: bool,
     pub(crate) context: usize,
     pub(crate) max_results: Option<usize>,
     pub(crate) access: &'a (dyn Fn(&Path) -> Access + Sync),
@@ -150,7 +189,7 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
     let files: Vec<PathBuf> = if base.is_file() {
         vec![base.clone()]
     } else {
-        let mut files: Vec<PathBuf> = walker(&base)
+        let mut files: Vec<PathBuf> = walker(&base, query.include_ignored)
             .build()
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
@@ -165,6 +204,7 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
         files.sort();
         files
     };
+    let searched_files = files.len();
     let mut results: Vec<String> = Vec::new();
     let mut truncated = false;
     let mut matched_files = 0usize;
@@ -263,6 +303,36 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
     });
     if skipped > 0 {
         out["skipped_protected_files"] = json!(skipped);
+    }
+    if results.is_empty() && searched_files == 0 && !query.include_ignored && base.is_dir() {
+        let probe_root = query
+            .glob
+            .and_then(static_glob_prefix)
+            .map(|prefix| base.join(prefix))
+            .filter(|candidate| candidate.exists())
+            .or_else(|| {
+                query
+                    .path
+                    .filter(|p| !p.is_empty() && *p != ".")
+                    .map(|_| base.clone())
+            });
+        if let Some(probe) = probe_root {
+            let has_ignored = walker(&probe, true)
+                .build()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+                .any(|e| {
+                    filter.as_ref().is_none_or(|g| {
+                        g.is_match(relative(&base, e.path()))
+                            || e.path().file_name().is_some_and(|n| g.is_match(n))
+                    })
+                });
+            if has_ignored {
+                out["ignored_hint"] = json!(
+                    "Target directory is excluded by .gitignore/.ignore; pass include_ignored: true to search ignored files."
+                );
+            }
+        }
     }
     Ok(out)
 }

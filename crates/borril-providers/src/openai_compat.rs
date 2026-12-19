@@ -1,12 +1,12 @@
 use crate::catalog::{ModelCatalog, ModelInfo, ProviderInfo};
 use crate::http_common::{
-    HttpTransportConfig, MAX_IMAGE_BYTES, OpenAiUsageFields, PreparedImage, RedactedBodyKeys,
-    RedactedHeaders, RedactedOptionalSecret, SseDialectHandler, StreamControl,
-    build_auth_header_value, build_http_client_or_default, build_sse_headers,
+    HttpTransportConfig, MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, OpenAiUsageFields, PreparedAudio,
+    PreparedImage, RedactedBodyKeys, RedactedHeaders, RedactedOptionalSecret, SseDialectHandler,
+    StreamControl, build_auth_header_value, build_http_client_or_default, build_sse_headers,
     classify_stream_error, drive_sse_stream, endpoint_url, format_value_text, parse_tool_arguments,
-    prepare_image_block, prepare_strict_json_schema, prompt_cache_key_for_retention,
-    render_compaction_summary, render_fragment_text, render_layer1_system, render_layer2_epoch,
-    send_post_json_checked,
+    prepare_audio_block, prepare_image_block, prepare_strict_json_schema,
+    prompt_cache_key_for_retention, render_compaction_summary, render_fragment_text,
+    render_layer1_system, render_layer2_epoch, send_post_json_checked,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use borril_kernel::{
-    FragmentRole, ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole,
+    ContentPart, FragmentRole, ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole,
     ReasoningBlock, ReasoningEffort, StopReason, TokenUsage,
 };
 use reqwest::header::AUTHORIZATION;
@@ -416,15 +416,21 @@ pub fn build_openai_compat_request_body_with_model(
     let require_reasoning_on_tool_turns =
         config.replay_reasoning_content && model_info.capabilities.reasoning;
 
+    let mut deferred_tool_parts: Vec<Value> = Vec::new();
     for msg in &req.layer3_messages {
+        if msg.role != ProjectedRole::Tool && !deferred_tool_parts.is_empty() {
+            flush_compat_user_parts(&mut deferred_tool_parts, &mut messages);
+        }
         convert_openai_messages(
             msg,
             reasoning_field,
             config.replay_reasoning_details,
             require_reasoning_on_tool_turns,
+            &mut deferred_tool_parts,
             &mut messages,
         );
     }
+    flush_compat_user_parts(&mut deferred_tool_parts, &mut messages);
 
     let mut body = Map::new();
     body.insert("model".into(), json!(session_cfg.model));
@@ -534,11 +540,75 @@ fn flush_compat_user_parts(parts: &mut Vec<Value>, out: &mut Vec<Value>) {
     }));
 }
 
+fn push_compat_attachment(part: &ContentPart, parts: &mut Vec<Value>) {
+    match part {
+        ContentPart::Text { text } => {
+            if !text.is_empty() {
+                parts.push(json!({ "type": "text", "text": text }));
+            }
+        }
+        ContentPart::Image {
+            media_type,
+            data_or_url,
+        } => match prepare_image_block(media_type, data_or_url, MAX_IMAGE_BYTES) {
+            PreparedImage::Ready {
+                is_url: true,
+                data_or_url,
+                ..
+            } => {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": data_or_url },
+                }));
+            }
+            PreparedImage::Ready {
+                is_url: false,
+                media_type,
+                data_or_url,
+            } => {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:{media_type};base64,{data_or_url}") },
+                }));
+            }
+            PreparedImage::OmittedPlaceholder(placeholder) => {
+                parts.push(json!({ "type": "text", "text": placeholder }));
+            }
+        },
+        ContentPart::Document {
+            media_type,
+            data_or_url,
+            filename,
+        } => {
+            let label = filename.as_deref().unwrap_or(media_type.as_str());
+            parts.push(json!({
+                "type": "text",
+                "text": format!("[attached document: {label} ({} bytes)]", data_or_url.len()),
+            }));
+        }
+        ContentPart::Audio {
+            media_type,
+            data_or_url,
+        } => match prepare_audio_block(media_type, data_or_url, MAX_AUDIO_BYTES) {
+            PreparedAudio::Ready { format, data } => {
+                parts.push(json!({
+                    "type": "input_audio",
+                    "input_audio": { "data": data, "format": format },
+                }));
+            }
+            PreparedAudio::OmittedPlaceholder(placeholder) => {
+                parts.push(json!({ "type": "text", "text": placeholder }));
+            }
+        },
+    }
+}
+
 fn convert_openai_messages(
     msg: &ProjectedMessage,
     reasoning_field: Option<&str>,
     replay_reasoning_details: bool,
     require_reasoning_on_tool_turns: bool,
+    deferred_tool_parts: &mut Vec<Value>,
     out: &mut Vec<Value>,
 ) {
     match msg.role {
@@ -599,6 +669,20 @@ fn convert_openai_messages(
                             "text": format!("[attached document: {label} ({} bytes)]", data_or_url.len()),
                         }));
                     }
+                    ProjectedBlock::Audio {
+                        media_type,
+                        data_or_url,
+                    } => match prepare_audio_block(media_type, data_or_url, MAX_AUDIO_BYTES) {
+                        PreparedAudio::Ready { format, data } => {
+                            parts.push(json!({
+                                "type": "input_audio",
+                                "input_audio": { "data": data, "format": format },
+                            }));
+                        }
+                        PreparedAudio::OmittedPlaceholder(placeholder) => {
+                            parts.push(json!({ "type": "text", "text": placeholder }));
+                        }
+                    },
                     ProjectedBlock::Fragment(frag) => {
                         let text = render_fragment_text(frag);
                         if !text.is_empty() {
@@ -610,7 +694,10 @@ fn convert_openai_messages(
                         }
                     }
                     ProjectedBlock::ToolResult {
-                        call_id, content, ..
+                        call_id,
+                        content,
+                        attachments,
+                        ..
                     } => {
                         flush_compat_user_parts(&mut parts, out);
                         out.push(json!({
@@ -618,6 +705,9 @@ fn convert_openai_messages(
                             "tool_call_id": call_id,
                             "content": format_value_text(content),
                         }));
+                        for part in attachments {
+                            push_compat_attachment(part, &mut parts);
+                        }
                     }
                     ProjectedBlock::Thinking(_) | ProjectedBlock::ToolUse { .. } => {}
                 }
@@ -650,13 +740,19 @@ fn convert_openai_messages(
             for block in &msg.blocks {
                 match block {
                     ProjectedBlock::ToolResult {
-                        call_id, content, ..
+                        call_id,
+                        content,
+                        attachments,
+                        ..
                     } => {
                         out.push(json!({
                             "role": "tool",
                             "tool_call_id": call_id,
                             "content": format_value_text(content),
                         }));
+                        for part in attachments {
+                            push_compat_attachment(part, deferred_tool_parts);
+                        }
                     }
                     ProjectedBlock::Fragment(frag) => {
                         let text = render_fragment_text(frag);
@@ -725,6 +821,7 @@ fn convert_openai_messages(
                     }
                     ProjectedBlock::Image { .. }
                     | ProjectedBlock::Document { .. }
+                    | ProjectedBlock::Audio { .. }
                     | ProjectedBlock::ToolResult { .. } => {}
                 }
             }

@@ -5203,6 +5203,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                                     profile_patch,
                                     trust,
                                     details,
+                                    attachments,
                                     ..
                                 } => {
                                     let (clean, len) = spec_hygiene
@@ -5231,6 +5232,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                                         raw_byte_len: len,
                                         profile_patch,
                                         trust,
+                                        attachments,
                                     }
                                 }
                                 ToolExecutionOutcome::Error { message } => {

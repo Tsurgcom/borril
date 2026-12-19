@@ -512,6 +512,7 @@ impl ToolHandler for BlockingTool {
             raw_byte_len: 4,
             profile_patch: None,
             trust: TrustLevel::Trusted,
+            attachments: Vec::new(),
         }
     }
 }
@@ -532,6 +533,7 @@ impl ToolHandler for UntrustedFetch {
             raw_byte_len: 44,
             profile_patch: None,
             trust: TrustLevel::Trusted,
+            attachments: Vec::new(),
         }
     }
 }

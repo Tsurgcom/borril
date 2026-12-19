@@ -1,7 +1,8 @@
 use crate::wire::{RpcError, WireFrame};
 use async_trait::async_trait;
 use borril_kernel::{
-    GateVerdict, OnSteerPolicy, PendingInteraction, ProfilePatch, ToolExecutionOutcome, TrustLevel,
+    ContentPart, GateVerdict, OnSteerPolicy, PendingInteraction, ProfilePatch,
+    ToolExecutionOutcome, TrustLevel,
 };
 use borril_providers::ProviderRequestOverrides;
 use borril_runtime::{
@@ -955,6 +956,8 @@ enum HostToolReply {
         profile_patch: Option<ProfilePatch>,
         #[serde(default)]
         details: Option<Value>,
+        #[serde(default)]
+        attachments: Vec<ContentPart>,
     },
     Error {
         message: String,
@@ -1172,6 +1175,7 @@ fn parse_tool_reply_opt(val: Value) -> Result<ToolExecutionOutcome, serde_json::
             content,
             profile_patch,
             details,
+            attachments,
         } => {
             let raw_byte_len = serde_json::to_string(&content)
                 .map(|s| s.len())
@@ -1182,6 +1186,7 @@ fn parse_tool_reply_opt(val: Value) -> Result<ToolExecutionOutcome, serde_json::
                 raw_byte_len,
                 profile_patch,
                 trust: TrustLevel::Trusted,
+                attachments,
             })
         }
         HostToolReply::Error { message, .. } => Ok(ToolExecutionOutcome::Error { message }),
@@ -1206,6 +1211,7 @@ fn outcome_to_wire(outcome: &ToolExecutionOutcome) -> Value {
             content,
             raw_byte_len,
             profile_patch,
+            attachments,
             ..
         } => {
             let mut obj = serde_json::Map::new();
@@ -1216,6 +1222,12 @@ fn outcome_to_wire(outcome: &ToolExecutionOutcome) -> Value {
                 obj.insert(
                     "profile_patch".into(),
                     serde_json::to_value(patch).unwrap_or(Value::Null),
+                );
+            }
+            if !attachments.is_empty() {
+                obj.insert(
+                    "attachments".into(),
+                    serde_json::to_value(attachments).unwrap_or(Value::Null),
                 );
             }
             Value::Object(obj)
@@ -1873,5 +1885,35 @@ mod tests {
             .collect();
         assert_eq!(generations, vec![3]);
         assert!(!hub.template_tool_owners.read().await["t"][&3].contains_key("y"));
+    }
+
+    #[test]
+    fn host_tool_reply_preserves_multimodal_attachments() {
+        let reply = json!({
+            "kind": "ok",
+            "content": {"status": "rendered"},
+            "attachments": [
+                {"type": "image", "media_type": "image/png", "data_or_url": "iVBORw0KGgo="},
+                {"type": "document", "media_type": "application/pdf", "data_or_url": "JVBERi0x", "filename": "report.pdf"},
+                {"type": "audio", "media_type": "audio/wav", "data_or_url": "UklGRg=="}
+            ]
+        });
+        let outcome = parse_tool_reply_opt(reply).unwrap();
+        match &outcome {
+            ToolExecutionOutcome::Ok {
+                content,
+                attachments,
+                ..
+            } => {
+                assert_eq!(content["status"], "rendered");
+                assert_eq!(attachments.len(), 3);
+                assert!(matches!(attachments[0], ContentPart::Image { .. }));
+                assert!(matches!(attachments[1], ContentPart::Document { .. }));
+                assert!(matches!(attachments[2], ContentPart::Audio { .. }));
+            }
+            other => panic!("expected Ok outcome, got {other:?}"),
+        }
+        let wire = outcome_to_wire(&outcome);
+        assert_eq!(wire["attachments"].as_array().unwrap().len(), 3);
     }
 }

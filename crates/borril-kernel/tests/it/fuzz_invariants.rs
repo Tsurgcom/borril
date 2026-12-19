@@ -432,6 +432,7 @@ fn fuzz_step_preserves_kernel_invariants_across_random_event_sequences() {
                             } else {
                                 TrustLevel::Trusted
                             },
+                            attachments: Vec::new(),
                         },
                         2 => ToolExecutionOutcome::Error {
                             message: "tool err".into(),

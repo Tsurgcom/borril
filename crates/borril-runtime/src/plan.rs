@@ -84,6 +84,7 @@ impl ToolHandler for ProposePlanHandler {
                     profile_patch: None,
                     trust: TrustLevel::Trusted,
                     details: None,
+                    attachments: Vec::new(),
                 };
             }
             return error(

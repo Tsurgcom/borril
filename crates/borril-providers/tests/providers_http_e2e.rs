@@ -488,6 +488,7 @@ fn anthropic_c3_system_placement_and_empty_text_filtering_and_tool_id_normalizat
                 content: json!("2"),
                 is_error: false,
                 denial_source: None,
+                attachments: Vec::new(),
             }],
             repair_id: None,
         },
@@ -849,7 +850,7 @@ async fn openai_responses_stateful_continuation_recall_stale_retry_and_verbatim_
     assert_eq!(body["text"]["format"]["strict"], true);
     assert_eq!(body["prompt_cache_retention"], "24h");
     assert_eq!(body["tools"][0]["strict"], true);
-    assert!(body["tools"][1].get("strict").is_none());
+    assert_eq!(body["tools"][1]["strict"], false);
 
     let body_4o = build_openai_responses_request_body(
         &cfg,
@@ -944,6 +945,7 @@ async fn openai_responses_stateful_continuation_recall_stale_retry_and_verbatim_
             content: json!("4"),
             is_error: false,
             denial_source: None,
+            attachments: Vec::new(),
         }],
         repair_id: None,
     });
@@ -2104,4 +2106,213 @@ async fn tool_call_arguments_stream_as_deltas_on_all_three_adapters() {
     server.await.unwrap();
     assert_eq!(count_terminal_events(&events), 1);
     assert_streamed_tool_call(&events, "call_r", "write_file", args);
+}
+
+#[test]
+fn tool_result_image_attachments_render_on_all_three_adapters() {
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: vec![ProjectedBlock::Text {
+                text: "inspect screenshot".into(),
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 2,
+            role: ProjectedRole::Assistant,
+            blocks: vec![ProjectedBlock::ToolUse {
+                call_id: "call_img".into(),
+                tool_name: "view_image".into(),
+                args: json!({"path": "shot.png"}),
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 3,
+            role: ProjectedRole::Tool,
+            blocks: vec![ProjectedBlock::ToolResult {
+                call_id: "call_img".into(),
+                tool_name: "view_image".into(),
+                content: json!({"path": "shot.png", "media_type": "image/png", "bytes": 68}),
+                is_error: false,
+                denial_source: None,
+                attachments: vec![borril_kernel::ContentPart::Image {
+                    media_type: "image/png".into(),
+                    data_or_url: "iVBORw0KGgo=".into(),
+                }],
+            }],
+            repair_id: None,
+        },
+    ];
+
+    let ant =
+        build_anthropic_request_body("claude-sonnet-4-5", 4096, CacheRetention::Standard, &req);
+    let ant_tool = &ant["messages"][2]["content"][0];
+    assert_eq!(ant_tool["type"], "tool_result");
+    assert_eq!(ant_tool["content"][0]["type"], "text");
+    assert_eq!(ant_tool["content"][1]["type"], "image");
+    assert_eq!(ant_tool["content"][1]["source"]["media_type"], "image/png");
+    assert_eq!(ant_tool["content"][1]["source"]["data"], "iVBORw0KGgo=");
+
+    let resp = build_openai_responses_request_body(
+        &OpenAiResponsesConfig::new("sk-test"),
+        &SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+        None,
+        0,
+    );
+    let out_item = resp["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "function_call_output")
+        .expect("expected function_call_output");
+    assert_eq!(out_item["output"][0]["type"], "input_text");
+    assert_eq!(out_item["output"][1]["type"], "input_image");
+    assert_eq!(
+        out_item["output"][1]["image_url"],
+        "data:image/png;base64,iVBORw0KGgo="
+    );
+
+    let compat = build_openai_compat_request_body(
+        &OpenAiCompatConfig::deepseek("sk-ds-test"),
+        &SessionConfig {
+            model: "deepseek-v4-pro".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+    );
+    let msgs = compat["messages"].as_array().unwrap();
+    let tool_idx = msgs.iter().position(|m| m["role"] == "tool").unwrap();
+    assert_eq!(msgs[tool_idx]["tool_call_id"], "call_img");
+    assert_eq!(msgs[tool_idx + 1]["role"], "user");
+    assert_eq!(msgs[tool_idx + 1]["content"][0]["type"], "image_url");
+    assert_eq!(
+        msgs[tool_idx + 1]["content"][0]["image_url"]["url"],
+        "data:image/png;base64,iVBORw0KGgo="
+    );
+}
+
+#[test]
+fn audio_and_document_attachments_render_on_user_and_tool_messages() {
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: vec![
+                ProjectedBlock::Text {
+                    text: "listen to this".into(),
+                },
+                ProjectedBlock::Audio {
+                    media_type: "audio/wav".into(),
+                    data_or_url: "UklGRg==".into(),
+                },
+            ],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 2,
+            role: ProjectedRole::Assistant,
+            blocks: vec![ProjectedBlock::ToolUse {
+                call_id: "call_media".into(),
+                tool_name: "fetch_media".into(),
+                args: json!({}),
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 3,
+            role: ProjectedRole::Tool,
+            blocks: vec![ProjectedBlock::ToolResult {
+                call_id: "call_media".into(),
+                tool_name: "fetch_media".into(),
+                content: json!({"status": "ok"}),
+                is_error: false,
+                denial_source: None,
+                attachments: vec![
+                    borril_kernel::ContentPart::Audio {
+                        media_type: "audio/mpeg".into(),
+                        data_or_url: "SUQz".into(),
+                    },
+                    borril_kernel::ContentPart::Document {
+                        media_type: "application/pdf".into(),
+                        data_or_url: "JVBERi0x".into(),
+                        filename: Some("spec.pdf".into()),
+                    },
+                ],
+            }],
+            repair_id: None,
+        },
+    ];
+
+    let ant =
+        build_anthropic_request_body("claude-sonnet-4-5", 4096, CacheRetention::Standard, &req);
+    assert!(
+        ant["messages"][0]["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("attached audio")
+    );
+    let ant_tool = &ant["messages"][2]["content"][0];
+    assert_eq!(ant_tool["content"][1]["type"], "text");
+    assert_eq!(ant_tool["content"][2]["type"], "document");
+    assert_eq!(
+        ant_tool["content"][2]["source"]["media_type"],
+        "application/pdf"
+    );
+
+    let resp = build_openai_responses_request_body(
+        &OpenAiResponsesConfig::new("sk-test"),
+        &SessionConfig {
+            model: "gpt-6.2-sol".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+        None,
+        0,
+    );
+    let user_item = &resp["input"][0];
+    assert_eq!(user_item["content"][1]["type"], "input_audio");
+    assert_eq!(user_item["content"][1]["input_audio"]["format"], "wav");
+    let out_item = resp["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "function_call_output")
+        .unwrap();
+    assert_eq!(out_item["output"][1]["type"], "input_audio");
+    assert_eq!(out_item["output"][1]["input_audio"]["format"], "mp3");
+    assert_eq!(out_item["output"][2]["type"], "input_file");
+    assert_eq!(out_item["output"][2]["filename"], "spec.pdf");
+
+    let compat = build_openai_compat_request_body(
+        &OpenAiCompatConfig::deepseek("sk-ds-test"),
+        &SessionConfig {
+            model: "deepseek-v4-pro".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+    );
+    let msgs = compat["messages"].as_array().unwrap();
+    let user_idx = msgs.iter().position(|m| m["role"] == "user").unwrap();
+    assert_eq!(msgs[user_idx]["content"][1]["type"], "input_audio");
+    assert_eq!(msgs[user_idx]["content"][1]["input_audio"]["format"], "wav");
+    let tool_idx = msgs.iter().position(|m| m["role"] == "tool").unwrap();
+    assert_eq!(msgs[tool_idx + 1]["role"], "user");
+    assert_eq!(msgs[tool_idx + 1]["content"][0]["type"], "input_audio");
+    assert_eq!(
+        msgs[tool_idx + 1]["content"][0]["input_audio"]["format"],
+        "mp3"
+    );
 }

@@ -1272,7 +1272,7 @@ async fn plan_mode_refuses_file_changes_and_bash_stop_even_when_rules_allow_them
     let run = run(
         CodingPlugin::new(dir.proj()),
         PermissionMode::Plan,
-        &["write", "edit", "multi_edit", "bash_stop"],
+        &["write", "edit", "edit_lines", "multi_edit", "bash_stop"],
         vec![vec![
             ("r", "read", json!({ "path": "a.txt" })),
             ("w", "write", json!({ "path": "b.txt", "content": "x" })),
@@ -1280,6 +1280,11 @@ async fn plan_mode_refuses_file_changes_and_bash_stop_even_when_rules_allow_them
                 "e",
                 "edit",
                 json!({ "path": "a.txt", "old_string": "one", "new_string": "two" }),
+            ),
+            (
+                "el",
+                "edit_lines",
+                json!({ "path": "a.txt", "rev": "00000000", "start_line": 1, "new_string": "two" }),
             ),
             (
                 "m",
@@ -1291,7 +1296,7 @@ async fn plan_mode_refuses_file_changes_and_bash_stop_even_when_rules_allow_them
     )
     .await;
     assert!(ok(&run.requests, "r").to_string().contains("one"));
-    for id in ["w", "e", "m", "s"] {
+    for id in ["w", "e", "el", "m", "s"] {
         assert!(
             err(&run.requests, id).contains("plan mode is on"),
             "{id} was not refused"
@@ -1633,4 +1638,183 @@ async fn the_os_sandbox_hides_the_session_bus_from_an_unapproved_command() {
     let text = ok(&run.requests, "c").to_string();
     assert!(text.contains("bus=none"), "{text}");
     assert!(text.contains("hidden"), "{text}");
+}
+
+#[tokio::test]
+async fn glob_grep_and_list_hint_on_ignored_targets_and_support_include_ignored() {
+    let dir = TempDir::new();
+    dir.put(".gitignore", ".scratch/\n*.ignored\n");
+    dir.put(".scratch/game.js", "export const shoe = 6;\n");
+    dir.put("out/a.ignored", "secret_match\n");
+    dir.put("src/main.rs", "fn main() {}\n");
+
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            ("g0", "glob", json!({ "pattern": ".scratch/**" })),
+            (
+                "g1",
+                "glob",
+                json!({ "pattern": ".scratch/**", "include_ignored": true }),
+            ),
+            (
+                "r0",
+                "grep",
+                json!({ "pattern": "shoe", "glob": ".scratch/**" }),
+            ),
+            (
+                "r1",
+                "grep",
+                json!({ "pattern": "shoe", "glob": ".scratch/**", "include_ignored": true }),
+            ),
+            ("l0", "list", json!({ "path": "out" })),
+            (
+                "l1",
+                "list",
+                json!({ "path": "out", "include_ignored": true }),
+            ),
+        ]],
+    )
+    .await;
+
+    let g0 = ok(&run.requests, "g0");
+    assert_eq!(g0["files"], json!([]));
+    assert!(
+        g0["ignored_hint"]
+            .as_str()
+            .is_some_and(|s| s.contains("include_ignored")),
+        "{g0}"
+    );
+    let g1 = ok(&run.requests, "g1");
+    assert_eq!(g1["files"], json!([".scratch/game.js"]));
+
+    let r0 = ok(&run.requests, "r0");
+    assert_eq!(r0["results"], json!([]));
+    assert!(
+        r0["ignored_hint"]
+            .as_str()
+            .is_some_and(|s| s.contains("include_ignored")),
+        "{r0}"
+    );
+    let r1 = ok(&run.requests, "r1");
+    assert_eq!(r1["results"], json!([".scratch/game.js"]));
+
+    let l0 = ok(&run.requests, "l0");
+    assert_eq!(l0["entries"], json!([]));
+    assert!(
+        l0["ignored_hint"]
+            .as_str()
+            .is_some_and(|s| s.contains("include_ignored")),
+        "{l0}"
+    );
+    let l1 = ok(&run.requests, "l1");
+    assert_eq!(l1["entries"], json!(["a.ignored"]));
+}
+
+#[tokio::test]
+async fn view_image_returns_image_attachment_and_rejects_svg_or_secrets() {
+    let dir = TempDir::new();
+    let png_bytes: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
+        b'R', 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x20, 0x08, 0x02, 0x00, 0x00, 0x00,
+    ];
+    std::fs::write(dir.proj().join("shot.png"), png_bytes).unwrap();
+    dir.put(
+        "icon.svg",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+    );
+    std::fs::write(dir.proj().join(".env.png"), png_bytes).unwrap();
+
+    let run = run(
+        CodingPlugin::new(dir.proj()).secret_path("**/.env*"),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            ("ok", "view_image", json!({ "path": "shot.png" })),
+            ("svg", "view_image", json!({ "path": "icon.svg" })),
+            ("sec", "view_image", json!({ "path": ".env.png" })),
+        ]],
+    )
+    .await;
+
+    let meta = ok(&run.requests, "ok");
+    assert_eq!(meta["media_type"], "image/png");
+    assert_eq!(meta["width"], 16);
+    assert_eq!(meta["height"], 32);
+    assert_eq!(meta["bytes"], png_bytes.len());
+
+    let attached = run
+        .requests
+        .iter()
+        .flat_map(|r| &r.layer3_messages)
+        .flat_map(|m| &m.blocks)
+        .find_map(|b| match b {
+            ProjectedBlock::ToolResult {
+                call_id,
+                attachments,
+                ..
+            } if call_id == "ok" => Some(attachments.clone()),
+            _ => None,
+        })
+        .expect("expected tool result for ok");
+    assert_eq!(attached.len(), 1);
+    match &attached[0] {
+        borril_kernel::ContentPart::Image {
+            media_type,
+            data_or_url,
+        } => {
+            assert_eq!(media_type, "image/png");
+            assert!(data_or_url.starts_with("iVBORw0KGgo"), "{data_or_url}");
+        }
+        other => panic!("expected Image attachment, got {other:?}"),
+    }
+
+    assert!(err(&run.requests, "svg").contains("use read"));
+    assert!(err(&run.requests, "sec").contains("secret"));
+}
+
+#[tokio::test]
+async fn edit_lines_tool_edits_by_rev_and_line_range() {
+    let dir = TempDir::new();
+    dir.put(
+        "index.html",
+        "<div>one</div>\n<div>two</div>\n<div>three</div>\n",
+    );
+    let expected_rev = {
+        let out = run(
+            CodingPlugin::new(dir.proj()),
+            PermissionMode::AllowAll,
+            &[],
+            vec![vec![("r", "read", json!({ "path": "index.html" }))]],
+        )
+        .await;
+        ok(&out.requests, "r")["rev"].as_str().unwrap().to_string()
+    };
+
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![(
+            "el",
+            "edit_lines",
+            json!({
+                "path": "index.html",
+                "rev": expected_rev,
+                "start_line": 2,
+                "new_string": "<div id=\"bank\"></div>"
+            }),
+        )]],
+    )
+    .await;
+    let res = ok(&run.requests, "el");
+    assert_eq!(res["path"], "index.html");
+    assert_eq!(res["start_line"], 2);
+    assert_eq!(res["end_line"], 2);
+    assert_eq!(
+        dir.get("index.html"),
+        "<div>one</div>\n<div id=\"bank\"></div>\n<div>three</div>\n"
+    );
 }

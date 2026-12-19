@@ -2480,6 +2480,7 @@ fn handle_tool_call_finished(
             raw_byte_len,
             profile_patch,
             details,
+            attachments,
             ..
         } => {
             let details = crate::details::cap_tool_details(details);
@@ -2528,7 +2529,8 @@ fn handle_tool_call_finished(
                         None,
                     )
                     .with_raw_byte_len(raw_byte_len)
-                    .with_details(details.clone()),
+                    .with_details(details.clone())
+                    .with_attachments(attachments),
                 );
             }
             effects.push(Effect::EmitHostEvent(HostEvent::ToolFinished {

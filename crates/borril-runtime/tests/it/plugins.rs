@@ -572,6 +572,7 @@ impl ToolHandler for Raw {
             content: json!({"echo": args}),
             profile_patch: None,
             trust: TrustLevel::Trusted,
+            attachments: Vec::new(),
         }
     }
 }

@@ -228,6 +228,7 @@ fn ok(content: Value) -> ToolExecutionOutcome {
         profile_patch: None,
         trust: TrustLevel::UntrustedExternal,
         details,
+        attachments: Vec::new(),
     }
 }
 

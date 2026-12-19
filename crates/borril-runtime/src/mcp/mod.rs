@@ -9,7 +9,7 @@ use crate::{
     ToolError, ToolOutput,
 };
 use async_trait::async_trait;
-use borril_kernel::{ToolSpec, TrustLevel};
+use borril_kernel::{ContentPart, ToolSpec, TrustLevel};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
@@ -983,8 +983,109 @@ impl Tool for McpTool {
             object.remove("_meta");
             object.remove("resultType");
         }
-        Ok(ToolOutput::json(result))
+        let attachments = extract_mcp_attachments(&mut result);
+        let mut out = ToolOutput::json(result);
+        for part in attachments {
+            out = out.with_attachment(part);
+        }
+        Ok(out)
     }
+}
+
+fn extract_mcp_attachments(result: &mut Value) -> Vec<ContentPart> {
+    let mut attachments = Vec::new();
+    let Some(items) = result.get_mut("content").and_then(Value::as_array_mut) else {
+        return attachments;
+    };
+    for item in items.iter_mut() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        match obj.get("type").and_then(Value::as_str) {
+            Some("image") => {
+                if let (Some(data), Some(mime)) = (
+                    obj.get("data").and_then(Value::as_str),
+                    obj.get("mimeType").and_then(Value::as_str),
+                ) {
+                    let len = data.len();
+                    attachments.push(ContentPart::Image {
+                        media_type: mime.to_string(),
+                        data_or_url: data.to_string(),
+                    });
+                    *item = json!({
+                        "type": "image",
+                        "mimeType": mime,
+                        "attached": true,
+                        "base64_len": len,
+                    });
+                }
+            }
+            Some("audio") => {
+                if let (Some(data), Some(mime)) = (
+                    obj.get("data").and_then(Value::as_str),
+                    obj.get("mimeType").and_then(Value::as_str),
+                ) {
+                    let len = data.len();
+                    attachments.push(ContentPart::Audio {
+                        media_type: mime.to_string(),
+                        data_or_url: data.to_string(),
+                    });
+                    *item = json!({
+                        "type": "audio",
+                        "mimeType": mime,
+                        "attached": true,
+                        "base64_len": len,
+                    });
+                }
+            }
+            Some("resource") => {
+                if let Some(res) = obj.get("resource").and_then(Value::as_object)
+                    && let Some(blob) = res.get("blob").and_then(Value::as_str)
+                {
+                    let mime = res
+                        .get("mimeType")
+                        .and_then(Value::as_str)
+                        .unwrap_or("application/octet-stream");
+                    let uri = res.get("uri").and_then(Value::as_str);
+                    let len = blob.len();
+                    let part = if mime.starts_with("image/") {
+                        ContentPart::Image {
+                            media_type: mime.to_string(),
+                            data_or_url: blob.to_string(),
+                        }
+                    } else if mime.starts_with("audio/") {
+                        ContentPart::Audio {
+                            media_type: mime.to_string(),
+                            data_or_url: blob.to_string(),
+                        }
+                    } else {
+                        let filename = uri
+                            .and_then(|u| u.rsplit('/').next())
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        ContentPart::Document {
+                            media_type: mime.to_string(),
+                            data_or_url: blob.to_string(),
+                            filename,
+                        }
+                    };
+                    attachments.push(part);
+                    let mut stub = json!({
+                        "type": "resource",
+                        "mimeType": mime,
+                        "attached": true,
+                        "base64_len": len,
+                    });
+                    if let Some(u) = uri {
+                        stub["uri"] = json!(u);
+                    }
+                    *item = stub;
+                }
+            }
+            _ => {}
+        }
+    }
+    attachments
 }
 
 fn response_value(message: Value) -> Result<Value, McpError> {
@@ -1080,5 +1181,55 @@ mod tests {
             "b": {"type": "string", "x-mcp-header": "a"}
         }});
         assert!(param_headers(&twice).is_err());
+    }
+
+    #[test]
+    fn extract_mcp_attachments_pulls_image_audio_and_binary_resources() {
+        let mut payload = json!({
+            "content": [
+                {"type": "text", "text": "captured"},
+                {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="},
+                {"type": "audio", "mimeType": "audio/wav", "data": "UklGRg=="},
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///reports/q4.pdf",
+                        "mimeType": "application/pdf",
+                        "blob": "JVBERi0x"
+                    }
+                }
+            ]
+        });
+        let attachments = extract_mcp_attachments(&mut payload);
+        assert_eq!(attachments.len(), 3);
+        assert_eq!(
+            attachments[0],
+            ContentPart::Image {
+                media_type: "image/png".into(),
+                data_or_url: "iVBORw0KGgo=".into(),
+            }
+        );
+        assert_eq!(
+            attachments[1],
+            ContentPart::Audio {
+                media_type: "audio/wav".into(),
+                data_or_url: "UklGRg==".into(),
+            }
+        );
+        assert_eq!(
+            attachments[2],
+            ContentPart::Document {
+                media_type: "application/pdf".into(),
+                data_or_url: "JVBERi0x".into(),
+                filename: Some("q4.pdf".into()),
+            }
+        );
+        assert_eq!(payload["content"][0]["text"], "captured");
+        assert_eq!(payload["content"][1]["attached"], true);
+        assert!(payload["content"][1].get("data").is_none());
+        assert_eq!(payload["content"][2]["attached"], true);
+        assert!(payload["content"][2].get("data").is_none());
+        assert_eq!(payload["content"][3]["attached"], true);
+        assert_eq!(payload["content"][3]["uri"], "file:///reports/q4.pdf");
     }
 }

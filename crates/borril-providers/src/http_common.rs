@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+pub const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_IDLE_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
@@ -636,6 +637,64 @@ fn is_valid_base64(s: &str) -> bool {
         }
     }
     pad_count < bytes.len()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreparedAudio {
+    Ready { format: String, data: String },
+    OmittedPlaceholder(String),
+}
+
+fn audio_format_for_media_type(media_type: &str) -> Option<&'static str> {
+    match media_type.trim().to_ascii_lowercase().as_str() {
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/ogg" => Some("ogg"),
+        "audio/flac" => Some("flac"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some("mp4"),
+        "audio/webm" => Some("webm"),
+        _ => None,
+    }
+}
+
+pub fn prepare_audio_block(media_type: &str, data_or_url: &str, max_bytes: usize) -> PreparedAudio {
+    let Some(format) = audio_format_for_media_type(media_type) else {
+        return PreparedAudio::OmittedPlaceholder(format!(
+            "audio content omitted because media type '{media_type}' is not supported; supported formats are wav, mp3, ogg, flac, mp4, and webm"
+        ));
+    };
+    let trimmed = data_or_url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return PreparedAudio::OmittedPlaceholder(format!(
+            "[attached audio URL: {trimmed} ({media_type}) — inline base64 audio required]"
+        ));
+    }
+    let raw_b64 = strip_data_url_base64(trimmed);
+    let cleaned: Cow<'_, str> = if raw_b64.contains(['\r', '\n']) {
+        Cow::Owned(
+            raw_b64
+                .chars()
+                .filter(|&c| c != '\r' && c != '\n')
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(raw_b64)
+    };
+    if !is_valid_base64(&cleaned) {
+        return PreparedAudio::OmittedPlaceholder(
+            "audio content omitted because the base64 payload was empty or invalid".into(),
+        );
+    }
+    let decoded_estimate = cleaned.len().saturating_mul(3) / 4;
+    if decoded_estimate > max_bytes {
+        return PreparedAudio::OmittedPlaceholder(
+            "audio content omitted because it exceeded the supported size limit".into(),
+        );
+    }
+    PreparedAudio::Ready {
+        format: format.to_string(),
+        data: cleaned.into_owned(),
+    }
 }
 
 pub fn strip_data_url_base64(data: &str) -> &str {

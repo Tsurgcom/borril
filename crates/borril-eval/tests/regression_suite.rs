@@ -527,6 +527,7 @@ async fn run_case_05_pos_artifact_spill_and_read_artifact_tool() -> CaseReport {
                     raw_byte_len: 4100,
                     profile_patch: None,
                     trust: TrustLevel::Trusted,
+                    attachments: Vec::new(),
                 }
             },
         )),
@@ -2124,6 +2125,7 @@ async fn run_case_24_pos_hooks_provider_overrides_and_before_after_tool() -> Cas
                         raw_byte_len,
                         profile_patch,
                         trust,
+                        attachments: Vec::new(),
                     }
                 }
                 other => other,
@@ -2168,6 +2170,7 @@ async fn run_case_24_pos_hooks_provider_overrides_and_before_after_tool() -> Cas
                     raw_byte_len,
                     profile_patch: None,
                     trust: TrustLevel::Trusted,
+                    attachments: Vec::new(),
                 }
             },
         )),
@@ -3581,6 +3584,7 @@ fn meta_wire_validator_and_prefix_stability_catch_violations() {
                     content: json!({"ok": true}),
                     is_error: false,
                     denial_source: None,
+                    attachments: Vec::new(),
                 }],
                 repair_id: None,
             },
@@ -4110,6 +4114,7 @@ async fn run_case_35_pos_stage1_mechanical_compaction_zero_llm_and_verbatim_reco
                     profile_patch: None,
                     trust: TrustLevel::Trusted,
                     details: None,
+                    attachments: Vec::new(),
                 }
             },
         )),
@@ -4285,6 +4290,7 @@ async fn run_case_36_pos_stage2_structured_compaction_retains_bookmarks_and_fact
                     profile_patch: None,
                     trust: TrustLevel::Trusted,
                     details: None,
+                    attachments: Vec::new(),
                 }
             },
         )),
@@ -4440,6 +4446,7 @@ async fn run_case_37_pos_token_efficiency_dedup_and_prefix_stability() -> CaseRe
                     profile_patch: None,
                     trust: TrustLevel::Trusted,
                     details: None,
+                    attachments: Vec::new(),
                 }
             },
         )),

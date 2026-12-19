@@ -414,6 +414,7 @@ pub fn attachment_name(part: &ContentPart) -> String {
             media_type,
             ..
         } => filename.clone().unwrap_or_else(|| media_type.clone()),
+        ContentPart::Audio { media_type, .. } => media_type.clone(),
     }
 }
 
@@ -957,6 +958,7 @@ mod tests {
                     denial_source: None,
                     raw_byte_len: 0,
                     details: None,
+                    attachments: Vec::new(),
                 }),
                 Some(details),
             ),
@@ -1012,6 +1014,7 @@ mod tests {
             denial_source: None,
             raw_byte_len: 0,
             details: None,
+            attachments: Vec::new(),
         });
         let entries = vec![entry(1, calls(&["c1", "c2"]), None), entry(2, result, None)];
         assert!(

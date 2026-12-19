@@ -126,6 +126,48 @@ fn hides_bus(approved_by_person: bool) -> bool {
     !approved_by_person || super::sealed::HIDE_SESSION_BUS_FROM_APPROVED
 }
 
+const SANDBOX_TMP_DIRS: &[(&str, &str)] = &[
+    ("TMPDIR", "/tmp/borril-sandbox/tmp"),
+    ("XDG_CACHE_HOME", "/tmp/borril-sandbox/cache"),
+    ("XDG_CONFIG_HOME", "/tmp/borril-sandbox/config"),
+    ("XDG_STATE_HOME", "/tmp/borril-sandbox/state"),
+    ("XDG_RUNTIME_DIR", "/tmp/borril-sandbox/runtime"),
+];
+
+fn path_is_writable(path: &Path, root: &Path, writable: &[PathBuf], plan_mode: bool) -> bool {
+    if plan_mode {
+        return false;
+    }
+    std::iter::once(root)
+        .chain(writable.iter().map(PathBuf::as_path))
+        .any(|allowed| path.starts_with(allowed))
+}
+
+fn apply_sandbox_tmp_env(
+    env: Vec<(OsString, OsString)>,
+    root: &Path,
+    writable: &[PathBuf],
+    plan_mode: bool,
+    keep_runtime_dir: bool,
+) -> Vec<(OsString, OsString)> {
+    let mut out = env;
+    for &(var, fallback) in SANDBOX_TMP_DIRS {
+        let keep_existing = out.iter().find(|(k, _)| k == var).is_some_and(|(_, v)| {
+            if var == "XDG_RUNTIME_DIR" && keep_runtime_dir && !v.is_empty() {
+                return true;
+            }
+            let p = Path::new(v);
+            p.is_absolute() && path_is_writable(p, root, writable, plan_mode)
+        });
+        if keep_existing {
+            continue;
+        }
+        out.retain(|(k, _)| k != var);
+        out.push((OsString::from(var), OsString::from(fallback)));
+    }
+    out
+}
+
 fn child_env(
     env: Vec<(OsString, OsString)>,
     approved_by_person: bool,
@@ -395,6 +437,18 @@ impl Shell {
             "/proc",
             "--tmpfs",
             "/tmp",
+            "--dir",
+            "/tmp/borril-sandbox",
+            "--dir",
+            "/tmp/borril-sandbox/tmp",
+            "--dir",
+            "/tmp/borril-sandbox/cache",
+            "--dir",
+            "/tmp/borril-sandbox/config",
+            "--dir",
+            "/tmp/borril-sandbox/state",
+            "--dir",
+            "/tmp/borril-sandbox/runtime",
             "--die-with-parent",
             "--unshare-pid",
             "--unshare-ipc",
@@ -512,6 +566,10 @@ impl Shell {
         env: Vec<(OsString, OsString)>,
     ) -> tokio::process::Command {
         let sandboxed = sandbox.is_some();
+        let writable: Vec<PathBuf> = sandbox
+            .as_ref()
+            .map(|(s, _)| s.writable.clone())
+            .unwrap_or_default();
         let mut cmd = match sandbox {
             Some((sandbox, bwrap)) => {
                 let mut cmd = tokio::process::Command::new(bwrap);
@@ -526,16 +584,27 @@ impl Shell {
                 cmd
             }
         };
-        cmd.env_clear()
-            .envs(
-                child_env(env, call.approved_by_person)
-                    .into_iter()
-                    .filter(|(name, _)| {
-                        !(sandboxed
-                            && hides_bus(call.approved_by_person)
-                            && name == "DBUS_SESSION_BUS_ADDRESS")
-                    }),
+        let env_pairs: Vec<(OsString, OsString)> = child_env(env, call.approved_by_person)
+            .into_iter()
+            .filter(|(name, _)| {
+                !(sandboxed
+                    && hides_bus(call.approved_by_person)
+                    && name == "DBUS_SESSION_BUS_ADDRESS")
+            })
+            .collect();
+        let env_pairs = if sandboxed {
+            apply_sandbox_tmp_env(
+                env_pairs,
+                &self.root,
+                &writable,
+                call.plan_mode,
+                !hides_bus(call.approved_by_person),
             )
+        } else {
+            env_pairs
+        };
+        cmd.env_clear()
+            .envs(env_pairs)
             .current_dir(&self.root)
             .stdin(Stdio::null())
             .process_group(0)
@@ -1180,5 +1249,77 @@ mod tests {
         assert_eq!(total, input.len());
         let seen = String::from_utf8(pending.into_inner().unwrap()).unwrap();
         assert_eq!(seen, "first\nDB_PASSWORD=***\nlast\n");
+    }
+
+    #[test]
+    fn sandbox_provides_writable_tmp_and_xdg_dirs_unless_host_path_is_writable() {
+        let (shell, _) = shell_with_secret();
+        let custom_cache = shell.root.parent().unwrap().join("host-cache");
+        let sandbox = OsSandbox::new().writable_path(&custom_cache);
+        let args = shell.sandbox_args(
+            &sandbox,
+            "echo hi",
+            &SandboxCall {
+                plan_mode: false,
+                approved: false,
+                approved_by_person: false,
+            },
+        );
+        for &(_, dir) in super::SANDBOX_TMP_DIRS {
+            assert!(
+                args.windows(2)
+                    .any(|w| w[0] == "--dir" && w[1] == std::ffi::OsStr::new(dir)),
+                "missing --dir {dir} in {args:?}"
+            );
+        }
+
+        let env = vars(&[
+            ("HOME", "/home/nobody"),
+            ("XDG_CACHE_HOME", custom_cache.to_str().unwrap()),
+            ("XDG_CONFIG_HOME", "/home/nobody/.config"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ]);
+        let normal =
+            super::apply_sandbox_tmp_env(env.clone(), &shell.root, &sandbox.writable, false, false);
+        let lookup = |pairs: &[(OsString, OsString)], key: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.to_string_lossy().into_owned())
+        };
+        assert_eq!(
+            lookup(&normal, "XDG_CACHE_HOME").as_deref(),
+            Some(custom_cache.to_str().unwrap())
+        );
+        assert_eq!(
+            lookup(&normal, "XDG_CONFIG_HOME").as_deref(),
+            Some("/tmp/borril-sandbox/config")
+        );
+        assert_eq!(
+            lookup(&normal, "TMPDIR").as_deref(),
+            Some("/tmp/borril-sandbox/tmp")
+        );
+        assert_eq!(
+            lookup(&normal, "XDG_STATE_HOME").as_deref(),
+            Some("/tmp/borril-sandbox/state")
+        );
+        assert_eq!(
+            lookup(&normal, "XDG_RUNTIME_DIR").as_deref(),
+            Some("/tmp/borril-sandbox/runtime")
+        );
+
+        let approved_bus =
+            super::apply_sandbox_tmp_env(env.clone(), &shell.root, &sandbox.writable, false, true);
+        assert_eq!(
+            lookup(&approved_bus, "XDG_RUNTIME_DIR").as_deref(),
+            Some("/run/user/1000")
+        );
+
+        let plan = super::apply_sandbox_tmp_env(env, &shell.root, &sandbox.writable, true, false);
+        assert_eq!(
+            lookup(&plan, "XDG_CACHE_HOME").as_deref(),
+            Some("/tmp/borril-sandbox/cache")
+        );
+        let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
     }
 }

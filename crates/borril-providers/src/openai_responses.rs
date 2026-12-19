@@ -1,12 +1,13 @@
 use crate::catalog::{DEFAULT_OPENAI_BASE_URL, ModelCatalog, ModelInfo};
 use crate::http_common::{
-    HttpTransportConfig, MAX_IMAGE_BYTES, OpenAiUsageFields, PreparedImage, RedactedBodyKeys,
-    RedactedHeaders, RedactedSecret, SseDialectHandler, StreamControl, build_auth_header_value,
-    build_http_client_or_default, build_sse_headers, classify_http_error, classify_stream_error,
-    drive_sse_stream, endpoint_url, env_non_empty, format_value_text, parse_tool_arguments,
-    prepare_image_block, prepare_strict_json_schema, prompt_cache_key_for_retention,
-    render_compaction_summary, render_fragment_text, render_layer1_system, render_layer2_epoch,
-    required_env_non_empty, response_error_parts, send_post_json, send_post_json_checked,
+    HttpTransportConfig, MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, OpenAiUsageFields, PreparedAudio,
+    PreparedImage, RedactedBodyKeys, RedactedHeaders, RedactedSecret, SseDialectHandler,
+    StreamControl, build_auth_header_value, build_http_client_or_default, build_sse_headers,
+    classify_http_error, classify_stream_error, drive_sse_stream, endpoint_url, env_non_empty,
+    format_value_text, parse_tool_arguments, prepare_audio_block, prepare_image_block,
+    prepare_strict_json_schema, prompt_cache_key_for_retention, render_compaction_summary,
+    render_fragment_text, render_layer1_system, render_layer2_epoch, required_env_non_empty,
+    response_error_parts, send_post_json, send_post_json_checked,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -15,7 +16,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use borril_kernel::{
-    FragmentRole, ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole,
+    ContentPart, FragmentRole, ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole,
     ReasoningBlock, ReasoningEffort, StopReason, TokenUsage,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderMap, HeaderValue};
@@ -472,6 +473,7 @@ pub fn build_openai_responses_request_body_with_model(
                         "name": t.name,
                         "description": t.description,
                         "parameters": t.params_schema,
+                        "strict": false,
                     })
                 }
             })
@@ -558,6 +560,84 @@ fn flush_user_parts(parts: &mut Vec<Value>, out: &mut Vec<Value>) {
     }));
 }
 
+fn render_responses_tool_output(content: &Value, attachments: &[ContentPart]) -> Value {
+    let text = format_value_text(content);
+    if attachments.is_empty() {
+        return Value::String(text);
+    }
+    let mut parts = Vec::with_capacity(1 + attachments.len());
+    if !text.is_empty() {
+        parts.push(json!({ "type": "input_text", "text": text }));
+    }
+    for part in attachments {
+        match part {
+            ContentPart::Text { text } if !text.is_empty() => {
+                parts.push(json!({ "type": "input_text", "text": text }));
+            }
+            ContentPart::Image {
+                media_type,
+                data_or_url,
+            } => match prepare_image_block(media_type, data_or_url, MAX_IMAGE_BYTES) {
+                PreparedImage::Ready {
+                    is_url: true,
+                    data_or_url,
+                    ..
+                } => {
+                    parts.push(json!({ "type": "input_image", "image_url": data_or_url }));
+                }
+                PreparedImage::Ready {
+                    is_url: false,
+                    media_type,
+                    data_or_url,
+                } => {
+                    parts.push(json!({
+                        "type": "input_image",
+                        "image_url": format!("data:{media_type};base64,{data_or_url}"),
+                    }));
+                }
+                PreparedImage::OmittedPlaceholder(placeholder) => {
+                    parts.push(json!({ "type": "input_text", "text": placeholder }));
+                }
+            },
+            ContentPart::Document {
+                media_type,
+                data_or_url,
+                filename,
+            } => {
+                let file_data = if data_or_url.starts_with("data:") {
+                    data_or_url.clone()
+                } else {
+                    format!("data:{media_type};base64,{data_or_url}")
+                };
+                let mut obj = json!({
+                    "type": "input_file",
+                    "file_data": file_data,
+                });
+                if let Some(fname) = filename {
+                    obj["filename"] = json!(fname);
+                }
+                parts.push(obj);
+            }
+            ContentPart::Audio {
+                media_type,
+                data_or_url,
+            } => match prepare_audio_block(media_type, data_or_url, MAX_AUDIO_BYTES) {
+                PreparedAudio::Ready { format, data } => {
+                    parts.push(json!({
+                        "type": "input_audio",
+                        "input_audio": { "data": data, "format": format },
+                    }));
+                }
+                PreparedAudio::OmittedPlaceholder(placeholder) => {
+                    parts.push(json!({ "type": "input_text", "text": placeholder }));
+                }
+            },
+            ContentPart::Text { .. } => {}
+        }
+    }
+    Value::Array(parts)
+}
+
 fn convert_responses_items(
     msg: &ProjectedMessage,
     current_model: &str,
@@ -628,6 +708,20 @@ fn convert_responses_items(
                         }
                         parts.push(obj);
                     }
+                    ProjectedBlock::Audio {
+                        media_type,
+                        data_or_url,
+                    } => match prepare_audio_block(media_type, data_or_url, MAX_AUDIO_BYTES) {
+                        PreparedAudio::Ready { format, data } => {
+                            parts.push(json!({
+                                "type": "input_audio",
+                                "input_audio": { "data": data, "format": format },
+                            }));
+                        }
+                        PreparedAudio::OmittedPlaceholder(placeholder) => {
+                            parts.push(json!({ "type": "input_text", "text": placeholder }));
+                        }
+                    },
                     ProjectedBlock::Fragment(frag) => {
                         let text = render_fragment_text(frag);
                         if !text.is_empty() {
@@ -640,13 +734,16 @@ fn convert_responses_items(
                         }
                     }
                     ProjectedBlock::ToolResult {
-                        call_id, content, ..
+                        call_id,
+                        content,
+                        attachments,
+                        ..
                     } => {
                         flush_user_parts(&mut parts, out);
                         out.push(json!({
                             "type": "function_call_output",
                             "call_id": call_id,
-                            "output": format_value_text(content),
+                            "output": render_responses_tool_output(content, attachments),
                         }));
                     }
                     ProjectedBlock::Thinking(_) | ProjectedBlock::ToolUse { .. } => {}
@@ -682,12 +779,15 @@ fn convert_responses_items(
             for block in &msg.blocks {
                 match block {
                     ProjectedBlock::ToolResult {
-                        call_id, content, ..
+                        call_id,
+                        content,
+                        attachments,
+                        ..
                     } => {
                         out.push(json!({
                             "type": "function_call_output",
                             "call_id": call_id,
-                            "output": format_value_text(content),
+                            "output": render_responses_tool_output(content, attachments),
                         }));
                     }
                     ProjectedBlock::Fragment(frag) => {

@@ -548,6 +548,7 @@ pub(crate) fn estimate_entry_tokens(entry: &FrameEntry) -> u32 {
                     ContentPart::Text { text } => text.len(),
                     ContentPart::Image { data_or_url, .. } => data_or_url.len().clamp(512, 4096),
                     ContentPart::Document { data_or_url, .. } => data_or_url.len().clamp(512, 8192),
+                    ContentPart::Audio { data_or_url, .. } => data_or_url.len().clamp(512, 8192),
                 })
                 .sum();
             text_bytes + att_bytes
@@ -579,7 +580,17 @@ pub(crate) fn estimate_entry_tokens(entry: &FrameEntry) -> u32 {
             text_bytes + calls_bytes + rb_bytes
         }
         FrameEntryKind::ToolResult(res) => {
-            res.call_id.len() + res.tool_name.len() + json_byte_len(&res.content) + 8
+            let att_bytes: usize = res
+                .attachments
+                .iter()
+                .map(|part| match part {
+                    ContentPart::Text { text } => text.len(),
+                    ContentPart::Image { data_or_url, .. } => data_or_url.len().clamp(512, 4096),
+                    ContentPart::Document { data_or_url, .. } => data_or_url.len().clamp(512, 8192),
+                    ContentPart::Audio { data_or_url, .. } => data_or_url.len().clamp(512, 8192),
+                })
+                .sum();
+            res.call_id.len() + res.tool_name.len() + json_byte_len(&res.content) + att_bytes + 8
         }
         FrameEntryKind::HostTruthDiff { diff } => json_byte_len(diff),
         FrameEntryKind::ProfilePatchNotice { patch } => match patch {
@@ -742,7 +753,7 @@ const MIN_PRUNE_SAVINGS_TOKENS: u32 = 2_000;
 fn extract_call_target(tool_name: &str, args: &Value) -> Option<String> {
     let obj = args.as_object()?;
     let raw = match tool_name {
-        "read" | "write" | "edit" | "multi_edit" | "list" => {
+        "read" | "view_image" | "write" | "edit" | "edit_lines" | "multi_edit" | "list" => {
             let path = obj.get("path").and_then(Value::as_str)?;
             if tool_name == "read"
                 && let Some(offset) = obj.get("offset").and_then(Value::as_u64)
@@ -801,7 +812,11 @@ pub(crate) fn deduplicate_read_observation(
     checkpoint_seq: u64,
     res: &ToolCallResult,
 ) -> Option<Value> {
-    if res.is_error || res.tool_name == "load_skill" || is_already_stubbed(&res.content) {
+    if res.is_error
+        || !res.attachments.is_empty()
+        || res.tool_name == "load_skill"
+        || is_already_stubbed(&res.content)
+    {
         return None;
     }
     let raw_bytes = json_byte_len(&res.content);
@@ -906,7 +921,7 @@ pub fn select_mechanical_pruning(
             && let Some((tool, args)) = call_args.get(res.call_id.as_str())
         {
             match *tool {
-                "read" | "write" | "edit" | "multi_edit" => {
+                "read" | "view_image" | "write" | "edit" | "edit_lines" | "multi_edit" => {
                     if let Some(path) = args.get("path").and_then(Value::as_str) {
                         latest_file_touch
                             .entry(path.to_string())
@@ -942,7 +957,7 @@ pub fn select_mechanical_pruning(
             continue;
         }
         let raw_bytes = json_byte_len(&res.content);
-        if raw_bytes < PRUNE_MIN_BYTES {
+        if raw_bytes < PRUNE_MIN_BYTES && res.attachments.is_empty() {
             continue;
         }
         let est_tokens = estimate_entry_tokens(entry);
@@ -952,7 +967,7 @@ pub fn select_mechanical_pruning(
         }
         let args = call_args.get(res.call_id.as_str()).map(|(_, a)| *a);
         let superseded = match (res.tool_name.as_str(), args) {
-            ("read", Some(a)) => a
+            ("read" | "view_image", Some(a)) => a
                 .get("path")
                 .and_then(Value::as_str)
                 .and_then(|p| latest_file_touch.get(p))
@@ -1133,6 +1148,10 @@ pub enum ProjectedBlock {
         #[serde(default)]
         filename: Option<String>,
     },
+    Audio {
+        media_type: String,
+        data_or_url: String,
+    },
     Thinking(ReasoningBlock),
     ToolUse {
         call_id: String,
@@ -1146,6 +1165,8 @@ pub enum ProjectedBlock {
         is_error: bool,
         #[serde(default)]
         denial_source: Option<DenialSource>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ContentPart>,
     },
     Fragment(ContextFragment),
 }
@@ -1444,6 +1465,15 @@ pub fn project_request(
                                 filename: filename.clone(),
                             });
                         }
+                        ContentPart::Audio {
+                            media_type,
+                            data_or_url,
+                        } => {
+                            blocks.push(ProjectedBlock::Audio {
+                                media_type: media_type.clone(),
+                                data_or_url: data_or_url.clone(),
+                            });
+                        }
                     }
                 }
                 messages.push(ProjectedMessage {
@@ -1531,6 +1561,7 @@ pub fn project_request(
                                 ),
                                 is_error: true,
                                 denial_source: None,
+                                attachments: Vec::new(),
                             }],
                             repair_id: Some(repair_id),
                         });
@@ -1538,10 +1569,13 @@ pub fn project_request(
                 }
             }
             FrameEntryKind::ToolResult(res) => {
-                let effective = context_edits
-                    .get(&entry.seq)
-                    .copied()
-                    .unwrap_or(&res.content);
+                let pruned = context_edits.get(&entry.seq).copied();
+                let effective = pruned.unwrap_or(&res.content);
+                let attachments = if pruned.is_some() {
+                    Vec::new()
+                } else {
+                    res.attachments.clone()
+                };
                 messages.push(ProjectedMessage {
                     seq: entry.seq,
                     role: ProjectedRole::Tool,
@@ -1564,6 +1598,7 @@ pub fn project_request(
                         },
                         is_error: res.is_error,
                         denial_source: res.denial_source,
+                        attachments,
                     }],
                     repair_id: None,
                 });

@@ -81,6 +81,7 @@ impl ToolHandler for Pause {
             raw_byte_len: 7,
             profile_patch: None,
             trust: TrustLevel::Trusted,
+            attachments: Vec::new(),
         }
     }
 }

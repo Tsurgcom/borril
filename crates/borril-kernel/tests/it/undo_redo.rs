@@ -244,6 +244,7 @@ fn tool_turn(
                 raw_byte_len: 11,
                 profile_patch: patch,
                 trust,
+                attachments: Vec::new(),
             },
             now_ms: 0,
         },

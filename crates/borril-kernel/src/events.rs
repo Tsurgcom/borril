@@ -5,9 +5,9 @@ use crate::rewind::{HeadMoveRefusal, HeadMoveReport};
 use crate::state::{PendingToolCall, SuspendedSnapshot};
 use crate::time::{EpochFacts, ZoneOffset};
 use crate::types::{
-    CancelReason, CompactionReason, ConcurrencyClass, CoreProfile, Envelope, HostNotice,
-    InstanceId, PendingInteraction, ProfilePatch, ReasoningBlock, ResumeDecision, SteerMessage,
-    StopReason, TokenUsage, TrustLevel, TurnOutcome,
+    CancelReason, CompactionReason, ConcurrencyClass, ContentPart, CoreProfile, Envelope,
+    HostNotice, InstanceId, PendingInteraction, ProfilePatch, ReasoningBlock, ResumeDecision,
+    SteerMessage, StopReason, TokenUsage, TrustLevel, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -50,6 +50,9 @@ pub enum ToolExecutionOutcome {
         /// Display data for user interfaces, never sent to the model.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         details: Option<Value>,
+        /// Multimodal attachments (such as images) returned to the model alongside `content`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<ContentPart>,
     },
     Error {
         message: String,

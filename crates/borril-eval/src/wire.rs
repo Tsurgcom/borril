@@ -36,7 +36,8 @@ pub fn validate_wire_request(request: &ProjectedRequest) -> Vec<String> {
                     }
                 }
                 ProjectedBlock::Image { data_or_url, .. }
-                | ProjectedBlock::Document { data_or_url, .. } => {
+                | ProjectedBlock::Document { data_or_url, .. }
+                | ProjectedBlock::Audio { data_or_url, .. } => {
                     if data_or_url.is_empty() {
                         errors.push(format!(
                             "msg[{idx}].blocks[{b_idx}] media block has empty data_or_url"

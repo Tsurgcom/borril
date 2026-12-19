@@ -159,11 +159,132 @@ fn combine_hashes(a: u64, b: u64) -> u64 {
     h.finish()
 }
 
+fn extract_target(args: &Value) -> Option<String> {
+    let map = args.as_object()?;
+    for key in ["path", "file", "url", "background_id", "artifact_id"] {
+        if let Some(val) = map.get(key).and_then(Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(120).collect());
+            }
+        }
+    }
+    None
+}
+
+fn extract_error_text(result: &Value) -> String {
+    match result {
+        Value::String(s) => s.clone(),
+        Value::Object(map) => map
+            .get("error")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| result.to_string()),
+        other => other.to_string(),
+    }
+}
+
+fn error_snippet(raw: &str) -> String {
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(raw.trim());
+    let mut out: String = line.chars().take(120).collect();
+    if line.chars().count() > 120 {
+        out.push_str("...");
+    }
+    out
+}
+
+fn normalize_error_signature(raw: &str) -> String {
+    let line = raw
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or(raw.trim());
+    let mut out = String::with_capacity(line.len().min(160));
+    let mut in_quote: Option<char> = None;
+    let mut prev_digit = false;
+    let mut prev_space = false;
+    for ch in line.chars().take(200) {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            out.push_str("\"\"");
+            prev_digit = false;
+            prev_space = false;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            if !prev_digit {
+                out.push('#');
+                prev_digit = true;
+                prev_space = false;
+            }
+            continue;
+        }
+        prev_digit = false;
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = false;
+        for lc in ch.to_lowercase() {
+            out.push(lc);
+        }
+        if out.len() >= 160 {
+            break;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write_len(s.len());
+    h.write_bytes(s.as_bytes());
+    h.finish()
+}
+
+fn hash_tool_target(tool_name: &str, target: Option<&str>) -> u64 {
+    let mut h = Fnv1a64::new();
+    h.write_len(tool_name.len());
+    h.write_bytes(tool_name.as_bytes());
+    if let Some(t) = target {
+        h.write_u8(1);
+        h.write_len(t.len());
+        h.write_bytes(t.as_bytes());
+    } else {
+        h.write_u8(0);
+    }
+    h.finish()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SemanticStreak {
+    error_sig_hash: u64,
+    count: u32,
+    snippet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardrailState {
     pub config: GuardrailConfig,
     #[serde(default)]
     exact_failure_streaks: BTreeMap<u64, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    semantic_failure_streaks: BTreeMap<u64, SemanticStreak>,
     #[serde(default)]
     replay_streak: Option<(u64, u32)>,
     #[serde(default)]
@@ -185,11 +306,27 @@ impl GuardrailState {
                 "Guardrail refused repeated failing call to '{tool_name}' ({streak} identical failures). Try different arguments or a different strategy."
             ));
         }
+        let target = extract_target(args);
+        let target_key = hash_tool_target(tool_name, target.as_deref());
+        if let Some(semantic) = self.semantic_failure_streaks.get(&target_key)
+            && semantic.count >= self.config.failure_refuse_threshold
+        {
+            let target_desc = match target.as_deref() {
+                Some(t) => format!(" on '{t}'"),
+                None => String::new(),
+            };
+            return PreExecVerdict::RefuseAndSteer(format!(
+                "Guardrail refused repeated failing call to '{tool_name}'{target_desc} ({} consecutive failures with the same error: {}). Re-read the target or switch to a different tool or strategy before retrying.",
+                semantic.count, semantic.snippet
+            ));
+        }
         PreExecVerdict::Allow
     }
 
     pub fn record_outcome(&mut self, obs: OutcomeObservation<'_>) -> OutcomeReport {
         let call_hash = hash_tool_call(obs.tool_name, obs.args);
+        let target = extract_target(obs.args);
+        let target_key = hash_tool_target(obs.tool_name, target.as_deref());
 
         let mut advisory: Option<String> = None;
         let mut halt_reason: Option<String> = None;
@@ -199,17 +336,64 @@ impl GuardrailState {
             self.replay_streak = None;
             let entry = self.exact_failure_streaks.entry(call_hash).or_insert(0);
             *entry += 1;
-            if *entry == self.config.failure_warn_threshold {
+            let exact_count = *entry;
+
+            let err_raw = extract_error_text(obs.result_value);
+            let sig = normalize_error_signature(&err_raw);
+            let sig_hash = hash_str(&sig);
+            let snippet = error_snippet(&err_raw);
+
+            let semantic_count = match self.semantic_failure_streaks.get_mut(&target_key) {
+                Some(streak) if streak.error_sig_hash == sig_hash => {
+                    streak.count += 1;
+                    streak.snippet = snippet.clone();
+                    streak.count
+                }
+                _ => {
+                    self.semantic_failure_streaks.insert(
+                        target_key,
+                        SemanticStreak {
+                            error_sig_hash: sig_hash,
+                            count: 1,
+                            snippet: snippet.clone(),
+                            target: target.clone(),
+                        },
+                    );
+                    1
+                }
+            };
+
+            let target_desc = match target.as_deref() {
+                Some(t) => format!(" on '{t}'"),
+                None => String::new(),
+            };
+            if exact_count == self.config.failure_warn_threshold {
                 advisory = Some(format!(
                     "Tool '{}' failed {} times with identical arguments; inspect the error before retrying.",
-                    obs.tool_name, *entry
+                    obs.tool_name, exact_count
+                ));
+            } else if semantic_count == self.config.failure_warn_threshold {
+                advisory = Some(format!(
+                    "Tool '{}' failed {} times{} with the same error ({}); tweaking argument values will not resolve this—inspect the error and change approach.",
+                    obs.tool_name, semantic_count, target_desc, snippet
+                ));
+            } else if semantic_count >= self.config.failure_refuse_threshold.saturating_sub(1) {
+                advisory = Some(format!(
+                    "Repeated semantic failure: '{}' has failed {} times{} with the same error ({}). Stop retrying minor variations; re-read the target or switch to a different tool or strategy.",
+                    obs.tool_name, semantic_count, target_desc, snippet
                 ));
             }
         } else {
             if obs.is_mutating {
                 self.exact_failure_streaks.clear();
+                self.semantic_failure_streaks.clear();
             } else {
                 self.exact_failure_streaks.remove(&call_hash);
+                self.semantic_failure_streaks.remove(&target_key);
+                if let Some(ref t) = target {
+                    self.semantic_failure_streaks
+                        .retain(|_, s| s.target.as_deref() != Some(t.as_str()));
+                }
             }
 
             let exact_res_hash = hash_tool_result(obs.result_value, false);

@@ -139,6 +139,11 @@ impl AttachmentSummary {
                 media_type: Some(media_type.clone()),
                 filename: filename.clone(),
             },
+            borril_kernel::ContentPart::Audio { media_type, .. } => Self {
+                kind: "audio".into(),
+                media_type: Some(media_type.clone()),
+                filename: None,
+            },
         }
     }
 }

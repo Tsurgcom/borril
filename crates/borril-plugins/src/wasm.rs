@@ -521,6 +521,7 @@ impl ToolHandler for WasmToolHandler {
                 raw_byte_len,
                 profile_patch: None,
                 trust: TrustLevel::Trusted,
+                attachments: Vec::new(),
             },
             Ok(Err(message)) => error_outcome(message),
             Err(e) => error_outcome(format!("the plugin call failed: {e}")),

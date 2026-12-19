@@ -12,6 +12,7 @@ from borril import (
     Agent,
     CallUsage,
     Compaction,
+    ContentPart,
     ProviderSpec,
     Retrying,
     ToolArgsDelta,
@@ -153,6 +154,66 @@ class TestClientEventsOverTheWire(unittest.IsolatedAsyncioTestCase):
             [("c1", "build", "compiling 3 of 7")],
         )
 
+    async def test_python_host_tools_return_multimodal_attachments_to_provider(
+        self,
+    ) -> None:
+        @tool
+        def render_report() -> ToolResult:
+            """Render a screenshot and PDF report."""
+            return ToolResult(
+                content={"status": "rendered"},
+                attachments=[
+                    ContentPart.image_bytes(b"\x89PNG\r\n\x1a\n", "image/png"),
+                    ContentPart.document_bytes(
+                        b"%PDF-1.7", "application/pdf", filename="report.pdf"
+                    ),
+                ],
+            )
+
+        @tool
+        def capture_frame() -> ContentPart:
+            """Capture one image frame directly."""
+            return ContentPart.image_bytes(b"\x89PNG\r\n\x1a\n", "image/png")
+
+        mock = MockSseServer(
+            [
+                streamed_tool_use("c_rep", "render_report", ["{}"]),
+                streamed_tool_use("c_frm", "capture_frame", ["{}"]),
+                text_reply("Looks good."),
+            ]
+        )
+        await mock.start()
+        try:
+            async with Agent(
+                name="media_agent",
+                model="anthropic_mock/claude-sonnet-5-5",
+                tools=[render_report, capture_frame],
+                provider=ProviderSpec(
+                    id="anthropic_mock",
+                    kind="anthropic",
+                    base_url=mock.base_url,
+                    api_key="sk-mock",
+                ),
+                borrild_bin=BORRILD_BIN,
+            ) as agent:
+                session = agent.session("u1")
+                reply = await session.run("Inspect the report and frame.")
+        finally:
+            await mock.stop()
+
+        self.assertEqual(reply.text, "Looks good.")
+        second_body = mock.seen_bodies[1]
+        tool_result_1 = second_body["messages"][-1]["content"][0]
+        self.assertEqual(tool_result_1["type"], "tool_result")
+        kinds_1 = [b["type"] for b in tool_result_1["content"]]
+        self.assertEqual(kinds_1, ["text", "image", "document"])
+
+        third_body = mock.seen_bodies[2]
+        tool_result_2 = third_body["messages"][-1]["content"][0]
+        self.assertEqual(tool_result_2["type"], "tool_result")
+        kinds_2 = [b["type"] for b in tool_result_2["content"]]
+        self.assertEqual(kinds_2, ["text", "image"])
+
 
 class TestParseNewEvents(unittest.TestCase):
     def test_progress_compaction_and_retry_notifications_parse(self) -> None:
@@ -208,6 +269,27 @@ class TestParseNewEvents(unittest.TestCase):
         self.assertEqual(
             ToolResult(content="x", details=DIFF).to_wire()["details"], DIFF
         )
+
+    def test_content_part_multimedia_factories_and_tool_result_attachments(
+        self,
+    ) -> None:
+        img = ContentPart.image_bytes(b"\x89PNG\r\n\x1a\n", "image/png")
+        doc = ContentPart.document_bytes(
+            b"%PDF-1.7", "application/pdf", filename="spec.pdf"
+        )
+        aud = ContentPart.audio_bytes(b"RIFF", "audio/wav")
+        self.assertEqual(img.to_wire()["type"], "image")
+        self.assertEqual(doc.to_wire()["type"], "document")
+        self.assertEqual(doc.to_wire()["filename"], "spec.pdf")
+        self.assertEqual(aud.to_wire()["type"], "audio")
+        self.assertEqual(aud.to_wire()["media_type"], "audio/wav")
+
+        self.assertNotIn("attachments", ToolResult(content="x").to_wire())
+        wired = ToolResult(content={"ok": True}, attachments=[img, doc, aud]).to_wire()
+        self.assertEqual(len(wired["attachments"]), 3)
+        self.assertEqual(wired["attachments"][0]["type"], "image")
+        self.assertEqual(wired["attachments"][1]["type"], "document")
+        self.assertEqual(wired["attachments"][2]["type"], "audio")
 
 
 if __name__ == "__main__":

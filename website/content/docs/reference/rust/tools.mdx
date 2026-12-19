@@ -174,10 +174,15 @@ What a call knows about itself. All fields are public.
 | `content: Value` | What the model reads. |
 | `details: Value` | Display data for interfaces, never sent to the model. Arrives in `AgentEvent::ToolCallFinished::details`. |
 | `profile_patch: Option<ProfilePatch>` | A change to the session's core profile, kept only when the call was approved. |
+| `attachments: Vec<ContentPart>` | Multimodal attachments (`Text`, `Image`, `Document`, `Audio`) sent to the model alongside `content`. |
 | `ToolOutput::text(s)`, `ToolOutput::json(v)` | Constructors. `String`, `&str` and `Value` convert with `into()`. |
 | `with_details(Value)` | Replaces the details. |
 | `with_detail(ToolDetail)` | Adds one detail from the shared vocabulary. A second one turns the details into an array. |
 | `with_profile_patch(ProfilePatch)` | Asks for a core profile change. |
+| `with_image(media_type, data_or_url)` | Attaches an image (base64 or URL) to the tool result. |
+| `with_document(media_type, data_or_url, filename)` | Attaches a document (such as a PDF) to the tool result. |
+| `with_audio(media_type, data_or_url)` | Attaches an audio clip (base64 or URL) to the tool result. |
+| `with_attachment(ContentPart)` | Attaches any multimodal `ContentPart` to the tool result. |
 
 `ToolDetail` is the vocabulary interfaces render: `Diff { path, diff }`, `File { path, start_line, end_line }`, `Command { command, exit_code, duration_ms }` and `Truncated { original_bytes, artifact_id }`. Details over 64 KiB (`MAX_TOOL_DETAILS_BYTES`) are stored as an artifact and replaced by a `Truncated` detail.
 

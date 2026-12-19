@@ -47,6 +47,14 @@ struct ReadArgs {
     limit: Option<usize>,
 }
 
+/// Inspect a local PNG, JPEG, GIF, or WebP image file (up to 5 MiB) visually. Useful for
+/// checking screenshots, UI renders, charts, or diagrams.
+#[derive(Deserialize, JsonSchema)]
+struct ViewImageArgs {
+    /// Image file path (relative to project root or absolute; `~` is home).
+    path: String,
+}
+
 /// Create or replace a whole file. Missing parent directories are created. Prefer `edit` for
 /// partial changes.
 #[derive(Deserialize, JsonSchema)]
@@ -57,50 +65,51 @@ struct WriteArgs {
     content: String,
 }
 
-/// Edit a project file by either (1) exact text (`old_string` + `new_string`) or (2) a
-/// revision-guarded line range (`rev` from `read`/prior edit + `start_line` and optional
-/// `end_line` + `new_string`, avoiding repeating long existing blocks; empty `new_string` deletes
-/// lines). Omit `line<TAB>` prefixes. Use `multi_edit` for multiple edits to one file.
+/// Replace exact text in a project file. Copy `old_string` verbatim (without `line<TAB>`
+/// prefixes). For replacing or deleting line ranges without repeating existing code, use
+/// `edit_lines`. Use `multi_edit` for multiple exact replacements in one file.
 #[derive(Deserialize, JsonSchema)]
 struct EditArgs {
     /// File path (relative to project root or absolute).
     path: String,
-    /// Exact verbatim text to replace. Omit when using `start_line` + `rev`.
-    #[serde(default)]
-    old_string: Option<String>,
-    /// Replacement text (empty string deletes the matched text or line range).
+    /// Exact verbatim text to replace.
+    old_string: String,
+    /// Replacement text (empty string deletes the matched text).
     new_string: String,
     /// Replace every occurrence of `old_string` (default false).
     #[serde(default)]
     replace_all: bool,
-    /// 1-based start line (inclusive) for line-range replacement; requires `rev`.
-    #[serde(default)]
-    start_line: Option<usize>,
+}
+
+/// Replace or delete a 1-based inclusive line range in a project file, guarded by the `rev`
+/// token from the latest `read` or edit. Avoids repeating long existing blocks.
+#[derive(Deserialize, JsonSchema)]
+struct EditLinesArgs {
+    /// File path (relative to project root or absolute).
+    path: String,
+    /// File revision (`rev`) from the latest `read` or edit.
+    rev: String,
+    /// 1-based start line (inclusive).
+    start_line: usize,
     /// 1-based end line (inclusive); defaults to `start_line`.
     #[serde(default)]
     end_line: Option<usize>,
-    /// File revision (`rev`) from the latest `read` or edit when using `start_line`.
-    #[serde(default)]
-    rev: Option<String>,
+    /// Replacement text (empty string deletes the line range). Omit `line<TAB>` prefixes.
+    new_string: String,
 }
 
-/// Apply multiple edits to one file atomically (all or nothing). Supports either exact-text
-/// replacements or non-overlapping line-range edits against a top-level `rev` (applied bottom-up
-/// so `read` line numbers stay exact).
+/// Apply multiple exact-text replacements to one file atomically (all or nothing).
 #[derive(Deserialize, JsonSchema)]
 struct MultiEditArgs {
     /// File path (relative to project root or absolute).
     path: String,
-    /// File revision (`rev`) applied to line-range edits in `edits`.
-    #[serde(default)]
-    rev: Option<String>,
-    /// Edits to apply.
+    /// Exact-text replacements to apply in order.
     edits: Vec<Replacement>,
 }
 
 /// Find files by name with a glob pattern such as `**/*.rs` or `src/**/test_*.py`. Skips
-/// what .gitignore and .ignore files exclude, and the .git directory. Returns paths relative
-/// to the project root, most recently modified first, at most 1000.
+/// what .gitignore and .ignore files exclude (unless `include_ignored` is true), and always skips
+/// `.git`. Returns paths relative to the project root, most recently modified first, at most 1000.
 #[derive(Deserialize, JsonSchema)]
 struct GlobArgs {
     /// The glob pattern, matched against paths relative to `path`. A pattern without `/`
@@ -109,11 +118,15 @@ struct GlobArgs {
     /// The directory to search. Defaults to the project root.
     #[serde(default)]
     path: Option<String>,
+    /// Include files excluded by `.gitignore`/`.ignore` (default false).
+    #[serde(default)]
+    include_ignored: bool,
 }
 
 /// Search file contents with a regular expression (Rust regex syntax). Respects `.gitignore`/`.ignore`
-/// and skips `.git` and binary files. Defaults to `files_with_matches`; use `content` (with optional
-/// `context` lines) to inspect matching lines and line numbers, or `count` for match counts per file.
+/// (unless `include_ignored` is true) and skips `.git` and binary files. Defaults to
+/// `files_with_matches`; use `content` (with optional `context` lines) to inspect matching lines
+/// and line numbers, or `count` for match counts per file.
 #[derive(Deserialize, JsonSchema)]
 struct GrepArgs {
     /// The regular expression, e.g. `fn\s+main` or `TODO|FIXME`. Matches within one line.
@@ -130,6 +143,9 @@ struct GrepArgs {
     /// Match regardless of case. Defaults to false.
     #[serde(default)]
     case_insensitive: bool,
+    /// Include files excluded by `.gitignore`/`.ignore` (default false).
+    #[serde(default)]
+    include_ignored: bool,
     /// Lines of context to show before and after each match in `content` mode, at most 10.
     #[serde(default)]
     context: Option<usize>,
@@ -139,8 +155,8 @@ struct GrepArgs {
 }
 
 /// List a project directory. Directories end in `/` and symbolic links in `@`. Skips what
-/// .gitignore and .ignore files exclude and the .git directory, and returns at most 1000
-/// entries.
+/// .gitignore and .ignore files exclude (unless `include_ignored` is true) and `.git`, returning
+/// at most 1000 entries.
 #[derive(Deserialize, JsonSchema)]
 struct ListArgs {
     /// The directory, relative to the project root, or absolute. Defaults to the project root.
@@ -149,6 +165,9 @@ struct ListArgs {
     /// How many levels to descend, from 1 (the default) to 5.
     #[serde(default)]
     depth: Option<usize>,
+    /// Include entries excluded by `.gitignore`/`.ignore` (default false).
+    #[serde(default)]
+    include_ignored: bool,
 }
 
 /// Run a shell command via `bash -c` in the project root. Returns exit code and combined
@@ -450,8 +469,8 @@ impl CodingPlugin {
     fn instructions(&self, project: &Project) -> String {
         let mut text = format!(
             "Project root: {root}. Relative file paths resolve against it and `bash` runs there. \
-             Use `read`, `edit`, `multi_edit`, `write`, `glob`, `grep`, and `list` for file work, \
-             and `bash` for builds, tests, git, and diagnostics.",
+             Use `read`, `view_image`, `edit`, `edit_lines`, `multi_edit`, `write`, `glob`, \
+             `grep`, and `list` for file work, and `bash` for builds, tests, git, and diagnostics.",
             root = project.root.display()
         );
         if self.instruction_files {
@@ -766,6 +785,27 @@ impl Plugin for CodingPlugin {
             .rule_subject(path_subject(&root, "path", false, ask_outside)),
         );
 
+        let p = project.clone();
+        let s = secrets.clone();
+        plugin.tool(
+            tool_fn("view_image", move |args: ViewImageArgs, cx: ToolCx| {
+                let p = p.clone();
+                let secrets = s.clone();
+                let subject = path_subject(&p.root, "path", false, ask_outside);
+                async move {
+                    let p = guarded(&p, &cx, "view_image", subject.clone());
+                    spawn_blocking_tool(move || {
+                        let secret = |real: &Path| is_secret(&secrets, &subject, real);
+                        files::view_image(&p, &args.path, &secret)
+                    })
+                    .await
+                }
+            })
+            .read_only()
+            .untrusted()
+            .rule_subject(path_subject(&root, "path", false, ask_outside)),
+        );
+
         let cp = store.clone();
         let p = project.clone();
         let s = secrets.clone();
@@ -813,14 +853,50 @@ impl Plugin for CodingPlugin {
                     old_string: args.old_string,
                     new_string: args.new_string,
                     replace_all: args.replace_all,
-                    start_line: args.start_line,
-                    end_line: args.end_line,
-                    rev: args.rev,
                 };
                 let known = cx.known_secret_values().to_vec();
                 let result = spawn_blocking_tool(move || {
                     let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
                     files::edit(&p, &args.path, &replacement, &secret, &known)
+                })
+                .await?;
+                Ok::<_, ToolError>(result)
+            }
+        })
+        .mutating()
+        .permission(Permission::AskIfMutating)
+        .rule_subject(path_subject(&root, "path", true, ask_outside));
+        plugin.tool(match file_limit {
+            Some(limit) => tool.timeout(limit),
+            None => tool,
+        });
+
+        let cp = store.clone();
+        let p = project.clone();
+        let s = secrets.clone();
+        let rs = read_subject.clone();
+        let tool = tool_fn("edit_lines", move |args: EditLinesArgs, cx: ToolCx| {
+            let cp = cp.clone();
+            let p = p.clone();
+            let secrets = s.clone();
+            let read_subject = rs.clone();
+            let subject = path_subject(&p.root, "path", true, ask_outside);
+            async move {
+                checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
+                let p = guarded(&p, &cx, "edit_lines", subject);
+                let known = cx.known_secret_values().to_vec();
+                let result = spawn_blocking_tool(move || {
+                    let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
+                    files::edit_lines(
+                        &p,
+                        &args.path,
+                        &args.rev,
+                        args.start_line,
+                        args.end_line,
+                        &args.new_string,
+                        &secret,
+                        &known,
+                    )
                 })
                 .await?;
                 Ok::<_, ToolError>(result)
@@ -850,14 +926,7 @@ impl Plugin for CodingPlugin {
                 let known = cx.known_secret_values().to_vec();
                 let result = spawn_blocking_tool(move || {
                     let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
-                    files::multi_edit(
-                        &p,
-                        &args.path,
-                        &args.edits,
-                        args.rev.as_deref(),
-                        &secret,
-                        &known,
-                    )
+                    files::multi_edit(&p, &args.path, &args.edits, &secret, &known)
                 })
                 .await?;
                 Ok::<_, ToolError>(result)
@@ -883,7 +952,13 @@ impl Plugin for CodingPlugin {
                     let result = spawn_blocking_tool(move || {
                         let protected =
                             |file: &Path| protected_file(&p, &cx, &secrets, &subject, file);
-                        search::glob(&p, &args.pattern, args.path.as_deref(), &protected)
+                        search::glob(
+                            &p,
+                            &args.pattern,
+                            args.path.as_deref(),
+                            args.include_ignored,
+                            &protected,
+                        )
                     })
                     .await?;
                     Ok::<_, ToolError>(result)
@@ -912,6 +987,7 @@ impl Plugin for CodingPlugin {
                                 glob: args.glob.as_deref(),
                                 mode: args.output_mode,
                                 case_insensitive: args.case_insensitive,
+                                include_ignored: args.include_ignored,
                                 context: args.context.unwrap_or(0),
                                 max_results: args.max_results,
                                 access: &access,
@@ -941,7 +1017,7 @@ impl Plugin for CodingPlugin {
                     let result = spawn_blocking_tool(move || {
                         let protected =
                             |file: &Path| protected_file(&p, &cx, &secrets, &subject, file);
-                        files::list(&p, &path, depth, &protected)
+                        files::list(&p, &path, depth, args.include_ignored, &protected)
                     })
                     .await?;
                     Ok::<_, ToolError>(result)

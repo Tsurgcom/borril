@@ -168,10 +168,10 @@ Whatever the function returns is the content the model reads.
 <Tabs items={['Python', 'Rust']}>
 <Tab value="Python">
 
-Return any JSON-serializable value: a string, a number, a list or a dict. To attach display data for your interface that the model never sees, return a `ToolResult` with `details`:
+Return any JSON-serializable value: a string, a number, a list or a dict. To attach multimodal media (`ContentPart` images, documents or audio) for the model or display `details` for your interface that the model never sees, return a `ToolResult` (or return a `ContentPart` directly):
 
 ```python
-from borril import ToolResult, tool
+from borril import ContentPart, ToolResult, tool
 
 
 @tool
@@ -181,6 +181,15 @@ def update_address(order_id: str, address: str) -> ToolResult:
     return ToolResult(
         content=f"Order {order_id} now ships to {address}.",
         details={"type": "address_change", "from": old, "to": address},
+    )
+
+
+@tool
+def render_preview(path: str) -> ToolResult:
+    """Capture a visual preview for the model to inspect."""
+    return ToolResult(
+        content={"path": path, "status": "rendered"},
+        attachments=[ContentPart.image_file(path)],
     )
 ```
 
@@ -198,7 +207,7 @@ async fn update_address(args: AddressArgs, _cx: ToolCx) -> Result<ToolOutput, To
 }
 ```
 
-`ToolOutput::with_detail(ToolDetail::Diff { .. })` adds a detail from the shared vocabulary instead of free JSON.
+`ToolOutput::with_detail(ToolDetail::Diff { .. })` adds a detail from the shared vocabulary instead of free JSON. Use `with_image(media_type, data_or_url)`, `with_document(media_type, data_or_url, filename)`, `with_audio(media_type, data_or_url)`, or `with_attachment(ContentPart)` to return multimodal attachments that the model sees alongside `content`. MCP tool results returning `image`, `audio`, or binary `resource` items are extracted into attachments automatically.
 
 </Tab>
 </Tabs>

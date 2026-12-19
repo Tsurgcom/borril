@@ -3,9 +3,9 @@ use crate::frame::{FrameEntryKind, FrameLog};
 use crate::guardrails::GuardrailState;
 use crate::permissions::{JudgeDecision, PermissionSettings};
 use crate::types::{
-    CompactionReason, ContextFragment, CoreProfile, DenialSource, HostNotice, InstanceId,
-    PendingInteraction, ProfilePatch, ReasoningBlock, SenderRef, SteerMessage, TemplateSpec,
-    TokenUsage, TrustLevel, TurnOutcome,
+    CompactionReason, ContentPart, ContextFragment, CoreProfile, DenialSource, HostNotice,
+    InstanceId, PendingInteraction, ProfilePatch, ReasoningBlock, SenderRef, SteerMessage,
+    TemplateSpec, TokenUsage, TrustLevel, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -91,6 +91,9 @@ pub struct ToolCallResult {
     /// Display details carried until the result is written, then kept in the entry's metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
+    /// Multimodal attachments (such as images) returned alongside `content`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ContentPart>,
 }
 
 impl ToolCallResult {
@@ -113,6 +116,7 @@ impl ToolCallResult {
             denial_source,
             raw_byte_len,
             details: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -160,6 +164,12 @@ impl ToolCallResult {
     /// Adds display details to the result.
     pub fn with_details(mut self, details: Option<Value>) -> Self {
         self.details = details;
+        self
+    }
+
+    /// Adds multimodal attachments to the result.
+    pub fn with_attachments(mut self, attachments: Vec<ContentPart>) -> Self {
+        self.attachments = attachments;
         self
     }
 }

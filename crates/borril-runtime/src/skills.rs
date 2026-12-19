@@ -672,5 +672,6 @@ fn resource_result(content: Value) -> ToolExecutionOutcome {
         content,
         profile_patch: None,
         trust: TrustLevel::Trusted,
+        attachments: Vec::new(),
     }
 }

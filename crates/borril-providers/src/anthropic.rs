@@ -17,8 +17,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use borril_kernel::{
-    FragmentRole, ProjectedBlock, ProjectedRequest, ProjectedRole, ReasoningBlock, ReasoningEffort,
-    StopReason, TokenUsage,
+    ContentPart, FragmentRole, ProjectedBlock, ProjectedRequest, ProjectedRole, ReasoningBlock,
+    ReasoningEffort, StopReason, TokenUsage,
 };
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
@@ -725,6 +725,29 @@ fn build_anthropic_messages(req: &ProjectedRequest, supports_mid_convo_system: b
                         vec![json!({ "type": "document", "source": source })],
                     );
                 }
+                ProjectedBlock::Audio {
+                    media_type,
+                    data_or_url,
+                } => {
+                    let role = if msg.role == ProjectedRole::Assistant {
+                        notices.flush(&mut out);
+                        "assistant"
+                    } else {
+                        notices.before_user_content(&mut out);
+                        "user"
+                    };
+                    push_anthropic_message(
+                        &mut out,
+                        role,
+                        vec![json!({
+                            "type": "text",
+                            "text": format!(
+                                "[attached audio: {media_type} ({} bytes) — unsupported by this provider]",
+                                data_or_url.len()
+                            ),
+                        })],
+                    );
+                }
                 ProjectedBlock::Thinking(rb) => {
                     if rb.provider_kind == "anthropic_thinking"
                         && let (Some(thinking), Some(sig)) = (&rb.text, &rb.signature)
@@ -774,12 +797,93 @@ fn build_anthropic_messages(req: &ProjectedRequest, supports_mid_convo_system: b
                     call_id,
                     content,
                     is_error,
+                    attachments,
                     ..
                 } => {
+                    let wire_content = if attachments.is_empty() {
+                        Value::String(format_value_text(content))
+                    } else {
+                        let mut blocks = Vec::with_capacity(1 + attachments.len());
+                        let text = format_value_text(content);
+                        if !text.is_empty() {
+                            blocks.push(json!({ "type": "text", "text": text }));
+                        }
+                        for part in attachments {
+                            match part {
+                                ContentPart::Text { text } if !text.is_empty() => {
+                                    blocks.push(json!({ "type": "text", "text": text }));
+                                }
+                                ContentPart::Image {
+                                    media_type,
+                                    data_or_url,
+                                } => match prepare_image_block(
+                                    media_type,
+                                    data_or_url,
+                                    MAX_IMAGE_BYTES,
+                                ) {
+                                    PreparedImage::Ready {
+                                        is_url: true,
+                                        data_or_url,
+                                        ..
+                                    } => blocks.push(json!({
+                                        "type": "image",
+                                        "source": { "type": "url", "url": data_or_url },
+                                    })),
+                                    PreparedImage::Ready {
+                                        is_url: false,
+                                        media_type,
+                                        data_or_url,
+                                    } => blocks.push(json!({
+                                        "type": "image",
+                                        "source": {
+                                            "type": "base64",
+                                            "media_type": media_type,
+                                            "data": data_or_url,
+                                        },
+                                    })),
+                                    PreparedImage::OmittedPlaceholder(placeholder) => {
+                                        blocks.push(json!({ "type": "text", "text": placeholder }));
+                                    }
+                                },
+                                ContentPart::Document {
+                                    media_type,
+                                    data_or_url,
+                                    ..
+                                } => {
+                                    let source = if data_or_url.starts_with("http://")
+                                        || data_or_url.starts_with("https://")
+                                    {
+                                        json!({ "type": "url", "url": data_or_url })
+                                    } else {
+                                        json!({
+                                            "type": "base64",
+                                            "media_type": media_type,
+                                            "data": strip_data_url_base64(data_or_url),
+                                        })
+                                    };
+                                    blocks.push(json!({ "type": "document", "source": source }));
+                                }
+                                ContentPart::Audio {
+                                    media_type,
+                                    data_or_url,
+                                } => {
+                                    blocks.push(json!({
+                                        "type": "text",
+                                        "text": format!(
+                                            "[attached audio: {media_type} ({} bytes) — unsupported by this provider]",
+                                            data_or_url.len()
+                                        ),
+                                    }));
+                                }
+                                ContentPart::Text { .. } => {}
+                            }
+                        }
+                        Value::Array(blocks)
+                    };
                     let mut wire = json!({
                         "type": "tool_result",
                         "tool_use_id": normalize_anthropic_tool_id(call_id),
-                        "content": format_value_text(content),
+                        "content": wire_content,
                     });
                     if *is_error {
                         wire["is_error"] = Value::Bool(true);

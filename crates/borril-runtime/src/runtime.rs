@@ -4311,6 +4311,7 @@ mod snapshot_tests {
                 raw_byte_len: self.0.len(),
                 profile_patch: None,
                 trust: TrustLevel::Trusted,
+                attachments: Vec::new(),
             }
         }
     }

@@ -336,6 +336,7 @@ impl ToolHandler for BorrilToolSearchHandler {
             raw_byte_len,
             profile_patch: None,
             trust: TrustLevel::Trusted,
+            attachments: Vec::new(),
         }
     }
 }
@@ -783,6 +784,7 @@ impl ToolHandler for BorrilReadArtifactHandler {
                     } else {
                         TrustLevel::UntrustedExternal
                     },
+                    attachments: Vec::new(),
                 }
             }
             Ok(None) => ToolExecutionOutcome::Error {
@@ -869,6 +871,7 @@ impl ToolHandler for BorrilLoadSkillHandler {
             raw_byte_len,
             profile_patch: None,
             trust: TrustLevel::Trusted,
+            attachments: Vec::new(),
         }
     }
 }
@@ -931,6 +934,7 @@ impl ToolHandler for BorrilVaultRecallHandler {
                     raw_byte_len,
                     profile_patch: None,
                     trust: TrustLevel::Trusted,
+                    attachments: Vec::new(),
                 }
             }
             Err(e) => ToolExecutionOutcome::Error {
@@ -1581,6 +1585,7 @@ fn keep_untrusted(
                 raw_byte_len,
                 profile_patch,
                 details,
+                attachments,
                 ..
             },
         ) => ToolExecutionOutcome::Ok {
@@ -1589,6 +1594,7 @@ fn keep_untrusted(
             raw_byte_len,
             profile_patch,
             trust: TrustLevel::UntrustedExternal,
+            attachments,
         },
         (_, patched) => patched,
     }
@@ -1768,6 +1774,7 @@ async fn run_single_tool_call(
             profile_patch,
             trust,
             details,
+            attachments,
             ..
         } => {
             let source_trust = crate::policy::stricter_trust(trust, call.trust);
@@ -1791,6 +1798,7 @@ async fn run_single_tool_call(
                 raw_byte_len: byte_len,
                 profile_patch,
                 trust,
+                attachments,
             }
         }
         ToolExecutionOutcome::Error { message } => ToolExecutionOutcome::Error {
@@ -1978,6 +1986,7 @@ mod tests {
             raw_byte_len: content.len(),
             profile_patch: None,
             trust,
+            attachments: Vec::new(),
         }
     }
 

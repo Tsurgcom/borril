@@ -4,8 +4,8 @@ use crate::schema::{format_validation_error, validate_json_schema};
 use crate::tools::ToolHandler;
 use async_trait::async_trait;
 use borril_kernel::{
-    ConcurrencyClass, InstanceId, PendingInteraction, ProfilePatch, RuleSubject, ScopedRule,
-    ToolDetail, ToolExecutionOutcome, ToolSpec, TrustLevel,
+    ConcurrencyClass, ContentPart, InstanceId, PendingInteraction, ProfilePatch, RuleSubject,
+    ScopedRule, ToolDetail, ToolExecutionOutcome, ToolSpec, TrustLevel,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -167,6 +167,8 @@ pub struct ToolOutput {
     pub details: Value,
     /// A change to the session's core profile that the call asks for.
     pub profile_patch: Option<ProfilePatch>,
+    /// Multimodal attachments (such as images) sent to the model alongside `content`.
+    pub attachments: Vec<ContentPart>,
 }
 
 impl ToolOutput {
@@ -176,6 +178,7 @@ impl ToolOutput {
             content: Value::String(text.into()),
             details: Value::Null,
             profile_patch: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -185,6 +188,7 @@ impl ToolOutput {
             content,
             details: Value::Null,
             profile_patch: None,
+            attachments: Vec::new(),
         }
     }
 
@@ -228,6 +232,53 @@ impl ToolOutput {
     /// writes the profile is declared mutating and keeps its default permission.
     pub fn with_profile_patch(mut self, patch: ProfilePatch) -> Self {
         self.profile_patch = Some(patch);
+        self
+    }
+
+    /// Attaches an image (base64 data or URL) alongside the tool's text/JSON content.
+    pub fn with_image(
+        mut self,
+        media_type: impl Into<String>,
+        data_or_url: impl Into<String>,
+    ) -> Self {
+        self.attachments.push(ContentPart::Image {
+            media_type: media_type.into(),
+            data_or_url: data_or_url.into(),
+        });
+        self
+    }
+
+    /// Attaches a document (such as a PDF, base64 data or URL) alongside the tool's content.
+    pub fn with_document(
+        mut self,
+        media_type: impl Into<String>,
+        data_or_url: impl Into<String>,
+        filename: Option<String>,
+    ) -> Self {
+        self.attachments.push(ContentPart::Document {
+            media_type: media_type.into(),
+            data_or_url: data_or_url.into(),
+            filename,
+        });
+        self
+    }
+
+    /// Attaches an audio clip (base64 data or URL) alongside the tool's content.
+    pub fn with_audio(
+        mut self,
+        media_type: impl Into<String>,
+        data_or_url: impl Into<String>,
+    ) -> Self {
+        self.attachments.push(ContentPart::Audio {
+            media_type: media_type.into(),
+            data_or_url: data_or_url.into(),
+        });
+        self
+    }
+
+    /// Attaches a multimodal content part alongside the tool's text/JSON content.
+    pub fn with_attachment(mut self, part: ContentPart) -> Self {
+        self.attachments.push(part);
         self
     }
 }
@@ -1036,6 +1087,7 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
                     raw_byte_len,
                     profile_patch: out.profile_patch,
                     trust: TrustLevel::Trusted,
+                    attachments: out.attachments,
                 }
             }
             Err(ToolError::Model(msg)) => ToolExecutionOutcome::Error { message: msg },

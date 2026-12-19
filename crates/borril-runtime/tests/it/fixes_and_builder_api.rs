@@ -2277,6 +2277,7 @@ async fn m9_cancel_non_resident_suspended_instance_and_late_registered_tool() {
                 raw_byte_len: 15,
                 profile_patch: None,
                 trust: TrustLevel::Trusted,
+                attachments: Vec::new(),
             }
         }
     }

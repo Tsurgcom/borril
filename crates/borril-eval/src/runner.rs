@@ -587,6 +587,7 @@ impl RecordingTool {
                 raw_byte_len,
                 profile_patch: None,
                 trust: TrustLevel::Trusted,
+                attachments: Vec::new(),
             }
         })
     }
@@ -605,6 +606,7 @@ impl RecordingTool {
                 raw_byte_len,
                 profile_patch: Some(patch.clone()),
                 trust: TrustLevel::Trusted,
+                attachments: Vec::new(),
             }
         })
     }
@@ -645,6 +647,7 @@ impl RecordingTool {
                 raw_byte_len,
                 profile_patch: None,
                 trust: TrustLevel::Trusted,
+                attachments: Vec::new(),
             }
         })
     }

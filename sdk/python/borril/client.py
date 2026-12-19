@@ -4751,6 +4751,20 @@ class BorrilClient:
                 await self._reply_ok(rpc_id, raw.to_wire())
             elif isinstance(raw, ToolResult):
                 await self._reply_ok(rpc_id, raw.to_wire())
+            elif isinstance(raw, ContentPart):
+                summary: dict[str, Any] = {"attached": raw.type}
+                if raw.media_type is not None:
+                    summary["media_type"] = raw.media_type
+                if raw.filename is not None:
+                    summary["filename"] = raw.filename
+                await self._reply_ok(
+                    rpc_id,
+                    {
+                        "kind": "ok",
+                        "content": summary,
+                        "attachments": [raw.to_wire()],
+                    },
+                )
             else:
                 await self._reply_ok(rpc_id, {"kind": "ok", "content": raw})
             replied = True

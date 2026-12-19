@@ -726,6 +726,7 @@ fn add_note(outcome: ToolExecutionOutcome, note: &str) -> ToolExecutionOutcome {
             profile_patch,
             trust,
             details,
+            attachments,
         } => {
             let content = match content {
                 Value::String(text) => Value::String(format!("{text}\n\n{note}")),
@@ -737,6 +738,7 @@ fn add_note(outcome: ToolExecutionOutcome, note: &str) -> ToolExecutionOutcome {
                 profile_patch,
                 trust,
                 details,
+                attachments,
             }
         }
         ToolExecutionOutcome::Error { message } => ToolExecutionOutcome::Error {

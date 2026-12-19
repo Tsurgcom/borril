@@ -54,6 +54,7 @@ pub(crate) const DEFAULT_READ_LINES: usize = 2000;
 pub(crate) const MAX_READ_BYTES: usize = 16 * 1024;
 const MAX_LINE_CHARS: usize = 2000;
 const MAX_EDIT_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_VIEW_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 pub(crate) const MAX_ENTRIES: usize = MAX_LIST_ENTRIES;
 pub(crate) const MAX_DIFF_BYTES: usize = 48 * 1024;
 const DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -366,6 +367,135 @@ pub(crate) fn read(
     Ok(ToolOutput::json(result).with_detail(detail))
 }
 
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+struct SniffedImage {
+    media_type: &'static str,
+    dims: Option<(u32, u32)>,
+}
+
+fn sniff_image(bytes: &[u8]) -> Result<SniffedImage, &'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let dims = (bytes.len() >= 24 && &bytes[12..16] == b"IHDR").then(|| {
+            let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            (w, h)
+        });
+        return Ok(SniffedImage {
+            media_type: "image/png",
+            dims,
+        });
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Ok(SniffedImage {
+            media_type: "image/jpeg",
+            dims: None,
+        });
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        let dims = (bytes.len() >= 10).then(|| {
+            let w = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+            let h = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+            (w, h)
+        });
+        return Ok(SniffedImage {
+            media_type: "image/gif",
+            dims,
+        });
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok(SniffedImage {
+            media_type: "image/webp",
+            dims: None,
+        });
+    }
+    let head_text = std::str::from_utf8(&bytes[..bytes.len().min(512)])
+        .unwrap_or("")
+        .trim_start();
+    if head_text.starts_with("<svg")
+        || (head_text.starts_with("<?xml") && head_text.contains("<svg"))
+    {
+        return Err("SVG is XML text; use read to inspect it");
+    }
+    Err("unsupported image format (expected PNG, JPEG, GIF, or WebP)")
+}
+
+pub(crate) fn view_image(
+    project: &Project,
+    raw: &str,
+    secret: SecretCheck<'_>,
+) -> Result<ToolOutput, ToolError> {
+    let resolved = project.resolve(raw)?;
+    let path = &resolved.real;
+    let shown = project.show(path);
+    if secret(path) {
+        return Err(ToolError::model(format!(
+            "Refused to view {shown}: file matches secret rules"
+        )));
+    }
+    let meta = std::fs::metadata(path).map_err(|e| io_error(project, path, e))?;
+    if meta.is_dir() {
+        return Err(ToolError::model(format!(
+            "{shown} is a directory; use list to see what it holds"
+        )));
+    }
+    if !meta.is_file() {
+        return Err(ToolError::model(format!("{shown} is not a regular file")));
+    }
+    if meta.len() == 0 {
+        return Err(ToolError::model(format!("{shown} is empty")));
+    }
+    if meta.len() > MAX_VIEW_IMAGE_BYTES {
+        return Err(ToolError::model(format!(
+            "{shown} is {} bytes, larger than the {} MiB view_image limit; resize or crop it first",
+            meta.len(),
+            MAX_VIEW_IMAGE_BYTES >> 20
+        )));
+    }
+    let bytes = std::fs::read(path).map_err(|e| io_error(project, path, e))?;
+    let sniffed =
+        sniff_image(&bytes).map_err(|reason| ToolError::model(format!("{shown}: {reason}")))?;
+    let mut result = json!({
+        "path": shown,
+        "media_type": sniffed.media_type,
+        "bytes": bytes.len(),
+    });
+    if let Some((width, height)) = sniffed.dims {
+        result["width"] = json!(width);
+        result["height"] = json!(height);
+    }
+    let detail = ToolDetail::File {
+        path: shown,
+        start_line: None,
+        end_line: None,
+    };
+    Ok(ToolOutput::json(result)
+        .with_image(sniffed.media_type, encode_base64(&bytes))
+        .with_detail(detail))
+}
+
 fn read_text(project: &Project, path: &Path) -> Result<String, ToolError> {
     let meta = std::fs::metadata(path).map_err(|e| io_error(project, path, e))?;
     let too_large = |shown: &str| {
@@ -446,27 +576,16 @@ pub(crate) fn write(
     ))
 }
 
-/// One replacement in a file: either exact text (`old_string`) or a revision-guarded line range
-/// (`start_line`, optional `end_line`, and `rev`).
+/// One exact-text replacement in a file.
 #[derive(Clone, Debug, Deserialize, schemars::JsonSchema)]
 pub(crate) struct Replacement {
-    /// Exact text to replace (verbatim). Omit when using `start_line` + `rev`.
-    #[serde(default)]
-    pub(crate) old_string: Option<String>,
-    /// Replacement text (use empty string to delete lines or text).
+    /// Exact verbatim text to replace.
+    pub(crate) old_string: String,
+    /// Replacement text (empty string deletes the matched text).
     pub(crate) new_string: String,
     /// Replace every occurrence of `old_string` (default false).
     #[serde(default)]
     pub(crate) replace_all: bool,
-    /// 1-based start line (inclusive) for line-range replacement; requires `rev`.
-    #[serde(default)]
-    pub(crate) start_line: Option<usize>,
-    /// 1-based end line (inclusive); defaults to `start_line`.
-    #[serde(default)]
-    pub(crate) end_line: Option<usize>,
-    /// File revision (`rev`) from the latest `read` or edit when using `start_line`.
-    #[serde(default)]
-    pub(crate) rev: Option<String>,
 }
 
 fn line_byte_spans(text: &str) -> Vec<(usize, usize)> {
@@ -609,75 +728,36 @@ fn apply(
     edit: &Replacement,
     shown: &str,
     which: Option<usize>,
-    default_rev: Option<&str>,
-    mask: fn(&str) -> String,
-    known: &[String],
 ) -> Result<(String, usize), ToolError> {
     let label = which.map_or(String::new(), |i| format!("edit {}: ", i + 1));
-    match (&edit.old_string, edit.start_line) {
-        (Some(_), Some(_)) => Err(ToolError::model(format!(
-            "{label}provide either old_string or start_line/rev, not both"
-        ))),
-        (None, None) => Err(ToolError::model(format!(
-            "{label}provide old_string (exact match) or start_line with rev (line-range edit)"
-        ))),
-        (None, Some(start_line)) => {
-            if edit.replace_all {
-                return Err(ToolError::model(format!(
-                    "{label}replace_all cannot be combined with start_line"
-                )));
-            }
-            let expected_rev = edit.rev.as_deref().or(default_rev).ok_or_else(|| {
-                ToolError::model(format!(
-                    "{label}line-range edit requires rev from the latest read of {shown}"
-                ))
-            })?;
-            check_rev(shown, text, expected_rev, &label)?;
-            let end_line = edit.end_line.unwrap_or(start_line);
-            let (updated, span) =
-                apply_line_range(text, start_line, end_line, &edit.new_string, shown, &label)?;
-            check_secret_range(shown, text, span, mask, known)?;
-            Ok((updated, 1))
+    if edit.old_string.is_empty() {
+        return Err(ToolError::model(format!(
+            "{label}old_string is empty; use write to create or replace a whole file"
+        )));
+    }
+    if edit.old_string == edit.new_string {
+        return Err(ToolError::model(format!(
+            "{label}old_string and new_string are the same, so nothing would change"
+        )));
+    }
+    match filetools::replace_text(text, &edit.old_string, &edit.new_string, edit.replace_all) {
+        Ok(result) => Ok(result),
+        Err(ReplaceError::NotFound) if edit.old_string.contains(borril_kernel::MASK) => {
+            Err(ToolError::model(format!(
+                "{label}old_string was not found in {shown}. {MASKED_WRITE}"
+            )))
         }
-        (Some(old_string), None) => {
-            if edit.end_line.is_some() {
-                return Err(ToolError::model(format!(
-                    "{label}end_line requires start_line and rev"
-                )));
-            }
-            if let Some(expected_rev) = edit.rev.as_deref().or(default_rev) {
-                check_rev(shown, text, expected_rev, &label)?;
-            }
-            if old_string.is_empty() {
-                return Err(ToolError::model(format!(
-                    "{label}old_string is empty; use write to create or replace a whole file"
-                )));
-            }
-            if old_string == &edit.new_string {
-                return Err(ToolError::model(format!(
-                    "{label}old_string and new_string are the same, so nothing would change"
-                )));
-            }
-            match filetools::replace_text(text, old_string, &edit.new_string, edit.replace_all) {
-                Ok(result) => Ok(result),
-                Err(ReplaceError::NotFound) if old_string.contains(borril_kernel::MASK) => {
-                    Err(ToolError::model(format!(
-                        "{label}old_string was not found in {shown}. {MASKED_WRITE}"
-                    )))
-                }
-                Err(ReplaceError::NotFound) => {
-                    let hint = near_match_hint(text, old_string);
-                    Err(ToolError::model(format!(
-                        "{label}old_string was not found in {shown}.{hint} Read the target lines \
-                         and copy the text verbatim, or use start_line/end_line with rev."
-                    )))
-                }
-                Err(ReplaceError::Multiple(n)) => Err(ToolError::model(format!(
-                    "{label}old_string occurs {n} times in {shown}. Include more surrounding text \
-                     so it matches once, set replace_all, or use start_line/end_line with rev."
-                ))),
-            }
+        Err(ReplaceError::NotFound) => {
+            let hint = near_match_hint(text, &edit.old_string);
+            Err(ToolError::model(format!(
+                "{label}old_string was not found in {shown}.{hint} Read the target lines \
+                 and copy the text verbatim, or use edit_lines with rev."
+            )))
         }
+        Err(ReplaceError::Multiple(n)) => Err(ToolError::model(format!(
+            "{label}old_string occurs {n} times in {shown}. Include more surrounding text \
+             so it matches once, set replace_all, or use edit_lines with rev."
+        ))),
     }
 }
 
@@ -692,7 +772,7 @@ pub(crate) fn edit(
     let shown = project.show(&resolved.real);
     let text = read_text(project, &resolved.real)?;
     let mask = masker(&resolved.real, secret(&resolved.real));
-    let (updated, replaced) = apply(&text, edit, &shown, None, None, mask, known)?;
+    let (updated, replaced) = apply(&text, edit, &shown, None)?;
     check_masked_write(&shown, &text, &updated, mask, known)?;
     write_atomically(project, &resolved.real, &updated)?;
     let rev = file_rev(updated.as_bytes());
@@ -705,11 +785,46 @@ pub(crate) fn edit(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn edit_lines(
+    project: &Project,
+    raw: &str,
+    rev: &str,
+    start_line: usize,
+    end_line: Option<usize>,
+    new_string: &str,
+    secret: SecretCheck<'_>,
+    known: &[String],
+) -> Result<ToolOutput, ToolError> {
+    let resolved = project.resolve_for_write(raw)?;
+    let shown = project.show(&resolved.real);
+    let text = read_text(project, &resolved.real)?;
+    check_rev(&shown, &text, rev, "")?;
+    let end_line = end_line.unwrap_or(start_line);
+    let mask = masker(&resolved.real, secret(&resolved.real));
+    let (updated, span) = apply_line_range(&text, start_line, end_line, new_string, &shown, "")?;
+    check_secret_range(&shown, &text, span, mask, known)?;
+    check_masked_write(&shown, &text, &updated, mask, known)?;
+    write_atomically(project, &resolved.real, &updated)?;
+    let next_rev = file_rev(updated.as_bytes());
+    let result = json!({
+        "path": shown,
+        "rev": next_rev,
+        "start_line": start_line,
+        "end_line": end_line,
+    });
+    Ok(with_diff(
+        result,
+        &shown,
+        &masked(mask, known, &text),
+        &masked(mask, known, &updated),
+    ))
+}
+
 pub(crate) fn multi_edit(
     project: &Project,
     raw: &str,
     edits: &[Replacement],
-    default_rev: Option<&str>,
     secret: SecretCheck<'_>,
     known: &[String],
 ) -> Result<ToolOutput, ToolError> {
@@ -720,99 +835,18 @@ pub(crate) fn multi_edit(
     let shown = project.show(&resolved.real);
     let original = read_text(project, &resolved.real)?;
     let mask = masker(&resolved.real, secret(&resolved.real));
-    let has_line_edit = edits.iter().any(|e| e.start_line.is_some());
-    let all_line_edits = edits
-        .iter()
-        .all(|e| e.start_line.is_some() && e.old_string.is_none());
-    if has_line_edit && !all_line_edits {
-        return Err(ToolError::model(
-            "multi_edit cannot mix old_string edits and start_line/rev line-range edits in one call. \
-             No edit was made: the file is unchanged.",
-        ));
+    let mut text = original.clone();
+    let mut replaced = 0;
+    for (i, one) in edits.iter().enumerate() {
+        let (updated, n) = apply(&text, one, &shown, Some(i)).map_err(|e| match e {
+            ToolError::Model(msg) => {
+                ToolError::model(format!("{msg} No edit was made: the file is unchanged."))
+            }
+            other => other,
+        })?;
+        text = updated;
+        replaced += n;
     }
-
-    let (text, replaced) = if all_line_edits {
-        let mut ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(edits.len());
-        for (i, one) in edits.iter().enumerate() {
-            let label = format!("edit {}: ", i + 1);
-            if one.replace_all {
-                return Err(ToolError::model(format!(
-                    "{label}replace_all cannot be combined with start_line. No edit was made: the file is unchanged."
-                )));
-            }
-            let expected_rev = one.rev.as_deref().or(default_rev).ok_or_else(|| {
-                ToolError::model(format!(
-                    "{label}line-range edit requires rev from the latest read of {shown}. \
-                     No edit was made: the file is unchanged."
-                ))
-            })?;
-            check_rev(&shown, &original, expected_rev, &label).map_err(|e| match e {
-                ToolError::Model(msg) => {
-                    ToolError::model(format!("{msg} No edit was made: the file is unchanged."))
-                }
-                other => other,
-            })?;
-            let s = one.start_line.unwrap();
-            let e = one.end_line.unwrap_or(s);
-            ranges.push((s, e, i));
-        }
-        let mut sorted_asc = ranges.clone();
-        sorted_asc.sort_by_key(|&(s, e, _)| (s, e));
-        for pair in sorted_asc.windows(2) {
-            if pair[1].0 <= pair[0].1 {
-                return Err(ToolError::model(format!(
-                    "overlapping line ranges ({}-{} and {}-{}) in multi_edit. \
-                     No edit was made: the file is unchanged.",
-                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
-                )));
-            }
-        }
-        ranges.sort_by_key(|a| std::cmp::Reverse(a.0));
-        let mut text = original.clone();
-        for (s, e, idx) in ranges {
-            let label = format!("edit {}: ", idx + 1);
-            let (updated, span) =
-                apply_line_range(&text, s, e, &edits[idx].new_string, &shown, &label).map_err(
-                    |err| match err {
-                        ToolError::Model(msg) => ToolError::model(format!(
-                            "{msg} No edit was made: the file is unchanged."
-                        )),
-                        other => other,
-                    },
-                )?;
-            check_secret_range(&shown, &text, span, mask, known).map_err(|err| match err {
-                ToolError::Model(msg) => {
-                    ToolError::model(format!("{msg} No edit was made: the file is unchanged."))
-                }
-                other => other,
-            })?;
-            text = updated;
-        }
-        (text, edits.len())
-    } else {
-        if let Some(expected_rev) = default_rev {
-            check_rev(&shown, &original, expected_rev, "").map_err(|e| match e {
-                ToolError::Model(msg) => {
-                    ToolError::model(format!("{msg} No edit was made: the file is unchanged."))
-                }
-                other => other,
-            })?;
-        }
-        let mut text = original.clone();
-        let mut replaced = 0;
-        for (i, one) in edits.iter().enumerate() {
-            let (updated, n) =
-                apply(&text, one, &shown, Some(i), None, mask, known).map_err(|e| match e {
-                    ToolError::Model(msg) => {
-                        ToolError::model(format!("{msg} No edit was made: the file is unchanged."))
-                    }
-                    other => other,
-                })?;
-            text = updated;
-            replaced += n;
-        }
-        (text, replaced)
-    };
     check_masked_write(&shown, &original, &text, mask, known)
         .map_err(|e| ToolError::model(format!("{e} No edit was made: the file is unchanged.")))?;
     write_atomically(project, &resolved.real, &text)?;
@@ -831,6 +865,7 @@ pub(crate) fn list(
     project: &Project,
     raw: &str,
     depth: usize,
+    include_ignored: bool,
     protected: &dyn Fn(&Path) -> bool,
 ) -> Result<Value, ToolError> {
     let resolved = project.resolve(raw)?;
@@ -843,7 +878,7 @@ pub(crate) fn list(
     }
     let mut collector = ListCollector::new(MAX_ENTRIES);
     let mut marked = Vec::new();
-    let walker = super::search::walker(base)
+    let walker = super::search::walker(base, include_ignored)
         .max_depth(Some(depth.max(1)))
         .sort_by_file_path(|a, b| a.cmp(b))
         .build();
@@ -875,6 +910,18 @@ pub(crate) fn list(
     let (entries, truncated) = collector.finish();
     let mut result =
         json!({ "path": project.show(base), "entries": entries, "truncated": truncated });
+    if result["entries"].as_array().is_some_and(Vec::is_empty) && !include_ignored && raw != "." {
+        let has_ignored = super::search::walker(base, true)
+            .max_depth(Some(1))
+            .build()
+            .filter_map(Result::ok)
+            .any(|e| e.depth() > 0);
+        if has_ignored {
+            result["ignored_hint"] = json!(
+                "Entries in this directory are excluded by .gitignore/.ignore; pass include_ignored: true to list them."
+            );
+        }
+    }
     if !marked.is_empty() {
         result["protected"] = json!(marked);
         result["protected_note"] = json!(super::search::PROTECTED_NOTE);
@@ -888,12 +935,9 @@ mod tests {
 
     fn rep(old: &str, new: &str, all: bool) -> Replacement {
         Replacement {
-            old_string: Some(old.into()),
+            old_string: old.into(),
             new_string: new.into(),
             replace_all: all,
-            start_line: None,
-            end_line: None,
-            rev: None,
         }
     }
 
@@ -902,7 +946,7 @@ mod tests {
         edit: &Replacement,
         shown: &str,
     ) -> Result<(String, usize), ToolError> {
-        apply(text, edit, shown, None, None, borril_kernel::mask_text, &[])
+        apply(text, edit, shown, None)
     }
 
     #[test]
@@ -1238,7 +1282,7 @@ mod tests {
     }
 
     #[test]
-    fn line_range_edit_and_multi_edit_require_matching_rev_and_protect_secrets() {
+    fn edit_lines_requires_matching_rev_and_protects_secrets() {
         let (root, project) = temp_project("line-range-edit");
         let file_path = root.join("src.rs");
         std::fs::write(
@@ -1252,34 +1296,26 @@ mod tests {
         let rev = read_out.content["rev"].as_str().unwrap().to_string();
         assert_eq!(rev.len(), 8);
 
-        let stale = edit(
+        let stale = edit_lines(
             &project,
             "src.rs",
-            &Replacement {
-                old_string: None,
-                new_string: "fn updated() {}".into(),
-                replace_all: false,
-                start_line: Some(2),
-                end_line: Some(3),
-                rev: Some("deadbeef".into()),
-            },
+            "deadbeef",
+            2,
+            Some(3),
+            "fn updated() {}",
             &no_secret,
             &[],
         )
         .unwrap_err();
         assert!(stale.to_string().contains("revision mismatch"), "{stale}");
 
-        let edited = edit(
+        let edited = edit_lines(
             &project,
             "src.rs",
-            &Replacement {
-                old_string: None,
-                new_string: "fn two_three() {}".into(),
-                replace_all: false,
-                start_line: Some(2),
-                end_line: Some(3),
-                rev: Some(rev),
-            },
+            &rev,
+            2,
+            Some(3),
+            "fn two_three() {}",
             &no_secret,
             &[],
         )
@@ -1290,64 +1326,11 @@ mod tests {
             "fn one() {}\nfn two_three() {}\nfn four() {}\n"
         );
 
-        let overlap = multi_edit(
-            &project,
-            "src.rs",
-            &[
-                Replacement {
-                    old_string: None,
-                    new_string: "a".into(),
-                    replace_all: false,
-                    start_line: Some(1),
-                    end_line: Some(2),
-                    rev: None,
-                },
-                Replacement {
-                    old_string: None,
-                    new_string: "b".into(),
-                    replace_all: false,
-                    start_line: Some(2),
-                    end_line: Some(3),
-                    rev: None,
-                },
-            ],
-            Some(&rev2),
-            &no_secret,
-            &[],
-        )
-        .unwrap_err();
-        assert!(overlap.to_string().contains("overlapping"), "{overlap}");
-
-        let multi = multi_edit(
-            &project,
-            "src.rs",
-            &[
-                Replacement {
-                    old_string: None,
-                    new_string: "fn first() {}\nfn first_extra() {}".into(),
-                    replace_all: false,
-                    start_line: Some(1),
-                    end_line: Some(1),
-                    rev: None,
-                },
-                Replacement {
-                    old_string: None,
-                    new_string: String::new(),
-                    replace_all: false,
-                    start_line: Some(3),
-                    end_line: Some(3),
-                    rev: None,
-                },
-            ],
-            Some(&rev2),
-            &no_secret,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(multi.content["replacements"], 2);
+        let deleted = edit_lines(&project, "src.rs", &rev2, 3, None, "", &no_secret, &[]).unwrap();
+        assert_ne!(deleted.content["rev"].as_str().unwrap(), rev2);
         assert_eq!(
             std::fs::read_to_string(&file_path).unwrap(),
-            "fn first() {}\nfn first_extra() {}\nfn two_three() {}\n"
+            "fn one() {}\nfn two_three() {}\n"
         );
 
         let env_path = root.join(".env");
@@ -1360,34 +1343,26 @@ mod tests {
         let env_read = read(&project, ".env", None, None, &is_env, &[]).unwrap();
         let env_rev = env_read.content["rev"].as_str().unwrap().to_string();
 
-        let blocked = edit(
+        let blocked = edit_lines(
             &project,
             ".env",
-            &Replacement {
-                old_string: None,
-                new_string: "API_KEY=changed".into(),
-                replace_all: false,
-                start_line: Some(1),
-                end_line: Some(1),
-                rev: Some(env_rev.clone()),
-            },
+            &env_rev,
+            1,
+            Some(1),
+            "API_KEY=changed",
             &is_env,
             &[],
         )
         .unwrap_err();
         assert!(blocked.to_string().contains("masked secrets"), "{blocked}");
 
-        edit(
+        edit_lines(
             &project,
             ".env",
-            &Replacement {
-                old_string: None,
-                new_string: "PORT=8080".into(),
-                replace_all: false,
-                start_line: Some(2),
-                end_line: Some(2),
-                rev: Some(env_rev),
-            },
+            &env_rev,
+            2,
+            Some(2),
+            "PORT=8080",
             &is_env,
             &[],
         )

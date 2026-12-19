@@ -113,6 +113,7 @@ impl SubagentResult {
             content,
             profile_patch: None,
             trust: TrustLevel::UntrustedExternal,
+            attachments: Vec::new(),
         }
     }
 
@@ -3107,6 +3108,7 @@ fn tool_ok(content: Value) -> ToolExecutionOutcome {
         raw_byte_len,
         profile_patch: None,
         trust: TrustLevel::Trusted,
+        attachments: Vec::new(),
     }
 }
 

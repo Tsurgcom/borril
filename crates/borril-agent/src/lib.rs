@@ -100,10 +100,17 @@ pub fn home_dir() -> Option<PathBuf> {
 }
 
 /// The file tools that reveal what a file holds, which the secret rules cover.
-pub const SECRET_TOOLS: &[&str] = &["read", "grep", "edit", "multi_edit"];
+pub const SECRET_TOOLS: &[&str] = &[
+    "read",
+    "view_image",
+    "grep",
+    "edit",
+    "edit_lines",
+    "multi_edit",
+];
 
 /// The file tools that change files, which `accept-edits` allows inside the project.
-pub const EDIT_TOOLS: &[&str] = &["write", "edit", "multi_edit"];
+pub const EDIT_TOOLS: &[&str] = &["write", "edit", "edit_lines", "multi_edit"];
 
 /// How much the agent may do without asking.
 ///

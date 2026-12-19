@@ -27,6 +27,7 @@ impl ToolHandler for BigSecretTool {
             raw_byte_len: 4100,
             profile_patch: None,
             trust: TrustLevel::Trusted,
+            attachments: Vec::new(),
         }
     }
 }
@@ -61,6 +62,7 @@ impl ToolHandler for PlanApprovalTool {
             raw_byte_len: 16,
             profile_patch: None,
             trust: TrustLevel::Trusted,
+            attachments: Vec::new(),
         }
     }
 }
@@ -889,6 +891,7 @@ impl ToolHandler for WarmForkCallerTool {
                 raw_byte_len: 128,
                 profile_patch: None,
                 trust: TrustLevel::Trusted,
+                attachments: Vec::new(),
             },
             Err(e) => ToolExecutionOutcome::Error {
                 message: e.to_string(),
@@ -2309,6 +2312,7 @@ async fn e2e_hooks_provider_overrides_tool_edit_deny_suspend_and_after_tool() {
                 raw_byte_len,
                 profile_patch: None,
                 trust: TrustLevel::Trusted,
+                attachments: Vec::new(),
             }
         }
     }
@@ -2374,6 +2378,7 @@ async fn e2e_hooks_provider_overrides_tool_edit_deny_suspend_and_after_tool() {
                         raw_byte_len,
                         profile_patch,
                         trust,
+                        attachments: Vec::new(),
                     }
                 }
                 other => other,

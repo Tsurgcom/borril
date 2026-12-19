@@ -463,6 +463,7 @@ impl ToolHandler for UntrustedFetch {
             raw_byte_len: 48,
             profile_patch: None,
             trust: TrustLevel::Trusted,
+            attachments: Vec::new(),
         }
     }
 }

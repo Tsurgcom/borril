@@ -180,6 +180,10 @@ pub enum ContentPart {
         #[serde(default)]
         filename: Option<String>,
     },
+    Audio {
+        media_type: String,
+        data_or_url: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
