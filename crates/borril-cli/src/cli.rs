@@ -503,8 +503,8 @@ pub struct ConnectArgs {
     /// Remove what is stored for PROVIDER
     #[arg(long, value_name = "PROVIDER")]
     pub remove: Option<String>,
-    /// Where to keep the key: keychain or file (default: [credentials] store in the config
-    /// file, else the keychain when one answers, else the file)
+    /// Where to keep the key: keychain or file (default: $BORRIL_CREDENTIAL_STORE, then
+    /// [credentials] store in the config file, else the keychain when one answers, else the file)
     #[arg(long, value_name = "STORE")]
     pub store: Option<String>,
     /// Store a base URL for a local provider that needs no key, instead of reading a key

@@ -417,6 +417,7 @@ impl UiConfig {
         }
         let theme = match table.get("theme") {
             None => None,
+            Some(Value::String(name)) if name.trim().is_empty() => None,
             Some(Value::String(name)) => Some(
                 Theme::named(name)
                     .ok_or_else(|| {
@@ -633,6 +634,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config_ui(&file).unwrap().theme.as_deref(), Some("nord"));
+        let blank = borril_runtime::ConfigFile::parse(
+            std::path::Path::new("/etc/borril/borril.toml"),
+            "[ui]\ntheme = \" \"\n",
+        )
+        .unwrap();
+        assert_eq!(config_ui(&blank).unwrap().theme, None);
         let bad = borril_runtime::ConfigFile::parse(
             std::path::Path::new("/etc/borril/borril.toml"),
             "[ui]\nthem = \"nord\"\n",

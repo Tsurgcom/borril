@@ -202,6 +202,7 @@ rules = []
 
 # Appearance of the `borril` terminal interface. The `borril` CLI reads this table itself.
 # --theme and BORRIL_THEME win over theme; /theme switches a running chat.
+# A blank theme counts as unset and uses ansi.
 # [ui]
 # theme = "ansi"                       # ansi, borril, daylight, nord, dracula,
 #                                      # gruvbox, solarized-dark, solarized-light, mono

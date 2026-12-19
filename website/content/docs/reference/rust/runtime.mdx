@@ -33,6 +33,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `BorrilRuntime::builder()` and `RuntimeBuilder::new()` return a builder with an in-memory SQLite store, the built-in model catalog, the `development` profile and no providers. Every method takes `self` and returns `Self`, except `limit`, which returns `Result<Self, RuntimeError>`.
 
+Without the builder, `BorrilRuntime::new(store, hygiene)`, `with_telemetry(store, hygiene, telemetry)`, `with_telemetry_and_catalog(store, hygiene, telemetry, catalog)` and `with_telemetry_and_catalog_and_maintenance(store, hygiene, telemetry, catalog, maintenance)` build a runtime over an existing store; the last one with `maintenance = false` is for read-only or inspection runtimes, such as one over `SqliteStore::open_file_read_only` or `PostgresStore::connect_read_only`, so opening the store starts no work of its own.
+
 ### Storage
 
 | Method | Does |
@@ -41,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `sqlite_synchronous(SqliteSynchronous)` | Sets SQLite's `synchronous` pragma for `sqlite_file`. `Full` by default. |
 | `store(Arc<dyn BorrilStore>)` | Uses a store you opened, such as a `PostgresStore` or a `SqliteStore` with custom options. See [Stores](/docs/reference/rust/stores). |
 | `exclusive_store(bool)` | Declares that this runtime is the only process using its store. |
-| `maintenance(bool)` | With `false`, starts no recovery and no recovery, idle-compaction or schedule sweeps, so no turn runs unless you start one. For short-lived tools that only read or delete data. |
+| `maintenance(bool)` | With `false`, starts no recovery, idle-compaction or schedule sweeps, so no turn runs unless you start one. For short-lived tools that only read or delete data. |
 | `lease_duration(Duration)` | Sets how long an instance's lease lasts before another process may take it over. 60 seconds by default, at least 1 second. |
 
 ### Models
