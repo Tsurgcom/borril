@@ -1474,7 +1474,7 @@ fn git_ok(args: &[String], sandboxed: bool) -> bool {
             if b.starts_with("--") {
                 names_option(a, b, "")
             } else {
-                a.starts_with(b)
+                names_option(a, b, "efABCm")
             }
         })
     }) {
@@ -2060,6 +2060,8 @@ mod tests {
             ("git diff --out=/etc/x", false),
             ("git log --upload=evil", false),
             ("git diff --no-ind a b", false),
+            ("git grep -nOsh x", false),
+            ("git grep -iO x", false),
             ("git branch -D main", true),
             ("git branch new-feature", true),
             ("git tag v1", true),
