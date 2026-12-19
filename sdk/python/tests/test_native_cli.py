@@ -404,7 +404,11 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cleared.wait(), 0)
         files = list((home / "history").glob("*.jsonl"))
         self.assertEqual(len(files), 1)
-        self.assertEqual(json.loads(files[0].read_text().strip()), "/exit")
+        header, *records = [
+            json.loads(line) for line in files[0].read_text().splitlines()
+        ]
+        self.assertEqual(list(header), ["history_user"])
+        self.assertEqual(records, ["/exit"])
 
     async def test_agents_delete_json_reports_an_empty_database_on_a_terminal(
         self,
