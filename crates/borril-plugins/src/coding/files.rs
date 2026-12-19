@@ -59,7 +59,7 @@ impl<'a> LineMasking<'a> {
         Self {
             lines: borril_kernel::LineMasker::for_file(&path.to_string_lossy(), secret),
             known,
-            hidden: known.iter().any(|value| value.contains('\n')),
+            hidden: secret || known.iter().any(|value| value.contains('\n')),
         }
     }
 
