@@ -19,41 +19,82 @@ pub(crate) fn new_rev_key() -> RevKey {
     key
 }
 
-fn keyed_hasher(key: &RevKey) -> Sha256 {
-    let mut hasher = Sha256::new();
-    hasher.update(key);
-    hasher
+struct RevHasher {
+    plain: Sha256,
+    keyed: Sha256,
 }
 
-fn rev_hex(hasher: Sha256) -> String {
-    let digest = hasher.finalize();
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}",
-        digest[0], digest[1], digest[2], digest[3]
-    )
+impl RevHasher {
+    fn new(key: &RevKey) -> Self {
+        let mut keyed = Sha256::new();
+        keyed.update(key);
+        Self {
+            plain: Sha256::new(),
+            keyed,
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        self.plain.update(bytes);
+        self.keyed.update(bytes);
+    }
+
+    fn finish(self, hidden: bool) -> String {
+        let digest = if hidden { self.keyed } else { self.plain }.finalize();
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        )
+    }
 }
 
-pub(crate) fn file_rev(key: &RevKey, bytes: &[u8]) -> String {
-    let mut hasher = keyed_hasher(key);
-    hasher.update(bytes);
-    rev_hex(hasher)
+struct LineMasking<'a> {
+    lines: borril_kernel::LineMasker,
+    known: &'a [String],
+    hidden: bool,
+}
+
+impl<'a> LineMasking<'a> {
+    fn new(path: &Path, secret: bool, known: &'a [String]) -> Self {
+        Self {
+            lines: borril_kernel::LineMasker::for_file(&path.to_string_lossy(), secret),
+            known,
+            hidden: known.iter().any(|value| value.contains('\n')),
+        }
+    }
+
+    fn line(&mut self, text: &str) -> String {
+        let masked = self.lines.mask_line(&replace_known(text, self.known));
+        self.hidden |= masked != text;
+        masked
+    }
+}
+
+fn file_rev(project: &Project, path: &Path, secret: bool, known: &[String], text: &str) -> String {
+    let mut masking = LineMasking::new(path, secret, known);
+    for line in text.split_inclusive('\n') {
+        if masking.hidden {
+            break;
+        }
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        masking.line(line.strip_suffix('\r').unwrap_or(line));
+    }
+    let mut hasher = RevHasher::new(&project.rev_key);
+    hasher.update(text.as_bytes());
+    hasher.finish(masking.hidden)
 }
 
 struct HashingReader<R> {
     inner: R,
-    hasher: Sha256,
+    hasher: RevHasher,
 }
 
 impl<R> HashingReader<R> {
     fn new(key: &RevKey, inner: R) -> Self {
         Self {
             inner,
-            hasher: keyed_hasher(key),
+            hasher: RevHasher::new(key),
         }
-    }
-
-    fn finish_rev(self) -> String {
-        rev_hex(self.hasher)
     }
 }
 
@@ -276,9 +317,7 @@ pub(crate) fn read(
 ) -> Result<ToolOutput, ToolError> {
     let resolved = project.resolve(raw)?;
     let path = &resolved.real;
-    let is_secret = secret(path);
-    let name = path.to_string_lossy();
-    let mut line_masker = borril_kernel::LineMasker::for_file(&name, is_secret);
+    let mut masking = LineMasking::new(path, secret(path), known);
     let meta = std::fs::metadata(path).map_err(|e| io_error(project, path, e))?;
     if meta.is_dir() {
         return Err(ToolError::model(format!(
@@ -337,8 +376,8 @@ pub(crate) fn read(
         total += 1;
         let text = String::from_utf8_lossy(&raw_line);
         let text = text.strip_suffix('\r').unwrap_or(&text);
-        let masked = if total < start || (total < end && !cut_short) {
-            line_masker.mask_line(&replace_known(text, known))
+        let masked = if total < start || (total < end && !cut_short) || !masking.hidden {
+            masking.line(text)
         } else {
             String::new()
         };
@@ -361,7 +400,7 @@ pub(crate) fn read(
         used += cost;
         last = total;
     }
-    let rev = reader.into_inner().finish_rev();
+    let rev = reader.into_inner().hasher.finish(masking.hidden);
     if total > 0 && start > total {
         return Err(ToolError::model(format!(
             "offset {start} is past the end of {}, which has {total} lines",
@@ -573,12 +612,13 @@ pub(crate) fn write(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(io_error(project, &resolved.real, e)),
     };
-    let mask = masker(&resolved.real, secret(&resolved.real));
+    let is_secret = secret(&resolved.real);
+    let mask = masker(&resolved.real, is_secret);
     if let Some(old) = before.as_deref() {
         check_masked_write(&shown, old, content, mask, known)?;
     }
     let created = write_atomically(project, &resolved.real, content)?;
-    let rev = file_rev(&project.rev_key, content.as_bytes());
+    let rev = file_rev(project, &resolved.real, is_secret, known, content);
     let result = json!({
         "path": shown,
         "rev": rev,
@@ -619,17 +659,10 @@ fn line_byte_spans(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-fn check_rev(
-    key: &RevKey,
-    shown: &str,
-    text: &str,
-    expected: &str,
-    label: &str,
-) -> Result<(), ToolError> {
-    let actual = file_rev(key, text.as_bytes());
+fn check_rev(shown: &str, actual: &str, expected: &str) -> Result<(), ToolError> {
     if expected.trim() != actual {
         return Err(ToolError::model(format!(
-            "{label}revision mismatch for {shown}: expected {}, current is {actual}. \
+            "revision mismatch for {shown}: expected {}, current is {actual}. \
              Re-read the target lines before editing.",
             expected.trim()
         )));
@@ -797,11 +830,12 @@ pub(crate) fn edit(
     let resolved = project.resolve_for_write(raw)?;
     let shown = project.show(&resolved.real);
     let text = read_text(project, &resolved.real)?;
-    let mask = masker(&resolved.real, secret(&resolved.real));
+    let is_secret = secret(&resolved.real);
+    let mask = masker(&resolved.real, is_secret);
     let (updated, replaced) = apply(&text, edit, &shown, None)?;
     check_masked_write(&shown, &text, &updated, mask, known)?;
     write_atomically(project, &resolved.real, &updated)?;
-    let rev = file_rev(&project.rev_key, updated.as_bytes());
+    let rev = file_rev(project, &resolved.real, is_secret, known, &updated);
     let result = json!({ "path": shown, "rev": rev, "replacements": replaced });
     Ok(with_diff(
         result,
@@ -825,14 +859,19 @@ pub(crate) fn edit_lines(
     let resolved = project.resolve_for_write(raw)?;
     let shown = project.show(&resolved.real);
     let text = read_text(project, &resolved.real)?;
-    check_rev(&project.rev_key, &shown, &text, rev, "")?;
+    let is_secret = secret(&resolved.real);
+    check_rev(
+        &shown,
+        &file_rev(project, &resolved.real, is_secret, known, &text),
+        rev,
+    )?;
     let end_line = end_line.unwrap_or(start_line);
-    let mask = masker(&resolved.real, secret(&resolved.real));
+    let mask = masker(&resolved.real, is_secret);
     let (updated, span) = apply_line_range(&text, start_line, end_line, new_string, &shown, "")?;
     check_secret_range(&shown, &text, span, mask, known)?;
     check_masked_write(&shown, &text, &updated, mask, known)?;
     write_atomically(project, &resolved.real, &updated)?;
-    let next_rev = file_rev(&project.rev_key, updated.as_bytes());
+    let next_rev = file_rev(project, &resolved.real, is_secret, known, &updated);
     let result = json!({
         "path": shown,
         "rev": next_rev,
@@ -860,7 +899,8 @@ pub(crate) fn multi_edit(
     let resolved = project.resolve_for_write(raw)?;
     let shown = project.show(&resolved.real);
     let original = read_text(project, &resolved.real)?;
-    let mask = masker(&resolved.real, secret(&resolved.real));
+    let is_secret = secret(&resolved.real);
+    let mask = masker(&resolved.real, is_secret);
     let mut text = original.clone();
     let mut replaced = 0;
     for (i, one) in edits.iter().enumerate() {
@@ -876,7 +916,7 @@ pub(crate) fn multi_edit(
     check_masked_write(&shown, &original, &text, mask, known)
         .map_err(|e| ToolError::model(format!("{e} No edit was made: the file is unchanged.")))?;
     write_atomically(project, &resolved.real, &text)?;
-    let rev = file_rev(&project.rev_key, text.as_bytes());
+    let rev = file_rev(project, &resolved.real, is_secret, known, &text);
     let result =
         json!({ "path": shown, "rev": rev, "edits": edits.len(), "replacements": replaced });
     Ok(with_diff(
@@ -1339,6 +1379,73 @@ mod tests {
         let stale =
             edit_lines(&project, ".env", &rev, 2, None, "PORT=8080", &is_env, &[]).unwrap_err();
         assert!(stale.to_string().contains("revision mismatch"), "{stale}");
+    }
+
+    #[test]
+    fn rev_of_a_file_with_nothing_masked_is_the_same_after_a_restart() {
+        let (root, project) = temp_project("rev-plain");
+        let raw = "fn one() {}\nfn two() {}\n";
+        std::fs::write(root.join("lib.rs"), raw).unwrap();
+        let no_secret = |_: &Path| false;
+        let restarted = Project {
+            rev_key: new_rev_key(),
+            ..project.clone()
+        };
+
+        let rev = read(&project, "lib.rs", None, None, &no_secret, &[])
+            .unwrap()
+            .content["rev"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let digest = Sha256::digest(raw.as_bytes());
+        let plain = format!(
+            "{:02x}{:02x}{:02x}{:02x}",
+            digest[0], digest[1], digest[2], digest[3]
+        );
+        assert_eq!(rev, plain);
+
+        let edited = edit_lines(
+            &restarted,
+            "lib.rs",
+            &rev,
+            2,
+            None,
+            "fn deux() {}",
+            &no_secret,
+            &[],
+        )
+        .unwrap();
+        let after = read(&project, "lib.rs", None, None, &no_secret, &[]).unwrap();
+        assert_eq!(edited.content["rev"], after.content["rev"]);
+    }
+
+    #[test]
+    fn rev_is_keyed_when_a_known_secret_is_past_the_lines_read() {
+        let (root, project) = temp_project("rev-known");
+        std::fs::write(
+            root.join("app.py"),
+            "a = 1\nb = 2\ntoken = 'hunter2hunter2'\n",
+        )
+        .unwrap();
+        let no_secret = |_: &Path| false;
+        let known = vec!["hunter2hunter2".to_string()];
+        let restarted = Project {
+            rev_key: new_rev_key(),
+            ..project.clone()
+        };
+
+        let first = read(&project, "app.py", None, Some(1), &no_secret, &known).unwrap();
+        let rev = first.content["rev"].as_str().unwrap();
+        let other = read(&restarted, "app.py", None, Some(1), &no_secret, &known).unwrap();
+        assert_ne!(other.content["rev"].as_str().unwrap(), rev);
+
+        let edited = edit_lines(
+            &project, "app.py", rev, 1, None, "a = 3", &no_secret, &known,
+        )
+        .unwrap();
+        let after = read(&project, "app.py", None, Some(1), &no_secret, &known).unwrap();
+        assert_eq!(edited.content["rev"], after.content["rev"]);
     }
 
     #[test]
