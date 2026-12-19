@@ -123,18 +123,20 @@ fn postgres_identity(url: &str, schema: Option<&str>) -> String {
     } else {
         scheme
     };
-    let at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(at);
-    let authority = match authority.rsplit_once('@') {
-        Some((userinfo, host)) => {
+    let query_at = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (user, rest) = match rest[..query_at].rfind('@') {
+        Some(at) => {
+            let userinfo = &rest[..at];
             let user = userinfo.split_once(':').map_or(userinfo, |(user, _)| user);
-            if user.is_empty() {
-                host.to_string()
-            } else {
-                format!("{user}@{host}")
-            }
+            (Some(user).filter(|u| !u.is_empty()), &rest[at + 1..])
         }
-        None => authority.to_string(),
+        None => (None, rest),
+    };
+    let at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, tail) = rest.split_at(at);
+    let authority = match user {
+        Some(user) => format!("{user}@{host}"),
+        None => host.to_string(),
     };
     let tail = match tail.split_once('?') {
         Some((path, query)) => {
@@ -142,7 +144,7 @@ fn postgres_identity(url: &str, schema: Option<&str>) -> String {
                 .split('&')
                 .filter(|pair| {
                     let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
-                    !key.eq_ignore_ascii_case("password")
+                    !borrild::db::is_secret_url_key(key)
                 })
                 .collect();
             if query.is_empty() {
@@ -183,6 +185,7 @@ pub fn display_db(db: &str) -> String {
         Ok(borrild::StoreLocation::Postgres { url, schema: named }) => {
             postgres_identity(&url, named.as_deref().or(schema))
         }
+        Err(_) if raw.contains("://") => postgres_identity(raw, schema),
         Err(_) => db.trim().to_string(),
     }
 }
@@ -253,6 +256,26 @@ pub fn remove_file(path: &Path) -> std::io::Result<()> {
 /// Returns an error when the file exists but cannot be removed.
 pub fn remove(data_dir: &Path, template: &str, user: &str, db: &str) -> std::io::Result<()> {
     remove_file(&path(data_dir, template, user, db))
+}
+
+/// The users who have a history file for `template` in `db` under `data_dir`, found from the
+/// file names, so only users whose names appear unchanged in them; sorted.
+pub fn stored_users(data_dir: &Path, template: &str, db: &str) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(data_dir.join("history")) else {
+        return Vec::new();
+    };
+    let mut users: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (user, _) = name.strip_suffix(".jsonl")?.rsplit_once('-')?;
+            (safe_name(user) == user && path(data_dir, template, user, db) == entry.path())
+                .then(|| user.to_string())
+        })
+        .collect();
+    users.sort();
+    users.dedup();
+    users
 }
 
 fn current_uid() -> Option<u32> {
@@ -1216,5 +1239,50 @@ mod tests {
             display_db("postgres://ada:***@db.local/app (schema tenant)"),
             "postgres://ada@db.local/app (schema tenant)"
         );
+    }
+
+    #[test]
+    fn display_db_hides_encoded_query_passwords_and_userinfo_with_slashes() {
+        for (raw, shown) in [
+            (
+                "postgres://ada@db.local/app?pass%77ord=s3cret&sslmode=require",
+                "postgres://ada@db.local/app?sslmode=require",
+            ),
+            (
+                "postgres://db.local/app?PASSWORD=s3cret",
+                "postgres://db.local/app",
+            ),
+            (
+                "postgres://db.local/app?sslpassword=s3cret&%70assword=s3cret",
+                "postgres://db.local/app",
+            ),
+            (
+                "postgresql://ada:s3/cr@et@db.local:5432/app",
+                "postgres://ada@db.local:5432/app",
+            ),
+            (
+                "mysql://ada:s3cret@db.local/app",
+                "mysql://ada@db.local/app",
+            ),
+        ] {
+            let got = display_db(raw);
+            assert_eq!(got, shown, "{raw}");
+            assert!(!got.contains("s3"), "{got}");
+        }
+    }
+
+    #[test]
+    fn stored_users_finds_history_files_of_one_agent_and_database() {
+        let dir = std::env::temp_dir().join(format!("borril-history-users-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        append(&path(&dir, "agent", "ada", "db"), "hi").unwrap();
+        append(&path(&dir, "agent", "bob-2", "db"), "hi").unwrap();
+        append(&path(&dir, "agent", "cy", "other.db"), "hi").unwrap();
+        append(&path(&dir, "other", "dee", "db"), "hi").unwrap();
+        assert_eq!(stored_users(&dir, "agent", "db"), ["ada", "bob-2"]);
+        remove(&dir, "agent", "ada", "db").unwrap();
+        assert_eq!(stored_users(&dir, "agent", "db"), ["bob-2"]);
+        assert!(stored_users(&dir.join("missing"), "agent", "db").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

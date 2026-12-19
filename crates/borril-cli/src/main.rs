@@ -544,17 +544,7 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
             Ok((Started::Python(host), link))
         }
         Target::Json { path, model, db } => {
-            let model_name = model.clone().or_else(|| {
-                std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                    .and_then(|value| {
-                        value
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-            });
+            let model_name = model.clone().or_else(|| json_file_model(&path));
             let mut agent = agent_file::load(&path)?;
             if let Some(model) = model {
                 agent = agent.model(model);
@@ -1149,24 +1139,57 @@ fn trust_prompt(coding: &Coding) -> Option<ui::TrustPrompt> {
     })
 }
 
+fn json_file_model(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|value| {
+            value
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+}
+
 async fn first_run(target: Target) -> Result<Target, String> {
     let model = match &target {
-        Target::Coding(coding) => coding.model.clone(),
-        Target::Personal { model, .. } => model.clone(),
-        _ => return Ok(target),
+        Target::Coding(coding) => Some(coding.model.clone()),
+        Target::Personal { model, .. } => Some(model.clone()),
+        Target::Json { path, model, .. } => model.clone().or_else(|| json_file_model(path)),
+        Target::Python(t) => t.model.clone(),
     };
-    let provider = model.split_once('/').map_or("", |(p, _)| p).to_string();
     let switched = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
         let creds = borril_cli::credentials::Credentials::from_env(env_var)?;
         let loaded = creds.load()?;
         let catalog = borril_cli::connect::cli_catalog(env_var)?;
-        let Some(info) = catalog.provider(&provider) else {
+        let provider = match &model {
+            Some(model) => {
+                let provider = model.split_once('/').map_or("", |(p, _)| p).to_string();
+                let Some(info) = catalog.provider(&provider) else {
+                    return Ok(None);
+                };
+                if borril_cli::connect::provider_ready(&info, &loaded.given) {
+                    return Ok(None);
+                }
+                eprintln!("{model} needs credentials for {provider}, and none are stored.");
+                Some(provider)
+            }
+            None => {
+                if catalog
+                    .providers()
+                    .iter()
+                    .any(|info| borril_cli::connect::provider_ready(info, &loaded.given))
+                {
+                    return Ok(None);
+                }
+                eprintln!("No model provider has credentials stored yet.");
+                None
+            }
+        };
+        let Some(provider) = provider else {
+            borril_cli::connect::setup_interactive(&catalog, &creds, None)?;
             return Ok(None);
         };
-        if borril_cli::connect::provider_ready(&info, &loaded.given) {
-            return Ok(None);
-        }
-        eprintln!("{model} needs credentials for {provider}, and none are stored.");
         match borril_cli::connect::setup_interactive(&catalog, &creds, Some(&provider))? {
             Some(connected) if connected.provider != provider => {
                 let model = borril_cli::connect::model_for(&catalog, &connected.provider);
@@ -1193,6 +1216,15 @@ async fn first_run(target: Target) -> Result<Target, String> {
             Target::Coding(coding)
         }
         (Target::Personal { db, .. }, Some(model)) => Target::Personal { model, db },
+        (Target::Json { path, db, .. }, Some(model)) => Target::Json {
+            path,
+            model: Some(model),
+            db,
+        },
+        (Target::Python(mut t), Some(model)) => {
+            t.model = Some(model);
+            Target::Python(t)
+        }
         (target, _) => target,
     })
 }
@@ -1883,18 +1915,24 @@ async fn run_target(target: Target, who: Who, opts: OneTurn) -> ExitCode {
     }
 }
 
-fn source_db_path(raw: &str) -> PathBuf {
+fn source_db_path(raw: &str) -> Result<PathBuf, String> {
     match borrild::StoreLocation::parse(raw) {
-        Ok(borrild::StoreLocation::Sqlite(path)) => path,
-        _ => PathBuf::from(raw),
+        Ok(borrild::StoreLocation::Sqlite(path)) => Ok(path),
+        Ok(borrild::StoreLocation::Memory) => {
+            Err("an in-memory database keeps nothing stored to read".into())
+        }
+        Ok(location) => Err(format!(
+            "borril agents reads SQLite files only, not {location}"
+        )),
+        Err(e) => Err(e),
     }
 }
 
 async fn locate(agent: Option<&str>, source: &Source) -> Result<(PathBuf, Option<String>), String> {
-    let source_db = source
-        .db
-        .as_deref()
-        .map(|raw| source_db_path(raw).to_string_lossy().into_owned());
+    let source_db = match source.db.as_deref() {
+        Some(raw) => Some(source_db_path(raw)?.to_string_lossy().into_owned()),
+        None => None,
+    };
     let chat = || -> Result<PathBuf, String> {
         match &source_db {
             Some(db) => Ok(PathBuf::from(db)),
@@ -1935,7 +1973,7 @@ async fn locate(agent: Option<&str>, source: &Source) -> Result<(PathBuf, Option
             _ if db.contains("://") => Err(format!(
                 "{} keeps its agents in {}; borril agents reads SQLite files only",
                 clean_line(agent),
-                clean_line(&db)
+                clean_line(&borril_cli::input_history::display_db(&db))
             )),
             _ => Err(format!(
                 "{} keeps its agents in memory, so nothing is stored to read",
@@ -2123,6 +2161,28 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
         ),
         None => format!("agent {} for every user", clean_line(&template)),
     };
+    let db_arg = borril_cli::input_history::display_db(&db.to_string_lossy());
+    let data_dir = borril_runtime::paths::data_dir(env_var);
+    let row_users: Vec<String> = rows.iter().map(agents::user_of).collect();
+    let leftover: Vec<String> = match &data_dir {
+        Some(dir) => {
+            let candidates = match &user {
+                Some(user) => vec![user.clone()],
+                None => borril_cli::input_history::stored_users(dir, &template, &db_arg),
+            };
+            candidates
+                .into_iter()
+                .filter(|candidate| {
+                    !row_users.contains(candidate)
+                        && std::fs::symlink_metadata(borril_cli::input_history::path(
+                            dir, &template, candidate, &db_arg,
+                        ))
+                        .is_ok()
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
     let mut kept = Vec::new();
     let mut cleaned = None;
     let skip_delete = rows.is_empty();
@@ -2133,20 +2193,40 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
                 "stdin is not a terminal, so borril cannot ask; pass --yes to delete",
             );
         }
-        if !skip_delete {
+        let question = if !skip_delete {
             for line in agents::table(&rows, borril_runtime::time::now_epoch_ms()) {
                 eprintln!("{line}");
             }
-            if !confirm_delete(&format!(
-                "Delete the {whom} in {}? This cannot be undone.",
+            let extra = if leftover.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    ", and the input history left behind by {}",
+                    clean_line(&leftover.join(", "))
+                )
+            };
+            Some(format!(
+                "Delete the {whom} in {}, with their sandbox workspaces and input history{extra}? \
+                 This cannot be undone.",
                 db.display()
-            )) {
-                eprintln!("nothing deleted");
-                return ExitCode::SUCCESS;
-            }
+            ))
+        } else if !leftover.is_empty() {
+            Some(format!(
+                "Nothing is stored for the {whom} in {}, but input history is left behind by {}. \
+                 Remove it?",
+                db.display(),
+                clean_line(&leftover.join(", "))
+            ))
+        } else {
+            None
+        };
+        if let Some(question) = question
+            && !confirm_delete(&question)
+        {
+            eprintln!("nothing deleted");
+            return ExitCode::SUCCESS;
         }
     }
-    let db_arg = borril_cli::input_history::display_db(&db.to_string_lossy());
     let label = terminal_label(user.as_deref().unwrap_or("delete"));
     let remote = if skip_delete {
         None
@@ -2258,7 +2338,8 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
         outcome
     };
     let mut history_failures = Vec::new();
-    if let Some(dir) = borril_runtime::paths::data_dir(env_var) {
+    let mut history_removed = Vec::new();
+    if let Some(dir) = data_dir {
         let mut targets: Vec<borril_kernel::InstanceId> = Vec::new();
         for deletion in &deleted {
             let Some(id) = deletion
@@ -2280,14 +2361,29 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
                 targets.push(id);
             }
         }
+        for left in &leftover {
+            let id = borril_kernel::InstanceId::new(template.clone(), left.clone());
+            if !targets.iter().any(|t| t.canonical() == id.canonical()) {
+                targets.push(id);
+            }
+        }
         for id in targets {
-            if let Err(e) =
-                borril_cli::input_history::remove(&dir, &id.template_id, &id.key, &db_arg)
-            {
-                history_failures.push(json!({
+            let existed = std::fs::symlink_metadata(borril_cli::input_history::path(
+                &dir,
+                &id.template_id,
+                &id.key,
+                &db_arg,
+            ))
+            .is_ok();
+            match borril_cli::input_history::remove(&dir, &id.template_id, &id.key, &db_arg) {
+                Ok(()) if existed && leftover.contains(&id.key) => {
+                    history_removed.push(id.canonical());
+                }
+                Ok(()) => {}
+                Err(e) => history_failures.push(json!({
                     "instance_id": id.canonical(),
                     "error": e.to_string(),
-                }));
+                })),
             }
         }
     }
@@ -2305,6 +2401,9 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
         if !history_failures.is_empty() {
             report["history_errors"] = json!(history_failures);
         }
+        if !history_removed.is_empty() {
+            report["leftover_history_removed"] = json!(history_removed);
+        }
         println!("{report}");
     } else {
         for deletion in &deleted {
@@ -2314,7 +2413,13 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
                 deletion["history_entries"]
             );
         }
-        if deleted.is_empty() && failure.is_none() {
+        for id in &history_removed {
+            println!(
+                "removed the input history left behind by {}",
+                clean_line(id)
+            );
+        }
+        if deleted.is_empty() && failure.is_none() && history_removed.is_empty() {
             println!("nothing stored for {whom} in {}", db.display());
         }
         if let Some(root) = cleaned.filter(|_| !deleted.is_empty()) {
@@ -2460,14 +2565,15 @@ fn db_problem(db: &str) -> Option<String> {
     }
 }
 
-async fn schema_info(db: &str, profile: &str, doctor: &mut Doctor) -> Value {
-    let status = match borrild::StoreLocation::parse(db) {
+async fn schema_info(raw_db: &str, profile: &str, doctor: &mut Doctor) -> Value {
+    let db = borril_cli::input_history::display_db(raw_db);
+    let status = match borrild::StoreLocation::parse(raw_db) {
         Ok(location) => location.schema_status().await,
         Err(e) => Err(e),
     };
     let status = match status {
         Ok(status) => status,
-        Err(_) if !db.contains("://") && !Path::new(db).exists() => {
+        Err(_) if !raw_db.contains("://") && !Path::new(raw_db).exists() => {
             return json!({ "exists": false, "build": borril_runtime::store::upgrade::CURRENT_SCHEMA_VERSION });
         }
         Err(e) => {
@@ -2754,7 +2860,11 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
         "profile": profile_info,
         "providers": providers,
         "keystore": credentials,
-        "db": { "path": db, "source": db_source, "schema": schema },
+        "db": {
+            "path": db.as_deref().map(borril_cli::input_history::display_db),
+            "source": db_source,
+            "schema": schema,
+        },
         "sandbox": { "bwrap": bwrap.map(|p| p.display().to_string()) },
         "agent_bash": agent_bash,
         "agent": agent_extensions,

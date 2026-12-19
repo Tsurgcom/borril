@@ -641,6 +641,111 @@ async fn agents_delete_reports_input_history_removal_failure() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_delete_all_users_finishes_history_cleanup_on_retry() {
+    let dir = temp_dir("borril_cli_delete_all_retry");
+    let home = temp_dir("borril_cli_delete_all_retry_home");
+    let db = dir.join("coach.borril.db");
+    let launched = seeded(&db).await;
+    launched
+        .runtime
+        .shutdown_with_timeout(std::time::Duration::from_secs(5))
+        .await;
+    drop(launched);
+    let db_text = db.to_string_lossy().into_owned();
+    let ada = borril_cli::input_history::path(&home, "coach", "ada", &db_text);
+    borril_cli::input_history::append(&ada, "remember ada").unwrap();
+    let bob = borril_cli::input_history::path(&home, "coach", "bob", &db_text);
+    std::fs::create_dir_all(&bob).unwrap();
+    let run = || {
+        Command::new(env!("CARGO_BIN_EXE_borril"))
+            .args([
+                "agents",
+                "delete",
+                "coach",
+                "--all-users",
+                "--yes",
+                "--json",
+            ])
+            .arg("--db")
+            .arg(&db)
+            .env("USER", "ada")
+            .env("BORRIL_HOME", &home)
+            .output()
+            .unwrap()
+    };
+    let first = run();
+    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    let report: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(report["deleted"].as_array().unwrap().len(), 2, "{report}");
+    assert_eq!(report["history_errors"][0]["instance_id"], "coach:bob");
+    assert!(!ada.exists());
+    assert!(bob.is_dir());
+    assert_eq!(stored(&db), ["notes:ada", "notes:bob"]);
+
+    std::fs::remove_dir_all(&bob).unwrap();
+    std::fs::write(&bob, "\"remember bob\"\n").unwrap();
+    let retry = run();
+    assert!(retry.status.success(), "{retry:?}");
+    let report: serde_json::Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert_eq!(report["deleted"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        report["leftover_history_removed"][0], "coach:bob",
+        "{report}"
+    );
+    assert!(!bob.exists());
+
+    let done = run();
+    assert!(done.status.success(), "{done:?}");
+    let report: serde_json::Value = serde_json::from_slice(&done.stdout).unwrap();
+    assert!(report.get("leftover_history_removed").is_none(), "{report}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn agents_and_doctor_never_print_database_passwords() {
+    let dir = temp_dir("borril_cli_redact_db");
+    for url in [
+        "postgres://ada:s3cret@db.invalid/app",
+        "postgres://ada:s3/cr@et@db.invalid/app",
+        "postgres://db.invalid/app?pass%77ord=s3cret&sslmode=disable",
+    ] {
+        let listed = Command::new(env!("CARGO_BIN_EXE_borril"))
+            .args(["agents", "list", "--db", url])
+            .env("USER", "ada")
+            .env("BORRIL_HOME", &dir)
+            .output()
+            .unwrap();
+        assert!(!listed.status.success(), "{listed:?}");
+        let stderr = String::from_utf8_lossy(&listed.stderr);
+        assert!(stderr.contains("SQLite files only"), "{stderr}");
+        let leaks = |text: &str| text.contains("s3cret") || text.contains("s3/cr");
+        assert!(!leaks(&*stderr), "{stderr}");
+        assert!(!leaks(&*String::from_utf8_lossy(&listed.stdout)));
+
+        let doctor = Command::new(env!("CARGO_BIN_EXE_borril"))
+            .args(["doctor", "--json", "--db", url])
+            .env("USER", "ada")
+            .env("BORRIL_HOME", &dir)
+            .env("BORRIL_CREDENTIAL_STORE", "file")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&doctor.stdout);
+        let stderr = String::from_utf8_lossy(&doctor.stderr);
+        assert!(!leaks(&*stdout) && !leaks(&*stderr), "{doctor:?}");
+        let report: serde_json::Value = serde_json::from_slice(&doctor.stdout).unwrap();
+        assert!(
+            report["db"]["path"]
+                .as_str()
+                .is_some_and(|path| path.contains("db.invalid")),
+            "{report}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn invalid_ui_theme_is_rejected_before_key_drop_or_attach_daemon_start() {
     let dir = temp_dir("borril_cli_theme_preflight");
