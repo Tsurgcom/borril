@@ -5,6 +5,7 @@ use crate::rules::{
 use crate::shell::{ShellClass, ShellPolicy, classify_shell};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -206,11 +207,15 @@ fn encoded_forms(value: &str) -> Vec<String> {
     forms
 }
 
-fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
+fn strings<'a>(value: &'a Value, out: &mut Vec<Cow<'a, str>>) {
     match value {
-        Value::String(text) => out.push(text),
+        Value::String(text) => out.push(Cow::Borrowed(text)),
+        Value::Number(number) => out.push(Cow::Owned(number.to_string())),
         Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
-        Value::Object(map) => map.values().for_each(|item| strings(item, out)),
+        Value::Object(map) => map.iter().for_each(|(key, item)| {
+            out.push(Cow::Borrowed(key));
+            strings(item, out);
+        }),
         _ => {}
     }
 }
@@ -218,7 +223,7 @@ fn strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
 /// Returns where a secret value that `args` carries was read, if any: the value itself,
 /// percent-encoded with upper- or lower-case hex digits, as hex in either case, or in
 /// standard or URL-safe base64 at any byte alignment, with or without padding, anywhere in
-/// a string argument.
+/// a string argument, an object key or the decimal text of a number.
 pub fn carried_secret<'a>(secrets: &'a BTreeMap<String, String>, args: &Value) -> Option<&'a str> {
     if secrets.is_empty() {
         return None;
