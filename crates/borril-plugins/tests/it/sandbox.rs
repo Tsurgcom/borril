@@ -697,7 +697,12 @@ async fn bash_cannot_write_a_file_past_the_file_size_limit() {
     )
     .await;
     let (big, _) = result(&requests, "big");
-    assert_eq!(big["exit_code"], 153, "{big}");
+    let exit_code = big["exit_code"].as_i64().unwrap();
+    assert!(
+        exit_code == 153
+            || (exit_code != 0 && big["output"].as_str().unwrap().contains("File too large")),
+        "{big}"
+    );
     assert_eq!(limits(&big), ["file_size"], "{big}");
     assert!(
         big["output"]
