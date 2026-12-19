@@ -210,7 +210,14 @@ fn encoded_forms(value: &str) -> Vec<String> {
 fn strings<'a>(value: &'a Value, out: &mut Vec<Cow<'a, str>>) {
     match value {
         Value::String(text) => out.push(Cow::Borrowed(text)),
-        Value::Number(number) => out.push(Cow::Owned(number.to_string())),
+        Value::Number(number) => {
+            out.push(Cow::Owned(number.to_string()));
+            if number.is_f64()
+                && let Some(float) = number.as_f64()
+            {
+                out.push(Cow::Owned(format!("{float}")));
+            }
+        }
         Value::Array(items) => items.iter().for_each(|item| strings(item, out)),
         Value::Object(map) => map.iter().for_each(|(key, item)| {
             out.push(Cow::Borrowed(key));
@@ -223,7 +230,8 @@ fn strings<'a>(value: &'a Value, out: &mut Vec<Cow<'a, str>>) {
 /// Returns where a secret value that `args` carries was read, if any: the value itself,
 /// percent-encoded with upper- or lower-case hex digits, as hex in either case, or in
 /// standard or URL-safe base64 at any byte alignment, with or without padding, anywhere in
-/// a string argument, an object key or the decimal text of a number.
+/// a string argument, an object key or the decimal text of a number, written out in full
+/// without an exponent.
 pub fn carried_secret<'a>(secrets: &'a BTreeMap<String, String>, args: &Value) -> Option<&'a str> {
     if secrets.is_empty() {
         return None;

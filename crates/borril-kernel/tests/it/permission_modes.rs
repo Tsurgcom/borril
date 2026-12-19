@@ -1655,6 +1655,23 @@ fn a_secret_sent_as_an_object_key_or_a_number_asks() {
         ),
         Decision::Run
     );
+    for (secret, args) in [
+        ("10000000000000000000000", json!({ "n": 1e22 })),
+        (
+            "123456789012345680000",
+            json!({ "n": 123_456_789_012_345_680_000_f64 }),
+        ),
+        ("12345678", json!({ "n": 1.2345678e-9 })),
+    ] {
+        let mut digits = secret_settings(PermissionMode::AllowAll);
+        digits.secrets.clear();
+        digits.secrets.insert(secret.into(), ".env".into());
+        assert_eq!(
+            decide(&digits, "fetch", &args, false, false),
+            Decision::AskSecret(".env".into()),
+            "{args}"
+        );
+    }
 }
 
 fn shell_settings(mode: PermissionMode, sandboxed: bool) -> PermissionSettings {
