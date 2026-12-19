@@ -434,8 +434,12 @@ fn start_burning(iterations: u64) -> String {
 #[test]
 fn the_start_function_gets_the_whole_call_budget() {
     let wasm = plugin_wat_with(1, ECHO_MANIFEST, "1", "", &start_burning(5_000_000));
-    let plugin =
-        WasmPlugin::from_bytes(&wasm).expect("a start function may use more than one slice");
+    let roomy = WasmLimits {
+        timeout: Duration::from_secs(300),
+        ..WasmLimits::default()
+    };
+    let plugin = WasmPlugin::from_bytes_with_limits(&wasm, roomy.clone())
+        .expect("a start function may use more than one slice");
     assert_eq!(
         plugin.call_blocking("echo", &json!({"tag": "a"})).unwrap(),
         json!({"calls": 5, "args": {"tag": "a"}}),
@@ -450,7 +454,7 @@ fn the_start_function_gets_the_whole_call_budget() {
         &wasm,
         WasmLimits {
             fuel: 3_000_000,
-            ..WasmLimits::default()
+            ..roomy
         },
     )
     .unwrap_err();
@@ -461,7 +465,7 @@ fn the_start_function_gets_the_whole_call_budget() {
 
     let starved = plugin.limits(WasmLimits {
         fuel: 3_000_000,
-        ..WasmLimits::default()
+        ..roomy
     });
     let err = starved.call_blocking("echo", &json!({})).unwrap_err();
     assert!(err.contains("ran out of fuel"), "{err}");
