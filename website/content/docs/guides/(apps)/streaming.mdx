@@ -114,7 +114,7 @@ A few rules make rendering correct:
 
 - **Treat the final text as the answer.** A failed model call may be retried after some text already streamed. In Python, `TextDelta.stream_gen` increases for the new attempt and a `Retrying` event arrives; discard the partial text when either happens. In Rust, `StreamReset` and `Retrying` mean the same. `TurnCompleted.text` (or `TurnResult.text`) is always the committed answer, so replace what you streamed with it at the end.
 - **Argument deltas are display data.** They let you show a long file write as the model writes it. They may stop short and are never used to run the call; the complete arguments arrive on `ToolCall` / `ToolCallStarted`.
-- **`ToolResult.content` in Python** holds the result of a tool that your process ran and that succeeded. For a failed call, and for tools that run inside the daemon, it is `None`, so use `is_error` and `details`. The SDK fills `content` from your function's return value before Borril masks secrets in it, so don't send it to a browser or log it unfiltered.
+- **`ToolResult.content` in Python** holds the result the model read, with credentials masked as `***`, for every tool, whether your process ran it or it runs inside the daemon. For a failed call it is the error the model was shown, such as `{"error": "..."}`; check `is_error` to tell the two apart.
 - **`details` are for people.** A tool's display details, such as a diff, arrive on the finished event and never reach the model. See [Define tools](/docs/guides/tools#return-a-result).
 - **A cancelled turn** ends with `TurnFailed` whose `code` is `"Cancelled"` in Python, and with a failed `TurnOutcome` in Rust.
 
