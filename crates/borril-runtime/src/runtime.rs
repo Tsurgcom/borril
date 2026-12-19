@@ -2888,6 +2888,13 @@ impl BorrilRuntime {
         plan_exit: Option<Option<PermissionMode>>,
         answerer: borril_kernel::Answerer,
     ) -> Result<(String, EventSubscription, AgentEventSubscription, bool), RuntimeError> {
+        if serde_json::to_string(&(&interaction_id, &decision, &answerer))
+            .is_ok_and(|s| s.contains("\\u0000"))
+        {
+            return Err(RuntimeError::Validation(
+                "the answer contains a NUL character".into(),
+            ));
+        }
         let turn_id = match self
             .answer_interaction(
                 instance_id,

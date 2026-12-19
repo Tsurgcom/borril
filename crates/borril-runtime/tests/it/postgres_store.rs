@@ -496,3 +496,48 @@ async fn a_second_owner_is_refused_and_errors_hide_the_password() {
     assert!(!error.contains(secret), "{error}");
     assert_eq!(schema.open().await.schema_version().await.unwrap(), 20);
 }
+
+#[tokio::test]
+async fn every_entry_point_refuses_a_schema_name_postgres_would_fold_or_inject() {
+    let url = "postgres://nobody@127.0.0.1:1/none";
+    for name in [
+        "",
+        "Support",
+        "1st",
+        "pg_x",
+        "x\"; DROP TABLE t; --",
+        "a b",
+        "-c",
+        &"a".repeat(64),
+    ] {
+        let options = borril_runtime::PostgresOptions {
+            schema: Some(name.to_string()),
+            ..borril_runtime::PostgresOptions::default()
+        };
+        let invalid = |e: StoreError| e.to_string().contains("invalid PostgreSQL schema name");
+        assert!(
+            PostgresStore::connect_with_options(url, options.clone())
+                .await
+                .is_err_and(invalid),
+            "{name}"
+        );
+        assert!(
+            PostgresStore::connect_read_only(url, options.clone())
+                .await
+                .is_err_and(invalid),
+            "{name}"
+        );
+        assert!(
+            PostgresStore::upgrade(url, &options)
+                .await
+                .is_err_and(invalid),
+            "{name}"
+        );
+        assert!(
+            PostgresStore::schema_status(url, &options)
+                .await
+                .is_err_and(invalid),
+            "{name}"
+        );
+    }
+}

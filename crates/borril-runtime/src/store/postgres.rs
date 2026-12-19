@@ -47,8 +47,9 @@ type BoxedParam = Box<dyn ToSql + Sync + Send>;
 pub struct PostgresOptions {
     /// The schema that holds the store's tables, created when missing.
     ///
-    /// `None` uses the first schema on the connection's `search_path`. Names may contain only
-    /// ASCII letters, digits and underscores.
+    /// `None` uses the first schema on the connection's `search_path`. Names have 1 to 63
+    /// lowercase ASCII letters, digits and underscores, start with a letter or underscore and
+    /// do not start with `pg_`.
     pub schema: Option<String>,
     /// The most connections the store keeps open at once.
     pub max_connections: usize,
@@ -131,16 +132,6 @@ impl PostgresStore {
         url: &str,
         options: PostgresOptions,
     ) -> Result<Self, StoreError> {
-        if let Some(schema) = &options.schema
-            && (schema.is_empty()
-                || !schema
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        {
-            return Err(StoreError::Db(format!(
-                "invalid PostgreSQL schema name '{schema}'"
-            )));
-        }
         let target = conn::parse_target(url, options.schema.as_deref())?;
         let pool = Pool::new(target, options.max_connections);
         {
@@ -179,16 +170,6 @@ impl PostgresStore {
         url: &str,
         options: PostgresOptions,
     ) -> Result<Self, StoreError> {
-        if let Some(schema) = &options.schema
-            && (schema.is_empty()
-                || !schema
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_'))
-        {
-            return Err(StoreError::Db(format!(
-                "invalid PostgreSQL schema name '{schema}'"
-            )));
-        }
         let target = conn::parse_target(url, options.schema.as_deref())?;
         let pool = Pool::new_read_only(target, options.max_connections);
         let client = pool.get().await?;

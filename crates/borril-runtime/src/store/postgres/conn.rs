@@ -63,6 +63,20 @@ pub(super) struct ConnectTarget {
 }
 
 pub(super) fn parse_target(url: &str, schema: Option<&str>) -> Result<ConnectTarget, StoreError> {
+    if let Some(name) = schema {
+        let valid = !name.is_empty()
+            && name.len() <= 63
+            && name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+            && !name.starts_with("pg_");
+        if !valid {
+            return Err(StoreError::Db(format!(
+                "invalid PostgreSQL schema name '{name}': use up to 63 lowercase letters, digits and underscores, starting with a letter or underscore and not with pg_"
+            )));
+        }
+    }
     let (base, query) = match url.split_once('?') {
         Some((base, query)) => (base, Some(query)),
         None => (url, None),

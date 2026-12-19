@@ -72,7 +72,7 @@ CREATE SCHEMA support_desk AUTHORIZATION borril_support;
 ALTER ROLE borril_support SET search_path = support_desk;
 ```
 
-A Rust host can name the schema directly with `PostgresOptions::schema`. Borril creates the schema when it is missing. Schema names may contain only ASCII letters, digits and underscores.
+A Rust host can name the schema directly with `PostgresOptions::schema`. Borril creates the schema when it is missing. Schema names follow the `--db-schema` rule: up to 63 lowercase ASCII letters, digits and underscores, starting with a letter or underscore and not with `pg_`.
 
 ```rust
 use std::sync::Arc;

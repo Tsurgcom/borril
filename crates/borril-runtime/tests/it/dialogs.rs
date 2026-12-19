@@ -146,6 +146,21 @@ async fn ask_user_suspends_with_its_dialog_and_the_answer_is_the_result() {
         wrong.err()
     );
 
+    let nul = session
+        .answer(
+            asked.interaction_id.clone(),
+            vec![
+                DialogAnswer::choose("db", ["pg"]).with_text("a\0b"),
+                DialogAnswer::choose("q2", ["1"]),
+            ],
+        )
+        .await;
+    assert!(
+        matches!(nul, Err(RuntimeError::Validation(_))),
+        "{:?}",
+        nul.err()
+    );
+
     let done = session
         .answer(asked.interaction_id, answers())
         .await
