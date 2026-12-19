@@ -286,6 +286,60 @@ pub struct TraceRecord {
     pub created_at_ms: u64,
 }
 
+impl TraceRecord {
+    /// Starts a trace row for a turn, with no model, zero tokens, zero cost and a null payload.
+    ///
+    /// The store assigns `id` on append. Fill the rest with struct update syntax or
+    /// [`TraceRecord::with_model_usage`].
+    pub fn new(
+        instance_id: String,
+        turn_id: String,
+        root_turn_id: String,
+        event_type: impl Into<String>,
+        created_at_ms: u64,
+    ) -> Self {
+        Self {
+            id: 0,
+            instance_id,
+            turn_id,
+            root_turn_id,
+            step_index: 0,
+            event_type: event_type.into(),
+            provider: None,
+            model: None,
+            tokens_in: 0,
+            tokens_cached: 0,
+            tokens_cache_write: 0,
+            tokens_out: 0,
+            tokens_reasoning: 0,
+            cost_microdollars: 0,
+            latency_ms: 0,
+            payload: Value::Null,
+            created_at_ms,
+        }
+    }
+
+    /// Records the model that was called, the tokens it used and what the call cost.
+    #[must_use]
+    pub fn with_model_usage(
+        mut self,
+        provider: String,
+        model: String,
+        usage: &TokenUsage,
+        cost_microdollars: i64,
+    ) -> Self {
+        self.provider = Some(provider);
+        self.model = Some(model);
+        self.tokens_in = usage.input_tokens;
+        self.tokens_cached = usage.cached_read_tokens;
+        self.tokens_cache_write = usage.cache_write_tokens;
+        self.tokens_out = usage.output_tokens;
+        self.tokens_reasoning = usage.reasoning_tokens;
+        self.cost_microdollars = cost_microdollars;
+        self
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct TraceQuery {
     pub instance_id: Option<String>,

@@ -167,6 +167,34 @@ pub struct GenAiSpan {
     pub end_time_unix_nano: u64,
 }
 
+impl GenAiSpan {
+    /// Starts a root span for a conversation turn that ends now.
+    ///
+    /// The span gets a fresh span ID, the trace ID derived from `trace_seed`, and the
+    /// conversation and turn IDs; every other attribute is empty. Fill the rest with struct
+    /// update syntax: `GenAiSpan { is_error: true, ..GenAiSpan::for_turn(..) }`.
+    pub fn for_turn(
+        trace_seed: &str,
+        name: impl Into<String>,
+        operation_name: impl Into<String>,
+        conversation_id: String,
+        turn_id: String,
+        start_time_unix_nano: u64,
+    ) -> Self {
+        Self {
+            trace_id: trace_id_from_seed(trace_seed),
+            span_id: new_span_id(),
+            name: name.into(),
+            operation_name: operation_name.into(),
+            conversation_id: Some(conversation_id),
+            turn_id: Some(turn_id),
+            start_time_unix_nano,
+            end_time_unix_nano: now_unix_nano(),
+            ..Self::default()
+        }
+    }
+}
+
 fn otlp_string_attr(key: &str, value: &str) -> Value {
     json!({
         "key": key,

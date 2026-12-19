@@ -308,27 +308,25 @@ impl ToolHandler for WebSearchHandler {
                     .saturating_add(fee);
                 held.settle(cost);
                 let trace = TraceRecord {
-                    id: 0,
-                    instance_id: ctx.instance_id.canonical(),
-                    turn_id: ctx.turn_id.clone(),
-                    root_turn_id: ctx.root_turn_id.clone(),
-                    step_index: 0,
-                    event_type: TRACE_WEB_SEARCH_CALL.into(),
-                    provider: Some(model.provider.clone()),
-                    model: Some(model.model.clone()),
-                    tokens_in: found.usage.input_tokens,
-                    tokens_cached: found.usage.cached_read_tokens,
-                    tokens_cache_write: found.usage.cache_write_tokens,
-                    tokens_out: found.usage.output_tokens,
-                    tokens_reasoning: found.usage.reasoning_tokens,
-                    cost_microdollars: i64::try_from(cost).unwrap_or(i64::MAX),
                     latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
                     payload: json!({
                         "call_id": ctx.tool_call_id,
                         "searches": found.searches,
                         "search_fee_microdollars": fee,
                     }),
-                    created_at_ms: now_epoch_ms(),
+                    ..TraceRecord::new(
+                        ctx.instance_id.canonical(),
+                        ctx.turn_id.clone(),
+                        ctx.root_turn_id.clone(),
+                        TRACE_WEB_SEARCH_CALL,
+                        now_epoch_ms(),
+                    )
+                    .with_model_usage(
+                        model.provider.clone(),
+                        model.model.clone(),
+                        &found.usage,
+                        i64::try_from(cost).unwrap_or(i64::MAX),
+                    )
                 };
                 if let Err(err) = rt.store.append_instance_trace(&trace).await {
                     tracing::warn!(%err, instance_id = %trace.instance_id, "web search trace not recorded");

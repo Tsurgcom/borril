@@ -4,7 +4,7 @@ use crate::hooks::{AfterCompactInput, BeforeCompactDecision, BeforeCompactInput,
 use crate::spend_gate::{Gated, HeldSpend, OUTPUT_RESERVATION_CAP, SpendGate};
 use crate::store::{ArtifactRecord, BorrilStore, TraceRecord};
 use crate::stream::{FenceScrubber, collect_provider_stream};
-use crate::telemetry::{GenAiSpan, new_span_id, now_unix_nano, trace_id_from_seed};
+use crate::telemetry::{GenAiSpan, now_unix_nano};
 use crate::time::now_epoch_ms;
 use borril_kernel::{
     CompactionReason, ContextEditReplacement, CoreProfile, FrameEntry, FrameEntryKind, InstanceId,
@@ -528,29 +528,14 @@ pub(crate) fn compaction_custom_span(
     turn_id: &str,
     start_ns: u64,
 ) -> GenAiSpan {
-    GenAiSpan {
-        trace_id: trace_id_from_seed(trace_seed_turn_id),
-        span_id: new_span_id(),
-        parent_span_id: None,
-        name: "compact".into(),
-        operation_name: "compact".into(),
-        provider_name: None,
-        request_model: None,
-        finish_reasons: Vec::new(),
-        input_tokens: None,
-        output_tokens: None,
-        cache_read_tokens: None,
-        cache_write_tokens: None,
-        tool_name: None,
-        tool_call_id: None,
-        conversation_id: Some(instance_id.canonical()),
-        turn_id: Some(turn_id.to_string()),
-        cost_usd: None,
-        is_error: false,
-        error_message: None,
-        start_time_unix_nano: start_ns,
-        end_time_unix_nano: now_unix_nano(),
-    }
+    GenAiSpan::for_turn(
+        trace_seed_turn_id,
+        "compact",
+        "compact",
+        instance_id.canonical(),
+        turn_id.to_string(),
+        start_ns,
+    )
 }
 
 /// Why the cache-reusing summary request produced no summary.
@@ -836,27 +821,14 @@ pub(crate) fn compaction_success_span(
     cost_usd: f64,
 ) -> GenAiSpan {
     GenAiSpan {
-        trace_id: trace_id_from_seed(trace_seed_turn_id),
-        span_id: new_span_id(),
-        parent_span_id: None,
-        name: "compact".into(),
-        operation_name: "compact".into(),
         provider_name: Some(out.provider_id.clone()),
         request_model: Some(out.model.clone()),
-        finish_reasons: Vec::new(),
         input_tokens: Some(u64::from(out.usage.input_tokens)),
         output_tokens: Some(u64::from(out.usage.output_tokens)),
         cache_read_tokens: Some(u64::from(out.usage.cached_read_tokens)),
         cache_write_tokens: Some(u64::from(out.usage.cache_write_tokens)),
-        tool_name: None,
-        tool_call_id: None,
-        conversation_id: Some(instance_id.canonical()),
-        turn_id: Some(turn_id.to_string()),
         cost_usd: Some(cost_usd),
-        is_error: false,
-        error_message: None,
-        start_time_unix_nano: start_ns,
-        end_time_unix_nano: now_unix_nano(),
+        ..compaction_custom_span(trace_seed_turn_id, instance_id, turn_id, start_ns)
     }
 }
 
@@ -870,27 +842,11 @@ pub(crate) fn compaction_failure_span(
     used_model: Option<&str>,
 ) -> GenAiSpan {
     GenAiSpan {
-        trace_id: trace_id_from_seed(trace_seed_turn_id),
-        span_id: new_span_id(),
-        parent_span_id: None,
-        name: "compact".into(),
-        operation_name: "compact".into(),
         provider_name: used_provider.map(str::to_string),
         request_model: used_model.map(str::to_string),
-        finish_reasons: Vec::new(),
-        input_tokens: None,
-        output_tokens: None,
-        cache_read_tokens: None,
-        cache_write_tokens: None,
-        tool_name: None,
-        tool_call_id: None,
-        conversation_id: Some(instance_id.canonical()),
-        turn_id: Some(turn_id.to_string()),
-        cost_usd: None,
         is_error: true,
         error_message: Some(detail),
-        start_time_unix_nano: start_ns,
-        end_time_unix_nano: now_unix_nano(),
+        ..compaction_custom_span(trace_seed_turn_id, instance_id, turn_id, start_ns)
     }
 }
 
@@ -905,27 +861,25 @@ pub(crate) async fn record_compaction_cost(
 ) -> u64 {
     let cost = pricing.calculate(&out.provider_id, &out.model, &out.usage);
     let trace = TraceRecord {
-        id: 0,
-        instance_id: instance_id.canonical(),
-        turn_id: turn_id.to_string(),
-        root_turn_id: root_turn_id.to_string(),
-        step_index: 0,
-        event_type: "compaction_call".into(),
-        provider: Some(out.provider_id.clone()),
-        model: Some(out.model.clone()),
-        tokens_in: out.usage.input_tokens,
-        tokens_cached: out.usage.cached_read_tokens,
-        tokens_cache_write: out.usage.cache_write_tokens,
-        tokens_out: out.usage.output_tokens,
-        tokens_reasoning: out.usage.reasoning_tokens,
-        cost_microdollars: cost.cost_microdollars,
         latency_ms,
         payload: serde_json::json!({
             "cost_usd": cost.total_usd,
             "pricing_known": cost.pricing_known,
             "fallback_digest": out.used_fallback_digest,
         }),
-        created_at_ms: now_epoch_ms(),
+        ..TraceRecord::new(
+            instance_id.canonical(),
+            turn_id.to_string(),
+            root_turn_id.to_string(),
+            "compaction_call",
+            now_epoch_ms(),
+        )
+        .with_model_usage(
+            out.provider_id.clone(),
+            out.model.clone(),
+            &out.usage,
+            cost.cost_microdollars,
+        )
     };
     if let Err(error) = store.append_instance_trace(&trace).await {
         tracing::warn!(%error, instance_id = %instance_id.canonical(), "compaction trace not recorded");

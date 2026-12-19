@@ -701,20 +701,6 @@ impl RuntimeInner {
         let cost = pricing.calculate(&provider_id, &model, &usage);
         let check_turn_id = format!("proactive_check_{now_ms}");
         let trace = TraceRecord {
-            id: 0,
-            instance_id: instance_id.canonical(),
-            turn_id: check_turn_id.clone(),
-            root_turn_id: check_turn_id,
-            step_index: 0,
-            event_type: TRACE_PROACTIVE_CHECK.into(),
-            provider: Some(provider_id),
-            model: Some(model),
-            tokens_in: usage.input_tokens,
-            tokens_cached: usage.cached_read_tokens,
-            tokens_cache_write: usage.cache_write_tokens,
-            tokens_out: usage.output_tokens,
-            tokens_reasoning: usage.reasoning_tokens,
-            cost_microdollars: cost.cost_microdollars,
             latency_ms: started.elapsed().as_millis() as u64,
             payload: json!({
                 "cost_usd": cost.total_usd,
@@ -722,7 +708,14 @@ impl RuntimeInner {
                 "pricing_known": cost.pricing_known,
                 "called_tools": called_tools,
             }),
-            created_at_ms: now_epoch_ms(),
+            ..TraceRecord::new(
+                instance_id.canonical(),
+                check_turn_id.clone(),
+                check_turn_id,
+                TRACE_PROACTIVE_CHECK,
+                now_epoch_ms(),
+            )
+            .with_model_usage(provider_id, model, &usage, cost.cost_microdollars)
         };
         if let Err(error) = self.store.append_instance_trace(&trace).await {
             tracing::warn!(%error, instance_id = %instance_id.canonical(), "proactive check trace not recorded");

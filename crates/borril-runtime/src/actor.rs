@@ -31,9 +31,7 @@ use crate::store::{
 };
 use crate::stream::{FenceScrubber, RunawayStreamWatch};
 use crate::subagent::{PrefixGateRole, WarmForkSnapshot};
-use crate::telemetry::{
-    GenAiSpan, TelemetryExporter, new_span_id, now_unix_nano, trace_id_from_seed,
-};
+use crate::telemetry::{GenAiSpan, TelemetryExporter, now_unix_nano};
 use crate::tools::{
     OutputHygiene, ScopedToolRegistry, ToolBatchOptions, VerifierGateHandler,
     execute_tool_batch_with_options, review_tool_calls, run_cancellable_tool_with_timeout,
@@ -4826,27 +4824,18 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     }
                     let err_msg = e.to_string();
                     telemetry.emit(GenAiSpan {
-                        trace_id: trace_id_from_seed(&root_turn_id),
-                        span_id: new_span_id(),
-                        parent_span_id: None,
-                        name: format!("chat {model_name}"),
-                        operation_name: "chat".into(),
                         provider_name: Some(provider_id.clone()),
                         request_model: Some(model_name.clone()),
-                        finish_reasons: Vec::new(),
-                        input_tokens: None,
-                        output_tokens: None,
-                        cache_read_tokens: None,
-                        cache_write_tokens: None,
-                        tool_name: None,
-                        tool_call_id: None,
-                        conversation_id: Some(instance_id.canonical()),
-                        turn_id: Some(turn_id.clone()),
-                        cost_usd: None,
                         is_error: true,
                         error_message: Some(err_msg),
-                        start_time_unix_nano: start_ns,
-                        end_time_unix_nano: now_unix_nano(),
+                        ..GenAiSpan::for_turn(
+                            &root_turn_id,
+                            format!("chat {model_name}"),
+                            "chat",
+                            instance_id.canonical(),
+                            turn_id.clone(),
+                            start_ns,
+                        )
                     });
                     let _ = internal_tx
                         .send(KernelEvent::ModelFailed {
@@ -4936,27 +4925,18 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                 }
                 let err_msg = e.to_string();
                 telemetry.emit(GenAiSpan {
-                    trace_id: trace_id_from_seed(&root_turn_id),
-                    span_id: new_span_id(),
-                    parent_span_id: None,
-                    name: format!("chat {model_name}"),
-                    operation_name: "chat".into(),
                     provider_name: Some(provider_id.clone()),
                     request_model: Some(model_name.clone()),
-                    finish_reasons: Vec::new(),
-                    input_tokens: None,
-                    output_tokens: None,
-                    cache_read_tokens: None,
-                    cache_write_tokens: None,
-                    tool_name: None,
-                    tool_call_id: None,
-                    conversation_id: Some(instance_id.canonical()),
-                    turn_id: Some(turn_id.clone()),
-                    cost_usd: None,
                     is_error: true,
                     error_message: Some(err_msg),
-                    start_time_unix_nano: start_ns,
-                    end_time_unix_nano: now_unix_nano(),
+                    ..GenAiSpan::for_turn(
+                        &root_turn_id,
+                        format!("chat {model_name}"),
+                        "chat",
+                        instance_id.canonical(),
+                        turn_id.clone(),
+                        start_ns,
+                    )
                 });
                 session.reset_continuation("stream_open_error").await;
                 if !matches!(e, ProviderError::AuthFatal { .. }) {
@@ -5007,27 +4987,18 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                         session.reset_continuation("runaway_repetition").await;
                         *session_slot.lock().await = Some(session);
                         telemetry.emit(GenAiSpan {
-                            trace_id: trace_id_from_seed(&root_turn_id),
-                            span_id: new_span_id(),
-                            parent_span_id: None,
-                            name: format!("chat {model_name}"),
-                            operation_name: "chat".into(),
                             provider_name: Some(provider_id.clone()),
                             request_model: Some(model_name.clone()),
-                            finish_reasons: Vec::new(),
-                            input_tokens: None,
-                            output_tokens: None,
-                            cache_read_tokens: None,
-                            cache_write_tokens: None,
-                            tool_name: None,
-                            tool_call_id: None,
-                            conversation_id: Some(instance_id.canonical()),
-                            turn_id: Some(turn_id.clone()),
-                            cost_usd: None,
                             is_error: true,
                             error_message: Some(reason.clone()),
-                            start_time_unix_nano: start_ns,
-                            end_time_unix_nano: now_unix_nano(),
+                            ..GenAiSpan::for_turn(
+                                &root_turn_id,
+                                format!("chat {model_name}"),
+                                "chat",
+                                instance_id.canonical(),
+                                turn_id.clone(),
+                                start_ns,
+                            )
                         });
                         let _ = internal_tx
                             .send(KernelEvent::ModelFailed {
@@ -5251,27 +5222,18 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                                 _ => (false, None),
                             };
                             spec_telemetry.emit(GenAiSpan {
-                                trace_id: trace_id_from_seed(&spec_ctx.root_turn_id),
-                                span_id: new_span_id(),
-                                parent_span_id: None,
-                                name: format!("execute_tool {spec_tool_name}"),
-                                operation_name: "execute_tool".into(),
-                                provider_name: None,
-                                request_model: None,
-                                finish_reasons: Vec::new(),
-                                input_tokens: None,
-                                output_tokens: None,
-                                cache_read_tokens: None,
-                                cache_write_tokens: None,
-                                tool_name: Some(spec_tool_name),
+                                tool_name: Some(spec_tool_name.clone()),
                                 tool_call_id: Some(spec_call_id),
-                                conversation_id: Some(spec_ctx.instance_id.canonical()),
-                                turn_id: Some(spec_ctx.turn_id.clone()),
-                                cost_usd: None,
                                 is_error,
                                 error_message,
-                                start_time_unix_nano: tool_start_ns,
-                                end_time_unix_nano: now_unix_nano(),
+                                ..GenAiSpan::for_turn(
+                                    &spec_ctx.root_turn_id,
+                                    format!("execute_tool {spec_tool_name}"),
+                                    "execute_tool",
+                                    spec_ctx.instance_id.canonical(),
+                                    spec_ctx.turn_id.clone(),
+                                    tool_start_ns,
+                                )
                             });
                             sanitized
                         });
@@ -5307,27 +5269,18 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     drop(stream);
                     let err_msg = err.to_string();
                     telemetry.emit(GenAiSpan {
-                        trace_id: trace_id_from_seed(&root_turn_id),
-                        span_id: new_span_id(),
-                        parent_span_id: None,
-                        name: format!("chat {model_name}"),
-                        operation_name: "chat".into(),
                         provider_name: Some(provider_id.clone()),
                         request_model: Some(model_name.clone()),
-                        finish_reasons: Vec::new(),
-                        input_tokens: None,
-                        output_tokens: None,
-                        cache_read_tokens: None,
-                        cache_write_tokens: None,
-                        tool_name: None,
-                        tool_call_id: None,
-                        conversation_id: Some(instance_id.canonical()),
-                        turn_id: Some(turn_id.clone()),
-                        cost_usd: None,
                         is_error: true,
                         error_message: Some(err_msg),
-                        start_time_unix_nano: start_ns,
-                        end_time_unix_nano: now_unix_nano(),
+                        ..GenAiSpan::for_turn(
+                            &root_turn_id,
+                            format!("chat {model_name}"),
+                            "chat",
+                            instance_id.canonical(),
+                            turn_id.clone(),
+                            start_ns,
+                        )
                     });
                     session.reset_continuation("provider_stream_error").await;
                     if !matches!(err, ProviderError::AuthFatal { .. }) {
@@ -5352,27 +5305,18 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             session.reset_continuation("premature_eof").await;
             *session_slot.lock().await = Some(session);
             telemetry.emit(GenAiSpan {
-                trace_id: trace_id_from_seed(&root_turn_id),
-                span_id: new_span_id(),
-                parent_span_id: None,
-                name: format!("chat {model_name}"),
-                operation_name: "chat".into(),
                 provider_name: Some(provider_id.clone()),
                 request_model: Some(model_name.clone()),
-                finish_reasons: Vec::new(),
-                input_tokens: None,
-                output_tokens: None,
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-                tool_name: None,
-                tool_call_id: None,
-                conversation_id: Some(instance_id.canonical()),
-                turn_id: Some(turn_id.clone()),
-                cost_usd: None,
                 is_error: true,
                 error_message: Some(detail.clone()),
-                start_time_unix_nano: start_ns,
-                end_time_unix_nano: now_unix_nano(),
+                ..GenAiSpan::for_turn(
+                    &root_turn_id,
+                    format!("chat {model_name}"),
+                    "chat",
+                    instance_id.canonical(),
+                    turn_id.clone(),
+                    start_ns,
+                )
             });
             let _ = internal_tx
                 .send(KernelEvent::ModelFailed {
@@ -5453,11 +5397,6 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
         }
 
         telemetry.emit(GenAiSpan {
-            trace_id: trace_id_from_seed(&root_turn_id),
-            span_id: new_span_id(),
-            parent_span_id: None,
-            name: format!("chat {model_name}"),
-            operation_name: "chat".into(),
             provider_name: Some(provider_id.clone()),
             request_model: Some(model_name.clone()),
             finish_reasons: vec![stop_reason_label(stop_reason)],
@@ -5465,36 +5404,19 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             output_tokens: Some(u64::from(usage.output_tokens)),
             cache_read_tokens: Some(u64::from(usage.cached_read_tokens)),
             cache_write_tokens: Some(u64::from(usage.cache_write_tokens)),
-            tool_name: None,
-            tool_call_id: None,
-            conversation_id: Some(instance_id.canonical()),
-            turn_id: Some(turn_id.clone()),
             cost_usd: Some(cost.total_usd),
-            is_error: false,
-            error_message: None,
-            start_time_unix_nano: start_ns,
-            end_time_unix_nano: now_unix_nano(),
+            ..GenAiSpan::for_turn(
+                &root_turn_id,
+                format!("chat {model_name}"),
+                "chat",
+                instance_id.canonical(),
+                turn_id.clone(),
+                start_ns,
+            )
         });
 
         let trace_record = TraceRecord {
-            id: 0,
-            instance_id: instance_id.canonical(),
-            turn_id: turn_id.clone(),
-            root_turn_id,
             step_index,
-            event_type: if depth > 0 {
-                TRACE_SUBAGENT_MODEL_CALL.into()
-            } else {
-                TRACE_MODEL_CALL.into()
-            },
-            provider: Some(provider_id),
-            model: Some(model_name),
-            tokens_in: usage.input_tokens,
-            tokens_cached: usage.cached_read_tokens,
-            tokens_cache_write: usage.cache_write_tokens,
-            tokens_out: usage.output_tokens,
-            tokens_reasoning: usage.reasoning_tokens,
-            cost_microdollars: cost.cost_microdollars,
             latency_ms: started.elapsed().as_millis() as u64,
             payload: {
                 let redacted_tool_calls: Vec<Value> = tool_calls
@@ -5517,7 +5439,18 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     "pricing_known": cost.pricing_known,
                 })
             },
-            created_at_ms: now_epoch_ms(),
+            ..TraceRecord::new(
+                instance_id.canonical(),
+                turn_id.clone(),
+                root_turn_id,
+                if depth > 0 {
+                    TRACE_SUBAGENT_MODEL_CALL
+                } else {
+                    TRACE_MODEL_CALL
+                },
+                now_epoch_ms(),
+            )
+            .with_model_usage(provider_id, model_name, &usage, cost.cost_microdollars)
         };
 
         let structured_output: Option<Value> =
@@ -5611,27 +5544,16 @@ fn spawn_auto_recall_task(
                 Err(_) => (true, Some("vault auto-recall timed out".into()), None),
             };
             telemetry.emit(GenAiSpan {
-                trace_id: trace_id_from_seed(&envelope.turn_id),
-                span_id: new_span_id(),
-                parent_span_id: None,
-                name: "search_memory".into(),
-                operation_name: "search_memory".into(),
-                provider_name: None,
-                request_model: None,
-                finish_reasons: Vec::new(),
-                input_tokens: None,
-                output_tokens: None,
-                cache_read_tokens: None,
-                cache_write_tokens: None,
-                tool_name: None,
-                tool_call_id: None,
-                conversation_id: Some(instance_id.canonical()),
-                turn_id: Some(envelope.turn_id.clone()),
-                cost_usd: None,
                 is_error,
                 error_message,
-                start_time_unix_nano: start_ns,
-                end_time_unix_nano: now_unix_nano(),
+                ..GenAiSpan::for_turn(
+                    &envelope.turn_id,
+                    "search_memory",
+                    "search_memory",
+                    instance_id.canonical(),
+                    envelope.turn_id.clone(),
+                    start_ns,
+                )
             });
             if let Some(entries) = entries_opt
                 && !entries.is_empty()
@@ -5998,23 +5920,21 @@ async fn spawn_background_review(
         let model = &template.model_policy.primary;
         let cost = pricing.calculate(&model.provider, &model.model, &usage);
         let trace = TraceRecord {
-            id: 0,
-            instance_id: instance_id.canonical(),
-            turn_id: turn_id.clone(),
-            root_turn_id: turn_id.clone(),
-            step_index: 0,
-            event_type: TRACE_REVIEW_CALL.into(),
-            provider: Some(model.provider.clone()),
-            model: Some(model.model.clone()),
-            tokens_in: usage.input_tokens,
-            tokens_cached: usage.cached_read_tokens,
-            tokens_cache_write: usage.cache_write_tokens,
-            tokens_out: usage.output_tokens,
-            tokens_reasoning: usage.reasoning_tokens,
-            cost_microdollars: cost.cost_microdollars,
             latency_ms: started.elapsed().as_millis() as u64,
             payload: serde_json::json!({ "cost_usd": cost.total_usd }),
-            created_at_ms: now_epoch_ms(),
+            ..TraceRecord::new(
+                instance_id.canonical(),
+                turn_id.clone(),
+                turn_id.clone(),
+                TRACE_REVIEW_CALL,
+                now_epoch_ms(),
+            )
+            .with_model_usage(
+                model.provider.clone(),
+                model.model.clone(),
+                &usage,
+                cost.cost_microdollars,
+            )
         };
         if let Err(error) = store.append_instance_trace(&trace).await {
             tracing::warn!(%error, "background review trace not recorded");

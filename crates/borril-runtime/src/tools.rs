@@ -9,9 +9,7 @@ use crate::runtime::RuntimeInner;
 use crate::schema::{format_validation_error, validate_json_schema};
 use crate::store::{ArtifactRecord, BorrilStore};
 use crate::subagent::SubagentRequest;
-use crate::telemetry::{
-    GenAiSpan, TelemetryExporter, new_span_id, now_unix_nano, trace_id_from_seed,
-};
+use crate::telemetry::{GenAiSpan, TelemetryExporter, now_unix_nano};
 use crate::typed_tool::FATAL_TOOL_ERROR_PREFIX;
 use async_trait::async_trait;
 use borril_kernel::{
@@ -1896,27 +1894,18 @@ fn emit_tool_span(
         return;
     };
     exporter.emit(GenAiSpan {
-        trace_id: trace_id_from_seed(&ctx.root_turn_id),
-        span_id: new_span_id(),
-        parent_span_id: None,
-        name: format!("execute_tool {tool_name}"),
-        operation_name: "execute_tool".into(),
-        provider_name: None,
-        request_model: None,
-        finish_reasons: Vec::new(),
-        input_tokens: None,
-        output_tokens: None,
-        cache_read_tokens: None,
-        cache_write_tokens: None,
         tool_name: Some(tool_name.to_string()),
         tool_call_id: Some(call_id.to_string()),
-        conversation_id: Some(ctx.instance_id.canonical()),
-        turn_id: Some(ctx.turn_id.clone()),
-        cost_usd: None,
         is_error,
         error_message,
-        start_time_unix_nano: start_ns,
-        end_time_unix_nano: now_unix_nano(),
+        ..GenAiSpan::for_turn(
+            &ctx.root_turn_id,
+            format!("execute_tool {tool_name}"),
+            "execute_tool",
+            ctx.instance_id.canonical(),
+            ctx.turn_id.clone(),
+            start_ns,
+        )
     });
 }
 

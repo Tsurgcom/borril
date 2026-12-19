@@ -310,20 +310,6 @@ pub(crate) async fn judge_within_budget(
     let cost = pricing.calculate(&model.provider, &model.model, &usage);
     held.settle(u64::try_from(cost.cost_microdollars).unwrap_or(0));
     let trace = TraceRecord {
-        id: 0,
-        instance_id: instance_id.to_string(),
-        turn_id: request.turn_id.clone(),
-        root_turn_id,
-        step_index: 0,
-        event_type: TRACE_JUDGE_CALL.into(),
-        provider: Some(model.provider.clone()),
-        model: Some(model.model.clone()),
-        tokens_in: usage.input_tokens,
-        tokens_cached: usage.cached_read_tokens,
-        tokens_cache_write: usage.cache_write_tokens,
-        tokens_out: usage.output_tokens,
-        tokens_reasoning: usage.reasoning_tokens,
-        cost_microdollars: cost.cost_microdollars,
         latency_ms: started.elapsed().as_millis() as u64,
         payload: json!({
             "call_id": request.call_id,
@@ -331,7 +317,19 @@ pub(crate) async fn judge_within_budget(
             "verdict": decision.verdict,
             "cost_usd": cost.total_usd,
         }),
-        created_at_ms: now_epoch_ms(),
+        ..TraceRecord::new(
+            instance_id.to_string(),
+            request.turn_id.clone(),
+            root_turn_id,
+            TRACE_JUDGE_CALL,
+            now_epoch_ms(),
+        )
+        .with_model_usage(
+            model.provider.clone(),
+            model.model.clone(),
+            &usage,
+            cost.cost_microdollars,
+        )
     };
     if let Err(error) = store.append_instance_trace(&trace).await {
         tracing::warn!(%error, %instance_id, "judge trace not recorded");
