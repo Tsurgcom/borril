@@ -2039,7 +2039,7 @@ impl ChildLoop {
         if let Some((seen, policies)) = self.policy_cache.as_ref()
             && *seen == generation
         {
-            state.template = policies.template.clone();
+            state.replace_template(policies.template.clone());
             let policies = policies.clone();
             self.refresh_permissions(state, &policies).await;
             return policies;
@@ -2049,7 +2049,7 @@ impl ChildLoop {
                 .tool_policies_for(&self.template, &self.pinned_tools)
                 .await,
         );
-        state.template = policies.template.clone();
+        state.replace_template(policies.template.clone());
         self.policy_cache = Some((generation, policies.clone()));
         self.refresh_permissions(state, &policies).await;
         policies
@@ -2067,7 +2067,7 @@ impl ChildLoop {
         let inputs = self
             .rt
             .permission_scope(&self.driver.root_instance_id, policies);
-        state.permissions = crate::permissions::permission_settings(
+        let permissions = crate::permissions::permission_settings(
             self.mode,
             policies,
             judge_available,
@@ -2076,6 +2076,7 @@ impl ChildLoop {
             inputs.session_grants,
             inputs.secrets,
         );
+        state.set_permissions(permissions);
     }
 
     async fn step(&mut self, state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {

@@ -476,6 +476,29 @@ pub struct BackgroundCompaction {
     pub epoch: Option<crate::time::EpochFacts>,
 }
 
+pub struct Hydration {
+    pub history_version: u64,
+    pub checkpoint_seq: u64,
+    pub compaction_summary: Option<String>,
+    pub host_truth_baseline: Value,
+    pub core_profile: CoreProfile,
+    pub core_profile_baseline: Option<CoreProfile>,
+    pub thinking_floor_seq: u64,
+    pub suspended: Option<SuspendedSnapshot>,
+    pub frame: FrameLog,
+    pub last_message_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HistorySnapshot {
+    frame: FrameLog,
+    last_message_at_ms: Option<u64>,
+    host_truth_current: Option<Value>,
+    recalled_context: Vec<ContextFragment>,
+    history_version: u64,
+    background_compaction: Option<BackgroundCompaction>,
+}
+
 pub struct InstanceState {
     pub id: InstanceId,
     pub template: Arc<TemplateSpec>,
@@ -577,6 +600,73 @@ impl InstanceState {
         let id = self.next_batch_id;
         self.next_batch_id += 1;
         id
+    }
+
+    /// Loads persisted history into a freshly constructed instance.
+    ///
+    /// A suspended snapshot also moves the lifecycle to `Suspended`, so the two never disagree.
+    pub fn hydrate(&mut self, hydration: Hydration) {
+        self.history_version = hydration.history_version;
+        self.checkpoint_seq = hydration.checkpoint_seq;
+        self.compaction_summary = hydration.compaction_summary;
+        self.host_truth_baseline = hydration.host_truth_baseline;
+        self.core_profile = hydration.core_profile;
+        self.core_profile_baseline = hydration.core_profile_baseline;
+        self.thinking_floor_seq = hydration.thinking_floor_seq;
+        self.summary_floor_seq = hydration.thinking_floor_seq;
+        if let Some(suspended) = hydration.suspended {
+            self.lifecycle = LifecycleState::Suspended;
+            self.suspended = Some(suspended);
+        }
+        self.frame = hydration.frame;
+        self.last_message_at_ms = hydration.last_message_at_ms;
+    }
+
+    /// Captures the history a head move may change, so a failed move can be rolled back.
+    pub fn history_snapshot(&self) -> HistorySnapshot {
+        HistorySnapshot {
+            frame: self.frame.clone(),
+            last_message_at_ms: self.last_message_at_ms,
+            host_truth_current: self.host_truth_current.clone(),
+            recalled_context: self.recalled_context.clone(),
+            history_version: self.history_version,
+            background_compaction: self.background_compaction.clone(),
+        }
+    }
+
+    /// Puts back history captured by [`InstanceState::history_snapshot`].
+    pub fn restore_history(&mut self, snapshot: HistorySnapshot) {
+        self.frame = snapshot.frame;
+        self.last_message_at_ms = snapshot.last_message_at_ms;
+        self.host_truth_current = snapshot.host_truth_current;
+        self.recalled_context = snapshot.recalled_context;
+        self.history_version = snapshot.history_version;
+        self.background_compaction = snapshot.background_compaction;
+    }
+
+    /// Replaces the template the instance runs on.
+    pub fn replace_template(&mut self, template: Arc<TemplateSpec>) {
+        self.template = template;
+    }
+
+    /// Replaces the permission settings the kernel checks tool calls against.
+    pub fn set_permissions(&mut self, permissions: PermissionSettings) {
+        self.permissions = permissions;
+    }
+
+    /// Records that the instance became idle at `now_ms`.
+    pub fn mark_idle(&mut self, now_ms: u64) {
+        self.idle_since_ms = Some(now_ms);
+    }
+
+    /// Replaces the context recalled for the next turn.
+    pub fn set_recalled_context(&mut self, recalled: Vec<ContextFragment>) {
+        self.recalled_context = recalled;
+    }
+
+    /// Starts a fresh execution-tree budget for the next turn.
+    pub fn reset_tree_budget(&mut self, budget: Arc<ExecutionTreeBudget>) {
+        self.tree_budget = budget;
     }
 
     pub fn set_model_context_window(&mut self, window: Option<u32>) {

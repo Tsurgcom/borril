@@ -60,9 +60,9 @@ pub use secrets::{
 };
 pub use shell::{ShellClass, ShellPolicy, classify_shell};
 pub use state::{
-    BackgroundCompaction, InstanceState, LEGACY_TRUNCATED_ARGS_KEY, LifecycleState,
-    PendingToolCall, ResumePoint, StreamState, SuspendedSnapshot, ToolCallResult, ToolCallSlot,
-    TurnPhase, TurnState, apply_host_truth_diff,
+    BackgroundCompaction, HistorySnapshot, Hydration, InstanceState, LEGACY_TRUNCATED_ARGS_KEY,
+    LifecycleState, PendingToolCall, ResumePoint, StreamState, SuspendedSnapshot, ToolCallResult,
+    ToolCallSlot, TurnPhase, TurnState, apply_host_truth_diff,
 };
 pub use step::{
     BUDGET_EXHAUSTED_CLOSING, BackgroundMemoryReview, PLAN_MODE_OFF_NOTICE, PLAN_MODE_ON_NOTICE,

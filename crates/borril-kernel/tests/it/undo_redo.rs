@@ -377,6 +377,50 @@ fn undo_then_redo_is_the_identity() {
 }
 
 #[test]
+fn restoring_a_history_snapshot_undoes_a_head_move() {
+    let (log, mut s, boundaries) = three_turns();
+    let before = s.frame.entries().to_vec();
+    let version = s.history_version;
+    let last_message = s.last_message_at_ms;
+
+    let snapshot = s.history_snapshot();
+    let _ = undo(&mut s, 2);
+    assert_ne!(s.frame.entries(), before.as_slice());
+
+    s.restore_history(snapshot);
+    assert_eq!(s.frame.entries(), before.as_slice());
+    assert_eq!(s.history_version, version);
+    assert_eq!(s.last_message_at_ms, last_message);
+    assert_eq!(bytes(&boundary(&s)), bytes(&boundaries[3]));
+    drop(log);
+}
+
+#[test]
+fn hydration_restores_history_and_keeps_lifecycle_active_without_a_suspension() {
+    let (log, s, boundaries) = three_turns();
+    let mut fresh = instance(false);
+    fresh.hydrate(Hydration {
+        history_version: s.history_version,
+        checkpoint_seq: s.checkpoint_seq,
+        compaction_summary: s.compaction_summary.clone(),
+        host_truth_baseline: s.host_truth_baseline.clone(),
+        core_profile: s.core_profile.clone(),
+        core_profile_baseline: s.core_profile_baseline.clone(),
+        thinking_floor_seq: s.thinking_floor_seq,
+        suspended: None,
+        frame: FrameLog::from_persisted(s.frame.entries().to_vec()),
+        last_message_at_ms: s.last_message_at_ms,
+    });
+    assert_eq!(fresh.lifecycle, LifecycleState::Active);
+    assert!(fresh.suspended.is_none());
+    assert_eq!(fresh.history_version, s.history_version);
+    assert_eq!(fresh.summary_floor_seq, s.thinking_floor_seq);
+    assert_eq!(fresh.last_message_at_ms, s.last_message_at_ms);
+    assert_eq!(fresh.frame.entries(), s.frame.entries());
+    drop((log, boundaries));
+}
+
+#[test]
 fn undo_steps_back_one_turn_at_a_time_and_redo_unwinds_in_order() {
     let (_, mut s, boundaries) = three_turns();
     undo(&mut s, 1);

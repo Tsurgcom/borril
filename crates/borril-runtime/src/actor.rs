@@ -38,14 +38,14 @@ use crate::tools::{
 };
 use crate::typed_tool::{Permission, extract_fatal_tool_error};
 use borril_kernel::{
-    BackgroundCompaction, CancelReason, CancelScope, CompactionReason, ConcurrencyClass,
-    ContextFragment, Effect, EntryMetadata, Envelope, EpochFacts, ExecutionTreeBudget, FailureCode,
-    FragmentKind, FragmentRole, FrameEntryKind, FrameLog, HeadMoveRefusal, HeadMoveReport,
-    HostEvent, InstanceId, InstanceState, JUDGE_INTERACTION_KIND, JudgeRequest, KernelEvent,
-    LifecycleState, ModelError, ModelRef, ModelResponse, PendingToolCall, PermissionMode,
-    PermissionSettings, ProjectedRequest, ReasoningBlock, ReasoningEffort, ResumeDecision,
-    SpendLimit, SteerMessage, StopReason, StreamMode, TemplateSpec, TokenUsage,
-    ToolExecutionOutcome, TurnOutcome, TurnPhase, ZoneOffset, project_request,
+    CancelReason, CancelScope, CompactionReason, ConcurrencyClass, ContextFragment, Effect,
+    EntryMetadata, Envelope, EpochFacts, ExecutionTreeBudget, FailureCode, FragmentKind,
+    FragmentRole, FrameEntryKind, FrameLog, HeadMoveRefusal, HeadMoveReport, HostEvent, InstanceId,
+    InstanceState, JUDGE_INTERACTION_KIND, JudgeRequest, KernelEvent, LifecycleState, ModelError,
+    ModelRef, ModelResponse, PendingToolCall, PermissionMode, PermissionSettings, ProjectedRequest,
+    ReasoningBlock, ReasoningEffort, ResumeDecision, SpendLimit, SteerMessage, StopReason,
+    StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, TurnOutcome, TurnPhase, ZoneOffset,
+    project_request,
 };
 use borril_providers::{
     CONTEXT_PRUNED_RESET, CacheMode, CacheRetention, HEAD_MOVED_RESET, ModelProvider,
@@ -499,37 +499,6 @@ pub enum HeadMoveRequest {
     },
 }
 
-struct HeadMoveSnapshot {
-    frame: FrameLog,
-    last_message_at_ms: Option<u64>,
-    host_truth_current: Option<serde_json::Value>,
-    recalled_context: Vec<ContextFragment>,
-    history_version: u64,
-    background_compaction: Option<BackgroundCompaction>,
-}
-
-impl HeadMoveSnapshot {
-    fn take(state: &InstanceState) -> Self {
-        Self {
-            frame: state.frame.clone(),
-            last_message_at_ms: state.last_message_at_ms,
-            host_truth_current: state.host_truth_current.clone(),
-            recalled_context: state.recalled_context.clone(),
-            history_version: state.history_version,
-            background_compaction: state.background_compaction.clone(),
-        }
-    }
-
-    fn restore(self, state: &mut InstanceState) {
-        state.frame = self.frame;
-        state.last_message_at_ms = self.last_message_at_ms;
-        state.host_truth_current = self.host_truth_current;
-        state.recalled_context = self.recalled_context;
-        state.history_version = self.history_version;
-        state.background_compaction = self.background_compaction;
-    }
-}
-
 pub(crate) type CompactReply =
     Arc<StdMutex<Option<oneshot::Sender<Result<CompactionReport, String>>>>>;
 
@@ -771,7 +740,7 @@ async fn refresh_permissions(
         .as_ref()
         .map(|rt| rt.permission_scope(&state.id, policies))
         .unwrap_or_default();
-    state.permissions = crate::permissions::permission_settings(
+    let permissions = crate::permissions::permission_settings(
         own.unwrap_or(template.mode),
         policies,
         judge_available,
@@ -780,6 +749,7 @@ async fn refresh_permissions(
         inputs.session_grants,
         inputs.secrets,
     );
+    state.set_permissions(permissions);
 }
 
 pub(crate) const PERMISSION_CHANGED: &str =
@@ -910,10 +880,11 @@ async fn step_tools(
         }
     };
     let policies = Arc::new(policies);
-    state.template = crate::models::with_model(
+    let template = crate::models::with_model(
         &policies.template,
         Some(&state.template.model_policy.primary),
     );
+    state.replace_template(template);
     refresh_permissions(state, handles, &policies).await;
     exec.tool_policies = Some((generation, policies.clone()));
     (registry, policies)
@@ -976,20 +947,18 @@ pub fn build_instance_state(
         tree_budget,
         is_child,
     );
-    state.history_version = hydrated.history_version;
-    state.checkpoint_seq = hydrated.checkpoint_seq;
-    state.compaction_summary = hydrated.compaction_summary;
-    state.host_truth_baseline = hydrated.host_truth_baseline;
-    state.core_profile = hydrated.core_profile;
-    state.core_profile_baseline = hydrated.core_profile_baseline;
-    state.thinking_floor_seq = hydrated.thinking_floor_seq;
-    state.summary_floor_seq = hydrated.thinking_floor_seq;
-    if let Some(susp) = hydrated.suspended {
-        state.lifecycle = LifecycleState::Suspended;
-        state.suspended = Some(susp);
-    }
-    state.frame = FrameLog::from_persisted(hydrated.frame_entries);
-    state.last_message_at_ms = hydrated.last_message_at_ms;
+    state.hydrate(borril_kernel::Hydration {
+        history_version: hydrated.history_version,
+        checkpoint_seq: hydrated.checkpoint_seq,
+        compaction_summary: hydrated.compaction_summary,
+        host_truth_baseline: hydrated.host_truth_baseline,
+        core_profile: hydrated.core_profile,
+        core_profile_baseline: hydrated.core_profile_baseline,
+        thinking_floor_seq: hydrated.thinking_floor_seq,
+        suspended: hydrated.suspended,
+        frame: FrameLog::from_persisted(hydrated.frame_entries),
+        last_message_at_ms: hydrated.last_message_at_ms,
+    });
     state
 }
 
@@ -1378,7 +1347,7 @@ impl<'a> ActorDriver<'a> {
         self.exec.active_mailbox_row = Some(item.row_id);
         self.exec.turn_started_ms = Some(now_epoch_ms());
         if !state.is_child_subagent {
-            state.tree_budget = fresh_turn_tree_budget(&state.template);
+            state.reset_tree_budget(fresh_turn_tree_budget(&state.template));
         }
         let zone = inbound_zone(state, self.handles, item.envelope.timestamp_ms);
         refresh_tool_policies(state, self.handles, self.exec).await;
@@ -1596,7 +1565,7 @@ impl<'a> ActorDriver<'a> {
                         now_ms,
                     },
                 };
-                let snapshot = HeadMoveSnapshot::take(state);
+                let snapshot = state.history_snapshot();
                 let mut effects = borril_kernel::step(state, event);
                 if effects.is_empty() {
                     let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
@@ -1619,7 +1588,7 @@ impl<'a> ActorDriver<'a> {
                         dispatch,
                     } => (fence, entries, last_message_at_ms, event, dispatch),
                     other => {
-                        snapshot.restore(state);
+                        state.restore_history(snapshot);
                         let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
                             "unexpected kernel effect for a head move: {other:?}"
                         ))));
@@ -1631,7 +1600,7 @@ impl<'a> ActorDriver<'a> {
                         report.clone()
                     }
                     other => {
-                        snapshot.restore(state);
+                        state.restore_history(snapshot);
                         let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
                             "unexpected host event for a head move: {other:?}"
                         ))));
@@ -1654,7 +1623,7 @@ impl<'a> ActorDriver<'a> {
                 match res {
                     Ok(()) => {}
                     Err(StoreError::MailboxBusy { pending, .. }) => {
-                        snapshot.restore(state);
+                        state.restore_history(snapshot);
                         let _ = sender.send(Err(crate::RuntimeError::HeadMoveRefused(
                             HeadMoveRefusal::QueuedMessages {
                                 count: u32::try_from(pending).unwrap_or(u32::MAX),
@@ -1680,7 +1649,7 @@ impl<'a> ActorDriver<'a> {
                         return self.drive_effects(state, effects, false).await;
                     }
                     Err(err) => {
-                        snapshot.restore(state);
+                        state.restore_history(snapshot);
                         let _ = sender.send(Err(err.into()));
                         return false;
                     }
@@ -1732,7 +1701,7 @@ impl<'a> ActorDriver<'a> {
                 self.exec.yield_continuations = 0;
                 self.exec.turn_started_ms = Some(now_epoch_ms());
                 if !state.is_child_subagent {
-                    state.tree_budget = fresh_turn_tree_budget(&state.template);
+                    state.reset_tree_budget(fresh_turn_tree_budget(&state.template));
                 }
                 if let Some(suspended) = &state.suspended {
                     crate::hooks::run_before_resume_hook(
@@ -1797,7 +1766,7 @@ impl<'a> ActorDriver<'a> {
                         tokio::spawn(fut);
                     }
                 }
-                state.idle_since_ms = Some(now_epoch_ms());
+                state.mark_idle(now_epoch_ms());
                 false
             }
             ActorCommand::IdleCompaction {
@@ -3861,14 +3830,14 @@ async fn run_instance_actor_inner(
                         }
                         _ => {
                             if state.idle_since_ms.is_none() {
-                                state.idle_since_ms = Some(now_epoch_ms());
+                                state.mark_idle(now_epoch_ms());
                             }
                             Some(ActorInternalEvent::Kernel(KernelEvent::IdleTimerFired { now_ms: now_epoch_ms() }))
                         }
                     }
                 } else if state.active_turn.is_none() && state.lifecycle == LifecycleState::Suspended {
                     if state.idle_since_ms.is_none() {
-                        state.idle_since_ms = Some(now_epoch_ms());
+                        state.mark_idle(now_epoch_ms());
                     }
                     Some(ActorInternalEvent::Kernel(KernelEvent::IdleTimerFired { now_ms: now_epoch_ms() }))
                 } else {
@@ -3896,7 +3865,7 @@ async fn run_instance_actor_inner(
             } => {
                 driver.exec.auto_recall_in_flight = false;
                 driver.exec.active_recall_cancel = None;
-                state.recalled_context = recalled;
+                state.set_recalled_context(recalled);
                 driver.exec.active_mailbox_row = Some(row_id);
                 driver.exec.turn_started_ms = Some(now_epoch_ms());
                 driver.exec.yield_continuations = 0;
@@ -3907,7 +3876,7 @@ async fn run_instance_actor_inner(
                     .unwrap_or_else(|e| e.into_inner())
                     .clear();
                 if !state.is_child_subagent {
-                    state.tree_budget = fresh_turn_tree_budget(&state.template);
+                    state.reset_tree_budget(fresh_turn_tree_budget(&state.template));
                 }
                 let zone = inbound_zone(&state, &handles, envelope.timestamp_ms);
                 let now_ms = now_epoch_ms();
@@ -4214,7 +4183,7 @@ async fn switch_model_now(
     })
     .await?;
     let model_changed = !crate::models::same_model(&previous, &current);
-    state.template = template;
+    state.replace_template(template);
     state.set_model_context_window(Some(window));
     handles.set_provider(provider);
     if model_changed {
@@ -4381,7 +4350,7 @@ async fn fail_turn_on_fatal_error(
         });
         exec.active_mailbox_row = None;
         exec.turn_started_ms = None;
-        state.idle_since_ms = Some(now_epoch_ms());
+        state.mark_idle(now_epoch_ms());
         sync_live_turn(state, &handles.live_turn, None);
     }
     false
