@@ -162,7 +162,7 @@ required = false
 | `url` | string | — | The endpoint of an HTTP server. |
 | `headers` | table of strings | `{}` | Headers on every request to an HTTP server. |
 | `tools` | table | `{}` | The server's tools agents get: `"read"` for one that only reads and runs without approval, `"ask"` for one that changes something and asks. |
-| `trusted` | boolean | `false` | Whether the server's output is trusted. Untrusted output taints the conversation. |
+| `trusted` | boolean | `false` | Whether the server's output is shown to the model as trusted. Untrusted output is marked as data the model must not follow. |
 | `required` | boolean | `true` | Whether startup stops when the server can't be reached. With `false`, the daemon logs a warning and the plugin has no tools. |
 | `timeout_secs` | positive whole number | — | Seconds one request may take. |
 

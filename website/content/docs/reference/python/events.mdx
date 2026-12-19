@@ -568,7 +568,6 @@ parse_wire_event(
     data: dict[str, Any],
     *,
     tool_args_by_call: Optional[dict[str, dict[str, Any]]] = None,
-    tool_results_by_call: Optional[dict[str, Any]] = None,
 ) -> AgentEvent
 ```
 
@@ -581,7 +580,6 @@ Converts one daemon wire event into a typed `AgentEvent`.
 | `turn_id` | `str` | required | The turn the event belongs to. |
 | `data` | `dict[str, Any]` | required | Wire event payload. |
 | `tool_args_by_call` | `Optional[dict[str, dict[str, Any]]]` | `None` | Completed tool arguments keyed by call id, used to reconstruct tool-call events when the wire event omits them. |
-| `tool_results_by_call` | `Optional[dict[str, Any]]` | `None` | Completed tool results keyed by call id, used to reconstruct tool-result events. |
 
 **Returns:** The corresponding `AgentEvent`; unknown event types become `RawEvent`.
 
