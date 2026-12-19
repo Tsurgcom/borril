@@ -250,6 +250,11 @@ impl Editor {
         self.busy = busy;
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy
+    }
+
     /// Returns the hint for a known command with only whitespace after its name.
     pub fn placeholder(&self) -> Option<String> {
         if self.buffer.contains(&'\n') || self.cursor != self.buffer.len() {

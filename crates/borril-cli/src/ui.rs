@@ -3613,6 +3613,15 @@ impl<W: Write> Ui<W> {
         self.reload_commands().await;
     }
 
+    fn on_paste(&mut self, text: &str) {
+        let before = self.editor.text();
+        self.editor.paste(text);
+        if self.editor.text() != before {
+            self.sync_completions();
+        }
+        self.list_files();
+    }
+
     fn list_files(&mut self) {
         if self.listing_files || !self.editor.wants_files() {
             return;
@@ -3825,12 +3834,7 @@ pub async fn run<W: Write>(
                     now_frame = true;
                 }
                 Some(Ok(Event::Paste(text))) => {
-                    let before = ui.editor.text();
-                    ui.editor.paste(&text);
-                    if ui.editor.text() != before {
-                        ui.sync_completions();
-                    }
-                    ui.list_files();
+                    ui.on_paste(&text);
                     now_frame = true;
                 }
                 Some(Ok(Event::Mouse(mouse))) => {
@@ -6757,5 +6761,30 @@ mod tests {
             "{text:?}"
         );
         assert!(text.contains("draft: draft sentence"), "{text:?}");
+    }
+
+    #[tokio::test]
+    async fn pasting_an_at_sign_starts_listing_the_project_files() {
+        let (mut ui, _writer) = test_ui(Output::Rich { color: false }, 24);
+        let (files, mut listed) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
+        ui.files = files;
+        ui.on_paste("no mention here");
+        assert!(!ui.listing_files);
+        ui.on_paste(" see @");
+        assert!(ui.listing_files);
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(30), listed.recv())
+            .await
+            .expect("the file listing was never sent");
+        assert!(sent.is_some());
+    }
+
+    #[tokio::test]
+    async fn clearing_the_conversation_leaves_the_editor_idle() {
+        let (mut ui, _writer) = test_ui(Output::Plain, 24);
+        ui.editor.set_busy(true);
+        ui.busy_since = Some(std::time::Instant::now());
+        ui.reload_after_clear().await;
+        assert!(!ui.editor.is_busy());
+        assert!(ui.busy_since.is_none());
     }
 }
