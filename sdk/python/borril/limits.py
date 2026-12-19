@@ -30,6 +30,11 @@ class Profile(str, Enum):
 
     `DEVELOPMENT` is lenient. `PRODUCTION` sets tighter limits, needs a
     durable database and refuses to start with a misconfigured model.
+
+    Attributes:
+        DEVELOPMENT: Lenient defaults for local work; the default profile.
+        PRODUCTION: Tighter limits, a durable database and model checks at
+            startup.
     """
 
     DEVELOPMENT = "development"

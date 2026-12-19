@@ -384,6 +384,7 @@ Prefer the classmethods `approve`, `reject`, `edit`, `answer` and `approve_plan`
 | `reason` | `str` | `''` | Rejection reason sent back to the model. |
 | `mode` | `Optional[PermissionMode]` | `None` | Permission mode after `approve_plan`, or `None` for the default. |
 | `answers` | `tuple[DialogAnswer, ...]` | `()` | Dialog answers for an `"answer"` decision. |
+| `session_tool` | `Optional[str]` | `None` | For an `"approve"` decision, a tool the session may then call without asking until the daemon restarts or the tool's definition changes. |
 
 ### ResumeDecision.answer()
 
@@ -416,6 +417,21 @@ Approves the pending tool call once.
 ```python
 await session.resume(interaction_id, ResumeDecision.approve())
 ```
+
+### ResumeDecision.approve_for_session()
+
+```python
+@classmethod
+ResumeDecision.approve_for_session(tool_name: str) -> ResumeDecision
+```
+
+Approves the pending tool call and lets the session call the tool again without asking. The grant lives in the daemon's memory: it ends when the daemon restarts, and a changed tool definition asks again.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `tool_name` | `str` | required | The tool to grant, usually the pending call's `tool_name`. |
+
+**Returns:** The decision to pass to `Session.resume`.
 
 ### ResumeDecision.approve_plan()
 

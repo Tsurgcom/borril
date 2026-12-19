@@ -70,6 +70,7 @@ Agent(
     provider: Optional[ProviderSpec] = None,
     providers: Sequence[ProviderSpec] = (),
     fallback_model: Optional[str] = None,
+    utility_model: Optional[str] = None,
     switchable_models: Sequence[str] = (),
     reasoning_effort: Optional[ReasoningEffort] = None,
     port_id: str = 'chat',
@@ -127,6 +128,7 @@ Which models answer, and how hard they think.
 | `provider` | `Optional[ProviderSpec]` | `None` | Convenience for one extra `ProviderSpec` to register when the agent starts, alongside `providers`. Its `id` must match the prefix of any `provider/model` used here. |
 | `providers` | `Sequence[ProviderSpec]` | `()` | Sequence of extra `ProviderSpec` providers registered when the agent starts, before the singular `provider`; if ids collide, the later registration wins. Use `ProviderSpec.scripted(...)` for offline replies or `ProviderSpec(...)` for a custom endpoint. |
 | `fallback_model` | `Optional[str]` | `None` | Model as `provider/model` used when the primary model fails. |
+| `utility_model` | `Optional[str]` | `None` | Model as `provider/model` that summarizes a transcript when the prompt cache has expired or the context overflowed. `None` uses the cheap model the catalog names for the primary model's provider, such as `claude-haiku-5-5` on `anthropic`. Pass the primary model to summarize on it instead. |
 | `switchable_models` | `Sequence[str]` | `()` | Extra models, as `provider/model`, that the host or the user may switch a session to with `Session.switch_model`. The model and the fallback model are always allowed; the model itself can never switch. |
 | `reasoning_effort` | `Optional[ReasoningEffort]` | `None` | How much reasoning to ask for from models that support it, as a `ReasoningEffort` value: `ReasoningEffort.NONE` (off, or the lowest supported level), `LOW`, `MEDIUM`, `HIGH`, `MAX` (highest), or `ADAPTIVE` (the provider's adaptive mode; maps to medium where serialization needs it, though validation may reject it for models without adaptive support). `None` uses the model's default. Pass a `ReasoningEffort`, not a string. This setting applies to the primary and fallback models and pins the input port's effort, so `Session.set_reasoning_effort` and per-session effort switching are refused; leave it `None` if sessions should change effort themselves. |
 
@@ -753,6 +755,31 @@ Adds `rule` and approves the pending call, so matching calls run without asking 
 **Raises:**
 
 - `BorrilRpcError`: The rule doesn't parse or the approval is unknown.
+
+### Session.approve_for_session()
+
+```python
+async def Session.approve_for_session(
+    interaction_id: str,
+    tool_name: str,
+    *,
+    timeout: Optional[float] = None,
+) -> TurnReply
+```
+
+Approves the pending call and lets this session call the tool again without asking. Unlike `approve_always`, it adds no rule: the grant lives in the daemon's memory, ends when the daemon restarts or the session is cleared, and a changed tool definition asks again.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `interaction_id` | `str` | required | The approval to answer. |
+| `tool_name` | `str` | required | The tool to grant, usually the suspension's `payload["tool_name"]`. |
+| `timeout` | `Optional[float]` | `None` | Seconds to wait for the next event before giving up. |
+
+**Returns:** The reply of the resumed turn.
+
+**Raises:**
+
+- `BorrilRpcError`: The approval is unknown or already answered.
 
 ### Session.approve_plan()
 

@@ -233,6 +233,58 @@ class TestPermissionRulesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
         finally:
             await mock_llm.stop()
 
+    async def test_a_session_grant_skips_later_asks_in_that_session(self) -> None:
+        mock_llm = MockSseServer(
+            [
+                tool_use("toolu_w1", "write_note", {"text": "one"}),
+                text_reply("First."),
+                tool_use("toolu_w2", "write_note", {"text": "two"}),
+                text_reply("Second."),
+            ]
+        )
+        await mock_llm.start()
+        writes: list[str] = []
+
+        @tool(concurrency=Concurrency.EXCLUSIVE, permission="ask")
+        def write_note(text: str) -> str:
+            """Write a note."""
+            writes.append(text)
+            return "written"
+
+        try:
+            async with Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                tools=[write_note],
+                provider=ProviderSpec(
+                    id="anthropic_mock",
+                    kind="anthropic",
+                    base_url=mock_llm.base_url,
+                    api_key="sk-mock",
+                ),
+                borrild_bin=BORRILD_BIN,
+            ) as agent:
+                session = agent.session("user-1")
+                with self.assertRaises(BorrilSuspendedError) as asked:
+                    await session.run("Write one.")
+                pending = asked.exception.suspended
+                reply = await session.approve_for_session(
+                    pending.interaction_id, "write_note"
+                )
+                self.assertEqual(reply.text, "First.")
+                second = await session.run("Write two.")
+                self.assertEqual(second.text, "Second.")
+                self.assertEqual(writes, ["one", "two"])
+                self.assertEqual(await session.permission_rules(), [])
+        finally:
+            await mock_llm.stop()
+
+    def test_a_session_grant_goes_on_the_wire(self) -> None:
+        self.assertEqual(
+            ResumeDecision.approve_for_session("write_note").to_wire(),
+            {"kind": "approve", "session_tool": "write_note"},
+        )
+        self.assertEqual(ResumeDecision.approve().to_wire(), {"kind": "approve"})
+
 
 class TestPlanModeAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
     async def test_plan_mode_refuses_writes_and_a_person_approves_the_plan(

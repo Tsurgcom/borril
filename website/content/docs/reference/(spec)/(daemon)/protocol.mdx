@@ -407,6 +407,7 @@ Strict. Registers an agent, or replaces it, from a flat description. This is wha
 | `tools` | list | `[]` | Tool names. |
 | `pinned_skills`, `available_skills` | list | `[]` | Skills always in the prompt, and skills the model can load. |
 | `fallback_model` | string | — | Used when the main model fails. |
+| `utility_model` | string | — | `provider/model` that summarizes the history when the prompt cache has expired. Defaults to the cheap model the catalog names for the main model's provider. |
 | `switchable_models` | list | `[]` | Models a session may be switched to. |
 | `reasoning_effort` | string | — | `none`, `low`, `medium`, `high`, `max` or `adaptive`. |
 | `port_id` | string | `"chat"` | The input port. |
@@ -493,7 +494,7 @@ Params `instance_id`, `scope`: `"turn"` (default) cancels the turn, `"tree"` als
 
 `decision` has a `kind`:
 
-- `{"kind": "approve"}`
+- `{"kind": "approve"}`, or `{"kind": "approve", "session_tool": "write_note"}` to also let the session call that tool without asking until the daemon restarts, the session is cleared or the tool's definition changes.
 - `{"kind": "approve_plan", "mode": "auto"}`, with an optional permission mode to continue in.
 - `{"kind": "edit", "edited_args": {…}}` to run the call with other arguments.
 - `{"kind": "reject", "reason": "…", "source": "user"}`. `source` defaults to `"user"`.

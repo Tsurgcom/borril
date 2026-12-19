@@ -94,6 +94,16 @@ class Repl:
     `/undo` and `/redo`. When a turn suspends for approval, the REPL asks on
     the terminal whether to approve, reject or edit the tool arguments. It
     tracks cumulative usage, cost and turn count across the session.
+
+    Attributes:
+        agent: The agent turns are sent to.
+        session: The session the REPL talks in.
+        printer: The `TerminalPrinter` that renders replies.
+        input_fn: Callable that takes a prompt and returns one input line;
+            replace it to feed the REPL from somewhere other than stdin.
+        total_usage: Token usage summed over the REPL's turns.
+        total_cost: Cost summed over the REPL's turns.
+        turns: How many turns the REPL has run.
     """
 
     def __init__(

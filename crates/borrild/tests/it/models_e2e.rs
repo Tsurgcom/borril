@@ -232,3 +232,67 @@ async fn a_session_switches_model_and_effort_over_the_wire() {
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
 }
+
+#[tokio::test]
+async fn template_upsert_takes_a_utility_model() {
+    let provider = Arc::new(ScriptedProvider::new("scripted", vec![answer()]));
+    let (mut client, shutdown, daemon) = start_daemon(provider).await;
+
+    client
+        .call(
+            "template.upsert",
+            json!({
+                "id": "chat",
+                "model": "scripted/large",
+                "utility_model": "scripted/small"
+            }),
+        )
+        .await
+        .unwrap();
+
+    let bad = client
+        .call(
+            "template.upsert",
+            json!({
+                "id": "chat",
+                "model": "scripted/large",
+                "utility_model": "no-slash"
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad.code, -32602);
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+}
+
+#[tokio::test]
+async fn resume_accepts_a_session_tool_grant() {
+    let provider = Arc::new(ScriptedProvider::new("scripted", vec![answer()]));
+    let (mut client, shutdown, daemon) = start_daemon(provider).await;
+
+    client
+        .call(
+            "template.upsert",
+            json!({ "id": "chat", "model": "scripted/large" }),
+        )
+        .await
+        .unwrap();
+
+    let err = client
+        .call(
+            "instance.resume",
+            json!({
+                "instance_id": "chat:ann",
+                "interaction_id": "int_missing",
+                "decision": { "kind": "approve", "session_tool": "bash" }
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_ne!(err.code, -32602, "{err:?}");
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+}

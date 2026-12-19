@@ -63,6 +63,11 @@ class Command:
         name: The name typed after `/`.
         kind: `"prompt"`, `"skill"`, `"ui"` or `"handler"`.
         description: One line for a menu.
+        prompt_text: For a `"prompt"` command, the instructions the model
+            reads before the rest of the line.
+        skill_id: For a `"skill"` command, the skill it loads.
+        handler: For a `"handler"` command, the tool that runs it.
+        arg_hint: Placeholder a menu shows after the name.
     """
 
     def __init__(
@@ -76,6 +81,24 @@ class Command:
         handler: Optional[Tool] = None,
         arg_hint: Optional[str] = None,
     ) -> None:
+        """Creates a command; prefer `Command.prompt`, `Command.skill`,
+        `Command.ui` or `@command`.
+
+        Args:
+            name: The name typed after `/`: lowercase letters, digits, `-`,
+                `_`, `.` and `:`.
+            kind: `"prompt"`, `"skill"`, `"ui"` or `"handler"`.
+            description: One line for a menu.
+            prompt: For `"prompt"`, the instructions the model reads before
+                the rest of the line.
+            skill: For `"skill"`, the name of the skill to load.
+            handler: For `"handler"`, the tool that runs when the user types
+                the command; its parameters are the command's arguments.
+            arg_hint: Placeholder a menu shows after the name.
+
+        Raises:
+            ValueError: `name` has characters outside the allowed set.
+        """
         if not _NAME_RE.match(name):
             raise ValueError(
                 f"invalid command name {name!r}: use lowercase letters, digits, "

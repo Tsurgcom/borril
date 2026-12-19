@@ -2065,6 +2065,7 @@ async def BorrilClient.upsert_template(
     skills: Optional[Sequence[str | Skill]] = None,
     pinned_skills: Optional[Sequence[str | Skill]] = None,
     fallback_model: Optional[str] = None,
+    utility_model: Optional[str] = None,
     switchable_models: Optional[list[str]] = None,
     reasoning_effort: Optional[ReasoningEffort] = None,
     port_id: str = 'chat',
@@ -2110,6 +2111,7 @@ Tools and skills given as objects are registered first if needed.
 | `skills` | `Optional[Sequence[str \| Skill]]` | `None` | Skills the model loads on demand, by name or object. |
 | `pinned_skills` | `Optional[Sequence[str \| Skill]]` | `None` | Skills always included in the prompt. |
 | `fallback_model` | `Optional[str]` | `None` | Model used when the primary model fails. |
+| `utility_model` | `Optional[str]` | `None` | Model as `provider/model` that summarizes a transcript when the prompt cache has expired or the context overflowed. `None` uses the cheap model the catalog names for the primary model's provider. |
 | `switchable_models` | `Optional[list[str]]` | `None` | Models, as `provider/model`, that the host or the user may switch a session to with `switch_model`. The primary and fallback models are always allowed. |
 | `reasoning_effort` | `Optional[ReasoningEffort]` | `None` | Reasoning effort for models that support it. |
 | `port_id` | `str` | `'chat'` | Name of the template's input port. |

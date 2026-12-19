@@ -465,6 +465,48 @@ class BorrilClient:
         trusted_daemon_uid: Optional[int] = None,
         scope: Optional[Mapping[str, Any]] = None,
     ) -> None:
+        """Creates a client that is not connected yet.
+
+        Args:
+            socket: Path of the daemon's Unix socket. `None` uses
+                `BORRIL_SOCKET`, then `$XDG_RUNTIME_DIR/borril.sock`, then
+                `/run/user/<uid>/borril.sock` when the client connects.
+            host_id: Name the client gives the daemon.
+            role: `"host"`, `"client"` or `"observer"`. `None` picks `"host"`
+                when the client started its own daemon or when tools,
+                templates, hooks or other definitions were added to it, else
+                `"observer"`.
+            takeover: Replace another active host connection instead of
+                failing the handshake.
+            ordered_requests: Handle daemon requests one at a time, in order.
+            opt_out_notifications: Notification names sent to the daemon in
+                the handshake as ones this client does not want.
+            rpc_timeout: Seconds to wait for each daemon reply.
+            stream_idle_timeout: Seconds a turn stream may stay silent before
+                the client checks whether its turn is still running or queued.
+            stream_queue_size: Size of each subscriber's event queue. Values
+                below 16 are raised to 16.
+            auto_reconnect: Reconnect after a lost socket. A host, or a client
+                with subscribers or callbacks, reconnects at once; any other
+                client reconnects on its next request. A host registers its
+                definitions again on the new connection. When the connection
+                cannot be restored, requests raise `BorrilConnectionLost`.
+            max_reconnect_attempts: Most connection attempts per reconnect, or
+                `None` to keep trying until `reconnect_timeout`. Values below 1
+                are raised to 1.
+            reconnect_timeout: Seconds one reconnect keeps trying.
+            label: The name other terminals see when this client answers an
+                approval.
+            trusted_daemon_uid: The uid the socket and the daemon process must
+                belong to, for a daemon that runs as another user and lets
+                this one connect with `--allow-uid`. `None` trusts only the
+                current effective uid.
+            scope: The sessions this connection may reach, `{"keys": [...]}`
+                or `{"key_prefix": "..."}`. The daemon refuses requests that
+                name a session outside it, and the client refuses to connect
+                when the daemon does not confirm it. `None` reaches every
+                user's sessions.
+        """
         self.scope: Optional[dict[str, Any]] = (
             dict(scope) if scope is not None else None
         )
@@ -1792,6 +1834,7 @@ class BorrilClient:
         skills: Optional[Sequence[str | Skill]] = None,
         pinned_skills: Optional[Sequence[str | Skill]] = None,
         fallback_model: Optional[str] = None,
+        utility_model: Optional[str] = None,
         switchable_models: Optional[list[str]] = None,
         reasoning_effort: Optional[ReasoningEffort] = None,
         port_id: str = "chat",
@@ -1834,6 +1877,10 @@ class BorrilClient:
             skills: Skills the model loads on demand, by name or object.
             pinned_skills: Skills always included in the prompt.
             fallback_model: Model used when the primary model fails.
+            utility_model: Model as `provider/model` that summarizes a
+                transcript when the prompt cache has expired or the context
+                overflowed. `None` uses the cheap model the catalog names for
+                the primary model's provider.
             switchable_models: Models, as `provider/model`, that the host or
                 the user may switch a session to with `switch_model`. The
                 primary and fallback models are always allowed.
@@ -1968,6 +2015,8 @@ class BorrilClient:
             params["plugins"] = plugin_names
         if fallback_model is not None:
             params["fallback_model"] = fallback_model
+        if utility_model is not None:
+            params["utility_model"] = utility_model
         if switchable_models:
             params["switchable_models"] = list(switchable_models)
         if reasoning_effort is not None:

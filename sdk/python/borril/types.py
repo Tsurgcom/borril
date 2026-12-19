@@ -587,6 +587,13 @@ class BorrilRpcError(RuntimeError):
     """
 
     def __init__(self, code: int, message: str, data: Any = None) -> None:
+        """Creates the error for a daemon reply; `rpc_error` picks the subclass.
+
+        Args:
+            code: JSON-RPC error code.
+            message: Human-readable error message from the daemon.
+            data: The reply's structured `data`, or `None`.
+        """
         super().__init__(f"Borril RPC error {code}: {message}")
         self.code = code
         self.message = message
@@ -607,6 +614,13 @@ class BorrilDailyLimitError(BorrilRpcError):
     """
 
     def __init__(self, message: str, data: dict[str, Any]) -> None:
+        """Creates the error from the daemon's reply.
+
+        Args:
+            message: The ready-to-show message from the daemon.
+            data: The reply's `data`, with `key`, `spent_microdollars`,
+                `cap_microdollars` and `resets_in_ms`.
+        """
         super().__init__(DAILY_SPEND_LIMIT_CODE, message, data)
         self.key: str = data.get("key", "")
         self.spent_usd: float = data.get("spent_microdollars", 0) / 1_000_000
@@ -632,6 +646,13 @@ class BorrilConfirmationRequired(BorrilRpcError):
     """
 
     def __init__(self, message: str, data: dict[str, Any]) -> None:
+        """Creates the error from the daemon's reply.
+
+        Args:
+            message: Human-readable message from the daemon.
+            data: The reply's `data`, with the `dialog` to show and the
+                `confirm_option` that lets the command go ahead.
+        """
         super().__init__(CONFIRMATION_REQUIRED_CODE, message, data)
         self.dialog: Dialog = Dialog.from_wire(data.get("dialog") or {})
         self.confirm_option: str = str(data.get("confirm_option", ""))
@@ -728,6 +749,11 @@ class BorrilTurnError(RuntimeError):
     """
 
     def __init__(self, failed: TurnFailed) -> None:
+        """Creates the error for a failed turn.
+
+        Args:
+            failed: The `TurnFailed` event that ended the turn.
+        """
         super().__init__(f"Turn failed ({failed.code}): {failed.detail}")
         self.failed = failed
         self.code = failed.code
@@ -752,6 +778,11 @@ class BorrilSuspendedError(RuntimeError):
     """
 
     def __init__(self, suspended: Suspended) -> None:
+        """Creates the error for a suspended turn.
+
+        Args:
+            suspended: The `Suspended` event the turn stopped on.
+        """
         super().__init__(
             f"Turn suspended on interaction '{suspended.interaction_id}' ({suspended.kind}): {suspended.prompt}"
         )
@@ -1418,6 +1449,47 @@ class Template:
     """A low-level agent template description sent to the daemon.
 
     Most applications use `Agent(...)` instead of building a `Template`.
+
+    Attributes:
+        id: Template ID. Sessions are stored under it.
+        persona: The agent's instructions.
+        model_policy: Models the template uses.
+        ports: Input ports.
+        version: Version recorded with the template.
+        pinned_skills: Names of skills always in the prompt.
+        available_skills: Names of skills the model may load.
+        allowed_tools: Tools the agent may call, as names, `Tool` objects or
+            `ToolGroup`s.
+        allowed_mounts: Names of MCP servers registered on the client with
+            `add_mcp_server` whose tools this template offers, the same as
+            listing each server's `plugin_name` in `plugins`. Registration
+            fails if a name is not a registered server.
+        allowed_subagents: Template IDs the model may delegate to.
+        max_subagent_depth: How deep subagents may nest. `None` leaves it to
+            the profile.
+        manage_subagents: Give the model the tools that list, resume and
+            discard its subagents.
+        core_profile_schema: Slots of the agent's core profile.
+        budget_policy: Turn limits and compaction settings.
+        gate_timeout_ms: Milliseconds the daemon waits for a verifier gate
+            handler.
+        auto_recall_vault: Before each turn, search the session's memory for
+            entries matching the user's message and add the matches to the
+            context as untrusted reference notes.
+        auto_recall_limit: Most memory entries one auto-recall adds. Values
+            below 1 count as 1.
+        background_review: Review each finished turn in the background and
+            save the durable facts it finds to the session's memory. In
+            `allow_all` every fact is saved; in `auto` only facts the judge
+            approves; in `ask`, `plan`, and `auto` without a judge model,
+            nothing is saved.
+        time: Time settings, as `Agent(time=...)`.
+        plugins: Names of plugins to enable.
+        purpose: As `Agent(purpose=...)`.
+        base_prompt: As `Agent(base_prompt=...)`.
+        project_instructions: As `Agent(project_instructions=...)`.
+        environment: As `Agent(environment=...)`.
+        surface: As `Agent(surface=...)`.
     """
 
     id: str
@@ -1605,6 +1677,9 @@ class ResumeDecision:
         reason: Rejection reason sent back to the model.
         mode: Permission mode after `approve_plan`, or `None` for the default.
         answers: Dialog answers for an `"answer"` decision.
+        session_tool: For an `"approve"` decision, a tool the session may then
+            call without asking until the daemon restarts or the tool's
+            definition changes.
     """
 
     kind: str
@@ -1613,6 +1688,7 @@ class ResumeDecision:
     reason: str = ""
     mode: Optional[PermissionMode] = None
     answers: tuple[DialogAnswer, ...] = ()
+    session_tool: Optional[str] = None
 
     @classmethod
     def answer(cls, answers: Sequence[DialogAnswer]) -> "ResumeDecision":
@@ -1643,6 +1719,23 @@ class ResumeDecision:
             ```
         """
         return cls(kind="approve")
+
+    @classmethod
+    def approve_for_session(cls, tool_name: str) -> "ResumeDecision":
+        """Approves the pending tool call and lets the session call the tool
+        again without asking.
+
+        The grant lives in the daemon's memory: it ends when the daemon
+        restarts, and a changed tool definition asks again.
+
+        Args:
+            tool_name: The tool to grant, usually the pending call's
+                `tool_name`.
+
+        Returns:
+            The decision to pass to `Session.resume`.
+        """
+        return cls(kind="approve", session_tool=tool_name)
 
     @classmethod
     def edit(cls, edited_args: Any) -> "ResumeDecision":
@@ -1685,6 +1778,8 @@ class ResumeDecision:
     def to_wire(self) -> dict[str, Any]:
         """Returns this decision as the daemon's wire dictionary."""
         if self.kind == "approve":
+            if self.session_tool is not None:
+                return {"kind": "approve", "session_tool": self.session_tool}
             return {"kind": "approve"}
         if self.kind == "edit":
             return {"kind": "edit", "edited_args": self.edited_args}
@@ -1805,6 +1900,15 @@ class BorrilEvent:
     `BorrilClient.events_since` returns, so one parser reads both. Live events
     have `durable` false and no `event_seq`. Higher-level users receive
     `AgentEvent` objects from `Session.stream`.
+
+    Attributes:
+        type: The notification name, such as `"turn.completed"` or
+            `"stream.delta"`.
+        instance_id: The agent instance, as `template_id:key`.
+        turn_id: The turn the event belongs to, or `""` when it belongs to
+            none.
+        data: The notification's parameters as the daemon sent them,
+            including `event_seq` and `durable`.
     """
 
     type: str

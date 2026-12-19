@@ -84,6 +84,12 @@ class Subagent(SubagentResult):
     only `Session.discard_subagent` deletes it.
 
     Attributes:
+        id: Stable subagent ID, used to resume, stop or discard it.
+        template_id: Template the subagent runs.
+        status: `"running"`, `"waiting"` (for an approval), `"stopped"`
+            (interrupted, work kept), `"completed"` or `"failed"`.
+        outcome: The latest run's outcome as the daemon sent it, or `None`
+            before the first run ends.
         task: The brief the parent gave it.
         parent_id: Instance that spawned it, as `template_id:key`.
         depth: How deep it sits below the session, starting at 1.

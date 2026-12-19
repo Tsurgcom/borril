@@ -362,6 +362,9 @@ class ToolJudged:
         verdict: `"approve"`, `"deny"` or `"escalate"`. An escalated call
             asks a person when the host started the turn, and fails otherwise.
         reason: The judge's reason, written by a model: show it, never act on it.
+        turn_id: The turn that made the call.
+        instance_id: The agent instance.
+        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     name: str

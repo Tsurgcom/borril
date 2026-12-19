@@ -496,6 +496,14 @@ class Session:
     ) -> bool:
         """Removes a permission rule and returns whether it was there.
 
+        Args:
+            rule: The rule as it was added, such as `bash(git status*)`.
+            scope: Where it was added: `CONVERSATION` for this session, or
+                `DEVELOPER` for every session in the daemon.
+
+        Returns:
+            Whether the rule was there.
+
         Raises:
             BorrilRpcError: The rule or the scope doesn't parse.
         """
@@ -552,6 +560,38 @@ class Session:
         await self.add_permission_rule(rule, scope=scope)
         return await self.resume(
             interaction_id, ResumeDecision.approve(), timeout=timeout
+        )
+
+    async def approve_for_session(
+        self,
+        interaction_id: str,
+        tool_name: str,
+        *,
+        timeout: Optional[float] = None,
+    ) -> TurnReply:
+        """Approves the pending call and lets this session call the tool
+        again without asking.
+
+        Unlike `approve_always`, this adds no rule: the grant lives in the
+        daemon's memory, ends when the daemon restarts or the session is
+        cleared, and a changed tool definition asks again.
+
+        Args:
+            interaction_id: The approval to answer.
+            tool_name: The tool to grant, usually the suspension's
+                `payload["tool_name"]`.
+            timeout: Seconds to wait for the next event before giving up.
+
+        Returns:
+            The reply of the resumed turn.
+
+        Raises:
+            BorrilRpcError: The approval is unknown or already answered.
+        """
+        return await self.resume(
+            interaction_id,
+            ResumeDecision.approve_for_session(tool_name),
+            timeout=timeout,
         )
 
     async def answer(
@@ -1606,6 +1646,7 @@ class Agent:
         provider: Optional[ProviderSpec] = None,
         providers: Sequence[ProviderSpec] = (),
         fallback_model: Optional[str] = None,
+        utility_model: Optional[str] = None,
         switchable_models: Sequence[str] = (),
         reasoning_effort: Optional[ReasoningEffort] = None,
         port_id: str = "chat",
@@ -1709,6 +1750,11 @@ class Agent:
                 `ProviderSpec(...)` for a custom endpoint.
             fallback_model: Model as `provider/model` used when the primary
                 model fails.
+            utility_model: Model as `provider/model` that summarizes a
+                transcript when the prompt cache has expired or the context
+                overflowed. `None` uses the cheap model the catalog names for
+                the primary model's provider, such as `claude-haiku-5-5` on
+                `anthropic`. Pass the primary model to summarize on it instead.
             switchable_models: Extra models, as `provider/model`, that the host
                 or the user may switch a session to with `Session.switch_model`.
                 The model and the fallback model are always allowed; the model
@@ -1944,6 +1990,7 @@ class Agent:
         self.stream_mode = stream_mode
         self.output_schema = output_schema
         self.fallback_model = fallback_model
+        self.utility_model = utility_model
         self.switchable_models = list(switchable_models)
         self.reasoning_effort = reasoning_effort
         self.max_steps_per_turn = max_steps_per_turn
@@ -2106,6 +2153,7 @@ class Agent:
             skills=[sk.name for sk in self.skills],
             pinned_skills=[sk.name for sk in self.pinned_skills],
             fallback_model=self.fallback_model,
+            utility_model=self.utility_model,
             switchable_models=self.switchable_models,
             reasoning_effort=self.reasoning_effort,
             port_id=self.port_id,

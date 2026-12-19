@@ -193,7 +193,7 @@ An agent uses at most three models, and you choose each one.
 | Role | Set with | Does | Default |
 | --- | --- | --- | --- |
 | Primary | `model` | Serves every turn. | Required |
-| Utility | `utility_model` (Rust only) | Summarizes the history when the prompt cache has expired. | The cheap model the catalog names for the primary's provider, such as `claude-haiku-5-5` on `anthropic` |
+| Utility | `utility_model` | Summarizes the history when the prompt cache has expired. | The cheap model the catalog names for the primary's provider, such as `claude-haiku-5-5` on `anthropic` |
 | Judge | `judge_model` (Python), `set_template_judge_model` (Rust) | Approves or denies tool calls in `auto` [permission mode](/docs/concepts/permissions). | The utility model |
 
 While the prompt cache is warm, the primary model writes the summary itself, because re-reading a cached history costs a tenth of fresh input or less. Only when the cache has expired does the utility model summarize a capped transcript. Without a judge or a utility model, `auto` mode asks a person instead. [Models](/docs/concepts/models) explains the roles in depth.

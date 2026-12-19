@@ -2754,6 +2754,8 @@ struct UpsertTemplateParams {
     #[serde(default)]
     fallback_model: Option<String>,
     #[serde(default)]
+    utility_model: Option<String>,
+    #[serde(default)]
     switchable_models: Vec<String>,
     #[serde(default)]
     reasoning_effort: Option<ReasoningEffort>,
@@ -2990,6 +2992,11 @@ async fn handle_upsert_template(
         Some(fb) => Some(parse_provider_model(fb, p.reasoning_effort)?),
         None => None,
     };
+    let utility = p
+        .utility_model
+        .as_deref()
+        .map(|spec| parse_provider_model(spec, None))
+        .transpose()?;
     let mut switchable: Vec<ModelRef> = Vec::with_capacity(p.switchable_models.len());
     for spec in &p.switchable_models {
         let model = parse_provider_model(spec, None)?;
@@ -3035,7 +3042,7 @@ async fn handle_upsert_template(
         persona: p.instructions,
         model_policy: ModelPolicy {
             primary,
-            utility: None,
+            utility,
             fallback,
             switchable,
         },
@@ -4684,7 +4691,10 @@ struct ResumeParams {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum WireResumeDecision {
-    Approve,
+    Approve {
+        #[serde(default)]
+        session_tool: Option<String>,
+    },
     ApprovePlan {
         #[serde(default)]
         mode: Option<PermissionMode>,
@@ -4710,7 +4720,7 @@ fn default_denial_source() -> String {
 impl WireResumeDecision {
     fn into_kernel(self) -> ResumeDecision {
         match self {
-            Self::Approve | Self::ApprovePlan { .. } => ResumeDecision::Approve,
+            Self::Approve { .. } | Self::ApprovePlan { .. } => ResumeDecision::Approve,
             Self::Edit { edited_args } => ResumeDecision::Edit {
                 new_args: edited_args,
             },
@@ -4751,7 +4761,14 @@ async fn handle_resume(
         WireResumeDecision::Answer { answers } => Some(answers.clone()),
         _ => None,
     };
+    let session_tool = match &p.decision {
+        WireResumeDecision::Approve { session_tool } => session_tool.clone(),
+        _ => None,
+    };
     let decision = p.decision.into_kernel();
+    if let Some(tool) = session_tool {
+        state.runtime.approve_tool_for_session(&id, tool).await;
+    }
 
     let followed = if delivers_to_caller(session, p.deliver, p.stream_id.as_deref()) {
         Some(state.follow_with_durable_seq(&id).await)

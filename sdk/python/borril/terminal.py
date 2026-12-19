@@ -138,6 +138,17 @@ class TerminalPrinter:
         usage: bool = False,
         color: Optional[bool] = None,
     ) -> None:
+        """Creates a printer that writes to `out`.
+
+        Args:
+            out: The text stream to write to; `None` uses `sys.stdout`.
+            reasoning: Show the model's streamed reasoning.
+            tools: Show tool calls and their results.
+            usage: Show token usage and cost after each turn.
+            color: Use ANSI colors. `None` turns them off when `NO_COLOR`
+                is set, on when `FORCE_COLOR` is set, and otherwise on only
+                when `out` is a terminal.
+        """
         self.out = out if out is not None else sys.stdout
         self.reasoning = reasoning
         self.tools = tools

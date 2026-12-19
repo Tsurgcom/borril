@@ -157,6 +157,8 @@ reply = await session.answer(
 
 For "always", Python also has `session.approve_always(interaction_id, rule)` with a rule from `session.suggest_rule(pending)`, and Rust has `Session::approve_with_rule` with `Session::suggested_rule`. The rule is matched against later calls' arguments.
 
+To allow a tool for the rest of the session without adding a rule, use `session.approve_for_session(interaction_id, tool_name)` in Python or `Session::approve_for_session` in Rust. The grant lives in the daemon's memory: it ends when the daemon restarts or the session is cleared, and a changed tool definition asks again.
+
 To approve with changed arguments, pass `ResumeDecision.edit({...})` in Python. The tool runs with the new arguments.
 
 ## Resume after a restart
