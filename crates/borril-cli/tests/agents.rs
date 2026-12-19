@@ -853,6 +853,103 @@ async fn observer_links_run_model_export_and_checkpoint_reads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_attached_always_answer_whose_resume_fails_leaves_no_rule() {
+    use borril_cli::link::Backend;
+    use borril_cli::ui::Decision;
+    let dir = temp_dir("borril_cli_always_rollback");
+    let db = dir.join("coach.borril.db");
+    let launched = seeded(&db).await;
+    let attach =
+        borrild::serve_attach_in_process(launched.runtime.clone(), launched.config.clone());
+    assert!(attach.is_some());
+    let socket = borrild::attach::socket_path(&db).unwrap();
+    let remote = borril_cli::link::Remote::connect(&socket, false, "ada terminal".into())
+        .await
+        .unwrap();
+    let link = Backend::Remote(remote).session("coach", "ada".into());
+    let interaction = borril_kernel::PendingInteraction {
+        interaction_id: "stale-interaction".into(),
+        kind: "tool_approval".into(),
+        prompt: String::new(),
+        payload: serde_json::json!({ "tool_name": "lookup", "args": {} }),
+        on_steer: borril_kernel::OnSteerPolicy::Keep,
+    };
+    assert!(link.suggested_rule(&interaction).await.is_some());
+
+    let answered = link.answer(&interaction, Decision::ApproveAlways).await;
+    assert!(answered.is_err(), "{answered:?}");
+    let id = borril_kernel::InstanceId::new("coach", "ada");
+    let rules = launched.runtime.permission_rules(&id).await.unwrap();
+    assert!(
+        rules
+            .iter()
+            .all(|scoped| !scoped.rule.to_string().contains("lookup")),
+        "{rules:?}"
+    );
+
+    borrild::stop_attach_socket(attach).await;
+    launched
+        .runtime
+        .shutdown_with_timeout(std::time::Duration::from_secs(5))
+        .await;
+    drop(launched);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hello_the_holder_refuses_fails_at_once_without_waiting_for_the_database() {
+    use borril_cli::link::{OpenFailure, open_or_attach_opt};
+    use borrild::wire::{RpcError, WireFrame, read_frame, write_frame};
+    let dir = temp_dir("borril_cli_attach_refused");
+    let db = dir.join("coach.borril.db");
+    std::fs::write(&db, b"").unwrap();
+    let socket = borrild::attach::socket_path(&db).unwrap();
+    borrild::attach::prepare_dir(socket.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&socket);
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let holder = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let Ok(WireFrame::Request { id, method, .. }) = read_frame(&mut stream).await else {
+            panic!("expected a hello request");
+        };
+        assert_eq!(method, "host.hello");
+        write_frame(
+            &mut stream,
+            WireFrame::Response {
+                id,
+                result: Err(RpcError::invalid_params("this holder takes no terminals")),
+            },
+        )
+        .await
+        .unwrap();
+        stream
+    });
+
+    let started = std::time::Instant::now();
+    let db_text = db.to_string_lossy().into_owned();
+    let opened = open_or_attach_opt(Some(db_text.as_str()), false, "ada", || async {
+        Err::<(), Box<dyn std::error::Error>>("the database was opened instead".into())
+    })
+    .await;
+    let elapsed = started.elapsed();
+    match opened {
+        Err(OpenFailure::Failed(message)) => {
+            assert!(message.contains("refused to attach"), "{message}");
+            assert!(message.contains("takes no terminals"), "{message}");
+        }
+        Err(OpenFailure::Held(held)) => panic!("waited for the holder: {held}"),
+        Ok(_) => panic!("attached to a holder that refused"),
+    }
+    assert!(
+        elapsed < borril_cli::link::HELD_PATIENCE / 2,
+        "took {elapsed:?}"
+    );
+    let _stream = holder.await.unwrap();
+    let _ = std::fs::remove_file(&socket);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agents_delete_goes_through_a_live_holder_or_refuses() {
     let dir = temp_dir("borril_cli_delete_held");
     let db = dir.join("coach.borril.db");

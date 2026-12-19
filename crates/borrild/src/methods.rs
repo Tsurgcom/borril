@@ -384,10 +384,10 @@ pub const METHODS: &[MethodSpec] = &[
         ScopeTarget::TemplateKey,
     ),
     scoped(
-        host(
+        conversation_scoped_client(client(
             Method::InstanceRemovePermissionRule,
             "instance.remove_permission_rule",
-        ),
+        )),
         ScopeTarget::TemplateKey,
     ),
     scoped(
