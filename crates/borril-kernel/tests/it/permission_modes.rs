@@ -1689,6 +1689,28 @@ fn known_safe_commands_run_without_the_judge_in_auto_and_ask() {
 }
 
 #[test]
+fn a_shell_tool_marked_ask_asks_a_person_even_for_known_safe_commands() {
+    for mode in [PermissionMode::Auto, PermissionMode::Ask] {
+        for sandboxed in [true, false] {
+            let mut settings = shell_settings(mode, sandboxed);
+            settings.tools.insert("bash".into(), Permission::Ask);
+            for command in ["ls", "cat src/main.rs", "git log -5", "cargo test"] {
+                assert_eq!(
+                    bash(&settings, command),
+                    Decision::Ask,
+                    "{mode:?} sandboxed={sandboxed} {command}"
+                );
+            }
+            settings.session_grants.insert("bash".into());
+            assert_eq!(bash(&settings, "ls"), Decision::RunApproved, "{mode:?}");
+        }
+    }
+    let mut settings = shell_settings(PermissionMode::AllowAll, true);
+    settings.tools.insert("bash".into(), Permission::Ask);
+    assert_eq!(bash(&settings, "cat src/main.rs"), Decision::RunApproved);
+}
+
+#[test]
 fn bash_reads_follow_the_read_rules() {
     let settings = shell_settings(PermissionMode::AllowAll, true);
     for command in [

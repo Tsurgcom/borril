@@ -312,7 +312,8 @@ pub fn decide(
         RuleVerdict::Ask => return Decision::Ask,
         RuleVerdict::None | RuleVerdict::Deny(_) => {}
     }
-    if shell.as_ref().is_some_and(|(class, _)| class.safe) {
+    let policy = settings.tool(tool_name);
+    if policy != Permission::Ask && shell.as_ref().is_some_and(|(class, _)| class.safe) {
         return Decision::Run;
     }
     if outside_root_asks(
@@ -325,7 +326,6 @@ pub fn decide(
             _ => Decision::Ask,
         };
     }
-    let policy = settings.tool(tool_name);
     let needs_approval = match policy {
         Permission::Allow => false,
         Permission::AskIfMutating => mutating,
