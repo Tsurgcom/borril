@@ -872,6 +872,7 @@ fn apply_compaction(
     state.host_truth_baseline = host_truth_baseline;
     state.core_profile_baseline = Some(core_profile_baseline);
     state.thinking_floor_seq = state.thinking_floor_seq.max(thinking_floor_seq);
+    state.summary_floor_seq = state.summary_floor_seq.max(thinking_floor_seq);
 
     state.checkpoint_seq = new_checkpoint_seq;
     state.compaction_summary = Some(summary);

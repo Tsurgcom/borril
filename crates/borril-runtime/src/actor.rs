@@ -985,6 +985,7 @@ pub fn build_instance_state(
     state.core_profile = hydrated.core_profile;
     state.core_profile_baseline = hydrated.core_profile_baseline;
     state.thinking_floor_seq = hydrated.thinking_floor_seq;
+    state.summary_floor_seq = hydrated.thinking_floor_seq;
     if let Some(susp) = hydrated.suspended {
         state.lifecycle = LifecycleState::Suspended;
         state.suspended = Some(susp);
