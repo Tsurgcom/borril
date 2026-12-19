@@ -1401,11 +1401,33 @@ fn names_option(arg: &str, name: &str, attached: &str) -> bool {
     false
 }
 
+fn wants_value(arg: &str, valued: &str) -> bool {
+    if arg.starts_with("--") {
+        return !arg.contains('=');
+    }
+    let Some(cluster) = arg.strip_prefix('-') else {
+        return false;
+    };
+    cluster
+        .chars()
+        .position(|c| valued.contains(c))
+        .is_some_and(|i| i + 1 == cluster.chars().count())
+}
+
+fn options_end(args: &[String], valued: &str) -> usize {
+    (0..args.len())
+        .find(|&i| args[i] == "--" && (i == 0 || !wants_value(&args[i - 1], valued)))
+        .unwrap_or(args.len())
+}
+
 fn read_only_ok(prog: &str, args: &[String], sandboxed: bool) -> bool {
-    let reject = |names: &[&str], attached: &str| {
-        !args
+    let rejects = |scanned: &[String], names: &[&str], attached: &str| {
+        !scanned
             .iter()
             .any(|a| names.iter().any(|n| names_option(a, n, attached)))
+    };
+    let reject = |names: &[&str], attached: &str| {
+        rejects(&args[..options_end(args, attached)], names, attached)
     };
     let printer = CONTENT_PRINTERS.contains(&prog);
     if printer && !sandboxed {
@@ -1426,11 +1448,12 @@ fn read_only_ok(prog: &str, args: &[String], sandboxed: bool) -> bool {
     match prog {
         "printf" => reject(&["-v"], ""),
         "date" => reject(&["-s", "--set"], "dfIr"),
-        "tree" => reject(&["-o", "-R"], ""),
+        "tree" => rejects(args, &["-o", "-R"], ""),
         "sort" => reject(&["-o", "--output", "--compress-program"], "kStT"),
         "uniq" => positionals(args, valued_flags(prog)).len() <= 1,
         "base64" | "xxd" => positionals(args, valued_flags(prog)).len() <= 1,
-        "find" => reject(
+        "find" => rejects(
+            args,
             &[
                 "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
                 "-fls",
@@ -1973,6 +1996,15 @@ mod tests {
             "fd -exml src",
             "fd --extension rs",
             "find . -name '*.rs' -type f",
+            "sort -- -ofile",
+            "sort -rn -- -ofile",
+            "sort -k 2 -- -ofile",
+            "sort -k2 -- -ofile",
+            "sort --key=2 -- -ofile",
+            "sort -- -- -o out x",
+            "printf -- -vX",
+            "fd -- -x",
+            "date -u -- +%s",
         ] {
             let found = class(command, false);
             assert!(found.safe, "{command}: {found:?}");
@@ -2062,6 +2094,20 @@ mod tests {
             ("git diff --no-ind a b", false),
             ("git grep -nOsh x", false),
             ("git grep -iO x", false),
+            ("sort -T -- -o out x", false),
+            ("sort -rT -- -o out x", false),
+            ("sort -T -- --compress-program=sh -S 1K payload.txt", false),
+            ("sort --temporary-directory -- -o out x", false),
+            ("sort --te -- -o out x", false),
+            ("sort -o -- x", false),
+            ("date -d -- -s 2020-01-01", false),
+            ("fd -E -- -x rm", false),
+            ("fd -HE -- -x rm", false),
+            ("tree -I -- -o out src", false),
+            ("tree -Io pat out", false),
+            ("find . -- -delete", false),
+            ("find -- . -delete", false),
+            ("git grep -e -- -Osh x", false),
             ("git branch -D main", true),
             ("git branch new-feature", true),
             ("git tag v1", true),
