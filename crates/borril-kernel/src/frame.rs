@@ -1111,15 +1111,26 @@ pub fn select_compaction_cut(
     let max_cut_idx = tail_start - 1;
 
     let mut last_result_idx: HashMap<&str, usize> = HashMap::new();
+    let mut last_stub_idx: HashMap<&str, usize> = HashMap::new();
     for (idx, entry) in active.iter().enumerate() {
         if let FrameEntryKind::ToolResult(res) = &entry.kind {
             last_result_idx.insert(res.call_id.as_str(), idx);
+            if !edits.contains_key(&entry.seq)
+                && let Some(prior) = dedup_stub_reference(&res.content)
+            {
+                last_stub_idx.insert(prior, idx);
+            }
         }
     }
 
     let mut running_max_dep: usize = 0;
     let mut best_cut: Option<usize> = None;
     for c in 0..=max_cut_idx {
+        if let FrameEntryKind::ToolResult(res) = &active[c].kind
+            && let Some(&stub_idx) = last_stub_idx.get(res.call_id.as_str())
+        {
+            running_max_dep = running_max_dep.max(stub_idx);
+        }
         if let FrameEntryKind::AssistantToolCalls { calls, .. } = &active[c].kind {
             for call in calls {
                 if let Some(&res_idx) = last_result_idx.get(call.call_id.as_str()) {
