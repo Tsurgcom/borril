@@ -636,7 +636,7 @@ fn undo_stops_at_the_summary_horizon_and_compaction_ends_redo() {
         .map(|e| e.seq)
         .max()
         .unwrap();
-    s.thinking_floor_seq = t2_last;
+    s.summary_floor_seq = t2_last;
     assert_eq!(
         refusal(&undo(&mut s, 2)),
         HeadMoveRefusal::Compacted {
@@ -644,8 +644,97 @@ fn undo_stops_at_the_summary_horizon_and_compaction_ends_redo() {
         }
     );
     assert!(report(&undo(&mut s, 1)).1.len() == 1);
-    s.thinking_floor_seq = s.frame.last_seq();
+    s.summary_floor_seq = s.frame.last_seq();
     assert_eq!(refusal(&redo(&mut s)), HeadMoveRefusal::NothingToRedo);
+}
+
+fn prune_last_turn(s: &mut InstanceState) -> u64 {
+    let target_seq = s.frame.last_seq();
+    let floor = s.frame.last_seq();
+    let turn_id = s.frame.entries().last().unwrap().turn_id.clone();
+    let mut turn = TurnState::new(turn_id, "ask".into(), SenderRef::Host);
+    turn.phase = TurnPhase::Pruning {
+        reason: CompactionReason::Threshold,
+        estimated_before: u32::MAX,
+        thinking_floor_seq: floor,
+    };
+    s.active_turn = Some(turn);
+    let e = step(
+        s,
+        KernelEvent::ContextPruned {
+            edits: vec![ContextEditReplacement {
+                target_seq,
+                replacement: json!({"compacted_observation": true}),
+            }],
+            thinking_floor_seq: floor,
+        },
+    );
+    assert!(
+        e.iter()
+            .any(|e| matches!(e, Effect::PersistFrameAppend { .. }))
+    );
+    s.active_turn = None;
+    floor
+}
+
+#[test]
+fn undo_after_stage1_pruning_is_not_refused_and_keeps_the_thinking_floor() {
+    let (_, mut s, boundaries) = three_turns();
+    let floor = prune_last_turn(&mut s);
+    assert_eq!(s.thinking_floor_seq, floor);
+    assert_eq!(s.summary_floor_seq, 0);
+    assert!(
+        s.frame
+            .entries()
+            .iter()
+            .any(|e| matches!(e.kind, FrameEntryKind::ContextEdit { .. }))
+    );
+
+    let (event, _) = report(&undo(&mut s, 2));
+    let HostEvent::TurnsUndone(r) = event else {
+        panic!("expected TurnsUndone")
+    };
+    assert_eq!(r.turn_ids, vec!["t2".to_string(), "t3".to_string()]);
+    assert!(s.frame.entries().iter().all(|e| e.turn_id == "t1"));
+    assert_eq!(bytes(&boundary(&s)), bytes(&boundaries[1]));
+    assert_eq!(s.thinking_floor_seq, floor);
+
+    report(&redo(&mut s));
+    assert!(
+        s.frame
+            .entries()
+            .iter()
+            .any(|e| matches!(e.kind, FrameEntryKind::ContextEdit { .. }))
+    );
+    assert_eq!(s.thinking_floor_seq, floor);
+}
+
+#[test]
+fn pruning_after_a_summary_keeps_the_summary_horizon() {
+    let (_, mut s, _) = three_turns();
+    let t2_last = s
+        .frame
+        .entries()
+        .iter()
+        .filter(|e| e.turn_id == "t2")
+        .map(|e| e.seq)
+        .max()
+        .unwrap();
+    s.summary_floor_seq = t2_last;
+    s.thinking_floor_seq = t2_last;
+    prune_last_turn(&mut s);
+    assert_eq!(s.summary_floor_seq, t2_last);
+    assert_eq!(
+        refusal(&undo(&mut s, 2)),
+        HeadMoveRefusal::Compacted {
+            turn_id: "t2".into()
+        }
+    );
+    let (event, _) = report(&undo(&mut s, 1));
+    let HostEvent::TurnsUndone(r) = event else {
+        panic!("expected TurnsUndone")
+    };
+    assert_eq!(r.turn_ids, vec!["t3".to_string()]);
 }
 
 #[test]

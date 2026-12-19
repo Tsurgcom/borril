@@ -158,7 +158,7 @@ pub(crate) fn check_idle(
 }
 
 fn summary_horizon(state: &InstanceState) -> u64 {
-    state.thinking_floor_seq.max(state.checkpoint_seq)
+    state.summary_floor_seq.max(state.checkpoint_seq)
 }
 
 fn visible_turns(state: &InstanceState) -> Vec<(String, u64)> {
