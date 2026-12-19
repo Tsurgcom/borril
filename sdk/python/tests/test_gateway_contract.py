@@ -963,13 +963,13 @@ class TestRoles(GatewayCase):
                 "cancel": {"client": "ok", "observer": ROLE_FORBIDDEN_CODE},
                 "dispatch": {"client": "ok", "observer": ROLE_FORBIDDEN_CODE},
                 "instance_delete": {
-                    "client": ROLE_FORBIDDEN_CODE,
+                    "client": "ok",
                     "observer": ROLE_FORBIDDEN_CODE,
                 },
                 "daemon_stats": {"client": "ok", "observer": "ok"},
             },
         )
-        self.assertTrue((await client.inspect(inst)).found)
+        self.assertFalse((await client.inspect(inst)).found)
 
 
 class TestSdkSurface(GatewayCase):

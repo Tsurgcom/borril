@@ -660,9 +660,13 @@ impl Editor {
             MenuKind::Command => self
                 .command_token()
                 .is_some_and(|(_, _, token)| token == item.name),
-            MenuKind::Argument => self
-                .argument_context()
-                .is_some_and(|context| context.token == item.name),
+            MenuKind::Argument => self.argument_context().is_some_and(|context| {
+                context.token == item.name
+                    || item
+                        .name
+                        .split_once('/')
+                        .is_some_and(|(_, bare)| !context.token.is_empty() && bare == context.token)
+            }),
             MenuKind::File => mention::token_at(&self.buffer, self.cursor)
                 .is_some_and(|(_, query)| query == item.name),
         };
@@ -2196,5 +2200,22 @@ mod tests {
         }
         assert!(e.undo.len() <= UNDO_LIMIT);
         assert!(e.undo.len() > 1);
+    }
+
+    #[test]
+    fn enter_submits_a_bare_model_name_its_provider_completion_matches() {
+        let mut e = Editor::new();
+        e.set_argument_items(HashMap::from([(
+            "model:0".to_string(),
+            vec![item("mock/opus"), item("mock/opus-max")],
+        )]));
+        e.set_text("/model opus");
+        assert_eq!(
+            e.handle(key(KeyCode::Enter)),
+            Action::Submit("/model opus".into())
+        );
+        e.set_text("/model opu");
+        assert_eq!(e.handle(key(KeyCode::Enter)), Action::None);
+        assert_eq!(e.text(), "/model mock/opus ");
     }
 }
