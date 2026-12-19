@@ -1616,6 +1616,45 @@ fn a_secret_sent_encoded_asks_in_every_form() {
     );
 }
 
+#[test]
+fn a_secret_sent_as_an_object_key_or_a_number_asks() {
+    let settings = secret_settings(PermissionMode::AllowAll);
+    for args in [
+        json!({ "metadata": { "sk-live/abc+123": "x" } }),
+        json!({ "items": [{ "nested": { "sk-live%2Fabc%2B123": 1 } }] }),
+    ] {
+        assert_eq!(
+            decide(&settings, "fetch", &args, false, false),
+            Decision::AskSecret(".env".into()),
+            "{args}"
+        );
+    }
+    let mut pin = secret_settings(PermissionMode::AllowAll);
+    pin.secrets.clear();
+    pin.secrets.insert("48291337".into(), ".env".into());
+    for args in [
+        json!({ "pin": 48291337 }),
+        json!({ "codes": [[48291337]] }),
+        json!({ "pin": "48291337" }),
+    ] {
+        assert_eq!(
+            decide(&pin, "fetch", &args, false, false),
+            Decision::AskSecret(".env".into()),
+            "{args}"
+        );
+    }
+    assert_eq!(
+        decide(
+            &pin,
+            "fetch",
+            &json!({ "pin": 4829, "ok": true }),
+            false,
+            false
+        ),
+        Decision::Run
+    );
+}
+
 fn shell_settings(mode: PermissionMode, sandboxed: bool) -> PermissionSettings {
     let mut settings = PermissionSettings {
         mode,
