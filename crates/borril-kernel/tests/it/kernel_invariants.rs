@@ -7324,3 +7324,89 @@ fn invariant_22_identical_read_observations_deduplicate_within_epoch_without_mut
     assert!(third_block.get("deduplicated_prior_call_id").is_none());
     assert_eq!(third_block["rev"], "9d12e401");
 }
+
+fn frame_with_dedup_stub(stub: serde_json::Value) -> FrameLog {
+    let big = json!({"content": "x".repeat(8_000), "rev": "a3f91c2b"});
+    let mut frame = FrameLog::new();
+    frame.push(
+        "t0",
+        FrameEntryKind::UserInput {
+            port_id: "ask".into(),
+            payload: json!("inspect"),
+            attachments: vec![],
+        },
+        EntryMetadata::default(),
+    );
+    frame.push(
+        "t0",
+        FrameEntryKind::AssistantToolCalls {
+            text: None,
+            reasoning_blocks: vec![],
+            calls: vec![
+                PendingToolCall::new("c_1", "read", json!({"path": "src/lib.rs"})),
+                PendingToolCall::new("c_2", "read", json!({"path": "src/lib.rs"})),
+                PendingToolCall::new("c_3", "read", json!({"path": "src/other.rs"})),
+            ],
+        },
+        EntryMetadata::default(),
+    );
+    for (call_id, content) in [
+        ("c_1", big.clone()),
+        ("c_2", stub),
+        ("c_3", json!({"content": "y".repeat(8_000)})),
+    ] {
+        frame.push(
+            "t0",
+            FrameEntryKind::ToolResult(ToolCallResult::new(
+                call_id,
+                "read",
+                content,
+                false,
+                TrustLevel::Trusted,
+                None,
+            )),
+            EntryMetadata::default(),
+        );
+    }
+    frame.push(
+        "t0",
+        FrameEntryKind::AssistantText {
+            text: "done".into(),
+            reasoning_blocks: vec![],
+        },
+        EntryMetadata::default(),
+    );
+    frame
+}
+
+fn assert_stub_target_survives_pruning(stub: serde_json::Value) {
+    let frame = frame_with_dedup_stub(stub);
+    let selected = select_mechanical_pruning(&frame, 0, 1, 100_000, 50_000, true)
+        .expect("the unreferenced result is still prunable");
+    let ids: Vec<&str> = selected.iter().map(|c| c.call_id.as_str()).collect();
+    assert!(
+        !ids.contains(&"c_1"),
+        "a result a live dedup stub points at must not be pruned: {ids:?}"
+    );
+    assert!(!ids.contains(&"c_2"));
+    assert!(ids.contains(&"c_3"));
+}
+
+#[test]
+fn invariant_read_dedup_stub_target_is_never_pruned() {
+    assert_stub_target_survives_pruning(json!({
+        "deduplicated_prior_call_id": "c_1",
+        "tool": "read",
+        "original_bytes": 8_030,
+        "target": "src/lib.rs",
+    }));
+}
+
+#[test]
+fn invariant_guardrail_dedup_stub_target_is_never_pruned() {
+    assert_stub_target_survives_pruning(json!({
+        "deduplicated": true,
+        "identical_to_call_id": "c_1",
+        "original_bytes": 8_030,
+    }));
+}

@@ -8,8 +8,8 @@ use crate::events::{
 use crate::frame::{
     BudgetNotice, ContextEditReplacement, EntryMetadata, FrameEntry, FrameEntryKind,
     ProjectedBlock, ProjectedMessage, ProjectedRequest, ProjectedRole, PruneCandidate,
-    compute_host_truth_diff, deduplicate_read_observation, estimate_entry_tokens,
-    estimate_static_overhead_tokens, project_request, select_compaction_cut,
+    compute_host_truth_diff, dedup_reference_visible, deduplicate_read_observation,
+    estimate_entry_tokens, estimate_static_overhead_tokens, project_request, select_compaction_cut,
     select_mechanical_pruning,
 };
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
@@ -2498,8 +2498,23 @@ fn handle_tool_call_finished(
             guardrail_halt = report.halt_reason;
 
             let shown = content.clone();
+            let prior_visible = match &report.stub {
+                ResultStubDecision::KeepFull => false,
+                ResultStubDecision::StubWithReference { prior_call_id } => {
+                    dedup_reference_visible(&state.frame, state.checkpoint_seq, prior_call_id)
+                        || matches!(
+                            &turn.phase,
+                            TurnPhase::ExecutingTools { slots, .. }
+                                if slots.iter().any(|s| matches!(
+                                    s,
+                                    ToolCallSlot::Settled(r) if r.call_id == *prior_call_id
+                                ))
+                        )
+                }
+            };
             let mut final_content = match report.stub {
                 ResultStubDecision::KeepFull => content,
+                ResultStubDecision::StubWithReference { .. } if !prior_visible => content,
                 ResultStubDecision::StubWithReference { prior_call_id } => json!({
                     "deduplicated": true,
                     "identical_to_call_id": prior_call_id,
