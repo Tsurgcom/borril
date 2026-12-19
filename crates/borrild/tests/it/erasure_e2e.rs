@@ -235,15 +235,18 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
     assert_eq!(host.recall("boss:alice", "marmalade").await, 0);
     assert_eq!(host.recall("notes:bob", "marmalade").await, 1);
     let mut client = Client::connect(&sock, "client").await;
-    let by_client = client
+    let refused = client
         .call(
             "instance.delete",
             json!({ "template_id": "boss", "key": "bob" }),
         )
         .await
-        .unwrap();
-    assert_eq!(by_client["instance_id"], "boss:bob");
-    assert_eq!(by_client["existed"], false);
+        .unwrap_err();
+    assert!(
+        refused.message.contains("attach socket"),
+        "a client of the daemon's own socket can't delete: {}",
+        refused.message
+    );
     let gone = host.call("instance.export", alice.clone()).await.unwrap();
     assert!(gone["export"].is_null());
     let listed = host.call("subagent.list", alice.clone()).await.unwrap();

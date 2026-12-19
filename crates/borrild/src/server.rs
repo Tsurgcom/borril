@@ -1396,14 +1396,14 @@ async fn handle_request(
             None,
         ),
         Method::TemplatePermissionMode => (handle_template_permission_mode(state, params), None),
-        Method::InstanceDelete => (handle_instance_delete(state, params).await, None),
+        Method::InstanceDelete => (handle_instance_delete(state, session, params).await, None),
         Method::InstanceDeleteKey => (handle_instance_delete_key(state, params).await, None),
         Method::AgentDelete => (handle_agent_delete(state, params).await, None),
         Method::UserDailySpend => (handle_user_daily_spend(state, params).await, None),
         Method::UserSetDailySpendCap => {
             (handle_user_set_daily_spend_cap(state, params).await, None)
         }
-        Method::InstanceExport => (handle_instance_export(state, params).await, None),
+        Method::InstanceExport => (handle_instance_export(state, session, params).await, None),
         Method::InstanceCompact => (handle_instance_compact(state, params).await, None),
         Method::CommandList => (handle_command_list(state, params).await, None),
         Method::CommandInvoke => (handle_command_invoke(state, params).await, None),
@@ -4267,7 +4267,26 @@ impl InstanceKeyParams {
     }
 }
 
-async fn handle_instance_delete(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+async fn handle_instance_delete(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
+    if session.role() == PeerRole::Client && session.ceiling != PeerRole::Client {
+        let message = "method 'instance.delete' is not permitted on a 'client' connection; a \
+                       client deletes only through the attach socket of the process that holds \
+                       the database"
+            .to_string();
+        return Err(if session.speaks("0.16") {
+            RpcError::with_code(
+                ROLE_FORBIDDEN_CODE,
+                message,
+                json!({ "method": "instance.delete", "role": "client" }),
+            )
+        } else {
+            RpcError::validation(message)
+        });
+    }
     let id = InstanceKeyParams::parse(params)?;
     let deletion = state
         .runtime
@@ -4367,13 +4386,21 @@ async fn handle_user_set_daily_spend_cap(
     Ok(daily_spend_json(spend))
 }
 
-async fn handle_instance_export(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+async fn handle_instance_export(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
     let id = InstanceKeyParams::parse(params)?;
     let export = state
         .runtime
         .export_instance(&id)
         .await
         .map_err(runtime_rpc_error)?;
+    let mut export = serde_json::to_value(export).map_err(|e| RpcError::internal(e.to_string()))?;
+    if session.role() != PeerRole::Host {
+        export = state.runtime.mask_for_viewer(export);
+    }
     Ok(json!({ "instance_id": id.canonical(), "export": export }))
 }
 

@@ -424,6 +424,23 @@ async fn a_label_or_message_from_another_client_cannot_drive_a_terminal() {
 }
 
 #[tokio::test]
+async fn an_attached_client_may_delete_a_session_and_an_observer_may_not() {
+    let owner = Owner::start(vec![answer("Hi.")], "allow").await;
+    let params = json!({"template_id": "tiny", "key": "u1"});
+    let mut watcher = owner.client("observer", "watcher").await;
+    assert!(
+        watcher
+            .rpc("instance.delete", params.clone())
+            .await
+            .is_err()
+    );
+    let mut terminal = owner.client("client", "terminal").await;
+    let deleted = terminal.rpc("instance.delete", params).await.unwrap();
+    assert_eq!(deleted["instance_id"], "tiny:u1");
+    owner.stop().await;
+}
+
+#[tokio::test]
 async fn history_hides_from_clients_the_secrets_the_live_view_hides() {
     let mut owner = Owner::start(vec![answer("Noted.")], "allow").await;
     let mut b = owner.client("client", "terminal B").await;
@@ -463,6 +480,16 @@ async fn history_hides_from_clients_the_secrets_the_live_view_hides() {
         let shown = user_text(&conn.rpc("instance.history", query.clone()).await.unwrap());
         assert!(!shown.contains(SECRET), "{shown}");
         assert!(shown.contains("my key is ***"), "{shown}");
+        let exported = conn
+            .rpc(
+                "instance.export",
+                json!({"template_id": "tiny", "key": "u1"}),
+            )
+            .await
+            .unwrap()
+            .to_string();
+        assert!(!exported.contains(SECRET), "{exported}");
+        assert!(exported.contains("my key is ***"), "{exported}");
     }
     let raw = user_text(&owner.host.rpc("instance.history", query).await.unwrap());
     assert!(

@@ -244,7 +244,7 @@ The table lists all 72 methods with the least role that may call them. "Before h
 | [`instance.reset_model`](#instancereset_model) | client | Return a session to the agent's model. |
 | [`template.set_permission_mode`](#templateset_permission_mode) | host | Set an agent's default permission mode. |
 | [`template.permission_mode`](#templatepermission_mode) | host | Read an agent's default permission mode. |
-| [`instance.delete`](#instancedelete) | client | Delete a session and everything stored for it. |
+| [`instance.delete`](#instancedelete) | host; client on an attach socket | Delete a session and everything stored for it. |
 | [`instance.delete_key`](#instancedelete_key) | host | Delete every session of one key. |
 | [`agent.delete`](#agentdelete) | host | Delete every session of one agent. |
 | [`user.daily_spend`](#userdaily_spend) | observer | A user's spend in the last 24 hours. |
@@ -567,7 +567,7 @@ Params `source_instance_id` and `target_instance_id`. Result: `{"ok": true}`.
 
 ### instance.export
 
-Params `template_id` and `key`. Result: `{"instance_id", "export"}`, everything stored for the session.
+Params `template_id` and `key`. Result: `{"instance_id", "export"}`, everything stored for the session. For a client or observer, credentials in every string of the export are masked, as `instance.history` masks the user's messages.
 
 ### trace.query
 
@@ -720,7 +720,7 @@ Params `instance_id`, `name` and `args`, and `stream_id` and `deliver` as for `i
 
 ### instance.delete
 
-Params `template_id` and `key`. Deletes the session and everything stored for it. Result: `{"instance_id", "existed", "history_entries", "messages", "events", "vault_entries", "artifacts", "traces", "schedules", "subagents"}`: whether it existed, the number of rows removed of each kind, and `subagents`, the IDs of the subagent sessions deleted with it.
+Params `template_id` and `key`. Deletes the session and everything stored for it. A host may call it; a client only on the attach socket of the process that holds the database, which admits only the same OS user, so a terminal can delete through a live holder while a client of the daemon's own socket, such as one a gateway proxies, can't. Result: `{"instance_id", "existed", "history_entries", "messages", "events", "vault_entries", "artifacts", "traces", "schedules", "subagents"}`: whether it existed, the number of rows removed of each kind, and `subagents`, the IDs of the subagent sessions deleted with it.
 
 ### instance.delete_key
 
