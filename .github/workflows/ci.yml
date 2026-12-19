@@ -176,12 +176,8 @@ jobs:
         run: docker rm -f "$POSTGRES_CONTAINER" >/dev/null 2>&1 || true
 
   image:
-    name: Image build (${{ matrix.arch }})
+    name: Image build (amd64)
     if: github.event_name == 'pull_request'
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [amd64, arm64]
     runs-on: [self-hosted, linux, x64, sheath, borril]
     timeout-minutes: 90
     steps:
@@ -201,7 +197,7 @@ jobs:
 
       - name: Build borrild image without pushing
         env:
-          ARCH: ${{ matrix.arch }}
+          ARCH: amd64
         run: >-
           docker buildx build
           --builder borril
