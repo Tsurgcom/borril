@@ -1158,38 +1158,21 @@ async fn first_run(target: Target) -> Result<Target, String> {
         Target::Json { path, model, .. } => model.clone().or_else(|| json_file_model(path)),
         Target::Python(t) => t.model.clone(),
     };
+    let Some(model) = model else {
+        return Ok(target);
+    };
     let switched = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
         let creds = borril_cli::credentials::Credentials::from_env(env_var)?;
         let loaded = creds.load()?;
         let catalog = borril_cli::connect::cli_catalog(env_var)?;
-        let provider = match &model {
-            Some(model) => {
-                let provider = model.split_once('/').map_or("", |(p, _)| p).to_string();
-                let Some(info) = catalog.provider(&provider) else {
-                    return Ok(None);
-                };
-                if borril_cli::connect::provider_ready(&info, &loaded.given) {
-                    return Ok(None);
-                }
-                eprintln!("{model} needs credentials for {provider}, and none are stored.");
-                Some(provider)
-            }
-            None => {
-                if catalog
-                    .providers()
-                    .iter()
-                    .any(|info| borril_cli::connect::provider_ready(info, &loaded.given))
-                {
-                    return Ok(None);
-                }
-                eprintln!("No model provider has credentials stored yet.");
-                None
-            }
-        };
-        let Some(provider) = provider else {
-            borril_cli::connect::setup_interactive(&catalog, &creds, None)?;
+        let provider = model.split_once('/').map_or("", |(p, _)| p).to_string();
+        let Some(info) = catalog.provider(&provider) else {
             return Ok(None);
         };
+        if borril_cli::connect::provider_ready(&info, &loaded.given) {
+            return Ok(None);
+        }
+        eprintln!("{model} needs credentials for {provider}, and none are stored.");
         match borril_cli::connect::setup_interactive(&catalog, &creds, Some(&provider))? {
             Some(connected) if connected.provider != provider => {
                 let model = borril_cli::connect::model_for(&catalog, &connected.provider);

@@ -3171,7 +3171,10 @@ impl<W: Write> Ui<W> {
             }
             AgentEvent::Usage {
                 cost_usd, context, ..
-            } => self.meter.record(cost_usd, context),
+            } => {
+                self.meter.record(cost_usd, context);
+                self.transcript.reply_end();
+            }
             AgentEvent::CompactionStarted { .. } => {
                 self.activity = "compacting the history".into();
             }

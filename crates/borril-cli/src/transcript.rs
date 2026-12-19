@@ -17,7 +17,7 @@ use crate::theme::{Hue, Style};
 use borril_kernel::frame::{FrameEntry, FrameEntryKind, HiddenRanges};
 use borril_kernel::{ContentPart, DenialSource};
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 const KEY_ARGS: &[&str] = &[
@@ -911,6 +911,7 @@ pub struct Transcript {
     reasoning: String,
     open: Vec<ToolBlock>,
     done: VecDeque<ToolBlock>,
+    replied: HashSet<String>,
 }
 
 impl Transcript {
@@ -923,6 +924,7 @@ impl Transcript {
             reasoning: String::new(),
             open: Vec::new(),
             done: VecDeque::new(),
+            replied: HashSet::new(),
         }
     }
 
@@ -946,14 +948,10 @@ impl Transcript {
     /// Starts the model's next step: calls of the last step still open without a result,
     /// such as one whose arguments were invalid, end as having none.
     pub fn next_step(&mut self) -> Vec<Line> {
-        self.settle_open(true)
-    }
-
-    fn settle_open(&mut self, streaming_too: bool) -> Vec<Line> {
         for block in &mut self.open {
             let open = match block.status {
                 ToolStatus::Running | ToolStatus::Waiting => true,
-                ToolStatus::Streaming => streaming_too,
+                ToolStatus::Streaming => self.replied.contains(&block.call_id),
                 _ => false,
             };
             if open {
@@ -961,6 +959,16 @@ impl Transcript {
             }
         }
         self.commit_ready()
+    }
+
+    /// Ends the model's reply: calls whose arguments it streamed either start next or, at
+    /// the next step, end as having no result.
+    pub fn reply_end(&mut self) {
+        for block in &self.open {
+            if block.status == ToolStatus::Streaming {
+                self.replied.insert(block.call_id.clone());
+            }
+        }
     }
 
     /// Marks a call the user refused.
@@ -1034,7 +1042,7 @@ impl Transcript {
         }
         let mut out = self.flush();
         if !self.open.iter().any(|b| b.call_id == call_id) {
-            out.extend(self.settle_open(false));
+            out.extend(self.next_step());
         }
         let block = self.block(call_id, name);
         if block.status == ToolStatus::Streaming {
@@ -1123,6 +1131,7 @@ impl Transcript {
     }
 
     fn commit(&mut self, block: ToolBlock) -> Vec<Line> {
+        self.replied.remove(&block.call_id);
         let lines = if self.show_tools {
             tool_lines(&block, false)
         } else {
@@ -1156,6 +1165,7 @@ impl Transcript {
         self.reset_stream();
         self.open.clear();
         self.done.clear();
+        self.replied.clear();
     }
 
     /// Drops the reply and calls that a restarted model stream replaces.
@@ -1439,6 +1449,8 @@ mod tests {
         let mut t = Transcript::new(None, true);
         t.tool_args("a", "read", "{\"pa");
         assert!(t.tool_args("b", "read", "{").is_empty());
+        assert!(t.next_step().is_empty());
+        t.reply_end();
         assert_eq!(
             texts(&t.next_step()),
             ["⏺ read · no result", "⏺ read · no result"]
@@ -1448,6 +1460,25 @@ mod tests {
         assert_eq!(
             texts(&t.tool_finished("c", "read", &json!("C"), false, None, None)),
             ["⏺ read c", "  ⎿ C"]
+        );
+    }
+
+    #[test]
+    fn text_after_a_call_in_the_same_reply_leaves_the_call_open() {
+        let mut t = Transcript::new(None, true);
+        t.tool_args("x", "read", "{");
+        t.reply_end();
+        assert_eq!(
+            texts(&t.tool_args("y", "read", "{")),
+            ["⏺ read · no result"]
+        );
+        t.message_delta("then text");
+        assert!(t.next_step().is_empty());
+        t.reply_end();
+        t.tool_started("y", "read", &json!({ "path": "y" }));
+        assert_eq!(
+            texts(&t.tool_finished("y", "read", &json!("Y"), false, None, None)),
+            ["⏺ read y", "  ⎿ Y"]
         );
     }
 

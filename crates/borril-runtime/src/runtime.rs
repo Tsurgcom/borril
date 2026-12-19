@@ -3710,11 +3710,28 @@ impl BorrilRuntime {
                 .resume_inner(instance_id, interaction_id, winner.decision, None, answerer)
                 .await;
         }
-        let decision = self
+        let (decision, added) = self
             .dialog_decision(instance_id, &interaction_id, answers)
             .await?;
-        self.resume_inner(instance_id, interaction_id, decision, None, answerer)
-            .await
+        let resumed = self
+            .resume_inner(instance_id, interaction_id, decision, None, answerer)
+            .await;
+        if resumed.is_err() {
+            self.drop_added_rule(instance_id, added).await;
+        }
+        resumed
+    }
+
+    pub(crate) async fn drop_added_rule(
+        &self,
+        instance_id: &InstanceId,
+        added: Option<borril_kernel::PermissionRule>,
+    ) {
+        if let Some(rule) = added {
+            let _ = self
+                .remove_permission_rule(instance_id, borril_kernel::RuleScope::Conversation, &rule)
+                .await;
+        }
     }
 
     pub(crate) async fn dialog_decision(
@@ -3722,7 +3739,7 @@ impl BorrilRuntime {
         instance_id: &InstanceId,
         interaction_id: &str,
         answers: Vec<borril_kernel::DialogAnswer>,
-    ) -> Result<ResumeDecision, RuntimeError> {
+    ) -> Result<(ResumeDecision, Option<borril_kernel::PermissionRule>), RuntimeError> {
         let proxied = {
             let map = self
                 .inner
@@ -3748,29 +3765,35 @@ impl BorrilRuntime {
                 })?,
         };
         if !borril_kernel::is_approval_kind(&interaction.kind) {
-            return Ok(ResumeDecision::Answer { answers });
+            return Ok((ResumeDecision::Answer { answers }, None));
         }
         let choice = borril_kernel::approval_choice(&interaction, &answers)
             .map_err(RuntimeError::Validation)?;
         Ok(match choice {
-            borril_kernel::ApprovalChoice::Approve => ResumeDecision::Approve,
+            borril_kernel::ApprovalChoice::Approve => (ResumeDecision::Approve, None),
             borril_kernel::ApprovalChoice::ApproveAlways => {
+                let mut added = None;
                 if interaction.kind != borril_kernel::PLAN_APPROVAL_KIND
                     && let Some(rule) = self.suggested_rule(instance_id, &interaction).await
+                    && self
+                        .add_permission_rule(
+                            instance_id,
+                            borril_kernel::RuleScope::Conversation,
+                            rule.clone(),
+                        )
+                        .await?
                 {
-                    self.add_permission_rule(
-                        instance_id,
-                        borril_kernel::RuleScope::Conversation,
-                        rule,
-                    )
-                    .await?;
+                    added = Some(rule);
                 }
-                ResumeDecision::Approve
+                (ResumeDecision::Approve, added)
             }
-            borril_kernel::ApprovalChoice::Reject(reason) => ResumeDecision::Reject {
-                source: borril_kernel::DenialSource::User,
-                reason,
-            },
+            borril_kernel::ApprovalChoice::Reject(reason) => (
+                ResumeDecision::Reject {
+                    source: borril_kernel::DenialSource::User,
+                    reason,
+                },
+                None,
+            ),
         })
     }
 

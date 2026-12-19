@@ -24,7 +24,7 @@ Each subcommand finds its database the same way:
 2. The database of the agent file you name: the one a Python agent sets with `Agent(db=...)`, else `STEM.borril.db` beside the file (or under `BORRIL_HOME`).
 3. Otherwise the [chat database](/docs/cli/chat#where-the-conversation-lives).
 
-For a Python file, `borril` starts Python to read the agent's name and database, using `--python`, else `$BORRIL_PYTHON`, the active virtual environment or `python3`. An agent that keeps its data in memory or in Postgres has nothing these commands can read, and they say so.
+For a Python file, `borril` starts Python to read the agent's name and database, using `--python`, else `$BORRIL_PYTHON`, the active virtual environment or `python3`. An agent that keeps its data in memory or in Postgres has nothing these commands can read, and they say so; `--db` takes SQLite files only, and a Postgres URL is refused with its password hidden.
 
 ## agents list
 
@@ -201,7 +201,7 @@ Deletes what the database stores for an agent: its conversation, memory, schedul
 | `--python PATH` | Python interpreter to load a Python `FILE` with. |
 | `--json` | Print what was deleted as JSON. |
 
-It lists what it will delete, with each user's log size and any approval a turn waits for, and asks before deleting. Answering anything but `y` deletes nothing and exits 0. The deletion runs no other work: it opens the database without recovering or sweeping, so other agents' schedules and queued messages wait for their host.
+It lists what it will delete, with each user's log size and any approval a turn waits for, names the sandbox workspaces and input history that go with them, and asks before deleting. Input history that an earlier, interrupted delete left behind is listed and removed too, even when the database has no rows left for those users; the JSON report names those sessions in `leftover_history_removed`. Answering anything but `y` deletes nothing and exits 0. The deletion runs no other work: it opens the database without recovering or sweeping, so other agents' schedules and queued messages wait for their host.
 
 ```sh
 borril agents delete support.py --user ada --yes --json

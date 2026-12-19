@@ -849,8 +849,8 @@ impl Remote {
                         _ => {}
                     }
                 }
-                pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
                 gone.cancel();
+                pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
             }
         });
         let remote = Arc::new(Self {

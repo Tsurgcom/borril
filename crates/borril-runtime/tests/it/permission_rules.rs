@@ -237,6 +237,35 @@ async fn always_allow_adds_the_suggested_rule_and_later_calls_follow_it() {
 }
 
 #[tokio::test]
+async fn always_allow_drops_the_rule_it_added_when_resuming_fails() {
+    let log: Log = Arc::default();
+    let (rt, _) = runtime(
+        None,
+        vec![
+            call("c1", "shell", json!({ "command": "cargo test -p x" })),
+            say("tested"),
+        ],
+        &log,
+        None,
+    )
+    .await;
+    let session = rt.session("coder", "alice");
+    let first = session.run("test").await.unwrap();
+    let pending = suspended(&first.outcome).expect("the first call asks");
+    let suggested = session.suggested_rule(&pending).await.unwrap();
+    let before = texts(&session.permission_rules().await.unwrap());
+    assert!(
+        session
+            .approve_with_rule("not-the-interaction", RuleScope::Conversation, suggested)
+            .await
+            .is_err()
+    );
+    assert_eq!(texts(&session.permission_rules().await.unwrap()), before);
+    assert!(log.lock().unwrap().is_empty());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn writes_outside_the_root_ask_unless_a_rule_allows_them() {
     let log: Log = Arc::default();
     let (rt, _) = runtime(

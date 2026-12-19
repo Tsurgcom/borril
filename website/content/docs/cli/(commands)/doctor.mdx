@@ -82,7 +82,7 @@ borril doctor --db /var/lib/borril/borril.db --profile production --config /etc/
 
 - **python**: the interpreter, its version, and the protocol version of the `borril` package it imports. Only agents in `.py` files need it.
 - **profile** and **config**: the profile in effect, where that choice came from, and the config file read: the same file `borril agent` applies, with its limits and permission rules.
-- **db** and **schema**: the database path, where the path came from, and its schema version against the build's.
+- **db** and **schema**: the database path, where the path came from, and its schema version against the build's. A password in a Postgres URL, in its user part or a `password` or `sslpassword` query parameter, is shown as `***`.
 - **sandbox**: where `bwrap` is, for the sandbox plugin.
 - **agent bash**, **agent config**, **agent extensions**: whether `borril agent` runs `bash` in bubblewrap, the user config file with its `[agent]` table, and the command and skill folders found for the current project. See [The coding agent](/docs/cli/coding-agent) and [Extensions](/docs/cli/extensions).
 - **limits**: each limit of the profile, its value and where it was set, such as `built-in`. [Production](/docs/guides/production) explains each limit.

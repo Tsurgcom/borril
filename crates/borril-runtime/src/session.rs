@@ -805,11 +805,15 @@ impl Session {
         answers: Vec<borril_kernel::DialogAnswer>,
     ) -> Result<TurnStream, RuntimeError> {
         let interaction_id = interaction_id.into();
-        let decision = self
+        let (decision, added) = self
             .runtime
             .dialog_decision(&self.instance_id, &interaction_id, answers)
             .await?;
-        self.resume(interaction_id, decision).await
+        let resumed = self.resume(interaction_id, decision).await;
+        if resumed.is_err() {
+            self.runtime.drop_added_rule(&self.instance_id, added).await;
+        }
+        resumed
     }
 
     /// Approves the plan the model presented with `propose_plan`, ends plan mode and lets
@@ -863,17 +867,26 @@ impl Session {
     /// # Errors
     ///
     /// Returns what [`BorrilRuntime::add_permission_rule`] and [`resume`](Self::resume)
-    /// return. The rule is added before the call resumes, so it stays even if resuming fails.
+    /// return. The rule is added before the call resumes, so it already covers the calls that
+    /// follow; when resuming fails, a rule this call added is removed again.
     pub async fn approve_with_rule(
         &self,
         interaction_id: impl Into<String>,
         scope: borril_kernel::RuleScope,
         rule: borril_kernel::PermissionRule,
     ) -> Result<TurnStream, RuntimeError> {
-        self.runtime
-            .add_permission_rule(&self.instance_id, scope, rule)
+        let added = self
+            .runtime
+            .add_permission_rule(&self.instance_id, scope, rule.clone())
             .await?;
-        self.resume(interaction_id, ResumeDecision::Approve).await
+        let resumed = self.resume(interaction_id, ResumeDecision::Approve).await;
+        if resumed.is_err() && added {
+            let _ = self
+                .runtime
+                .remove_permission_rule(&self.instance_id, scope, &rule)
+                .await;
+        }
+        resumed
     }
 
     /// Suggests the rule an "always allow" answer to `interaction` would add. See
