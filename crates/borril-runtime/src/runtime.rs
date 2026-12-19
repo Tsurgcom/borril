@@ -281,6 +281,17 @@ pub struct AnswerRecord {
     pub idempotency_key: Option<String>,
 }
 
+fn value_contains_nul(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => s.contains('\0'),
+        serde_json::Value::Array(items) => items.iter().any(value_contains_nul),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.contains('\0') || value_contains_nul(v)),
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_plan_exit_mode(mode: Option<PermissionMode>) -> Result<(), RuntimeError> {
     if mode == Some(PermissionMode::Plan) {
         return Err(RuntimeError::Validation(
@@ -2907,8 +2918,8 @@ impl BorrilRuntime {
         plan_exit: Option<Option<PermissionMode>>,
         answerer: borril_kernel::Answerer,
     ) -> Result<(String, EventSubscription, AgentEventSubscription, bool), RuntimeError> {
-        if serde_json::to_string(&(&interaction_id, &decision, &answerer))
-            .is_ok_and(|s| s.contains("\\u0000"))
+        if serde_json::to_value((&interaction_id, &decision, &answerer))
+            .is_ok_and(|v| value_contains_nul(&v))
         {
             return Err(RuntimeError::Validation(
                 "the answer contains a NUL character".into(),

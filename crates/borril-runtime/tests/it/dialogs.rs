@@ -162,7 +162,13 @@ async fn ask_user_suspends_with_its_dialog_and_the_answer_is_the_result() {
     );
 
     let done = session
-        .answer(asked.interaction_id, answers())
+        .answer(
+            asked.interaction_id,
+            vec![
+                DialogAnswer::choose("db", ["pg"]).with_text("version 17 \\u0000"),
+                DialogAnswer::choose("q2", ["1", "2"]),
+            ],
+        )
         .await
         .unwrap()
         .collect_result()
