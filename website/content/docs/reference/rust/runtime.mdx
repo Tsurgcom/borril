@@ -176,6 +176,7 @@ A running runtime changes some of these with `set_tool_timeout`, `set_max_tool_t
 | `set_template_judge_model(agent, model)` | Sets the model that judges calls in `auto` mode. |
 | `add_permission_rule`, `remove_permission_rule`, `permission_rules`, `set_developer_permission_rules` | Manage rules such as `bash(git status*)` per conversation or for every conversation. |
 | `approve_tool_for_session(&id, tool)` | Lets a tool run without asking again in that session. |
+| `resume_for_session_with(&id, interaction_id, answerer)` | Approves the pending tool call and grants its tool for the session, taking the tool from the approval. The grant is made only when this answer wins, and is taken back if resuming fails. This is what `instance.resume` with `for_session` uses. |
 
 ### Data, spend and events
 

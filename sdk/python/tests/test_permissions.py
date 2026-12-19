@@ -8,6 +8,9 @@ from test_tools_and_skills import text_reply, tool_use
 from borril import (
     PLAN_APPROVAL_KIND,
     Agent,
+    BorrilClient,
+    BorrilProtocolError,
+    BorrilRpcError,
     BorrilSuspendedError,
     Concurrency,
     Permission,
@@ -267,9 +270,9 @@ class TestPermissionRulesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(BorrilSuspendedError) as asked:
                     await session.run("Write one.")
                 pending = asked.exception.suspended
-                reply = await session.approve_for_session(
-                    pending.interaction_id, "write_note"
-                )
+                with self.assertRaises(BorrilRpcError):
+                    await session.approve_for_session("int_missing")
+                reply = await session.approve_for_session(pending.interaction_id)
                 self.assertEqual(reply.text, "First.")
                 second = await session.run("Write two.")
                 self.assertEqual(second.text, "Second.")
@@ -280,10 +283,21 @@ class TestPermissionRulesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
 
     def test_a_session_grant_goes_on_the_wire(self) -> None:
         self.assertEqual(
-            ResumeDecision.approve_for_session("write_note").to_wire(),
-            {"kind": "approve", "session_tool": "write_note"},
+            ResumeDecision.approve_for_session().to_wire(),
+            {"kind": "approve", "for_session": True},
         )
         self.assertEqual(ResumeDecision.approve().to_wire(), {"kind": "approve"})
+
+    async def test_an_old_daemon_refuses_new_features_before_sending(self) -> None:
+        client = BorrilClient()
+        client.negotiated_protocol_version = "0.16"
+        with self.assertRaises(BorrilProtocolError) as grant:
+            await client.resume("a:b", "int_1", ResumeDecision.approve_for_session())
+        self.assertEqual(grant.exception.required, "0.17")
+        with self.assertRaises(BorrilProtocolError):
+            await client.upsert_template(
+                id="a", model="scripted/large", utility_model="scripted/small"
+            )
 
 
 class TestPlanModeAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):

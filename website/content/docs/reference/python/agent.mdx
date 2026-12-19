@@ -761,25 +761,24 @@ Adds `rule` and approves the pending call, so matching calls run without asking 
 ```python
 async def Session.approve_for_session(
     interaction_id: str,
-    tool_name: str,
     *,
     timeout: Optional[float] = None,
 ) -> TurnReply
 ```
 
-Approves the pending call and lets this session call the tool again without asking. Unlike `approve_always`, it adds no rule: the grant lives in the daemon's memory, ends when the daemon restarts or the session is cleared, and a changed tool definition asks again.
+Approves the pending tool call and lets this session call that tool again without asking. The daemon takes the tool from the pending approval and grants it only when this answer wins. Unlike `approve_always`, it adds no rule: the grant lives in the daemon's memory, ends when the daemon restarts or the session is cleared, and a changed tool definition asks again.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `interaction_id` | `str` | required | The approval to answer. |
-| `tool_name` | `str` | required | The tool to grant, usually the suspension's `payload["tool_name"]`. |
+| `interaction_id` | `str` | required | The tool approval to answer. |
 | `timeout` | `Optional[float]` | `None` | Seconds to wait for the next event before giving up. |
 
 **Returns:** The reply of the resumed turn.
 
 **Raises:**
 
-- `BorrilRpcError`: The approval is unknown or already answered.
+- `BorrilRpcError`: The approval is unknown, already answered, or not this session's own approval of a tool call.
+- `BorrilProtocolError`: The daemon speaks a protocol below `0.17`.
 
 ### Session.approve_plan()
 

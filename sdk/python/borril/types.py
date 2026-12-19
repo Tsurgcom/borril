@@ -577,6 +577,35 @@ class BorrilConnectionLost(ConnectionError):
     """
 
 
+class BorrilProtocolError(RuntimeError):
+    """The connected daemon speaks a protocol too old for a feature.
+
+    Raised before anything is sent, so nothing was done. Upgrade `borrild`
+    or leave the feature out.
+
+    Attributes:
+        feature: What needs the newer protocol, such as `"utility_model"`.
+        required: The protocol version the feature needs.
+        negotiated: The version this connection negotiated.
+    """
+
+    def __init__(self, feature: str, required: str, negotiated: str) -> None:
+        """Creates the error.
+
+        Args:
+            feature: What needs the newer protocol.
+            required: The protocol version the feature needs.
+            negotiated: The version this connection negotiated.
+        """
+        super().__init__(
+            f"{feature} needs borrild protocol {required}; "
+            f"this connection negotiated {negotiated}"
+        )
+        self.feature = feature
+        self.required = required
+        self.negotiated = negotiated
+
+
 class BorrilRpcError(RuntimeError):
     """An error reply from the daemon.
 
@@ -1677,9 +1706,9 @@ class ResumeDecision:
         reason: Rejection reason sent back to the model.
         mode: Permission mode after `approve_plan`, or `None` for the default.
         answers: Dialog answers for an `"answer"` decision.
-        session_tool: For an `"approve"` decision, a tool the session may then
-            call without asking until the daemon restarts or the tool's
-            definition changes.
+        for_session: For an `"approve"` decision, also let the session call
+            the approved tool without asking until the daemon restarts or
+            the tool's definition changes. Needs protocol 0.17.
     """
 
     kind: str
@@ -1688,7 +1717,7 @@ class ResumeDecision:
     reason: str = ""
     mode: Optional[PermissionMode] = None
     answers: tuple[DialogAnswer, ...] = ()
-    session_tool: Optional[str] = None
+    for_session: bool = False
 
     @classmethod
     def answer(cls, answers: Sequence[DialogAnswer]) -> "ResumeDecision":
@@ -1721,21 +1750,20 @@ class ResumeDecision:
         return cls(kind="approve")
 
     @classmethod
-    def approve_for_session(cls, tool_name: str) -> "ResumeDecision":
-        """Approves the pending tool call and lets the session call the tool
+    def approve_for_session(cls) -> "ResumeDecision":
+        """Approves the pending tool call and lets the session call that tool
         again without asking.
 
-        The grant lives in the daemon's memory: it ends when the daemon
-        restarts, and a changed tool definition asks again.
-
-        Args:
-            tool_name: The tool to grant, usually the pending call's
-                `tool_name`.
+        The daemon takes the tool from the pending approval and grants it
+        only when this answer wins. The grant lives in the daemon's memory:
+        it ends when the daemon restarts or the session is cleared, and a
+        changed tool definition asks again. A daemon below protocol 0.17
+        can't grant, so `resume` raises `BorrilProtocolError` there.
 
         Returns:
             The decision to pass to `Session.resume`.
         """
-        return cls(kind="approve", session_tool=tool_name)
+        return cls(kind="approve", for_session=True)
 
     @classmethod
     def edit(cls, edited_args: Any) -> "ResumeDecision":
@@ -1778,8 +1806,8 @@ class ResumeDecision:
     def to_wire(self) -> dict[str, Any]:
         """Returns this decision as the daemon's wire dictionary."""
         if self.kind == "approve":
-            if self.session_tool is not None:
-                return {"kind": "approve", "session_tool": self.session_tool}
+            if self.for_session:
+                return {"kind": "approve", "for_session": True}
             return {"kind": "approve"}
         if self.kind == "edit":
             return {"kind": "edit", "edited_args": self.edited_args}

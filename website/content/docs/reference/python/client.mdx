@@ -344,7 +344,7 @@ async def BorrilClient.connect() -> dict[str, Any]
 
 Connects to the daemon and registers this client's queued definitions.
 
-Closes any existing connection first, starts a private `borrild` when the client was created with `local()`, or connects to the Unix socket. It then performs the protocol handshake and, when the role is `"host"`, registers added providers, pricing, skills, tools, plugins, MCP servers, templates and hooks. Handshake details are stored on `daemon_boot_id`, `conn_id`, `reaped_orphans`, `server_capabilities` and `negotiated_protocol_version`. This SDK needs protocol `0.16`, so a `borrild` from the same release; an older daemon refuses the handshake.
+Closes any existing connection first, starts a private `borrild` when the client was created with `local()`, or connects to the Unix socket. It then performs the protocol handshake and, when the role is `"host"`, registers added providers, pricing, skills, tools, plugins, MCP servers, templates and hooks. Handshake details are stored on `daemon_boot_id`, `conn_id`, `reaped_orphans`, `server_capabilities` and `negotiated_protocol_version`. This SDK needs protocol `0.16`, so a `borrild` from the same release; an older daemon refuses the handshake. `utility_model` and `ResumeDecision.approve_for_session()` need `0.17` and raise `BorrilProtocolError` on a connection that negotiated less.
 
 **Returns:** The daemon's handshake reply, with the negotiated `protocol_version`, `host_id`, `role`, `conn_id`, `daemon_boot_id`, `event_log`, `reaped_orphans` and `capabilities`.
 

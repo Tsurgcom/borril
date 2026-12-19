@@ -268,7 +268,7 @@ async fn template_upsert_takes_a_utility_model() {
 }
 
 #[tokio::test]
-async fn resume_accepts_a_session_tool_grant() {
+async fn a_session_grant_without_a_pending_approval_is_refused() {
     let provider = Arc::new(ScriptedProvider::new("scripted", vec![answer()]));
     let (mut client, shutdown, daemon) = start_daemon(provider).await;
 
@@ -286,7 +286,7 @@ async fn resume_accepts_a_session_tool_grant() {
             json!({
                 "instance_id": "chat:ann",
                 "interaction_id": "int_missing",
-                "decision": { "kind": "approve", "session_tool": "bash" }
+                "decision": { "kind": "approve", "for_session": true }
             }),
         )
         .await

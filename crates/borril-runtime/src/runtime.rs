@@ -302,9 +302,16 @@ pub(crate) fn validate_plan_exit_mode(mode: Option<PermissionMode>) -> Result<()
 }
 
 enum Answered {
-    Proxied { turn_id: String },
-    Suspended { turn_id: String },
-    Replayed { turn_id: String },
+    Proxied {
+        turn_id: String,
+    },
+    Suspended {
+        turn_id: String,
+        session_grant: Option<String>,
+    },
+    Replayed {
+        turn_id: String,
+    },
 }
 
 impl ResumeHandle {
@@ -695,6 +702,30 @@ impl RuntimeInner {
         if changed {
             self.bump_registry_generation();
         }
+    }
+
+    pub(crate) fn restore_session_grant(
+        &self,
+        instance_id: &InstanceId,
+        tool_name: String,
+        previous: Option<String>,
+    ) {
+        {
+            let mut map = self
+                .session_approved_tools
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let grants = map.entry(instance_id.canonical()).or_default();
+            match previous {
+                Some(identity) => {
+                    grants.insert(tool_name, identity);
+                }
+                None => {
+                    grants.remove(&tool_name);
+                }
+            }
+        }
+        self.bump_registry_generation();
     }
 
     pub(crate) fn fanout_semaphore_for(&self, root_instance_id: &InstanceId) -> Arc<Semaphore> {
@@ -2905,6 +2936,7 @@ impl BorrilRuntime {
                 decision,
                 plan_exit,
                 answerer,
+                false,
             )
             .await?;
         Ok((turn_id, agent_events))
@@ -2917,6 +2949,7 @@ impl BorrilRuntime {
         decision: ResumeDecision,
         plan_exit: Option<Option<PermissionMode>>,
         answerer: borril_kernel::Answerer,
+        for_session: bool,
     ) -> Result<(String, EventSubscription, AgentEventSubscription, bool), RuntimeError> {
         if serde_json::to_value((&interaction_id, &decision, &answerer))
             .is_ok_and(|v| value_contains_nul(&v))
@@ -2925,13 +2958,14 @@ impl BorrilRuntime {
                 "the answer contains a NUL character".into(),
             ));
         }
-        let turn_id = match self
+        let (turn_id, session_grant) = match self
             .answer_interaction(
                 instance_id,
                 &interaction_id,
                 &decision,
                 plan_exit,
                 answerer.clone(),
+                for_session,
             )
             .await?
         {
@@ -2963,7 +2997,20 @@ impl BorrilRuntime {
                 };
                 return Ok((turn_id, events, agent_events, false));
             }
-            Answered::Suspended { turn_id } => turn_id,
+            Answered::Suspended {
+                turn_id,
+                session_grant,
+            } => (turn_id, session_grant),
+        };
+        let previous_grant = match &session_grant {
+            Some(tool) => {
+                let previous = self.inner.session_grants_for(instance_id).remove(tool);
+                self.inner
+                    .approve_tool_for_session(instance_id, tool.clone())
+                    .await;
+                Some(previous)
+            }
+            None => None,
         };
         let iid_clone = interaction_id.clone();
         match self
@@ -2978,6 +3025,10 @@ impl BorrilRuntime {
         {
             Ok((events, agent_events)) => Ok((turn_id, events, agent_events, false)),
             Err(error) => {
+                if let (Some(tool), Some(previous)) = (session_grant, previous_grant) {
+                    self.inner
+                        .restore_session_grant(instance_id, tool, previous);
+                }
                 self.inner.release_answer(instance_id, &interaction_id);
                 Err(error)
             }
@@ -2991,6 +3042,7 @@ impl BorrilRuntime {
         decision: &ResumeDecision,
         plan_exit: Option<Option<PermissionMode>>,
         answerer: borril_kernel::Answerer,
+        for_session: bool,
     ) -> Result<Answered, RuntimeError> {
         let approved = matches!(
             decision,
@@ -3013,6 +3065,11 @@ impl BorrilRuntime {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match map.get(&proxy_key) {
+                Some(_) if for_session => {
+                    return Err(refused(
+                        "a subagent's approval can't grant a tool for the session".into(),
+                    ));
+                }
                 Some(entry) => {
                     borril_kernel::check_resume(&entry.interaction, decision).map_err(refused)?;
                     map.remove(&proxy_key)
@@ -3088,6 +3145,24 @@ impl BorrilRuntime {
             });
         };
         borril_kernel::check_resume(interaction, decision).map_err(refused)?;
+        let session_grant = if for_session {
+            let tool = interaction
+                .payload
+                .get("tool_name")
+                .and_then(|v| v.as_str())
+                .filter(|_| interaction.kind == borril_kernel::TOOL_APPROVAL_KIND)
+                .filter(|_| matches!(decision, ResumeDecision::Approve));
+            match tool {
+                Some(tool) => Some(tool.to_string()),
+                None => {
+                    return Err(refused(
+                        "only an approval of a tool call can grant the tool for the session".into(),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let turn_id = self
             .inner
             .store
@@ -3123,7 +3198,10 @@ impl BorrilRuntime {
             answers,
             &answerer,
         );
-        Ok(Answered::Suspended { turn_id })
+        Ok(Answered::Suspended {
+            turn_id,
+            session_grant,
+        })
     }
 
     async fn stored_answer(
@@ -3662,6 +3740,41 @@ impl BorrilRuntime {
             .await
     }
 
+    /// Approves the tool call a suspended turn waits on and lets the session call that tool
+    /// again without asking, naming who answered with `answerer`.
+    ///
+    /// The tool comes from the pending approval itself. The grant is made only once this
+    /// answer has won, before the turn resumes, and is taken back when resuming fails. It
+    /// lives in memory: a restart or a changed tool definition asks again.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`resume_with`](Self::resume_with) returns, and
+    /// [`RuntimeError::Validation`] when the interaction is not the session's own approval of
+    /// a tool call.
+    pub async fn resume_for_session_with(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        answerer: borril_kernel::Answerer,
+    ) -> Result<ResumeHandle, RuntimeError> {
+        let (turn_id, events, _, replayed) = self
+            .resume_events_inner(
+                instance_id,
+                interaction_id.into(),
+                ResumeDecision::Approve,
+                None,
+                answerer,
+                true,
+            )
+            .await?;
+        Ok(ResumeHandle {
+            turn_id,
+            events,
+            replayed,
+        })
+    }
+
     /// Answers the dialog a suspended turn waits on, and lets the turn go on.
     ///
     /// A question the model asked with `ask_user` takes answers that fit its dialog, and they
@@ -3972,7 +4085,14 @@ impl BorrilRuntime {
         answerer: borril_kernel::Answerer,
     ) -> Result<ResumeHandle, RuntimeError> {
         let (turn_id, events, _, replayed) = self
-            .resume_events_inner(instance_id, interaction_id, decision, plan_exit, answerer)
+            .resume_events_inner(
+                instance_id,
+                interaction_id,
+                decision,
+                plan_exit,
+                answerer,
+                false,
+            )
             .await?;
         Ok(ResumeHandle {
             turn_id,

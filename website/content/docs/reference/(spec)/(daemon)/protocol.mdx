@@ -3,7 +3,7 @@ title: Wire protocol
 description: The framing, handshake, methods, notifications, host callbacks and error codes that borrild speaks, for writing a client in any language.
 ---
 
-`borrild` speaks JSON-RPC 2.0 over a byte stream: its standard input and output under `--stdio`, or a Unix socket. The Python SDK is one client of this protocol, and this page covers what you need to write another in any language. The current protocol version is `0.16`, and the daemon accepts clients from `0.15` to `0.16`. For how the daemon fits into Borril, see [The daemon](/docs/internals/daemon).
+`borrild` speaks JSON-RPC 2.0 over a byte stream: its standard input and output under `--stdio`, or a Unix socket. The Python SDK is one client of this protocol, and this page covers what you need to write another in any language. The current protocol version is `0.17`, and the daemon accepts clients from `0.15` to `0.17`. For how the daemon fits into Borril, see [The daemon](/docs/internals/daemon).
 
 Both sides send requests, responses and notifications. Your client calls methods. The daemon calls the host back to run tools, gates and hooks. A session (one durable conversation between an agent and a user) is called an instance on the wire.
 
@@ -46,7 +46,7 @@ def receive():
 
 
 send({"jsonrpc": "2.0", "id": 1, "method": "host.hello",
-      "params": {"protocol_version": "0.16", "host_id": "support-desk"}})
+      "params": {"protocol_version": "0.17", "host_id": "support-desk"}})
 print(receive()["result"]["role"])
 
 send({"jsonrpc": "2.0", "id": 2, "method": "daemon.health", "params": {}})
@@ -71,9 +71,9 @@ The first request on a connection must be `host.hello`. Before it, only `daemon.
   "id": 1,
   "method": "host.hello",
   "params": {
-    "protocol_version": "0.16",
+    "protocol_version": "0.17",
     "min_protocol_version": "0.15",
-    "max_protocol_version": "0.16",
+    "max_protocol_version": "0.17",
     "host_id": "support-desk",
     "role": "host",
     "capabilities": { "ordered_requests": false, "opt_out_notifications": [] }
@@ -101,8 +101,8 @@ The first request on a connection must be `host.hello`. Before it, only `daemon.
 
 ```json
 {
-  "protocol_version": "0.16",
-  "server_protocol_version": "0.16",
+  "protocol_version": "0.17",
+  "server_protocol_version": "0.17",
   "min_protocol_version": "0.15",
   "host_id": "support-desk",
   "role": "host",
@@ -280,7 +280,7 @@ No params. `daemon.stats` returns the same.
 
 ```json
 {
-  "status": "ok", "profile": "development", "version": "0.3.0", "protocol_version": "0.16",
+  "status": "ok", "profile": "development", "version": "0.3.0", "protocol_version": "0.17",
   "daemon_boot_id": "d43423c4-…", "pid": 412932, "uptime_ms": 1,
   "connected_peers": 1, "callback_peer_id": 1, "resident_instances": 0, "active_turns": 0,
   "active_subagents": 0, "pending_host_callbacks": 0, "max_inflight_requests": 64,
@@ -407,7 +407,7 @@ Strict. Registers an agent, or replaces it, from a flat description. This is wha
 | `tools` | list | `[]` | Tool names. |
 | `pinned_skills`, `available_skills` | list | `[]` | Skills always in the prompt, and skills the model can load. |
 | `fallback_model` | string | — | Used when the main model fails. |
-| `utility_model` | string | — | `provider/model` that summarizes the history when the prompt cache has expired. Defaults to the cheap model the catalog names for the main model's provider. |
+| `utility_model` | string | — | From `0.17`: `provider/model` that summarizes the history when the prompt cache has expired. Defaults to the cheap model the catalog names for the main model's provider. |
 | `switchable_models` | list | `[]` | Models a session may be switched to. |
 | `reasoning_effort` | string | — | `none`, `low`, `medium`, `high`, `max` or `adaptive`. |
 | `port_id` | string | `"chat"` | The input port. |
@@ -494,7 +494,7 @@ Params `instance_id`, `scope`: `"turn"` (default) cancels the turn, `"tree"` als
 
 `decision` has a `kind`:
 
-- `{"kind": "approve"}`, or `{"kind": "approve", "session_tool": "write_note"}` to also let the session call that tool without asking until the daemon restarts, the session is cleared or the tool's definition changes.
+- `{"kind": "approve"}`, or from `0.17` `{"kind": "approve", "for_session": true}` to also let the session call the approved tool without asking until the daemon restarts, the session is cleared or the tool's definition changes. The daemon takes the tool from the pending approval and grants it only when this answer wins, before the turn resumes. It refuses the grant for anything but the session's own approval of a tool call, such as a subagent's approval or a plan. A daemon below `0.17` ignores `for_session` and approves once.
 - `{"kind": "approve_plan", "mode": "auto"}`, with an optional permission mode to continue in.
 - `{"kind": "edit", "edited_args": {…}}` to run the call with other arguments.
 - `{"kind": "reject", "reason": "…", "source": "user"}`. `source` defaults to `"user"`.
@@ -936,8 +936,8 @@ Some `-32002` errors carry `data`: `{"refusal"}` from `instance.undo` and `insta
 
 ## Versioning
 
-The current protocol version is `0.16`. The daemon takes your range (`min_protocol_version` to `max_protocol_version`) and its own (`0.15` to `0.16`). The majors must match. The result is the newest minor version in both ranges. A range with no overlap, a minimum above the maximum or a malformed version fails with `-32002`:
+The current protocol version is `0.17`. The daemon takes your range (`min_protocol_version` to `max_protocol_version`) and its own (`0.15` to `0.17`). The majors must match. The result is the newest minor version in both ranges. A range with no overlap, a minimum above the maximum or a malformed version fails with `-32002`:
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "error": {"code": -32002, "message": "unsupported protocol_version '1.0'; daemon supports '0.15'..='0.16'"}}
+{"jsonrpc": "2.0", "id": 1, "error": {"code": -32002, "message": "unsupported protocol_version '1.0'; daemon supports '0.15'..='0.17'"}}
 ```

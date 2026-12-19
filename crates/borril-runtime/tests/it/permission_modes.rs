@@ -564,6 +564,68 @@ async fn a_session_grant_holds_after_untrusted_output() {
 }
 
 #[tokio::test]
+async fn a_session_grant_takes_its_tool_from_the_pending_approval() {
+    let writes: Log = Arc::default();
+    let primary = Arc::new(ScriptedProvider::new(
+        "primary",
+        vec![
+            tool_call_turn("w1", "write_note", json!({ "text": "one" })),
+            completed_turn("first"),
+            tool_call_turn("w2", "write_note", json!({ "text": "two" })),
+            completed_turn("second"),
+            tool_call_turn("w3", "write_note", json!({ "text": "three" })),
+            completed_turn("third"),
+        ],
+    ));
+    let judge = Arc::new(ScriptedProvider::new("judge", vec![]));
+    let agent = AgentDef::new("browser")
+        .model("primary/main-1")
+        .with_tool(write_note(writes.clone()).permission(Permission::Ask));
+    let rt = runtime(None, primary, judge, agent).await;
+    let session = rt.session("browser", "alice");
+    let id = session.instance_id().clone();
+
+    let asked = session.run("Write one").await.unwrap();
+    let TurnOutcome::Suspended { interaction, .. } = asked.outcome else {
+        panic!("write_note asks first, got {:?}", asked.outcome);
+    };
+    assert!(
+        rt.resume_for_session_with(&id, "int_missing", borril_kernel::Answerer::default())
+            .await
+            .is_err()
+    );
+    session
+        .resume(interaction.interaction_id, ResumeDecision::Approve)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+
+    let asked = session.run("Write two").await.unwrap();
+    let TurnOutcome::Suspended { interaction, .. } = asked.outcome else {
+        panic!(
+            "a refused grant must leave write_note asking, got {:?}",
+            asked.outcome
+        );
+    };
+    let mut events = rt
+        .resume_for_session_with(&id, interaction.interaction_id, Default::default())
+        .await
+        .unwrap()
+        .into_turn_events();
+    while events.recv().await.is_some() {}
+
+    let after = session.run("Write three").await.unwrap();
+    assert_eq!(after.text, "third", "{:?}", after.outcome);
+    assert_eq!(
+        *writes.lock().unwrap(),
+        vec!["one".to_string(), "two".to_string(), "three".to_string()]
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_mutating_call_stays_gated_after_compaction_and_a_restart() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let writes: Log = Arc::default();

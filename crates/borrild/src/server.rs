@@ -4693,7 +4693,7 @@ struct ResumeParams {
 enum WireResumeDecision {
     Approve {
         #[serde(default)]
-        session_tool: Option<String>,
+        for_session: bool,
     },
     ApprovePlan {
         #[serde(default)]
@@ -4761,14 +4761,11 @@ async fn handle_resume(
         WireResumeDecision::Answer { answers } => Some(answers.clone()),
         _ => None,
     };
-    let session_tool = match &p.decision {
-        WireResumeDecision::Approve { session_tool } => session_tool.clone(),
-        _ => None,
-    };
+    let for_session = matches!(
+        p.decision,
+        WireResumeDecision::Approve { for_session: true }
+    );
     let decision = p.decision.into_kernel();
-    if let Some(tool) = session_tool {
-        state.runtime.approve_tool_for_session(&id, tool).await;
-    }
 
     let followed = if delivers_to_caller(session, p.deliver, p.stream_id.as_deref()) {
         Some(state.follow_with_durable_seq(&id).await)
@@ -4787,6 +4784,12 @@ async fn handle_resume(
             state
                 .runtime
                 .approve_plan_with(&id, p.interaction_id, mode, answerer)
+                .await
+        }
+        (None, None) if for_session => {
+            state
+                .runtime
+                .resume_for_session_with(&id, p.interaction_id, answerer)
                 .await
         }
         (None, None) => {

@@ -5,7 +5,7 @@ import json
 import struct
 from typing import Any, Optional
 
-PROTOCOL_VERSION = "0.16"
+PROTOCOL_VERSION = "0.17"
 MIN_PROTOCOL_VERSION = "0.16"
 MAX_FRAME_BYTES = 16 * 1024 * 1024
 DEFAULT_FRAME_BODY_TIMEOUT = 30.0

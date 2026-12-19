@@ -180,7 +180,7 @@ async def resume_later(agent) -> None:
 
 - `ResumeDecision.edit({...})` approves with changed arguments; `ResumeDecision.answer([...])` and `ResumeDecision.approve_plan(mode)` answer dialogs and plans through `resume`.
 - "Always allow": `rule = await session.suggest_rule(err.suspended)`, then, when it is not `None`, `await session.approve_always(err.interaction_id, rule)` approves and adds the rule (scope `RuleScope.CONVERSATION` by default).
-- "Allow for this session" without a rule: `await session.approve_for_session(err.interaction_id, tool_name)`. The grant is in daemon memory only; a restart or a changed tool definition asks again.
+- "Allow for this session" without a rule: `await session.approve_for_session(err.interaction_id)` grants the pending call's tool. The grant is in daemon memory only; a restart or a changed tool definition asks again. Needs protocol 0.17, else `BorrilProtocolError` (same for `utility_model`).
 - Dialog form: `err.suspended.dialog` has `title` and `questions` (options `approve`, `always`, `reject`); answer with `session.answer(id, [DialogAnswer(question_id="decision", selected=("reject",), text="reason")])`.
 - `Agent(ask_user=True)`: the model asks multiple-choice questions; kind `"ask_user"`; answer with `DialogAnswer.choose(q.id, option_id)`. An answer never approves a tool call.
 - `Agent(propose_plan=True, permission_mode=PermissionMode.PLAN)`: kind `"plan_approval"`, plan in `payload["plan"]`; `await session.approve_plan(id, mode=PermissionMode.ASK)`.

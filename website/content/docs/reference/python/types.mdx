@@ -384,7 +384,7 @@ Prefer the classmethods `approve`, `reject`, `edit`, `answer` and `approve_plan`
 | `reason` | `str` | `''` | Rejection reason sent back to the model. |
 | `mode` | `Optional[PermissionMode]` | `None` | Permission mode after `approve_plan`, or `None` for the default. |
 | `answers` | `tuple[DialogAnswer, ...]` | `()` | Dialog answers for an `"answer"` decision. |
-| `session_tool` | `Optional[str]` | `None` | For an `"approve"` decision, a tool the session may then call without asking until the daemon restarts or the tool's definition changes. |
+| `for_session` | `bool` | `False` | For an `"approve"` decision, also let the session call the approved tool without asking until the daemon restarts or the tool's definition changes. Needs protocol `0.17`. |
 
 ### ResumeDecision.answer()
 
@@ -422,14 +422,10 @@ await session.resume(interaction_id, ResumeDecision.approve())
 
 ```python
 @classmethod
-ResumeDecision.approve_for_session(tool_name: str) -> ResumeDecision
+ResumeDecision.approve_for_session() -> ResumeDecision
 ```
 
-Approves the pending tool call and lets the session call the tool again without asking. The grant lives in the daemon's memory: it ends when the daemon restarts, and a changed tool definition asks again.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `tool_name` | `str` | required | The tool to grant, usually the pending call's `tool_name`. |
+Approves the pending tool call and lets the session call that tool again without asking. The daemon takes the tool from the pending approval and grants it only when this answer wins. The grant lives in the daemon's memory: it ends when the daemon restarts or the session is cleared, and a changed tool definition asks again. A daemon below protocol `0.17` can't grant, so `resume` raises `BorrilProtocolError` there.
 
 **Returns:** The decision to pass to `Session.resume`.
 
@@ -1041,6 +1037,20 @@ BorrilConnectionLost(*args)
 The daemon connection dropped and could not be restored. A subclass of `ConnectionError`.
 
 Raised by a request when `auto_reconnect` is off, or when it is on and every reconnect attempt failed within `reconnect_timeout`. A request that was already sent when the connection dropped also raises it; whether the daemon applied that request is unknown.
+
+## BorrilProtocolError
+
+```python
+BorrilProtocolError(feature: str, required: str, negotiated: str)
+```
+
+The connected daemon speaks a protocol too old for a feature. A subclass of `RuntimeError`. Raised before anything is sent, so nothing was done: upgrade `borrild` or leave the feature out. `utility_model` and `ResumeDecision.approve_for_session()` need protocol `0.17`.
+
+| Attribute | Type | Description |
+| --- | --- | --- |
+| `feature` | `str` | What needs the newer protocol, such as `"utility_model"`. |
+| `required` | `str` | The protocol version the feature needs. |
+| `negotiated` | `str` | The version this connection negotiated. |
 
 ## BorrilTurnError
 

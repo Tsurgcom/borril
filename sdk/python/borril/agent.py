@@ -565,32 +565,33 @@ class Session:
     async def approve_for_session(
         self,
         interaction_id: str,
-        tool_name: str,
         *,
         timeout: Optional[float] = None,
     ) -> TurnReply:
-        """Approves the pending call and lets this session call the tool
-        again without asking.
+        """Approves the pending tool call and lets this session call that
+        tool again without asking.
 
-        Unlike `approve_always`, this adds no rule: the grant lives in the
-        daemon's memory, ends when the daemon restarts or the session is
-        cleared, and a changed tool definition asks again.
+        The daemon takes the tool from the pending approval and grants it
+        only when this answer wins. Unlike `approve_always`, this adds no
+        rule: the grant lives in the daemon's memory, ends when the daemon
+        restarts or the session is cleared, and a changed tool definition
+        asks again.
 
         Args:
-            interaction_id: The approval to answer.
-            tool_name: The tool to grant, usually the suspension's
-                `payload["tool_name"]`.
+            interaction_id: The tool approval to answer.
             timeout: Seconds to wait for the next event before giving up.
 
         Returns:
             The reply of the resumed turn.
 
         Raises:
-            BorrilRpcError: The approval is unknown or already answered.
+            BorrilRpcError: The approval is unknown, already answered, or not
+                this session's own approval of a tool call.
+            BorrilProtocolError: The daemon speaks a protocol below 0.17.
         """
         return await self.resume(
             interaction_id,
-            ResumeDecision.approve_for_session(tool_name),
+            ResumeDecision.approve_for_session(),
             timeout=timeout,
         )
 

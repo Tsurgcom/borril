@@ -52,6 +52,7 @@ from .tools import Tool, ToolArgumentError, tool
 from .types import (
     BorrilConnectionLost,
     BorrilEvent,
+    BorrilProtocolError,
     BorrilRpcError,
     CancelResult,
     CompactionReport,
@@ -426,6 +427,16 @@ class _Unsent(Exception):
     def __init__(self, lost: BorrilConnectionLost) -> None:
         super().__init__(str(lost))
         self.lost = lost
+
+
+SESSION_GRANT_AND_UTILITY_PROTOCOL = "0.17"
+
+
+def _protocol_tuple(version: str) -> tuple[int, ...]:
+    try:
+        return tuple(int(part) for part in version.split("."))
+    except ValueError:
+        return (0,)
 
 
 class BorrilClient:
@@ -1219,6 +1230,13 @@ class BorrilClient:
         if include_hooks and self._hooks:
             await self.register_hooks()
 
+    def _require_protocol(self, feature: str, required: str) -> None:
+        negotiated = self.negotiated_protocol_version
+        if negotiated is None:
+            return
+        if _protocol_tuple(negotiated) < _protocol_tuple(required):
+            raise BorrilProtocolError(feature, required, negotiated)
+
     def _apply_hello(self, hello: dict[str, Any]) -> None:
         self._adopt_event_log(hello.get("event_log"))
         self.daemon_boot_id = hello.get("daemon_boot_id")
@@ -1959,7 +1977,11 @@ class BorrilClient:
                 or a `CustomPrompt`.
             BorrilRpcError: The daemon rejected the template, for example
                 because it names an unregistered tool or skill.
+            BorrilProtocolError: `utility_model` is set and the daemon
+                speaks a protocol below 0.17.
         """
+        if utility_model is not None:
+            self._require_protocol("utility_model", SESSION_GRANT_AND_UTILITY_PROTOCOL)
         tool_names: list[str] = []
         for item in tools or []:
             if isinstance(item, str):
@@ -3169,7 +3191,14 @@ class BorrilClient:
                 with this `idempotency_key` and a different decision
                 (`IDEMPOTENCY_CONFLICT_CODE`, with `idempotency_key` and
                 `turn_id` in `data`), or the decision does not fit it.
+            BorrilProtocolError: The decision grants a tool for the session
+                and the daemon speaks a protocol below 0.17.
         """
+        if decision.for_session:
+            self._require_protocol(
+                "ResumeDecision.approve_for_session",
+                SESSION_GRANT_AND_UTILITY_PROTOCOL,
+            )
         params: dict[str, Any] = {
             "instance_id": instance_id,
             "interaction_id": interaction_id,
