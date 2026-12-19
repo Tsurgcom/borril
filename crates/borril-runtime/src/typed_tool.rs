@@ -497,44 +497,88 @@ fn resolve_schema_ref<'a>(root: &'a Value, schema: &'a Value) -> &'a Value {
     schema
 }
 
-fn strip_null_optional_fields(root: &Value, schema: &Value, value: &Value) -> Value {
+#[derive(Default)]
+struct ObjectShape<'a> {
+    properties: std::collections::BTreeMap<&'a str, Vec<&'a Value>>,
+    required: std::collections::HashSet<&'a str>,
+    items: Vec<&'a Value>,
+}
+
+fn collect_object_shape<'a>(
+    root: &'a Value,
+    schema: &'a Value,
+    shape: &mut ObjectShape<'a>,
+    depth: usize,
+) {
+    if depth > 32 {
+        return;
+    }
     let schema = resolve_schema_ref(root, schema);
+    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+        for (name, prop_schema) in props {
+            shape
+                .properties
+                .entry(name.as_str())
+                .or_default()
+                .push(prop_schema);
+        }
+    }
+    if let Some(required) = schema.get("required").and_then(Value::as_array) {
+        shape
+            .required
+            .extend(required.iter().filter_map(Value::as_str));
+    }
+    if let Some(items) = schema.get("items") {
+        shape.items.push(items);
+    }
+    for key in ["allOf", "anyOf", "oneOf"] {
+        if let Some(branches) = schema.get(key).and_then(Value::as_array) {
+            for branch in branches {
+                collect_object_shape(root, branch, shape, depth + 1);
+            }
+        }
+    }
+}
+
+fn strip_with_schemas(root: &Value, schemas: &[&Value], value: &Value) -> Value {
+    match schemas {
+        [] => value.clone(),
+        [only] => strip_null_optional_fields(root, only, value),
+        many => {
+            let combined = Value::Object(serde_json::Map::from_iter([(
+                "anyOf".to_string(),
+                Value::Array(many.iter().map(|s| (*s).clone()).collect()),
+            )]));
+            strip_null_optional_fields(root, &combined, value)
+        }
+    }
+}
+
+fn strip_null_optional_fields(root: &Value, schema: &Value, value: &Value) -> Value {
+    let mut shape = ObjectShape::default();
+    collect_object_shape(root, schema, &mut shape, 0);
     match value {
         Value::Object(map) => {
-            let required: std::collections::HashSet<&str> = schema
-                .get("required")
-                .and_then(Value::as_array)
-                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            let props = schema.get("properties").and_then(Value::as_object);
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, v) in map {
-                if v.is_null()
-                    && !required.contains(k.as_str())
-                    && props.is_some_and(|p| p.contains_key(k))
-                {
+                let prop_schemas = shape.properties.get(k.as_str());
+                if v.is_null() && !shape.required.contains(k.as_str()) && prop_schemas.is_some() {
                     continue;
                 }
-                let next = match props.and_then(|p| p.get(k)) {
-                    Some(prop_schema) => strip_null_optional_fields(root, prop_schema, v),
+                let next = match prop_schemas {
+                    Some(schemas) => strip_with_schemas(root, schemas, v),
                     None => v.clone(),
                 };
                 out.insert(k.clone(), next);
             }
             Value::Object(out)
         }
-        Value::Array(items) => {
-            if let Some(item_schema) = schema.get("items") {
-                Value::Array(
-                    items
-                        .iter()
-                        .map(|item| strip_null_optional_fields(root, item_schema, item))
-                        .collect(),
-                )
-            } else {
-                value.clone()
-            }
-        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| strip_with_schemas(root, &shape.items, item))
+                .collect(),
+        ),
         other => other.clone(),
     }
 }
@@ -1179,5 +1223,51 @@ mod tests {
 
         let bad = adapter.execute(&ctx, json!({ "path": null }), false).await;
         assert!(matches!(bad, ToolExecutionOutcome::Error { .. }));
+    }
+
+    #[derive(serde::Deserialize, JsonSchema)]
+    struct VariantArgs {
+        action: VariantAction,
+        #[serde(default)]
+        steps: Vec<VariantAction>,
+    }
+
+    #[derive(serde::Deserialize, JsonSchema)]
+    #[serde(tag = "kind")]
+    enum VariantAction {
+        Seek {
+            #[serde(default)]
+            n: Option<u32>,
+            target: Option<String>,
+        },
+        Stop,
+    }
+
+    #[test]
+    fn strip_null_optional_fields_enters_combinator_branches() {
+        let (schema, _) = args_schema::<VariantArgs>();
+        let stripped = strip_null_optional_fields(
+            &schema,
+            &schema,
+            &json!({
+                "action": { "kind": "Seek", "n": null, "target": "x" },
+                "steps": [{ "kind": "Seek", "n": null, "target": "y" }, { "kind": "Stop" }],
+            }),
+        );
+        assert_eq!(
+            stripped,
+            json!({
+                "action": { "kind": "Seek", "target": "x" },
+                "steps": [{ "kind": "Seek", "target": "y" }, { "kind": "Stop" }],
+            })
+        );
+        assert!(validate_json_schema(&schema, &stripped).is_ok());
+        let parsed: VariantArgs = serde_json::from_value(stripped).unwrap();
+        assert!(matches!(parsed.action, VariantAction::Seek { n: None, .. }));
+        assert_eq!(parsed.steps.len(), 2);
+
+        let kept =
+            strip_null_optional_fields(&schema, &schema, &json!({ "action": { "kind": null } }));
+        assert_eq!(kept, json!({ "action": { "kind": null } }));
     }
 }
