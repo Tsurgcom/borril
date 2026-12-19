@@ -7353,7 +7353,7 @@ fn frame_with_dedup_stub(stub: serde_json::Value) -> FrameLog {
     for (call_id, content) in [
         ("c_1", big.clone()),
         ("c_2", stub),
-        ("c_3", json!({"content": "y".repeat(8_000)})),
+        ("c_3", json!({"content": "y".repeat(40_000)})),
     ] {
         frame.push(
             "t0",
@@ -7381,7 +7381,7 @@ fn frame_with_dedup_stub(stub: serde_json::Value) -> FrameLog {
 
 fn assert_stub_target_survives_pruning(stub: serde_json::Value) {
     let frame = frame_with_dedup_stub(stub);
-    let selected = select_mechanical_pruning(&frame, 0, 1, 100_000, 50_000, true)
+    let selected = select_mechanical_pruning(&frame, 0, 1, 12_000, 50_000, true)
         .expect("the unreferenced result is still prunable");
     let ids: Vec<&str> = selected.iter().map(|c| c.call_id.as_str()).collect();
     assert!(
