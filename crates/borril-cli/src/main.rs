@@ -1151,27 +1151,36 @@ fn json_file_model(path: &Path) -> Option<String> {
         })
 }
 
-async fn first_run(target: Target) -> Result<Target, String> {
-    let model = match &target {
+fn first_run_model(target: &Target) -> Option<String> {
+    match target {
         Target::Coding(coding) => Some(coding.model.clone()),
         Target::Personal { model, .. } => Some(model.clone()),
         Target::Json { path, model, .. } => model.clone().or_else(|| json_file_model(path)),
         Target::Python(t) => t.model.clone(),
-    };
-    let Some(model) = model else {
+    }
+}
+
+fn first_run_ask(
+    model: &str,
+    catalog: &borril_providers::ModelCatalog,
+    given: &borrild::GivenCredentials,
+) -> Option<String> {
+    let provider = model.split_once('/').map_or("", |(p, _)| p);
+    let info = catalog.provider(provider)?;
+    (!borril_cli::connect::provider_ready(&info, given)).then(|| provider.to_string())
+}
+
+async fn first_run(target: Target) -> Result<Target, String> {
+    let Some(model) = first_run_model(&target) else {
         return Ok(target);
     };
     let switched = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
         let creds = borril_cli::credentials::Credentials::from_env(env_var)?;
         let loaded = creds.load()?;
         let catalog = borril_cli::connect::cli_catalog(env_var)?;
-        let provider = model.split_once('/').map_or("", |(p, _)| p).to_string();
-        let Some(info) = catalog.provider(&provider) else {
+        let Some(provider) = first_run_ask(&model, &catalog, &loaded.given) else {
             return Ok(None);
         };
-        if borril_cli::connect::provider_ready(&info, &loaded.given) {
-            return Ok(None);
-        }
         eprintln!("{model} needs credentials for {provider}, and none are stored.");
         match borril_cli::connect::setup_interactive(&catalog, &creds, Some(&provider))? {
             Some(connected) if connected.provider != provider => {
@@ -3561,6 +3570,101 @@ mod tests {
         assert!(
             err.contains("placeholder") || err.contains("cannot run turns"),
             "{err}"
+        );
+    }
+
+    fn first_run_asks(target: &super::Target, given: &borrild::GivenCredentials) -> Option<String> {
+        let catalog = borril_providers::ModelCatalog::builtin_shared();
+        super::first_run_model(target)
+            .and_then(|model| super::first_run_ask(&model, &catalog, given))
+    }
+
+    fn python_target(model: Option<&str>) -> super::Target {
+        super::Target::Python(super::PythonTarget {
+            python: PathBuf::from("python3"),
+            target: "agent.py".into(),
+            agent: None,
+            model: model.map(str::to_string),
+            db: None,
+            default_db: None,
+            who: None,
+        })
+    }
+
+    #[test]
+    fn first_run_asks_only_for_an_unready_catalog_provider_of_the_target() {
+        use super::{Coding, ProjectHooks, Target};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let none = borrild::GivenCredentials::new();
+        let mut keyed = borrild::GivenCredentials::new();
+        keyed.set_key("anthropic", "sk-test");
+
+        let coding = Target::Coding(Box::new(Coding {
+            root: PathBuf::from("/project"),
+            db: ":memory:".into(),
+            config: borril_agent::AgentConfig::default(),
+            config_path: None,
+            model: "anthropic/claude-test".into(),
+            plan: false,
+            extensions: Arc::new(super::Extensions::default()),
+            hooks: ProjectHooks {
+                trusted: Arc::new(AtomicBool::new(false)),
+                store: None,
+                digest: String::new(),
+                answer: None,
+            },
+        }));
+        assert_eq!(first_run_asks(&coding, &none).as_deref(), Some("anthropic"));
+        assert_eq!(first_run_asks(&coding, &keyed), None);
+
+        let personal = Target::Personal {
+            model: "anthropic/claude-test".into(),
+            db: ":memory:".into(),
+        };
+        assert_eq!(
+            first_run_asks(&personal, &none).as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(first_run_asks(&personal, &keyed), None);
+
+        let dir = std::env::temp_dir().join(format!("borril-first-run-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("agent.json");
+        std::fs::write(
+            &file,
+            json!({ "model": "anthropic/claude-test" }).to_string(),
+        )
+        .unwrap();
+        let from_file = Target::Json {
+            path: file.clone(),
+            model: None,
+            db: ":memory:".into(),
+        };
+        assert_eq!(
+            first_run_asks(&from_file, &none).as_deref(),
+            Some("anthropic")
+        );
+        let overridden = Target::Json {
+            path: file,
+            model: Some("no-such-provider/model".into()),
+            db: ":memory:".into(),
+        };
+        assert_eq!(first_run_asks(&overridden, &none), None);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(first_run_asks(&python_target(None), &none), None);
+        assert_eq!(
+            first_run_asks(&python_target(Some("anthropic/claude-test")), &none).as_deref(),
+            Some("anthropic")
+        );
+        assert_eq!(
+            first_run_asks(&python_target(Some("no-such-provider/model")), &none),
+            None
+        );
+        assert_eq!(
+            first_run_asks(&python_target(Some("model-without-provider")), &none),
+            None
         );
     }
 }
