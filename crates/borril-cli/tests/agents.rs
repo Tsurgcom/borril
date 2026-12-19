@@ -1091,6 +1091,60 @@ fn jsonl_pre_turn_failures_print_only_an_error_line() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn connect_with_stdin(home: &Path, provider: &str, stdin: &str) -> std::process::Output {
+    use std::io::Write;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_borril"))
+        .args(["connect", provider])
+        .env("BORRIL_HOME", home)
+        .env("BORRIL_CREDENTIAL_STORE", "file")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env_remove("BORRIL_CONFIG")
+        .env_remove("OLLAMA_URL")
+        .env("USER", "ada")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn connect_a_keyless_provider_from_piped_stdin_stores_only_a_base_url() {
+    let dir = temp_dir("borril_cli_connect_keyless");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let credentials = home.join("credentials.toml");
+
+    let default = connect_with_stdin(&home, "ollama", "\n");
+    let stderr = String::from_utf8_lossy(&default.stderr);
+    assert_eq!(default.status.code(), Some(0), "{default:?}");
+    assert!(stderr.contains("Base URL of ollama"), "{stderr}");
+    assert!(!stderr.contains("API key"), "{stderr}");
+    let stored = std::fs::read_to_string(&credentials).unwrap();
+    assert!(stored.contains("http://127.0.0.1:11434/v1"), "{stored}");
+    assert!(!stored.contains("key ="), "{stored}");
+
+    let given = connect_with_stdin(&home, "ollama", "http://10.0.0.7:11434/v1\n");
+    let stderr = String::from_utf8_lossy(&given.stderr);
+    assert_eq!(given.status.code(), Some(0), "{given:?}");
+    assert!(!stderr.contains("API key"), "{stderr}");
+    let stored = std::fs::read_to_string(&credentials).unwrap();
+    assert!(stored.contains("http://10.0.0.7:11434/v1"), "{stored}");
+    assert!(!stored.contains("127.0.0.1:11434"), "{stored}");
+    assert!(!stored.contains("key ="), "{stored}");
+    let stdout = String::from_utf8_lossy(&given.stdout);
+    assert!(stdout.contains("needs no key"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn doctor_reads_credentials_config_from_the_explicit_config_file() {
     let dir = temp_dir("borril_cli_doctor_config");
