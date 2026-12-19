@@ -203,11 +203,19 @@ class GithubReleaseScriptTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("already published", result.stdout + result.stderr)
 
-        result = self.run_script("prune", "10")
+        result = self.run_script("prune")
         self.assertEqual(result.returncode, 0, result.stderr)
         left = sorted(r["tag_name"] for r in self.fake.releases.values())
         self.assertEqual(left, sorted(["v0.2", *tags[3:]]))
         self.assertEqual(self.fake.tags, set(left))
+
+    def test_prerelease_tag_joins_the_minor_version_and_short_sha(self) -> None:
+        result = self.run_script("prerelease-tag", "0.4.0", "d6e33da" + "0" * 33)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "v0.4.d6e33da")
+
+        result = self.run_script("prerelease-tag", "0.4.0", "not-a-sha")
+        self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":
