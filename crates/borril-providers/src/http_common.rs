@@ -752,46 +752,60 @@ fn scalar_field(v: &Value) -> Option<String> {
     }
 }
 
-fn parse_grep_content_line(line: &str) -> Option<(&str, char, &str)> {
+fn grep_match_path(line: &str) -> Option<&str> {
     let bytes = line.as_bytes();
-    for sep in *b":-" {
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == sep && i > 0 {
-                let mut j = i + 1;
-                while j < bytes.len() && bytes[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j > i + 1 && j < bytes.len() && bytes[j] == sep {
-                    return Some((&line[..i], sep as char, &line[i + 1..]));
-                }
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b':' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
             }
-            i += 1;
+            if j > i + 1 && j < bytes.len() && bytes[j] == b':' {
+                return Some(&line[..i]);
+            }
         }
+        i += 1;
     }
     None
 }
 
+fn grep_rest_after<'a>(line: &'a str, path: &str) -> Option<&'a str> {
+    let tail = line.strip_prefix(path)?;
+    let sep = *tail.as_bytes().first()?;
+    if sep != b':' && sep != b'-' {
+        return None;
+    }
+    let rest = &tail[1..];
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    (digits > 0 && rest.as_bytes().get(digits) == Some(&sep)).then_some(rest)
+}
+
+fn grep_line_path<'a>(line: &str, paths: &[&'a str]) -> Option<&'a str> {
+    paths
+        .iter()
+        .copied()
+        .filter(|path| grep_rest_after(line, path).is_some())
+        .min_by_key(|path| path.len())
+}
+
 fn render_grouped_results(arr: &[Value], out: &mut String) {
     let items: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+    let mut paths: Vec<&str> = items.iter().filter_map(|l| grep_match_path(l)).collect();
+    paths.sort_unstable();
+    paths.dedup();
     let mut i = 0;
     while i < items.len() {
-        if let Some((path, _, _)) = parse_grep_content_line(items[i]) {
+        if let Some(path) = grep_line_path(items[i], &paths) {
             let mut end = i + 1;
-            while end < items.len() {
-                if let Some((next_path, _, _)) = parse_grep_content_line(items[end])
-                    && next_path == path
-                {
-                    end += 1;
-                } else {
-                    break;
-                }
+            while end < items.len() && grep_line_path(items[end], &paths) == Some(path) {
+                end += 1;
             }
             if end - i >= 2 {
                 out.push_str(path);
                 out.push_str(":\n");
                 for line in &items[i..end] {
-                    if let Some((_, _, rest)) = parse_grep_content_line(line) {
+                    if let Some(rest) = grep_rest_after(line, path) {
                         out.push_str(rest);
                         out.push('\n');
                     }
@@ -2142,6 +2156,36 @@ mod tests {
              13-    let sql = \"...\";\n\
              48:fn check() {\n\
              src/other.rs:9:let z = 1;"
+        );
+    }
+
+    #[test]
+    fn grouped_grep_keeps_dated_paths_and_times_in_context_text() {
+        let dated = serde_json::json!({
+            "truncated": false,
+            "results": [
+                "notes/2024-01-15.md-3-intro",
+                "notes/2024-01-15.md-4-more",
+                "notes/2024-01-15.md:5:TODO fix",
+                "notes/2024-01-15.md-6-after"
+            ]
+        });
+        assert_eq!(
+            format_value_text(&dated),
+            "notes/2024-01-15.md:\n3-intro\n4-more\n5:TODO fix\n6-after"
+        );
+
+        let timed = serde_json::json!({
+            "truncated": false,
+            "results": [
+                "log.txt-4-at 10:30:00 start",
+                "log.txt:5:error",
+                "log.txt-6-at 10:31:00 end"
+            ]
+        });
+        assert_eq!(
+            format_value_text(&timed),
+            "log.txt:\n4-at 10:30:00 start\n5:error\n6-at 10:31:00 end"
         );
     }
 }
