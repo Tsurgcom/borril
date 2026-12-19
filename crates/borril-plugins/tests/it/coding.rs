@@ -2,7 +2,7 @@ use borril_kernel::{
     PendingInteraction, ProjectedBlock, ProjectedRequest, StopReason, TokenUsage, TurnOutcome,
 };
 use borril_plugins::{CodingPlugin, OsSandbox};
-use borril_providers::{ProviderEvent, ScriptedProvider};
+use borril_providers::{ProviderEvent, ScriptedProvider, ScriptedTurn};
 use borril_runtime::prelude::*;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1782,34 +1782,42 @@ async fn edit_lines_tool_edits_by_rev_and_line_range() {
         "index.html",
         "<div>one</div>\n<div>two</div>\n<div>three</div>\n",
     );
-    let expected_rev = {
-        let out = run(
-            CodingPlugin::new(dir.proj()),
-            PermissionMode::AllowAll,
-            &[],
-            vec![vec![("r", "read", json!({ "path": "index.html" }))]],
-        )
-        .await;
-        ok(&out.requests, "r")["rev"].as_str().unwrap().to_string()
-    };
-
-    let run = run(
-        CodingPlugin::new(dir.proj()),
-        PermissionMode::AllowAll,
-        &[],
-        vec![vec![(
-            "el",
-            "edit_lines",
-            json!({
-                "path": "index.html",
-                "rev": expected_rev,
-                "start_line": 2,
-                "new_string": "<div id=\"bank\"></div>"
-            }),
-        )]],
-    )
-    .await;
-    let res = ok(&run.requests, "el");
+    let provider = Arc::new(ScriptedProvider::from_turns(
+        "mock",
+        vec![
+            ScriptedTurn::Immediate(calls(&[("r", "read", json!({ "path": "index.html" }))])),
+            ScriptedTurn::Dynamic(Arc::new(|req| {
+                let rev = ok(std::slice::from_ref(req), "r")["rev"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                calls(&[(
+                    "el",
+                    "edit_lines",
+                    json!({
+                        "path": "index.html",
+                        "rev": rev,
+                        "start_line": 2,
+                        "new_string": "<div id=\"bank\"></div>"
+                    }),
+                )])
+            })),
+            ScriptedTurn::Immediate(done()),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(CodingPlugin::new(dir.proj()))
+        .agent(AgentDef::new("coder").model("mock/m1").plugin("coding"))
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("coder", PermissionMode::AllowAll)
+        .unwrap();
+    rt.session("coder", "ada").run("work").await.unwrap();
+    rt.shutdown().await;
+    let requests = provider.seen_requests();
+    let res = ok(&requests, "el");
     assert_eq!(res["path"], "index.html");
     assert_eq!(res["start_line"], 2);
     assert_eq!(res["end_line"], 2);
