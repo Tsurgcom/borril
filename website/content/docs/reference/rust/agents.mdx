@@ -150,7 +150,7 @@ let triage = AgentDef::new("triage")
 | Field | Default | Does |
 | --- | --- | --- |
 | `scheduling` | `false` | Gives the model `schedule_wakeup`, `list_schedules` and `cancel_schedule`. |
-| `timestamps` | `true` | Prefixes each message that starts a turn with its local date and time and the time since the previous message. |
+| `timestamps` | `true` | Shows local time, date and zone changes, and idle time since the last finished reply for gaps of at least a minute. |
 | `timezone` | `None` (UTC) | IANA zone for new sessions, such as `Europe/Berlin`. `Session::set_timezone` overrides it per session. |
 | `turn_budget` | `None` | Wall-clock time a turn may run before it must answer. At least 1 second. |
 | `proactive` | `None` | Proactive wakes, below. |

@@ -34,8 +34,7 @@ pub const DEFAULT_PROACTIVE_MAX_PER_DAY: u32 = 4;
 pub struct TimeSettings {
     /// Gives the model the `schedule_wakeup`, `list_schedules` and `cancel_schedule` tools.
     pub scheduling: bool,
-    /// Prefixes each message that starts a turn with its date, local time, time zone and the time
-    /// elapsed since the previous message. On by default.
+    /// Shows local time, changes of date or zone, and idle time since the last reply. On by default.
     pub timestamps: bool,
     /// The IANA time zone new instances use, such as `Europe/Berlin`. `None` means UTC.
     pub timezone: Option<String>,
@@ -366,7 +365,7 @@ pub fn render_epoch_date(timestamp_ms: u64, zone: &ZoneOffset) -> String {
 /// Renders the stamp that prefixes a message which starts a turn.
 ///
 /// The stamp gives the local date, weekday, time, UTC offset and zone at `timestamp_ms`, plus the
-/// time since `previous_ms` when that is at least one minute.
+/// time since the last reply (`idle_since_ms`) when that is at least one minute.
 ///
 /// # Examples
 ///
@@ -378,54 +377,79 @@ pub fn render_epoch_date(timestamp_ms: u64, zone: &ZoneOffset) -> String {
 /// let earlier = now - (3 * 60 + 12) * 60_000;
 /// assert_eq!(
 ///     render_message_stamp(now, &zone, Some(earlier)),
-///     "[2026-12-14 Mon 09:05 +01:00 Europe/Berlin · 3h 12m since last message]",
+///     "[2026-12-14 Mon 09:05 +01:00 Europe/Berlin · idle 3h 12m]",
 /// );
 /// ```
 pub fn render_message_stamp(
     timestamp_ms: u64,
     zone: &ZoneOffset,
-    previous_ms: Option<u64>,
+    idle_since_ms: Option<u64>,
 ) -> String {
-    let local_secs = (timestamp_ms / 1000) as i64 + i64::from(zone.utc_offset_minutes) * 60;
-    let days = local_secs.div_euclid(86_400);
-    let secs_of_day = local_secs.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let weekday = WEEKDAYS[(days + 3).rem_euclid(7) as usize];
-    let offset = zone.utc_offset_minutes;
-    let sign = if offset < 0 { '-' } else { '+' };
-    let mut stamp = format!(
-        "[{year:04}-{month:02}-{day:02} {weekday} {:02}:{:02} {sign}{:02}:{:02} {}",
-        secs_of_day / 3600,
-        (secs_of_day % 3600) / 60,
-        offset.unsigned_abs() / 60,
-        offset.unsigned_abs() % 60,
-        zone.name,
-    );
-    if let Some(elapsed) = previous_ms
+    message_stamp(timestamp_ms, zone, idle_since_ms, None)
+}
+
+pub(crate) fn message_stamp(
+    timestamp_ms: u64,
+    zone: &ZoneOffset,
+    idle_since_ms: Option<u64>,
+    previous: Option<(u64, &ZoneOffset)>,
+) -> String {
+    let local = |ms: u64, z: &ZoneOffset| (ms / 1000) as i64 + i64::from(z.utc_offset_minutes) * 60;
+    let seconds = local(timestamp_ms, zone);
+    let days = seconds.div_euclid(86_400);
+    let minutes = seconds.rem_euclid(86_400) / 60;
+    let changed = previous.is_some_and(|(_, z)| z != zone);
+    let mut stamp = String::from("[");
+    if previous.is_none_or(|(ms, z)| local(ms, z).div_euclid(86_400) != days) {
+        let (year, month, day) = civil_from_days(days);
+        let weekday = WEEKDAYS[(days + 3).rem_euclid(7) as usize];
+        stamp.push_str(&format!("{year:04}-{month:02}-{day:02} {weekday} "));
+    }
+    stamp.push_str(&format!("{:02}:{:02}", minutes / 60, minutes % 60));
+    if previous.is_none() || changed {
+        let offset = zone.utc_offset_minutes;
+        let sign = if offset < 0 { '-' } else { '+' };
+        stamp.push_str(&format!(
+            " {sign}{:02}:{:02} {}",
+            offset.unsigned_abs() / 60,
+            offset.unsigned_abs() % 60,
+            zone.name
+        ));
+        if changed {
+            stamp.push_str(" · time zone or offset changed; no action needed");
+        }
+    }
+    if let Some(elapsed) = idle_since_ms
         .and_then(|prev| timestamp_ms.checked_sub(prev))
         .and_then(format_elapsed)
     {
-        stamp.push_str(" · ");
+        stamp.push_str(" · idle ");
         stamp.push_str(&elapsed);
-        stamp.push_str(" since last message");
     }
     stamp.push(']');
     stamp
 }
 
 fn format_elapsed(elapsed_ms: u64) -> Option<String> {
+    const UNITS: [(u64, &str); 6] = [
+        (365 * 1440, "y"),
+        (30 * 1440, "mo"),
+        (7 * 1440, "w"),
+        (1440, "d"),
+        (60, "h"),
+        (1, "m"),
+    ];
     let minutes = elapsed_ms / 60_000;
-    if minutes == 0 {
-        return None;
+    let index = UNITS.iter().position(|(size, _)| minutes >= *size)?;
+    let (size, label) = UNITS[index];
+    let mut text = format!("{}{label}", minutes / size);
+    if let Some(&(next, unit)) = UNITS.get(index + 1) {
+        let remainder = minutes % size / next;
+        if remainder > 0 {
+            text.push_str(&format!(" {remainder}{unit}"));
+        }
     }
-    let (days, hours, mins) = (minutes / 1440, (minutes / 60) % 24, minutes % 60);
-    Some(if days > 0 {
-        join_units(days, 'd', hours, 'h')
-    } else if hours > 0 {
-        join_units(hours, 'h', mins, 'm')
-    } else {
-        format!("{mins}m")
-    })
+    Some(text)
 }
 
 fn join_units(major: u64, major_unit: char, minor: u64, minor_unit: char) -> String {
@@ -509,12 +533,15 @@ mod tests {
             ((3 * 60 + 12) * 60_000, "3h 12m"),
             (86_400_000, "1d"),
             ((2 * 24 + 5) * 3_600_000 + 7 * 60_000, "2d 5h"),
-            (400 * 86_400_000, "400d"),
+            (7 * 86_400_000, "1w"),
+            (9 * 86_400_000 + 3_600_000, "1w 2d"),
+            (38 * 86_400_000, "1mo 1w"),
+            (400 * 86_400_000, "1y 1mo"),
         ];
         for (elapsed, text) in cases {
             assert_eq!(
                 render_message_stamp(now, &ZoneOffset::utc(), Some(now - elapsed)),
-                format!("[2026-12-14 Mon 08:05 +00:00 UTC · {text} since last message]")
+                format!("[2026-12-14 Mon 08:05 +00:00 UTC · idle {text}]")
             );
         }
     }

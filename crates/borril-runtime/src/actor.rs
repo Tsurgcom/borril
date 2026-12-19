@@ -1922,7 +1922,7 @@ impl<'a> ActorDriver<'a> {
                         &borril_kernel::render_message_stamp(
                             now_ms,
                             &zone,
-                            state.last_message_at_ms,
+                            state.frame.last_reply_at_ms(),
                         ),
                         context.as_deref(),
                     );

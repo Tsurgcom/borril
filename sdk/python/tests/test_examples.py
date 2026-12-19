@@ -179,7 +179,8 @@ class TestExamplesRun(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Buy milk", result_text(last, "c2"))
             said = user_texts(last)
             self.assertIn("Put buy milk on my list", " ".join(said))
-            self.assertIn("Europe/Berlin", said[-1])
+            self.assertIn("Europe/Berlin", said[0])
+            self.assertNotIn("time zone", said[-1])
             self.assertIn("schedule_wakeup", json.dumps(last["tools"]))
 
     async def test_custom_plugin_tool_reaches_the_model(self) -> None:

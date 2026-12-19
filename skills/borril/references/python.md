@@ -200,6 +200,8 @@ reply = await agent.session("user-42").run(
 
 ## Schedules and unsolicited replies
 
+`TimeSettings.timestamps` defaults to `True`. Stamps show local time and update the date or zone when it changes. `idle` measures the gap since the previous finished reply, not the previous input. Gaps under a minute are omitted.
+
 ```python
 import asyncio
 from datetime import datetime, timedelta

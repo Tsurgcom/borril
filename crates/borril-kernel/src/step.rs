@@ -22,9 +22,7 @@ use crate::state::{
     BackgroundCompaction, InstanceState, LifecycleState, PendingToolCall, ResumePoint, StreamState,
     SuspendedSnapshot, ToolCallResult, ToolCallSlot, TurnPhase, TurnState,
 };
-use crate::time::{
-    EpochFacts, ZoneOffset, render_budget_note, render_epoch_date, render_message_stamp,
-};
+use crate::time::{EpochFacts, ZoneOffset, message_stamp, render_budget_note, render_epoch_date};
 use crate::tool_call::ResolvedToolCall;
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, DenialSource, Envelope, FailureCode,
@@ -370,9 +368,23 @@ fn start_turn(
             ));
             state.history_version += 1;
         }
-        let stamp = zone
-            .filter(|_| state.template.time.timestamps && !state.is_child_subagent)
-            .map(|zone| render_message_stamp(env.timestamp_ms, &zone, state.last_message_at_ms));
+        let stamp_zone =
+            zone.filter(|_| state.template.time.timestamps && !state.is_child_subagent);
+        let stamp = stamp_zone.as_ref().map(|zone| {
+            let previous = state
+                .frame
+                .entries()
+                .iter()
+                .rev()
+                .take_while(|e| e.seq > state.checkpoint_seq)
+                .find_map(|e| Some((e.metadata.timestamp_ms?, e.metadata.stamp_zone.as_ref()?)));
+            message_stamp(
+                env.timestamp_ms,
+                zone,
+                state.frame.last_reply_at_ms(),
+                previous,
+            )
+        });
         let previous_message_at_ms = state.last_message_at_ms;
         state.last_message_at_ms = Some(
             state
@@ -407,6 +419,7 @@ fn start_turn(
             EntryMetadata {
                 timestamp_ms: Some(env.timestamp_ms),
                 stamp,
+                stamp_zone,
                 previous_message_at_ms,
                 origin,
                 principal: env.provenance.principal.clone(),
@@ -913,7 +926,7 @@ fn epoch_turn_id(state: &InstanceState) -> Option<String> {
 
 fn epoch_context_text(state: &InstanceState, facts: &EpochFacts) -> Option<String> {
     let mut lines = Vec::new();
-    if !state.template.time.timestamps || state.is_child_subagent {
+    if state.checkpoint_seq > 0 || !state.template.time.timestamps || state.is_child_subagent {
         lines.push(format!(
             "Date: {}.",
             render_epoch_date(facts.now_ms, &facts.zone).replace('<', "&lt;")
@@ -951,6 +964,7 @@ fn push_epoch_context(
         },
         EntryMetadata {
             timestamp_ms: Some(facts.now_ms),
+            stamp_zone: (state.checkpoint_seq > 0).then_some(facts.zone),
             ..Default::default()
         },
     );
@@ -1617,7 +1631,10 @@ fn end_turn_budget_exhausted(state: &mut InstanceState, turn_id: String) -> Vec<
             text: BUDGET_EXHAUSTED_CLOSING.to_string(),
             reasoning_blocks: Vec::new(),
         },
-        EntryMetadata::default(),
+        EntryMetadata {
+            timestamp_ms: state.active_turn.as_ref().map(|turn| turn.clock_ms),
+            ..Default::default()
+        },
     );
     state.history_version += 1;
     let Some(turn) = state.active_turn.as_mut() else {
@@ -3543,7 +3560,10 @@ fn commit_verified_output(
             text,
             reasoning_blocks,
         },
-        EntryMetadata::default(),
+        EntryMetadata {
+            timestamp_ms: state.active_turn.as_ref().map(|turn| turn.clock_ms),
+            ..Default::default()
+        },
     );
     state.history_version += 1;
 

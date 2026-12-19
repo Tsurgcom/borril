@@ -382,7 +382,7 @@ async fn stage2_structured_compaction_persists_bookmarks_and_guarantees_recovery
         .with_tool(tool_fn("fetch_chunk", fetch_chunk))
         .budget_policy(BudgetPolicy {
             max_context_tokens: 100_000,
-            compact_keep_recent_tokens: 30,
+            compact_keep_recent_tokens: 20,
             ..BudgetPolicy::default()
         });
 

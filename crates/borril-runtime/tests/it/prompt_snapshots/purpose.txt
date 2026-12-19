@@ -22,5 +22,5 @@ Plan the week's runs from the user's training log. Keep advice practical.
 
 <environment>
 Surface: a mobile chat app
-A message that starts a turn may begin with a bracketed stamp giving its date, weekday, local time and time zone, and the time since the previous message. Use the latest stamp whenever the date or time matters.
+A bracketed stamp gives the incoming message's local time. Carry forward the last date and zone unless updated. Idle is the gap from your last finished reply to this message, excluding your work. Gaps under a minute are omitted. Zone and offset changes are informational; continue normally unless time matters to the task.
 </environment>

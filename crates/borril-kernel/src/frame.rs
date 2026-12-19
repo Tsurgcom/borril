@@ -30,6 +30,8 @@ pub struct EntryMetadata {
     pub timestamp_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stamp: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stamp_zone: Option<crate::ZoneOffset>,
     /// The skill a notice loads. A loaded skill stays loaded for the rest of the session and
     /// is carried past every compaction.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -360,6 +362,17 @@ impl FrameLog {
         self.usage_anchor = None;
         self.head_moved = true;
         stash.entries
+    }
+
+    /// Returns when the latest visible final reply was committed, if its time was recorded.
+    pub fn last_reply_at_ms(&self) -> Option<u64> {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|entry| match entry.kind {
+                FrameEntryKind::AssistantText { .. } => entry.metadata.timestamp_ms,
+                _ => None,
+            })
     }
 
     pub fn entries(&self) -> &[FrameEntry] {
@@ -913,7 +926,7 @@ pub fn select_mechanical_pruning(
     let active: Vec<&FrameEntry> = frame
         .entries()
         .iter()
-        .filter(|e| e.seq > checkpoint_seq)
+        .filter(|e| e.seq > checkpoint_seq && !epoch_context_kept(e))
         .collect();
     if active.len() < 2 {
         return None;
@@ -1090,7 +1103,7 @@ pub fn select_compaction_cut(
     let active: Vec<&FrameEntry> = frame
         .entries()
         .iter()
-        .filter(|e| e.seq > checkpoint_seq)
+        .filter(|e| e.seq > checkpoint_seq && !epoch_context_kept(e))
         .collect();
     if active.len() < 2 {
         return None;

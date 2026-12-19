@@ -112,11 +112,17 @@ Use a database file. Schedules are stored with the session, so with the default 
 
 ## Tell the agent the time
 
-Models can't tell what day it is or how long ago the user last wrote. Borril stamps every message that starts a turn, whether it came from the user, the host or a schedule, with the local date, weekday, time, UTC offset and time zone, and the time since the previous message:
+Borril shows the local time on each message that starts a turn. The first stamp sets the date and zone. Later stamps show changes, including UTC offset changes. After compaction, the session context restores the date and zone.
 
 ```text
-[2026-12-14 Mon 09:05 +01:00 Europe/Berlin · 3h 12m since last message]
+[2026-12-14 Mon 09:05 +01:00 Europe/Berlin]
+[09:07]
+[09:13 · idle 5m]
+[2026-12-15 Tue 11:14 · idle 1d 2h]
+[17:30 -05:00 America/New_York · time zone or offset changed; no action needed]
 ```
+
+Idle time runs from the previous finished reply to the incoming message. It excludes the agent's work. Borril omits gaps under a minute and shows at most two adjacent units. For long gaps, `w` means seven days, `mo` means 30 days and `y` means 365 days.
 
 The stamp is written once, when the message is stored, and stays in the history as text. The current time never goes into the system prompt, which would change the cached prompt prefix on every turn. Stamps are on by default; `TimeSettings(timestamps=False)` turns them off, and the agent then gets only the date and time zone when a session starts.
 

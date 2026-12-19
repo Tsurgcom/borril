@@ -1724,7 +1724,7 @@ async fn e2e_compaction_threshold_and_rehydration_advances_checkpoint_seq() {
         switchable: Vec::new(),
     };
     tpl.budget_policy = BudgetPolicy {
-        max_context_tokens: 150,
+        max_context_tokens: 165,
         compact_reserve_tokens: 50,
         compact_keep_recent_tokens: 10,
         compact_ahead_percent: 0,

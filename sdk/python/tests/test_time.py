@@ -125,7 +125,11 @@ class TestTimeThroughDaemon(unittest.IsolatedAsyncioTestCase):
                 second = user_texts(mock_llm.seen_bodies[1])
                 self.assertEqual(second[0], first[0])
                 self.assertTrue(
-                    second[1].endswith(" America/New_York]\nAgain"), second[1]
+                    second[1].endswith(
+                        " America/New_York · time zone or offset changed;"
+                        " no action needed]\nAgain"
+                    ),
+                    second[1],
                 )
 
                 await agent.session("u2").run("Hallo")

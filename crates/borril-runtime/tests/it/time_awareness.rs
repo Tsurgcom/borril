@@ -208,7 +208,9 @@ async fn stamps_persist_unchanged_across_timezone_changes_hibernation_and_restar
     let second = user_texts(&requests_before_restart[1]);
     assert_eq!(second[0], first[0]);
     assert!(
-        second[1].ends_with(" +09:00 Asia/Tokyo · 3h 12m since last message]\nsecond"),
+        second[1].ends_with(
+            " +09:00 Asia/Tokyo · time zone or offset changed; no action needed]\nsecond"
+        ),
         "{}",
         second[1]
     );
@@ -217,7 +219,7 @@ async fn stamps_persist_unchanged_across_timezone_changes_hibernation_and_restar
     let third = user_texts(&requests_before_restart[2]);
     assert_eq!(third[..2], second[..]);
     assert!(
-        third[2].ends_with(" +09:00 Asia/Tokyo]\nthird"),
+        third[2].ends_with("]\nthird") && !third[2].contains("Tokyo"),
         "{}",
         third[2]
     );
@@ -232,7 +234,11 @@ async fn stamps_persist_unchanged_across_timezone_changes_hibernation_and_restar
     let after_restart = provider.seen_requests();
     let fourth = user_texts(&after_restart[0]);
     assert_eq!(fourth[..3], third[..]);
-    assert!(fourth[3].ends_with(" Asia/Tokyo]\nfourth"), "{}", fourth[3]);
+    assert!(
+        fourth[3].ends_with("]\nfourth") && !fourth[3].contains("Tokyo"),
+        "{}",
+        fourth[3]
+    );
     assert_extends(&requests_before_restart[2], &after_restart[0]);
 
     let payloads: Vec<Value> = rt
@@ -1203,9 +1209,9 @@ async fn turns_read_the_zone_from_memory_and_see_changes_while_resident() {
     assert_eq!(texts.len(), 4);
     for (text, suffix) in texts.iter().zip([
         " Asia/Tokyo]\none",
-        " Asia/Tokyo]\ntwo",
-        " America/New_York]\nthree",
-        " Europe/Berlin]\nfour",
+        "]\ntwo",
+        " America/New_York · time zone or offset changed; no action needed]\nthree",
+        " Europe/Berlin · time zone or offset changed; no action needed]\nfour",
     ]) {
         assert!(text.ends_with(suffix), "{text}");
     }

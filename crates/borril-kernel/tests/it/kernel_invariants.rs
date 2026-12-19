@@ -1673,6 +1673,37 @@ fn invariant_13_compaction_cut_preserves_tool_pairs_threshold_and_overflow_retry
         "must never split a solo tool-call / tool-result pair"
     );
 
+    let mut with_epoch = FrameLog::new();
+    with_epoch.push(
+        "t1",
+        FrameEntryKind::UserInput {
+            port_id: "ask".into(),
+            payload: json!("q".repeat(400)),
+            attachments: vec![],
+        },
+        EntryMetadata::default(),
+    );
+    with_epoch.push(
+        "t1",
+        FrameEntryKind::AssistantText {
+            text: "Done.".into(),
+            reasoning_blocks: vec![],
+        },
+        EntryMetadata::default(),
+    );
+    with_epoch.push(
+        "t1",
+        FrameEntryKind::EpochContext {
+            checkpoint_seq: 0,
+            text: format!("Date: {}.", "d".repeat(200)),
+        },
+        EntryMetadata::default(),
+    );
+    assert!(
+        select_compaction_cut(&with_epoch, 0, 60).is_none(),
+        "the epoch context never counts as the recent tail"
+    );
+
     let mut tpl = (*sample_template()).clone();
     tpl.budget_policy.max_context_tokens = 300;
     tpl.budget_policy.compact_reserve_tokens = 100;
@@ -4347,7 +4378,7 @@ fn invariant_17_message_stamps_render_once_at_commit() {
         user_texts(&request),
         vec![
             format!("{first_stamp}\nHello"),
-            "[2026-12-14 Mon 11:17 +00:00 UTC · 3h 12m since last message]\nStill there?"
+            "[11:17 +00:00 UTC · time zone or offset changed; no action needed · idle 3h 11m]\nStill there?"
                 .to_string(),
         ]
     );
@@ -4360,7 +4391,7 @@ fn invariant_17_message_stamps_render_once_at_commit() {
     let effects = step(&mut recovered, pop_in(replayed, Some(berlin())));
     let (_, request) = model_request_of(&effects);
     assert_eq!(user_texts(&request).len(), 2);
-    assert!(user_texts(&request)[1].starts_with("[2026-12-14 Mon 11:17 +00:00 UTC"));
+    assert!(user_texts(&request)[1].starts_with("[11:17 +00:00 UTC"));
     assert_eq!(recovered.last_message_at_ms, Some(t1));
 
     let t2 = t1 + 30_000;
@@ -4373,7 +4404,7 @@ fn invariant_17_message_stamps_render_once_at_commit() {
     assert_eq!(texts[0], format!("{first_stamp}\nHello"));
     assert_eq!(
         texts.last().unwrap(),
-        "[2026-12-14 Mon 12:17 +01:00 Europe/Berlin]\nQuick one"
+        "[12:17 +01:00 Europe/Berlin · time zone or offset changed; no action needed]\nQuick one"
     );
 }
 
@@ -6348,6 +6379,49 @@ fn an_unstamped_agent_gets_a_session_context_frozen_for_the_epoch() {
 }
 
 #[test]
+fn stamped_turns_measure_idle_from_the_reply_across_compaction() {
+    let mut state = unstamped_instance(false, true);
+    let effects = step(&mut state, pop_at("t1", MONDAY_9AM, None));
+    let (req, _) = model_request_of(&effects);
+    let reply = MONDAY_9AM + 4 * 60_000;
+    finish_turn(&mut state, req, reply);
+    let checkpoint = state.frame.last_seq();
+    state.background_compaction = Some(BackgroundCompaction {
+        reason: CompactionReason::Idle,
+        port_id: "ask".into(),
+        base_checkpoint_seq: 0,
+        new_checkpoint_seq: checkpoint,
+        thinking_floor_seq: checkpoint,
+        estimated_before: 0,
+        summary: None,
+        epoch: None,
+    });
+    step(
+        &mut state,
+        KernelEvent::BackgroundCompactionFinished {
+            new_checkpoint_seq: checkpoint,
+            result: Ok("Summary.".into()),
+            epoch: Some(facts(reply + 30_000, "Git: on branch main.")),
+        },
+    );
+    let request = run_turn(&mut state, "t2", reply + 60_000, None);
+    assert_eq!(request.layer2_session_context.as_deref(), Some(FROZEN));
+    assert!(
+        user_texts(&request)
+            .last()
+            .unwrap()
+            .starts_with("[09:10 · idle 1m]")
+    );
+    let next = run_turn(&mut state, "t3", reply + 60_000 + 86_400_000, None);
+    assert!(
+        user_texts(&next)
+            .last()
+            .unwrap()
+            .starts_with("[2026-12-15 Tue 09:10 · idle 1d]")
+    );
+}
+
+#[test]
 fn a_stamped_agent_gets_only_the_environment_and_an_old_epoch_gets_nothing() {
     let mut stamped = unstamped_instance(false, true);
     let request = run_turn(
@@ -6416,6 +6490,68 @@ fn undo(turns: u32) -> KernelEvent {
         queued_messages: 0,
         now_ms: MONDAY_9AM,
     }
+}
+
+#[test]
+fn stamps_ignore_undone_messages_and_measure_idle_from_the_last_visible_reply() {
+    let mut state = unstamped_instance(false, true);
+    run_turn(&mut state, "t1", MONDAY_9AM, None);
+    run_turn(&mut state, "t2", MONDAY_9AM + 86_400_000, None);
+    let effects = head_move(&mut state, undo(1));
+    assert!(
+        effects
+            .iter()
+            .all(|e| !matches!(e, Effect::HeadMoveRefused { .. })),
+        "{effects:?}"
+    );
+    let request = run_turn(
+        &mut state,
+        "t3",
+        MONDAY_9AM + 86_400_000 + 2 * 3_600_000,
+        None,
+    );
+    assert!(
+        user_texts(&request)
+            .last()
+            .unwrap()
+            .starts_with("[2026-12-15 Tue 11:05 · idle 1d 2h]\n"),
+        "{:?}",
+        user_texts(&request)
+    );
+}
+
+#[test]
+fn idle_time_runs_from_the_last_reply_when_a_turn_ends_without_one() {
+    let mut state = unstamped_instance(false, true);
+    run_turn(&mut state, "t1", MONDAY_9AM, None);
+    step(&mut state, pop_at("t2", MONDAY_9AM + 600_000, None));
+    step(
+        &mut state,
+        KernelEvent::CancelRequested {
+            reason: CancelReason::UserStop {
+                scope: CancelScope::Turn,
+            },
+        },
+    );
+    if state.active_turn.is_some() {
+        step(
+            &mut state,
+            KernelEvent::TurnCommitted {
+                turn_id: "t2".into(),
+                now_ms: MONDAY_9AM + 600_000,
+            },
+        );
+    }
+    assert!(state.active_turn.is_none());
+    let request = run_turn(&mut state, "t3", MONDAY_9AM + 3_600_000, None);
+    assert!(
+        user_texts(&request)
+            .last()
+            .unwrap()
+            .starts_with("[10:05 · idle 1h]"),
+        "{:?}",
+        user_texts(&request)
+    );
 }
 
 #[test]

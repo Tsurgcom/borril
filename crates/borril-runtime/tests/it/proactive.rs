@@ -418,7 +418,7 @@ async fn active_hours_follow_the_instance_time_zone() {
         instruction.contains(" 08:30 +05:30 Asia/Kolkata · "),
         "{instruction}"
     );
-    assert!(instruction.contains("since last message]"), "{instruction}");
+    assert!(instruction.contains(" · idle "), "{instruction}");
 
     session.set_timezone("America/New_York").await.unwrap();
     rt.sweep_schedules_at(midnight + 4 * DAY_MS + 3 * HOUR_MS)

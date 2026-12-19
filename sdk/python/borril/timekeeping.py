@@ -87,10 +87,9 @@ class Proactive:
 class TimeSettings:
     """How an agent keeps time.
 
-    Each message that starts a turn is stamped once, when it is committed,
-    with its local date, weekday, time, UTC offset and time zone, plus the
-    time since the previous message, such as
-    `[2026-12-14 Mon 09:05 +01:00 Europe/Berlin · 3h 12m since last message]`.
+    Borril stamps incoming messages with local time. After the first stamp,
+    it repeats the date and zone only when they change. In `[09:05 · idle 3h 12m]`,
+    idle time runs from the last finished reply to the incoming message.
 
     Attributes:
         scheduling: Give the model the `schedule_wakeup`, `list_schedules` and
