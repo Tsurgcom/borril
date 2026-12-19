@@ -165,6 +165,55 @@ impl PostgresStore {
         })
     }
 
+    /// Connects to an existing PostgreSQL store for reading only, with no schema creation,
+    /// migration, lock or write.
+    ///
+    /// Every connection sets `default_transaction_read_only = on`, so writes fail.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Busy`] when the server can't be reached, [`StoreError::Db`] when
+    /// the URL or schema name is invalid or the schema version differs from this build, and
+    /// a connection error when the database cannot be read.
+    pub async fn connect_read_only(
+        url: &str,
+        options: PostgresOptions,
+    ) -> Result<Self, StoreError> {
+        if let Some(schema) = &options.schema
+            && (schema.is_empty()
+                || !schema
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        {
+            return Err(StoreError::Db(format!(
+                "invalid PostgreSQL schema name '{schema}'"
+            )));
+        }
+        let target = conn::parse_target(url, options.schema.as_deref())?;
+        let pool = Pool::new_read_only(target, options.max_connections);
+        let client = pool.get().await?;
+        let version = schema::stored_version(&client).await?;
+        let what = format!(
+            "the PostgreSQL schema {}",
+            options.schema.as_deref().unwrap_or("search_path")
+        );
+        if version < SCHEMA_VERSION {
+            return Err(StoreError::Db(crate::store::upgrade::older_message(
+                &what, version,
+            )));
+        }
+        if version > SCHEMA_VERSION {
+            return Err(StoreError::Db(crate::store::upgrade::newer_message(
+                &what, version,
+            )));
+        }
+        drop(client);
+        Ok(Self {
+            pool: Arc::new(pool),
+            default_max_attempts: DEFAULT_MAILBOX_MAX_ATTEMPTS,
+        })
+    }
+
     /// Reads the schema version of a PostgreSQL store without opening it or changing it.
     ///
     /// # Errors

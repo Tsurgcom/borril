@@ -268,14 +268,24 @@ pub(super) struct Pool {
     target: ConnectTarget,
     idle: Mutex<Vec<Client>>,
     slots: Semaphore,
+    read_only: bool,
 }
 
 impl Pool {
     pub(super) fn new(target: ConnectTarget, size: usize) -> Self {
+        Self::with_mode(target, size, false)
+    }
+
+    pub(super) fn new_read_only(target: ConnectTarget, size: usize) -> Self {
+        Self::with_mode(target, size, true)
+    }
+
+    fn with_mode(target: ConnectTarget, size: usize, read_only: bool) -> Self {
         Self {
             target,
             idle: Mutex::new(Vec::new()),
             slots: Semaphore::new(size.max(1)),
+            read_only,
         }
     }
 
@@ -304,6 +314,12 @@ impl Pool {
             }
         }
         let (client, _driver) = connect(&self.target).await?;
+        if self.read_only {
+            client
+                .batch_execute("SET default_transaction_read_only = on")
+                .await
+                .map_err(map_pg_err)?;
+        }
         Ok(PooledClient {
             client: Some(client),
             pool: self,

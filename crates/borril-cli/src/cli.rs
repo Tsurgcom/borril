@@ -8,16 +8,25 @@ const LONG_ABOUT: &str = "\
 Run, chat with and inspect Borril agents.
 
 An agent is a definition (a Python or JSON file, or the built-in personal agent) plus a
-user, and it keeps one continuous conversation in a database. Nothing runs between
-invocations unless a borrild daemon or a host application keeps serving that database.";
+user, and it keeps one continuous conversation in a database. Start with `borril chat`,
+the coding agent in a project with `borril agent`, or an agent file with `borril repl FILE`.
+Nothing runs between invocations unless a borrild daemon or a host application keeps
+serving that database.
+
+Examples:
+  borril connect anthropic
+  borril chat
+  borril agent
+  borril repl support.py
+  borril run support.py -m \"Summarize this log\"";
 
 const EXIT_STATUS: &str = "\
-Exit status of run and of chat with a message:
+Exit status of run, agent -m and chat -m:
   0    the turn completed
   1    the turn failed
   2    usage or configuration error
   3    the turn waits for a person: resume it with --approve or --reject, or answer its
-       question with --answer
+       question with --answer or --answer-text
   130  interrupted";
 
 const FILE_DB: &str = "\
@@ -75,8 +84,8 @@ pub enum Command {
     /// Talk to the built-in personal agent
     #[command(
         long_about = "Talk to the built-in personal agent, which needs no file.\n\n\
-            In a terminal this opens the chat. With -m, piped input or --approve/--reject it \
-            runs one turn and exits.\n\n\
+            In a terminal this opens the chat. With -m, piped input or a reply flag \
+            (--approve, --reject, --answer, --answer-text) it runs one turn and exits.\n\n\
             It keeps its users in $BORRIL_HOME/chat.db, else $XDG_DATA_HOME/borril/chat.db, \
             else ~/.local/share/borril/chat.db. A conversation from before --user existed is \
             under the user `default`: open it with --user default --write.",
@@ -88,14 +97,16 @@ pub enum Command {
         long_about = "Run the coding agent in the project the current directory belongs to: \
             the top of its git work tree, else the directory itself.\n\n\
             In a terminal this opens the agent; when another terminal already runs it for \
-            this project, this one attaches. With -m, piped input or --approve/--reject it \
-            runs one turn and exits, and fails at once while another process holds the \
-            project.\n\n\
+            this project, this one attaches. With -m, piped input or a reply flag \
+            (--approve, --reject, --answer, --answer-text), it runs one turn and exits, and \
+            fails at once while another process holds the project.\n\n\
             Each user has one conversation per project, kept under $BORRIL_HOME/projects, \
             else $XDG_DATA_HOME/borril/projects, else ~/.local/share/borril/projects. \
             Settings come from the [agent] table of the file BORRIL_CONFIG names, then \
-            these flags.",
-        after_help = AGENT_MODES
+            these flags.\n\n\
+            Examples:\n  borril agent\n  borril agent --plan\n  \
+            borril agent -m \"Fix the failing test\"",
+        after_help = format!("{AGENT_MODES}\n\n{EXIT_STATUS}")
     )]
     Agent(CodingArgs),
     /// Inspect the agents a database holds, or delete one
@@ -160,7 +171,7 @@ pub struct UserArgs {
 /// Flags of `borril chat`.
 #[derive(Debug, Args)]
 pub struct ChatArgs {
-    /// Send MESSAGE as one turn and exit
+    /// Send MESSAGE as one turn and exit (default: read piped stdin)
     #[arg(short, long, value_name = "MESSAGE", allow_hyphen_values = true)]
     pub message: Option<String>,
     /// Whose agent to open.
@@ -183,7 +194,7 @@ pub struct ChatArgs {
 /// Flags of `borril agent`.
 #[derive(Debug, Args)]
 pub struct CodingArgs {
-    /// Send MESSAGE as one turn and exit
+    /// Send MESSAGE as one turn and exit (default: read piped stdin)
     #[arg(short, long, value_name = "MESSAGE", allow_hyphen_values = true)]
     pub message: Option<String>,
     /// Whose agent to open.
@@ -285,13 +296,10 @@ fn jsonl_long_help() -> String {
          line is {{\"type\":\"result\"}} with every field of the --json report. A turn that \
          waits for approval ends on a result whose status is \"suspended\", and borril \
          exits 3 as with --json. A run that fails before its turn prints \
-         {{\"type\":\"error\",\"message\":...}} instead, with the usual exit status.\n\n\
-         Example:\n\
-         {{\"type\":\"start\",\"agent\":\"coder\",\"user\":\"ada\",\"model\":\"{}\",\"protocol_version\":\"{}\",\"borril_version\":\"{}\"}}\n\
-         {{\"type\":\"event\",\"event\":{{\"type\":\"turn_started\",\"turn_id\":\"t1\",\"port_id\":\"chat\"}}}}\n\
-         {{\"type\":\"event\",\"event\":{{\"type\":\"message_delta\",\"turn_id\":\"t1\",\"item_id\":\"m1\",\"stream_gen\":0,\"delta\":\"Hel\"}}}}\n\
-         {{\"type\":\"event\",\"event\":{{\"type\":\"tool_call_started\",\"turn_id\":\"t1\",\"item_id\":\"tool_c1\",\"call_id\":\"c1\",\"tool_name\":\"read\",\"args\":{{\"path\":\"a.txt\"}}}}}}\n\
-         {{\"type\":\"result\",\"user\":\"ada\",\"instance_id\":\"coder:ada\",\"template_id\":\"coder\",\"turn_id\":\"t1\",\"cost_usd\":0.01,\"status\":\"completed\",\"text\":\"Hello\",\"output\":null,\"usage\":{{...}}}}",
+         {{\"type\":\"error\",\"message\":...}} instead, with the usual exit status. See the \
+         protocol reference for event fields.\n\n\
+         Example start line:\n\
+         {{\"type\":\"start\",\"agent\":\"coder\",\"user\":\"ada\",\"model\":\"{}\",\"protocol_version\":\"{}\",\"borril_version\":\"{}\"}}",
         borril_agent::DEFAULT_MODEL,
         borrild::wire::PROTOCOL_VERSION,
         env!("CARGO_PKG_VERSION"),
@@ -352,6 +360,9 @@ pub struct DisplayArgs {
     /// Hide tool calls
     #[arg(long)]
     pub no_tools: bool,
+    /// Terminal colour theme (default: $BORRIL_THEME, then [ui] theme, then ansi)
+    #[arg(long, value_name = "THEME")]
+    pub theme: Option<String>,
 }
 
 /// A `borril agents` command.
@@ -373,8 +384,9 @@ pub enum AgentsCommand {
     /// Delete an agent's stored conversation and memory, for one user or every user
     #[command(
         long_about = "Delete what a database stores for an agent: its conversation, memory, \
-            schedules, approvals, artifacts, usage records and subagents. This cannot be \
-            undone.\n\n\
+            schedules, approvals, artifacts, usage records, subagents, their sandbox \
+            workspaces, and the persisted input history of each deleted session. This cannot \
+            be undone.\n\n\
             By default deletes your own agent, the one borril repl opens for your login name. \
             --user deletes another user's, which needs --write; --all-users deletes the \
             agent for every user. The agent's file is never touched, and the next \
@@ -610,6 +622,27 @@ mod tests {
     }
 
     #[test]
+    fn display_and_theme_flags_reach_their_command() {
+        let Command::Chat(chat) = parse(&["chat", "--theme", "nord", "--no-tools"])
+            .unwrap()
+            .command
+        else {
+            panic!("not chat");
+        };
+        assert_eq!(chat.display.theme.as_deref(), Some("nord"));
+        assert!(chat.display.no_tools && !chat.display.no_reasoning);
+        let Command::Agent(agent) = parse(&["agent", "--theme", "daylight"]).unwrap().command
+        else {
+            panic!("not agent");
+        };
+        assert_eq!(agent.display.theme.as_deref(), Some("daylight"));
+        assert_eq!(
+            kind(&["doctor", "--theme", "nord"]),
+            ErrorKind::UnknownArgument
+        );
+    }
+
+    #[test]
     fn user_write_and_temp_replace_session() {
         let Command::Repl(repl) = parse(&["repl", "a.py", "--user", "bob", "--write"])
             .unwrap()
@@ -716,6 +749,52 @@ mod tests {
         assert!(repl < run && run < chat, "{help}");
         assert!(!help.contains("chat.db"), "{help}");
         assert!(help.contains("definition"), "{help}");
+    }
+
+    #[test]
+    fn agent_short_help_keeps_modes_and_exit_status() {
+        let command = Cli::command();
+        let agent = command.find_subcommand("agent").unwrap();
+        let help = agent.clone().render_help().to_string();
+        assert!(help.contains("Modes of borril agent"), "{help}");
+        assert!(
+            help.contains("Exit status of run, agent -m and chat -m"),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn chat_and_agent_long_about_and_exit_status_name_every_reply_flag() {
+        fn tokens(text: &str) -> Vec<&str> {
+            text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .filter(|t| !t.is_empty())
+                .collect()
+        }
+        let command = Cli::command();
+        for sub in ["chat", "agent"] {
+            let cmd = command.find_subcommand(sub).unwrap();
+            let long = cmd.get_long_about().unwrap().to_string();
+            for flag in ["--approve", "--reject", "--answer", "--answer-text"] {
+                assert!(
+                    tokens(&long).contains(&flag),
+                    "{sub} long about omits {flag}: {long}"
+                );
+            }
+            assert!(!long.contains("--approve/--reject"), "{long}");
+        }
+        let help = command
+            .find_subcommand("chat")
+            .unwrap()
+            .clone()
+            .render_long_help()
+            .to_string();
+        assert!(!help.contains("--approve/--reject"), "{help}");
+        for flag in ["--approve", "--reject", "--answer", "--answer-text"] {
+            assert!(
+                tokens(EXIT_STATUS).contains(&flag),
+                "EXIT_STATUS omits {flag}: {EXIT_STATUS}"
+            );
+        }
     }
 
     #[test]

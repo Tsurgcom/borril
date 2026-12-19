@@ -1,4 +1,4 @@
-use crate::sanitize::clean_line;
+use crate::sanitize::{clean_line, truncate_width};
 use crate::screen::{Line, Span};
 use crate::theme::{Hue, Style};
 use borril_kernel::state::ContextUsage;
@@ -30,10 +30,15 @@ pub fn duration(secs: u64) -> String {
 
 /// Formats a cost in US dollars with enough digits for small amounts.
 pub fn dollars(usd: f64) -> String {
-    if usd >= 1.0 {
+    let magnitude = usd.abs();
+    if magnitude >= 1.0 {
         format!("${usd:.2}")
-    } else {
+    } else if magnitude == 0.0 || magnitude >= 0.0001 {
         format!("${usd:.4}")
+    } else if (magnitude * 1_000_000.0).round() >= 1.0 {
+        format!("${usd:.6}")
+    } else {
+        format!("${usd:.2e}")
     }
 }
 
@@ -74,6 +79,8 @@ pub struct Status {
     pub last_turn: Option<MetricsSummary>,
     /// Usage of the whole session.
     pub session: MetricsSummary,
+    /// The conversation's permission mode.
+    pub mode: Option<PermissionMode>,
     /// Whether the session is in plan mode.
     pub plan: bool,
 }
@@ -88,6 +95,7 @@ impl From<&InstanceInspection> for Status {
             prompt_cache_expires_at_ms: info.prompt_cache_expires_at_ms,
             last_turn: info.last_turn_usage.clone(),
             session: info.usage_summary.clone(),
+            mode: info.permission_mode,
             plan: info.permission_mode == Some(borril_kernel::PermissionMode::Plan),
         }
     }
@@ -240,13 +248,131 @@ pub fn mode_name(mode: PermissionMode) -> &'static str {
     }
 }
 
-/// Renders the status bar, dropping the least important parts until it fits in `width`
-/// columns.
+const KEEP_PINNED: u8 = 7;
+const KEEP_MODEL: u8 = 6;
+const KEEP_CONTEXT: u8 = 5;
+const KEEP_SUBAGENTS: u8 = 4;
+const KEEP_TOTAL: u8 = 3;
+const KEEP_TURN: u8 = 2;
+const TIMER_WINDOW_MS: u64 = 15 * 60 * 1_000;
+
+fn context_warned(tokens: u32, compaction_threshold: u32) -> bool {
+    let tokens = u64::from(tokens);
+    let threshold = u64::from(compaction_threshold.max(1));
+    tokens >= threshold || tokens * 100 >= threshold * 80
+}
+
+fn timer_text(deadline_ms: Option<u64>, now_ms: u64) -> Option<String> {
+    let deadline = deadline_ms?;
+    if deadline > now_ms && deadline - now_ms > TIMER_WINDOW_MS {
+        return None;
+    }
+    until(Some(deadline), now_ms)
+}
+
+fn report_line(label: &str, value: impl Into<String>, value_style: Style) -> Line {
+    Line::styled(vec![
+        Span::new(format!("{label:<10}"), Style::hue(Hue::Muted).dim()),
+        Span::new(value, value_style),
+    ])
+}
+
+/// Lays out the session status as labeled lines for the `/status` report.
 ///
-/// Shows the model and effort, the permission mode with plan mode highlighted, context use
-/// as a share of the model's window, the turn's and the conversation's cost, whether the
-/// terminal owns the agent or is attached to it, and running subagents.
+/// Groups the model, effort and switch state, permission mode, context use as a share of
+/// both the model's window and the compaction threshold, idle-compaction and prompt-cache
+/// countdowns that are due or within fifteen minutes, last-turn usage and cost, and session
+/// cost. A context approaching or past its compaction threshold is highlighted.
+pub fn status_report(info: &Status, now_ms: u64) -> Vec<crate::screen::Line> {
+    let mut lines = Vec::new();
+    let model = match &info.model {
+        Some(model) => {
+            let switched = if info.model_switched {
+                " (switched)"
+            } else {
+                ""
+            };
+            clean_line(&format!("{}{switched}", model_name(model)))
+        }
+        None => "default".to_string(),
+    };
+    lines.push(report_line("Model", model, Style::default()));
+    let mode = if info.plan {
+        Some(PermissionMode::Plan)
+    } else {
+        info.mode
+    };
+    let (mode_label, mode_style) = match mode {
+        Some(PermissionMode::Plan) => ("plan mode", Style::hue(Hue::Warn).bold()),
+        Some(PermissionMode::AllowAll) => ("allow-all", Style::hue(Hue::Warn).bold()),
+        Some(PermissionMode::Auto) => ("auto", Style::hue(Hue::Accent)),
+        Some(PermissionMode::Ask) => ("ask", Style::default()),
+        None => ("default", Style::hue(Hue::Muted)),
+    };
+    lines.push(report_line("Mode", mode_label, mode_style));
+    if let Some(context) = &info.context {
+        let window = context.context_window.max(1);
+        let threshold = context.compaction_threshold.max(1);
+        let window_pct = u64::from(context.tokens) * 100 / u64::from(window);
+        let threshold_pct = u64::from(context.tokens) * 100 / u64::from(threshold);
+        let style = if context_warned(context.tokens, context.compaction_threshold) {
+            Style::hue(Hue::Warn).bold()
+        } else {
+            Style::default()
+        };
+        lines.push(report_line(
+            "Context",
+            format!(
+                "ctx {window_pct}% of {} window · {threshold_pct}% of {} compaction threshold",
+                tokens(u64::from(window)),
+                tokens(u64::from(threshold))
+            ),
+            style,
+        ));
+    }
+    let mut timers = Vec::new();
+    if let Some(timer) = timer_text(info.idle_compaction_due_at_ms, now_ms) {
+        timers.push(if timer == "due" {
+            "idle compact due".to_string()
+        } else {
+            format!("idle compact {timer}")
+        });
+    }
+    if let Some(timer) = timer_text(info.prompt_cache_expires_at_ms, now_ms) {
+        timers.push(if timer == "due" {
+            "cache cold".to_string()
+        } else {
+            format!("cache {timer}")
+        });
+    }
+    if !timers.is_empty() {
+        lines.push(report_line("Timers", timers.join(" · "), Style::default()));
+    }
+    if let Some(last) = &info.last_turn {
+        lines.push(report_line(
+            "Last turn",
+            format!("{} · turn {}", usage(last), dollars(last.total_cost_usd)),
+            Style::default(),
+        ));
+    }
+    lines.push(report_line(
+        "Session",
+        format!("{} total", dollars(info.session.total_cost_usd)),
+        Style::default(),
+    ));
+    lines
+}
+
+/// Renders the status bar in at most `width` columns, dropping less important parts to fit.
+///
+/// Shows the model and effort, non-default permission modes with plan mode and allow-all
+/// highlighted, context use as a share of the model's window, nonzero turn and session cost,
+/// the read-only and attached-reach badges, and running subagents. Parts are dropped in
+/// priority order, and the last remaining part is truncated with an ellipsis when needed.
 pub fn bar(info: &Bar, width: usize) -> Line {
+    if width == 0 {
+        return Line::styled(Vec::new());
+    }
     let muted = Style::hue(Hue::Muted).dim();
     let mut parts: Vec<(u8, Span)> = Vec::new();
     if let Some(model) = &info.model {
@@ -254,43 +380,64 @@ pub fn bar(info: &Bar, width: usize) -> Line {
         if let Some(effort) = model.reasoning_effort.map(effort_name) {
             name = format!("{name} {effort}");
         }
-        parts.push((0, Span::new(clean_line(&name), muted)));
+        parts.push((KEEP_MODEL, Span::new(clean_line(&name), Style::default())));
     }
     match info.mode {
-        Some(PermissionMode::Plan) => {
-            parts.push((0, Span::new("plan mode", Style::hue(Hue::Warn).bold())))
+        Some(PermissionMode::Plan) => parts.push((
+            KEEP_PINNED,
+            Span::new("plan mode", Style::hue(Hue::Warn).bold()),
+        )),
+        Some(PermissionMode::AllowAll) => {
+            parts.push((
+                KEEP_PINNED,
+                Span::new("allow-all", Style::hue(Hue::Warn).bold()),
+            ));
         }
-        Some(mode) => parts.push((3, Span::new(mode_name(mode), muted))),
-        None => {}
+        Some(PermissionMode::Auto) => {
+            parts.push((KEEP_PINNED, Span::new("auto", Style::hue(Hue::Accent))));
+        }
+        Some(PermissionMode::Ask) | None => {}
     }
     if let Some(context) = &info.context {
         let window = context.context_window.max(1);
         let pct = u64::from(context.tokens) * 100 / u64::from(window);
-        let style = if u64::from(context.tokens) >= u64::from(context.compaction_threshold) {
-            Style::hue(Hue::Warn)
+        let style = if context_warned(context.tokens, context.compaction_threshold) {
+            Style::hue(Hue::Warn).bold()
         } else {
             muted
         };
-        parts.push((1, Span::new(format!("ctx {pct}%"), style)));
+        parts.push((KEEP_CONTEXT, Span::new(format!("ctx {pct}%"), style)));
     }
-    if let Some(turn) = info.turn_usd {
-        parts.push((2, Span::new(format!("{} turn", dollars(turn)), muted)));
+    if let Some(turn) = info.turn_usd
+        && turn > 0.0
+    {
+        parts.push((
+            KEEP_TURN,
+            Span::new(format!("{} turn", dollars(turn)), muted),
+        ));
     }
-    parts.push((
-        1,
-        Span::new(format!("{} total", dollars(info.total_usd)), muted),
-    ));
+    if info.total_usd > 0.0 {
+        parts.push((
+            KEEP_TOTAL,
+            Span::new(format!("{} total", dollars(info.total_usd)), muted),
+        ));
+    }
     if info.read_only {
-        parts.push((0, Span::new("read-only", Style::hue(Hue::Warn))));
+        parts.push((
+            KEEP_PINNED,
+            Span::new("read-only", Style::hue(Hue::Warn).bold()),
+        ));
     }
-    match info.reach {
-        Reach::Attached => parts.push((0, Span::new("⇄ attached", Style::hue(Hue::Accent)))),
-        Reach::Owner => parts.push((4, Span::new("owner", muted))),
+    if info.reach == Reach::Attached {
+        parts.push((
+            KEEP_PINNED,
+            Span::new("⇄ attached", Style::hue(Hue::Accent)),
+        ));
     }
     if info.subagents > 0 {
         let n = info.subagents;
         let text = format!("{n} subagent{}", if n == 1 { "" } else { "s" });
-        parts.push((1, Span::new(text, Style::hue(Hue::Accent))));
+        parts.push((KEEP_SUBAGENTS, Span::new(text, Style::hue(Hue::Accent))));
     }
     let fits = |parts: &[(u8, Span)]| {
         let text: usize = parts.iter().map(|(_, s)| s.text.width()).sum();
@@ -300,24 +447,41 @@ pub fn bar(info: &Bar, width: usize) -> Line {
         let worst = parts
             .iter()
             .enumerate()
-            .max_by_key(|(i, (rank, _))| (*rank, *i))
+            .min_by_key(|(i, (rank, _))| (*rank, std::cmp::Reverse(*i)))
             .map(|(i, _)| i)
             .unwrap_or(0);
         parts.remove(worst);
     }
-    let mut spans = Vec::new();
+    if parts.is_empty() {
+        return Line::styled(Vec::new());
+    }
+    if parts.len() == 1 && parts[0].1.text.width() > width {
+        parts[0].1.text = truncate_width(&parts[0].1.text, width);
+    }
+    let mut spans = Vec::with_capacity(parts.len() * 2 - 1);
     for (i, (_, span)) in parts.into_iter().enumerate() {
         if i > 0 {
             spans.push(Span::new(" · ", muted));
         }
         spans.push(span);
     }
-    Line::styled(spans)
+    let mut line = Line::styled(spans);
+    if line.text.width() > width {
+        let text = truncate_width(&line.text, width);
+        if line.spans.len() == 1 {
+            line.spans[0].text = text.clone();
+            line.text = text;
+        } else {
+            line = Line::styled(vec![Span::new(text, Style::default())]);
+        }
+    }
+    line
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use unicode_width::UnicodeWidthStr;
 
     #[test]
     fn meter_sums_turn_cost_and_keeps_context() {
@@ -345,6 +509,8 @@ mod tests {
         assert_eq!(duration(245), "4m05s");
         assert_eq!(duration(7_800), "2h10m");
         assert_eq!(dollars(0.01234), "$0.0123");
+        assert_eq!(dollars(0.0000123), "$0.000012");
+        assert_eq!(dollars(0.000000001), "$1.00e-9");
         assert_eq!(dollars(3.5), "$3.50");
         assert_eq!(duration_ms(7), "7ms");
         assert_eq!(duration_ms(3_400), "3.4s");
@@ -375,13 +541,14 @@ mod tests {
         };
         assert_eq!(
             bar(&info, 200).text,
-            "claude-opus-5-5 high · ask · ctx 12% · $0.0123 turn · $0.2500 total · owner · \
-             2 subagents"
+            "claude-opus-5-5 high · ctx 12% · $0.0123 turn · $0.2500 total · 2 subagents"
         );
         assert_eq!(
             bar(&info, 60).text,
             "claude-opus-5-5 high · ctx 12% · $0.2500 total · 2 subagents"
         );
+        assert!(!bar(&info, 200).text.contains("ask"));
+        assert!(!bar(&info, 200).text.contains("owner"));
         info.mode = Some(PermissionMode::Plan);
         info.reach = Reach::Attached;
         let line = bar(&info, 60);
@@ -392,7 +559,402 @@ mod tests {
         );
         let plan = line.spans.iter().find(|s| s.text == "plan mode").unwrap();
         assert_eq!(plan.style.hue, Hue::Warn);
+        assert!(plan.style.bold);
         assert!(!bar(&info, 200).text.contains("session $"));
+    }
+
+    #[test]
+    fn the_bar_never_exceeds_its_width_or_panics() {
+        let info = Bar {
+            model: Some(ModelRef {
+                provider: "anthropic".into(),
+                model: "claude-opus-5-5".into(),
+                reasoning_effort: Some(borril_kernel::ReasoningEffort::High),
+            }),
+            mode: Some(PermissionMode::AllowAll),
+            context: Some(ContextUsage {
+                tokens: 160_000,
+                compaction_threshold: 150_000,
+                context_window: 200_000,
+            }),
+            turn_usd: Some(0.0123),
+            total_usd: 1.25,
+            reach: Reach::Attached,
+            read_only: true,
+            subagents: 2,
+        };
+        for width in [0, 1, 8, 12, 24, 40, 60, 200] {
+            let line = bar(&info, width);
+            assert!(
+                UnicodeWidthStr::width(line.text.as_str()) <= width,
+                "width {width}: {:?}",
+                line.text
+            );
+            if width == 0 {
+                assert!(line.text.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_badges_survive_narrow_widths_before_optional_parts_drop() {
+        let info = Bar {
+            model: Some(ModelRef {
+                provider: "anthropic".into(),
+                model: "claude-opus-5-5".into(),
+                reasoning_effort: Some(borril_kernel::ReasoningEffort::High),
+            }),
+            mode: Some(PermissionMode::Plan),
+            context: Some(ContextUsage {
+                tokens: 24_000,
+                compaction_threshold: 150_000,
+                context_window: 200_000,
+            }),
+            turn_usd: Some(0.0123),
+            total_usd: 0.25,
+            reach: Reach::Attached,
+            read_only: true,
+            subagents: 2,
+        };
+        let line = bar(&info, 40);
+        assert!(line.text.contains("plan mode"), "{}", line.text);
+        assert!(line.text.contains("read-only"), "{}", line.text);
+        assert!(line.text.contains("⇄ attached"), "{}", line.text);
+        assert!(!line.text.contains("claude-opus"), "{}", line.text);
+        assert!(!line.text.contains("ctx "), "{}", line.text);
+        assert!(!line.text.contains("subagent"), "{}", line.text);
+        assert!(!line.text.contains('$'), "{}", line.text);
+        assert!(UnicodeWidthStr::width(line.text.as_str()) <= 40);
+    }
+
+    #[test]
+    fn allow_all_and_auto_survive_with_costs_and_subagents_at_eighty_columns() {
+        let mut info = Bar {
+            model: Some(ModelRef {
+                provider: "anthropic".into(),
+                model: "claude-opus-5-5".into(),
+                reasoning_effort: Some(borril_kernel::ReasoningEffort::High),
+            }),
+            mode: Some(PermissionMode::AllowAll),
+            context: Some(ContextUsage {
+                tokens: 24_000,
+                compaction_threshold: 150_000,
+                context_window: 200_000,
+            }),
+            turn_usd: Some(0.0123),
+            total_usd: 0.25,
+            reach: Reach::Owner,
+            read_only: false,
+            subagents: 2,
+        };
+        let line = bar(&info, 80);
+        assert_eq!(
+            line.text,
+            "claude-opus-5-5 high · allow-all · ctx 12% · $0.2500 total · 2 subagents"
+        );
+        assert!(
+            line.spans
+                .iter()
+                .any(|s| s.text == "allow-all" && s.style.hue == Hue::Warn && s.style.bold)
+        );
+        assert!(UnicodeWidthStr::width(line.text.as_str()) <= 80);
+
+        info.mode = Some(PermissionMode::Auto);
+        let line = bar(&info, 80);
+        assert_eq!(
+            line.text,
+            "claude-opus-5-5 high · auto · ctx 12% · $0.2500 total · 2 subagents"
+        );
+        assert!(
+            line.spans
+                .iter()
+                .any(|s| s.text == "auto" && s.style.hue == Hue::Accent)
+        );
+        assert!(UnicodeWidthStr::width(line.text.as_str()) <= 80);
+
+        info.mode = Some(PermissionMode::AllowAll);
+        assert_eq!(bar(&info, 40).text, "claude-opus-5-5 high · allow-all");
+    }
+
+    #[test]
+    fn the_bar_truncates_a_long_or_wide_model_with_an_ellipsis() {
+        let info = Bar {
+            model: Some(ModelRef {
+                provider: "provider".into(),
+                model: "日本語モデル-とても長い名前".into(),
+                reasoning_effort: None,
+            }),
+            ..Bar::default()
+        };
+        let line = bar(&info, 8);
+        assert!(line.text.contains('…'), "{}", line.text);
+        assert_ne!(line.text, "日本語モデル-とても長い名前");
+        assert!(UnicodeWidthStr::width(line.text.as_str()) <= 8);
+        let one = bar(&info, 1);
+        assert_eq!(one.text, "…");
+        assert_eq!(UnicodeWidthStr::width(one.text.as_str()), 1);
+    }
+
+    #[test]
+    fn non_default_modes_are_visible_and_styled() {
+        let auto = bar(
+            &Bar {
+                mode: Some(PermissionMode::Auto),
+                ..Bar::default()
+            },
+            40,
+        );
+        assert_eq!(auto.text, "auto");
+        assert_eq!(auto.spans[0].style.hue, Hue::Accent);
+        let allow = bar(
+            &Bar {
+                mode: Some(PermissionMode::AllowAll),
+                ..Bar::default()
+            },
+            40,
+        );
+        assert_eq!(allow.text, "allow-all");
+        assert_eq!(allow.spans[0].style.hue, Hue::Warn);
+        assert!(allow.spans[0].style.bold);
+        let plan = bar(
+            &Bar {
+                mode: Some(PermissionMode::Plan),
+                ..Bar::default()
+            },
+            40,
+        );
+        assert_eq!(plan.text, "plan mode");
+        assert_eq!(plan.spans[0].style.hue, Hue::Warn);
+        assert!(plan.spans[0].style.bold);
+        let ask = bar(
+            &Bar {
+                mode: Some(PermissionMode::Ask),
+                ..Bar::default()
+            },
+            40,
+        );
+        assert!(ask.text.is_empty());
+    }
+
+    #[test]
+    fn the_bar_hides_zero_costs_and_pluralizes_subagents() {
+        let clean = bar(
+            &Bar {
+                model: Some(ModelRef {
+                    provider: "provider".into(),
+                    model: "model".into(),
+                    reasoning_effort: None,
+                }),
+                turn_usd: Some(0.0),
+                total_usd: 0.0,
+                ..Bar::default()
+            },
+            200,
+        );
+        assert_eq!(clean.text, "model");
+        let negative = bar(
+            &Bar {
+                model: Some(ModelRef {
+                    provider: "provider".into(),
+                    model: "model".into(),
+                    reasoning_effort: None,
+                }),
+                turn_usd: Some(-0.01),
+                total_usd: -1.0,
+                ..Bar::default()
+            },
+            200,
+        );
+        assert_eq!(negative.text, "model");
+        let one = bar(
+            &Bar {
+                subagents: 1,
+                ..Bar::default()
+            },
+            40,
+        );
+        assert_eq!(one.text, "1 subagent");
+        assert_eq!(one.spans[0].style.hue, Hue::Accent);
+        let two = bar(
+            &Bar {
+                subagents: 2,
+                ..Bar::default()
+            },
+            40,
+        );
+        assert_eq!(two.text, "2 subagents");
+    }
+
+    #[test]
+    fn the_bar_warns_when_context_reaches_the_threshold_neighborhood() {
+        let warn = bar(
+            &Bar {
+                context: Some(ContextUsage {
+                    tokens: 80_000,
+                    compaction_threshold: 100_000,
+                    context_window: 200_000,
+                }),
+                ..Bar::default()
+            },
+            40,
+        );
+        assert_eq!(warn.text, "ctx 40%");
+        assert_eq!(warn.spans[0].style.hue, Hue::Warn);
+        let normal = bar(
+            &Bar {
+                context: Some(ContextUsage {
+                    tokens: 79_000,
+                    compaction_threshold: 100_000,
+                    context_window: 200_000,
+                }),
+                ..Bar::default()
+            },
+            40,
+        );
+        assert_eq!(normal.text, "ctx 39%");
+        assert_eq!(normal.spans[0].style.hue, Hue::Muted);
+    }
+
+    #[test]
+    fn status_report_groups_fields_and_warns_on_high_context() {
+        let info = Status {
+            model: Some(ModelRef {
+                provider: "anthropic".into(),
+                model: "claude-opus-5-5".into(),
+                reasoning_effort: Some(borril_kernel::ReasoningEffort::High),
+            }),
+            model_switched: true,
+            context: Some(ContextUsage {
+                tokens: 100_000,
+                compaction_threshold: 120_000,
+                context_window: 200_000,
+            }),
+            idle_compaction_due_at_ms: Some(10_000 + 250_000),
+            prompt_cache_expires_at_ms: Some(10_000 + 299_500),
+            last_turn: Some(MetricsSummary {
+                tokens_in: 20_000,
+                tokens_cached: 18_000,
+                tokens_cache_write: 1_000,
+                tokens_out: 300,
+                cache_hit_rate: 0.9,
+                total_cost_usd: 0.0123,
+                ..MetricsSummary::default()
+            }),
+            session: MetricsSummary {
+                total_cost_usd: 0.25,
+                ..MetricsSummary::default()
+            },
+            mode: Some(PermissionMode::Plan),
+            plan: true,
+        };
+        let report = status_report(&info, 10_000);
+        let joined = report
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Model"), "{joined}");
+        assert!(joined.contains("anthropic/claude-opus-5-5 high (switched)"));
+        assert!(joined.contains("Mode"));
+        assert!(joined.contains("plan mode"));
+        assert!(joined.contains("Context"));
+        assert!(joined.contains("50%") && joined.contains("200.0k"));
+        assert!(joined.contains("83%") && joined.contains("120.0k"));
+        assert!(joined.contains("compaction threshold"));
+        assert!(joined.contains("idle compact 4m10s"));
+        assert!(joined.contains("cache 5m00s"));
+        assert!(joined.contains("in 20.0k out 300"));
+        assert!(joined.contains("cache r 18.0k w 1.0k hit 90%"));
+        assert!(joined.contains("turn $0.0123"));
+        assert!(joined.contains("$0.2500 total"));
+        let context = report
+            .iter()
+            .find(|line| line.text.starts_with("Context"))
+            .unwrap();
+        assert!(context.spans.iter().any(|span| span.style.hue == Hue::Warn));
+        for line in &report {
+            assert!(
+                UnicodeWidthStr::width(line.text.as_str()) <= 80,
+                "{}",
+                line.text
+            );
+        }
+    }
+
+    #[test]
+    fn status_report_cleans_model_names_and_controls() {
+        let info = Status {
+            model: Some(ModelRef {
+                provider: "prov\u{1b}[2Jider".into(),
+                model: "mod\u{7}el".into(),
+                reasoning_effort: None,
+            }),
+            model_switched: true,
+            ..Status::default()
+        };
+        let report = status_report(&info, 0);
+        let line = report
+            .iter()
+            .find(|line| line.text.starts_with("Model"))
+            .unwrap();
+        assert_eq!(line.text, "Model     provider/model (switched)");
+        assert!(
+            !line
+                .text
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{202a}'..='\u{202e}'))
+        );
+    }
+
+    #[test]
+    fn status_report_names_every_permission_mode() {
+        for (mode, label) in [
+            (PermissionMode::Ask, "ask"),
+            (PermissionMode::Auto, "auto"),
+            (PermissionMode::AllowAll, "allow-all"),
+            (PermissionMode::Plan, "plan mode"),
+        ] {
+            let status = Status {
+                mode: Some(mode),
+                plan: mode == PermissionMode::Plan,
+                ..Status::default()
+            };
+            let report = status_report(&status, 0);
+            let joined = report
+                .iter()
+                .map(|line| line.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined.contains(label), "{mode:?}: {joined}");
+        }
+    }
+
+    #[test]
+    fn status_report_shows_only_near_timers_and_marks_due_ones() {
+        let far = Status {
+            idle_compaction_due_at_ms: Some(10_000 + 16 * 60 * 1_000),
+            prompt_cache_expires_at_ms: Some(10_000 + 20 * 60 * 1_000),
+            ..Status::default()
+        };
+        let joined = status_report(&far, 10_000)
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains("idle compact"), "{joined}");
+        assert!(!joined.contains("cache"), "{joined}");
+        let due = Status {
+            idle_compaction_due_at_ms: Some(5),
+            prompt_cache_expires_at_ms: Some(5),
+            ..Status::default()
+        };
+        let joined = status_report(&due, 10_000)
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("idle compact due"), "{joined}");
+        assert!(joined.contains("cache cold"), "{joined}");
     }
 
     #[test]
@@ -420,6 +982,7 @@ mod tests {
                 total_cost_usd: 0.25,
                 ..MetricsSummary::default()
             },
+            mode: Some(PermissionMode::Ask),
             plan: false,
         };
         assert_eq!(

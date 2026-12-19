@@ -10,6 +10,7 @@ use borril_kernel::InstanceId;
 use borril_runtime::{BorrilStore, InstanceInspection, InstanceListQuery, SqliteStore};
 use serde_json::{Value, json};
 use std::path::Path;
+use unicode_width::UnicodeWidthStr;
 
 const PAGE: usize = 500;
 
@@ -69,7 +70,7 @@ pub fn state(row: &InstanceInspection) -> String {
     } else if row.suspended_interaction.is_some() {
         "waiting".into()
     } else {
-        row.lifecycle.clone()
+        clean_line(&row.lifecycle)
     }
 }
 
@@ -104,10 +105,10 @@ pub fn table(rows: &[InstanceInspection], now_ms: u64) -> Vec<String> {
         cells.push(vec![
             clean_line(&row.template_id),
             clean_line(&user_of(row)),
-            state(row),
-            ago(row.last_active_at_ms, now_ms),
+            clean_line(&state(row)),
+            clean_line(&ago(row.last_active_at_ms, now_ms)),
             row.frame_entry_count.to_string(),
-            dollars(row.usage_summary.total_cost_usd),
+            clean_line(&dollars(row.usage_summary.total_cost_usd)),
             row.suspended_interaction
                 .as_ref()
                 .map_or_else(|| "-".into(), |p| clean_line(&p.kind)),
@@ -117,7 +118,7 @@ pub fn table(rows: &[InstanceInspection], now_ms: u64) -> Vec<String> {
         .map(|c| {
             cells
                 .iter()
-                .map(|r| r[c].chars().count())
+                .map(|r| UnicodeWidthStr::width(r[c].as_str()))
                 .max()
                 .unwrap_or(0)
         })
@@ -127,7 +128,10 @@ pub fn table(rows: &[InstanceInspection], now_ms: u64) -> Vec<String> {
         .map(|r| {
             r.iter()
                 .zip(&widths)
-                .map(|(cell, w)| format!("{cell:<w$}"))
+                .map(|(cell, &w)| {
+                    let pad = w.saturating_sub(UnicodeWidthStr::width(cell.as_str()));
+                    format!("{cell}{}", " ".repeat(pad))
+                })
                 .collect::<Vec<_>>()
                 .join("  ")
                 .trim_end()
@@ -164,11 +168,21 @@ pub fn compacted(row: &InstanceInspection) -> bool {
 /// Renders one agent's state, usage and pending approval.
 pub fn details(row: &InstanceInspection, now_ms: u64) -> Vec<String> {
     let usage = &row.usage_summary;
+    let status = clean_line(&state(row));
+    let lifecycle = clean_line(&row.lifecycle);
+    let status_line = if status == lifecycle {
+        format!("status    {status}")
+    } else {
+        format!("status    {status} ({lifecycle})")
+    };
     let mut lines = vec![
         format!("agent     {}", clean_line(&row.template_id)),
         format!("user      {}", clean_line(&user_of(row))),
-        format!("status    {} ({})", state(row), clean_line(&row.lifecycle)),
-        format!("active    {}", ago(row.last_active_at_ms, now_ms)),
+        status_line,
+        format!(
+            "active    {}",
+            clean_line(&ago(row.last_active_at_ms, now_ms))
+        ),
         format!(
             "log       {} entries{}",
             row.frame_entry_count,
@@ -182,9 +196,12 @@ pub fn details(row: &InstanceInspection, now_ms: u64) -> Vec<String> {
             "usage     in {} out {} · {}",
             tokens(usage.tokens_in),
             tokens(usage.tokens_out),
-            dollars(usage.total_cost_usd)
+            clean_line(&dollars(usage.total_cost_usd))
         ),
     ];
+    if let Some(mode) = row.permission_mode {
+        lines.push(format!("mode      {}", crate::status::mode_name(mode)));
+    }
     lines.push(match &row.model_override {
         Some(model) => format!(
             "model     {} (switched from the agent's)",
@@ -308,5 +325,86 @@ mod tests {
         let json = row_json(&row("coach:ada", 5));
         assert_eq!(json["user"], "ada");
         assert_eq!(json["waiting_for"], Value::Null);
+    }
+
+    #[test]
+    fn the_table_aligns_by_display_width() {
+        let now = 10_000_000_000;
+        let mut cjk = row("coach:ada", now - 60_000);
+        cjk.template_id = "代理".into();
+        let mut emoji = row("coach:bo", now - 120_000);
+        emoji.template_id = "🙂bot".into();
+        let lines = table(&[cjk, emoji], now);
+        let column = |line: &str, needle: &str| {
+            let at = line.find(needle).unwrap();
+            UnicodeWidthStr::width(&line[..at])
+        };
+        assert!(lines[1].starts_with("代理   ada"), "{}", lines[1]);
+        assert!(lines[2].starts_with("🙂bot  bo"), "{}", lines[2]);
+        assert_eq!(column(&lines[0], "USER"), column(&lines[1], "ada"));
+        let at = lines[2].rfind("bo").unwrap();
+        assert_eq!(
+            column(&lines[0], "USER"),
+            UnicodeWidthStr::width(&lines[2][..at])
+        );
+    }
+
+    #[test]
+    fn a_cleaned_lifecycle_has_no_escape_sequences() {
+        let now = 10_000_000_000;
+        let mut cleaned = row("coach:ada", now);
+        cleaned.lifecycle = "hib\u{1b}[2Jernated".into();
+        assert_eq!(state(&cleaned), "hibernated");
+        let lines = table(std::slice::from_ref(&cleaned), now);
+        assert!(lines[1].contains("hibernated"), "{}", lines[1]);
+        assert!(!lines[1].contains('\u{1b}'));
+        assert!(
+            !details(&cleaned, now)
+                .iter()
+                .any(|line| line.contains('\u{1b}'))
+        );
+    }
+
+    #[test]
+    fn details_do_not_repeat_a_matching_lifecycle() {
+        let now = 10_000_000_000;
+        let lines = details(&row("coach:ada", now), now);
+        assert!(lines.contains(&"status    hibernated".to_string()));
+        assert!(
+            !lines
+                .iter()
+                .any(|line| line.contains("hibernated (hibernated)"))
+        );
+        let mut waiting = row("coach:ada", now);
+        waiting.lifecycle = "suspended".into();
+        waiting.suspended_interaction = Some(
+            serde_json::from_value(json!({
+                "interaction_id": "i1",
+                "kind": "approval",
+                "prompt": "run?",
+                "payload": {},
+                "on_steer": "Cancel",
+            }))
+            .unwrap(),
+        );
+        let lines = details(&waiting, now);
+        assert!(lines.contains(&"status    waiting (suspended)".to_string()));
+    }
+
+    #[test]
+    fn details_show_the_permission_mode_and_running_work() {
+        let now = 10_000_000_000;
+        let plain = details(&row("coach:ada", now), now);
+        assert!(!plain.iter().any(|line| line.starts_with("mode ")));
+        assert!(!plain.iter().any(|line| line.starts_with("subagents ")));
+        let mut busy = row("coach:ada", now);
+        busy.permission_mode = Some(borril_kernel::PermissionMode::Plan);
+        busy.active_subagents = 2;
+        busy.mailbox_queued = 1;
+        busy.mailbox_claimed = 3;
+        let lines = details(&busy, now);
+        assert!(lines.contains(&"mode      plan".to_string()));
+        assert!(!lines.iter().any(|line| line.starts_with("subagents ")));
+        assert!(lines.contains(&"queued    1 waiting, 3 running".to_string()));
     }
 }

@@ -53,6 +53,10 @@ pub struct EntryMetadata {
     /// whose result this is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
+    /// Who sent a user message, as shown to a reader: the connection label, `the host`,
+    /// `a client`, `a schedule`, `a proactive check` or the sending agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
 }
 
 /// A notice Borril adds to a turn as it nears or reaches a limit.

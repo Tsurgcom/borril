@@ -205,9 +205,17 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
     );
 
     let mut observer = Client::connect(&sock, "observer").await;
+    let observed_export = observer
+        .call("instance.export", alice.clone())
+        .await
+        .unwrap();
+    assert_eq!(observed_export["instance_id"], "boss:alice");
+    assert_eq!(
+        observed_export["export"]["vault"].as_array().unwrap().len(),
+        1
+    );
     for (method, params) in [
         ("instance.delete", alice.clone()),
-        ("instance.export", alice.clone()),
         ("instance.delete_key", json!({ "key": "alice" })),
         ("agent.delete", json!({ "agent": "notes" })),
     ] {
@@ -226,6 +234,16 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
     assert_eq!(deleted["subagents"].as_array().unwrap().len(), 1);
     assert_eq!(host.recall("boss:alice", "marmalade").await, 0);
     assert_eq!(host.recall("notes:bob", "marmalade").await, 1);
+    let mut client = Client::connect(&sock, "client").await;
+    let by_client = client
+        .call(
+            "instance.delete",
+            json!({ "template_id": "boss", "key": "bob" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_client["instance_id"], "boss:bob");
+    assert_eq!(by_client["existed"], false);
     let gone = host.call("instance.export", alice.clone()).await.unwrap();
     assert!(gone["export"].is_null());
     let listed = host.call("subagent.list", alice.clone()).await.unwrap();

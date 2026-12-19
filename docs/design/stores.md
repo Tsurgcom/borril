@@ -50,7 +50,7 @@
 
 ## Management reads the database without its lock
 
-**Decision.** `borril agents list`, `show` and `history` open the SQLite file read-only: no file lock, no migrations, no runtime and no background work, and they refuse a database whose schema version differs from the build's, naming `borrild upgrade` for an older one. They work while a host serves the same database. Changes to a live agent, such as deleting or cancelling, are left to the host that serves it.
+**Decision.** `borril agents list`, `show` and `history` open the SQLite file read-only: no file lock, no migrations, no runtime and no background work, and they refuse a database whose schema version differs from the build's, naming `borrild upgrade` for an older one. They work while a host serves the same database. Cancelling a turn is left to the host that serves the agent, and deleting one user's agent goes through that host when it answers, while deleting an agent for every user is refused under a live host.
 
 **Why.** A host holds the database's exclusive lock and runs recovery, schedules and compaction against it, so a management command that opened it like a host would either fail or race the host's leases. A read-only connection can see a WAL database a writer holds without being able to change it, and refusing a different schema version avoids reading tables this build does not understand or upgrading them under a running host.
 

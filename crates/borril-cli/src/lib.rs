@@ -9,6 +9,7 @@
 pub mod agent_file;
 pub mod agents;
 pub mod cli;
+pub mod completions;
 pub mod connect;
 pub mod credentials;
 pub mod dialog;
@@ -18,6 +19,7 @@ pub mod highlight;
 pub mod history;
 pub mod host;
 pub mod identity;
+pub mod input_history;
 pub mod jsonl;
 pub mod link;
 pub mod markdown;

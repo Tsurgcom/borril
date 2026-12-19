@@ -11,9 +11,9 @@ use borril_kernel::{
     RuleScope, TurnOutcome,
 };
 use borril_runtime::{
-    AgentEvent, BorrilRuntime, CheckpointError, CommandInfo, CommandOutcome, ConfirmationRequired,
-    DialogAnswer, InstanceInspection, RestorePlan, RestoreRequest, RuntimeError, Session,
-    SessionInput, TurnInput,
+    AgentEvent, BorrilRuntime, CheckpointError, CommandInfo, CommandKind, CommandOutcome,
+    ConfirmationRequired, DialogAnswer, InstanceInspection, RestorePlan, RestoreRequest,
+    RuntimeError, Session, SessionInput, TurnInput,
 };
 use borrild::methods::{Method, Notification, method_spec_by_id};
 use borrild::wire::{CONFIRMATION_REQUIRED, RpcError, WireFrame, read_frame, write_frame};
@@ -126,6 +126,15 @@ enum Inner {
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| format!("unexpected reply: {e}"))
+}
+
+fn bare_model_args(args: &Value) -> bool {
+    let empty = |key: &str| {
+        args.get(key).is_none_or(|value| {
+            value.is_null() || value.as_str().is_some_and(|text| text.trim().is_empty())
+        })
+    };
+    empty("model") && empty("effort") && args.get("confirm").is_none_or(Value::is_null)
 }
 
 impl Link {
@@ -450,6 +459,147 @@ impl Link {
         }
     }
 
+    /// The session's model and the models its agent allows.
+    ///
+    /// This reads the runtime directly, so a host command that overrides `/model` runs only
+    /// when a person types `/model`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the model status cannot be read.
+    pub async fn model_status(&self) -> Result<borril_runtime::ModelStatus, String> {
+        match &self.inner {
+            Inner::Local(rt, _) => rt.model_status(&self.id).await.map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        method_name(Method::InstanceModel),
+                        json!({ "template_id": self.id.template_id, "key": self.id.key }),
+                    )
+                    .await?;
+                decode(reply)
+            }
+        }
+    }
+
+    /// Everything stored for the conversation, or `null` when nothing is stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the session cannot be read.
+    pub async fn export_session(&self) -> Result<Value, String> {
+        match &self.inner {
+            Inner::Local(_, session) => session
+                .export()
+                .await
+                .map(|export| serde_json::to_value(export).unwrap_or(Value::Null))
+                .map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        method_name(Method::InstanceExport),
+                        json!({ "template_id": self.id.template_id, "key": self.id.key }),
+                    )
+                    .await?;
+                Ok(reply.get("export").cloned().unwrap_or(Value::Null))
+            }
+        }
+    }
+
+    /// The turns whose files can be restored, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the session cannot list checkpoints.
+    pub async fn checkpoints(&self) -> Result<Value, String> {
+        match &self.inner {
+            Inner::Local(_, session) => session
+                .checkpoints()
+                .await
+                .map(|list| serde_json::to_value(list).unwrap_or_else(|_| json!([])))
+                .map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        method_name(Method::InstanceCheckpoints),
+                        json!({ "instance_id": self.id.canonical() }),
+                    )
+                    .await?;
+                Ok(reply
+                    .get("checkpoints")
+                    .cloned()
+                    .unwrap_or_else(|| json!([])))
+            }
+        }
+    }
+
+    /// Deletes everything stored for this conversation and its subagents.
+    ///
+    /// This does not run a host command named `/delete`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the session cannot be deleted.
+    pub async fn delete_session(&self) -> Result<Value, String> {
+        match &self.inner {
+            Inner::Local(_, session) => session
+                .delete()
+                .await
+                .map(|deletion| serde_json::to_value(deletion).unwrap_or(Value::Null))
+                .map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        method_name(Method::InstanceDelete),
+                        json!({ "template_id": self.id.template_id, "key": self.id.key }),
+                    )
+                    .await?;
+                Ok(reply)
+            }
+        }
+    }
+
+    pub(crate) async fn read_command(&self, name: &str) -> Result<CommandOutcome, String> {
+        match name {
+            "model" => {
+                let result =
+                    serde_json::to_value(self.model_status().await?).map_err(|e| e.to_string())?;
+                Ok(CommandOutcome {
+                    name: "model".into(),
+                    kind: CommandKind::Session,
+                    result,
+                    switch_to: None,
+                    is_error: false,
+                })
+            }
+            "export" => Ok(CommandOutcome {
+                name: "export".into(),
+                kind: CommandKind::Session,
+                result: self.export_session().await?,
+                switch_to: None,
+                is_error: false,
+            }),
+            "checkpoints" => Ok(CommandOutcome {
+                name: "checkpoints".into(),
+                kind: CommandKind::Handler,
+                result: self.checkpoints().await?,
+                switch_to: None,
+                is_error: false,
+            }),
+            other => Err(format!("unknown read command /{other}")),
+        }
+    }
+
+    pub(crate) async fn clear_command(&self) -> Result<CommandOutcome, String> {
+        Ok(CommandOutcome {
+            name: "delete".into(),
+            kind: CommandKind::Session,
+            result: self.delete_session().await?,
+            switch_to: None,
+            is_error: false,
+        })
+    }
+
     /// Runs the command `name` with `args`.
     ///
     /// # Errors
@@ -464,16 +614,49 @@ impl Link {
                 }
                 Err(e) => Err(e.to_string()),
             },
-            Inner::Remote(remote) => match remote
-                .request(
-                    method_name(Method::CommandInvoke),
-                    json!({ "instance_id": self.id.canonical(), "name": name, "args": args }),
-                )
-                .await
-            {
-                Ok(outcome) => decode(outcome).map(Submitted::Command),
-                Err(e) => confirmation(&e).map(Submitted::Confirm).ok_or(e.message),
-            },
+            Inner::Remote(remote) => {
+                if name == "model" && bare_model_args(&args) {
+                    let result = serde_json::to_value(self.model_status().await?)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(Submitted::Command(CommandOutcome {
+                        name: "model".into(),
+                        kind: CommandKind::Session,
+                        result,
+                        switch_to: None,
+                        is_error: false,
+                    }));
+                }
+                if name == "export" {
+                    let result = self.export_session().await?;
+                    return Ok(Submitted::Command(CommandOutcome {
+                        name: "export".into(),
+                        kind: CommandKind::Session,
+                        result,
+                        switch_to: None,
+                        is_error: false,
+                    }));
+                }
+                if name == "checkpoints" {
+                    let result = self.checkpoints().await?;
+                    return Ok(Submitted::Command(CommandOutcome {
+                        name: "checkpoints".into(),
+                        kind: CommandKind::Handler,
+                        result,
+                        switch_to: None,
+                        is_error: false,
+                    }));
+                }
+                match remote
+                    .request(
+                        method_name(Method::CommandInvoke),
+                        json!({ "instance_id": self.id.canonical(), "name": name, "args": args }),
+                    )
+                    .await
+                {
+                    Ok(outcome) => decode(outcome).map(Submitted::Command),
+                    Err(e) => confirmation(&e).map(Submitted::Confirm).ok_or(e.message),
+                }
+            }
         }
     }
 

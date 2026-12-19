@@ -126,6 +126,7 @@ git log --oneline v1.0..HEAD | borril run writer.json
 | `--usage` | Print the turn's tokens and cost to stderr. |
 | `--no-reasoning` | Hide the model's reasoning. |
 | `--no-tools` | Hide tool calls. |
+| `--theme THEME` | Terminal colour theme preset. Interactive sessions use `$BORRIL_THEME`, then `[ui] theme`, then `ansi` when this is omitted; one-turn runs validate only an explicit `--theme`. |
 
 `--model` changes the model the agent is registered with for this run. `--no-reasoning` and `--no-tools` only affect text output.
 
@@ -143,7 +144,7 @@ These options belong to `borril run` and to `borril chat` and `borril agent` whe
 
 ### Approvals
 
-A tool with `permission="ask"` [suspends](/docs/concepts/permissions) the turn until a person decides. `run` prints the request on stderr and exits with status 3:
+A tool with `permission="ask"` [suspends](/docs/concepts/permissions) the turn until a person decides. `run` prints the request, the call and its arguments on stderr and exits with status 3:
 
 ```sh
 borril run support.py -m "Refund A-1001, it arrived damaged"
@@ -151,8 +152,15 @@ borril run support.py -m "Refund A-1001, it arrived damaged"
 
 ```text
 ⏸ Approve tool 'refund_order'?
+  ⏺ refund_order A-1001
+    {
+      "order_id": "A-1001",
+      "reason": "damaged"
+    }
 borril: turn suspended awaiting tool_approval (interaction approve_call_52df…); resume it with --approve or --reject REASON
 ```
+
+For an edit, the call is followed by up to 40 lines of its diff; for other calls, up to 12 lines of pretty-printed arguments are shown. Longer output ends with a `… N more lines` note, and `--json` keeps every argument in the report's `payload`. The terminal's `e` shortcut to explain a call is interactive-only.
 
 The turn stays suspended in the database. Nothing runs until you answer, even across restarts. Resume it with `--approve`:
 
@@ -265,7 +273,7 @@ A turn that waits for a person (exit status 3) reports what it waits for. `kind`
 }
 ```
 
-A failed turn (exit status 1) has `"status": "failed"`, a `code` naming the failure, such as `ModelFatal` (see [failure codes](/docs/concepts/turns#outcomes)), a `detail` message and `usage`. An interrupted turn has `"status": "interrupted"`.
+A failed turn (exit status 1) has `"status": "failed"`, a `code` naming the failure, such as `ModelFatal` (see [failure codes](/docs/concepts/turns#outcomes)), a `detail` message and `usage`. A verifier gate failure has `"code": "GateFailed"`, its diagnostics in `detail`, and the rejected draft in `last_draft`; text output prints both the diagnostics and the last draft. An interrupted turn has `"status": "interrupted"`.
 
 ### --jsonl
 
@@ -276,7 +284,7 @@ A failed turn (exit status 1) has `"status": "failed"`, a `code` naming the fail
 3. A `result` line with every field of the `--json` report and `"type":"result"`.
 
 ```text
-{"agent":"support","borril_version":"0.3.0","model":"anthropic/claude-sonnet-5-5","protocol_version":"0.16","type":"start","user":"ada"}
+{"agent":"support","borril_version":"1.0.0","model":"anthropic/claude-sonnet-5-5","protocol_version":"0.16","type":"start","user":"ada"}
 {"event":{"port_id":"chat","turn_id":"turn_545b…","type":"turn_started"},"type":"event"}
 {"event":{"source":{"kind":"host"},"steer":false,"text":"Where is order A-1001?","turn_id":"turn_545b…","type":"user_message"},"type":"event"}
 {"event":{"call_id":"call_e83a…","delta":"{\"order_id\": \"A-1001\"}","index":0,"stream_gen":1,"tool_name":"lookup_order","turn_id":"turn_545b…","type":"tool_call_args_delta"},"type":"event"}
@@ -291,7 +299,7 @@ A failed turn (exit status 1) has `"status": "failed"`, a `code` naming the fail
 {"cost_usd":0.00018,"instance_id":"support:ada","output":"Order A-1001 shipped with DHL.","status":"completed","template_id":"support","text":"Order A-1001 shipped with DHL.","turn_id":"turn_545b…","type":"result","usage":{…},"user":"ada"}
 ```
 
-A turn that waits for approval ends on a `result` line whose `status` is `suspended`, and `borril` exits with status 3. A run that fails before its turn prints `{"type":"error","message":"..."}` instead, with the usual exit status. The event types are listed in [Events](/docs/concepts/events) and their wire form in the [protocol reference](/docs/reference/protocol#notifications).
+A turn that waits for approval ends on a `result` line whose `status` is `suspended`, and `borril` exits with status 3. A run that fails before its turn prints only `{"type":"error","message":"..."}` instead, with the usual exit status, and no `start` or `result` line. The event types are listed in [Events](/docs/concepts/events) and their wire form in the [protocol reference](/docs/reference/protocol#notifications).
 
 ## Exit status
 
@@ -314,8 +322,8 @@ borril repl [OPTIONS] FILE
 `repl` opens your agent, shows the last exchanges and continues the conversation in the [interactive terminal](/docs/cli/terminal). The header names the file, the agent, the user and where the user came from, and the database:
 
 ```text
-support.py · agent support · user ada (login name) · support.borril.db
-/help lists commands · @ attaches a file · Ctrl-G opens $EDITOR · Ctrl-D exits
+● support.py · agent support · user ada (login name) · support.borril.db
+/ for commands · @ for files · /help for keys · Ctrl+G edits in $VISUAL or $EDITOR
 ┄ earlier messages not shown ┄
 › Refund A-1001, it arrived damaged
 ⏺ refund_order A-1001
@@ -344,7 +352,8 @@ When stdin or stdout is not a terminal, a Python agent runs in the Python SDK's 
 | `--python PATH` | Python interpreter. Default: `$BORRIL_PYTHON`, the active virtual environment, or `python3`. |
 | `--no-reasoning` | Hide the model's reasoning. |
 | `--no-tools` | Hide tool calls. |
+| `--theme THEME` | Terminal colour theme preset. Interactive sessions use `$BORRIL_THEME`, then `[ui] theme`, then `ansi` when this is omitted; one-turn runs validate only an explicit `--theme`. |
 
-Without `--write`, `repl` opens another user's agent read-only: it shows the history and status and refuses input.
+Without `--write`, `repl` opens another user's agent read-only: it opens without provider credentials, offers only the read commands, and refuses input, `/connect` and project-hook trust prompts.
 
 `Agent.repl()` in Python opens the same terminal from your own script. See the [Python reference](/docs/reference/python/agent).

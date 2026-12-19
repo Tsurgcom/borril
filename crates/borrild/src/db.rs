@@ -236,6 +236,60 @@ impl StoreLocation {
         }
     }
 
+    /// Opens the store for reading only, without locking, migrating or writing it.
+    ///
+    /// A PostgreSQL store is checked for this build's schema version without creating or
+    /// upgrading anything. A missing SQLite file opens as an empty temporary store and
+    /// creates no file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot be read, has another schema version, or this
+    /// build has no backend for the location.
+    pub async fn open_read_only(&self) -> Result<OpenStore, Box<dyn std::error::Error>> {
+        match self {
+            Self::Memory => Ok(OpenStore {
+                store: Arc::new(SqliteStore::open_in_memory()?),
+                _lock: None,
+                _owner: None,
+            }),
+            Self::Sqlite(path) => {
+                let store = if path.is_file() {
+                    Arc::new(SqliteStore::open_file_read_only(path)?) as Arc<dyn BorrilStore>
+                } else {
+                    Arc::new(SqliteStore::open_in_memory()?) as Arc<dyn BorrilStore>
+                };
+                Ok(OpenStore {
+                    store,
+                    _lock: None,
+                    _owner: None,
+                })
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres { url, schema } => {
+                let store = borril_runtime::PostgresStore::connect_read_only(
+                    url,
+                    borril_runtime::PostgresOptions {
+                        upgrade: UpgradePolicy::Explicit,
+                        ..Self::postgres_options(schema)
+                    },
+                )
+                .await
+                .map_err(|e| format!("{self}: {e}"))?;
+                Ok(OpenStore {
+                    store: Arc::new(store),
+                    _lock: None,
+                    _owner: None,
+                })
+            }
+            #[cfg(not(feature = "postgres"))]
+            Self::Postgres { .. } => Err(format!(
+                "{self}: this borrild was built without PostgreSQL support (cargo feature `postgres`)"
+            )
+            .into()),
+        }
+    }
+
     /// Opens the store and claims it for this daemon alone.
     ///
     /// # Errors

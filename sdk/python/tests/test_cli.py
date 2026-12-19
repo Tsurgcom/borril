@@ -268,6 +268,42 @@ class TestDoctor(unittest.TestCase):
         self.assertEqual(limits["max_turn_spend_usd"]["source"], "config file")
         self.assertEqual(profile["permissions"], ["bash(git *)=allow"])
 
+    def test_invalid_ui_config_fails_the_config_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for raw, needle in [
+                ('[ui]\ntheme = "nope"\n', "ui.theme"),
+                ("[ui]\ntheme = 1\n", "ui.theme must be a string"),
+                ('[ui]\nthem = "nord"\n', "ui.them"),
+            ]:
+                with self.subTest(raw=raw):
+                    config = Path(tmp) / "borril.toml"
+                    config.write_text(raw)
+                    db = str(Path(tmp) / "agent.db")
+                    result = _borril(
+                        "doctor",
+                        "--json",
+                        "--db",
+                        db,
+                        env=_env(
+                            BORRIL_CONFIG=str(config),
+                            XDG_DATA_HOME=_KEYS.name,
+                        ),
+                    )
+                    self.assertEqual(
+                        result.returncode, 1, result.stdout + result.stderr
+                    )
+                    report = json.loads(result.stdout)
+                    self.assertIs(report["ok"], False)
+                    checks = [
+                        c
+                        for c in report["checks"]
+                        if c["name"] == "config" and c["status"] == "fail"
+                    ]
+                    self.assertTrue(
+                        any(needle in c["detail"] for c in checks),
+                        report["checks"],
+                    )
+
     def test_unwritable_db_directory_fails(self) -> None:
         result = _borril("doctor", "--db", "/nonexistent/dir/agent.db", env=_env())
         self.assertEqual(result.returncode, 1)
@@ -372,6 +408,24 @@ class TestRun(unittest.TestCase):
         )
         self.assertEqual(missing.returncode, 1)
         self.assertIn("no agent", missing.stderr)
+
+    def test_one_turn_checks_only_an_explicit_theme_flag(self) -> None:
+        mock = self._mock([_anthropic_text("Paris."), _anthropic_text("Paris.")])
+        config = self.dir / "bad-ui.toml"
+        config.write_text('[ui]\ntheme = "nope"\n')
+        ok = self._run(
+            mock,
+            "-m",
+            "hi",
+            "--json",
+            BORRIL_THEME="nope",
+            BORRIL_CONFIG=str(config),
+        )
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(json.loads(ok.stdout)["text"], "Paris.")
+        bad = self._run(mock, "-m", "hi", "--theme", "nope")
+        self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+        self.assertIn("--theme", bad.stderr)
 
     def test_completed_turn_streams_and_exits_zero(self) -> None:
         mock = self._mock([_anthropic_text("Paris.")])

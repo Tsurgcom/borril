@@ -28,7 +28,12 @@ pub(crate) fn printable(text: &str) -> impl Iterator<Item = char> + '_ {
 fn is_bidi(c: char) -> bool {
     matches!(
         c,
-        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
+        '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
     )
 }
 
@@ -39,10 +44,40 @@ pub fn clean_line(text: &str) -> String {
 
 /// Shortens `text` to at most `max` characters, marking the cut with `…`.
 pub fn truncate(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
     if text.chars().count() <= max {
         return text.to_string();
     }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
+    let mut out: String = text.chars().take(max - 1).collect();
+    out.push('…');
+    out
+}
+
+/// Shortens `text` to fit in at most `cols` terminal columns, marking the cut with `…`.
+///
+/// Wide characters such as CJK ideographs and emoji count as the columns they occupy, so
+/// the result never wraps on its own.
+pub fn truncate_width(text: &str, cols: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if cols == 0 {
+        return String::new();
+    }
+    if text.width() <= cols {
+        return text.to_string();
+    }
+    let limit = cols - 1;
+    let mut out = String::new();
+    let mut width = 0;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if width + w > limit {
+            break;
+        }
+        out.push(c);
+        width += w;
+    }
     out.push('…');
     out
 }
@@ -103,6 +138,10 @@ mod tests {
         assert_eq!(clean("a\rb\u{8}c\u{0}d"), "abcd");
         assert_eq!(clean("a\u{9b}2Jb"), "ab");
         assert_eq!(clean("left\u{202e}thgir"), "leftthgir");
+        assert_eq!(
+            clean("ace\u{061c}mark \u{200b}zw \u{2060}wj \u{feff}bom"),
+            "acemark zw wj bom"
+        );
         assert_eq!(clean("one\ntwo\tthree"), "one\ntwo    three");
         assert_eq!(clean("\u{1b}(Bok"), "ok");
     }
@@ -111,5 +150,18 @@ mod tests {
     fn truncates_by_characters() {
         assert_eq!(truncate("héllo", 10), "héllo");
         assert_eq!(truncate("héllo world", 5), "héll…");
+        assert_eq!(truncate("héllo", 0), "");
+    }
+
+    #[test]
+    fn truncates_by_display_width_for_wide_characters() {
+        assert_eq!(truncate_width("hello", 10), "hello");
+        assert_eq!(truncate_width("hello", 5), "hello");
+        assert_eq!(truncate_width("hello world", 6), "hello…");
+        assert_eq!(truncate_width("日本語テスト", 7), "日本語…");
+        assert_eq!(truncate_width("日本語", 5), "日本…");
+        assert_eq!(truncate_width("a日本", 4), "a日…");
+        assert_eq!(truncate_width("anything", 0), "");
+        assert_eq!(truncate_width("日本語", 1), "…");
     }
 }

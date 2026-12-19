@@ -3,7 +3,7 @@ title: Configuration
 description: Where the borril command reads its settings and keeps its data, and the environment variables that change both.
 ---
 
-The `borril` command needs no configuration. With a provider's API key in the environment, `borril chat` and `borril agent` run. This page covers what you can change: the config file, the environment variables the CLI reads, and the folders where it keeps conversations.
+The `borril` command needs no configuration. Store a provider's API key with `borril connect`, and `borril chat` and `borril agent` run; the CLI reads provider keys only from its credential store, never from the environment. This page covers what you can change: the config file, the environment variables the CLI reads, and the folders where it keeps conversations.
 
 ## The config file
 
@@ -11,12 +11,16 @@ The config file is TOML (or JSON, when its name ends in `.json`). Every key is o
 
 | Command | Config file |
 | --- | --- |
-| `borril agent` | The file `BORRIL_CONFIG` names, else `~/.config/borril/borril.toml` when it exists. |
-| `borril chat`, `run`, `repl`, `doctor` | The file `BORRIL_CONFIG` names, if any. |
+| `borril agent` | `BORRIL_CONFIG`, else `~/.config/borril/borril.toml` when it exists, for its runtime settings, `[agent]` and interactive `[ui]`. |
+| `borril chat`, `repl` | `BORRIL_CONFIG` if set, for the runtime; interactive sessions also read `[ui]` from `BORRIL_CONFIG`, else `~/.config/borril/borril.toml` when it exists. |
+| `borril run` | `BORRIL_CONFIG` if set, for the runtime. |
+| `borril attach` | `BORRIL_CONFIG`, else `~/.config/borril/borril.toml` when it exists, for `[ui]`; the process it attaches to owns the runtime settings. |
+| `borril doctor` | `--config`, else `BORRIL_CONFIG`, else `~/.config/borril/borril.toml` when it exists. |
+| `borril connect` | `BORRIL_CONFIG`, else `~/.config/borril/borril.toml` when it exists, for `[credentials]`, `[ui]` and model providers. |
 
-`~/.config/borril` stands for `$XDG_CONFIG_HOME/borril` when `XDG_CONFIG_HOME` is set.
+`~/.config/borril` stands for `$XDG_CONFIG_HOME/borril` when `XDG_CONFIG_HOME` is set. An explicit `BORRIL_CONFIG` must name a readable file; without it, the default path is read only when it exists.
 
-The file is the same one `borrild` reads, so one file can serve the daemon and your terminal. A file for the coding agent usually sets its `[agent]` table, your permission rules and perhaps MCP servers:
+The file is the same one `borrild` reads, so with `BORRIL_CONFIG` set one file can serve the daemon and your terminal. A file for the coding agent usually sets its `[agent]` table, your permission rules and perhaps MCP servers:
 
 ```toml title="~/.config/borril/borril.toml"
 [agent]
@@ -43,9 +47,10 @@ tools = { search_issues = "read", create_issue = "ask" }
 | `[mcp.NAME]` | MCP servers. `borril agent` enables every server listed here, and stops when one that is `required` (the default) can't start, for example because a `${VAR}` it uses is unset. |
 | `models_files`, `[catalog]` | Extra models and providers, such as a local server. |
 | `[credentials]` | `store = "keychain"` or `"file"`: where provider keys are stored. See [borril connect](/docs/cli/connect). |
+| `[ui]` | Terminal appearance. `theme = "ansi"`, `"borril"`, `"daylight"`, `"nord"`, `"dracula"`, `"gruvbox"`, `"solarized-dark"`, `"solarized-light"` or `"mono"`. `--theme` wins over `BORRIL_THEME`, which wins over this key; `/theme` changes only the current session. Interactive sessions, `borril doctor` and `borril connect` validate this table; non-interactive one-turn runs validate only an explicit `--theme`. |
 | `profile`, `[daemon]` | The profile and the daemon's own settings. |
 
-An unknown key, a wrong type or a bad value stops the command with a message that names the key and the file. A typo never removes a limit or a rule without a word. [Configuration reference](/docs/reference/configuration) documents every key.
+An unknown key, a wrong type or a bad value in any table stops every command that reads that table with a message that names the key and the file. A typo never removes a limit or a rule without a word. Interactive sessions, `borril doctor` and `borril connect` check `[ui]`; non-interactive one-turn runs check only an explicit `--theme`, so an invalid `BORRIL_THEME` or `[ui] theme` does not fail them. [Configuration reference](/docs/reference/configuration) documents every key.
 
 A project's `.borril/borril.toml` is a different, much smaller file. It may set only hooks and deny or ask rules. See [Extensions](/docs/cli/extensions#project-rules).
 
@@ -60,11 +65,12 @@ These are the variables the `borril` command reads. [Environment variables](/doc
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, ... | none | Ignored. The CLI reads provider keys only from its credential store and removes these variables from its own environment at start. In a terminal it offers once to import a key that is set. Store keys with [borril connect](/docs/cli/connect), then unset the variable. Base URL variables such as `ANTHROPIC_BASE_URL` are still read. |
 | `BORRIL_CREDENTIAL_STORE` | all | `keychain` or `file`: forces where `borril connect` stores keys and where the CLI reads them. Wins over `[credentials] store`. |
 | `BORRIL_MODEL` | `chat`, `agent`, `run`, `repl` | The model when no flag or setting names one, as `provider/model`. |
-| `BORRIL_CONFIG` | all | The config file. |
+| `BORRIL_CONFIG` | `agent`, `chat`, `run`, `repl`, `attach`, `connect`, `doctor` | The config file. |
 | `BORRIL_PROFILE` | all | `development` or `production`. Wins over `profile` in the config file. |
 | `BORRIL_HOME` | all | The folder for conversations and other data, in place of the defaults below. |
+| `BORRIL_THEME` | terminal | Colour theme for interactive sessions when `--theme` does not set one; wins over `[ui] theme`. One of `ansi`, `borril`, `daylight`, `nord`, `dracula`, `gruvbox`, `solarized-dark`, `solarized-light` or `mono`. Non-interactive one-turn runs validate only an explicit `--theme`. |
 | `XDG_DATA_HOME` | all | Used for data when `BORRIL_HOME` is unset. |
-| `XDG_CONFIG_HOME` | `agent`, `doctor` | Where your config folder is: `$XDG_CONFIG_HOME/borril`, else `~/.config/borril`. |
+| `XDG_CONFIG_HOME` | `agent`, `chat`, `repl`, `attach`, `connect`, `doctor` | Where your config folder is: `$XDG_CONFIG_HOME/borril`, else `~/.config/borril`. |
 | `XDG_RUNTIME_DIR` | `chat`, `agent`, `repl`, `attach` | Where attach sockets live: `$XDG_RUNTIME_DIR/borril`, else `/tmp/borril-UID`. |
 | `USER`, `LOGNAME` | all | Your login name, the default `--user`. |
 | `BORRIL_PYTHON` | `run`, `repl`, `doctor` | The Python interpreter for agents in `.py` files. Default: the active virtual environment, then `python3`. |
@@ -84,6 +90,9 @@ Conversations are SQLite databases. The CLI picks a data folder in this order:
   <Folder name="~/.local/share/borril" defaultOpen>
     <File name="chat.db" />
     <File name="trusted-hooks.json" />
+    <Folder name="history">
+      <File name="USER-HASH.jsonl" />
+    </Folder>
     <Folder name="projects" defaultOpen>
       <Folder name="support-desk-3f9a1c0b2e7d" defaultOpen>
         <File name="agent.borril.db" />
@@ -99,6 +108,7 @@ Conversations are SQLite databases. The CLI picks a data folder in this order:
 | `projects/NAME-HASH/agent.borril.db` | Every user's conversation with [`borril agent`](/docs/cli/coding-agent) in one project. `HASH` comes from the project's full path. |
 | `projects/NAME-HASH/checkpoints` | The coding agent's file checkpoints for that project. |
 | `trusted-hooks.json` | Your answers about [project hooks](/docs/cli/extensions#project-hooks-and-trust). |
+| `history/USER-HASH.jsonl` | Input history for one agent, user and database, so arrow keys recall earlier lines between sessions. Files are private to you, `/connect` lines with keys are never written, and `/clear` or `borril agents delete` removes the history of that conversation. |
 
 Borril creates these folders private to your user. Each SQLite database has a `.lock` file and WAL files beside it.
 

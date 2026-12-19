@@ -3,7 +3,7 @@ title: Configuration file
 description: Every key of the Borril config file, with its type, range and built-in default in each profile.
 ---
 
-This page lists every key of the config file. The file sets the profile (`development` or `production`), the [model catalog](/docs/reference/model-catalog), each profile's limits and permission rules, MCP servers, the daemon's settings and the coding agent's settings. `borrild`, `borril` and `borril doctor` read it from the path in `BORRIL_CONFIG`, or from `borrild --config FILE`. For how the production profile uses these settings, see [Production](/docs/guides/production).
+This page lists every key of the config file. The file sets the profile (`development` or `production`), the [model catalog](/docs/reference/model-catalog), each profile's limits and permission rules, MCP servers, the daemon's settings and the coding agent's settings. `borrild` reads it from `borrild --config FILE`, else `BORRIL_CONFIG`; `borril agent`, `borril doctor`, `borril connect` and the `[ui]` table of interactive CLI sessions read `BORRIL_CONFIG`, else `~/.config/borril/borril.toml` when it exists; other `borril` runtimes read only `BORRIL_CONFIG`. See the [CLI configuration table](/docs/cli/configuration#the-config-file). For how the production profile uses these settings, see [Production](/docs/guides/production).
 
 The file is TOML. A file whose name ends in `.json` is read as JSON with the same keys. Every key is optional. An unknown key, a wrong type or an out-of-range value stops startup with a message that names the key, so a typo never silently removes a cap.
 
@@ -51,6 +51,7 @@ Relative paths in the file (`models_file`, `models_files`, and the `[daemon]` ke
 | `mcp` | table | — | MCP servers for both profiles. |
 | `daemon` | table | — | Settings of `borrild`. |
 | `agent` | table | — | Settings of the `borril agent` coding agent. |
+| `ui` | table | — | Terminal appearance settings read by the `borril` CLI (`theme`). Other keys inside `[ui]` are rejected by the CLI; interactive sessions, `borril doctor` and `borril connect` validate it, while non-interactive one-turn runs validate only an explicit `--theme`. |
 
 A profile table accepts only `limits`, `permissions` and `mcp`.
 

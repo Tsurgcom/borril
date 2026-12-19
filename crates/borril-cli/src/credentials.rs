@@ -295,14 +295,11 @@ pub fn file_path(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     Some(std::path::absolute(&file).unwrap_or(file))
 }
 
-fn configured_store(var: &impl Fn(&str) -> Option<String>) -> Result<Option<StoreKind>, String> {
-    let Some(file) = paths::user_config_file(var) else {
+fn configured_store(path: Option<&Path>) -> Result<Option<StoreKind>, String> {
+    let Some(file) = path else {
         return Ok(None);
     };
-    if !file.is_file() {
-        return Ok(None);
-    }
-    let config = borril_runtime::ConfigFile::load(&file).map_err(|e| e.to_string())?;
+    let config = borril_runtime::ConfigFile::load(file).map_err(|e| e.to_string())?;
     for key in config.credentials.keys() {
         if key != "store" {
             return Err(format!(
@@ -329,13 +326,27 @@ impl Credentials {
     ///
     /// Returns why no data directory could be found, or a bad store setting.
     pub fn from_env(var: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let config = paths::user_config_file(&var);
+        Self::from_env_with_config(var, config.as_deref())
+    }
+
+    /// Opens the store the environment points at, reading `[credentials]` from `config`
+    /// instead of the environment's config file.
+    ///
+    /// # Errors
+    ///
+    /// Returns why no data directory could be found, or a bad store setting.
+    pub fn from_env_with_config(
+        var: impl Fn(&str) -> Option<String>,
+        config: Option<&Path>,
+    ) -> Result<Self, String> {
         let path = file_path(&var)
             .ok_or("cannot find Borril's data directory: set HOME, XDG_DATA_HOME or BORRIL_HOME")?;
         let forced = match var(STORE_ENV).filter(|v| !v.trim().is_empty()) {
             Some(raw) => Some(StoreKind::parse(&raw).map_err(|e| format!("{STORE_ENV}: {e}"))?),
             None => None,
         };
-        let configured = configured_store(&var)?;
+        let configured = configured_store(config)?;
         Ok(Self::with_keychain(
             path,
             forced,
@@ -858,6 +869,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(creds.load().unwrap().given.key("anthropic"), None);
+    }
+
+    fn vars(pairs: &[(&str, String)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), value.clone()))
+            .collect();
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    #[test]
+    fn configured_store_requires_an_explicit_config_file() {
+        let dir = Dir::new("config");
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let file = dir.0.join("borril.toml");
+        std::fs::write(&file, "[credentials]\nstore = \"file\"\n").unwrap();
+        assert_eq!(
+            configured_store(Some(&file)).unwrap(),
+            Some(StoreKind::File)
+        );
+        let missing = dir.0.join("missing.toml");
+        assert!(configured_store(Some(&missing)).is_err());
+        assert!(configured_store(Some(&dir.0)).is_err());
+        assert_eq!(configured_store(None).unwrap(), None);
+        let explicit = dir.0.join("explicit.toml");
+        std::fs::write(&explicit, "[credentials]\nstore = \"file\"\n").unwrap();
+        let env_config = dir.0.join("env.toml");
+        std::fs::write(&env_config, "[credentials]\nstore = \"nope\"\n").unwrap();
+        let with_env = vars(&[
+            ("BORRIL_CONFIG", env_config.to_string_lossy().into_owned()),
+            ("HOME", dir.0.to_string_lossy().into_owned()),
+        ]);
+        assert!(Credentials::from_env(&with_env).is_err());
+        let creds = Credentials::from_env_with_config(&with_env, Some(&explicit)).unwrap();
+        assert_eq!(creds.choose(None).unwrap().0, StoreKind::File);
+        let absent_default = vars(&[("HOME", dir.0.to_string_lossy().into_owned())]);
+        let creds = Credentials::from_env_with_config(&absent_default, None).unwrap();
+        assert_eq!(
+            creds.path(),
+            dir.0
+                .join(".local")
+                .join("share")
+                .join("borril")
+                .join(FILE_NAME)
+        );
     }
 
     #[test]

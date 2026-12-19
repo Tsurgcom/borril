@@ -16,7 +16,7 @@ use borril_cli::link::{Backend, Opened, check_attached, open_or_attach, terminal
 use borril_cli::sanitize::{clean, clean_line, truncate};
 use borril_cli::status::{dollars, tokens};
 use borril_cli::terminal::{self, RawTerminal};
-use borril_cli::theme::Theme;
+use borril_cli::theme::{self, Theme};
 use borril_cli::ui::{self, HostLink, Ready, UiOptions};
 use borril_kernel::{DenialSource, DialogAnswer, ResumeDecision, TurnOutcome};
 use borril_runtime::{AgentDef, AgentEvent, BorrilRuntime};
@@ -38,7 +38,7 @@ const EXIT_SUSPENDED: u8 = 3;
 const EXIT_INTERRUPTED: u8 = 130;
 
 fn usage_error(message: &str) -> ExitCode {
-    eprintln!("borril: {message}");
+    eprintln!("borril: {}", clean_line(message));
     ExitCode::from(EXIT_USAGE)
 }
 
@@ -62,6 +62,7 @@ fn output_of(turn: &TurnArgs) -> Output {
 struct Display {
     reasoning: bool,
     tools: bool,
+    theme: Option<String>,
 }
 
 impl From<&DisplayArgs> for Display {
@@ -69,7 +70,70 @@ impl From<&DisplayArgs> for Display {
         Self {
             reasoning: !args.no_reasoning,
             tools: !args.no_tools,
+            theme: args.theme.clone(),
         }
+    }
+}
+
+fn resolve_cli_theme(flag: Option<&str>) -> Result<Theme, String> {
+    resolve_cli_theme_with(flag, env_var)
+}
+
+fn resolve_cli_theme_with(
+    flag: Option<&str>,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<Theme, String> {
+    let config = match user_config_file(|name| var(name)) {
+        Some(path) => {
+            let file = borril_runtime::ConfigFile::load(&path).map_err(|e| e.to_string())?;
+            theme::config_ui(&file)?.theme
+        }
+        None => None,
+    };
+    let env = var(theme::THEME_ENV);
+    theme::resolve_theme(flag, env.as_deref(), config.as_deref())
+}
+
+fn preflight_theme(command: &Command) -> Result<(), ExitCode> {
+    match command {
+        Command::Agent(args) => {
+            let output = output_of(&args.turn);
+            let result = if is_one_turn(&args.message, &args.turn, output) {
+                theme::validate_flag(args.display.theme.as_deref())
+            } else {
+                resolve_cli_theme(args.display.theme.as_deref()).map(|_| ())
+            };
+            result.map_err(|e| turn_error(output, &e))
+        }
+        Command::Chat(args) => {
+            let output = output_of(&args.turn);
+            let result = if is_one_turn(&args.message, &args.turn, output) {
+                theme::validate_flag(args.display.theme.as_deref())
+            } else {
+                resolve_cli_theme(args.display.theme.as_deref()).map(|_| ())
+            };
+            result.map_err(|e| turn_error(output, &e))
+        }
+        Command::Run(args) => {
+            let output = output_of(&args.turn);
+            theme::validate_flag(args.display.theme.as_deref()).map_err(|e| turn_error(output, &e))
+        }
+        Command::Repl(args) => {
+            let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let result = if terminal {
+                resolve_cli_theme(args.display.theme.as_deref()).map(|_| ())
+            } else {
+                theme::validate_flag(args.display.theme.as_deref())
+            };
+            result.map_err(|e| usage_error(&e))
+        }
+        Command::Attach(args) => resolve_cli_theme(args.display.theme.as_deref())
+            .map(|_| ())
+            .map_err(|e| usage_error(&e)),
+        Command::Connect(_) => {
+            borril_cli::connect::check_ui_config(env_var).map_err(|e| usage_error(&e))
+        }
+        Command::Doctor(_) | Command::Agents(_) | Command::Completions { .. } => Ok(()),
     }
 }
 
@@ -257,9 +321,9 @@ fn is_agent_file(raw: &str) -> bool {
     raw.ends_with(".json") || agent_path(raw).extension().is_some_and(|e| e == "py")
 }
 
-fn file_default_db(file: &Path) -> Result<PathBuf, String> {
+fn file_default_db(file: &Path, create: bool) -> Result<PathBuf, String> {
     let db = identity::default_db(file, env_var("BORRIL_HOME"));
-    if let Some(dir) = db.parent() {
+    if create && let Some(dir) = db.parent() {
         private_dir(dir)?;
     }
     Ok(db)
@@ -278,7 +342,7 @@ fn creation_hint(fresh: Option<PathBuf>, file: &str) {
     }
 }
 
-fn chat_target(args: &ChatArgs) -> Result<Target, String> {
+fn chat_target(args: &ChatArgs, writable: bool) -> Result<Target, String> {
     let model = args
         .model
         .clone()
@@ -297,7 +361,7 @@ fn chat_target(args: &ChatArgs) -> Result<Target, String> {
         Some(db) => PathBuf::from(db),
         None => env_chat_db()?,
     };
-    if let Some(dir) = db.parent() {
+    if writable && let Some(dir) = db.parent() {
         private_dir(dir)?;
     }
     Ok(Target::Personal {
@@ -328,7 +392,7 @@ fn target(
     };
     let default = match &named {
         Some(_) => None,
-        None => Some(file_default_db(&file)?),
+        None => Some(file_default_db(&file, who.writable)?),
     };
     let fresh = default.clone().filter(|d| !d.exists());
     if raw.ends_with(".json") {
@@ -375,6 +439,7 @@ impl LocalMode {
 async fn open_local(
     db: Option<String>,
     mode: LocalMode,
+    read_only: bool,
 ) -> Result<Launched, Box<dyn std::error::Error>> {
     let mut opts = DaemonOptions {
         db: Some(db.unwrap_or_else(|| ":memory:".to_string())),
@@ -384,7 +449,11 @@ async fn open_local(
         opts.builtin_plugins.sandbox_enabled = false;
         opts.config_path = config_path;
     }
-    borril_cli::connect::launch_with_store(opts).await
+    if read_only {
+        borril_cli::connect::launch_read_only(opts).await
+    } else {
+        borril_cli::connect::launch_with_store(opts).await
+    }
 }
 
 enum Started {
@@ -423,25 +492,27 @@ async fn own_or_attach(
     coding: Option<&Coding>,
 ) -> Result<Result<Launched, (Started, HostLink)>, String> {
     let local_mode = LocalMode::for_coding(coding);
+    let read_only = !who.writable;
     if !attach {
-        return open_local(Some(db.to_string()), local_mode)
+        return open_local(Some(db.to_string()), local_mode, read_only)
             .await
             .map(Ok)
             .map_err(|e| e.to_string());
     }
     let label = terminal_label(&who.user);
-    match open_or_attach(db, !who.writable, &label, || {
-        open_local(Some(db.to_string()), local_mode.clone())
+    match open_or_attach(db, read_only, &label, || {
+        open_local(Some(db.to_string()), local_mode.clone(), read_only)
     })
     .await?
     {
         Opened::Owner(launched) => Ok(Ok(launched)),
         Opened::Attached(remote) => {
-            check_attached(&remote, template_id, db).await?;
+            let shown = borril_cli::input_history::display_db(db);
+            check_attached(&remote, template_id, &shown).await?;
             let mut link = HostLink::ready(Ready {
                 backend: Backend::Remote(remote.clone()),
                 template_id: template_id.to_string(),
-                db: db.to_string(),
+                db: shown,
                 who: who.clone(),
             });
             link.closed = remote.gone();
@@ -451,12 +522,15 @@ async fn own_or_attach(
 }
 
 fn owner(launched: Launched, template_id: String, who: Who) -> (Started, HostLink) {
-    let attach =
-        borrild::serve_attach_in_process(launched.runtime.clone(), launched.config.clone());
+    let attach = if who.writable {
+        borrild::serve_attach_in_process(launched.runtime.clone(), launched.config.clone())
+    } else {
+        None
+    };
     let link = HostLink::ready(Ready {
         backend: Backend::Local(launched.runtime.clone()),
         template_id,
-        db: launched.db.to_string(),
+        db: borril_cli::input_history::display_db(&launched.db.to_string()),
         who,
     });
     (Started::Local(Box::new(launched), attach), link)
@@ -470,6 +544,17 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
             Ok((Started::Python(host), link))
         }
         Target::Json { path, model, db } => {
+            let model_name = model.clone().or_else(|| {
+                std::fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .and_then(|value| {
+                        value
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    })
+            });
             let mut agent = agent_file::load(&path)?;
             if let Some(model) = model {
                 agent = agent.model(model);
@@ -479,6 +564,14 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
                 Ok(launched) => launched,
                 Err(attached) => return Ok(attached),
             };
+            if !who.writable
+                && let Some(model) = &model_name
+                && let Err(e) =
+                    ensure_provider(&launched.runtime, &launched.env_providers, model, false).await
+            {
+                Started::Local(Box::new(launched), None).stop().await;
+                return Err(e);
+            }
             if let Err(e) = launched.runtime.register_agent(agent).await {
                 Started::Local(Box::new(launched), None).stop().await;
                 return Err(e.to_string());
@@ -515,7 +608,14 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
                 Ok(launched) => launched,
                 Err(attached) => return Ok(attached),
             };
-            if let Some(e) = missing_credentials(&launched, &model) {
+            if let Err(e) = ensure_provider(
+                &launched.runtime,
+                &launched.env_providers,
+                &model,
+                who.writable,
+            )
+            .await
+            {
                 Started::Local(Box::new(launched), None).stop().await;
                 return Err(e);
             }
@@ -542,16 +642,88 @@ fn abstract_bus_warning(address: &str) -> Option<String> {
         })
 }
 
-fn missing_credentials(launched: &Launched, model: &str) -> Option<String> {
-    let provider = model.split_once('/').map_or("", |(p, _)| p);
-    (!launched.env_providers.iter().any(|p| p == provider)).then(|| {
-        format!(
-            "no credentials for the {provider:?} provider of {model}: run `borril connect \
-             {provider}` to store its API key, or choose another model with --model or \
-             BORRIL_MODEL. borril reads provider keys only from its credential store, never \
-             from the environment; `borril connect --list` shows what is stored"
-        )
-    })
+fn provider_of(model: &str) -> &str {
+    model.split_once('/').map_or("", |(provider, _)| provider)
+}
+
+fn missing_credentials_message(provider: &str, model: &str) -> String {
+    format!(
+        "no credentials for the {provider:?} provider of {model}: run `borril connect \
+         {provider}` to store its API key, or choose another model with --model or \
+         BORRIL_MODEL. borril reads provider keys only from its credential store, never \
+         from the environment; `borril connect --list` shows what is stored"
+    )
+}
+
+struct PlaceholderProvider {
+    id: String,
+}
+
+impl borril_providers::ModelProvider for PlaceholderProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn capabilities(&self, _model: &str) -> borril_providers::ProviderCapabilities {
+        borril_providers::ScriptedProvider::default_capabilities()
+    }
+
+    fn open_session<'life0, 'async_trait>(
+        &'life0 self,
+        _cfg: borril_providers::SessionConfig,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        Box<dyn borril_providers::ProviderSession>,
+                        borril_providers::ProviderError,
+                    >,
+                > + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let id = self.id.clone();
+        Box::pin(async move {
+            Err(borril_providers::ProviderError::InvalidRequest {
+                detail: format!(
+                    "provider '{id}' is a read-only placeholder, so this view cannot run turns"
+                ),
+            })
+        })
+    }
+}
+
+async fn ensure_provider(
+    runtime: &BorrilRuntime,
+    env_providers: &[String],
+    model: &str,
+    writable: bool,
+) -> Result<(), String> {
+    let provider = provider_of(model);
+    if env_providers.iter().any(|p| p == provider) {
+        return Ok(());
+    }
+    if writable {
+        return Err(missing_credentials_message(provider, model));
+    }
+    if !provider.is_empty()
+        && !runtime
+            .list_providers()
+            .await
+            .iter()
+            .any(|p| p.id == provider)
+    {
+        runtime
+            .register_provider(Arc::new(PlaceholderProvider {
+                id: provider.to_string(),
+            }))
+            .await;
+    }
+    Ok(())
 }
 
 async fn register_coding(
@@ -560,9 +732,13 @@ async fn register_coding(
     who: &Who,
     notices: HookNotices,
 ) -> Result<(), String> {
-    if let Some(e) = missing_credentials(launched, &coding.model) {
-        return Err(e);
-    }
+    ensure_provider(
+        &launched.runtime,
+        &launched.env_providers,
+        &coding.model,
+        who.writable,
+    )
+    .await?;
     let file = launched.prepared.config_file.as_ref();
     let profile = launched.prepared.profile;
     let checkpoints = match &launched.db {
@@ -627,7 +803,7 @@ async fn register_coding(
         notices(format!("⚠ {warning}"));
     }
     rt.register_agent(agent).await.map_err(|e| e.to_string())?;
-    if coding.plan {
+    if coding.plan && who.writable {
         let id = borril_kernel::InstanceId::new(borril_agent::AGENT_ID, &who.user);
         rt.set_permission_mode(&id, Some(borril_runtime::PermissionMode::Plan))
             .await
@@ -683,7 +859,7 @@ fn coding_config(
     Ok(config)
 }
 
-fn coding_target(args: &CodingArgs) -> Result<Target, String> {
+fn coding_target(args: &CodingArgs, writable: bool) -> Result<Target, String> {
     let config_path = user_config_file(env_var);
     let config = coding_config(args, config_path.as_deref())?;
     let model = config
@@ -704,7 +880,7 @@ fn coding_target(args: &CodingArgs) -> Result<Target, String> {
             Some(db) => PathBuf::from(db),
             None => borrild::attach::project_db_path(&root, env_var)?,
         };
-        if let Some(dir) = db.parent() {
+        if writable && let Some(dir) = db.parent() {
             private_dir(dir)?;
         }
         db.to_string_lossy().into_owned()
@@ -752,29 +928,41 @@ async fn cmd_agent(args: CodingArgs) -> ExitCode {
 
 async fn agent_command(args: CodingArgs) -> Result<ExitCode, ExitCode> {
     let output = output_of(&args.turn);
+    let interactive = !is_one_turn(&args.message, &args.turn, output);
+    let selected_theme = if interactive {
+        match resolve_cli_theme(args.display.theme.as_deref()) {
+            Ok(theme) => theme,
+            Err(e) => return Err(turn_error(output, &e)),
+        }
+    } else {
+        if let Err(e) = theme::validate_flag(args.display.theme.as_deref()) {
+            return Err(turn_error(output, &e));
+        }
+        Theme::default()
+    };
     let who = who_of(&args.who).map_err(|e| turn_error(output, &e))?;
-    let target = coding_target(&args).map_err(|e| turn_error(output, &e))?;
+    let owner_only = owner_only_flags(&args);
+    if let Err(e) = check_read_only_owner_only(&who, &owner_only) {
+        return Err(turn_error(output, &e));
+    }
+    let target = coding_target(&args, who.writable).map_err(|e| turn_error(output, &e))?;
     let Target::Coding(coding) = &target else {
         return Err(usage_error("not the coding agent"));
     };
     let warnings = extension_warnings(coding);
-    if is_one_turn(&args.message, &args.turn, output) {
+    if !interactive {
         for line in &warnings {
             eprintln!("borril: {}", clean_line(line));
         }
         return Ok(run_one_turn(target, who, args.message, &args.turn, &args.display).await);
     }
-    let mut owner_only = Vec::new();
-    if args.plan || args.mode.is_some() {
-        owner_only.push(if args.plan { "--plan" } else { "--mode" });
+    let mut notices = vec![format!(
+        "project {}",
+        clean_line(&coding.root.display().to_string())
+    )];
+    if who.writable {
+        notices.push(sandbox_notice(&coding.config).await);
     }
-    if args.no_sandbox {
-        owner_only.push("--no-sandbox");
-    }
-    let mut notices = vec![
-        format!("project {}", clean_line(&coding.root.display().to_string())),
-        sandbox_notice(&coding.config).await,
-    ];
     let trust = trust_prompt(coding);
     let shown = if trust.is_some() {
         &coding.extensions.warnings
@@ -792,7 +980,15 @@ async fn agent_command(args: CodingArgs) -> Result<ExitCode, ExitCode> {
         trust,
     };
     Ok(exit_code(
-        interactive_until_exit(target, who, &args.display, "agent".into(), banner).await,
+        interactive_until_exit(
+            target,
+            who,
+            &args.display,
+            selected_theme,
+            "agent".into(),
+            banner,
+        )
+        .await,
     ))
 }
 
@@ -804,13 +1000,33 @@ async fn cmd_chat(args: ChatArgs) -> ExitCode {
 
 async fn chat_command(args: ChatArgs) -> Result<ExitCode, ExitCode> {
     let output = output_of(&args.turn);
+    let interactive = !is_one_turn(&args.message, &args.turn, output);
+    let selected_theme = if interactive {
+        match resolve_cli_theme(args.display.theme.as_deref()) {
+            Ok(theme) => theme,
+            Err(e) => return Err(turn_error(output, &e)),
+        }
+    } else {
+        if let Err(e) = theme::validate_flag(args.display.theme.as_deref()) {
+            return Err(turn_error(output, &e));
+        }
+        Theme::default()
+    };
     let who = who_of(&args.who).map_err(|e| turn_error(output, &e))?;
-    let target = chat_target(&args).map_err(|e| turn_error(output, &e))?;
-    if is_one_turn(&args.message, &args.turn, output) {
+    let target = chat_target(&args, who.writable).map_err(|e| turn_error(output, &e))?;
+    if !interactive {
         return Ok(run_one_turn(target, who, args.message, &args.turn, &args.display).await);
     }
     Ok(exit_code(
-        interactive_until_exit(target, who, &args.display, "chat".into(), Banner::default()).await,
+        interactive_until_exit(
+            target,
+            who,
+            &args.display,
+            selected_theme,
+            "chat".into(),
+            Banner::default(),
+        )
+        .await,
     ))
 }
 
@@ -942,7 +1158,7 @@ async fn first_run(target: Target) -> Result<Target, String> {
     let switched = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
         let creds = borril_cli::credentials::Credentials::from_env(env_var)?;
         let loaded = creds.load()?;
-        let catalog = borril_cli::connect::cli_catalog(env_var);
+        let catalog = borril_cli::connect::cli_catalog(env_var)?;
         let Some(info) = catalog.provider(&provider) else {
             return Ok(None);
         };
@@ -980,14 +1196,45 @@ async fn first_run(target: Target) -> Result<Target, String> {
     })
 }
 
+fn owner_only_flags(args: &CodingArgs) -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    if args.plan || args.mode.is_some() {
+        flags.push(if args.plan { "--plan" } else { "--mode" });
+    }
+    if args.no_sandbox {
+        flags.push("--no-sandbox");
+    }
+    flags
+}
+
+fn check_read_only_owner_only(who: &Who, owner_only: &[&str]) -> Result<(), String> {
+    if who.writable || owner_only.is_empty() {
+        return Ok(());
+    }
+    let them = if owner_only.len() == 1 { "it" } else { "them" };
+    Err(format!(
+        "{} can't change {}'s agent: this view is read-only. Run borril agent without {them}, \
+         or pass --write to change {}'s agent",
+        owner_only.join(" and "),
+        clean_line(&who.user),
+        clean_line(&who.user)
+    ))
+}
+
 async fn interactive_until_exit(
     target: Target,
     who: Who,
     display: &DisplayArgs,
+    selected_theme: Theme,
     label: String,
     banner: Banner,
 ) -> Result<i32, String> {
-    let target = first_run(target).await?;
+    check_read_only_owner_only(&who, &banner.owner_only)?;
+    let target = if who.writable {
+        first_run(target).await?
+    } else {
+        target
+    };
     loop {
         let (started, link) = start(target.clone(), who.clone(), true).await?;
         if matches!(started, Started::Attached) && !banner.owner_only.is_empty() {
@@ -1004,7 +1251,14 @@ async fn interactive_until_exit(
                 }
             ));
         }
-        let code = interactive(link, display.into(), label.clone(), banner.clone()).await;
+        let code = interactive(
+            link,
+            display.into(),
+            Some(selected_theme.clone()),
+            label.clone(),
+            banner.clone(),
+        )
+        .await;
         started.stop().await;
         if code != Ok(ui::OWNER_GONE) {
             return code;
@@ -1022,49 +1276,63 @@ fn label(file: &str) -> String {
 async fn interactive(
     link: HostLink,
     display: Display,
+    selected_theme: Option<Theme>,
     label: String,
     banner: Banner,
 ) -> Result<i32, String> {
     let stdout = std::io::stdout();
     if !std::io::stdin().is_terminal() || !stdout.is_terminal() {
         return Err(
-            "repl needs a terminal; use `borril run -m MESSAGE` to send one message".into(),
+            "repl needs a terminal; use `borril run FILE -m MESSAGE` (or `borril chat -m \
+             MESSAGE` for the personal agent) to send one message"
+                .into(),
         );
     }
-    let size = crossterm::terminal::size()
-        .map(|(c, r)| (c as usize, r as usize))
-        .unwrap_or((80, 24));
+    let size = terminal::terminal_size_or((80, 24));
     let output = terminal::output();
+    let selected = match selected_theme {
+        Some(theme) => theme,
+        None => resolve_cli_theme(display.theme.as_deref())?,
+    };
     let opts = UiOptions {
         reasoning: display.reasoning,
         tools: display.tools,
         output,
-        theme: Theme::default(),
+        theme: selected,
         label,
         notices: banner.notices,
         mode_name: banner.mode_name,
         trust: banner.trust,
     };
-    let guard = RawTerminal::enter().map_err(|e| format!("cannot use the terminal: {e}"))?;
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut interrupt = signal(SignalKind::interrupt()).ok();
+    let mut quit = signal(SignalKind::quit()).ok();
+    let mut terminate = signal(SignalKind::terminate()).ok();
+    let mut hangup = signal(SignalKind::hangup()).ok();
+    let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;
+    let title = guard.title_state();
     let signalled = async {
-        use tokio::signal::unix::{SignalKind, signal};
-        let (Ok(mut term), Ok(mut hup)) = (
-            signal(SignalKind::terminate()),
-            signal(SignalKind::hangup()),
-        ) else {
-            return std::future::pending().await;
-        };
         tokio::select! {
-            _ = term.recv() => {}
-            _ = hup.recv() => {}
+            _ = wait_signal(&mut interrupt) => 130,
+            _ = wait_signal(&mut quit) => 131,
+            _ = wait_signal(&mut terminate) => 143,
+            _ = wait_signal(&mut hangup) => 129,
         }
     };
     let result = tokio::select! {
-        result = ui::run(link, stdout, size, opts) => result,
-        () = signalled => Ok(143),
+        result = ui::run(link, stdout, size, opts, title) => result,
+        code = signalled => Ok(code),
     };
     drop(guard);
     result.map_err(|e| format!("terminal error: {e}"))
+}
+
+async fn wait_signal(signal: &mut Option<tokio::signal::unix::Signal>) {
+    if let Some(signal) = signal {
+        let _ = signal.recv().await;
+    } else {
+        std::future::pending::<()>().await;
+    }
 }
 
 fn exit_code(code: Result<i32, String>) -> ExitCode {
@@ -1075,6 +1343,18 @@ fn exit_code(code: Result<i32, String>) -> ExitCode {
 }
 
 async fn cmd_repl(args: ReplArgs) -> ExitCode {
+    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let selected_theme = if terminal {
+        match resolve_cli_theme(args.display.theme.as_deref()) {
+            Ok(theme) => theme,
+            Err(e) => return usage_error(&e),
+        }
+    } else {
+        if let Err(e) = theme::validate_flag(args.display.theme.as_deref()) {
+            return usage_error(&e);
+        }
+        Theme::default()
+    };
     let who = match who_of(&args.who) {
         Ok(w) => w,
         Err(e) => return usage_error(&e),
@@ -1083,7 +1363,6 @@ async fn cmd_repl(args: ReplArgs) -> ExitCode {
         Ok(t) => t,
         Err(e) => return usage_error(&e),
     };
-    let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     if !terminal && let Target::Python(t) = &target {
         if !who.writable {
             return usage_error(&who.refusal());
@@ -1109,6 +1388,7 @@ async fn cmd_repl(args: ReplArgs) -> ExitCode {
         target,
         who,
         &args.display,
+        selected_theme,
         label(&args.file),
         Banner::default(),
     )
@@ -1118,6 +1398,10 @@ async fn cmd_repl(args: ReplArgs) -> ExitCode {
 }
 
 async fn cmd_attach(args: AttachArgs) -> ExitCode {
+    let selected_theme = match resolve_cli_theme(args.display.theme.as_deref()) {
+        Ok(theme) => theme,
+        Err(e) => return usage_error(&e),
+    };
     let _ = borrild::sys::install_parent_death_signal(None);
     let (link, shutdown) = match attach(args.wire_in, args.wire_out) {
         Ok(v) => v,
@@ -1126,6 +1410,7 @@ async fn cmd_attach(args: AttachArgs) -> ExitCode {
     let code = interactive(
         link,
         (&args.display).into(),
+        Some(selected_theme),
         clean_line(&args.label),
         Banner::default(),
     )
@@ -1204,14 +1489,44 @@ fn suspended_report(report: &mut Value, interaction: &borril_kernel::PendingInte
                 clean_line(&interaction.interaction_id)
             );
         }
-        _ => eprintln!(
-            "borril: turn suspended awaiting {} (interaction {}); resume it with \
-             --approve or --reject REASON",
-            clean_line(&interaction.kind),
-            clean_line(&interaction.interaction_id)
-        ),
+        _ => {
+            for line in borril_cli::ui::approval_lines(interaction)
+                .into_iter()
+                .skip(1)
+            {
+                eprintln!(
+                    "{}",
+                    line.text
+                        .replace(" · e shows them", " · --json shows the payload")
+                );
+            }
+            eprintln!(
+                "borril: turn suspended awaiting {} (interaction {}); resume it with \
+                 --approve or --reject REASON",
+                clean_line(&interaction.kind),
+                clean_line(&interaction.interaction_id)
+            );
+        }
     }
     EXIT_SUSPENDED
+}
+
+fn finish_interrupted_output(
+    out: &mut impl Write,
+    err: &mut impl Write,
+    show: bool,
+    message_open: bool,
+    reasoning_open: bool,
+) {
+    if show && message_open {
+        let _ = writeln!(out);
+        let _ = out.flush();
+    }
+    if reasoning_open {
+        let _ = writeln!(err);
+    }
+    let _ = writeln!(err, "borril: interrupted");
+    let _ = err.flush();
 }
 
 fn usage_line(usage: &borril_kernel::TokenUsage, cost: f64) -> String {
@@ -1223,6 +1538,20 @@ fn usage_line(usage: &borril_kernel::TokenUsage, cost: f64) -> String {
         tokens(u64::from(usage.cache_write_tokens)),
         dollars(cost)
     )
+}
+
+async fn write_start_line(runtime: &BorrilRuntime, ready: &Ready, key: &str, output: Output) {
+    if output != Output::Jsonl {
+        return;
+    }
+    let model = runtime
+        .template_primary_model(&ready.template_id)
+        .await
+        .map(|(provider, model)| format!("{provider}/{model}"));
+    let _ = jsonl::write_line(
+        &mut std::io::stdout(),
+        &jsonl::start_line(&ready.template_id, key, model.as_deref()),
+    );
 }
 
 async fn turn(
@@ -1242,15 +1571,24 @@ async fn turn(
         .await
         .map_err(|e| e.to_string())?
         .and_then(|i| i.suspended_interaction);
+    let output = opts.output;
     let mut stream = match (opts.reply, pending) {
-        (Some(Reply::Decide(decision)), Some(pending)) => session
-            .resume(pending.interaction_id, decision)
-            .await
-            .map_err(|e| e.to_string())?,
-        (Some(Reply::Answer(answers)), Some(pending)) => session
-            .answer(pending.interaction_id, answers)
-            .await
-            .map_err(|e| e.to_string())?,
+        (Some(Reply::Decide(decision)), Some(pending)) => {
+            let stream = session
+                .resume(pending.interaction_id, decision)
+                .await
+                .map_err(|e| e.to_string())?;
+            write_start_line(runtime, ready, key, output).await;
+            stream
+        }
+        (Some(Reply::Answer(answers)), Some(pending)) => {
+            let stream = session
+                .answer(pending.interaction_id, answers)
+                .await
+                .map_err(|e| e.to_string())?;
+            write_start_line(runtime, ready, key, output).await;
+            stream
+        }
         (Some(_), None) => {
             return Err(format!(
                 "{}'s agent has no suspended turn to approve, reject or answer",
@@ -1258,22 +1596,27 @@ async fn turn(
             ));
         }
         (None, Some(pending)) => {
+            write_start_line(runtime, ready, key, output).await;
             let code = suspended_report(&mut report, &pending);
             return Ok((code, report));
         }
-        (None, None) => session
-            .send(read_message(opts.message)?)
-            .await
-            .map_err(|e| e.to_string())?,
+        (None, None) => {
+            let message = read_message(opts.message)?;
+            let stream = session.send(message).await.map_err(|e| e.to_string())?;
+            write_start_line(runtime, ready, key, output).await;
+            stream
+        }
     };
-    let show = opts.output == Output::Text;
-    let lines = opts.output == Output::Jsonl;
+    let show = output == Output::Text;
+    let lines = output == Output::Jsonl;
     let reasoning = show && opts.display.reasoning;
     let tools = show && opts.display.tools;
     let mut out = std::io::stdout();
     let mut err = std::io::stderr();
     let mut text = String::new();
     let mut streamed = false;
+    let mut message_open = false;
+    let mut reasoning_open = false;
     let mut cost = 0.0;
     let mut outcome = None;
     let interrupted = CancellationToken::new();
@@ -1290,10 +1633,14 @@ async fn turn(
             event = stream.next() => event,
             () = interrupted.cancelled() => {
                 session.cancel().await;
-                if show {
-                    let _ = writeln!(out);
-                }
-                eprintln!("borril: interrupted");
+                finish_interrupted_output(
+                    &mut out,
+                    &mut err,
+                    show,
+                    message_open,
+                    reasoning_open,
+                );
+                watcher.abort();
                 report["status"] = json!("interrupted");
                 return Ok((EXIT_INTERRUPTED, report));
             }
@@ -1304,13 +1651,21 @@ async fn turn(
             AgentEvent::MessageStart { .. } => {
                 text.clear();
                 streamed = false;
+                if reasoning_open {
+                    let _ = writeln!(err);
+                    reasoning_open = false;
+                }
             }
             AgentEvent::MessageDelta { delta, .. } => {
                 text.push_str(&delta);
                 streamed = true;
                 if show {
-                    let _ = write!(out, "{}", clean(&delta));
-                    let _ = out.flush();
+                    let shown = clean(&delta);
+                    if !shown.is_empty() {
+                        let _ = write!(out, "{shown}");
+                        let _ = out.flush();
+                        message_open = true;
+                    }
                 }
             }
             AgentEvent::MessageEnd { text: full, .. } => {
@@ -1319,15 +1674,25 @@ async fn turn(
                         let _ = write!(out, "{}", clean(&full));
                     }
                     let _ = writeln!(out);
+                    message_open = false;
                 }
                 text = full;
             }
             AgentEvent::ReasoningDelta { delta, .. } if reasoning => {
-                let _ = write!(err, "{}", clean(&delta));
+                let shown = clean(&delta);
+                if !shown.is_empty() {
+                    let _ = write!(err, "{shown}");
+                    let _ = err.flush();
+                    reasoning_open = true;
+                }
             }
             AgentEvent::ToolCallStarted {
                 tool_name, args, ..
             } if tools => {
+                if reasoning_open {
+                    let _ = writeln!(err);
+                    reasoning_open = false;
+                }
                 let _ = writeln!(
                     err,
                     "⏺ {}({})",
@@ -1343,6 +1708,9 @@ async fn turn(
         if let Some(line) = line.and_then(jsonl::event_line) {
             let _ = jsonl::write_line(&mut out, &line);
         }
+    }
+    if reasoning_open {
+        let _ = writeln!(err);
     }
     watcher.abort();
     report["turn_id"] = json!(stream.turn_id());
@@ -1374,13 +1742,65 @@ async fn turn(
             eprintln!("borril: turn failed ({code:?}): {}", clean_line(&detail));
             EXIT_FAILED
         }
-        Some(Ok(other)) => {
+        Some(Ok(TurnOutcome::GateFailed {
+            last_draft,
+            diagnostics,
+            usage,
+        })) => {
+            if opts.usage {
+                eprintln!("{}", usage_line(&usage, cost));
+            }
             report["status"] = json!("failed");
-            report["detail"] = json!(format!("{other:?}"));
+            report["code"] = json!("GateFailed");
+            report["detail"] = json!(diagnostics);
+            report["last_draft"] = last_draft.clone();
+            report["usage"] = serde_json::to_value(usage).unwrap_or_default();
+            if opts.output == Output::Text {
+                eprintln!(
+                    "borril: the reply failed its checks: {}",
+                    clean_line(&diagnostics)
+                );
+                let draft = match &last_draft {
+                    Value::Null => String::new(),
+                    Value::String(text) => text.clone(),
+                    other => serde_json::to_string(other).unwrap_or_default(),
+                };
+                let draft = clean(&draft);
+                if !draft.trim().is_empty() {
+                    eprintln!("borril: last draft:");
+                    for line in draft.trim_end().lines() {
+                        eprintln!("  {}", clean_line(line));
+                    }
+                }
+            }
             EXIT_FAILED
+        }
+        Some(Ok(TurnOutcome::BudgetExhausted { output, usage })) => {
+            if opts.usage {
+                eprintln!("{}", usage_line(&usage, cost));
+            }
+            let message = output
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| serde_json::to_string(&output).unwrap_or_default());
+            report["status"] = json!("failed");
+            report["code"] = json!("BudgetExhausted");
+            report["detail"] = json!(message);
+            report["usage"] = serde_json::to_value(usage).unwrap_or_default();
+            if opts.output == Output::Text {
+                eprintln!("borril: {}", clean_line(&message));
+            }
+            EXIT_FAILED
+        }
+        Some(Ok(TurnOutcome::Suspended { interaction, .. })) => {
+            suspended_report(&mut report, &interaction)
         }
         None => {
             report["status"] = json!("failed");
+            report["detail"] = json!("turn ended without an outcome");
+            if opts.output == Output::Text {
+                eprintln!("borril: turn ended without an outcome");
+            }
             EXIT_FAILED
         }
     };
@@ -1389,6 +1809,9 @@ async fn turn(
 
 async fn cmd_run(args: RunArgs) -> ExitCode {
     let output = output_of(&args.turn);
+    if let Err(e) = theme::validate_flag(args.display.theme.as_deref()) {
+        return turn_error(output, &e);
+    }
     let who = match who_of(&args.who) {
         Ok(w) => w,
         Err(e) => return turn_error(output, &e),
@@ -1431,16 +1854,6 @@ async fn run_target(target: Target, who: Who, opts: OneTurn) -> ExitCode {
                     "the database is held by another process; use borril chat, borril agent or borril repl for interactive use",
                 );
             };
-            if output == Output::Jsonl {
-                let model = runtime
-                    .template_primary_model(&ready.template_id)
-                    .await
-                    .map(|(provider, model)| format!("{provider}/{model}"));
-                let _ = jsonl::write_line(
-                    &mut std::io::stdout(),
-                    &jsonl::start_line(&ready.template_id, &key, model.as_deref()),
-                );
-            }
             let forward = tokio::spawn(async move {
                 let mut output = link.output;
                 while let Some(line) = output.recv().await {
@@ -1469,9 +1882,20 @@ async fn run_target(target: Target, who: Who, opts: OneTurn) -> ExitCode {
     }
 }
 
+fn source_db_path(raw: &str) -> PathBuf {
+    match borrild::StoreLocation::parse(raw) {
+        Ok(borrild::StoreLocation::Sqlite(path)) => path,
+        _ => PathBuf::from(raw),
+    }
+}
+
 async fn locate(agent: Option<&str>, source: &Source) -> Result<(PathBuf, Option<String>), String> {
+    let source_db = source
+        .db
+        .as_deref()
+        .map(|raw| source_db_path(raw).to_string_lossy().into_owned());
     let chat = || -> Result<PathBuf, String> {
-        match &source.db {
+        match &source_db {
             Some(db) => Ok(PathBuf::from(db)),
             None => env_chat_db(),
         }
@@ -1489,27 +1913,35 @@ async fn locate(agent: Option<&str>, source: &Source) -> Result<(PathBuf, Option
     let default = identity::default_db(&file, env_var("BORRIL_HOME"));
     if agent.ends_with(".json") {
         let template = agent_file::load(&file)?.id().to_string();
-        let db = source.db.clone().map_or(default, PathBuf::from);
+        let db = source_db.map_or(default, PathBuf::from);
         return Ok((db, Some(template)));
     }
     let python = find_python(source.python.as_deref());
     let (template, db) = borril_cli::host::describe(
         &python,
         agent,
-        source.db.as_deref(),
+        source_db.as_deref(),
         &default.to_string_lossy(),
     )
     .await?;
     match db {
-        Some(db) if db != ":memory:" && !db.contains("://") => {
-            Ok((PathBuf::from(db), Some(template)))
-        }
-        Some(db) if db.contains("://") => Err(format!(
-            "{} keeps its agents in {}; borril agents reads SQLite files only",
-            clean_line(agent),
-            clean_line(&db)
-        )),
-        _ => Err(format!(
+        Some(db) => match borrild::StoreLocation::parse(&db) {
+            Ok(borrild::StoreLocation::Sqlite(path)) => Ok((path, Some(template))),
+            Ok(borrild::StoreLocation::Memory) => Err(format!(
+                "{} keeps its agents in memory, so nothing is stored to read",
+                clean_line(agent)
+            )),
+            _ if db.contains("://") => Err(format!(
+                "{} keeps its agents in {}; borril agents reads SQLite files only",
+                clean_line(agent),
+                clean_line(&db)
+            )),
+            _ => Err(format!(
+                "{} keeps its agents in memory, so nothing is stored to read",
+                clean_line(agent)
+            )),
+        },
+        None => Err(format!(
             "{} keeps its agents in memory, so nothing is stored to read",
             clean_line(agent)
         )),
@@ -1569,7 +2001,11 @@ async fn agent_row(
 async fn agents_show(agent: AgentRef) -> Result<(), String> {
     let (_, _, row) = agent_row(&agent).await?;
     if agent.source.json {
-        println!("{}", serde_json::to_value(&row).unwrap_or_default());
+        let mut value = serde_json::to_value(&row).unwrap_or_default();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("active_subagents");
+        }
+        println!("{value}");
     } else {
         for line in agents::details(&row, borril_runtime::time::now_epoch_ms()) {
             println!("{line}");
@@ -1688,6 +2124,7 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
     };
     let mut kept = Vec::new();
     let mut cleaned = None;
+    let skip_delete = rows.is_empty();
     if !args.yes {
         if !std::io::stdin().is_terminal() {
             return refuse(
@@ -1695,32 +2132,34 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
                 "stdin is not a terminal, so borril cannot ask; pass --yes to delete",
             );
         }
-        if rows.is_empty() {
-            eprintln!(
-                "no conversation of the {whom} is listed in {}",
+        if !skip_delete {
+            for line in agents::table(&rows, borril_runtime::time::now_epoch_ms()) {
+                eprintln!("{line}");
+            }
+            if !confirm_delete(&format!(
+                "Delete the {whom} in {}? This cannot be undone.",
                 db.display()
-            );
-        }
-        for line in agents::table(&rows, borril_runtime::time::now_epoch_ms()) {
-            eprintln!("{line}");
-        }
-        if !confirm_delete(&format!(
-            "Delete the {whom} in {}? This cannot be undone.",
-            db.display()
-        )) {
-            eprintln!("nothing deleted");
-            return ExitCode::SUCCESS;
+            )) {
+                eprintln!("nothing deleted");
+                return ExitCode::SUCCESS;
+            }
         }
     }
-    let db_arg = db.to_string_lossy().into_owned();
+    let db_arg = borril_cli::input_history::display_db(&db.to_string_lossy());
     let label = terminal_label(user.as_deref().unwrap_or("delete"));
-    let remote = match borril_cli::link::attach_socket(&db_arg) {
-        Some(socket) => borril_cli::link::Remote::connect(&socket, false, label)
-            .await
-            .ok(),
-        None => None,
+    let remote = if skip_delete {
+        None
+    } else {
+        match borril_cli::link::attach_socket(&db_arg) {
+            Some(socket) => borril_cli::link::Remote::connect(&socket, false, label)
+                .await
+                .ok(),
+            None => None,
+        }
     };
-    let (deleted, failure): (Vec<Value>, Option<String>) = if let Some(remote) = remote {
+    let (deleted, failure): (Vec<Value>, Option<String>) = if skip_delete {
+        (Vec::new(), None)
+    } else if let Some(remote) = remote {
         let Some(user) = &user else {
             return refuse(
                 EXIT_USAGE,
@@ -1736,23 +2175,13 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
             return refuse(EXIT_USAGE, &e);
         }
         let link = Backend::Remote(remote).session(&template, user.clone());
-        match link
-            .invoke_command("delete", json!({ "confirm": true }))
-            .await
-        {
-            Ok(borril_cli::link::Submitted::Command(outcome)) if !outcome.is_error => (
-                vec![outcome.result]
+        match link.delete_session().await {
+            Ok(deletion) => (
+                vec![deletion]
                     .into_iter()
                     .filter(|d| d["existed"] == true)
                     .collect(),
                 None,
-            ),
-            Ok(borril_cli::link::Submitted::Command(outcome)) => {
-                (Vec::new(), Some(outcome.result.to_string()))
-            }
-            Ok(_) => (
-                Vec::new(),
-                Some("the process holding the database did not delete the agent".into()),
             ),
             Err(e) => (Vec::new(), Some(e)),
         }
@@ -1827,6 +2256,40 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
         drop(opened);
         outcome
     };
+    let mut history_failures = Vec::new();
+    if let Some(dir) = borril_runtime::paths::data_dir(env_var) {
+        let mut targets: Vec<borril_kernel::InstanceId> = Vec::new();
+        for deletion in &deleted {
+            let Some(id) = deletion
+                .get("instance_id")
+                .and_then(Value::as_str)
+                .and_then(|s| borrild::wire::parse_instance_id(s).ok())
+            else {
+                continue;
+            };
+            if !targets.iter().any(|t| t.canonical() == id.canonical()) {
+                targets.push(id);
+            }
+        }
+        if failure.is_none()
+            && let Some(user) = &user
+        {
+            let id = borril_kernel::InstanceId::new(template.clone(), user.clone());
+            if !targets.iter().any(|t| t.canonical() == id.canonical()) {
+                targets.push(id);
+            }
+        }
+        for id in targets {
+            if let Err(e) =
+                borril_cli::input_history::remove(&dir, &id.template_id, &id.key, &db_arg)
+            {
+                history_failures.push(json!({
+                    "instance_id": id.canonical(),
+                    "error": e.to_string(),
+                }));
+            }
+        }
+    }
     if agent.source.json {
         let mut report = json!({
             "agent": template,
@@ -1837,6 +2300,9 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
         });
         if let Some(error) = &failure {
             report["error"] = json!(error);
+        }
+        if !history_failures.is_empty() {
+            report["history_errors"] = json!(history_failures);
         }
         println!("{report}");
     } else {
@@ -1857,16 +2323,37 @@ async fn agents_delete(args: borril_cli::cli::DeleteArgs) -> ExitCode {
             println!("left behind: {line}");
         }
     }
-    match failure {
-        Some(error) => refuse(
+    if let Some(error) = failure {
+        return refuse(
             EXIT_FAILED,
             &format!(
                 "{error}; {} deleted before it stopped, run the command again to finish",
                 deleted.len()
             ),
-        ),
-        None => ExitCode::SUCCESS,
+        );
     }
+    if !history_failures.is_empty() {
+        let details: Vec<String> = history_failures
+            .iter()
+            .map(|f| {
+                format!(
+                    "{}: {}",
+                    f["instance_id"].as_str().unwrap_or_default(),
+                    f["error"].as_str().unwrap_or_default()
+                )
+            })
+            .collect();
+        return refuse(
+            EXIT_FAILED,
+            &format!(
+                "could not remove the input history of {} deleted session{}: {}",
+                history_failures.len(),
+                if history_failures.len() == 1 { "" } else { "s" },
+                details.join("; ")
+            ),
+        );
+    }
+    ExitCode::SUCCESS
 }
 
 fn config_rules(
@@ -2087,13 +2574,20 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
         ..DaemonOptions::default()
     };
     let profile_info = match settings.prepare() {
-        Ok(prepared) => json!({
-            "name": prepared.profile.as_str(),
-            "source": prepared.profile_source,
-            "config_file": prepared.config_file.as_ref().map(|f| f.path.display().to_string()),
-            "limits": doctor_limits(&prepared.limits),
-            "permissions": config_rules(prepared.config_file.as_ref(), prepared.profile),
-        }),
+        Ok(prepared) => {
+            if let Some(file) = &prepared.config_file
+                && let Err(e) = theme::config_ui(file)
+            {
+                doctor.check("fail", "config", e);
+            }
+            json!({
+                "name": prepared.profile.as_str(),
+                "source": prepared.profile_source,
+                "config_file": prepared.config_file.as_ref().map(|f| f.path.display().to_string()),
+                "limits": doctor_limits(&prepared.limits),
+                "permissions": config_rules(prepared.config_file.as_ref(), prepared.profile),
+            })
+        }
         Err(e) => {
             doctor.check("fail", "config", e);
             Value::Null
@@ -2106,8 +2600,12 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
         .filter(|v| !v.is_empty())
         .map(str::to_string)
         .collect();
-    let store = tokio::task::spawn_blocking(|| {
-        let creds = borril_cli::credentials::Credentials::from_env(env_var)?;
+    let config_for_creds = config_path.clone();
+    let store = tokio::task::spawn_blocking(move || {
+        let creds = borril_cli::credentials::Credentials::from_env_with_config(
+            env_var,
+            config_for_creds.as_deref(),
+        )?;
         let loaded = creds.load()?;
         let store = borril_cli::connect::store_in_use(&creds, &loaded);
         Ok::<_, String>((creds.path().to_path_buf(), loaded, store))
@@ -2136,7 +2634,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
     let catalog_opts = DaemonOptions {
         db: Some(":memory:".into()),
         profile: Some(borril_runtime::Profile::Development),
-        config_path,
+        config_path: config_path.clone(),
         ..DaemonOptions::default()
     };
     let loaded = store
@@ -2244,7 +2742,10 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
             json!({ "sandboxed": false, "reason": why })
         }
     };
-    let agent_extensions = agent_extensions_report(&mut doctor);
+    let agent_extensions = agent_extensions_report(
+        &mut doctor,
+        args.config.as_deref().or(config_path.as_deref()),
+    );
     let report = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "protocol_version": borrild::wire::PROTOCOL_VERSION,
@@ -2260,8 +2761,10 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
     (report, doctor)
 }
 
-fn agent_extensions_report(doctor: &mut Doctor) -> Value {
-    let config = user_config_file(env_var);
+fn agent_extensions_report(doctor: &mut Doctor, configured: Option<&Path>) -> Value {
+    let config = configured
+        .map(Path::to_path_buf)
+        .or_else(|| user_config_file(env_var));
     let mut secret_paths = borril_agent::AgentConfig::default().secret_paths;
     if let Some(path) = &config {
         match load_agent_config(Some(path)) {
@@ -2439,10 +2942,12 @@ fn format_doctor(report: &Value) -> String {
             .map(|p| text(&p["id"]).chars().count())
             .max()
             .unwrap_or(0);
+        let mut any_off = false;
         for p in providers {
             let state = if p["registered"] == true {
                 "ready"
             } else {
+                any_off = true;
                 "off"
             };
             let mut env = Vec::new();
@@ -2471,6 +2976,9 @@ fn format_doctor(report: &Value) -> String {
                 env.join(" ")
             ));
         }
+        if any_off {
+            lines.push("  ready = registered; store credentials for off providers with `borril connect PROVIDER`".into());
+        }
     }
     if let Some(checks) = report["checks"].as_array()
         && !checks.is_empty()
@@ -2486,11 +2994,27 @@ fn format_doctor(report: &Value) -> String {
             ));
         }
     }
+    let warn = report["checks"]
+        .as_array()
+        .map(|checks| checks.iter().filter(|c| c["status"] == "warn").count())
+        .unwrap_or(0);
+    let fail = report["checks"]
+        .as_array()
+        .map(|checks| checks.iter().filter(|c| c["status"] == "fail").count())
+        .unwrap_or(0);
     lines.push(String::new());
     lines.push(if report["ok"] == true {
-        "ok".into()
+        if warn > 0 {
+            format!("ok ({warn} warning{})", if warn == 1 { "" } else { "s" })
+        } else {
+            "ok".into()
+        }
     } else {
-        "some checks failed".into()
+        format!(
+            "some checks failed ({fail} failure{}, {warn} warning{})",
+            if fail == 1 { "" } else { "s" },
+            if warn == 1 { "" } else { "s" }
+        )
     });
     lines.join("\n")
 }
@@ -2550,7 +3074,13 @@ fn import_keys(present: &[(String, String, String)]) {
         Ok(loaded) => loaded.given,
         Err(e) => return eprintln!("borril: {e}"),
     };
-    let catalog = borril_cli::connect::cli_catalog(env_var);
+    let catalog = match borril_cli::connect::cli_catalog(env_var) {
+        Ok(catalog) => catalog,
+        Err(e) => {
+            eprintln!("borril: {e}");
+            return;
+        }
+    };
     let mut seen = Vec::new();
     for (var, provider, value) in present {
         if stored.key(provider).is_some() || seen.contains(provider) {
@@ -2583,7 +3113,8 @@ fn import_keys(present: &[(String, String, String)]) {
 
 fn drop_provider_keys(command: &Command) {
     use std::os::unix::process::CommandExt;
-    let catalog = borril_cli::connect::cli_catalog(env_var);
+    let catalog = borril_cli::connect::cli_catalog(env_var)
+        .unwrap_or_else(|_| borril_providers::ModelCatalog::builtin_shared());
     let vars = borril_cli::connect::key_vars(&catalog);
     let present: Vec<(String, String, String)> = vars
         .iter()
@@ -2664,13 +3195,17 @@ fn main() -> ExitCode {
     if let Command::Completions { shell } = cli.command {
         return completions(shell);
     }
+    if let Err(code) = preflight_theme(&cli.command) {
+        return code;
+    }
     drop_provider_keys(&cli.command);
     if let Command::Connect(args) = &cli.command {
         return match borril_cli::connect::command(args) {
-            Ok(line) => {
+            Ok(Some(line)) => {
                 println!("{line}");
                 ExitCode::SUCCESS
             }
+            Ok(None) => ExitCode::SUCCESS,
             Err((message, code)) => {
                 eprintln!("borril: {message}");
                 ExitCode::from(code)
@@ -2703,9 +3238,45 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{abstract_bus_warning, chat_db, restart_candidates};
+    use super::{
+        abstract_bus_warning, chat_db, check_read_only_owner_only, ensure_provider,
+        finish_interrupted_output, owner_only_flags, resolve_cli_theme_with, restart_candidates,
+    };
+    use borril_cli::cli::{Cli, Command};
+    use borril_cli::identity::Who;
+    use clap::Parser;
     use serde_json::json;
     use std::path::PathBuf;
+
+    #[test]
+    fn interrupted_output_closes_the_open_stream_and_never_writes_to_the_other() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        finish_interrupted_output(&mut out, &mut err, true, false, true);
+        assert!(
+            out.is_empty(),
+            "stderr reasoning must not add a stdout newline"
+        );
+        assert_eq!(String::from_utf8(err).unwrap(), "\nborril: interrupted\n");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        finish_interrupted_output(&mut out, &mut err, true, true, false);
+        assert_eq!(String::from_utf8(out).unwrap(), "\n");
+        assert_eq!(String::from_utf8(err).unwrap(), "borril: interrupted\n");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        finish_interrupted_output(&mut out, &mut err, true, true, true);
+        assert_eq!(String::from_utf8(out).unwrap(), "\n");
+        assert_eq!(String::from_utf8(err).unwrap(), "\nborril: interrupted\n");
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        finish_interrupted_output(&mut out, &mut err, false, true, false);
+        assert!(out.is_empty());
+        assert_eq!(String::from_utf8(err).unwrap(), "borril: interrupted\n");
+    }
 
     #[test]
     fn the_restart_falls_back_to_the_current_exe_and_never_requires_one() {
@@ -2758,6 +3329,44 @@ mod tests {
     }
 
     #[test]
+    fn interactive_theme_resolution_checks_env_and_config() {
+        let dir = std::env::temp_dir().join(format!("borril-cli-theme-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("borril.toml");
+        std::fs::write(&config, "[ui]\ntheme = \"nope\"\n").unwrap();
+        let config_path = config.to_string_lossy().into_owned();
+        let from_config = |name: &str| {
+            if name == "BORRIL_CONFIG" {
+                Some(config_path.clone())
+            } else {
+                None
+            }
+        };
+        let err = resolve_cli_theme_with(None, from_config).unwrap_err();
+        assert!(err.contains("ui.theme"), "{err}");
+        let bad_env = |name: &str| {
+            if name == borril_cli::theme::THEME_ENV {
+                Some("nope".to_string())
+            } else {
+                None
+            }
+        };
+        let err = resolve_cli_theme_with(None, bad_env).unwrap_err();
+        assert!(err.starts_with(borril_cli::theme::THEME_ENV), "{err}");
+        let selected = resolve_cli_theme_with(Some("nord"), |name| {
+            if name == borril_cli::theme::THEME_ENV {
+                Some("nope".to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert_eq!(selected.name, "nord");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn the_report_masks_credentials_from_the_environment() {
         let hygiene = borril_runtime::OutputHygiene::default()
             .with_env([("ANTHROPIC_API_KEY".into(), "sk-ant-very-secret".into())]);
@@ -2769,6 +3378,95 @@ mod tests {
         assert_eq!(
             hygiene.mask_value(report),
             json!({ "a": "key *** leaked", "b": ["***", "ANTHROPIC_API_KEY=set"], "c": { "d": 3 } })
+        );
+    }
+
+    #[test]
+    fn read_only_views_refuse_owner_only_agent_flags() {
+        let read_only = Who {
+            user: "bob".into(),
+            source: "test".into(),
+            writable: false,
+            foreign: true,
+        };
+        for (argv, flag) in [
+            (vec!["borril", "agent", "--plan"], "--plan"),
+            (vec!["borril", "agent", "--mode", "auto"], "--mode"),
+            (vec!["borril", "agent", "--no-sandbox"], "--no-sandbox"),
+        ] {
+            let parsed = Cli::try_parse_from(argv).unwrap();
+            let Command::Agent(args) = parsed.command else {
+                panic!("expected the agent command");
+            };
+            assert_eq!(owner_only_flags(&args), [flag]);
+            let err = check_read_only_owner_only(&read_only, &owner_only_flags(&args)).unwrap_err();
+            assert!(err.contains(flag), "{err}");
+            assert!(err.contains("read-only"), "{err}");
+            assert!(err.contains("--write"), "{err}");
+        }
+        let parsed = Cli::try_parse_from(["borril", "agent"]).unwrap();
+        let Command::Agent(args) = parsed.command else {
+            panic!("expected the agent command");
+        };
+        assert!(owner_only_flags(&args).is_empty());
+        let writable = Who {
+            writable: true,
+            foreign: false,
+            ..read_only.clone()
+        };
+        assert!(check_read_only_owner_only(&writable, &["--plan"]).is_ok());
+        assert!(check_read_only_owner_only(&read_only, &[]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn read_only_views_register_a_placeholder_for_missing_credentials() {
+        let runtime = borril_runtime::BorrilRuntime::builder()
+            .provider(std::sync::Arc::new(
+                borril_providers::ScriptedProvider::new("other", Vec::new()),
+            ))
+            .build()
+            .await
+            .unwrap();
+        let err = ensure_provider(&runtime, &[], "mock/demo", true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("no credentials for"), "{err}");
+        assert!(
+            !runtime
+                .list_providers()
+                .await
+                .iter()
+                .any(|p| p.id == "mock")
+        );
+        ensure_provider(&runtime, &[], "mock/demo", false)
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .list_providers()
+                .await
+                .iter()
+                .any(|p| p.id == "mock")
+        );
+        runtime
+            .register_agent(borril_runtime::AgentDef::new("chat").model("mock/demo"))
+            .await
+            .unwrap();
+        let outcome = runtime
+            .session("chat", "bob")
+            .invoke_command("model", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(outcome.result["current"]["model"], "demo");
+        let err = runtime
+            .session("chat", "bob")
+            .run("hello")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("placeholder") || err.contains("cannot run turns"),
+            "{err}"
         );
     }
 }

@@ -16,7 +16,7 @@ pub const CONFIG_ENV: &str = "BORRIL_CONFIG";
 /// The environment variable naming the profile.
 pub const PROFILE_ENV: &str = "BORRIL_PROFILE";
 
-const TOP_LEVEL_KEYS: [&str; 11] = [
+const TOP_LEVEL_KEYS: [&str; 12] = [
     "profile",
     "permissions",
     "mcp",
@@ -28,6 +28,7 @@ const TOP_LEVEL_KEYS: [&str; 11] = [
     "daemon",
     "agent",
     "credentials",
+    "ui",
 ];
 
 /// A config file that could not be used. Startup stops on it rather than running without it.
@@ -87,6 +88,8 @@ pub struct ConfigFile {
     pub agent: Map<String, Value>,
     /// The `[credentials]` table, which the `borril` CLI reads and checks itself.
     pub credentials: Map<String, Value>,
+    /// The `[ui]` table, which the `borril` CLI reads and checks itself.
+    pub ui: Map<String, Value>,
     /// MCP servers from the `[mcp.NAME]` tables, for both profiles.
     pub mcp: Vec<ConfigMcpServer>,
     /// MCP servers from `[development.mcp.NAME]`, which replace a shared one of the same name.
@@ -315,6 +318,12 @@ impl ConfigFile {
                         .as_object()
                         .cloned()
                         .ok_or_else(|| invalid("credentials must be a table".into()))?;
+                }
+                "ui" => {
+                    out.ui = val
+                        .as_object()
+                        .cloned()
+                        .ok_or_else(|| invalid("ui must be a table".into()))?;
                 }
                 other => {
                     return Err(invalid(format!(
@@ -852,6 +861,20 @@ rules = ["bash(cargo test*)"]
             .unwrap_err()
             .to_string();
         assert!(err.contains("permissions.rules must be a list"), "{err}");
+    }
+
+    #[test]
+    fn config_file_reads_the_ui_table_and_refuses_a_non_table() {
+        let cfg = parse("[ui]\ntheme = \"nord\"\n").unwrap();
+        assert_eq!(cfg.ui["theme"], "nord");
+        assert!(parse("ui = 1").is_err());
+        assert!(
+            parse("[ui]\ntheme = 1")
+                .unwrap()
+                .ui
+                .get("theme")
+                .is_some_and(Value::is_number)
+        );
     }
 
     #[test]

@@ -55,7 +55,7 @@ Three flags choose the user, and `chat`, `repl`, `run` and `agent` all accept th
 | `--write` | Allow sending to a user other than your login name. |
 | `--temp` | Keep nothing: run in memory and leave no database. Needs no `--write`. |
 
-Anyone can read another user's agent, but writing to it needs `--write`. You can open an end user's conversation to debug it, and a mistyped `--user` can't put words into it. Without `--write`, `repl` and an interactive `chat` open that agent read-only, and `run` and `chat -m` exit with status 2:
+Anyone can read another user's agent, but writing to it needs `--write`. You can open an end user's conversation to debug it, and a mistyped `--user` can't put words into it. Without `--write`, `repl`, `chat` and `agent` in a terminal open that agent read-only, and `run`, `chat -m` and `agent -m` exit with status 2:
 
 ```sh
 borril run support.py --user bob -m "hi"
@@ -65,9 +65,11 @@ borril run support.py --user bob -m "hi"
 borril: bob is not your login name, so its agent is read-only; pass --write to send to bob's agent
 ```
 
+A read-only view needs no provider credentials, offers only the read commands, and refuses `/connect`, `/clear`, `/plan`, owner-only `agent` flags and project-hook trust prompts.
+
 With `--write`, the terminal header warns that you are writing into someone else's conversation. The same rule covers approvals and `/clear`.
 
-The CLI has no numbered sessions. The runtime's `/new` and `/fork` are hidden, and there is no `/sessions` or `/resume`. To start over, `/clear` deletes the user's conversation and memory after asking, and the same agent continues empty.
+The CLI has no numbered sessions. The runtime's `/new` and `/fork` are hidden, and there is no `/sessions` or `/resume`. To start over, `/clear` deletes the user's conversation, memory and persisted input history after asking and resets the session's mode and model, and the same agent continues empty.
 
 ## Where data lives
 
@@ -94,7 +96,7 @@ The process that holds a database is its owner, the host. It runs the agent's to
 | `0` | The turn completed. |
 | `1` | The turn failed. `--json` reports its failure `code`. |
 | `2` | Usage or configuration error, such as an unknown flag, a missing file, missing credentials, or another user's agent without `--write`. |
-| `3` | The turn is suspended and waits for a person. Resume it with `--approve` or `--reject`, or answer its question with `--answer`. |
+| `3` | The turn is suspended and waits for a person. Resume it with `--approve` or `--reject`, or answer its question with `--answer` or `--answer-text`. |
 | `130` | Interrupted with Ctrl+C. Borril cancels the turn first. |
 
 `borril doctor` exits with `1` when a check fails and `0` otherwise.

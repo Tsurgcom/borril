@@ -3,19 +3,19 @@ title: borril doctor
 description: Check the Python SDK, model providers, database, profile limits and sandbox, and learn what to do about each problem it reports.
 ---
 
-`borril doctor` checks your setup: the Python SDK, the model providers that have credentials, the database, the profile and its limits, and the sandbox. It names credential variables without showing their values, and masks any secret that appears in its report, so you can paste the output into a bug report.
+`borril doctor` checks your setup: the Python SDK, the model providers that have credentials, the database, the profile and its limits, the config file including its `[ui]` table, and the sandbox. It names credential variables without showing their values, and masks any secret that appears in its report, so you can paste the output into a bug report.
 
 ```sh
 borril doctor
 ```
 
 ```text
-borril 0.3.0 (protocol 0.15)
-  python     ~/projects/support-desk/.venv/bin/python (Python 3.10.21, borril SDK protocol 0.15)
+borril 1.0.0 (protocol 0.16)
+  python     ~/projects/support-desk/.venv/bin/python (Python 3.10.21, borril SDK protocol 0.16)
   profile    development (from default)
   config     -
   db         ~/.local/share/borril/chat.db (from chat)
-  schema     no database yet (created at v19)
+  schema     no database yet (created at v20)
   sandbox    bwrap at /usr/bin/bwrap
   agent bash sandboxed by bubblewrap: borril agent's commands can write only the project
   agent config none
@@ -51,15 +51,16 @@ providers
   openai      off
   openrouter  off
   vllm        off
+  ready = registered; store credentials for off providers with `borril connect PROVIDER`
 
 problems
   fail  providers: no provider has credentials in Borril's credential store; run `borril connect PROVIDER`
   warn  environment: ANTHROPIC_API_KEY set in the environment and ignored: borril reads provider keys only from its credential store. Store a key with `borril connect PROVIDER`, then unset the variable, which any program you run can read
 
-some checks failed
+some checks failed (1 failure, 1 warning)
 ```
 
-The last line is `ok` when nothing failed.
+The last line is `ok` when nothing failed, or `ok (N warning[s])` when checks passed with warnings. When any check fails it is `some checks failed (F failure[s], N warning[s])`, and warnings do not change the exit status.
 
 ## Options
 
@@ -121,7 +122,7 @@ Each problem is a `fail` or a `warn`, with the name of the check:
 
 ```json
 {
-  "version": "0.3.0",
+  "version": "1.0.0",
   "protocol_version": "0.16",
   "ok": false,
   "checks": [
@@ -167,7 +168,7 @@ Each problem is a `fail` or a `warn`, with the name of the check:
   "db": {
     "path": "~/.local/share/borril/chat.db",
     "source": "chat",
-    "schema": { "exists": false, "build": 19 }
+    "schema": { "exists": false, "build": 20 }
   },
   "sandbox": { "bwrap": "/usr/bin/bwrap" },
   "agent_bash": { "sandboxed": true },

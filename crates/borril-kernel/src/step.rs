@@ -385,6 +385,18 @@ fn start_turn(
             (SenderRef::Host, true) => InputOrigin::Wake,
             (SenderRef::Host, false) => InputOrigin::Host,
         };
+        let sender = match &env.sender {
+            SenderRef::Instance(from) => Some(from.canonical()),
+            SenderRef::Host if env.turn_id.starts_with("turn_proactive_") => {
+                Some("a proactive check".into())
+            }
+            SenderRef::Host if env.provenance.wake => Some("a schedule".into()),
+            SenderRef::Host => match (&env.provenance.by, env.provenance.client) {
+                (Some(by), _) => Some(by.clone()),
+                (None, true) => Some("a client".into()),
+                (None, false) => Some("the host".into()),
+            },
+        };
         let user_entry = state.frame.push(
             env.turn_id.clone(),
             FrameEntryKind::UserInput {
@@ -398,6 +410,7 @@ fn start_turn(
                 previous_message_at_ms,
                 origin,
                 principal: env.provenance.principal.clone(),
+                sender,
                 ..Default::default()
             },
         );

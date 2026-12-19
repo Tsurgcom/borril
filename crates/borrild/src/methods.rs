@@ -429,7 +429,7 @@ pub const METHODS: &[MethodSpec] = &[
         ScopeTarget::Unscoped,
     ),
     scoped(
-        host(Method::InstanceDelete, "instance.delete"),
+        client(Method::InstanceDelete, "instance.delete"),
         ScopeTarget::TemplateKey,
     ),
     scoped(
@@ -449,7 +449,7 @@ pub const METHODS: &[MethodSpec] = &[
         ScopeTarget::Key,
     ),
     scoped(
-        client(Method::InstanceExport, "instance.export"),
+        any(Method::InstanceExport, "instance.export"),
         ScopeTarget::TemplateKey,
     ),
     scoped(

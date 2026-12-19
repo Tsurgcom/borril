@@ -3,13 +3,13 @@ title: borril connect
 description: Store, list and remove model provider API keys for the borril command, in the OS keychain or a private file.
 ---
 
-`borril connect` stores the API key of a model provider for the `borril` command. The CLI reads provider keys only from this credential store, never from environment variables such as `ANTHROPIC_API_KEY`.
+`borril connect` stores the API key of a model provider for the `borril` command. The CLI reads provider keys only from this credential store, never from environment variables such as `ANTHROPIC_API_KEY`. It reads the config file (an explicit `BORRIL_CONFIG` must exist and be a regular file) and validates its `[ui]` table, refusing an invalid one with status 2.
 
 ```sh
 borril connect anthropic
 ```
 
-The key is read from standard input as one line. In a terminal it is not echoed. It is never taken as an argument, so it does not end up in your shell history or the process list. You can also pipe it:
+The key is read from standard input as one line. In a terminal it is not echoed; pressing Esc or Ctrl-C at the key prompt cancels quietly and exits with status 0. It is never taken as an argument, so it does not end up in your shell history or the process list. You can also pipe it:
 
 ```sh
 pass show anthropic | borril connect anthropic
@@ -45,9 +45,9 @@ borril connect --remove openai
 
 ## In the terminal
 
-In `borril agent`, `borril chat` and `borril repl`, `/connect` opens a provider picker and asks for the key without showing it. Borril stores the key, registers the provider for the running session and, if the current model has no credentials, switches to one of the provider's models. `/connect` takes no key as an argument. In a terminal attached to another process it refuses; run it in the process that owns the conversation.
+In `borril agent`, `borril chat` and `borril repl`, `/connect` opens a provider picker and asks for the key without showing it. Borril stores the key, registers the provider for the running session and, if the current model has no credentials, switches to one of the provider's models. `/connect` takes no key as an argument. In a terminal attached to another process or in a read-only view it refuses; run it in a writable terminal that owns the conversation.
 
-On first run, when the model's provider has no stored credentials and borril runs in a terminal, it asks for the provider and key before it starts. Runs that are not interactive (`borril run`, `-m`, `--json`, `--jsonl`, or no terminal) stop with status 2 and name the command to run:
+On first run, when the model's provider has no stored credentials and a writable borril runs in a terminal, it asks for the provider and key before it starts. A read-only view of another user's agent opens without asking for credentials. Runs that are not interactive (`borril run`, `-m`, `--json`, `--jsonl`, or no terminal) stop with status 2 and name the command to run:
 
 ```text
 borril: no credentials for the "anthropic" provider of anthropic/claude-sonnet-5-5: run `borril connect anthropic` to store its API key, or choose another model with --model or BORRIL_MODEL. borril reads provider keys only from its credential store, never from the environment; `borril connect --list` shows what is stored

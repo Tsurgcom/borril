@@ -244,12 +244,12 @@ The table lists all 72 methods with the least role that may call them. "Before h
 | [`instance.reset_model`](#instancereset_model) | client | Return a session to the agent's model. |
 | [`template.set_permission_mode`](#templateset_permission_mode) | host | Set an agent's default permission mode. |
 | [`template.permission_mode`](#templatepermission_mode) | host | Read an agent's default permission mode. |
-| [`instance.delete`](#instancedelete) | host | Delete a session and everything stored for it. |
+| [`instance.delete`](#instancedelete) | client | Delete a session and everything stored for it. |
 | [`instance.delete_key`](#instancedelete_key) | host | Delete every session of one key. |
 | [`agent.delete`](#agentdelete) | host | Delete every session of one agent. |
 | [`user.daily_spend`](#userdaily_spend) | observer | A user's spend in the last 24 hours. |
 | [`user.set_daily_spend_cap`](#userset_daily_spend_cap) | host | Set one user's daily spend cap. |
-| [`instance.export`](#instanceexport) | client | Export a session's stored data. |
+| [`instance.export`](#instanceexport) | observer | Export a session's stored data. |
 | [`instance.compact`](#instancecompact) | client | Compact a session's context now. |
 | [`command.list`](#commandlist) | observer | List an agent's commands. |
 | [`command.invoke`](#commandinvoke) | client | Run a command. |

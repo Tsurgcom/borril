@@ -509,7 +509,28 @@ pub struct Launched {
 ///
 /// Returns an error if the store or a catalog file cannot be opened, or a plugin cannot be
 /// registered.
-pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::error::Error>> {
+pub async fn launch(opts: DaemonOptions) -> Result<Launched, Box<dyn std::error::Error>> {
+    launch_with_mode(opts, false).await
+}
+
+/// Opens an existing store for read-only observation.
+///
+/// The store is opened without a lock, schema creation or migration. No stored credentials
+/// are registered, no maintenance, recovery or sweep runs, and MCP servers are not
+/// connected. No attach socket is offered.
+///
+/// # Errors
+///
+/// Returns an error if the store or a catalog file cannot be read, the store has another
+/// schema version, or a plugin cannot be registered.
+pub async fn launch_read_only(opts: DaemonOptions) -> Result<Launched, Box<dyn std::error::Error>> {
+    launch_with_mode(opts, true).await
+}
+
+async fn launch_with_mode(
+    mut opts: DaemonOptions,
+    read_only: bool,
+) -> Result<Launched, Box<dyn std::error::Error>> {
     let prepared = opts.prepare()?.clone();
     let DaemonOptions {
         db,
@@ -532,19 +553,22 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
     }
     let db = store_location(db, db_password_file.as_deref(), db_schema)?;
     let production = prepared.profile == Profile::Production;
-    if production && matches!(db, StoreLocation::Memory) {
+    if production && matches!(db, StoreLocation::Memory) && !read_only {
         return Err("the production profile needs a durable database, not :memory:: pass --db PATH or --db postgres://URL".into());
     }
-    if production && builtin_plugins.sandbox_enabled && sandbox_root.is_none() {
+    if production && builtin_plugins.sandbox_enabled && sandbox_root.is_none() && !read_only {
         return Err("the production profile needs a lasting sandbox directory: pass --sandbox-root DIR, or turn the sandbox off with --no-sandbox; a temporary directory loses the workspaces on restart".into());
     }
-    let opened = db
-        .open(if production {
+    let opened = if read_only {
+        db.open_read_only().await?
+    } else {
+        db.open(if production {
             UpgradePolicy::Explicit
         } else {
             UpgradePolicy::Automatic
         })
-        .await?;
+        .await?
+    };
     let store = opened.store.clone();
     let builtin_provider_ids: HashSet<String> = ModelCatalog::with_builtin_defaults()
         .providers()
@@ -582,38 +606,55 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
         }
     }
 
-    let mut tel_cfg = TelemetryConfig::from_env();
-    if let Some(path) = otel_file {
-        tel_cfg.jsonl_path = Some(path);
-    }
-    let runtime = BorrilRuntime::with_telemetry_and_catalog(
+    let telemetry = if read_only {
+        TelemetryExporter::disabled()
+    } else {
+        let mut tel_cfg = TelemetryConfig::from_env();
+        if let Some(path) = otel_file {
+            tel_cfg.jsonl_path = Some(path);
+        }
+        TelemetryExporter::new(tel_cfg)
+    };
+    let runtime = BorrilRuntime::with_telemetry_and_catalog_and_maintenance(
         store,
         OutputHygiene::from_env(),
-        TelemetryExporter::new(tel_cfg),
+        telemetry,
         catalog.clone(),
+        !read_only,
     );
-    runtime.set_exclusive_store(!matches!(db, StoreLocation::Postgres { .. }));
+    runtime.set_exclusive_store(!read_only && !matches!(db, StoreLocation::Postgres { .. }));
     runtime.set_limits(prepared.limits.clone());
     if let Some(file) = &prepared.config_file {
         runtime.set_developer_permission_rules(file.permission_rules(prepared.profile));
     }
     runtime.set_allow_all_confirmed(confirm_allow_all);
-    let env_providers = register_providers(
-        &runtime,
-        &catalog,
-        &builtin_provider_ids,
-        &daemon_cfg.credentials,
-    )
-    .await;
+    let env_providers = if read_only {
+        Vec::new()
+    } else {
+        register_providers(
+            &runtime,
+            &catalog,
+            &builtin_provider_ids,
+            &daemon_cfg.credentials,
+        )
+        .await
+    };
 
+    if read_only {
+        builtin_plugins.sandbox_expiry = None;
+    }
     let (sandbox_root, temporary_sandbox) = match sandbox_root {
         Some(root) => (root, false),
         None if !builtin_plugins.sandbox_enabled => (PathBuf::new(), false),
+        None if read_only => db
+            .default_sandbox_root()
+            .unwrap_or_else(|_| (PathBuf::new(), false)),
         None => db.default_sandbox_root()?,
     };
     builtin_plugins.sandbox_root = sandbox_root.clone();
     let mut temporary_checkpoints = None;
-    if builtin_plugins.coding_root.is_some()
+    if !read_only
+        && builtin_plugins.coding_root.is_some()
         && builtin_plugins.coding_checkpoints.is_none()
         && !builtin_plugins.coding_checkpoints_off
     {
@@ -626,7 +667,7 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
         builtin_plugins.coding_checkpoint_exclude.push(path.clone());
     }
     crate::register_builtin_plugins(&runtime, &builtin_plugins).await?;
-    if let Some(file) = &prepared.config_file {
+    if !read_only && let Some(file) = &prepared.config_file {
         runtime
             .connect_mcp_servers(&file.mcp_servers(prepared.profile))
             .await?;
@@ -634,7 +675,8 @@ pub async fn launch(mut opts: DaemonOptions) -> Result<Launched, Box<dyn std::er
     daemon_cfg.sandbox_root = builtin_plugins
         .sandbox_enabled
         .then(|| sandbox_root.clone());
-    if let StoreLocation::Sqlite(path) = &db
+    if !read_only
+        && let StoreLocation::Sqlite(path) = &db
         && !no_attach
     {
         let dir = attach_dir.unwrap_or_else(crate::attach::default_dir);

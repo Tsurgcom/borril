@@ -199,3 +199,9 @@ rules = []
 # itself; it never takes keys from the environment.
 # [credentials]
 # store = "keychain"                   # keychain (the OS keychain) or file
+
+# Appearance of the `borril` terminal interface. The `borril` CLI reads this table itself.
+# --theme and BORRIL_THEME win over theme; /theme switches a running chat.
+# [ui]
+# theme = "ansi"                       # ansi, borril, daylight, nord, dracula,
+#                                      # gruvbox, solarized-dark, solarized-light, mono

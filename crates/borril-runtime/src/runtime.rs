@@ -1290,13 +1290,46 @@ impl BorrilRuntime {
         telemetry: TelemetryExporter,
         catalog: ModelCatalog,
     ) -> Self {
+        Self::with_telemetry_and_catalog_and_maintenance(store, hygiene, telemetry, catalog, true)
+    }
+
+    /// Builds a runtime over `store` and `catalog` that starts recovery, schedule and
+    /// idle-compaction sweeps only when `maintenance` is true.
+    ///
+    /// A read-only or inspection runtime passes `false`, so opening the store runs no work
+    /// of its own.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_providers::ModelCatalog;
+    /// use borril_runtime::{BorrilRuntime, OutputHygiene, SqliteStore, TelemetryExporter};
+    /// use std::sync::Arc;
+    ///
+    /// let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    /// let runtime = BorrilRuntime::with_telemetry_and_catalog_and_maintenance(
+    ///     store,
+    ///     OutputHygiene::default(),
+    ///     TelemetryExporter::disabled(),
+    ///     ModelCatalog::builtin_shared(),
+    ///     false,
+    /// );
+    /// # drop(runtime);
+    /// ```
+    pub fn with_telemetry_and_catalog_and_maintenance(
+        store: Arc<dyn BorrilStore>,
+        hygiene: OutputHygiene,
+        telemetry: TelemetryExporter,
+        catalog: ModelCatalog,
+        maintenance: bool,
+    ) -> Self {
         Self::construct(
             store,
             hygiene,
             telemetry,
             PricingRegistry::from_catalog(catalog),
             RuntimeConfig::default(),
-            true,
+            maintenance,
         )
     }
 

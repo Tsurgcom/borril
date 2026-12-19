@@ -25,9 +25,9 @@ borril repl support.py --db shop.db
 ```
 
 ```text
-support.py · agent support · user ada (login name) · shop.db
+● support.py · agent support · user ada (login name) · shop.db
 ⇄ attached: another process holds this agent and runs its tools; turns, approvals and answers are shared with every terminal
-/help lists commands · @ attaches a file · Ctrl-G opens $EDITOR · Ctrl-D exits
+/ for commands · @ for files · /help for keys · Ctrl+G edits in $VISUAL or $EDITOR
 › hi
 Hello from the app.
 ```
@@ -40,7 +40,7 @@ The terminal shows the conversation the app had with `ada` and can continue it. 
 | --- | --- |
 | `borril repl FILE` | Attaches. |
 | `borril chat` in a terminal | Attaches. |
-| `borril agent` in a terminal | Attaches. It refuses `--plan`, `--mode` and `--no-sandbox`, because the owner holds the mode and the sandbox. `/plan` works from any terminal. |
+| `borril agent` in a terminal | Attaches. It refuses `--plan`, `--mode` and `--no-sandbox` when attached or when the view is read-only, because the owner holds the mode and the sandbox. `/plan` works from any writable terminal. |
 | `borril run`, `chat -m`, `agent -m` | Exit with status 2 at once. |
 | `borril agents` | Reads the database without attaching. See [borril agents](/docs/cli/agents). |
 
@@ -56,7 +56,7 @@ A connection to the runtime has one of three roles: `host`, `client` or `observe
 | --- | --- |
 | host | Everything a client can, and register or replace tools, agents, plugins, hooks, developer rules and configuration. |
 | client | Send and steer messages, cancel, answer approvals and plan approvals, undo and redo, restore files, switch the model and the permission mode, add conversation rules, run commands and read history. |
-| observer | Read history, status, settings and usage, and follow events. Nothing else. |
+| observer | Read history, status, settings, checkpoints, model status, exports and usage, and follow events. Nothing else. |
 
 A terminal opened on your own user attaches as a client. A terminal opened on another user's agent without `--write` attaches as an observer, and the owner enforces that as well:
 
@@ -99,5 +99,6 @@ A Postgres database has no attach socket. See [Postgres](/docs/guides/postgres).
 | `--label LABEL` | What the banner calls the agent. Default: `agent`. |
 | `--no-reasoning` | Hide the model's reasoning. |
 | `--no-tools` | Hide tool calls. |
+| `--theme THEME` | Terminal colour theme preset. Default: `$BORRIL_THEME`, then `[ui] theme`, then `ansi`. |
 
 `Agent.repl()` hands over to `borril attach` only when stdin and stdout are terminals, the agent has not started and starts its own daemon, and the `borril` binary is installed. Otherwise, or with `BORRIL_REPL=python`, it runs the SDK's line-by-line chat.

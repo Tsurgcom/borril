@@ -10,6 +10,7 @@ use crate::sanitize::clean;
 use crate::screen::{Line, Span};
 use crate::theme::{Hue, Style};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use std::cell::RefCell;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
@@ -20,6 +21,7 @@ struct Fence {
     len: usize,
     indent: usize,
     code: Option<CodeState>,
+    diff: Option<Vec<String>>,
 }
 
 /// Renders a stream of Markdown text into terminal lines.
@@ -30,6 +32,7 @@ pub struct Markdown {
     fence: Option<Fence>,
     blank_pending: bool,
     started: bool,
+    preview_cache: RefCell<Option<Vec<Line>>>,
 }
 
 fn fence_open(line: &str) -> Option<(char, usize, usize, String)> {
@@ -73,6 +76,7 @@ impl Markdown {
             fence: None,
             blank_pending: false,
             started: false,
+            preview_cache: RefCell::new(None),
         }
     }
 
@@ -83,6 +87,7 @@ impl Markdown {
 
     /// Feeds more text and returns the lines it completed.
     pub fn push(&mut self, text: &str) -> Vec<Line> {
+        *self.preview_cache.get_mut() = None;
         self.partial.push_str(text);
         let mut out = Vec::new();
         while let Some(pos) = self.partial.find('\n') {
@@ -95,13 +100,19 @@ impl Markdown {
 
     /// Ends the stream and returns the lines still held back.
     pub fn finish(&mut self) -> Vec<Line> {
+        *self.preview_cache.get_mut() = None;
         let mut out = Vec::new();
         if !self.partial.is_empty() {
             let line = clean(&std::mem::take(&mut self.partial));
             self.line(&line, &mut out);
         }
         self.flush_block(&mut out);
-        self.fence = None;
+        if let Some(fence) = self.fence.take()
+            && let Some(diff) = fence.diff
+        {
+            let rendered = crate::diff::render(&diff.join("\n"), usize::MAX);
+            self.emit(&mut out, rendered);
+        }
         self.blank_pending = false;
         self.started = false;
         out
@@ -117,8 +128,32 @@ impl Markdown {
 
     /// The lines the unfinished block would render as now.
     pub fn preview(&self) -> Vec<Line> {
+        let cached = {
+            let cache = self.preview_cache.borrow();
+            (*cache).clone()
+        };
+        if let Some(lines) = cached {
+            return lines;
+        }
+        let lines = self.preview_lines();
+        *self.preview_cache.borrow_mut() = Some(lines.clone());
+        lines
+    }
+
+    fn preview_lines(&self) -> Vec<Line> {
         let partial = clean(&self.partial);
         if let Some(fence) = &self.fence {
+            if let Some(diff) = &fence.diff {
+                let mut lines = diff.clone();
+                if !partial.is_empty() {
+                    let strip = partial.len() - partial.trim_start_matches(' ').len();
+                    lines.push(partial[strip.min(fence.indent)..].to_string());
+                }
+                if lines.is_empty() {
+                    return Vec::new();
+                }
+                return crate::diff::render(&lines.join("\n"), usize::MAX);
+            }
             if partial.is_empty() {
                 return Vec::new();
             }
@@ -161,30 +196,47 @@ impl Markdown {
         let line = &line[strip.min(indent)..];
         match (code, &self.highlighter) {
             (Some(state), Some(hl)) => Line::styled(hl.line(state, line)),
-            _ => Line::styled(vec![Span::new(line, Style::hue(Hue::Code))]),
+            _ => Line::styled(vec![Span::new(line, Style::default())]),
         }
     }
 
     fn line(&mut self, line: &str, out: &mut Vec<Line>) {
         if let Some(mut fence) = self.fence.take() {
             if closes(&fence, line) {
+                if let Some(diff) = &fence.diff {
+                    let rendered = crate::diff::render(&diff.join("\n"), usize::MAX);
+                    self.emit(out, rendered);
+                }
                 let mark = Line::styled(vec![Span::new(line.trim(), Style::hue(Hue::Muted).dim())]);
                 self.emit(out, vec![mark]);
                 return;
             }
-            let rendered = self.code_line(&mut fence.code, fence.indent, line);
+            let indent = fence.indent;
+            if let Some(diff) = &mut fence.diff {
+                let strip = line.len() - line.trim_start_matches(' ').len();
+                diff.push(line[strip.min(indent)..].to_string());
+                self.fence = Some(fence);
+                return;
+            }
+            let rendered = self.code_line(&mut fence.code, indent, line);
             self.fence = Some(fence);
             self.emit(out, vec![rendered]);
             return;
         }
         if let Some((marker, len, indent, lang)) = fence_open(line) {
             self.flush_block(out);
-            let code = self.highlighter.as_ref().and_then(|hl| hl.start(&lang));
+            let is_diff = lang == "diff";
+            let code = if is_diff {
+                None
+            } else {
+                self.highlighter.as_ref().and_then(|hl| hl.start(&lang))
+            };
             self.fence = Some(Fence {
                 marker,
                 len,
                 indent,
                 code,
+                diff: is_diff.then(Vec::new),
             });
             let mark = Line::styled(vec![Span::new(line.trim(), Style::hue(Hue::Muted).dim())]);
             self.emit(out, vec![mark]);
@@ -234,10 +286,11 @@ impl Writer {
     fn style(&self) -> Style {
         let mut style = Style::default();
         if let Some(level) = self.heading {
-            style = Style::hue(Hue::Accent).bold();
-            if level == HeadingLevel::H1 {
-                style = style.underline();
-            }
+            style = match level {
+                HeadingLevel::H1 => Style::hue(Hue::Accent).bold().underline(),
+                HeadingLevel::H2 => Style::hue(Hue::Accent).bold(),
+                _ => Style::default().bold(),
+            };
         }
         if self.link.is_some() {
             style = Style::hue(Hue::Link).underline();
@@ -460,14 +513,16 @@ pub fn render_block(text: &str) -> Vec<Line> {
             Event::SoftBreak | Event::HardBreak => w.newline(true),
             Event::Rule => {
                 w.newline(false);
-                w.current = vec![Span::new(
-                    "─".repeat(RULE_WIDTH),
-                    Style::hue(Hue::Muted).dim(),
-                )];
+                w.current = vec![Span::new("─".repeat(RULE_WIDTH), Style::hue(Hue::Muted))];
                 w.newline(true);
             }
             Event::TaskListMarker(done) => {
-                w.push(if done { "[x] " } else { "[ ] " }, Style::hue(Hue::Accent))
+                let (marker, hue) = if done {
+                    ("[x] ", Hue::Success)
+                } else {
+                    ("[ ] ", Hue::Muted)
+                };
+                w.push(marker, Style::hue(hue))
             }
             Event::FootnoteReference(name) => w.push(&format!("[{name}]"), Style::default()),
             Event::InlineMath(m) | Event::DisplayMath(m) => w.push(&m, Style::hue(Hue::Code)),
@@ -646,5 +701,124 @@ mod tests {
         assert_eq!(texts(&md.preview()), ["ls"]);
         assert_eq!(texts(&md.finish()), ["ls"]);
         assert!(md.is_empty());
+    }
+
+    #[test]
+    fn preview_cache_stays_correct_as_the_block_changes() {
+        let mut md = Markdown::new(None);
+        assert!(md.preview().is_empty());
+        assert!(md.preview_cache.borrow().is_some());
+        assert!(md.push("Hello **wor").is_empty());
+        assert!(md.preview_cache.borrow().is_none());
+        let first = md.preview();
+        assert_eq!(texts(&first), ["Hello **wor"]);
+        assert_eq!(md.preview(), first);
+        assert!(md.push("ld**\nmore").is_empty());
+        assert!(md.preview_cache.borrow().is_none());
+        let second = md.preview();
+        assert_eq!(texts(&second), ["Hello world", "more"]);
+        assert_eq!(texts(&md.finish()), ["Hello world", "more"]);
+        assert!(md.preview_cache.borrow().is_none());
+        assert!(md.preview().is_empty());
+        assert!(md.is_empty());
+    }
+
+    #[test]
+    fn headings_tasks_quotes_and_rules_keep_a_readable_hierarchy() {
+        let lines = Markdown::render(
+            "# One\n## Two\n### Three\n\n> quoted\n\n---\n\n- [x] done\n- [ ] todo\n",
+            None,
+        );
+        let rule = "────────────────────────────────────────";
+        assert_eq!(
+            texts(&lines),
+            [
+                "One",
+                "Two",
+                "Three",
+                "",
+                "│ quoted",
+                "",
+                rule,
+                "",
+                "• [x] done",
+                "• [ ] todo"
+            ]
+        );
+        let span = |line: &str, text: &str| {
+            lines
+                .iter()
+                .find(|l| l.text == line)
+                .unwrap()
+                .spans
+                .iter()
+                .find(|s| s.text == text)
+                .unwrap()
+                .style
+        };
+        assert_eq!(
+            span("One", "One"),
+            Style::hue(Hue::Accent).bold().underline()
+        );
+        assert_eq!(span("Two", "Two"), Style::hue(Hue::Accent).bold());
+        assert_eq!(span("Three", "Three"), Style::default().bold());
+        assert_eq!(span("│ quoted", "quoted").hue, Hue::Default);
+        assert_eq!(span(rule, rule).hue, Hue::Muted);
+        assert_eq!(span("• [x] done", "[x] ").hue, Hue::Success);
+        assert_eq!(span("• [ ] todo", "[ ] ").hue, Hue::Muted);
+    }
+
+    #[test]
+    fn unknown_and_missing_code_languages_use_the_default_hue() {
+        let hl = Some(Arc::new(Highlighter::new()));
+        let lines = Markdown::render("```nosuchlang\nplain\n```\n\n```\nbare\n```\n", hl);
+        assert_eq!(
+            texts(&lines),
+            ["```nosuchlang", "plain", "```", "", "```", "bare", "```"]
+        );
+        for text in ["plain", "bare"] {
+            let line = lines.iter().find(|l| l.text == text).unwrap();
+            assert_eq!(line.spans.len(), 1);
+            assert_eq!(line.spans[0].text, text);
+            assert_eq!(line.spans[0].style, Style::default());
+        }
+        for fence in lines.iter().filter(|l| l.text.starts_with("```")) {
+            assert_eq!(fence.spans[0].style, Style::hue(Hue::Muted).dim());
+        }
+    }
+
+    #[test]
+    fn diff_fences_colour_added_and_removed_lines() {
+        let doc = "```diff\n@@ -1,2 +1,2 @@\n-old\n+new\n same\n```\n";
+        let lines = Markdown::render(doc, None);
+        assert_eq!(
+            texts(&lines),
+            ["```diff", "1 - old", "1 + new", "2   same", "```"]
+        );
+        assert_eq!(lines[1].spans[2].style.hue, Hue::Removed);
+        assert_eq!(lines[2].spans[2].style.hue, Hue::Added);
+        assert_eq!(lines[3].spans[2].style.hue, Hue::Default);
+        assert_eq!(lines[0].spans[0].style, Style::hue(Hue::Muted).dim());
+        assert_eq!(lines[4].spans[0].style, Style::hue(Hue::Muted).dim());
+        assert_eq!(
+            texts(&Markdown::render("```diff\n-old\n+new", None)),
+            ["```diff", "- old", "+ new"]
+        );
+        let hl: Option<Arc<Highlighter>> = None;
+        for cut in (1..doc.len()).filter(|i| doc.is_char_boundary(*i)) {
+            assert_eq!(streamed(doc, &[cut], &hl), lines, "split at {cut}");
+        }
+    }
+
+    #[test]
+    fn diff_fence_preview_shows_its_pending_lines() {
+        let mut md = Markdown::new(None);
+        assert_eq!(
+            texts(&md.push("```diff\n@@ -1 +1 @@\n-old\n+ne")),
+            ["```diff"]
+        );
+        assert_eq!(texts(&md.preview()), ["1 - old", "1 + ne"]);
+        assert_eq!(texts(&md.push("w\n```\n")), ["1 - old", "1 + new", "```"]);
+        assert!(md.preview().is_empty());
     }
 }

@@ -120,10 +120,14 @@ impl AttachmentSummary {
     /// Summarises `part`, leaving its content out.
     pub fn of(part: &borril_kernel::ContentPart) -> Self {
         match part {
-            borril_kernel::ContentPart::Text { .. } => Self {
+            borril_kernel::ContentPart::Text { text } => Self {
                 kind: "text".into(),
                 media_type: None,
-                filename: None,
+                filename: text
+                    .strip_prefix("<file path=\"")
+                    .and_then(|rest| rest.split_once("\">"))
+                    .map(|(path, _)| path.to_string())
+                    .filter(|path| !path.is_empty()),
             },
             borril_kernel::ContentPart::Image { media_type, .. } => Self {
                 kind: "image".into(),
@@ -484,5 +488,26 @@ pub fn host_event_turn_id(ev: &HostEvent) -> &str {
             check_id: turn_id, ..
         } => turn_id.as_str(),
         HostEvent::TurnsUndone(report) | HostEvent::TurnsRedone(report) => report.op_id.as_str(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use borril_kernel::ContentPart;
+
+    #[test]
+    fn text_file_attachments_keep_their_mentioned_path() {
+        let part = ContentPart::Text {
+            text: "<file path=\"notes.md\">\nhello\n</file>".into(),
+        };
+        assert_eq!(
+            AttachmentSummary::of(&part).filename.as_deref(),
+            Some("notes.md")
+        );
+        let plain = ContentPart::Text {
+            text: "plain text".into(),
+        };
+        assert_eq!(AttachmentSummary::of(&plain).filename, None);
     }
 }

@@ -22,7 +22,7 @@ echo "Summarize what you know about me." | borril chat
 
 The agent is Borril's personal preset. It has a general assistant prompt that treats memories as fallible, and it recalls from its memory vault on every turn. You can switch it to any model in the catalog with `/model`. Its name in the database is `chat`, so `borril agents show chat` inspects it.
 
-The model is `--model`, else `BORRIL_MODEL`, else `anthropic/claude-sonnet-5-5`. Before the first turn, `chat` checks that the model's provider has credentials in Borril's credential store. In a terminal it asks for the provider and key. Otherwise it stops with status 2:
+The model is `--model`, else `BORRIL_MODEL`, else `anthropic/claude-sonnet-5-5`. Before the first turn, a writable `chat` checks that the model's provider has credentials in Borril's credential store. In a terminal it asks for the provider and key; a read-only view of another user's agent opens without credentials. Otherwise it stops with status 2:
 
 ```text
 borril: no credentials for the "anthropic" provider of anthropic/claude-sonnet-5-5: run `borril connect anthropic` to store its API key, or choose another model with --model or BORRIL_MODEL. borril reads provider keys only from its credential store, never from the environment; `borril connect --list` shows what is stored
@@ -61,6 +61,7 @@ The user is your login name unless you pass `--user`. A conversation from before
 | `--usage` | Print the turn's tokens and cost to stderr. |
 | `--no-reasoning` | Hide the model's reasoning. |
 | `--no-tools` | Hide tool calls. |
+| `--theme THEME` | Terminal colour theme preset. Interactive sessions use `$BORRIL_THEME`, then `[ui] theme`, then `ansi` when this is omitted; one-turn runs validate only an explicit `--theme`. |
 
 The one-turn options behave as they do for `borril run`. [One-turn options](/docs/cli/run-and-repl#one-turn-options) describes approvals and dialog answers in detail.
 
@@ -115,7 +116,7 @@ borril chat -m "Which seat do I like?" --jsonl
 ```
 
 ```text
-{"agent":"chat","borril_version":"0.3.0","model":"anthropic/claude-sonnet-5-5","protocol_version":"0.16","type":"start","user":"ada"}
+{"agent":"chat","borril_version":"1.0.0","model":"anthropic/claude-sonnet-5-5","protocol_version":"0.16","type":"start","user":"ada"}
 {"event":{"port_id":"ask","turn_id":"turn_4949…","type":"turn_started"},"type":"event"}
 {"event":{"source":{"kind":"host"},"steer":false,"text":"Which seat do I like?","turn_id":"turn_4949…","type":"user_message"},"type":"event"}
 {"event":{"item_id":"msg_turn_4949…_1","stream_gen":1,"turn_id":"turn_4949…","type":"message_start"},"type":"event"}

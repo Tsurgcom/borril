@@ -50,7 +50,7 @@ When `BORRIL_HOME` is unset, the folder is `$XDG_DATA_HOME/borril/projects`, els
 | `--temp` | Run in memory: keep no conversation, no checkpoints and no database. |
 | `--db PATH` | Keep the conversation in `PATH` instead of the project's database. |
 
-`/clear` asks for confirmation, then deletes your conversation and memory in this project. The agent continues empty. [The borril command](/docs/cli) explains users, `--write` and `--temp` for every subcommand.
+`/clear` asks for confirmation, then deletes your conversation, memory and persisted input history in this project and resets the terminal's mode and model. The agent continues empty. [The borril command](/docs/cli) explains users, `--write` and `--temp` for every subcommand.
 
 When a second terminal runs `borril agent` in a project that another terminal already serves, it attaches to that process instead of opening the database again. Both terminals see the same conversation, and either can type. A one-turn run, such as `-m`, does not attach. It fails at once while another process holds the project. See [Attach to a running agent](/docs/cli/attach).
 
@@ -237,7 +237,9 @@ borril: ~/.config/borril/borril.toml: unknown key 'agent.mood'; expected one of 
 `secret_paths` replaces the default list. It does not add to it. To add a pattern, copy the defaults above into your list and append yours, or the files they cover stop being secret.
 </Callout>
 
-`--plan`, `--mode` and `--no-sandbox` change the process that runs the agent. A terminal that attaches to an agent another terminal runs refuses them, because the mode and the sandbox belong to that process. Use `/plan` in any terminal instead, or quit the other terminal first.
+`--plan`, `--mode` and `--no-sandbox` change the process that runs the agent. A terminal that attaches to an agent another terminal runs refuses them, because the mode and the sandbox belong to that process. Use `/plan` in any terminal instead, or quit the other terminal first. A read-only view of another user's agent refuses them too; pass `--write` to change that agent.
+
+`borril agent` needs credentials for its model before a writable terminal or one-turn run starts. A read-only view of another user's agent opens without them, showing stored history, mode, model and pending questions while refusing changes.
 
 ## Options
 
@@ -262,6 +264,7 @@ borril: ~/.config/borril/borril.toml: unknown key 'agent.mood'; expected one of 
 | `--usage` | Print the turn's tokens and cost to stderr. |
 | `--no-reasoning` | Hide the model's reasoning. |
 | `--no-tools` | Hide tool calls. |
+| `--theme THEME` | Terminal colour theme preset. Interactive sessions use `$BORRIL_THEME`, then `[ui] theme`, then `ansi` when this is omitted; one-turn runs validate only an explicit `--theme`. |
 
 A one-turn run that ends suspended, waiting for your approval, exits with status 3. Approve or reject it with another one-turn run:
 

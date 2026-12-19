@@ -1,6 +1,13 @@
 //! Named colours of the interface, so the look can change in one place.
 
 use crossterm::style::Color;
+use serde_json::{Map, Value};
+
+/// The theme used when none is chosen.
+pub const DEFAULT_THEME: &str = "ansi";
+
+/// The environment variable that selects a theme.
+pub const THEME_ENV: &str = "BORRIL_THEME";
 
 /// What a piece of text means, which the theme turns into a colour.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -24,7 +31,7 @@ pub enum Hue {
     Removed,
     /// Tool names.
     Tool,
-    /// Inline code and unhighlighted code blocks.
+    /// Inline code, unhighlighted or indented code blocks, and inline or display math.
     Code,
     /// Link text and URLs.
     Link,
@@ -100,7 +107,9 @@ impl Style {
 /// The colour of each [`Hue`]. `None` keeps the terminal's foreground.
 ///
 /// The default uses the sixteen ANSI colours, which every terminal theme already adapts to
-/// a dark or a light background, so text stays readable on both.
+/// a dark or a light background, so text stays readable on both. The named themes use the
+/// 256-colour palette and are chosen explicitly with `--theme`, `BORRIL_THEME`, `[ui] theme`
+/// or `/theme`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Theme {
     /// Name of the theme.
@@ -142,7 +151,7 @@ pub struct Theme {
 impl Default for Theme {
     fn default() -> Self {
         Self {
-            name: "ansi",
+            name: DEFAULT_THEME,
             muted: None,
             accent: Some(Color::Cyan),
             error: Some(Color::Red),
@@ -163,7 +172,201 @@ impl Default for Theme {
     }
 }
 
+fn palette(name: &'static str, colors: [Option<u8>; 16]) -> Theme {
+    let c = |n: Option<u8>| n.map(Color::AnsiValue);
+    Theme {
+        name,
+        muted: c(colors[0]),
+        accent: c(colors[1]),
+        error: c(colors[2]),
+        warn: c(colors[3]),
+        success: c(colors[4]),
+        added: c(colors[5]),
+        removed: c(colors[6]),
+        tool: c(colors[7]),
+        code: c(colors[8]),
+        link: c(colors[9]),
+        keyword: c(colors[10]),
+        string: c(colors[11]),
+        comment: c(colors[12]),
+        number: c(colors[13]),
+        function: c(colors[14]),
+        r#type: c(colors[15]),
+    }
+}
+
 impl Theme {
+    /// The names of the built-in themes, the default first.
+    pub const fn names() -> &'static [&'static str] {
+        &[
+            "ansi",
+            "borril",
+            "daylight",
+            "nord",
+            "dracula",
+            "gruvbox",
+            "solarized-dark",
+            "solarized-light",
+            "mono",
+        ]
+    }
+
+    /// The theme with the given name, or `None` when no built-in has that name.
+    pub fn named(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "ansi" | "default" | "system" => Some(Self::default()),
+            "borril" => Some(palette(
+                "borril",
+                [
+                    Some(245),
+                    Some(39),
+                    Some(203),
+                    Some(221),
+                    Some(114),
+                    Some(114),
+                    Some(203),
+                    Some(75),
+                    Some(116),
+                    Some(75),
+                    Some(177),
+                    Some(114),
+                    Some(242),
+                    Some(221),
+                    Some(75),
+                    Some(80),
+                ],
+            )),
+            "daylight" => Some(palette(
+                "daylight",
+                [
+                    Some(59),
+                    Some(25),
+                    Some(124),
+                    Some(94),
+                    Some(29),
+                    Some(29),
+                    Some(124),
+                    Some(61),
+                    Some(25),
+                    Some(25),
+                    Some(127),
+                    Some(29),
+                    Some(243),
+                    Some(130),
+                    Some(61),
+                    Some(30),
+                ],
+            )),
+            "nord" => Some(palette(
+                "nord",
+                [
+                    Some(245),
+                    Some(110),
+                    Some(167),
+                    Some(221),
+                    Some(150),
+                    Some(150),
+                    Some(167),
+                    Some(109),
+                    Some(116),
+                    Some(109),
+                    Some(176),
+                    Some(150),
+                    Some(243),
+                    Some(179),
+                    Some(110),
+                    Some(116),
+                ],
+            )),
+            "dracula" => Some(palette(
+                "dracula",
+                [
+                    Some(245),
+                    Some(141),
+                    Some(203),
+                    Some(228),
+                    Some(120),
+                    Some(120),
+                    Some(203),
+                    Some(117),
+                    Some(117),
+                    Some(141),
+                    Some(212),
+                    Some(228),
+                    Some(243),
+                    Some(141),
+                    Some(120),
+                    Some(117),
+                ],
+            )),
+            "gruvbox" => Some(palette(
+                "gruvbox",
+                [
+                    Some(245),
+                    Some(214),
+                    Some(167),
+                    Some(214),
+                    Some(142),
+                    Some(142),
+                    Some(167),
+                    Some(109),
+                    Some(109),
+                    Some(109),
+                    Some(168),
+                    Some(142),
+                    Some(245),
+                    Some(208),
+                    Some(142),
+                    Some(109),
+                ],
+            )),
+            "solarized-dark" => Some(palette(
+                "solarized-dark",
+                [
+                    Some(241),
+                    Some(37),
+                    Some(160),
+                    Some(136),
+                    Some(64),
+                    Some(64),
+                    Some(160),
+                    Some(33),
+                    Some(37),
+                    Some(33),
+                    Some(125),
+                    Some(64),
+                    Some(241),
+                    Some(166),
+                    Some(33),
+                    Some(37),
+                ],
+            )),
+            "solarized-light" => Some(palette(
+                "solarized-light",
+                [
+                    Some(240),
+                    Some(30),
+                    Some(160),
+                    Some(136),
+                    Some(64),
+                    Some(64),
+                    Some(160),
+                    Some(25),
+                    Some(30),
+                    Some(25),
+                    Some(125),
+                    Some(64),
+                    Some(244),
+                    Some(166),
+                    Some(25),
+                    Some(30),
+                ],
+            )),
+            "mono" | "plain" => Some(palette("mono", [None; 16])),
+            _ => None,
+        }
+    }
+
     /// The colour of `hue`.
     pub fn color(&self, hue: Hue) -> Option<Color> {
         match hue {
@@ -190,5 +393,257 @@ impl Theme {
     /// Whether `hue` is drawn faint, as muted text and comments are.
     pub fn faint(&self, hue: Hue) -> bool {
         matches!(hue, Hue::Muted | Hue::Comment)
+    }
+}
+
+/// The `[ui]` settings the terminal interface reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UiConfig {
+    /// The preset named by `[ui] theme`, already validated.
+    pub theme: Option<String>,
+}
+
+impl UiConfig {
+    /// Reads and validates the `[ui]` table.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming `ui.<key>` for an unknown key, a wrong type or an unknown theme.
+    pub fn from_table(table: &Map<String, Value>) -> Result<Self, String> {
+        for key in table.keys() {
+            if key != "theme" {
+                return Err(format!("unknown key 'ui.{key}'; expected ui.theme"));
+            }
+        }
+        let theme = match table.get("theme") {
+            None => None,
+            Some(Value::String(name)) => Some(
+                Theme::named(name)
+                    .ok_or_else(|| {
+                        format!(
+                            "ui.theme: unknown theme {name:?}; choose one of {}",
+                            Theme::names().join(", ")
+                        )
+                    })?
+                    .name
+                    .to_string(),
+            ),
+            Some(_) => return Err("ui.theme must be a string naming a theme".into()),
+        };
+        Ok(Self { theme })
+    }
+}
+
+/// Validates the `[ui]` table of a loaded config file, naming the file on error.
+///
+/// # Errors
+///
+/// Returns a message naming `ui.<key>` for an unknown key, a wrong type or an unknown theme.
+pub fn config_ui(file: &borril_runtime::ConfigFile) -> Result<UiConfig, String> {
+    UiConfig::from_table(&file.ui).map_err(|e| format!("{}: {e}", file.path.display()))
+}
+
+/// What `/theme [NAME]` asks the interface to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ThemeCommand {
+    /// Show the preset list.
+    List,
+    /// Select a preset.
+    Select(Theme),
+}
+
+/// Parses the argument of `/theme`.
+///
+/// # Errors
+///
+/// Returns a message listing the valid themes when the name is unknown.
+pub fn parse_theme_command(arg: &str) -> Result<ThemeCommand, String> {
+    let arg = arg.trim();
+    if arg.is_empty() || arg.eq_ignore_ascii_case("list") {
+        return Ok(ThemeCommand::List);
+    }
+    Theme::named(arg).map(ThemeCommand::Select).ok_or_else(|| {
+        format!(
+            "unknown theme {arg:?}; choose one of {}",
+            Theme::names().join(", ")
+        )
+    })
+}
+
+/// Resolves the theme from the flag, `BORRIL_THEME`, `[ui] theme` and the default.
+///
+/// # Errors
+///
+/// Returns a message naming the source when `--theme` is given but is empty or not a known
+/// theme, or when a non-empty `BORRIL_THEME` or `ui.theme` value is not a known theme.
+/// Blank environment and config values are ignored.
+pub fn resolve_theme(
+    flag: Option<&str>,
+    env: Option<&str>,
+    config: Option<&str>,
+) -> Result<Theme, String> {
+    let picked = flag
+        .map(|value| ("--theme", value.trim()))
+        .or_else(|| {
+            env.map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|value| (THEME_ENV, value))
+        })
+        .or_else(|| {
+            config
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|value| ("ui.theme", value))
+        });
+    match picked {
+        None => Ok(Theme::default()),
+        Some((source, value)) => Theme::named(value).ok_or_else(|| {
+            format!(
+                "{source}: unknown theme {value:?}; choose one of {}",
+                Theme::names().join(", ")
+            )
+        }),
+    }
+}
+
+/// Checks an explicit `--theme` value without reading the environment or config file.
+///
+/// # Errors
+///
+/// Returns a message naming `--theme` when the value is not a known theme.
+pub fn validate_flag(flag: Option<&str>) -> Result<(), String> {
+    if flag.is_none() {
+        return Ok(());
+    }
+    resolve_theme(flag, None, None).map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_theme_maps_every_semantic_hue() {
+        let theme = Theme::default();
+        assert_eq!(theme.name, "ansi");
+        assert_eq!(theme.color(Hue::Default), None);
+        assert_eq!(theme.color(Hue::Accent), Some(Color::Cyan));
+        assert_eq!(theme.color(Hue::Error), Some(Color::Red));
+        assert_eq!(theme.color(Hue::Added), Some(Color::Green));
+        assert_eq!(theme.color(Hue::Removed), Some(Color::Red));
+        assert!(theme.faint(Hue::Muted));
+        assert!(theme.faint(Hue::Comment));
+        assert!(!theme.faint(Hue::Accent));
+    }
+
+    #[test]
+    fn every_named_theme_resolves_and_unknown_names_fail() {
+        assert_eq!(Theme::names()[0], DEFAULT_THEME);
+        for name in Theme::names() {
+            let theme = Theme::named(name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!(theme.name, *name);
+        }
+        assert_eq!(Theme::named("Dracula").unwrap().name, "dracula");
+        assert_eq!(Theme::named("default").unwrap().name, "ansi");
+        assert!(Theme::named("no-such-theme").is_none());
+        for hue in [
+            Hue::Default,
+            Hue::Muted,
+            Hue::Accent,
+            Hue::Error,
+            Hue::Warn,
+            Hue::Success,
+            Hue::Added,
+            Hue::Removed,
+            Hue::Tool,
+            Hue::Code,
+            Hue::Link,
+            Hue::Keyword,
+            Hue::String,
+            Hue::Comment,
+            Hue::Number,
+            Hue::Function,
+            Hue::Type,
+        ] {
+            let mono = Theme::named("mono").unwrap();
+            assert_eq!(mono.color(hue), None);
+        }
+        assert_ne!(Theme::named("nord").unwrap(), Theme::default());
+    }
+
+    #[test]
+    fn ui_config_and_resolution_validate_values_and_precedence() {
+        let mut table = Map::new();
+        table.insert("theme".into(), Value::String(" Nord ".into()));
+        assert_eq!(
+            UiConfig::from_table(&table).unwrap().theme.as_deref(),
+            Some("nord")
+        );
+        table.insert("them".into(), Value::String("nord".into()));
+        assert!(
+            UiConfig::from_table(&table)
+                .unwrap_err()
+                .contains("ui.them")
+        );
+        table.remove("them");
+        table.insert("theme".into(), Value::String("nope".into()));
+        assert!(
+            UiConfig::from_table(&table)
+                .unwrap_err()
+                .contains("ui.theme")
+        );
+        table.insert("theme".into(), Value::Bool(true));
+        assert!(UiConfig::from_table(&table).is_err());
+
+        assert_eq!(
+            resolve_theme(Some("dracula"), Some("nord"), Some("ansi"))
+                .unwrap()
+                .name,
+            "dracula"
+        );
+        assert_eq!(
+            resolve_theme(None, Some("gruvbox"), Some("nord"))
+                .unwrap()
+                .name,
+            "gruvbox"
+        );
+        assert_eq!(
+            resolve_theme(None, None, Some("daylight")).unwrap().name,
+            "daylight"
+        );
+        assert_eq!(resolve_theme(None, Some(" "), None).unwrap().name, "ansi");
+        assert!(resolve_theme(Some(""), None, None).is_err());
+        assert!(
+            resolve_theme(None, Some("nope"), None)
+                .unwrap_err()
+                .starts_with(THEME_ENV)
+        );
+        assert!(parse_theme_command(" list ").unwrap() == ThemeCommand::List);
+        assert!(matches!(
+            parse_theme_command("Nord"),
+            Ok(ThemeCommand::Select(t)) if t.name == "nord"
+        ));
+        assert!(parse_theme_command("nope").is_err());
+    }
+    #[test]
+    fn config_ui_names_the_file_and_validate_flag_names_the_flag() {
+        let file = borril_runtime::ConfigFile::parse(
+            std::path::Path::new("/etc/borril/borril.toml"),
+            "[ui]\ntheme = \"nord\"\n",
+        )
+        .unwrap();
+        assert_eq!(config_ui(&file).unwrap().theme.as_deref(), Some("nord"));
+        let bad = borril_runtime::ConfigFile::parse(
+            std::path::Path::new("/etc/borril/borril.toml"),
+            "[ui]\nthem = \"nord\"\n",
+        )
+        .unwrap();
+        let err = config_ui(&bad).unwrap_err();
+        assert!(err.starts_with("/etc/borril/borril.toml: "), "{err}");
+        assert!(err.contains("ui.them"), "{err}");
+        assert!(validate_flag(None).is_ok());
+        assert!(validate_flag(Some("nord")).is_ok());
+        let err = validate_flag(Some("nope")).unwrap_err();
+        assert!(err.starts_with("--theme:"), "{err}");
     }
 }

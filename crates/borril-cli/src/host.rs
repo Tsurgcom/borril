@@ -169,9 +169,14 @@ pub async fn serve_host<R, W>(
     let daemon_args = handshake.daemon_args.clone();
     let opened = open_or_attach_opt(db.as_deref(), !who.writable, &label, || {
         let args = daemon_args.clone();
+        let read_only = !who.writable;
         async move {
             let opts = daemon_options(args).map_err(Box::<dyn std::error::Error>::from)?;
-            crate::connect::launch_with_store(opts).await
+            if read_only {
+                crate::connect::launch_read_only(opts).await
+            } else {
+                crate::connect::launch_with_store(opts).await
+            }
         }
     })
     .await;
@@ -195,7 +200,7 @@ pub async fn serve_host<R, W>(
         }
     };
     let runtime = launched.runtime.clone();
-    let db = launched.db.to_string();
+    let db = crate::input_history::display_db(&launched.db.to_string());
     let serving = tokio::spawn(borrild::run_stdio_streams(
         launched.runtime.clone(),
         reader,
@@ -245,7 +250,8 @@ async fn attached(
     closed: CancellationToken,
 ) {
     let db = db.unwrap_or_default();
-    if let Err(e) = check_attached(&remote, &template_id, &db).await {
+    let shown = crate::input_history::display_db(&db);
+    if let Err(e) = check_attached(&remote, &template_id, &shown).await {
         let _ = ready.send(Err(e));
         closed.cancel();
         return;
@@ -254,7 +260,7 @@ async fn attached(
         backend: Backend::Remote(remote.clone()),
         template_id,
         who,
-        db,
+        db: shown,
     }));
     remote.gone().cancelled().await;
     closed.cancel();

@@ -72,6 +72,10 @@ async fn agents_reads_a_database_a_live_host_holds_without_touching_it() {
 
     let show = borril(&db, &["agents", "show", "coach", "--user", "bob"]);
     assert_eq!(show.status.code(), Some(1));
+    let shown = borril(&db, &["agents", "show", "coach", "--user", "ada", "--json"]);
+    assert!(shown.status.success(), "{shown:?}");
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert!(shown.get("active_subagents").is_none(), "{shown}");
 
     let after = runtime
         .inspect(&borril_kernel::InstanceId::new("coach", "ada"))
@@ -511,6 +515,239 @@ async fn agents_delete_removes_one_users_agent_or_every_users() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_delete_removes_the_users_input_history_across_database_aliases() {
+    let dir = temp_dir("borril_cli_delete_history");
+    let home = temp_dir("borril_cli_delete_history_home");
+    let db = dir.join("coach.borril.db");
+    let launched = seeded(&db).await;
+    launched
+        .runtime
+        .shutdown_with_timeout(std::time::Duration::from_secs(5))
+        .await;
+    drop(launched);
+    let db_text = db.to_string_lossy().into_owned();
+    let history =
+        borril_cli::input_history::path(&home, "coach", "ada", &format!("sqlite://{db_text}"));
+    assert_eq!(
+        history,
+        borril_cli::input_history::path(&home, "coach", "ada", &db_text)
+    );
+    borril_cli::input_history::append(&history, "remember me").unwrap();
+    assert!(history.is_file());
+    let output = Command::new(env!("CARGO_BIN_EXE_borril"))
+        .args([
+            "agents", "delete", "coach", "--user", "ada", "--write", "--yes",
+        ])
+        .arg("--db")
+        .arg("coach.borril.db")
+        .current_dir(&dir)
+        .env("USER", "ada")
+        .env("BORRIL_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!history.exists());
+
+    let notes_history = borril_cli::input_history::path(&home, "notes", "ada", &db_text);
+    borril_cli::input_history::append(&notes_history, "remember notes").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_borril"))
+        .args([
+            "agents", "delete", "notes", "--user", "ada", "--write", "--yes",
+        ])
+        .arg("--db")
+        .arg(format!("sqlite://{db_text}"))
+        .env("USER", "ada")
+        .env("BORRIL_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!notes_history.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_delete_reports_input_history_removal_failure() {
+    let dir = temp_dir("borril_cli_delete_history_fail");
+    let home = temp_dir("borril_cli_delete_history_fail_home");
+    let db = dir.join("coach.borril.db");
+    let launched = seeded(&db).await;
+    launched
+        .runtime
+        .shutdown_with_timeout(std::time::Duration::from_secs(5))
+        .await;
+    drop(launched);
+    let db_text = db.to_string_lossy().into_owned();
+    let history = borril_cli::input_history::path(&home, "coach", "ada", &db_text);
+    std::fs::create_dir_all(&history).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_borril"))
+        .args([
+            "agents", "delete", "coach", "--user", "ada", "--write", "--yes", "--json",
+        ])
+        .arg("--db")
+        .arg(&db)
+        .env("USER", "ada")
+        .env("BORRIL_HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["deleted"][0]["instance_id"], "coach:ada");
+    assert_eq!(report["history_errors"][0]["instance_id"], "coach:ada");
+    assert!(
+        report["history_errors"][0]["error"]
+            .as_str()
+            .is_some_and(|e| !e.is_empty()),
+        "{report}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("input history"),
+        "{output:?}"
+    );
+    assert!(history.is_dir());
+
+    let retry = Command::new(env!("CARGO_BIN_EXE_borril"))
+        .args([
+            "agents", "delete", "coach", "--user", "ada", "--write", "--yes", "--json",
+        ])
+        .arg("--db")
+        .arg(&db)
+        .env("USER", "ada")
+        .env("BORRIL_HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(retry.status.code(), Some(1), "{retry:?}");
+    let report: serde_json::Value = serde_json::from_slice(&retry.stdout).unwrap();
+    assert_eq!(report["deleted"].as_array().unwrap().len(), 0);
+    assert_eq!(report["history_errors"][0]["instance_id"], "coach:ada");
+
+    std::fs::remove_dir_all(&history).unwrap();
+    std::fs::write(&history, "\"remember me\"\n").unwrap();
+    let cleaned = Command::new(env!("CARGO_BIN_EXE_borril"))
+        .args([
+            "agents", "delete", "coach", "--user", "ada", "--write", "--yes", "--json",
+        ])
+        .arg("--db")
+        .arg(&db)
+        .env("USER", "ada")
+        .env("BORRIL_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(cleaned.status.success(), "{cleaned:?}");
+    assert!(!history.exists());
+    let report: serde_json::Value = serde_json::from_slice(&cleaned.stdout).unwrap();
+    assert!(report.get("history_errors").is_none(), "{report}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn invalid_ui_theme_is_rejected_before_key_drop_or_attach_daemon_start() {
+    let dir = temp_dir("borril_cli_theme_preflight");
+    let config = dir.join("borril.toml");
+    std::fs::write(&config, "[ui]\ntheme = \"nope\"\n").unwrap();
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    for args in [
+        &["attach", "--wire-in", "999999", "--wire-out", "999998"][..],
+        &["connect", "--list"][..],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_borril"))
+            .args(args)
+            .env("BORRIL_CONFIG", &config)
+            .env("BORRIL_HOME", &home)
+            .env("ANTHROPIC_API_KEY", "sk-ant-env-test")
+            .env("USER", "ada")
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("ui.theme"), "{args:?}: {stderr}");
+        assert!(
+            !stderr.contains("ignoring ANTHROPIC_API_KEY"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("host's pipes"), "{args:?}: {stderr}");
+        assert!(!home.join("credentials.toml").exists());
+    }
+
+    let one_turn = Command::new(env!("CARGO_BIN_EXE_borril"))
+        .args(["chat", "-m", "hi", "--temp"])
+        .env("BORRIL_CONFIG", &config)
+        .env("BORRIL_HOME", &home)
+        .env("USER", "ada")
+        .output()
+        .unwrap();
+    assert_eq!(one_turn.status.code(), Some(2), "{one_turn:?}");
+    let stderr = String::from_utf8_lossy(&one_turn.stderr);
+    assert!(!stderr.contains("ui.theme"), "{stderr}");
+    assert!(stderr.contains("no credentials for"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn observer_links_run_model_export_and_checkpoint_reads() {
+    use borril_cli::link::{Backend, Submitted};
+    let dir = temp_dir("borril_cli_observer_read");
+    let db = dir.join("coach.borril.db");
+    let launched = seeded(&db).await;
+    let attach =
+        borrild::serve_attach_in_process(launched.runtime.clone(), launched.config.clone());
+    assert!(attach.is_some());
+    let socket = borrild::attach::socket_path(&db).unwrap();
+    let remote = borril_cli::link::Remote::connect(&socket, true, "viewer".into())
+        .await
+        .unwrap();
+    let link = Backend::Remote(remote).session("coach", "bob".into());
+
+    let Submitted::Command(model) = link
+        .invoke_command("model", serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("model is a command");
+    };
+    assert_eq!(model.name, "model");
+    assert_eq!(model.result["current"]["model"], "demo-1");
+
+    let Submitted::Command(export) = link
+        .invoke_command("export", serde_json::json!({}))
+        .await
+        .unwrap()
+    else {
+        panic!("export is a command");
+    };
+    assert_eq!(export.name, "export");
+    assert!(
+        export.result["history"]
+            .as_array()
+            .is_some_and(|history| !history.is_empty()),
+        "{}",
+        export.result
+    );
+
+    match link
+        .invoke_command("checkpoints", serde_json::json!({}))
+        .await
+    {
+        Ok(Submitted::Command(outcome)) => assert!(outcome.result.is_array()),
+        Err(e) => {
+            assert!(!e.contains("not permitted"), "{e}");
+            assert!(e.contains("checkpoint"), "{e}");
+        }
+        Ok(_) => panic!("checkpoints is a command"),
+    }
+
+    borrild::stop_attach_socket(attach).await;
+    launched
+        .runtime
+        .shutdown_with_timeout(std::time::Duration::from_secs(5))
+        .await;
+    drop(launched);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agents_delete_goes_through_a_live_holder_or_refuses() {
     let dir = temp_dir("borril_cli_delete_held");
     let db = dir.join("coach.borril.db");
@@ -546,5 +783,248 @@ async fn agents_delete_goes_through_a_live_holder_or_refuses() {
         .shutdown_with_timeout(std::time::Duration::from_secs(5))
         .await;
     drop(launched);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_only_launch_does_not_lock_migrate_register_credentials_or_sweep() {
+    use borril_cli::connect::launch_read_only;
+    use borrild::launch::launch_read_only as daemon_read_only;
+    let dir = temp_dir("borril_cli_observer_launch");
+    let db = dir.join("coach.borril.db");
+    let launched = launch(DaemonOptions {
+        db: Some(db.to_string_lossy().into_owned()),
+        ..DaemonOptions::default()
+    })
+    .await
+    .unwrap();
+    let runtime = launched.runtime.clone();
+    runtime
+        .register_provider(Arc::new(ScriptedProvider::new("mock", vec![reply("Hi.")])))
+        .await;
+    runtime
+        .register_agent(AgentDef::new("coach").model("mock/demo-1"))
+        .await
+        .unwrap();
+    let session = runtime.session("coach", "ada");
+    session.run("hello").await.unwrap();
+    session
+        .schedule_once(std::time::Duration::from_secs(3_600), "wake up")
+        .await
+        .unwrap();
+    runtime
+        .shutdown_with_timeout(std::time::Duration::from_secs(5))
+        .await;
+    drop(launched);
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("UPDATE schedules SET next_fire_at_ms = 0", [])
+            .unwrap();
+    }
+
+    let observer = launch_read_only(DaemonOptions {
+        db: Some(db.to_string_lossy().into_owned()),
+        ..DaemonOptions::default()
+    })
+    .await
+    .unwrap();
+    assert!(observer.env_providers.is_empty());
+    assert!(observer.config.attach_socket.is_none());
+    assert!(observer.runtime.list_providers().await.is_empty());
+    let id = borril_kernel::InstanceId::new("coach", "ada");
+    assert!(observer.runtime.inspect(&id).await.unwrap().is_some());
+    let lock = borrild::sys::acquire_db_lock(&db);
+    assert!(
+        lock.is_ok(),
+        "a read-only observer must not hold the writer lock: {}",
+        lock.err().map(|e| e.to_string()).unwrap_or_default()
+    );
+    drop(lock);
+    tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let mailbox: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM mailbox WHERE status = 'queued'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(mailbox, 0, "the due schedule must not have fired");
+        let fired: i64 = conn
+            .query_row(
+                "SELECT coalesce(sum(fire_count), 0) FROM schedules",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(fired, 0);
+    }
+    observer
+        .runtime
+        .shutdown_with_timeout(std::time::Duration::from_secs(5))
+        .await;
+    drop(observer);
+
+    let old = dir.join("old.borril.db");
+    std::fs::copy(&db, &old).unwrap();
+    let previous = borril_runtime::store::upgrade::CURRENT_SCHEMA_VERSION - 1;
+    {
+        let conn = rusqlite::Connection::open(&old).unwrap();
+        conn.execute_batch(&format!("PRAGMA user_version = {previous};"))
+            .unwrap();
+    }
+    let err = daemon_read_only(DaemonOptions {
+        db: Some(old.to_string_lossy().into_owned()),
+        ..DaemonOptions::default()
+    })
+    .await
+    .err()
+    .expect("an older schema is refused")
+    .to_string();
+    assert!(err.contains("needs upgrading"), "{err}");
+    {
+        let conn = rusqlite::Connection::open(&old).unwrap();
+        let version: i32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, previous);
+    }
+    assert!(
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .all(|entry| !entry.file_name().to_string_lossy().contains(".bak")),
+        "opening read-only must not make a backup"
+    );
+
+    let missing = dir.join("newdir").join("missing.db");
+    let observer = launch_read_only(DaemonOptions {
+        db: Some(missing.to_string_lossy().into_owned()),
+        ..DaemonOptions::default()
+    })
+    .await
+    .unwrap();
+    assert!(!missing.exists());
+    assert!(!missing.parent().unwrap().exists());
+    observer
+        .runtime
+        .shutdown_with_timeout(std::time::Duration::from_secs(5))
+        .await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_only_owner_only_agent_flags_are_refused_before_creating_directories() {
+    let dir = temp_dir("borril_cli_plan_refusal");
+    let db = dir.join("newdir").join("nested").join("agent.db");
+    let home = dir.join("home");
+    let output = Command::new(env!("CARGO_BIN_EXE_borril"))
+        .args(["agent", "--plan", "--user", "bob", "--db"])
+        .arg(&db)
+        .env("USER", "ada")
+        .env("BORRIL_HOME", &home)
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--plan"), "{stderr}");
+    assert!(stderr.contains("read-only"), "{stderr}");
+    assert!(
+        !db.parent().unwrap().exists(),
+        "no database directory was created"
+    );
+    assert!(!home.exists(), "no data directory was created");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jsonl_pre_turn_failures_print_only_an_error_line() {
+    let dir = temp_dir("borril_cli_jsonl_validation");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        home.join("credentials.toml"),
+        "[providers.anthropic]\nkey = \"sk-ant-test-only\"\n",
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            home.join("credentials.toml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
+    for (args, expected) in [
+        (vec!["chat", "--jsonl", "--temp"], "empty"),
+        (
+            vec!["chat", "--jsonl", "--temp", "--approve"],
+            "no suspended turn",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_borril"))
+            .args(&args)
+            .env("USER", "ada")
+            .env("BORRIL_HOME", &home)
+            .env("BORRIL_CREDENTIAL_STORE", "file")
+            .env_remove("ANTHROPIC_API_KEY")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        let lines: Vec<serde_json::Value> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["type"], "error", "{lines:?}");
+        let message = lines[0]["message"].as_str().unwrap();
+        assert!(message.contains(expected), "{message}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn doctor_reads_credentials_config_from_the_explicit_config_file() {
+    let dir = temp_dir("borril_cli_doctor_config");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let explicit = dir.join("explicit.toml");
+    let env_config = dir.join("env.toml");
+    std::fs::write(&explicit, "[credentials]\nstore = \"file\"\n").unwrap();
+    std::fs::write(&env_config, "[credentials]\nstore = \"bogus\"\n").unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_borril"))
+        .args(["doctor", "--config"])
+        .arg(&explicit)
+        .arg("--json")
+        .env("BORRIL_CONFIG", &env_config)
+        .env("BORRIL_HOME", &home)
+        .env("BORRIL_CREDENTIAL_STORE", "file")
+        .env("USER", "ada")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("bogus"), "{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
+        panic!(
+            "doctor output was not JSON: {e}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(report["keystore"]["store"], "file", "{report}");
+    assert!(
+        report["checks"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|check| !check["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("bogus")),
+        "{report}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

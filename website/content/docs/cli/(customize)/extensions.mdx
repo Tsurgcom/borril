@@ -172,7 +172,7 @@ The agent can't change the project's `.borril` folder: its file tools refuse to 
 Trust covers the commands and the files they name, not what those files run in turn. A hook that runs `make check` is trusted together with nothing in the `Makefile`, package manifests or the scripts they call, and the agent can edit those. The trust dialog marks such hooks with ⚠. Read those files before you trust the hook, or move the script under `.borril/`.
 </Callout>
 
-Only the terminal that runs the agent asks. A one-turn run (`-m`, `--json`) and an attached terminal skip untrusted project hooks and say so in one line. Your own hooks are always trusted.
+Only a writable terminal that runs the agent asks. A one-turn run (`-m`, `--json`), an attached terminal and a read-only view skip untrusted project hooks and say so in one line. Your own hooks are always trusted.
 
 ## Project rules
 

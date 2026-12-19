@@ -133,6 +133,24 @@ COLOUR_QUESTION = {
 }
 
 
+EXTRAS_QUESTION = {
+    "title": "Extras",
+    "questions": [
+        {
+            "id": "extras",
+            "text": "Which extras should I add?",
+            "options": [
+                {"id": "backups", "label": "Backups"},
+                {"id": "metrics", "label": "Metrics"},
+                {"id": "tests", "label": "Tests"},
+            ],
+            "multi_select": True,
+            "allow_free_text": True,
+        }
+    ],
+}
+
+
 def _plain(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
 
@@ -163,8 +181,14 @@ class Pty:
         anchor = after.encode()
 
         def seen() -> bool:
-            start = self.buffer.find(anchor) if anchor else 0
-            return start >= 0 and encoded in self.buffer[start:]
+            if anchor:
+                at = self.buffer.find(anchor)
+                if at < 0:
+                    return False
+                start = at + len(anchor)
+            else:
+                start = 0
+            return encoded in self.buffer[start:]
 
         while not seen():
             if time.monotonic() > deadline:
@@ -232,6 +256,7 @@ def _env() -> dict[str, str]:
     env["BORRIL_CREDENTIAL_STORE"] = "file"
     env.pop("BORRIL_HOME", None)
     env.pop("BORRIL_CONFIG", None)
+    env.pop("BORRIL_THEME", None)
     env["BORRILD_BIN"] = str(BORRILD_BIN)
     env["BORRIL_PYTHON"] = sys.executable
     env["PYTHONPATH"] = str(REPO_ROOT / "sdk" / "python")
@@ -297,6 +322,167 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await term.expect("loading agent.py")
         await self.chat(term)
         self.assertIn("printed while loading", term.text())
+
+    async def test_plain_multiline_paste_arrives_as_one_message(self) -> None:
+        self.mock._responses[:] = [text_reply("Got it.")]
+        path = self.write_agent()
+        env = _env()
+        env["NO_COLOR"] = "1"
+        term = Pty([str(CLI_BIN), "repl", str(path)], env, self.dir.name)
+        await term.expect("(login name)")
+        term.send("\x1b[200~first line\nsecond line\x1b[201~")
+        await term.expect("first line")
+        self.assertEqual(self.mock.seen_bodies, [])
+        term.send("\r")
+        await term.expect("Got it.")
+        self.assertEqual(len(self.mock.seen_bodies), 1)
+        self.assertIn("first line", json.dumps(self.mock.seen_bodies[-1]))
+        self.assertIn("second line", json.dumps(self.mock.seen_bodies[-1]))
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_hangup_exits_with_128_plus_sighup(self) -> None:
+        path = self.write_agent()
+        term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
+        await term.expect("(login name)")
+        os.kill(term.pid, signal.SIGHUP)
+        self.assertEqual(term.wait(), 129)
+
+    async def test_history_is_skipped_for_temp_kept_otherwise_and_cleared(self) -> None:
+        path = self.write_agent()
+        home = Path(self.dir.name) / "isolated-home"
+        env = _env()
+        env["BORRIL_HOME"] = str(home)
+        env["NO_COLOR"] = "1"
+        temp = Pty([str(CLI_BIN), "repl", str(path), "--temp"], env, self.dir.name)
+        await temp.expect("(login name)")
+        temp.send("/theme daylight\r")
+        await temp.expect("theme daylight")
+        temp.send("/exit\r")
+        self.assertEqual(temp.wait(), 0)
+        self.assertFalse((home / "history").exists())
+
+        normal = Pty([str(CLI_BIN), "repl", str(path)], env, self.dir.name)
+        await normal.expect("(login name)")
+        normal.send("/theme daylight\r")
+        await normal.expect("theme daylight")
+        normal.send("/exit\r")
+        self.assertEqual(normal.wait(), 0)
+        files = list((home / "history").glob("*.jsonl"))
+        self.assertEqual(len(files), 1)
+        self.assertIn("theme daylight", files[0].read_text())
+
+        cleared = Pty([str(CLI_BIN), "repl", str(path)], env, self.dir.name)
+        await cleared.expect("(login name)")
+        cleared.send("/clear\r")
+        await cleared.expect("clear this agent's conversation and memory for")
+        cleared.send("y\r")
+        await cleared.expect("the agent continues empty")
+        self.assertEqual(list((home / "history").glob("*.jsonl")), [])
+        cleared.send("/exit\r")
+        self.assertEqual(cleared.wait(), 0)
+        files = list((home / "history").glob("*.jsonl"))
+        self.assertEqual(len(files), 1)
+        self.assertEqual(json.loads(files[0].read_text().strip()), "/exit")
+
+    async def test_agents_delete_json_reports_an_empty_database_on_a_terminal(self) -> None:
+        self.mock._responses[:] = [text_reply("Hi.")]
+        path = self.write_agent()
+        db = str(Path(self.dir.name) / "chat.db")
+        env = _env()
+        env["NO_COLOR"] = "1"
+        created = await asyncio.to_thread(
+            subprocess.run,
+            [
+                str(CLI_BIN),
+                "run",
+                str(path),
+                "--db",
+                db,
+                "-m",
+                "hi",
+                "--user",
+                "ada",
+                "--write",
+            ],
+            env=env,
+            cwd=self.dir.name,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(created.returncode, 0, created.stderr)
+        deleted = await asyncio.to_thread(
+            subprocess.run,
+            [
+                str(CLI_BIN),
+                "agents",
+                "delete",
+                "agent_agent",
+                "--db",
+                db,
+                "--user",
+                "ada",
+                "--write",
+                "--yes",
+            ],
+            env=env,
+            cwd=self.dir.name,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(deleted.returncode, 0, deleted.stderr)
+        term = Pty(
+            [
+                str(CLI_BIN),
+                "agents",
+                "delete",
+                "agent_agent",
+                "--db",
+                db,
+                "--user",
+                "ada",
+                "--write",
+                "--json",
+            ],
+            env,
+            self.dir.name,
+        )
+        await term.expect('"deleted":[]')
+        self.assertEqual(term.wait(), 0)
+        self.assertNotIn("nothing stored", term.text())
+
+    async def test_welcome_help_and_theme_are_local_and_reachable(self) -> None:
+        path = self.write_agent()
+        env = _env()
+        env["NO_COLOR"] = "1"
+        term = Pty([str(CLI_BIN), "repl", str(path)], env, self.dir.name)
+        await term.expect("New conversation")
+        await term.expect("(login name)")
+        term.send("/theme\r")
+        await term.expect("themes · current ansi")
+        await term.expect("daylight")
+        term.send("/theme daylight\r")
+        term.send("/theme\r")
+        await term.expect("themes · current daylight")
+        term.send("/theme nope\r")
+        await term.expect("unknown theme", after="themes · current daylight")
+        term.send("/help\r")
+        await term.expect("Commands", after="unknown theme")
+        await term.expect("Ctrl+G", after="Commands")
+        term.send("/quit\r")
+        self.assertEqual(term.wait(), 0)
+        self.assertEqual(self.mock.seen_bodies, [])
+
+        term = Pty([str(CLI_BIN), "repl", str(path)], env, self.dir.name)
+        await term.expect("(login name)")
+        term.send("\x1b[A")
+        await term.expect("› /quit")
+        term.send("\x1b[A")
+        await term.expect("› /help")
+        term.send("\x15\x04")
+        self.assertEqual(term.wait(), 0)
 
     async def test_agent_repl_hands_over_to_the_native_interface(self) -> None:
         path = self.write_agent("agent.repl()\n")
@@ -402,6 +588,121 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         term.send("/decline you choose\r")
         await term.expect("Fine, I'll pick.")
         self.assertIn("you choose", json.dumps(self.mock.seen_bodies[-1]))
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_a_multi_select_question_toggles_with_space_and_takes_free_text(
+        self,
+    ) -> None:
+        self.mock._responses[:] = [
+            tool_use("q1", "ask_user", EXTRAS_QUESTION),
+            text_reply("Added them."),
+        ]
+        path = self.write_agent("agent.ask_user = True\n")
+        term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
+        await term.expect("(login name)")
+        term.send("set up extras\r")
+        await term.expect("Extras")
+        await term.expect("Which extras should I add?")
+        await term.expect("space toggles")
+        term.send(" ")
+        await term.expect("[x] Backups")
+        term.send("\x1b[B")
+        term.send(" ")
+        await term.expect("[x] Metrics")
+        term.send("and tests\r")
+        await term.expect("Added them.")
+        body = json.dumps(self.mock.seen_bodies[-1])
+        self.assertIn("Backups", body)
+        self.assertIn("Metrics", body)
+        self.assertIn("and tests", body)
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_plain_multi_select_prompt_omits_space_toggle(self) -> None:
+        self.mock._responses[:] = [
+            tool_use("q1", "ask_user", EXTRAS_QUESTION),
+            text_reply("Done."),
+        ]
+        path = self.write_agent("agent.ask_user = True\n")
+        env = _env()
+        env["NO_COLOR"] = "1"
+        term = Pty([str(CLI_BIN), "repl", str(path)], env, self.dir.name)
+        await term.expect("(login name)")
+        term.send("extras\r")
+        await term.expect("Which extras should I add?")
+        await term.expect("several with commas")
+        plain = _plain(term.text())
+        self.assertNotIn("space toggles", plain)
+        term.send("1,2\r")
+        await term.expect("Done.")
+        body = json.dumps(self.mock.seen_bodies[-1])
+        self.assertIn("Backups", body)
+        self.assertIn("Metrics", body)
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_plan_approval_takes_feedback_or_approves_the_plan(self) -> None:
+        self.mock._responses[:] = [
+            tool_use(
+                "p1",
+                "propose_plan",
+                {"plan": "1. Edit notes.\n2. Run tests."},
+            ),
+            text_reply("Kept planning."),
+            tool_use("p2", "propose_plan", {"plan": "1. Rename the API."}),
+            text_reply("Plan approved."),
+        ]
+        path = self.write_agent(
+            "from borril import PermissionMode\n"
+            "agent.permission_mode = PermissionMode.PLAN\n"
+            "agent.propose_plan = True\n"
+        )
+        term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
+        await term.expect("(login name)")
+        term.send("plan the work\r")
+        await term.expect("Approve this plan and leave plan mode?")
+        await term.expect("1. Edit notes.")
+        await term.expect("Keep planning")
+        term.send("n include regression tests\r")
+        await term.expect("Kept planning.")
+        self.assertIn(
+            "include regression tests", json.dumps(self.mock.seen_bodies[-1])
+        )
+        term.send("plan again\r")
+        await term.expect("Approve this plan", after="Kept planning.")
+        await term.expect("1. Rename the API.", after="Kept planning.")
+        term.send("y\r")
+        await term.expect("Plan approved.")
+        approved = json.dumps(self.mock.seen_bodies[-1])
+        self.assertIn("approved", approved)
+        self.assertIn("true", approved)
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_selectors_filter_preserve_their_order_and_accept_from_the_menu(
+        self,
+    ) -> None:
+        path = self.write_agent()
+        term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
+        await term.expect("(login name)")
+        term.send("/theme\r")
+        await term.expect("↑↓ move · Tab complete · Enter select · Esc close")
+        await term.expect("daylight")
+        term.send("day\r\r")
+        await term.expect("theme daylight")
+        term.send("/approvals\r")
+        await term.expect("allow-all", after="theme daylight")
+        term.send("al\r\r")
+        await term.expect("approvals allow-all")
+        term.send("/approvals\r")
+        await term.expect(
+            "↑↓ move · Tab complete · Enter select · Esc close",
+            after="approvals allow-all",
+        )
+        await term.expect("allow-all", after="approvals allow-all")
+        term.send("\x1b[A\r\r")
+        await term.expect("approvals auto", after="approvals allow-all")
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
 
@@ -828,11 +1129,83 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         self.assertIn("⏺ edit_file notes.txt", text)
         self.assertIn("    - old line", text)
         self.assertIn("    + new line", text)
+        self.assertEqual(text.count("? Approve tool 'edit_file'?"), 1)
+        self.assertNotIn("Run edit_file?", text)
+        self.assertEqual(text.count("1. Approve · Run this call once."), 1)
+        self.assertEqual(text.count("3. Reject"), 1)
+        self.assertIn("approve? y / n [reason] / a / e · 1-3 › ", _plain(text))
+        self.assertNotIn("↑↓", _plain(text))
         term.send("y\r")
         await term.expect("Edited.")
         self.assertIn("⏺ edit_file notes.txt · +1 -1", term.text())
         term.send("\x0f")
         await term.expect("1 + new line", after="Edited.")
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_an_approval_plain_output_shows_context_once_and_takes_explain_or_a_reason(
+        self,
+    ) -> None:
+        self.mock._responses[:] = [
+            tool_use("c1", "wipe", {"target": "cache"}),
+            text_reply("Skipped."),
+        ]
+        path = self.write_agent()
+        env = _env()
+        env["NO_COLOR"] = "1"
+        term = Pty([str(CLI_BIN), "repl", str(path)], env, self.dir.name)
+        await term.expect("(login name)")
+        term.send("clean up\r")
+        await term.expect("approve?")
+        waiting = term.text()
+        self.assertEqual(waiting.count("? Approve tool 'wipe'?"), 1)
+        self.assertNotIn("Run wipe?", waiting)
+        self.assertEqual(waiting.count("1. Approve · Run this call once."), 1)
+        self.assertEqual(waiting.count("2. Approve and allow similar calls"), 1)
+        self.assertEqual(waiting.count("3. Reject"), 1)
+        self.assertIn("approve? y / n [reason] / a / e · 1-3 › ", _plain(waiting))
+        term.send("e\r")
+        await term.expect("the call's full arguments:")
+        await term.expect("always (a or 2)")
+        self.assertIn('"target": "cache"', _plain(term.text()))
+        term.send("n too risky\r")
+        await term.expect("Skipped.")
+        self.assertIn("too risky", json.dumps(self.mock.seen_bodies[-1]))
+        term.send("/exit\r")
+        self.assertEqual(term.wait(), 0)
+
+    async def test_approval_enter_keeps_unchosen_calls_safe_and_arrows_move_the_highlight(
+        self,
+    ) -> None:
+        self.mock._responses[:] = [
+            tool_use("c1", "wipe", {"target": "cache"}),
+            text_reply("First denied."),
+            tool_use("c2", "wipe", {"target": "logs"}),
+            text_reply("Logs removed."),
+            tool_use("c3", "wipe", {"target": "temp"}),
+            text_reply("Temp wiped."),
+        ]
+        path = self.write_agent()
+        term = Pty([str(CLI_BIN), "repl", str(path)], _env(), self.dir.name)
+        await term.expect("(login name)")
+        term.send("clean up\r")
+        await term.expect("approve?")
+        await term.expect("3. Reject")
+        term.send("\r")
+        await term.idle("First denied.")
+        self.assertIn("denied by user", json.dumps(self.mock.seen_bodies[-1]))
+        term.send("clean logs\r")
+        await term.expect("approve?", after="First denied.")
+        await term.expect("3. Reject", after="First denied.")
+        term.send("\x1b[A\x1b[A\r")
+        await term.idle("Logs removed.")
+        self.assertIn("wiped logs", json.dumps(self.mock.seen_bodies[-1]))
+        term.send("clean temp\r")
+        await term.expect("approve?", after="Logs removed.")
+        await term.expect("3. Reject", after="Logs removed.")
+        term.send("y\r")
+        await term.idle("Temp wiped.")
+        self.assertIn("wiped temp", json.dumps(self.mock.seen_bodies[-1]))
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
 
@@ -1480,6 +1853,42 @@ class TestConnect(unittest.IsolatedAsyncioTestCase):
             timeout=60,
             cwd=str(self.project),
         )
+
+    def test_connect_refuses_an_invalid_ui_config(self) -> None:
+        config = Path(self.dir.name) / "borril.toml"
+        for raw, needle in [
+            ('[ui]\ntheme = "nope"\n', "ui.theme"),
+            ('[ui]\nthem = "nord"\n', "ui.them"),
+            ("[ui]\ntheme = 1\n", "ui.theme must be a string"),
+        ]:
+            with self.subTest(raw=raw):
+                config.write_text(raw)
+                result = self.borril(
+                    "connect", "--list", BORRIL_CONFIG=str(config)
+                )
+                self.assertEqual(
+                    result.returncode, 2, result.stdout + result.stderr
+                )
+                self.assertIn(needle, result.stderr)
+                self.assertFalse((self.home / "credentials.toml").exists())
+
+    def test_connect_requires_an_explicit_config_to_exist_but_not_the_default(
+        self,
+    ) -> None:
+        missing = Path(self.dir.name) / "missing.toml"
+        directory = Path(self.dir.name) / "config-dir"
+        directory.mkdir()
+        for path in (missing, directory):
+            with self.subTest(path=path):
+                result = self.borril(
+                    "connect", "--list", BORRIL_CONFIG=str(path)
+                )
+                self.assertEqual(
+                    result.returncode, 2, result.stdout + result.stderr
+                )
+                self.assertIn("config file", result.stderr)
+        result = self.borril("connect", "--list")
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_connect_reads_the_key_from_stdin_and_never_prints_it(self) -> None:
         key = "sk-ant-connect-test-0123456789"

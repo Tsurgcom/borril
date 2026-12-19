@@ -2,28 +2,31 @@
 //! provider keys the CLI finds in its environment and refuses to use.
 
 use crate::credentials::{Credentials, Loaded, Removal, StoreKind};
+use crate::sanitize::clean_line;
 use borril_providers::{ModelCatalog, ModelProvider, ProviderInfo, build_provider};
 use borril_runtime::BorrilRuntime;
 use borrild::{GivenCredentials, ProviderCredentials};
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::Arc;
+use unicode_width::UnicodeWidthStr;
 
 /// Names, comma-separated, the provider key variables the CLI removed from its own
 /// environment when it started; set by the CLI on itself, never a value.
 pub const IGNORED_ENV: &str = "BORRIL_IGNORED_KEY_ENVS";
 
 /// The catalog the CLI's runtime starts with: the built-in one, `BORRIL_MODELS` files and
-/// the user's config file. A file that cannot be read is skipped here; the runtime reports
-/// it when it starts.
-pub fn cli_catalog(var: impl Fn(&str) -> Option<String>) -> ModelCatalog {
+/// the user's config file.
+///
+/// # Errors
+///
+/// Returns why the user's config file could not be read.
+pub fn cli_catalog(var: impl Fn(&str) -> Option<String>) -> Result<ModelCatalog, String> {
     let (catalog, _) = ModelCatalog::from_env();
-    if let Some(path) = borril_runtime::paths::user_config_file(var)
-        && path.is_file()
-        && let Ok(file) = borril_runtime::ConfigFile::load(&path)
-    {
-        let _ = file.apply_catalog(&catalog);
+    if let Some(path) = borril_runtime::paths::user_config_file(var) {
+        let file = borril_runtime::ConfigFile::load(&path).map_err(|e| e.to_string())?;
+        file.apply_catalog(&catalog).map_err(|e| e.to_string())?;
     }
-    catalog
+    Ok(catalog)
 }
 
 /// Every provider key variable the catalog names, with its provider.
@@ -186,8 +189,10 @@ pub fn store(
 
 fn label(info: &ProviderInfo) -> String {
     match &info.name {
-        Some(name) if name != &info.id => format!("{} ({name})", info.id),
-        _ => info.id.clone(),
+        Some(name) if name != &info.id => {
+            format!("{} ({})", clean_line(&info.id), clean_line(name))
+        }
+        _ => clean_line(&info.id),
     }
 }
 
@@ -209,7 +214,11 @@ pub fn setup_interactive(
         return Err("the model catalog has no providers".into());
     }
     let mut err = std::io::stderr();
-    let _ = writeln!(err, "Connect a model provider:");
+    let _ = writeln!(err, "Set up a model provider");
+    let _ = writeln!(
+        err,
+        "Enter accepts the default; Esc cancels at the key prompt."
+    );
     for (i, info) in providers.iter().enumerate() {
         let state = if loaded.given.key(&info.id).is_some() {
             "  [key stored]"
@@ -222,7 +231,7 @@ pub fn setup_interactive(
         };
         let _ = writeln!(err, "  {:>2}) {}{state}", i + 1, label(info));
     }
-    let default = providers[0].id.clone();
+    let default = clean_line(&providers[0].id);
     let info = loop {
         let Ok(answer) = read_line(&format!("Provider [1, {default}]: ")) else {
             return Ok(None);
@@ -236,16 +245,24 @@ pub fn setup_interactive(
             .ok()
             .and_then(|n| n.checked_sub(1))
             .and_then(|n| providers.get(n))
-            .or_else(|| providers.iter().find(|p| p.id == answer));
+            .or_else(|| providers.iter().find(|p| clean_line(&p.id) == answer));
         match picked {
             Some(info) => break info.clone(),
             None => {
-                let _ = writeln!(err, "No provider {answer:?}; type its number or id.");
+                let _ = writeln!(
+                    err,
+                    "No provider {:?}; type its number or id.",
+                    clean_line(answer)
+                );
             }
         }
     };
     let (key, base_url) = if is_local(&info) {
-        let url = match read_line(&format!("Base URL of {} [{}]: ", info.id, info.base_url)) {
+        let url = match read_line(&format!(
+            "Base URL of {} [{}]: ",
+            clean_line(&info.id),
+            clean_line(&info.base_url)
+        )) {
             Ok(url) if url.trim().is_empty() => info.base_url.clone(),
             Ok(url) => url,
             Err(_) => return Ok(None),
@@ -254,7 +271,7 @@ pub fn setup_interactive(
     } else {
         match read_secret(&format!(
             "API key for {} (not shown; Esc cancels): ",
-            info.id
+            clean_line(&info.id)
         )) {
             Ok(key) if !key.trim().is_empty() => (Some(key), None),
             _ => return Ok(None),
@@ -264,8 +281,8 @@ pub fn setup_interactive(
     let _ = writeln!(
         err,
         "{}: {}",
-        info.id,
-        notice.unwrap_or_else(|| "stored".into())
+        clean_line(&info.id),
+        clean_line(&notice.unwrap_or_else(|| "stored".into()))
     );
     Ok(Some(connected))
 }
@@ -340,30 +357,55 @@ pub fn ignored_hint(var: &str, provider: &str) -> String {
     )
 }
 
-/// Runs `borril connect` and returns the line to print.
+/// Validates the config file's `[ui]` table before a command that uses it has side effects.
+///
+/// # Errors
+///
+/// Returns why the config file could not be read or its `[ui]` table is invalid.
+pub fn check_ui_config(var: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    let Some(path) = borril_runtime::paths::user_config_file(var) else {
+        return Ok(());
+    };
+    let file = borril_runtime::ConfigFile::load(&path).map_err(|e| e.to_string())?;
+    crate::theme::config_ui(&file).map(|_| ())
+}
+
+fn classify_secret_input(result: std::io::Result<String>) -> Result<Option<String>, (String, u8)> {
+    match result {
+        Ok(key) => Ok(Some(key)),
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => Ok(None),
+        Err(e) => Err((clean_line(&format!("no key read from stdin: {e}")), 2)),
+    }
+}
+
+/// Runs `borril connect` and returns the line to print, or `None` when the person cancels the
+/// key prompt with Esc or Ctrl-C.
 ///
 /// # Errors
 ///
 /// Returns the message to print and the exit status.
-pub fn command(args: &crate::cli::ConnectArgs) -> Result<String, (String, u8)> {
-    let usage = |e: String| (e, 2);
-    let failed = |e: String| (e, 1);
+pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String, u8)> {
+    let usage = |e: String| (clean_line(&e), 2);
+    let failed = |e: String| (clean_line(&e), 1);
     let creds = Credentials::from_env(|n| std::env::var(n).ok()).map_err(usage)?;
-    let catalog = cli_catalog(|n| std::env::var(n).ok());
+    check_ui_config(|n| std::env::var(n).ok()).map_err(usage)?;
+    let catalog = cli_catalog(|n| std::env::var(n).ok()).map_err(usage)?;
     if args.list {
         let loaded = creds.load().map_err(failed)?;
-        return Ok(list(&catalog, &creds, &loaded));
+        return Ok(Some(list(&catalog, &creds, &loaded)));
     }
     if let Some(provider) = &args.remove {
+        let shown = clean_line(provider);
         return match creds.remove(provider).map_err(failed)? {
-            Removal::Removed => Ok(format!("removed the credentials of {provider}")),
-            Removal::Nothing => Ok(format!("nothing was stored for {provider}")),
+            Removal::Removed => Ok(Some(format!("removed the credentials of {shown}"))),
+            Removal::Nothing => Ok(Some(format!("nothing was stored for {shown}"))),
             Removal::KeychainLeft(e) => Err((
                 format!(
-                    "removed {provider} from the credential file, but its key was left behind \
-                     in the OS keychain ({e}); delete the \"{}\" entry of service \"{}\" by hand \
+                    "removed {shown} from the credential file, but its key was left behind \
+                     in the OS keychain ({}); delete the \"{}\" entry of service \"{}\" by hand \
                      or retry once the keychain is unlocked",
-                    provider,
+                    clean_line(&e),
+                    shown,
                     crate::credentials::SERVICE
                 ),
                 1,
@@ -371,9 +413,10 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<String, (String, u8)> {
         };
     }
     let provider = args.provider.as_deref().unwrap_or_default();
+    let shown = clean_line(provider);
     let info = catalog.provider(provider).ok_or_else(|| {
         usage(format!(
-            "unknown provider {provider:?}; `borril connect --list` shows them"
+            "unknown provider {shown:?}; `borril connect --list` shows them"
         ))
     })?;
     let kind = args
@@ -383,22 +426,32 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<String, (String, u8)> {
         .transpose()
         .map_err(usage)?;
     if let Some(url) = &args.base_url {
+        let url = url.trim();
+        if url.is_empty() {
+            return Err(usage("--base-url needs a non-empty URL".into()));
+        }
         store(&creds, &info, None, Some(url), kind).map_err(failed)?;
-        return Ok(format!(
-            "stored the base URL of {provider} in {}",
+        return Ok(Some(format!(
+            "stored the base URL of {} in {}",
+            clean_line(&info.id),
             creds.path().display()
-        ));
+        )));
     }
-    let key = read_secret(&format!("API key for {provider} (not shown): "))
-        .map_err(|e| usage(format!("no key read from stdin: {e}")))?;
+    let key = classify_secret_input(read_secret(&format!(
+        "API key for {} (not shown; Esc cancels): ",
+        clean_line(&info.id)
+    )))?;
+    let Some(key) = key else {
+        return Ok(None);
+    };
     if key.trim().is_empty() {
         return Err(usage("no key read from stdin".into()));
     }
     let (_, notice) = store(&creds, &info, Some(&key), None, kind).map_err(failed)?;
-    Ok(match notice {
-        Some(notice) => format!("{provider}: {notice}"),
-        None => format!("stored the {provider} key"),
-    })
+    Ok(Some(match notice {
+        Some(notice) => format!("{}: {}", clean_line(&info.id), clean_line(&notice)),
+        None => format!("stored the {} key", clean_line(&info.id)),
+    }))
 }
 
 /// Describes the store in use, for `--list` and `doctor`.
@@ -417,7 +470,7 @@ pub fn store_in_use(creds: &Credentials, loaded: &Loaded) -> String {
         (false, true) => "file".into(),
         (false, false) => match creds.choose(None) {
             Ok((kind, _)) => kind.as_str().into(),
-            Err(e) => format!("unavailable: {e}"),
+            Err(e) => format!("unavailable: {}", clean_line(&e)),
         },
     }
 }
@@ -427,15 +480,39 @@ fn list(catalog: &ModelCatalog, creds: &Credentials, loaded: &Loaded) -> String 
         format!("store: {}", store_in_use(creds, loaded)),
         format!("credential file: {}", creds.path().display()),
     ];
+    let mut rows = Vec::new();
+    let mut missing_key = false;
     for info in catalog.providers() {
+        let id = clean_line(&info.id);
         let stored = loaded.stored.iter().find(|s| s.provider == info.id);
         let state = match stored.map(|s| (s.key_in, &s.base_url)) {
             Some((Some(kind), _)) => format!("key in {}", kind.as_str()),
-            Some((None, Some(url))) => format!("base URL {url}"),
+            Some((None, Some(url))) => {
+                if !is_local(&info) {
+                    missing_key = true;
+                }
+                format!("base URL {}", clean_line(url))
+            }
             _ if is_local(&info) => "local, no base URL stored".into(),
-            _ => "no key".into(),
+            _ => {
+                missing_key = true;
+                "no key".into()
+            }
         };
-        lines.push(format!("  {:<14} {state}", info.id));
+        rows.push((id, state));
+    }
+    let width = rows
+        .iter()
+        .map(|(id, _)| UnicodeWidthStr::width(id.as_str()))
+        .max()
+        .unwrap_or(0)
+        .max(14);
+    for (id, state) in rows {
+        let pad = width.saturating_sub(UnicodeWidthStr::width(id.as_str()));
+        lines.push(format!("  {id}{} {state}", " ".repeat(pad)));
+    }
+    if missing_key {
+        lines.push("add a key with: borril connect PROVIDER".into());
     }
     lines.join("\n")
 }
@@ -451,6 +528,25 @@ pub async fn launch_with_store(
 ) -> Result<borrild::launch::Launched, Box<dyn std::error::Error>> {
     let loaded = tokio::task::spawn_blocking(load_for_runtime).await??;
     launch_with_loaded(opts, &loaded).await
+}
+
+/// Launches a runtime for read-only observation, never reading the credential store or
+/// environment, registering no providers and starting no maintenance, recovery or sweeps.
+///
+/// # Errors
+///
+/// Returns why the runtime could not start.
+pub async fn launch_read_only(
+    mut opts: borrild::launch::DaemonOptions,
+) -> Result<borrild::launch::Launched, Box<dyn std::error::Error>> {
+    opts.config.credentials = ProviderCredentials::Given(GivenCredentials::new());
+    if let Some(file) = crate::credentials::file_path(|n| std::env::var(n).ok()) {
+        opts.builtin_plugins.coding_sealed_paths.push(file);
+    }
+    opts.builtin_plugins
+        .coding_sealed_keychain_services
+        .push(crate::credentials::SERVICE.to_string());
+    borrild::launch::launch_read_only(opts).await
 }
 
 /// Launches the daemon with credentials the caller already loaded, sealed and masked the
@@ -481,6 +577,23 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
+    fn escaping_the_key_prompt_cancels_connect_cleanly() {
+        let interrupted = std::io::Error::from(std::io::ErrorKind::Interrupted);
+        assert!(classify_secret_input(Err(interrupted)).unwrap().is_none());
+        let failed = classify_secret_input(Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "eof",
+        )))
+        .unwrap_err();
+        assert_eq!(failed.1, 2);
+        assert!(failed.0.contains("no key read from stdin"), "{}", failed.0);
+        assert_eq!(
+            classify_secret_input(Ok("sk-test".into())).unwrap(),
+            Some("sk-test".into())
+        );
+    }
+
+    #[test]
     fn the_masked_input_ignores_chords_other_than_its_own() {
         let mut text = String::new();
         let key = |code, mods| KeyEvent::new(code, mods);
@@ -502,6 +615,48 @@ mod tests {
         ));
     }
 
+    fn vars(pairs: &[(&str, String)]) -> impl Fn(&str) -> Option<String> + use<> {
+        let pairs: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), value.clone()))
+            .collect();
+        move |name| {
+            pairs
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    #[test]
+    fn explicit_config_must_exist_while_absent_default_is_ok() {
+        let dir =
+            std::env::temp_dir().join(format!("borril-connect-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid = dir.join("valid.toml");
+        std::fs::write(&valid, "[ui]\ntheme = \"ansi\"\n").unwrap();
+        let missing = dir.join("missing.toml");
+        let valid_text = valid.to_string_lossy().into_owned();
+        let missing_text = missing.to_string_lossy().into_owned();
+        let dir_text = dir.to_string_lossy().into_owned();
+        assert!(check_ui_config(vars(&[])).is_ok());
+        assert!(check_ui_config(vars(&[("HOME", "/nonexistent".into())])).is_ok());
+        let valid_vars = || vars(&[("BORRIL_CONFIG", valid_text.clone())]);
+        let missing_vars = || vars(&[("BORRIL_CONFIG", missing_text.clone())]);
+        let dir_vars = || vars(&[("BORRIL_CONFIG", dir_text.clone())]);
+        assert!(check_ui_config(valid_vars()).is_ok());
+        let missing_err = check_ui_config(missing_vars()).unwrap_err();
+        assert!(missing_err.contains("config file"), "{missing_err}");
+        let dir_err = check_ui_config(dir_vars()).unwrap_err();
+        assert!(dir_err.contains("config file"), "{dir_err}");
+        assert!(cli_catalog(missing_vars()).is_err());
+        assert!(cli_catalog(dir_vars()).is_err());
+        assert!(cli_catalog(valid_vars()).is_ok());
+        assert!(cli_catalog(vars(&[])).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_store_in_use_says_mixed_when_keys_live_in_both() {
         let creds = Credentials::with_keychain(
@@ -520,5 +675,42 @@ mod tests {
         assert_eq!(store_in_use(&creds, &loaded), "keychain");
         loaded.stored.push(entry("openai", StoreKind::File));
         assert!(store_in_use(&creds, &loaded).starts_with("mixed"));
+    }
+
+    #[test]
+    fn the_list_keeps_columns_and_hints_missing_keys() {
+        let creds = Credentials::with_keychain(
+            std::env::temp_dir().join("borril-unused-credentials.toml"),
+            None,
+            None,
+            std::sync::Arc::new(crate::credentials::MemoryKeychain::default()),
+        );
+        let mut loaded = Loaded::default();
+        loaded.stored.push(crate::credentials::Stored {
+            provider: "anthropic".into(),
+            key_in: Some(StoreKind::File),
+            base_url: None,
+        });
+        let listed = list(&ModelCatalog::builtin_shared(), &creds, &loaded);
+        assert!(listed.contains("anthropic      key in file"), "{listed}");
+        assert!(listed.contains("openai         no key"), "{listed}");
+        assert!(
+            listed.contains("add a key with: borril connect PROVIDER"),
+            "{listed}"
+        );
+        loaded.stored.push(crate::credentials::Stored {
+            provider: "gemini".into(),
+            key_in: None,
+            base_url: Some("https://example.test/v1".into()),
+        });
+        let listed = list(&ModelCatalog::builtin_shared(), &creds, &loaded);
+        assert!(
+            listed.contains("gemini") && listed.contains("base URL https://example.test/v1"),
+            "{listed}"
+        );
+        assert!(
+            listed.contains("add a key with: borril connect PROVIDER"),
+            "{listed}"
+        );
     }
 }
