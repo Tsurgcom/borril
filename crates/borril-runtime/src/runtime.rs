@@ -3186,6 +3186,11 @@ impl BorrilRuntime {
     ) -> Result<bool, RuntimeError> {
         let content = self.inner.hygiene.mask_str(&content);
         let ts = now_epoch_ms();
+        let sender = Some(match (&origin.by, origin.client) {
+            (Some(by), _) => by.clone(),
+            (None, true) => "a client".to_string(),
+            (None, false) => "the host".to_string(),
+        });
         let (tx, rx) = oneshot::channel();
         let reply: crate::actor::SteerReply = Arc::new(StdMutex::new(Some(tx)));
         let _ = self
@@ -3195,6 +3200,7 @@ impl BorrilRuntime {
                     content: content.clone(),
                     timestamp_ms: ts,
                     seq: 0,
+                    sender: sender.clone(),
                 },
                 origin: origin.clone(),
                 reply: reply.clone(),

@@ -96,6 +96,60 @@ async fn concurrent_claims_from_two_handles_lease_an_instance_once() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_connection_reads_refuses_writes_and_names_a_missing_schema() {
+    let Some(url) = crate::pg_support::url() else {
+        return;
+    };
+    let schema = PgSchema::new(&url);
+    let options = || borril_runtime::PostgresOptions {
+        schema: Some(schema.schema.clone()),
+        max_connections: 2,
+        ..borril_runtime::PostgresOptions::default()
+    };
+    let missing = PostgresStore::connect_read_only(&url, options())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        missing.contains("is missing or holds no Borril store") && !missing.contains("upgrading"),
+        "{missing}"
+    );
+    let status = PostgresStore::schema_status(&url, &options())
+        .await
+        .unwrap();
+    assert_eq!(status.current, 0);
+    let writer = schema.open().await;
+    let id = InstanceId::new("assistant", "ada");
+    writer
+        .claim_and_hydrate(&id, "boot", 30_000, 1_000)
+        .await
+        .unwrap();
+    let reader = PostgresStore::connect_read_only(&url, options())
+        .await
+        .unwrap();
+    let rows = reader
+        .list_instances(&borril_runtime::InstanceListQuery {
+            template_id: None,
+            lifecycle: None,
+            limit: 10,
+            offset: 0,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].instance_id, "assistant:ada");
+    assert!(
+        reader
+            .enqueue_mailbox(&id, &envelope("t", 2_000), None)
+            .await
+            .is_err()
+    );
+    drop((writer, reader));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_fence_cannot_commit_after_another_handle_takes_over() {
     let Some(url) = crate::pg_support::url() else {

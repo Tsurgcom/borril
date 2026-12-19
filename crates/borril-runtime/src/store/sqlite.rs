@@ -296,6 +296,11 @@ impl SqliteStore {
         let version: i32 = conn
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .map_err(map_sql_err)?;
+        if version == 0 {
+            return Err(StoreError::Db(crate::store::upgrade::empty_message(
+                &path.display().to_string(),
+            )));
+        }
         if version < SCHEMA_VERSION {
             return Err(StoreError::Db(crate::store::upgrade::older_message(
                 &path.display().to_string(),
@@ -3774,6 +3779,7 @@ impl BorrilStore for SqliteStore {
                             seq: r.get::<_, i64>(0)? as u64,
                             content: r.get(2)?,
                             timestamp_ms: r.get::<_, i64>(3)? as u64,
+                            sender: None,
                         },
                     ))
                 })
@@ -5206,6 +5212,15 @@ mod tests {
         );
         assert!(SqliteStore::open_file_read_only(dir.join("missing.db")).is_err());
         assert!(!dir.join("missing.db").exists());
+        std::fs::write(dir.join("empty.db"), b"").unwrap();
+        let empty = SqliteStore::open_file_read_only(dir.join("empty.db"))
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            empty.contains("holds no Borril store") && !empty.contains("needs upgrading"),
+            "{empty}"
+        );
         drop((writer, reader));
         let _ = std::fs::remove_dir_all(&dir);
     }

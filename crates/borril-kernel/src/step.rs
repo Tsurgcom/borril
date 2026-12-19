@@ -1066,6 +1066,7 @@ fn drain_steers_into_frame(state: &mut InstanceState, turn_id: &str) -> Vec<Fram
                 is_steer: true,
                 timestamp_ms: Some(steer.timestamp_ms),
                 steer_seq: (steer.seq > 0).then_some(steer.seq),
+                sender: steer.sender,
                 ..Default::default()
             },
         ));

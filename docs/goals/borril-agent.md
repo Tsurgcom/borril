@@ -24,7 +24,7 @@ The UI is therefore written against one session interface with two implementatio
   - Esc to interrupt, and Enter to steer versus Alt+Enter to queue;
   - slash and custom commands, `@` file mentions and image paste;
   - MCP, skills, hooks, subagents and plan mode;
-  - an ask-user tool, undo with file checkpoints and headless JSON output.
+  - an ask-user tool, undo with file checkpoints, headless JSON output, themes, keybindings, and an external editor for long prompts.
 - **Distinctive features worth having:**
   - two renderers behind one interface: inline scrollback by default with differential redraw and synchronized output (CSI 2026), and a full-screen view;
   - ordered allow/ask/deny rules on action and resource;
@@ -46,6 +46,7 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
 2. **The terminal UI.**
    - A full-screen view behind the same renderer interface as the inline one.
    - Pasting images from the clipboard without a native dependency.
+   - Keybindings that the user configures.
    - UI blocks that plugins add.
 
 ## Agent
@@ -53,7 +54,7 @@ These gaps are fixed in Borril before the agent is built on top of it. Each fix 
 What remains of the agent itself after its first slice, beyond the foundations above:
 - subagents for exploration, once measured to help;
 - hooks when a prompt is submitted and when a session starts, which the runtime's hook events don't cover yet, and a model a custom command chooses;
-- background-process notices and a full-screen view in the agent's interface;
+- background-process notices, configurable keybindings and a full-screen view in the agent's interface;
 - a live comparison run against other coding agents on multi-step tasks.
 
 ## Why

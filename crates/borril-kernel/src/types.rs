@@ -692,6 +692,10 @@ pub struct SteerMessage {
     /// Store sequence of the persisted steer, or 0 when it was never persisted.
     #[serde(default)]
     pub seq: u64,
+    /// Who sent the steer, as shown to a reader; recorded in the history entry's
+    /// [`EntryMetadata::sender`](crate::EntryMetadata::sender).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<String>,
 }
 
 /// A notice the host adds to an instance's history for the model to read as a system notice.

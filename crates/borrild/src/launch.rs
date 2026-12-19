@@ -642,6 +642,8 @@ async fn launch_with_mode(
 
     if read_only {
         builtin_plugins.sandbox_expiry = None;
+        builtin_plugins.coding_checkpoints = None;
+        builtin_plugins.coding_checkpoints_off = true;
     }
     let (sandbox_root, temporary_sandbox) = match sandbox_root {
         Some(root) => (root, false),

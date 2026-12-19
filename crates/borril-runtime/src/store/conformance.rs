@@ -1740,6 +1740,7 @@ fn steer(content: &str) -> SteerMessage {
         content: content.into(),
         timestamp_ms: 5,
         seq: 0,
+        sender: None,
     }
 }
 

@@ -542,6 +542,7 @@ fn the_judge_sees_a_steer_the_host_sent_mid_turn() {
             content: "Actually send it to Carol".into(),
             timestamp_ms: 1_100,
             seq: 0,
+            sender: None,
         }),
     );
     let request = model_request(&effects);
@@ -996,6 +997,7 @@ fn a_steer_sent_while_the_judge_decides_is_kept_for_the_turn() {
             content: "Also cc Carol".into(),
             timestamp_ms: 1_500,
             seq: 0,
+            sender: None,
         }),
     );
     assert!(effects.is_empty());

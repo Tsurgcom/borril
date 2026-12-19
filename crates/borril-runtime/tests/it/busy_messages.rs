@@ -367,6 +367,44 @@ async fn recover_the_steer(path: &std::path::Path, id: &InstanceId) {
 }
 
 #[tokio::test]
+async fn busy_a_steer_keeps_its_sender_in_history_after_a_reload() {
+    let path = std::env::temp_dir().join(format!("borril-steer-by-{}.db", uuid::Uuid::new_v4()));
+    let id = InstanceId::new("busy", "by");
+    let mut h = Harness::on_store(
+        vec![held(text("stale"), 0), text("fresh")],
+        quiet_budget(),
+        100_000,
+        Some(&path),
+    )
+    .await;
+    let stream = h.runtime.session("busy", "by").send("hello").await.unwrap();
+    assert_eq!(h.entered().await, 0);
+    assert!(
+        h.runtime
+            .steer_as(&id, "use metric", "left terminal")
+            .await
+            .unwrap()
+    );
+    assert_eq!(stream.collect_result().await.unwrap().text, "fresh");
+    h.runtime.shutdown().await;
+    drop(h);
+
+    let reopened = Harness::on_store(vec![], quiet_budget(), 100_000, Some(&path)).await;
+    let senders: Vec<_> = reopened
+        .runtime
+        .list_frame_entries(&id, 0, 1000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.metadata.is_steer)
+        .map(|e| e.metadata.sender)
+        .collect();
+    assert_eq!(senders, vec![Some("left terminal".to_string())]);
+    reopened.runtime.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
 async fn a_steer_that_looks_like_a_command_is_plain_text() {
     let mut h = Harness::new(
         vec![call_tool("pause"), text("done")],

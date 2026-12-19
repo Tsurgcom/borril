@@ -112,6 +112,7 @@ async fn postgres_builder() -> Result<RuntimeBuilder, borril_runtime::StoreError
 | --- | --- |
 | `PostgresStore::connect(url).await` | Connects and brings the schema up to date. |
 | `PostgresStore::connect_with_options(url, PostgresOptions).await` | The same, with options. |
+| `PostgresStore::connect_read_only(url, PostgresOptions).await` | Connects to an existing store for reading only: no schema creation, migration, lock or write, and every connection sets `default_transaction_read_only = on`. Fails with `StoreError::Db` when the schema version differs from this build. |
 | `PostgresStore::schema_status(url, &options).await` | Reads the schema version without changing it. |
 | `PostgresStore::upgrade(url, &options).await` | Upgrades the schema in one transaction under a migration lock, and checks the result against a freshly created schema. It takes no backup: run `pg_dump` first. |
 | `lock_exclusive().await -> PostgresOwnerLock` | Claims the store for this process alone with a session advisory lock. Fails with `StoreError::AlreadyLeased` when another process holds it. The claim ends when the lock is dropped; `lost().await` waits until its connection closes. |

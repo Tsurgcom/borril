@@ -781,6 +781,40 @@ class TestDatabaseOption(unittest.TestCase):
             self.assertEqual(remote.template_id, "a406")
             self.assertEqual(local.template_id, "remote_agent")
 
+    def test_a_read_only_host_needs_no_writable_or_existing_db_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "agent.py"
+            locked = Path(tmp) / "locked"
+            locked.mkdir()
+            locked.chmod(0o500)
+            try:
+                for db in (str(locked / "agent.db"), str(Path(tmp) / "gone" / "a.db")):
+                    agent = Agent(model="m/x", borrild_bin=BORRILD_BIN)
+                    self.assertEqual(
+                        _prepare(
+                            _Loaded(agent, "agent", path),
+                            db=db,
+                            model=None,
+                            read_only=True,
+                        ),
+                        db,
+                    )
+                    if os.geteuid() != 0 or not db.startswith(str(locked)):
+                        with self.assertRaises(_UsageError):
+                            _prepare(
+                                _Loaded(
+                                    Agent(model="m/x", borrild_bin=BORRILD_BIN),
+                                    "agent",
+                                    path,
+                                ),
+                                db=db,
+                                model=None,
+                            )
+                self.assertFalse((Path(tmp) / "gone").exists())
+                self.assertEqual(list(locked.iterdir()), [])
+            finally:
+                locked.chmod(0o700)
+
 
 if __name__ == "__main__":
     unittest.main()

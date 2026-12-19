@@ -272,6 +272,7 @@ fn recovered_steers_are_written_to_history_once() {
         content: format!("late steer {seq}"),
         timestamp_ms: 900 + seq,
         seq,
+        sender: Some(format!("terminal {seq}")),
     };
     let mut state = new_instance(10, false);
     let effects = step(
@@ -286,6 +287,11 @@ fn recovered_steers_are_written_to_history_once() {
     };
     let seqs: Vec<_> = entries.iter().map(|e| e.metadata.steer_seq).collect();
     assert_eq!(seqs, vec![Some(3), Some(4)]);
+    let senders: Vec<_> = entries
+        .iter()
+        .map(|e| e.metadata.sender.as_deref())
+        .collect();
+    assert_eq!(senders, vec![Some("terminal 3"), Some("terminal 4")]);
     assert!(
         entries
             .iter()
@@ -315,6 +321,7 @@ fn invariant_3_pre_output_vs_post_output_steering_cutoff() {
             content: "Use radians please".into(),
             timestamp_ms: 1_100,
             seq: 0,
+            sender: None,
         }),
     );
     assert!(
@@ -335,6 +342,7 @@ fn invariant_3_pre_output_vs_post_output_steering_cutoff() {
             content: "Also mention small angles".into(),
             timestamp_ms: 1_200,
             seq: 0,
+            sender: None,
         }),
     );
     assert!(effects.is_empty());
@@ -2925,6 +2933,7 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
                 content: format!("steer {i}"),
                 timestamp_ms: i,
                 seq: 0,
+                sender: None,
             }),
         );
         assert!(e.iter().any(|x| matches!(x, Effect::CallModel { .. })));
@@ -2973,6 +2982,7 @@ fn regression_m5_m6_m7_m8_steers_length_aborted_and_readonly_replay_guardrails()
             content: "never mind".into(),
             timestamp_ms: 99,
             seq: 0,
+            sender: None,
         }),
     );
     assert!(
@@ -4936,6 +4946,7 @@ fn steer(text: &str) -> KernelEvent {
         content: text.into(),
         timestamp_ms: 2_000,
         seq: 0,
+        sender: None,
     })
 }
 
