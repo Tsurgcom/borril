@@ -1294,7 +1294,9 @@ mod tests {
         );
         assert!(validate_json_schema(&schema, &stripped).is_ok());
         let parsed: VariantArgs = serde_json::from_value(stripped).unwrap();
-        assert!(matches!(parsed.action, VariantAction::Seek { n: None, .. }));
+        assert!(
+            matches!(parsed.action, VariantAction::Seek { n: None, target: Some(ref t) } if t == "x")
+        );
         assert_eq!(parsed.steps.len(), 2);
 
         let kept =
