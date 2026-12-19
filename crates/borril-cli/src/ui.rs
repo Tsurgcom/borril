@@ -770,6 +770,7 @@ struct Ui<W: Write> {
     exit: bool,
     connect_requested: bool,
     history_path: Option<PathBuf>,
+    history_user: Option<String>,
     dialog_draft: Option<String>,
     pending_trust: Option<TrustPrompt>,
 }
@@ -2226,6 +2227,7 @@ impl<W: Write> Ui<W> {
             let loaded = crate::input_history::load_checked(&path);
             self.editor.load_history(loaded.lines);
             self.history_path = Some(path);
+            self.history_user = Some(who.user.clone());
             if let Some(problem) = loaded.cleanup_error {
                 self.say(format!("⚠ {}", clean_line(&problem)), Tone::Notice);
             }
@@ -2734,7 +2736,10 @@ impl<W: Write> Ui<W> {
 
     fn remember_input(&self, line: &str) {
         if let Some(path) = &self.history_path {
-            let _ = crate::input_history::append(path, line);
+            let _ = match &self.history_user {
+                Some(user) => crate::input_history::append_for(path, user, line),
+                None => crate::input_history::append(path, line),
+            };
         }
     }
 
@@ -3763,6 +3768,7 @@ pub async fn run<W: Write>(
         exit: false,
         connect_requested: false,
         history_path: None,
+        history_user: None,
         dialog_draft: None,
         pending_trust: None,
     };
@@ -5108,6 +5114,7 @@ mod tests {
             exit: false,
             connect_requested: false,
             history_path: None,
+            history_user: None,
             dialog_draft: None,
             pending_trust: None,
         };
