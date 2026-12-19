@@ -1372,13 +1372,40 @@ const NAME_LISTERS: &[&str] = &[
     "cksum",
 ];
 
+fn names_option(arg: &str, name: &str, attached: &str) -> bool {
+    if let Some(long) = name.strip_prefix("--") {
+        let Some(given) = arg.strip_prefix("--") else {
+            return false;
+        };
+        let given = given.split_once('=').map_or(given, |(n, _)| n);
+        return !given.is_empty() && long.starts_with(given);
+    }
+    let mut short = name.chars().skip(1);
+    let (Some(flag), None) = (short.next(), short.next()) else {
+        return arg == name;
+    };
+    let Some(cluster) = arg.strip_prefix('-') else {
+        return false;
+    };
+    if cluster.starts_with('-') {
+        return false;
+    }
+    for c in cluster.chars() {
+        if c == flag {
+            return true;
+        }
+        if attached.contains(c) {
+            return false;
+        }
+    }
+    false
+}
+
 fn read_only_ok(prog: &str, args: &[String], sandboxed: bool) -> bool {
-    let reject = |names: &[&str]| {
-        !args.iter().any(|a| {
-            names
-                .iter()
-                .any(|n| a == n || (n.starts_with("--") && a.starts_with(&format!("{n}="))))
-        })
+    let reject = |names: &[&str], attached: &str| {
+        !args
+            .iter()
+            .any(|a| names.iter().any(|n| names_option(a, n, attached)))
     };
     let printer = CONTENT_PRINTERS.contains(&prog);
     if printer && !sandboxed {
@@ -1397,20 +1424,20 @@ fn read_only_ok(prog: &str, args: &[String], sandboxed: bool) -> bool {
         }
     }
     match prog {
-        "printf" => reject(&["-v"]),
-        "date" => reject(&["-s", "--set"]),
-        "tree" => reject(&["-o"]),
-        "sort" => {
-            reject(&["-o", "--output", "--compress-program"])
-                && !args.iter().any(|a| a.starts_with("-o"))
-        }
+        "printf" => reject(&["-v"], ""),
+        "date" => reject(&["-s", "--set"], "dfIr"),
+        "tree" => reject(&["-o", "-R"], ""),
+        "sort" => reject(&["-o", "--output", "--compress-program"], "kStT"),
         "uniq" => positionals(args, valued_flags(prog)).len() <= 1,
         "base64" | "xxd" => positionals(args, valued_flags(prog)).len() <= 1,
-        "find" => reject(&[
-            "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
-            "-fls",
-        ]),
-        "fd" | "fdfind" => reject(&["-x", "--exec", "-X", "--exec-batch"]),
+        "find" => reject(
+            &[
+                "-exec", "-execdir", "-ok", "-okdir", "-delete", "-fprint", "-fprint0", "-fprintf",
+                "-fls",
+            ],
+            "",
+        ),
+        "fd" | "fdfind" => reject(&["-x", "--exec", "-X", "--exec-batch"], "cdeEjoSt"),
         "rg" => {
             sandboxed
                 && !args
@@ -1444,7 +1471,11 @@ fn git_ok(args: &[String], sandboxed: bool) -> bool {
     ];
     if rest.iter().any(|a| {
         banned.iter().any(|b| {
-            a == b || a.starts_with(&format!("{b}=")) || (*b == "-O" && a.starts_with("-O"))
+            if b.starts_with("--") {
+                names_option(a, b, "")
+            } else {
+                a.starts_with(b)
+            }
         })
     }) {
         return false;
@@ -1931,6 +1962,17 @@ mod tests {
             "git config --get user.name",
             "git stash list",
             "tree src",
+            "sort -u names.txt",
+            "sort -rn -k2 -t, data.csv",
+            "sort -to -k1 data.txt",
+            "sort --check names.txt",
+            "date -Iseconds",
+            "date -u +%s",
+            "date -d yesterday",
+            "fd -e rs",
+            "fd -exml src",
+            "fd --extension rs",
+            "find . -name '*.rs' -type f",
         ] {
             let found = class(command, false);
             assert!(found.safe, "{command}: {found:?}");
@@ -2001,6 +2043,23 @@ mod tests {
             ("cargo test --config 'target.x.runner=\"sh\"'", true),
             ("rg --pre sh x", true),
             ("sort -o out.txt x", true),
+            ("sort -S 1K --compress-prog=sh payload.txt", false),
+            ("sort -S 1K --comp=sh payload.txt", false),
+            ("sort -S 1K --compress-program sh payload.txt", false),
+            ("sort --out=src/main.rs src/main.rs", false),
+            ("sort --o src/main.rs src/main.rs", false),
+            ("sort -uo src/main.rs src/main.rs", false),
+            ("sort -ofile x", false),
+            ("date --se=2020-01-01", false),
+            ("date -us 2020-01-01", false),
+            ("printf -vPATH %s /tmp", false),
+            ("tree -ao out.txt", false),
+            ("tree -R -H . -L 1", false),
+            ("fd -Hx rm", false),
+            ("fd --exec-b rm", false),
+            ("git diff --out=/etc/x", false),
+            ("git log --upload=evil", false),
+            ("git diff --no-ind a b", false),
             ("git branch -D main", true),
             ("git branch new-feature", true),
             ("git tag v1", true),
