@@ -1565,9 +1565,10 @@ impl<W: Write> Ui<W> {
         } else if modal && was_modal {
             self.editor.set_text("");
         } else if !modal && was_modal {
-            let draft = self.dialog_draft.take();
-            self.editor.set_text(draft.as_deref().unwrap_or(""));
+            self.restore_draft();
         }
+        self.editor
+            .set_modal(!matches!(mode, Mode::Normal | Mode::Recover));
         self.mode = mode;
     }
 
@@ -1575,10 +1576,17 @@ impl<W: Write> Ui<W> {
         let modal = !matches!(self.mode, Mode::Normal);
         let mode = std::mem::replace(&mut self.mode, Mode::Normal);
         if modal {
-            let draft = self.dialog_draft.take();
-            self.editor.set_text(draft.as_deref().unwrap_or(""));
+            self.restore_draft();
         }
+        self.editor.set_modal(false);
         mode
+    }
+
+    fn restore_draft(&mut self) {
+        let draft = self.dialog_draft.take();
+        self.editor.set_modal(false);
+        self.editor.set_text(draft.as_deref().unwrap_or(""));
+        self.sync_completions();
     }
 
     fn refresh(&mut self) {
@@ -1871,6 +1879,7 @@ impl<W: Write> Ui<W> {
         self.waiting.clear();
         self.activity.clear();
         self.busy_since = None;
+        self.editor.set_busy(false);
         if let Some(session) = self.session.clone() {
             let mode = session.permission_mode().await.ok();
             self.plan = mode == Some(PermissionMode::Plan);
@@ -2335,12 +2344,28 @@ impl<W: Write> Ui<W> {
                 self.pending_trust = Some(prompt);
             }
         }
+        let mut held = false;
         while let Some(action) = self.pending.pop_front() {
             match action {
-                Action::Submit(line) => self.submit(line, false).await,
-                Action::Queue(line) => self.submit(line, true).await,
+                Action::Submit(line) | Action::Queue(line)
+                    if !matches!(self.mode, Mode::Normal) =>
+                {
+                    let draft = self.dialog_draft.get_or_insert_with(String::new);
+                    if !draft.is_empty() {
+                        draft.push('\n');
+                    }
+                    draft.push_str(&line);
+                    held = true;
+                }
                 other => self.on_action(other).await,
             }
+        }
+        if held {
+            self.say(
+                "what you typed before the agent was ready is kept in the input until this is \
+                 answered",
+                Tone::Dim,
+            );
         }
     }
 
@@ -2348,7 +2373,7 @@ impl<W: Write> Ui<W> {
         if !self.writable() {
             return;
         }
-        let view = DialogView::new(prompt.dialog.clone());
+        let view = confirm_view(prompt.dialog.clone(), &prompt.confirm_option);
         let mut lines = view.header();
         if self.opts.output == Output::Plain {
             lines.extend(view.question_lines(false));
@@ -3796,6 +3821,7 @@ pub async fn run<W: Write>(
                     if ui.editor.text() != before {
                         ui.sync_completions();
                     }
+                    ui.list_files();
                     now_frame = true;
                 }
                 Some(Ok(Event::Mouse(mouse))) => {
@@ -5691,6 +5717,92 @@ mod tests {
         })
         .await;
         assert!(ui.connect_requested);
+    }
+
+    #[tokio::test]
+    async fn lines_typed_before_ready_never_answer_a_dialog_they_did_not_see() {
+        let runtime = borril_runtime::BorrilRuntime::builder()
+            .provider(Arc::new(borril_providers::ScriptedProvider::new(
+                "mock",
+                Vec::new(),
+            )))
+            .agent(borril_runtime::AgentDef::new("chat").model("mock/demo"))
+            .build()
+            .await
+            .unwrap();
+        let (mut ui, writer, mut jobs_rx) = test_ui_with_jobs(Output::Plain, 24);
+        ui.pending.push_back(Action::Submit("/clear".into()));
+        ui.pending.push_back(Action::Submit("y".into()));
+        ui.pending.push_back(Action::Queue("later".into()));
+        ui.on_ready(crate::ui::Ready {
+            backend: crate::link::Backend::Local(runtime),
+            template_id: "chat".into(),
+            who: crate::identity::Who {
+                user: "ada".into(),
+                source: "test".into(),
+                writable: true,
+                foreign: false,
+            },
+            db: ":memory:".into(),
+        })
+        .await;
+        assert!(matches!(ui.mode, Mode::ConfirmDelete));
+        assert!(jobs_rx.try_recv().is_err());
+        ui.on_action(Action::Submit("n".into())).await;
+        assert!(matches!(ui.mode, Mode::Normal));
+        assert_eq!(ui.editor.text(), "y\nlater");
+        assert!(jobs_rx.try_recv().is_err());
+        ui.refresh();
+        ui.screen.frame().unwrap();
+        let text = writer.text();
+        assert!(text.contains("kept in the input"), "{text:?}");
+        assert!(text.contains("kept the conversation"), "{text:?}");
+    }
+
+    #[test]
+    fn the_trust_dialog_starts_on_the_option_that_does_not_trust() {
+        use std::sync::atomic::AtomicBool;
+        let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+        ui.who = Some(crate::identity::Who {
+            user: "ada".into(),
+            source: "test".into(),
+            writable: true,
+            foreign: false,
+        });
+        let mut dialog = trust_dialog();
+        dialog.questions[0].options.reverse();
+        dialog.questions[0].recommended = None;
+        let prompt = trust_prompt(
+            dialog,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        ui.show_trust(prompt);
+        let view = ui.dialog_view().unwrap();
+        assert_eq!(approval_answer(view, "").selected, vec!["skip"]);
+    }
+
+    #[test]
+    fn dialog_answers_skip_chat_shortcuts_the_menu_and_history() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+        ui.set_commands(Vec::new());
+        ui.editor.set_text("my draft");
+        ui.set_mode(Mode::ConfirmDelete);
+        ui.editor.set_busy(true);
+        for typed in [">> n", "n \\", "/"] {
+            ui.editor.set_text(typed);
+            assert!(ui.editor.menu().is_none(), "{typed:?}");
+            let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+            assert_eq!(ui.editor.handle(tab), Action::None, "{typed:?}");
+            assert_eq!(ui.editor.handle(enter), Action::Submit(typed.into()));
+        }
+        assert!(ui.editor.history().is_empty());
+        ui.take_mode();
+        assert_eq!(ui.editor.text(), "my draft");
+        ui.editor.set_text("/");
+        assert!(ui.editor.menu().is_some());
     }
 
     #[tokio::test]

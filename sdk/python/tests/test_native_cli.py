@@ -155,6 +155,27 @@ def _plain(text: str) -> str:
     return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", text)
 
 
+def _dialog_answer(body: dict, call_id: str) -> tuple[list[str], str | None]:
+    for message in body.get("messages", []):
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if (
+                block.get("type") != "tool_result"
+                or block.get("tool_use_id") != call_id
+            ):
+                continue
+            raw = block.get("content")
+            if isinstance(raw, list):
+                raw = "".join(part.get("text", "") for part in raw)
+            text = str(raw)
+            data = json.loads(text[text.index("{") : text.rindex("}") + 1])
+            item = data["answers"][0]
+            return [s["id"] for s in item["selected"]], item.get("text")
+    raise AssertionError(f"no tool result for {call_id} in {json.dumps(body)[-2000:]}")
+
+
 class Pty:
     def __init__(self, argv: list[str], env: dict[str, str], cwd: str) -> None:
         self.pid, self.fd = pty.fork()
@@ -385,7 +406,9 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(files), 1)
         self.assertEqual(json.loads(files[0].read_text().strip()), "/exit")
 
-    async def test_agents_delete_json_reports_an_empty_database_on_a_terminal(self) -> None:
+    async def test_agents_delete_json_reports_an_empty_database_on_a_terminal(
+        self,
+    ) -> None:
         self.mock._responses[:] = [text_reply("Hi.")]
         path = self.write_agent()
         db = str(Path(self.dir.name) / "chat.db")
@@ -582,7 +605,9 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         term.send("2\r")
         await term.expect("Blue it is.")
         self.assertIn("Which colour should the logo be? → Blue", _plain(term.text()))
-        self.assertIn('"label": "Blue"', json.dumps(self.mock.seen_bodies[-1]))
+        self.assertEqual(
+            _dialog_answer(self.mock.seen_bodies[-1], "q1"), (["blue"], None)
+        )
         term.send("and the font?\r")
         await term.expect("declines", after="font")
         term.send("/decline you choose\r")
@@ -612,10 +637,10 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await term.expect("[x] Metrics")
         term.send("and tests\r")
         await term.expect("Added them.")
-        body = json.dumps(self.mock.seen_bodies[-1])
-        self.assertIn("Backups", body)
-        self.assertIn("Metrics", body)
-        self.assertIn("and tests", body)
+        self.assertEqual(
+            _dialog_answer(self.mock.seen_bodies[-1], "q1"),
+            (["backups", "metrics"], "and tests"),
+        )
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
 
@@ -636,9 +661,10 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("space toggles", plain)
         term.send("1,2\r")
         await term.expect("Done.")
-        body = json.dumps(self.mock.seen_bodies[-1])
-        self.assertIn("Backups", body)
-        self.assertIn("Metrics", body)
+        self.assertEqual(
+            _dialog_answer(self.mock.seen_bodies[-1], "q1"),
+            (["backups", "metrics"], None),
+        )
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
 
@@ -666,9 +692,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await term.expect("Keep planning")
         term.send("n include regression tests\r")
         await term.expect("Kept planning.")
-        self.assertIn(
-            "include regression tests", json.dumps(self.mock.seen_bodies[-1])
-        )
+        self.assertIn("include regression tests", json.dumps(self.mock.seen_bodies[-1]))
         term.send("plan again\r")
         await term.expect("Approve this plan", after="Kept planning.")
         await term.expect("1. Rename the API.", after="Kept planning.")
@@ -1863,12 +1887,8 @@ class TestConnect(unittest.IsolatedAsyncioTestCase):
         ]:
             with self.subTest(raw=raw):
                 config.write_text(raw)
-                result = self.borril(
-                    "connect", "--list", BORRIL_CONFIG=str(config)
-                )
-                self.assertEqual(
-                    result.returncode, 2, result.stdout + result.stderr
-                )
+                result = self.borril("connect", "--list", BORRIL_CONFIG=str(config))
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn(needle, result.stderr)
                 self.assertFalse((self.home / "credentials.toml").exists())
 
@@ -1880,12 +1900,8 @@ class TestConnect(unittest.IsolatedAsyncioTestCase):
         directory.mkdir()
         for path in (missing, directory):
             with self.subTest(path=path):
-                result = self.borril(
-                    "connect", "--list", BORRIL_CONFIG=str(path)
-                )
-                self.assertEqual(
-                    result.returncode, 2, result.stdout + result.stderr
-                )
+                result = self.borril("connect", "--list", BORRIL_CONFIG=str(path))
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertIn("config file", result.stderr)
         result = self.borril("connect", "--list")
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -103,6 +103,7 @@ pub struct Editor {
     redo: Vec<(Vec<char>, usize)>,
     inserting: bool,
     completion: bool,
+    modal: bool,
 }
 
 fn is_word(c: char) -> bool {
@@ -160,6 +161,15 @@ impl Editor {
         if !on {
             self.menu_dismissed = true;
         }
+    }
+
+    /// Marks the line as an answer to a dialog rather than a chat message: Enter submits it
+    /// as typed, without `>>` queueing, a trailing `\` continuation or the completion menu,
+    /// and it is not added to the history.
+    pub fn set_modal(&mut self, on: bool) {
+        self.modal = on;
+        self.menu_selected = 0;
+        self.menu_offset = 0;
     }
 
     /// Replaces the commands the `/` menu offers.
@@ -484,7 +494,7 @@ impl Editor {
     }
 
     fn all_items(&self) -> Option<(MenuKind, Vec<MenuItem>)> {
-        if !self.completion || self.menu_dismissed {
+        if !self.completion || self.menu_dismissed || self.modal {
             return None;
         }
         if let Some((_, _, token)) = self.command_token() {
@@ -810,7 +820,9 @@ impl Editor {
         self.undo.clear();
         self.redo.clear();
         self.inserting = false;
-        self.remember(&line);
+        if !self.modal {
+            self.remember(&line);
+        }
         line
     }
 
@@ -920,6 +932,14 @@ impl Editor {
     }
 
     fn submit(&mut self) -> Action {
+        if self.modal {
+            let line = self.take_line();
+            return if line.trim().is_empty() {
+                Action::None
+            } else {
+                Action::Submit(line)
+            };
+        }
         if self.cursor == self.buffer.len() && self.buffer.last() == Some(&'\\') {
             self.buffer.pop();
             self.cursor -= 1;
@@ -1117,14 +1137,14 @@ impl Editor {
             KeyCode::Tab => {
                 if let Some((kind, name, _)) = self.menu_choice() {
                     self.accept_menu(kind, &name);
-                } else if self.busy {
+                } else if self.busy && !self.modal {
                     return self.queue();
                 }
             }
             KeyCode::Enter if ctrl && !altgr => self.insert("\n"),
             KeyCode::Enter if shift => self.insert("\n"),
             KeyCode::Enter if alt => {
-                if self.busy {
+                if self.busy && !self.modal {
                     return self.queue();
                 }
                 self.insert("\n");

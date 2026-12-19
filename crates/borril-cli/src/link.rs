@@ -401,24 +401,29 @@ impl Link {
                 answered.map(drop).map_err(|e| e.to_string())
             }
             Inner::Remote(remote) => {
-                if let Some(rule) = rule {
-                    remote
+                let rule_params = rule.map(|rule| {
+                    json!({
+                        "template_id": self.id.template_id,
+                        "key": self.id.key,
+                        "scope": "conversation",
+                        "rule": rule.to_string(),
+                    })
+                });
+                let mut added = false;
+                if let Some(params) = &rule_params {
+                    let reply = remote
                         .call(
                             method_name(Method::InstanceAddPermissionRule),
-                            json!({
-                                "template_id": self.id.template_id,
-                                "key": self.id.key,
-                                "scope": "conversation",
-                                "rule": rule.to_string(),
-                            }),
+                            params.clone(),
                         )
                         .await?;
+                    added = reply.get("added").and_then(Value::as_bool) == Some(true);
                 }
                 let decision = match decision {
                     Decision::Reject(reason) => json!({ "kind": "reject", "reason": reason }),
                     _ => json!({ "kind": "approve" }),
                 };
-                remote
+                let resumed = remote
                     .call(
                         method_name(Method::InstanceResume),
                         json!({
@@ -429,7 +434,16 @@ impl Link {
                         }),
                     )
                     .await
-                    .map(drop)
+                    .map(drop);
+                if resumed.is_err()
+                    && added
+                    && let Some(params) = rule_params
+                {
+                    let _ = remote
+                        .call(method_name(Method::InstanceRemovePermissionRule), params)
+                        .await;
+                }
+                resumed
             }
         }
     }
@@ -858,7 +872,13 @@ impl Remote {
                 }),
             )
             .await
-            .map_err(std::io::Error::other)?;
+            .map_err(|e| {
+                if remote.gone.is_cancelled() {
+                    std::io::Error::new(std::io::ErrorKind::ConnectionAborted, e)
+                } else {
+                    std::io::Error::other(AttachRefused(e))
+                }
+            })?;
         Ok(remote)
     }
 
@@ -919,6 +939,30 @@ pub enum OpenFailure {
     Failed(String),
 }
 
+/// The holder of a database answered on its attach socket but refused this terminal, such as
+/// for a protocol version it does not speak.
+#[derive(Debug)]
+pub struct AttachRefused(pub String);
+
+impl std::fmt::Display for AttachRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the process that holds this database refused to attach: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AttachRefused {}
+
+fn attach_refusal(error: &std::io::Error) -> Option<String> {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<AttachRefused>())
+        .map(ToString::to_string)
+}
+
 /// The attach socket of the SQLite database `db` names, when it names an existing file.
 pub fn attach_socket(db: &str) -> Option<std::path::PathBuf> {
     match borrild::StoreLocation::parse(db).ok()? {
@@ -953,10 +997,15 @@ where
 {
     let deadline = tokio::time::Instant::now() + HELD_PATIENCE;
     loop {
-        if let Some(socket) = db.and_then(attach_socket)
-            && let Ok(remote) = Remote::connect(&socket, read_only, label.to_string()).await
-        {
-            return Ok(Opened::Attached(remote));
+        if let Some(socket) = db.and_then(attach_socket) {
+            match Remote::connect(&socket, read_only, label.to_string()).await {
+                Ok(remote) => return Ok(Opened::Attached(remote)),
+                Err(e) => {
+                    if let Some(refusal) = attach_refusal(&e) {
+                        return Err(OpenFailure::Failed(refusal));
+                    }
+                }
+            }
         }
         let held = match open().await {
             Ok(opened) => return Ok(Opened::Owner(opened)),

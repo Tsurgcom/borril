@@ -946,8 +946,17 @@ impl Transcript {
     /// Starts the model's next step: calls of the last step still open without a result,
     /// such as one whose arguments were invalid, end as having none.
     pub fn next_step(&mut self) -> Vec<Line> {
+        self.settle_open(true)
+    }
+
+    fn settle_open(&mut self, streaming_too: bool) -> Vec<Line> {
         for block in &mut self.open {
-            if matches!(block.status, ToolStatus::Running | ToolStatus::Waiting) {
+            let open = match block.status {
+                ToolStatus::Running | ToolStatus::Waiting => true,
+                ToolStatus::Streaming => streaming_too,
+                _ => false,
+            };
+            if open {
                 block.status = ToolStatus::NoResult;
             }
         }
@@ -986,7 +995,8 @@ impl Transcript {
         self.reasoning.push_str(delta);
         while let Some(pos) = self.reasoning.find('\n') {
             let line: String = self.reasoning.drain(..=pos).collect();
-            out.push(Line::new(clean_line(&line), Tone::Dim));
+            let line = line.trim_end_matches(['\n', '\r']);
+            out.push(Line::new(clean_line(line), Tone::Dim));
         }
         out
     }
@@ -1024,7 +1034,7 @@ impl Transcript {
         }
         let mut out = self.flush();
         if !self.open.iter().any(|b| b.call_id == call_id) {
-            out.extend(self.next_step());
+            out.extend(self.settle_open(false));
         }
         let block = self.block(call_id, name);
         if block.status == ToolStatus::Streaming {
@@ -1425,6 +1435,30 @@ mod tests {
     }
 
     #[test]
+    fn a_new_step_settles_calls_whose_arguments_never_finished() {
+        let mut t = Transcript::new(None, true);
+        t.tool_args("a", "read", "{\"pa");
+        assert!(t.tool_args("b", "read", "{").is_empty());
+        assert_eq!(
+            texts(&t.next_step()),
+            ["⏺ read · no result", "⏺ read · no result"]
+        );
+        assert!(texts(&t.live()).is_empty());
+        t.tool_started("c", "read", &json!({ "path": "c" }));
+        assert_eq!(
+            texts(&t.tool_finished("c", "read", &json!("C"), false, None, None)),
+            ["⏺ read c", "  ⎿ C"]
+        );
+    }
+
+    #[test]
+    fn reasoning_lines_end_without_a_trailing_space() {
+        let mut t = Transcript::new(None, true);
+        assert_eq!(texts(&t.reasoning_delta("first\r\nsec")), ["first"]);
+        assert_eq!(texts(&t.reasoning_delta("ond\n")), ["second"]);
+    }
+
+    #[test]
     fn a_call_waiting_for_approval_is_left_to_the_approval_view() {
         let mut t = Transcript::new(None, true);
         t.tool_waiting("a", "edit", &json!({ "path": "x" }));
@@ -1797,6 +1831,7 @@ mod tests {
             denial_source: None,
             raw_byte_len: 0,
             details: None,
+            attachments: Vec::new(),
         });
         let details = json!({
             "type": "command",
@@ -2096,6 +2131,7 @@ mod tests {
                 denial_source,
                 raw_byte_len: 0,
                 details: None,
+                attachments: Vec::new(),
             }
         };
         let calls = vec![
