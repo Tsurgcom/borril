@@ -721,6 +721,46 @@ async fn background_commands_report_output_finish_and_stop() {
 }
 
 #[tokio::test]
+async fn only_the_last_finished_background_commands_are_kept() {
+    let dir = TempDir::new();
+    let names: Vec<(String, String, String)> = (1..=18)
+        .map(|n| (format!("start{n}"), format!("read{n}"), format!("bg_{n}")))
+        .collect();
+    let mut turns: Vec<Vec<(&str, &str, Value)>> = Vec::new();
+    for (start, read, id) in &names {
+        turns.push(vec![(
+            start.as_str(),
+            "bash",
+            json!({ "command": "echo out", "run_in_background": true }),
+        )]);
+        turns.push(vec![(
+            read.as_str(),
+            "bash_output",
+            json!({ "background_id": id, "wait": 10 }),
+        )]);
+    }
+    turns.push(vec![
+        ("old", "bash_output", json!({ "background_id": "bg_1" })),
+        ("kept", "bash_output", json!({ "background_id": "bg_2" })),
+        ("never", "bash_output", json!({ "background_id": "bg_99" })),
+    ]);
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        turns,
+    )
+    .await;
+    for (_, read, _) in &names {
+        assert_eq!(ok(&run.requests, read)["status"], "exited");
+    }
+    let old = err(&run.requests, "old");
+    assert!(old.contains("no longer kept"), "{old}");
+    assert_eq!(ok(&run.requests, "kept")["status"], "exited");
+    assert!(err(&run.requests, "never").contains("no background command"));
+}
+
+#[tokio::test]
 async fn a_finished_background_command_reaches_the_model_as_a_system_notice() {
     let dir = TempDir::new();
     dir.put("a.txt", "a\n");

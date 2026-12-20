@@ -17,6 +17,8 @@ use tokio::sync::{OnceCell, watch};
 
 const JOB_BUFFER_BYTES: usize = 1 << 20;
 const MAX_JOBS: usize = 16;
+const KEPT_FINISHED_JOBS: usize = 16;
+const REMEMBERED_EVICTIONS: usize = 256;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
@@ -472,6 +474,7 @@ pub(crate) struct Shell {
     pub(crate) max_output: usize,
     pub(crate) sandbox: Option<OsSandbox>,
     jobs: Mutex<HashMap<String, Vec<Arc<Job>>>>,
+    evicted: Mutex<HashMap<String, VecDeque<String>>>,
     counter: AtomicU64,
     probed: OnceCell<Result<PathBuf, String>>,
     empty: EmptyFile,
@@ -525,6 +528,7 @@ impl Shell {
             max_output,
             sandbox,
             jobs: Mutex::new(HashMap::new()),
+            evicted: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
             probed: OnceCell::new_with(probed),
             empty: EmptyFile::new(),
@@ -896,12 +900,20 @@ impl Shell {
             waiters: AtomicUsize::new(0),
             started: Instant::now(),
         });
-        self.jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(owner)
-            .or_default()
-            .push(job.clone());
+        let evicted = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let owned = jobs.entry(owner.clone()).or_default();
+            owned.push(job.clone());
+            evict_finished(owned)
+        };
+        if !evicted.is_empty() {
+            let mut gone = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+            let ids = gone.entry(owner).or_default();
+            ids.extend(evicted);
+            while ids.len() > REMEMBERED_EVICTIONS {
+                ids.pop_front();
+            }
+        }
         let reading = job.clone();
         let reader_task = tokio::task::spawn_blocking(move || {
             let mut buf = [0u8; 8192];
@@ -958,16 +970,30 @@ impl Shell {
     }
 
     fn job(&self, owner: &str, id: &str) -> Result<Arc<Job>, ToolError> {
-        self.jobs
+        let found = self
+            .jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(owner)
-            .and_then(|jobs| jobs.iter().find(|j| j.id == id).cloned())
-            .ok_or_else(|| {
-                ToolError::model(format!(
-                    "no background command '{id}'; bash returns the id when it starts one"
-                ))
-            })
+            .and_then(|jobs| jobs.iter().find(|j| j.id == id).cloned());
+        if let Some(job) = found {
+            return Ok(job);
+        }
+        let evicted = self
+            .evicted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(owner)
+            .is_some_and(|ids| ids.iter().any(|gone| gone == id));
+        if evicted {
+            return Err(ToolError::model(format!(
+                "background command '{id}' finished and was reported, and its output is no \
+                 longer kept: only the last {KEPT_FINISHED_JOBS} finished commands are"
+            )));
+        }
+        Err(ToolError::model(format!(
+            "no background command '{id}'; bash returns the id when it starts one"
+        )))
     }
 
     pub(crate) async fn output(
@@ -1022,6 +1048,10 @@ impl Shell {
     }
 
     pub(crate) fn stop_all(&self, owner: &str) {
+        self.evicted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(owner);
         let removed = self
             .jobs
             .lock()
@@ -1058,6 +1088,27 @@ fn plan_mode_ask(command: &str, cx: &ToolCx) -> ToolError {
         }),
         on_steer: OnSteerPolicy::Keep,
     })
+}
+
+fn evict_finished(jobs: &mut Vec<Arc<Job>>) -> Vec<String> {
+    let finished = jobs
+        .iter()
+        .filter(|job| job.state() != JobState::Running)
+        .count();
+    let mut excess = finished.saturating_sub(KEPT_FINISHED_JOBS);
+    let mut evicted = Vec::new();
+    jobs.retain(|job| {
+        let evictable = job.state() != JobState::Running
+            && *job.reported.lock().unwrap_or_else(|e| e.into_inner())
+            && job.waiters.load(Ordering::SeqCst) == 0;
+        if excess == 0 || !evictable {
+            return true;
+        }
+        excess -= 1;
+        evicted.push(job.id.clone());
+        false
+    });
+    evicted
 }
 
 fn announce(job: &Job, notices: &NoticeSink) {
