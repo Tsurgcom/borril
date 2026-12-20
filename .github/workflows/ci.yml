@@ -21,6 +21,12 @@ env:
   UV_PYTHON: "3.12"
 
 jobs:
+  website:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    uses: ./.github/workflows/website.yml
+    with:
+      artifact: website-${{ github.sha }}
+
   versions:
     name: Versions agree
     runs-on: [self-hosted, linux, x64, sheath, borril]
