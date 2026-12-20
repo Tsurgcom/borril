@@ -221,7 +221,7 @@ When a call fails, the model should read why and try again. Each SDK gives you t
 <Tabs items={['Python', 'Rust']}>
 <Tab value="Python">
 
-Raise an exception. Its message, `str(exc)`, becomes the tool's error result, and the model reads it. Write messages that say what to change, because the model will act on them.
+Raise an exception. Its message, `str(exc)`, becomes the tool's error result, and the model reads it. Write messages that say what to change, because the model will act on them. A tool that calls `sys.exit()`, as `argparse` does on bad arguments, fails the same way with "tool exited with status 2", and your application keeps running.
 
 ```python
 from borril import ToolArgumentError, tool

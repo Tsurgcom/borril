@@ -339,6 +339,12 @@ def _find_borrild_bin(explicit: Optional[str | Path] = None) -> Path:
     )
 
 
+def _callback_failure(exc: BaseException) -> str:
+    if isinstance(exc, SystemExit):
+        return f"exited with status {exc.code}"
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
 def _normalize_tool(tool_or_fn: Tool | Callable[..., Any]) -> Tool:
     return tool_or_fn if isinstance(tool_or_fn, Tool) else Tool(tool_or_fn)
 
@@ -4268,6 +4274,16 @@ class BorrilClient:
         except Exception:
             kind = "reply" if isinstance(event, Reply) else "proactive"
             _logger.exception("%s callback failed for %s", kind, event.instance_id)
+        except KeyboardInterrupt:
+            raise
+        except BaseException as exc:
+            kind = "reply" if isinstance(event, Reply) else "proactive"
+            _logger.error(
+                "%s callback %s for %s",
+                kind,
+                _callback_failure(exc),
+                event.instance_id,
+            )
 
     async def bus_send(
         self,
@@ -4861,6 +4877,14 @@ class BorrilClient:
         except Exception as exc:
             if not replied and not self._closing:
                 await self._reply_ok(rpc_id, {"kind": "error", "message": str(exc)})
+        except BaseException as exc:
+            if not replied and not self._closing:
+                await self._reply_ok(
+                    rpc_id,
+                    {"kind": "error", "message": f"tool {_callback_failure(exc)}"},
+                )
+            if isinstance(exc, KeyboardInterrupt):
+                raise
         finally:
             self._active_tools.pop(call_id, None)
 
@@ -4912,6 +4936,18 @@ class BorrilClient:
                     rpc_id,
                     {"verdict": "fail", "diagnostics": str(exc), "retryable": False},
                 )
+        except BaseException as exc:
+            if not self._closing:
+                await self._reply_ok(
+                    rpc_id,
+                    {
+                        "verdict": "fail",
+                        "diagnostics": f"gate {_callback_failure(exc)}",
+                        "retryable": False,
+                    },
+                )
+            if isinstance(exc, KeyboardInterrupt):
+                raise
 
     async def _handle_invoke_hook(self, rpc_id: Any, params: dict[str, Any]) -> None:
         hook_name = str(params.get("hook", ""))
@@ -4946,3 +4982,12 @@ class BorrilClient:
                     RPC_SERVER_ERROR,
                     f"hook '{hook_name}' failed: {exc}",
                 )
+        except BaseException as exc:
+            if not self._closing:
+                await self._reply_err(
+                    rpc_id,
+                    RPC_SERVER_ERROR,
+                    f"hook '{hook_name}' {_callback_failure(exc)}",
+                )
+            if isinstance(exc, KeyboardInterrupt):
+                raise

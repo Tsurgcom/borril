@@ -650,6 +650,37 @@ class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(failed.is_error)
         self.assertIn("disk on fire", json.dumps(failed.content))
 
+    async def test_a_tool_that_exits_fails_the_call_and_the_host_keeps_running(
+        self,
+    ) -> None:
+        offline = ProviderSpec.scripted(
+            "anthropic",
+            [[("convert", {"args": "--n x"})], "Bad input.", "Still here."],
+        )
+
+        @tool
+        def convert(args: str) -> str:
+            """Run the converter with these arguments."""
+            raise SystemExit(2)
+
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            tools=[convert],
+            provider=offline,
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            session = agent.session("alice")
+            results = [
+                ev
+                async for ev in session.stream("Convert.")
+                if isinstance(ev, ToolResult)
+            ]
+            self.assertEqual(len(results), 1)
+            self.assertTrue(results[0].is_error)
+            self.assertIn("exited with status 2", json.dumps(results[0].content))
+            again = await session.run("Are you there?")
+            self.assertEqual(again.text, "Still here.")
+
     async def test_an_empty_scripted_provider_connects_and_answers_nothing(
         self,
     ) -> None:
