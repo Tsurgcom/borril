@@ -375,6 +375,30 @@ class TestRegistrationCache(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("lookups", client._plugins)
 
 
+class TestTimeoutsAreBuiltinTimeoutError(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_stream_raises_builtin_timeout_error(self) -> None:
+        client = BorrilClient()
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        with self.assertRaises(TimeoutError) as raised:
+            await client._queue_get(queue, 0.01)
+        self.assertIs(type(raised.exception), TimeoutError)
+        self.assertIn("0.01", str(raised.exception))
+
+    async def test_rpc_without_reply_raises_builtin_timeout_error(self) -> None:
+        client = BorrilClient(rpc_timeout=0.01)
+        client._writer = object()  # type: ignore[assignment]
+
+        async def fake_write_frame(*_args: Any) -> None:
+            return None
+
+        with mock.patch.object(client_module, "write_frame", fake_write_frame):
+            with self.assertRaises(TimeoutError) as raised:
+                await client._rpc("instance.inspect", {"instance_id": "a:u"})
+        self.assertIs(type(raised.exception), TimeoutError)
+        self.assertIn("instance.inspect", str(raised.exception))
+        self.assertEqual(client._pending, {})
+
+
 class TestIdleStreamCheck(unittest.IsolatedAsyncioTestCase):
     def _suspended_client(self, queued: int) -> BorrilClient:
         client = BorrilClient()

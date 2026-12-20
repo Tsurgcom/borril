@@ -501,7 +501,8 @@ class BorrilClient:
             ordered_requests: Handle daemon requests one at a time, in order.
             opt_out_notifications: Notification names sent to the daemon in
                 the handshake as ones this client does not want.
-            rpc_timeout: Seconds to wait for each daemon reply.
+            rpc_timeout: Seconds to wait for each daemon reply before raising
+                `TimeoutError`.
             stream_idle_timeout: Seconds a turn stream may stay silent before
                 the client checks whether its turn is still running or queued.
             stream_queue_size: Number of queued events past which a slow
@@ -732,7 +733,8 @@ class BorrilClient:
             reconnect_timeout: Seconds one reconnect keeps trying, long
                 enough by default for a service manager to restart the
                 daemon. After it, the request raises `BorrilConnectionLost`.
-            rpc_timeout: Seconds to wait for each daemon reply.
+            rpc_timeout: Seconds to wait for each daemon reply before raising
+                `TimeoutError`.
             stream_idle_timeout: Seconds a turn stream may stay silent before
                 checking whether its turn is still running or queued.
             ordered_requests: Handle daemon requests one at a time, in order.
@@ -3000,7 +3002,10 @@ class BorrilClient:
     ) -> BorrilEvent | _StreamClosed:
         if timeout is None:
             return await queue.get()
-        return await asyncio.wait_for(queue.get(), timeout=timeout)
+        try:
+            return await asyncio.wait_for(queue.get(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError(f"no event within {timeout:g} seconds") from exc
 
     async def dispatch_stream(
         self,
@@ -3416,7 +3421,7 @@ class BorrilClient:
         while True:
             try:
                 return await self._queue_get(queue, idle_timeout)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 if not await self._turn_in_progress(instance_id, turn_id):
                     raise
 
@@ -4594,7 +4599,12 @@ class BorrilClient:
                 ) from exc
             if effective_timeout is None:
                 return await fut
-            return await asyncio.wait_for(fut, timeout=effective_timeout)
+            try:
+                return await asyncio.wait_for(fut, timeout=effective_timeout)
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    f"{method} got no reply within {effective_timeout:g} seconds"
+                ) from exc
         finally:
             self._pending.pop(rpc_id, None)
 
