@@ -24,7 +24,7 @@ The built-in catalog knows these providers:
 
 These variables are read by `borrild`, the Python SDK and Rust embedders. The `borril` command ignores them and reads keys only from its credential store; store them with [borril connect](/docs/cli/connect).
 
-Each model entry gives its context window, maximum output tokens, prices per million tokens (input, output, cache read and cache write), the reasoning efforts it accepts and what it can do, such as tool calls, images or prompt caching. Models the catalog doesn't list take its defaults: a 128,000-token window and 16,384 output tokens.
+Each model entry gives its context window, maximum output tokens, prices per million tokens (input, output, cache read and cache write), the reasoning efforts it accepts and what it can do, such as tool calls, images or prompt caching. A model ID that starts with a listed ID, such as a dated snapshot or `gpt-5.2-my-finetune`, takes that entry's limits and price; see [Resolving a model](/docs/reference/model-catalog#resolving-a-model). Models the catalog doesn't match at all take its defaults: a 128,000-token window and 16,384 output tokens.
 
 You layer your own catalog files on top with `BORRIL_MODELS`, a list of paths separated like `PATH`. Each file overrides fields of the same provider or model and adds new ones. The [model catalog reference](/docs/reference/model-catalog) describes the format and lists the built-in models.
 
