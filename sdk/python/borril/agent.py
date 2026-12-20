@@ -56,6 +56,7 @@ from .tools import Tool
 from .types import (
     PROPOSE_PLAN_TOOL,
     BorrilEvent,
+    BorrilRpcError,
     BorrilSuspendedError,
     BorrilTurnError,
     CancelResult,
@@ -559,6 +560,10 @@ class Session:
         """Adds `rule` and approves the pending call, so matching calls run
         without asking from now on.
 
+        When the daemon refuses the approval, for example because it was
+        already answered or is unknown, a rule this call added is removed
+        again before the error is raised.
+
         Args:
             interaction_id: The approval to answer.
             rule: The rule to add, usually from `suggest_rule`.
@@ -571,10 +576,15 @@ class Session:
         Raises:
             BorrilRpcError: The rule doesn't parse or the approval is unknown.
         """
-        await self.add_permission_rule(rule, scope=scope)
-        return await self.resume(
-            interaction_id, ResumeDecision.approve(), timeout=timeout
-        )
+        added = await self.add_permission_rule(rule, scope=scope)
+        try:
+            return await self.resume(
+                interaction_id, ResumeDecision.approve(), timeout=timeout
+            )
+        except BorrilRpcError:
+            if added:
+                await self.remove_permission_rule(rule, scope=scope)
+            raise
 
     async def approve_for_session(
         self,

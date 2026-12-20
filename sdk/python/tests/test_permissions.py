@@ -219,6 +219,16 @@ class TestPermissionRulesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
                 suggested = await session.suggest_rule(pending)
                 self.assertEqual(suggested, "write_note=allow")
                 self.assertTrue(await session.remove_permission_rule("write_note=ask"))
+                with self.assertRaises(BorrilRpcError):
+                    await session.approve_always("int_missing", suggested)
+                with self.assertRaises(BorrilRpcError):
+                    await session.approve_always(
+                        "int_missing", "erase_notes=deny", scope=RuleScope.DEVELOPER
+                    )
+                self.assertEqual(
+                    await session.permission_rules(),
+                    [ScopedRule(RuleScope.DEVELOPER, "erase_notes=deny")],
+                )
                 reply = await session.approve_always(pending.interaction_id, suggested)
                 self.assertEqual(reply.text, "First.")
                 second = await session.run("Write two.")

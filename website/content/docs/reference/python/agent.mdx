@@ -743,6 +743,8 @@ async def Session.approve_always(
 
 Adds `rule` and approves the pending call, so matching calls run without asking from now on.
 
+When the daemon refuses the approval, for example because it was already answered or is unknown, a rule this call added is removed again before the error is raised.
+
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `interaction_id` | `str` | required | The approval to answer. |
