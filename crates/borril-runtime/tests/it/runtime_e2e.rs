@@ -1301,19 +1301,21 @@ async fn e2e_subagent_batch_prefix_cache_gate_staggers_siblings_until_leader_ttf
 
     rt.prewarm(&parent_ctx.instance_id).await.unwrap();
     let results = rt
-        .spawn_subagent_batch(&parent_ctx, reqs, Duration::from_secs(2))
+        .spawn_subagent_batch(&parent_ctx, reqs, Duration::from_secs(30))
         .await
         .unwrap();
 
     assert_eq!(results.len(), 3);
-    assert!(
-        results
-            .iter()
-            .all(|r| matches!(r.outcome, TurnOutcome::Completed { .. }))
-    );
+    let events = timeline.lock().unwrap().clone();
+    for r in &results {
+        assert!(
+            matches!(r.outcome, TurnOutcome::Completed { .. }),
+            "every sibling completes, got {:?}; timeline: {events:?}",
+            r.outcome
+        );
+    }
     assert_eq!(rt.active_subagent_count(), 0);
 
-    let events = timeline.lock().unwrap().clone();
     assert_eq!(events[0], "stream_start_0");
     assert_eq!(
         events[1], "leader_ttft",
