@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Check that the Cargo workspace, its internal dependencies and the Python SDK share one
 # version, and that the shared wire, handshake, hook, dialog, builtin-tool and notification
-# constants duplicated in Rust and Python agree; print the version.
+# constants duplicated in Rust and Python agree, and that scripts/install.sh uses the pre-release
+# tag pattern of .github/scripts/github-release.sh; print the version.
 #
 #   .github/scripts/check-versions.sh
 
@@ -337,6 +338,27 @@ check_docs_samples "borril [0-9]+\.[0-9]+\.[0-9]+ \(protocol [0-9.]+\)" \
 	"borril $cargo_version (protocol $protocol_version)" "a borril version line"
 check_docs_samples "borrild [0-9]+\.[0-9]+\.[0-9]+" "borrild $cargo_version" "a borrild version"
 check_docs_samples "ghcr\.io/tsurgcom/borrild:[0-9.]+" "ghcr.io/tsurgcom/borrild:$release_series" "an image tag"
+
+check_prerelease_tag_pattern() {
+	local release_script=.github/scripts/github-release.sh installer=scripts/install.sh
+	local pattern head hex count awk_pattern grep_pattern
+	pattern="$(sed -n "s/^prerelease_tag='\(.*\)'$/\1/p" "$release_script" | head -n 1)"
+	if ! [[ "$pattern" =~ ^\^(.*)\\\.\[0-9a-f\]\{([0-9]+)\}\$$ ]]; then
+		fail "$release_script has no prerelease_tag pattern ending in \\.[0-9a-f]{N}\$: '$pattern'"
+		return
+	fi
+	head="${BASH_REMATCH[1]}"
+	count="${BASH_REMATCH[2]}"
+	hex="$(printf '[0-9a-f]%.0s' $(seq "$count"))"
+	awk_pattern="/^$head\\.$hex\$/"
+	grep_pattern="'^$head(\\.[0-9a-f]{$count})?\$'"
+	grep -qF -- "$awk_pattern" "$installer" ||
+		fail "$installer does not pick main pre-releases with $awk_pattern, the tag pattern in $release_script"
+	grep -qF -- "$grep_pattern" "$installer" ||
+		fail "$installer does not check --version with $grep_pattern, the tag pattern in $release_script"
+}
+
+check_prerelease_tag_pattern
 
 [ "$failed" = 0 ] || exit 1
 echo "$cargo_version"

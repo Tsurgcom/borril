@@ -120,52 +120,17 @@ jobs:
       packages: write
       id-token: write
     steps:
-      - name: Clear digests from earlier runs
-        run: rm -rf digests
-
-      - name: Download digests
-        uses: actions/download-artifact@v8
+      - name: Checkout repository
+        uses: actions/checkout@v7
         with:
-          pattern: digest-*
-          merge-multiple: true
-          path: digests
+          clean: false
 
-      - name: Log in to GHCR
-        uses: docker/login-action@v4
+      - name: Tag, refuse to move and sign the release image
+        uses: ./.github/actions/image-manifest
         with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Refuse to move an existing version tag
-        env:
-          MINOR: ${{ needs.gate.outputs.minor }}
-        run: |
-          if docker buildx imagetools inspect "$IMAGE:$MINOR" >/dev/null 2>&1; then
-            echo "::error::$IMAGE:$MINOR already exists. Releases are immutable: bump the version and push again."
-            exit 1
-          fi
-
-      - name: Create the multi-arch manifest
-        id: manifest
-        env:
-          MINOR: ${{ needs.gate.outputs.minor }}
-        run: |
-          sources=()
-          for digest in digests/*; do
-            sources+=("$IMAGE@sha256:$(basename "$digest")")
-          done
-          docker buildx imagetools create -t "$IMAGE:$MINOR" -t "$IMAGE:latest" "${sources[@]}"
-          digest="$(docker buildx imagetools inspect "$IMAGE:$MINOR" --format '{{json .Manifest}}' | jq -r .digest)"
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@v4.1.4
-
-      - name: Sign the image keylessly
-        env:
-          DIGEST: ${{ steps.manifest.outputs.digest }}
-        run: cosign sign --yes "$IMAGE@$DIGEST"
+          image: ${{ env.IMAGE }}
+          tags: ${{ needs.gate.outputs.minor }} latest
+          immutable: "true"
 
   github-release:
     name: GitHub release
@@ -257,7 +222,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
-          for crate in borril-kernel borril-plugin-guest borril-providers borril-runtime borril-plugins borril-agent borrild borril-cli; do
+          for crate in borril-kernel borril-plugin-guest borril-providers borril-runtime borril-eval borril-plugins borril-agent borrild borril-cli; do
             if curl -fsS -A "borril-release (github actions)" \
                 "https://crates.io/api/v1/crates/$crate/$VERSION" >/dev/null 2>&1; then
               echo "$crate $VERSION is already published"

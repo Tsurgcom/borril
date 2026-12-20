@@ -370,6 +370,9 @@ class InstallScriptTests(unittest.TestCase):
         result = self.install("--version", "v9.9")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("release v9.9", result.stderr)
+        result = self.install("--version", "v0.2.aaaa")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("--version must look like", result.stderr)
 
     def test_custom_prefix_and_arm64(self) -> None:
         self.fake_uname("Linux", "aarch64")
