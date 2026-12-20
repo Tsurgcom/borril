@@ -753,6 +753,27 @@ fn large_results_are_refused() {
 }
 
 #[test]
+fn only_regular_module_files_are_read() {
+    let started = Instant::now();
+    let err = WasmPlugin::from_file("/dev/zero").unwrap_err();
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+
+    let dir = std::env::temp_dir().join(format!("borril-wasm-fifo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("module.wasm");
+    let _ = std::fs::remove_file(&fifo);
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    if made.is_ok_and(|status| status.success()) {
+        let err = WasmPlugin::from_file(&fifo).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    assert!(WasmPlugin::from_file(FIXTURE).is_ok());
+}
+
+#[test]
 fn the_rust_guest_example_converts_units() {
     let plugin = WasmPlugin::from_file(FIXTURE).expect("fixture loads");
     let manifest = plugin.manifest();

@@ -1,8 +1,8 @@
 use crate::DaemonConfig;
 use crate::server::DaemonState;
 use crate::wire::RpcError;
-use borril_plugins::wasm::MAX_MODULE_BYTES;
-use borril_plugins::{WasmLimits, WasmPlugin};
+use borril_plugins::wasm::read_module_file;
+use borril_plugins::{WasmLimits, WasmPlugin, WasmPluginError};
 use borril_runtime::BorrilRuntime;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -123,15 +123,12 @@ fn hex_sha256(bytes: &[u8]) -> String {
 }
 
 fn read_module(path: &Path) -> Result<Vec<u8>, RpcError> {
-    let fail = |e: std::io::Error| RpcError::validation(format!("{}: {e}", path.display()));
-    let size = std::fs::metadata(path).map_err(fail)?.len();
-    if size > MAX_MODULE_BYTES {
-        return Err(RpcError::validation(format!(
-            "{}: {size} bytes is more than the {MAX_MODULE_BYTES} byte limit for a WASM plugin",
-            path.display()
-        )));
-    }
-    std::fs::read(path).map_err(fail)
+    read_module_file(path).map_err(|e| match e {
+        WasmPluginError::Io { source, .. } => {
+            RpcError::validation(format!("{}: {source}", path.display()))
+        }
+        other => RpcError::validation(other.to_string()),
+    })
 }
 
 #[derive(Deserialize)]
