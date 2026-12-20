@@ -7,8 +7,10 @@ import tempfile
 import threading
 import unittest
 import uuid
+from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
-from typing import Annotated, Optional
+from typing import TYPE_CHECKING, Annotated, Optional
 
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer, spawn_borrild
 
@@ -24,6 +26,9 @@ from borril import (
     Trust,
     tool,
 )
+
+if TYPE_CHECKING:
+    from borril import ToolContext
 
 
 def text_reply(text: str) -> str:
@@ -213,6 +218,56 @@ class TestToolDescriptions(unittest.TestCase):
             self.assertEqual(wrapped.description, "Purge cached data.")
         self.assertEqual(grouped.name, "cache_purge")
         self.assertEqual(renamed.name, "purge_all")
+
+    def test_a_context_imported_only_for_type_checkers_keeps_the_other_types(
+        self,
+    ) -> None:
+        @tool
+        def refund(ctx: ToolContext, order_id: str, amount_eur: float) -> str:
+            """Refund an order."""
+            return f"{amount_eur:.2f}"
+
+        self.assertEqual(
+            refund.params_schema["properties"],
+            {"order_id": {"type": "string"}, "amount_eur": {"type": "number"}},
+        )
+        with self.assertRaisesRegex(ToolArgumentError, "order_id"):
+            refund.validate_and_coerce({"order_id": 5, "amount_eur": 12})
+
+    def test_a_tool_made_in_a_factory_resolves_its_local_types(self) -> None:
+        def make() -> Tool:
+            class Size(Enum):
+                SMALL = "small"
+                LARGE = "large"
+
+            @dataclass
+            class Box:
+                label: str
+                size: Size
+
+            @tool
+            def pack(box: Box) -> str:
+                """Pack a box."""
+                return box.label
+
+            return pack
+
+        pack = make()
+        box_schema = pack.params_schema["properties"]["box"]
+        self.assertEqual(box_schema["properties"]["label"], {"type": "string"})
+        self.assertEqual(box_schema["properties"]["size"]["enum"], ["small", "large"])
+        packed = pack.validate_and_coerce({"box": {"label": "a", "size": "large"}})
+        self.assertEqual(packed["box"].size.value, "large")
+        with self.assertRaisesRegex(ToolArgumentError, "box.label"):
+            pack.validate_and_coerce({"box": {"label": 1, "size": "large"}})
+
+    def test_an_unresolvable_annotation_fails_when_the_tool_is_made(self) -> None:
+        with self.assertRaisesRegex(TypeError, "'Missing' of parameter 'item'"):
+
+            @tool
+            def stock(item: Missing) -> str:  # noqa: F821
+                """Stock an item."""
+                return ""
 
 
 class TestToolInvocation(unittest.IsolatedAsyncioTestCase):
