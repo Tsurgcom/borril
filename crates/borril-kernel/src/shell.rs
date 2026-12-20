@@ -1420,6 +1420,43 @@ fn options_end(args: &[String], valued: &str) -> usize {
         .unwrap_or(args.len())
 }
 
+const GREP_VALUED: &str = "efmABCdD";
+
+const DIFF_VALUED: &str = "CDFILSUWXx";
+
+fn option_values<'a>(
+    args: &'a [String],
+    long: &str,
+    short: Option<char>,
+    attached: &str,
+) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let end = options_end(args, attached);
+    for (i, arg) in args[..end].iter().enumerate() {
+        let next = || args.get(i + 1).map_or("", String::as_str);
+        if arg.starts_with("--") {
+            if names_option(arg, long, "") {
+                out.push(arg.split_once('=').map_or_else(next, |(_, value)| value));
+            }
+            continue;
+        }
+        let (Some(short), Some(cluster)) = (short, arg.strip_prefix('-')) else {
+            continue;
+        };
+        for (at, c) in cluster.char_indices() {
+            if c == short {
+                let rest = &cluster[at + c.len_utf8()..];
+                out.push(if rest.is_empty() { next() } else { rest });
+                break;
+            }
+            if attached.contains(c) {
+                break;
+            }
+        }
+    }
+    out
+}
+
 fn read_only_ok(prog: &str, args: &[String], sandboxed: bool) -> bool {
     let rejects = |scanned: &[String], names: &[&str], attached: &str| {
         !scanned
@@ -1431,15 +1468,19 @@ fn read_only_ok(prog: &str, args: &[String], sandboxed: bool) -> bool {
     };
     let printer = CONTENT_PRINTERS.contains(&prog);
     if printer && !sandboxed {
-        if recursive(args) && matches!(prog, "grep" | "egrep" | "fgrep" | "diff") {
-            return false;
-        }
-        if has_flag(args, &["-d", "--directories"])
-            && args
-                .iter()
-                .any(|a| a == "recurse" || a == "--directories=recurse")
-        {
-            return false;
+        let recursion = ["-r", "-R", "--recursive", "--dereference-recursive"];
+        match prog {
+            "grep" | "egrep" | "fgrep" => {
+                if !reject(&recursion, GREP_VALUED)
+                    || option_values(args, "--directories", Some('d'), GREP_VALUED)
+                        .iter()
+                        .any(|value| "recurse".starts_with(value))
+                {
+                    return false;
+                }
+            }
+            "diff" if !reject(&recursion, DIFF_VALUED) => return false,
+            _ => {}
         }
         if file_operands(prog, args).iter().any(|w| has_glob(w)) {
             return false;
@@ -1968,6 +2009,9 @@ mod tests {
             "tail -5 Cargo.toml",
             "wc -l src/*.rs",
             "grep -n TODO src/lib.rs",
+            "grep -d skip TODO src/lib.rs",
+            "grep --directories=read TODO src/lib.rs",
+            "diff -u a.txt b.txt",
             "find . -name '*.rs'",
             "git status",
             "git status --short",
@@ -2127,6 +2171,20 @@ mod tests {
             ("echo x > notes.txt", true),
             ("diff -r a b", false),
             ("grep -r KEY .", false),
+            ("grep --recu horse .", false),
+            ("grep --recursive horse .", false),
+            ("grep --dereference-recursive horse .", false),
+            ("grep --deref horse .", false),
+            ("grep -iR horse .", false),
+            ("grep --dir=recurse horse .", false),
+            ("grep --direc=rec horse .", false),
+            ("grep --directories recurse horse .", false),
+            ("grep -d recurse horse .", false),
+            ("grep -drecurse horse .", false),
+            ("grep -id recurse horse .", false),
+            ("egrep --recu horse .", false),
+            ("diff --recur a b", false),
+            ("diff -ur a b", false),
             ("cat *", false),
             ("printenv", true),
             ("env", true),
