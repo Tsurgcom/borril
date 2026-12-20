@@ -584,11 +584,15 @@ impl Shell {
         if !sandbox.network || cx.plan_mode {
             args.push("--unshare-net".into());
         }
-        if hides_bus(cx.approved_by_person) {
-            for dir in runtime_dirs(env, &self.root) {
-                args.extend(["--tmpfs".into(), dir.into()]);
-            }
+        let emptied = if hides_bus(cx.approved_by_person) {
+            runtime_dirs(env, &self.root)
+        } else {
+            Vec::new()
+        };
+        for dir in &emptied {
+            args.extend(["--tmpfs".into(), dir.into()]);
         }
+        let inside_emptied = |path: &Path| emptied.iter().any(|dir| path.starts_with(dir));
         let writable = sandbox.mounted_writable();
         if cx.plan_mode {
             args.extend(["--ro-bind".into(), (&self.root).into(), (&self.root).into()]);
@@ -614,6 +618,9 @@ impl Shell {
                 (path, dir)
             }));
         for (path, dir) in hidden {
+            if inside_emptied(&path) {
+                continue;
+            }
             if dir {
                 args.extend(["--tmpfs".into(), path.into()]);
             } else {
@@ -641,7 +648,7 @@ impl Shell {
             Vec::new()
         };
         for (path, dir) in self.secrets.masks(&self.root) {
-            if shown.iter().any(|read| Path::new(read) == path) {
+            if inside_emptied(&path) || shown.iter().any(|read| Path::new(read) == path) {
                 continue;
             }
             if dir {
@@ -1279,6 +1286,8 @@ mod tests {
             .windows(3)
             .position(|w| w[0] == "--bind" && w[1] == root);
         assert!(hidden.is_some() && hidden < bound, "{unasked:?}");
+        let inside = std::path::Path::new(&runtime).join("bus").into_os_string();
+        assert!(!unasked.contains(&inside), "{unasked:?}");
         if std::path::Path::new("/run/user").is_dir() {
             assert!(
                 unasked
