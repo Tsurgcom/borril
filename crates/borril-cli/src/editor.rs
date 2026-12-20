@@ -1349,7 +1349,7 @@ mod tests {
         e.handle(key(KeyCode::Backspace));
         assert_eq!(e.text(), "ello");
         e.paste("\u{1b}[2J x\r\ny\tz");
-        assert_eq!(e.text(), "ello x\ny    z");
+        assert_eq!(e.text(), "ello x\ny\tz");
         e.set_text("a\u{1b}[31mb");
         assert_eq!(e.text(), "ab");
 
