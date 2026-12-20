@@ -666,9 +666,7 @@ fn install_floor(prog: &str, args: &[String]) -> Option<&'static str> {
     let first = positionals(args, &[]).first().copied().unwrap_or("");
     let global = || {
         names_any(args, &["-g", "--global"])
-            || option_values(args, "--location", None, "")
-                .iter()
-                .any(|value| *value == "global")
+            || option_values(args, "--location", None, "").contains(&"global")
     };
     let reason = "installs or removes packages outside the project";
     match prog {
