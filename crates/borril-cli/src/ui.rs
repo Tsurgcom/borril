@@ -716,6 +716,7 @@ enum Done {
 }
 
 async fn wait_until_settled(link: &Link) {
+    let mut events = link.local_events();
     loop {
         match link.inspect().await {
             Ok(Some(info))
@@ -725,7 +726,29 @@ async fn wait_until_settled(link: &Link) {
                         || info.mailbox_claimed > 0) => {}
             _ => return,
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let poll = Duration::from_millis(50);
+        match events.as_mut() {
+            Some(stream) => {
+                let settling = async {
+                    loop {
+                        match stream.next().await {
+                            Some(
+                                AgentEvent::TurnFinished { .. }
+                                | AgentEvent::Suspended { .. }
+                                | AgentEvent::Gap { .. },
+                            ) => return true,
+                            Some(_) => {}
+                            None => return false,
+                        }
+                    }
+                };
+                let ended = matches!(tokio::time::timeout(poll, settling).await, Ok(false));
+                if ended {
+                    events = None;
+                }
+            }
+            None => tokio::time::sleep(poll).await,
+        }
     }
 }
 
