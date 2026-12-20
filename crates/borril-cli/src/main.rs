@@ -987,6 +987,7 @@ async fn agent_command(args: CodingArgs) -> Result<ExitCode, ExitCode> {
         owner_only,
         trust,
         project_root: Some(coding.root.clone()),
+        accept_edits: None,
     };
     Ok(exit_code(
         interactive_until_exit(
@@ -1072,6 +1073,44 @@ struct Banner {
     owner_only: Vec<&'static str>,
     trust: Option<ui::TrustPrompt>,
     project_root: Option<PathBuf>,
+    accept_edits: Option<ui::AcceptEdits>,
+}
+
+fn accept_edits_switch(
+    target: &Target,
+    started: &Started,
+    on: &Arc<AtomicBool>,
+) -> Option<ui::AcceptEdits> {
+    let (Target::Coding(coding), Started::Local(launched, _)) = (target, started) else {
+        return None;
+    };
+    if coding.config.mode != borril_agent::Mode::AcceptEdits {
+        return None;
+    }
+    let runtime = launched.runtime.clone();
+    let user = launched
+        .prepared
+        .config_file
+        .as_ref()
+        .map(|f| f.permission_rules(launched.prepared.profile))
+        .unwrap_or_default();
+    let extensions = coding.extensions.clone();
+    let config = coding.config.clone();
+    let switch = ui::AcceptEdits::new(on.clone(), move |on| {
+        let mut config = config.clone();
+        config.mode = if on {
+            borril_agent::Mode::AcceptEdits
+        } else {
+            borril_agent::Mode::Ask
+        };
+        runtime.set_developer_permission_rules(rules_with_project(
+            &extensions.project,
+            &user,
+            &config,
+        ));
+    });
+    switch.set(switch.is_on());
+    Some(switch)
 }
 
 fn untrusted_hooks(coding: &Coding) -> bool {
@@ -1279,6 +1318,7 @@ async fn interactive_until_exit(
     } else {
         target
     };
+    let edits_on = Arc::new(AtomicBool::new(true));
     loop {
         let (started, link) = start(target.clone(), who.clone(), true).await?;
         if matches!(started, Started::Attached) && !banner.owner_only.is_empty() {
@@ -1295,12 +1335,14 @@ async fn interactive_until_exit(
                 }
             ));
         }
+        let mut shown = banner.clone();
+        shown.accept_edits = accept_edits_switch(&target, &started, &edits_on);
         let code = interactive(
             link,
             display.into(),
             Some(selected_theme.clone()),
             label.clone(),
-            banner.clone(),
+            shown,
         )
         .await;
         started.stop().await;
@@ -1348,6 +1390,7 @@ async fn interactive(
         mode_name: banner.mode_name,
         trust: banner.trust,
         project_root: banner.project_root,
+        accept_edits: banner.accept_edits,
     };
     let signalled = stop_signals();
     let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;

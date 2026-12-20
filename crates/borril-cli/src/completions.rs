@@ -161,30 +161,46 @@ pub fn effort_items_for(status: Option<&ModelStatus>, model: Option<&str>) -> Ve
 }
 
 /// Builds the approval-mode choices in safety order, marking the current mode.
-pub fn approval_items(current: Option<PermissionMode>) -> Vec<MenuItem> {
-    let choices = [
+/// `accept_edits` offers `accept-edits` after `ask`, and says whether it is on: then it,
+/// not `ask`, is current while the mode is `ask`.
+pub fn approval_items(
+    current: Option<PermissionMode>,
+    accept_edits: Option<bool>,
+) -> Vec<MenuItem> {
+    let edits_on = accept_edits == Some(true);
+    let mut choices = vec![(
+        "ask",
+        "Ask before calls the rules do not allow",
+        current == Some(PermissionMode::Ask) && !edits_on,
+    )];
+    if accept_edits.is_some() {
+        choices.push((
+            "accept-edits",
+            "As ask, but edits inside the project run",
+            current == Some(PermissionMode::Ask) && edits_on,
+        ));
+    }
+    choices.extend([
         (
-            PermissionMode::Ask,
-            "Ask before calls the rules do not allow",
-        ),
-        (
-            PermissionMode::Auto,
+            mode_name(PermissionMode::Auto),
             "A judge model decides calls ask would put to you",
+            current == Some(PermissionMode::Auto),
         ),
         (
-            PermissionMode::AllowAll,
+            mode_name(PermissionMode::AllowAll),
             "Run everything except floors and rules",
+            current == Some(PermissionMode::AllowAll),
         ),
-    ];
+    ]);
     choices
         .into_iter()
-        .map(|(mode, description)| {
-            let description = if current == Some(mode) {
+        .map(|(name, description, is_current)| {
+            let description = if is_current {
                 format!("current · {description}")
             } else {
                 description.to_string()
             };
-            item(mode_name(mode).to_string(), description)
+            item(name.to_string(), description)
         })
         .collect()
 }
@@ -367,7 +383,7 @@ mod tests {
 
     #[test]
     fn approvals_keep_safety_order_and_mark_current_ignoring_plan() {
-        let items = approval_items(Some(PermissionMode::Auto));
+        let items = approval_items(Some(PermissionMode::Auto), None);
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, vec!["ask", "auto", "allow-all"]);
         assert_eq!(
@@ -383,10 +399,22 @@ mod tests {
             "Run everything except floors and rules"
         );
 
-        let plan = approval_items(Some(PermissionMode::Plan));
+        let plan = approval_items(Some(PermissionMode::Plan), None);
         assert!(plan.iter().all(|i| !i.description.contains("current")));
-        let none = approval_items(None);
+        let none = approval_items(None, None);
         assert!(none.iter().all(|i| !i.description.contains("current")));
+    }
+
+    #[test]
+    fn accept_edits_is_offered_after_ask_and_marked_current_while_on() {
+        let on = approval_items(Some(PermissionMode::Ask), Some(true));
+        let names: Vec<&str> = on.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["ask", "accept-edits", "auto", "allow-all"]);
+        assert!(!on[0].description.starts_with("current"));
+        assert!(on[1].description.starts_with("current · "));
+        let off = approval_items(Some(PermissionMode::Ask), Some(false));
+        assert!(off[0].description.starts_with("current · "));
+        assert!(!off[1].description.starts_with("current"));
     }
 
     #[test]

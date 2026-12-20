@@ -30,6 +30,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -343,6 +344,46 @@ pub struct UiOptions {
     /// The project the coding tools resolve paths in, when the agent is the coding agent:
     /// approvals of file edits then show their target against it and the lines they replace.
     pub project_root: Option<PathBuf>,
+    /// Switches the rules that let edits inside the project run in `ask` mode, when this
+    /// terminal runs a coding agent started in `accept-edits`: `/approvals` then offers
+    /// `accept-edits` and drops the rules for any other choice.
+    pub accept_edits: Option<AcceptEdits>,
+}
+
+/// Turns the `accept-edits` rules of the coding agent this terminal runs on or off.
+#[derive(Clone)]
+pub struct AcceptEdits {
+    on: Arc<AtomicBool>,
+    apply: Arc<dyn Fn(bool) + Send + Sync>,
+}
+
+impl AcceptEdits {
+    /// Creates a switch whose state is `on` and that installs the rules through `apply`.
+    pub fn new(on: Arc<AtomicBool>, apply: impl Fn(bool) + Send + Sync + 'static) -> Self {
+        Self {
+            on,
+            apply: Arc::new(apply),
+        }
+    }
+
+    /// Whether edits inside the project run without asking.
+    pub fn is_on(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+
+    /// Turns the rules on or off.
+    pub fn set(&self, on: bool) {
+        self.on.store(on, Ordering::SeqCst);
+        (self.apply)(on);
+    }
+}
+
+impl std::fmt::Debug for AcceptEdits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcceptEdits")
+            .field("on", &self.is_on())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Asks whether to trust something the project brought, such as its hooks, through the
@@ -1227,10 +1268,15 @@ fn parse_approval_mode(arg: &str) -> Option<PermissionMode> {
     }
 }
 
-fn approval_choices(current: Option<&str>) -> String {
+fn approval_choices(current: Option<&str>, accept_edits: bool) -> String {
+    let choices = if accept_edits {
+        "ask, accept-edits, auto or allow-all"
+    } else {
+        "ask, auto or allow-all"
+    };
     match current {
-        Some(mode) => format!("approvals {mode} · choose ask, auto or allow-all"),
-        None => "approvals: choose ask, auto or allow-all".to_string(),
+        Some(mode) => format!("approvals {mode} · choose {choices}"),
+        None => format!("approvals: choose {choices}"),
     }
 }
 
@@ -1750,7 +1796,7 @@ impl<W: Write> Ui<W> {
         );
         items.insert(
             "approvals:0".to_string(),
-            crate::completions::approval_items(self.status.mode),
+            crate::completions::approval_items(self.status.mode, self.accept_edits_on()),
         );
         items.insert(
             "help:0".to_string(),
@@ -1839,8 +1885,15 @@ impl<W: Write> Ui<W> {
         effort.map(crate::status::effort_name)
     }
 
+    fn accept_edits_on(&self) -> Option<bool> {
+        self.opts.accept_edits.as_ref().map(AcceptEdits::is_on)
+    }
+
     fn current_approval_name(&self) -> Option<&'static str> {
         match self.status.mode {
+            Some(PermissionMode::Ask) if self.accept_edits_on() == Some(true) => {
+                Some("accept-edits")
+            }
             Some(PermissionMode::Ask) => Some("ask"),
             Some(PermissionMode::Auto) => Some("auto"),
             Some(PermissionMode::AllowAll) => Some("allow-all"),
@@ -2301,6 +2354,9 @@ impl<W: Write> Ui<W> {
                 .await
                 .ok();
             let shown = match stored {
+                Some(PermissionMode::Ask) if self.accept_edits_on() == Some(false) => {
+                    mode_name(PermissionMode::Ask).to_string()
+                }
                 Some(mode) if mode == paired && !attached => name,
                 Some(mode) => mode_name(mode).to_string(),
                 None => name,
@@ -2416,6 +2472,7 @@ impl<W: Write> Ui<W> {
                 self.take_status(&info);
                 let mut status = Status::from(&info);
                 status.plan = self.plan;
+                status.accept_edits = self.accept_edits_on() == Some(true);
                 if self.plan {
                     status.mode = Some(PermissionMode::Plan);
                 }
@@ -2604,15 +2661,25 @@ impl<W: Write> Ui<W> {
             if self.open_selector("approvals", current) {
                 return;
             }
-            self.say(approval_choices(current), Tone::Dim);
+            let offered = self.opts.accept_edits.is_some();
+            self.say(approval_choices(current, offered), Tone::Dim);
             return;
         }
-        let Some(mode) = parse_approval_mode(arg) else {
+        let switch = self.opts.accept_edits.clone();
+        let edits = switch.is_some() && arg.eq_ignore_ascii_case("accept-edits");
+        let parsed = if edits {
+            Some(PermissionMode::Ask)
+        } else {
+            parse_approval_mode(arg)
+        };
+        let Some(mode) = parsed else {
+            let choices = if switch.is_some() {
+                "ask, accept-edits, auto or allow-all"
+            } else {
+                "ask, auto or allow-all"
+            };
             self.say(
-                format!(
-                    "✗ /approvals takes ask, auto or allow-all, got {}",
-                    clean_line(arg)
-                ),
+                format!("✗ /approvals takes {choices}, got {}", clean_line(arg)),
                 Tone::Error,
             );
             return;
@@ -2623,10 +2690,18 @@ impl<W: Write> Ui<W> {
         };
         match session.set_permission_mode(Some(mode)).await {
             Ok(()) => {
+                if let Some(switch) = &switch {
+                    switch.set(edits);
+                }
                 self.plan = false;
                 self.status.mode = Some(mode);
                 self.sync_completions();
-                self.say(format!("approvals {}", mode_name(mode)), Tone::Dim);
+                let name = if edits {
+                    "accept-edits"
+                } else {
+                    mode_name(mode)
+                };
+                self.say(format!("approvals {name}"), Tone::Dim);
             }
             Err(e) => self.say(format!("✗ approvals: {}", clean_line(&e)), Tone::Error),
         }
@@ -5265,6 +5340,7 @@ mod tests {
                 mode_name: None,
                 trust: None,
                 project_root: None,
+                accept_edits: None,
             },
             template_id: None,
             who: None,
@@ -5819,6 +5895,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approvals_ask_drops_the_accept_edits_rules_and_says_so() {
+        let runtime = borril_runtime::BorrilRuntime::builder()
+            .provider(Arc::new(borril_providers::ScriptedProvider::new(
+                "mock",
+                Vec::new(),
+            )))
+            .agent(borril_runtime::AgentDef::new("chat").model("mock/demo"))
+            .build()
+            .await
+            .unwrap();
+        let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = applied.clone();
+        let (mut ui, _) = test_ui(Output::Rich { color: true }, 24);
+        ui.opts.accept_edits = Some(AcceptEdits::new(
+            Arc::new(AtomicBool::new(true)),
+            move |on| record.lock().unwrap().push(on),
+        ));
+        ui.on_ready(crate::ui::Ready {
+            backend: crate::link::Backend::Local(runtime.clone()),
+            template_id: "chat".into(),
+            who: crate::identity::Who {
+                user: "ada".into(),
+                source: "test".into(),
+                writable: true,
+                foreign: false,
+            },
+            db: ":memory:".into(),
+        })
+        .await;
+        ui.status.mode = Some(PermissionMode::Ask);
+        assert_eq!(ui.current_approval_name(), Some("accept-edits"));
+
+        ui.approvals_command("ask").await;
+        assert_eq!(*applied.lock().unwrap(), vec![false]);
+        assert_eq!(ui.status.mode, Some(PermissionMode::Ask));
+        assert_eq!(ui.current_approval_name(), Some("ask"));
+        ui.sync_completions();
+        ui.editor.set_text("/approvals ");
+        let menu = ui.editor.menu().unwrap();
+        let names: Vec<&str> = menu.items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["ask", "accept-edits", "auto", "allow-all"]);
+        assert!(menu.items[0].description.starts_with("current · "));
+
+        ui.approvals_command("accept-edits").await;
+        assert_eq!(*applied.lock().unwrap(), vec![false, true]);
+        assert_eq!(ui.current_approval_name(), Some("accept-edits"));
+
+        ui.approvals_command("auto").await;
+        assert_eq!(*applied.lock().unwrap(), vec![false, true, false]);
+        assert_eq!(ui.current_approval_name(), Some("auto"));
+    }
+
+    #[tokio::test]
     async fn read_only_connect_is_refused_without_mutation() {
         let runtime = borril_runtime::BorrilRuntime::builder()
             .provider(Arc::new(borril_providers::ScriptedProvider::new(
@@ -6097,7 +6226,7 @@ mod tests {
             let mut options = HashMap::new();
             options.insert(
                 "approvals:0".to_string(),
-                crate::completions::approval_items(current),
+                crate::completions::approval_items(current, None),
             );
             options.insert(
                 "effort:0".to_string(),
@@ -6291,7 +6420,7 @@ mod tests {
             Some(PermissionMode::AllowAll)
         );
         assert_eq!(
-            approval_choices(None),
+            approval_choices(None, false),
             "approvals: choose ask, auto or allow-all"
         );
     }
