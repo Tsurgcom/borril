@@ -295,6 +295,7 @@ async fn rich_client_events_reach_the_wire_and_only_durable_ones_replay() {
         .position(|(m, (_, p))| *m == "tool.started" && p["call_id"] == "c1")
         .unwrap();
     assert!(last_delta < started, "{methods:?}");
+    assert_eq!(host.notes[started].1["args"], json!({ "path": "a.rs" }));
 
     let finished = host
         .of("tool.finished")

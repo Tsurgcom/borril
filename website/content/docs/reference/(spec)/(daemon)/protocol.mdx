@@ -787,7 +787,7 @@ These follow `instance.dispatch`, `instance.resume`, `instance.edit` and `instan
 | `stream.reset` | `turn_id`, `stream_gen`, `reason`. Discard text of earlier generations. | 0.1 |
 | `stream.flush_barrier` | `turn_id`, `stream_gen` | 0.1 |
 | `stream.gap` | `turn_id`, `kind`, `skipped`. Deltas were dropped. From 0.16, `kind: "events"` (with an empty `turn_id`) means the stored events after a subscription's `after_seq` were erased or pruned while it replayed them; the subscription ends, so resync from history. | 0.1 |
-| `tool.started` | `turn_id`, `call_id`, `tool_name` | 0.1 |
+| `tool.started` | `turn_id`, `call_id`, `tool_name`, and from `0.17` `args`, the validated arguments with credentials masked | 0.1 |
 | `tool.args_delta` | `turn_id`, `call_id`, `tool_name`, `index`, `stream_gen`, `args_delta` | 0.8 |
 | `tool.progress` | `turn_id`, `call_id`, `tool_name`, `message`, `data` | 0.8 |
 | `tool.finished` | `turn_id`, `call_id`, `tool_name`, `status` (`ok` or `error`), `is_error`, `details` | 0.1 |

@@ -3275,7 +3275,10 @@ impl<'a> ActorDriver<'a> {
                     tokio::spawn(fut);
                 }
             }
-            Effect::EmitHostEvent(ev) => {
+            Effect::EmitHostEvent(mut ev) => {
+                if let HostEvent::ToolStarted { args, .. } = &mut ev {
+                    *args = self.handles.hygiene.mask_value(std::mem::take(args));
+                }
                 let started = match &ev {
                     HostEvent::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
                     _ => None,

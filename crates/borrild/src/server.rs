@@ -6970,6 +6970,7 @@ fn format_host_event_fields(
             turn_id,
             call_id,
             tool_name,
+            args,
         } => (
             Notification::ToolStarted.name(),
             json!({
@@ -6977,6 +6978,7 @@ fn format_host_event_fields(
                 "turn_id": turn_id,
                 "call_id": call_id,
                 "tool_name": tool_name,
+                "args": args,
                 "event_seq": event_seq,
                 "stream_seq": stream_seq,
             }),
