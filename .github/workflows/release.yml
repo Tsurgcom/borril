@@ -257,7 +257,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
-          for crate in borril-kernel borril-plugin-guest borril-providers borril-runtime borril-plugins borril-agent borrild borril-cli; do
+          for crate in borril-kernel borril-plugin-guest borril-providers borril-runtime borril-eval borril-plugins borril-agent borrild borril-cli; do
             if curl -fsS -A "borril-release (github actions)" \
                 "https://crates.io/api/v1/crates/$crate/$VERSION" >/dev/null 2>&1; then
               echo "$crate $VERSION is already published"
