@@ -1438,11 +1438,18 @@ fn normalize_strict_schema_node(val: &mut Value) -> bool {
 
 pub fn is_quota_or_billing_error(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+    lower.contains("quota exceeded")
+        || lower.contains("billing")
+        || is_account_exhausted_error(text)
+}
+
+/// Whether an error text says the account is out of money or allowance, as opposed to a
+/// rate limit that clears by waiting. A 429 is fatal only when this holds.
+pub fn is_account_exhausted_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
     const QUOTA_PATTERNS: &[&str] = &[
         "insufficient_quota",
         "out of budget",
-        "quota exceeded",
-        "billing",
         "gousagelimiterror",
         "freeusagelimiterror",
         "monthly usage limit reached",
@@ -1603,7 +1610,12 @@ pub fn classify_http_error(
         };
     }
 
-    if is_quota_or_billing_error(body) {
+    let exhausted = if code == 429 {
+        is_account_exhausted_error(body)
+    } else {
+        is_quota_or_billing_error(body)
+    };
+    if exhausted {
         return ProviderError::AuthFatal {
             detail: format!(
                 "billing/quota exhausted (HTTP {code}): {}",
@@ -1629,7 +1641,8 @@ pub fn classify_http_error(
     }
 
     if code == 429 {
-        let retry_after_ms = parse_retry_after_ms(headers);
+        let retry_after_ms =
+            parse_retry_after_ms(headers).or_else(|| parse_body_retry_delay_ms(&lower));
         return ProviderError::TransientRateLimit { retry_after_ms };
     }
 
@@ -1686,7 +1699,16 @@ pub fn classify_stream_error(code_or_type: &str, message: &str) -> ProviderError
         return ProviderError::AuthFatal { detail: combined };
     }
 
-    if is_quota_or_billing_error(&combined) {
+    let rate_limit_code = matches!(
+        code_low.as_str(),
+        "rate_limit_error" | "rate_limit_exceeded" | "429" | "resource_exhausted"
+    );
+    let exhausted = if rate_limit_code {
+        is_account_exhausted_error(&combined)
+    } else {
+        is_quota_or_billing_error(&combined)
+    };
+    if exhausted {
         return ProviderError::AuthFatal {
             detail: format!("billing/quota exhausted: {combined}"),
         };
@@ -1702,14 +1724,9 @@ pub fn classify_stream_error(code_or_type: &str, message: &str) -> ProviderError
         };
     }
 
-    if matches!(
-        code_low.as_str(),
-        "rate_limit_error" | "rate_limit_exceeded" | "429"
-    ) || msg_low.contains("rate limit")
-        || msg_low.contains("too many requests")
-    {
+    if rate_limit_code || msg_low.contains("rate limit") || msg_low.contains("too many requests") {
         return ProviderError::TransientRateLimit {
-            retry_after_ms: None,
+            retry_after_ms: parse_body_retry_delay_ms(&msg_low),
         };
     }
 
@@ -1791,6 +1808,23 @@ pub fn parse_retry_after_ms_at(headers: &HeaderMap, now: SystemTime) -> Option<u
     }
 
     None
+}
+
+fn parse_body_retry_delay_ms(lower: &str) -> Option<u64> {
+    const MAX_RETRY_AFTER_MS: u64 = 600_000;
+    let pos = lower.find("\"retrydelay\"")?;
+    let rest = lower[pos + "\"retrydelay\"".len()..].trim_start_matches([' ', '\t', ':', '"']);
+    let end = rest
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(rest.len());
+    if !rest[end..].starts_with('s') {
+        return None;
+    }
+    let secs: f64 = rest[..end].parse().ok()?;
+    if !secs.is_finite() || secs < 0.0 {
+        return None;
+    }
+    Some(((secs * 1000.0).ceil() as u64).min(MAX_RETRY_AFTER_MS))
 }
 
 fn parse_http_date(s: &str) -> Option<SystemTime> {
@@ -2203,6 +2237,43 @@ mod tests {
             format_value_text(&timed),
             "log.txt:\n4-at 10:30:00 start\n5:error\n6-at 10:31:00 end"
         );
+    }
+
+    #[test]
+    fn a_rate_limit_that_mentions_billing_is_retried_not_fatal() {
+        let gemini = r#"[{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details. For more information on this error, head to: https://ai.google.dev/gemini-api/docs/rate-limits.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"3s"}]}}]"#;
+        assert_eq!(
+            classify_http_error(StatusCode::TOO_MANY_REQUESTS, &HeaderMap::new(), gemini),
+            ProviderError::TransientRateLimit {
+                retry_after_ms: Some(3_000)
+            }
+        );
+        assert!(matches!(
+            classify_http_error(
+                StatusCode::PAYMENT_REQUIRED,
+                &HeaderMap::new(),
+                "check your billing details"
+            ),
+            ProviderError::AuthFatal { .. }
+        ));
+        let message =
+            "You exceeded your current quota, please check your plan and billing details.";
+        assert!(matches!(
+            classify_stream_error("429", message),
+            ProviderError::TransientRateLimit { .. }
+        ));
+        assert!(matches!(
+            classify_stream_error("RESOURCE_EXHAUSTED", message),
+            ProviderError::TransientRateLimit { .. }
+        ));
+        assert!(matches!(
+            classify_stream_error("insufficient_quota", "You exceeded your current quota"),
+            ProviderError::AuthFatal { .. }
+        ));
+        assert!(matches!(
+            classify_stream_error("429", "insufficient_quota: out of credits"),
+            ProviderError::AuthFatal { .. }
+        ));
     }
 
     #[tokio::test]
