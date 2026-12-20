@@ -219,9 +219,17 @@ fn named_files(command: &str, root: &Path) -> Vec<Value> {
     files
 }
 
-const INTERPRETERS: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "node", "ruby", "perl", "php",
-    "lua", "bun", "deno", "tsx",
+const INTERPRETERS: &[(&str, &str)] = &[
+    ("sh", "euxvn"),
+    ("bash", "euxvn"),
+    ("zsh", "euxvn"),
+    ("dash", "euxvn"),
+    ("ksh", "euxvn"),
+    ("fish", "n"),
+    ("python", "BEIsuq"),
+    ("python3", "BEIsuq"),
+    ("perl", "wWT"),
+    ("ruby", "wW"),
 ];
 
 const INERT: &[&str] = &["true", "false", "exit", "echo", "printf", ":"];
@@ -232,8 +240,11 @@ const INERT: &[&str] = &["true", "false", "exit", "echo", "printf", ":"];
 ///
 /// `sh .borril/hooks/lint.sh` and `python3 .borril/check.py` are contained; `make lint`,
 /// `cargo clippy`, `npm test` and `sh scripts/a.sh` are not, since they run files such as
-/// a `Makefile`, build scripts or `package.json` scripts that the agent can edit. A command
-/// that the check cannot follow, such as one using `$VAR`, globs or `-c`, is not contained.
+/// a `Makefile`, build scripts or `package.json` scripts that the agent can edit. Only shells,
+/// Python, Perl and Ruby count as interpreters, with a few options each that load nothing:
+/// `node`, `bun`, `deno`, `tsx`, `lua` and `php` read modules or configuration from the
+/// project root, and options such as `-I` or `-M` add project code. A command that the check
+/// cannot follow, such as one using `$VAR`, globs, `-c` or an unknown option, is not contained.
 pub fn hook_is_contained(command: &str, root: &Path) -> bool {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| lexical(root));
     let folder = root.join(crate::extensions::PROJECT_DIR);
@@ -289,13 +300,13 @@ pub fn hook_is_contained(command: &str, root: &Path) -> bool {
             inside(program)
         } else if INERT.contains(&program) {
             true
-        } else if INTERPRETERS.contains(&program) {
+        } else if let Some(&(_, harmless)) = INTERPRETERS.iter().find(|(p, _)| *p == program) {
             match args.iter().find(|a| !a.starts_with('-')) {
                 Some(script) => {
-                    args.iter()
-                        .take_while(|a| a.starts_with('-'))
-                        .all(|a| !a.contains(['c', 'e', 'm', 'r', 'p']))
-                        && inside(script)
+                    args.iter().take_while(|a| a.starts_with('-')).all(|a| {
+                        let letters = &a[1..];
+                        !letters.is_empty() && letters.chars().all(|c| harmless.contains(c))
+                    }) && inside(script)
                 }
                 None => false,
             }
@@ -901,6 +912,9 @@ mod tests {
             ".borril/hooks/lint.sh",
             "sh .borril/hooks/lint.sh && python3 .borril/check.py",
             "sh .borril/hooks/missing.sh",
+            "sh -eu .borril/hooks/lint.sh",
+            "python3 -I .borril/check.py",
+            "perl -w .borril/check.pl",
         ] {
             assert!(hook_is_contained(command, &root), "{command}");
         }
@@ -920,6 +934,20 @@ mod tests {
             "sh $HOOKS/lint.sh",
             "sh .borril/hooks/*.sh",
             "",
+            "bun .borril/check.ts",
+            "node .borril/check.js",
+            "deno run .borril/check.ts",
+            "deno .borril/check.ts",
+            "tsx .borril/check.ts",
+            "lua .borril/check.lua",
+            "php .borril/check.php",
+            "perl -Ilib .borril/check.pl",
+            "perl -MFoo .borril/check.pl",
+            "perl -Ilib -MFoo .borril/check.pl",
+            "ruby -Ilib .borril/check.rb",
+            "ruby -rfoo .borril/check.rb",
+            "python3 -X dev .borril/check.py",
+            "sh - .borril/hooks/lint.sh",
         ] {
             assert!(!hook_is_contained(command, &root), "{command}");
         }

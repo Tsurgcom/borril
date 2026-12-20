@@ -168,6 +168,8 @@ The check runs again before every hook event. When a script changes while the ag
 
 The agent can't change the project's `.borril` folder: its file tools refuse to write there, and a shell command that writes there asks you in every mode but `allow-all`, where the sandbox, when it runs, still keeps the folder read-only. So a hook that only runs files in `.borril`, such as `sh .borril/hooks/check.sh`, keeps running the code you trusted.
 
+This holds for scripts run directly or by a shell, `python3`, `perl` or `ruby` without options that load other code. `node`, `bun`, `deno`, `tsx`, `lua` and `php` also load modules or configuration from the project root, such as `node_modules` or `bunfig.toml`, and options such as `perl -Ilib` add project folders. The trust dialog marks hooks run that way with ⚠, like any other hook that runs files outside `.borril`.
+
 <Callout type="warn">
 Trust covers the commands and the files they name, not what those files run in turn. A hook that runs `make check` is trusted together with nothing in the `Makefile`, package manifests or the scripts they call, and the agent can edit those. The trust dialog marks such hooks with ⚠. Read those files before you trust the hook, or move the script under `.borril/`.
 </Callout>
