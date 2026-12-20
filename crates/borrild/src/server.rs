@@ -3190,14 +3190,37 @@ async fn resolve_template_tools(
     Ok(tools)
 }
 
-#[derive(Deserialize, Default)]
+const REGISTRY_SECTIONS: [&str; 9] = [
+    "providers",
+    "skills",
+    "tools",
+    "mounts",
+    "templates",
+    "plugins",
+    "pricing",
+    "hooks",
+    "catalog",
+];
+
+#[derive(Deserialize)]
 struct RegistryListParams {
     #[serde(default)]
     include: Option<Vec<String>>,
 }
 
 async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let p: RegistryListParams = serde_json::from_value(params).unwrap_or_default();
+    let p: RegistryListParams = optional_params(params)?;
+    if let Some(unknown) = p
+        .include
+        .iter()
+        .flatten()
+        .find(|s| !REGISTRY_SECTIONS.contains(&s.as_str()))
+    {
+        return Err(RpcError::invalid_params(format!(
+            "unknown registry.list section '{unknown}'; expected one of {}",
+            REGISTRY_SECTIONS.join(", ")
+        )));
+    }
     let want = |section: &str| match &p.include {
         None => true,
         Some(list) => list.iter().any(|s| s == section),

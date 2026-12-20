@@ -451,7 +451,7 @@ A host's hooks outlive its connection, so a call that comes while it is away fai
 
 ### registry.list
 
-Param `include`: a list of sections to return, out of `providers`, `skills`, `tools`, `mounts`, `templates`, `plugins`, `hooks` and `catalog`. Unset, all of them. The result has one key per section.
+Param `include`: a list of sections to return, out of `providers`, `skills`, `tools`, `mounts`, `templates`, `plugins`, `pricing`, `hooks` and `catalog`. Unset, all of them except `catalog`, which is large and returned only when named. An unknown section name is refused with `-32602`. The result has one key per section.
 
 ## Turns
 

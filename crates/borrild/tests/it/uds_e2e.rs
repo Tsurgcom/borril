@@ -999,6 +999,20 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
     .unwrap();
     assert!(!reg["pricing"].as_array().unwrap().is_empty());
     assert_eq!(reg["tools"].as_array().unwrap().len(), 1);
+    assert!(reg.get("catalog").is_none(), "catalog is opt-in");
+    for (id, include) in [(40, json!(["bogus"])), (41, json!("providers"))] {
+        let err = send_rpc(
+            &mut o_writer,
+            &mut o_reader,
+            id,
+            "registry.list",
+            json!({ "include": include }),
+            &mut o_notes,
+        )
+        .await
+        .expect_err("a bad include is refused");
+        assert_eq!(err.code, -32602, "{err:?}");
+    }
 
     let inst_list = send_rpc(
         &mut o_writer,
