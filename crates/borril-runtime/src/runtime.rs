@@ -4465,7 +4465,6 @@ impl BorrilRuntime {
                 entry.confidence
             )));
         }
-        self.inner.template_entry(&owner.template_id).await?;
         self.inner
             .admitted(&owner, || async {
                 Ok(self.inner.store.vault_insert(entry).await?)

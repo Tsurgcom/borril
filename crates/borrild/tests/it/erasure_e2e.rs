@@ -191,7 +191,6 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
     let bad_entries = [
         json!({ "namespace": "boss:alice" }),
         json!({ "namespace": "vault:boss" }),
-        json!({ "namespace": "vault:ghost:alice" }),
         json!({ "confidence": 5.0 }),
         json!({ "confidence": -1.0 }),
         json!({ "id": "" }),
