@@ -799,6 +799,10 @@ impl AgentDef {
                 )));
             }
         }
+        for tool in &tools {
+            crate::typed_tool::check_object_parameters(tool)
+                .map_err(|err| RuntimeError::Validation(format!("agent '{}': {err}", self.id)))?;
+        }
 
         let mut time = self.time;
         if let Some(zone) = time.timezone.as_deref() {

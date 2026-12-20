@@ -118,7 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Tools
 
-- The args type derives `Deserialize` and `JsonSchema`. Its `///` comment is the tool description; each field's `///` is the parameter description. `Option<T>` fields are optional. `borril_runtime::args_schema::<Args>()` shows what the model sees.
+- The args type derives `Deserialize` and `JsonSchema`. Its `///` comment is the tool description; each field's `///` is the parameter description. `Option<T>` fields are optional. `borril_runtime::args_schema::<Args>()` shows what the model sees. Args must be a struct with named fields: an enum or newtype `Args` is refused at registration because providers need an object schema, so put the enum in a field.
 - Return `Result<T, ToolError>` where `T: Serialize` (JSON), `String` (text) or `ToolOutput` (`ToolOutput::text(..).with_details(json!(..))`; details go to people, never the model).
 - `ToolError::model(msg)` (or `?` on `String`, `&str`, `io::Error`, `serde_json::Error`): the model reads it and can retry. `ToolError::fatal(msg)`: ends the turn. Arguments that don't deserialize go back to the model without calling the function.
 - `ToolCx`: `cx.session.key` (scope data by user), `cx.cancel` (cancellation token), `cx.progress.send_text(..)`, `cx.notices.send(..)`, `cx.approved`, `cx.plan_mode`.

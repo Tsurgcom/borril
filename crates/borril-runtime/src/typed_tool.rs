@@ -647,7 +647,20 @@ pub fn args_schema<A: JsonSchema>() -> (Value, Option<String>) {
         }
     }
     compact_tool_schema(&mut schema);
+    if schema == Value::Bool(true) || schema.as_object().is_some_and(serde_json::Map::is_empty) {
+        schema = json!({ "type": "object" });
+    }
     (schema, description)
+}
+
+pub(crate) fn check_object_parameters(spec: &ToolSpec) -> Result<(), String> {
+    if spec.params_schema.get("type").and_then(Value::as_str) == Some("object") {
+        return Ok(());
+    }
+    Err(format!(
+        "tool '{}' must take a JSON object as its arguments, but its parameter schema has no top-level \"type\": \"object\", which model providers refuse; make its arguments a struct with named fields and put an enum or a single value in one of them",
+        spec.name
+    ))
 }
 
 /// A tool the model can call, with typed, schema-validated arguments.
@@ -1319,5 +1332,43 @@ mod tests {
         let parsed: VariantArgs =
             serde_json::from_value(strip_null_optional_fields(&schema, &schema, &jump)).unwrap();
         assert!(matches!(parsed.action, VariantAction::Jump { n: 3 }));
+    }
+
+    #[derive(serde::Deserialize, JsonSchema)]
+    struct NewtypeArgs(String);
+
+    #[test]
+    fn non_object_args_are_refused_and_any_value_becomes_an_object() {
+        let tagged = tool_spec_of(&tool_fn(
+            "tagged",
+            |_args: VariantAction, _cx: ToolCx| async move { Ok(json!({})) },
+        ));
+        let err = check_object_parameters(&tagged).unwrap_err();
+        assert!(err.contains("tool 'tagged'"), "{err}");
+        let newtype = tool_spec_of(&tool_fn(
+            "newtype",
+            |_args: NewtypeArgs, _cx: ToolCx| async move { Ok(json!({})) },
+        ));
+        assert!(check_object_parameters(&newtype).is_err());
+        let wrapped = tool_spec_of(&tool_fn(
+            "wrapped",
+            |_args: VariantArgs, _cx: ToolCx| async move { Ok(json!({})) },
+        ));
+        assert!(check_object_parameters(&wrapped).is_ok());
+        let any = tool_spec_of(&tool_fn("any", |_args: Value, _cx: ToolCx| async move {
+            Ok(json!({}))
+        }));
+        assert_eq!(any.params_schema, json!({ "type": "object" }));
+        assert!(check_object_parameters(&any).is_ok());
+
+        let err = crate::AgentDef::new("a")
+            .model("p/m")
+            .tool_spec(tagged)
+            .into_template_spec(&std::collections::HashMap::new(), None)
+            .unwrap_err();
+        assert!(
+            matches!(&err, crate::RuntimeError::Validation(m) if m.starts_with("agent 'a': tool 'tagged'")),
+            "{err}"
+        );
     }
 }

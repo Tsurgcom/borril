@@ -89,6 +89,8 @@ pub trait Tool: Send + Sync + 'static {
 
 An empty `description()` makes Borril use the doc comment on `Args`. `Arc<T>` implements `Tool` for any `T: Tool`.
 
+Model providers accept only an object as a tool's arguments, so `Args` must be a struct with named fields, or `serde_json::Value`, whose schema becomes `{"type": "object"}`. An enum or a newtype such as `struct Args(String)` has a schema without a top-level `"type": "object"`, and registering an agent or plugin with such a tool fails with `RuntimeError::Validation` naming it. Put the enum or value in a field instead: `struct Args { action: Action }`.
+
 ```rust
 use borril_runtime::prelude::*;
 use serde::Deserialize;

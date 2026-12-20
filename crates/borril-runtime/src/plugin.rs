@@ -431,6 +431,8 @@ pub(crate) fn load_plugin(
                 tool.spec.name
             )));
         }
+        crate::typed_tool::check_object_parameters(&tool.spec)
+            .map_err(|err| RuntimeError::Validation(format!("plugin '{name}': {err}")))?;
     }
     let mut skill_ids = HashSet::new();
     for skill in registrar.skills.iter().chain(&registrar.pinned_skills) {
