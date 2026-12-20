@@ -227,7 +227,7 @@ The tool name may use `*`. The pattern matches the argument the tool declares as
 
 | Kind | Matched against | Example |
 | --- | --- | --- |
-| Path | The path, resolved against the tool's root, with `~` as the home directory. `*` stays within one path segment and `**` crosses them. | `edit(src/**)` |
+| Path | The path, resolved against the tool's root, with `~` as the home directory. A relative pattern matches paths inside the root, and one containing `..`, such as `read(../shared/**)=deny`, resolves against the root too. `*` stays within one path segment and `**` crosses them. | `edit(src/**)` |
 | Command | Each part of a shell command, as text. End the pattern with `*` to match a prefix. A pattern ending in ` *` also matches the words before it alone, so `bash(ls *)` allows `ls` and `ls -la` but not `lsof`. | `bash(cargo test*)` |
 | URL | The URL's host, lowercased and without the port. | `web_fetch(docs.rs)` |
 | Value | Any other argument, as text. | `lookup(EU-*)` |

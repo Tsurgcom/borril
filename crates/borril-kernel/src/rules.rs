@@ -230,7 +230,8 @@ pub struct ScopedRule {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RuleSubject {
     /// A file system path. Relative paths resolve against `root`, and `~` against the home
-    /// directory. Patterns without a leading `/` or `~` match the path relative to `root`.
+    /// directory. Patterns without a leading `/` or `~` match the path relative to `root`,
+    /// except that one with a `..` segment resolves against `root` like a path.
     Path {
         /// The argument holding the path. A call without it means `root` itself.
         arg: String,
@@ -554,6 +555,7 @@ enum Subject<'a> {
 struct NormalPath {
     absolute: String,
     relative: Option<String>,
+    root: String,
 }
 
 impl NormalPath {
@@ -576,7 +578,11 @@ impl NormalPath {
                 .and_then(|rest| rest.strip_prefix('/'))
                 .map(str::to_string)
         };
-        Some(Self { absolute, relative })
+        Some(Self {
+            absolute,
+            relative,
+            root,
+        })
     }
 
     fn matches(&self, pattern: &str, home: Option<&str>, loose: bool) -> bool {
@@ -587,7 +593,10 @@ impl NormalPath {
                 path_glob(pattern, path)
             }
         };
-        let pattern = expand_home(pattern, home);
+        let mut pattern = expand_home(pattern, home);
+        if !pattern.starts_with('/') && pattern.split('/').any(|segment| segment == "..") {
+            pattern = format!("{}/{pattern}", self.root);
+        }
         if pattern.starts_with('/') {
             return normalize(&pattern).is_some_and(|p| glob(&p, &self.absolute))
                 || glob(&pattern, &self.absolute);
@@ -1371,6 +1380,21 @@ mod tests {
                 "{rule} {refused}"
             );
         }
+    }
+
+    #[test]
+    fn relative_patterns_that_climb_out_of_the_root_resolve_against_it() {
+        let deny = RuleVerdict::Deny("edit(../shared/**)=deny".parse().unwrap());
+        assert_eq!(on_edit(&["edit(../shared/**)=deny"], "../shared/x"), deny);
+        assert_eq!(on_edit(&["edit(../shared/**)=deny"], "/shared/x"), deny);
+        assert_eq!(
+            on_edit(&["edit(../shared/**)=deny"], "shared/x"),
+            RuleVerdict::None
+        );
+        assert_eq!(
+            on_edit(&["edit(src/../docs/*)"], "docs/a.md"),
+            RuleVerdict::Allow
+        );
     }
 
     #[test]
