@@ -469,7 +469,7 @@ fn export_one<'a, C: GenericClient + Sync>(
             .map_err(map_pg_err)?
             .iter()
             .map(vault_from_row)
-            .collect();
+            .collect::<Result<Vec<_>, _>>()?;
         let schedules = client
             .query(
                 &format!(

@@ -21,18 +21,19 @@ use self::conn::{Pool, map_pg_err};
 use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS,
-    SCHEMA_VERSION, SUBAGENT_COLUMNS, SubagentRow, cap_from_sql, cap_to_sql, event_turn_id,
+    SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_COLUMNS, artifact_from_row,
+    artifact_summary_from_row, cap_from_sql, cap_to_sql, event_turn_id, frame_from_row,
     interrupted_tool_outcome, model_override_text, next_interval_fire, parse_model_override,
-    parse_permission_mode, parse_schedule_row, parse_subagent_row, permission_mode_text,
-    resolve_mailbox_turn_id, split_canonical,
+    parse_permission_mode, permission_mode_text, resolve_mailbox_turn_id, schedule_from_row,
+    split_canonical, subagent_from_row, trace_from_row, vault_from_row,
 };
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
     InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, MetricsGroup, MetricsQuery,
     MetricsSummary, ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule,
-    ScheduleCreator, ScheduleKind, SpendBucket, StoreError, SubagentRecord, SubagentSeed,
-    SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
+    SpendBucket, StoreError, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord,
+    VaultEntry,
 };
 
 const EVENT_LOG_LOCK: i32 = 0x426f_7201;
@@ -461,131 +462,35 @@ fn u64_of(value: i64) -> u64 {
     value.max(0) as u64
 }
 
-fn frame_from_row(row: &Row) -> Result<FrameEntry, StoreError> {
-    Ok(FrameEntry {
-        seq: u64_of(row.get(0)),
-        turn_id: row.get(1),
-        kind: serde_json::from_str(row.get(2))?,
-        metadata: serde_json::from_str(row.get(3))?,
-    })
-}
-
-fn schedule_from_row(row: &Row) -> Result<Schedule, StoreError> {
-    let kind: &str = row.get(2);
-    let created_by: &str = row.get(7);
-    let schedule = Schedule {
-        schedule_id: row.get(0),
-        instance_id: row.get(1),
-        kind: if kind == "every" {
-            ScheduleKind::Every
-        } else {
-            ScheduleKind::Once
-        },
-        next_fire_at_ms: row.get::<_, Option<i64>>(3).map(u64_of),
-        interval_ms: row.get::<_, Option<i64>>(4).map(u64_of),
-        port_id: row.get(5),
-        message: Value::Null,
-        created_by: if created_by == "agent" {
-            ScheduleCreator::Agent
-        } else {
-            ScheduleCreator::Host
-        },
-        fire_count: u64_of(row.get(8)),
-        last_dispatch_id: row.get(9),
-        cancelled_at_ms: row.get::<_, Option<i64>>(10).map(u64_of),
-        created_at_ms: u64_of(row.get(11)),
-    };
-    parse_schedule_row((schedule, row.get(6)))
-}
-
-fn subagent_from_row(row: &Row) -> Result<SubagentRecord, StoreError> {
-    let clamp_u8 = |v: i64| v.clamp(0, i64::from(u8::MAX)) as u8;
-    let clamp_u32 = |v: i64| v.clamp(0, i64::from(u32::MAX)) as u32;
-    let parsed: SubagentRow = (
-        SubagentRecord {
-            subagent_id: row.get(0),
-            template_id: row.get(1),
-            parent_id: row.get(2),
-            root_id: row.get(3),
-            parent_turn_id: row.get(4),
-            parent_call_id: row.get(5),
-            depth: clamp_u8(row.get(6)),
-            port_id: row.get(7),
-            task: Value::Null,
-            warm_fork: row.get::<_, i64>(9) != 0,
-            allowed_tools: None,
-            max_steps: clamp_u32(row.get(11)),
-            max_depth: clamp_u8(row.get(12)),
-            prompt_cache_key: row.get(13),
-            seed_seq: u64_of(row.get(14)),
-            status: SubagentStatus::Stopped,
-            outcome: None,
-            runs: clamp_u32(row.get(17)),
-            created_at_ms: u64_of(row.get(18)),
-            updated_at_ms: u64_of(row.get(19)),
-        },
-        row.get(8),
-        row.get(10),
-        row.get(15),
-        row.get(16),
-    );
-    parse_subagent_row(parsed)
-}
-
-fn vault_from_row(row: &Row) -> VaultEntry {
-    VaultEntry {
-        id: row.get(0),
-        namespace: row.get(1),
-        category: row.get(2),
-        content: row.get(3),
-        source_turn_id: row.get(4),
-        confidence: row.get(5),
-        citation_count: u64_of(row.get(6)),
-        last_cited_at_ms: row.get::<_, Option<i64>>(7).map(u64_of),
-        created_at_ms: u64_of(row.get(8)),
+impl StoredRow for Row {
+    fn int(&self, idx: usize) -> Result<i64, StoreError> {
+        Ok(self.get(idx))
     }
-}
 
-fn artifact_from_row(row: &Row) -> Result<ArtifactRecord, StoreError> {
-    Ok(ArtifactRecord {
-        artifact_id: row.get(0),
-        instance_id: row.get(1),
-        turn_id: row.get(2),
-        bookmark_key: row.get(3),
-        content_type: row.get(4),
-        byte_len: u64_of(row.get(5)) as usize,
-        sha256: row.get(6),
-        content: String::from_utf8(row.get(7))
-            .map_err(|_| StoreError::Db("artifact content is not UTF-8".into()))?,
-        created_at_ms: u64_of(row.get(8)),
-        trusted: row.get(9),
-    })
-}
+    fn opt_int(&self, idx: usize) -> Result<Option<i64>, StoreError> {
+        Ok(self.get(idx))
+    }
 
-const TRACE_COLUMNS: &str = "id, instance_id, turn_id, root_turn_id, step_index, event_type,
-     provider, model, tokens_in, tokens_cached, tokens_cache_write, tokens_out,
-     tokens_reasoning, cost_microdollars, latency_ms, payload_json, created_at_ms";
+    fn text(&self, idx: usize) -> Result<String, StoreError> {
+        Ok(self.get(idx))
+    }
 
-fn trace_from_row(row: &Row) -> Result<TraceRecord, StoreError> {
-    Ok(TraceRecord {
-        id: row.get(0),
-        instance_id: row.get(1),
-        turn_id: row.get(2),
-        root_turn_id: row.get(3),
-        step_index: row.get::<_, i64>(4) as u32,
-        event_type: row.get(5),
-        provider: row.get(6),
-        model: row.get(7),
-        tokens_in: row.get::<_, i64>(8) as u32,
-        tokens_cached: row.get::<_, i64>(9) as u32,
-        tokens_cache_write: row.get::<_, i64>(10) as u32,
-        tokens_out: row.get::<_, i64>(11) as u32,
-        tokens_reasoning: row.get::<_, i64>(12) as u32,
-        cost_microdollars: row.get(13),
-        latency_ms: u64_of(row.get(14)),
-        payload: serde_json::from_str(row.get(15))?,
-        created_at_ms: u64_of(row.get(16)),
-    })
+    fn opt_text(&self, idx: usize) -> Result<Option<String>, StoreError> {
+        Ok(self.get(idx))
+    }
+
+    fn real(&self, idx: usize) -> Result<f64, StoreError> {
+        Ok(self.get(idx))
+    }
+
+    fn flag(&self, idx: usize) -> Result<bool, StoreError> {
+        Ok(self.get(idx))
+    }
+
+    fn content(&self, idx: usize) -> Result<String, StoreError> {
+        String::from_utf8(self.get(idx))
+            .map_err(|_| StoreError::Db("artifact content is not UTF-8".into()))
+    }
 }
 
 async fn load_subagent<C: GenericClient>(
@@ -2141,12 +2046,15 @@ impl BorrilStore for PostgresStore {
             )
             .await
             .map_err(map_pg_err)?;
-        Ok(rows
-            .iter()
+        rows.iter()
             .map(vault_from_row)
-            .filter(|entry| !hidden.contains(&entry.source_turn_id))
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .map_or(true, |entry| !hidden.contains(&entry.source_turn_id))
+            })
             .take(limit)
-            .collect())
+            .collect()
     }
 
     async fn vault_record_citation(&self, entry_id: &str, now_ms: u64) -> Result<(), StoreError> {
@@ -2217,19 +2125,7 @@ impl BorrilStore for PostgresStore {
             )
             .await
             .map_err(map_pg_err)?;
-        Ok(rows
-            .iter()
-            .map(|row| ArtifactSummary {
-                artifact_id: row.get(0),
-                instance_id: row.get(1),
-                turn_id: row.get(2),
-                bookmark_key: row.get(3),
-                content_type: row.get(4),
-                byte_len: u64_of(row.get(5)) as usize,
-                sha256: row.get(6),
-                created_at_ms: u64_of(row.get(7)),
-            })
-            .collect())
+        rows.iter().map(artifact_summary_from_row).collect()
     }
 
     async fn append_trace(&self, trace: &TraceRecord) -> Result<(), StoreError> {

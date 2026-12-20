@@ -1,6 +1,7 @@
 use super::{
-    SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, map_sql_err, parse_schedule_row, parse_subagent_row,
-    schedule_from_row, subagent_from_row,
+    SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, TRACE_COLUMNS, artifact_from_row, decode_rows,
+    frame_from_row, map_sql_err, schedule_from_row, subagent_from_row, trace_from_row,
+    vault_from_row,
 };
 pub(super) use crate::store::shared::parse_instance_ids as parse_ids;
 use crate::store::shared::vault_namespace;
@@ -11,12 +12,7 @@ use crate::store::{
 };
 use borril_kernel::{CoreProfile, FrameEntry, HostEvent, InstanceId};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use serde_json::Value;
 use std::collections::BTreeSet;
-
-const TRACE_COLUMNS: &str = "id, instance_id, turn_id, root_turn_id, step_index, event_type,
-     provider, model, tokens_in, tokens_cached, tokens_cache_write, tokens_out,
-     tokens_reasoning, cost_microdollars, latency_ms, payload_json, created_at_ms";
 
 const INSTANCE_IDS_WITH_KEY: &str = "SELECT id FROM (
          SELECT instance_id AS id FROM instances
@@ -375,31 +371,6 @@ fn instance_state(
     }))
 }
 
-fn trace_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<(TraceRecord, String)> {
-    Ok((
-        TraceRecord {
-            id: r.get(0)?,
-            instance_id: r.get(1)?,
-            turn_id: r.get(2)?,
-            root_turn_id: r.get(3)?,
-            step_index: r.get::<_, i64>(4)? as u32,
-            event_type: r.get(5)?,
-            provider: r.get(6)?,
-            model: r.get(7)?,
-            tokens_in: r.get::<_, i64>(8)? as u32,
-            tokens_cached: r.get::<_, i64>(9)? as u32,
-            tokens_cache_write: r.get::<_, i64>(10)? as u32,
-            tokens_out: r.get::<_, i64>(11)? as u32,
-            tokens_reasoning: r.get::<_, i64>(12)? as u32,
-            cost_microdollars: r.get(13)?,
-            latency_ms: r.get::<_, i64>(14)? as u64,
-            payload: Value::Null,
-            created_at_ms: r.get::<_, i64>(16)? as u64,
-        },
-        r.get(15)?,
-    ))
-}
-
 fn history(conn: &Connection, instance_id: &str) -> Result<Vec<FrameEntry>, StoreError> {
     let mut stmt = conn
         .prepare_cached(
@@ -407,28 +378,8 @@ fn history(conn: &Connection, instance_id: &str) -> Result<Vec<FrameEntry>, Stor
              WHERE instance_id = ?1 ORDER BY seq ASC",
         )
         .map_err(map_sql_err)?;
-    let rows = stmt
-        .query_map(params![instance_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })
-        .map_err(map_sql_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_sql_err)?;
-    rows.into_iter()
-        .map(|(seq, turn_id, kind, metadata)| {
-            Ok(FrameEntry {
-                seq: seq.max(0) as u64,
-                turn_id,
-                kind: serde_json::from_str(&kind)?,
-                metadata: serde_json::from_str(&metadata)?,
-            })
-        })
-        .collect()
+    let rows = stmt.query(params![instance_id]).map_err(map_sql_err)?;
+    decode_rows(rows, |r| frame_from_row(r))
 }
 
 fn messages(conn: &Connection, instance_id: &str) -> Result<Vec<ExportedMessage>, StoreError> {
@@ -502,22 +453,10 @@ fn vault(conn: &Connection, instance_id: &str) -> Result<Vec<VaultEntry>, StoreE
              FROM vault_entries WHERE namespace = ?1 ORDER BY created_at_ms ASC, id ASC",
         )
         .map_err(map_sql_err)?;
-    stmt.query_map(params![vault_namespace(instance_id)], |r| {
-        Ok(VaultEntry {
-            id: r.get(0)?,
-            namespace: r.get(1)?,
-            category: r.get(2)?,
-            content: r.get(3)?,
-            source_turn_id: r.get(4)?,
-            confidence: r.get(5)?,
-            citation_count: r.get::<_, i64>(6)?.max(0) as u64,
-            last_cited_at_ms: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
-            created_at_ms: r.get::<_, i64>(8)?.max(0) as u64,
-        })
-    })
-    .map_err(map_sql_err)?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(map_sql_err)
+    let rows = stmt
+        .query(params![vault_namespace(instance_id)])
+        .map_err(map_sql_err)?;
+    decode_rows(rows, |r| vault_from_row(r))
 }
 
 fn schedules(conn: &Connection, instance_id: &str) -> Result<Vec<Schedule>, StoreError> {
@@ -527,12 +466,8 @@ fn schedules(conn: &Connection, instance_id: &str) -> Result<Vec<Schedule>, Stor
              ORDER BY created_at_ms ASC, schedule_id ASC"
         ))
         .map_err(map_sql_err)?;
-    let rows = stmt
-        .query_map(params![instance_id], schedule_from_row)
-        .map_err(map_sql_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_sql_err)?;
-    rows.into_iter().map(parse_schedule_row).collect()
+    let rows = stmt.query(params![instance_id]).map_err(map_sql_err)?;
+    decode_rows(rows, |r| schedule_from_row(r))
 }
 
 fn artifacts(conn: &Connection, instance_id: &str) -> Result<Vec<ArtifactRecord>, StoreError> {
@@ -543,23 +478,8 @@ fn artifacts(conn: &Connection, instance_id: &str) -> Result<Vec<ArtifactRecord>
              FROM artifacts WHERE instance_id = ?1 ORDER BY created_at_ms ASC, artifact_id ASC",
         )
         .map_err(map_sql_err)?;
-    stmt.query_map(params![instance_id], |r| {
-        Ok(ArtifactRecord {
-            artifact_id: r.get(0)?,
-            instance_id: r.get(1)?,
-            turn_id: r.get(2)?,
-            bookmark_key: r.get(3)?,
-            content_type: r.get(4)?,
-            byte_len: r.get::<_, i64>(5)?.max(0) as usize,
-            sha256: r.get(6)?,
-            content: r.get(7)?,
-            created_at_ms: r.get::<_, i64>(8)?.max(0) as u64,
-            trusted: r.get(9)?,
-        })
-    })
-    .map_err(map_sql_err)?
-    .collect::<Result<Vec<_>, _>>()
-    .map_err(map_sql_err)
+    let rows = stmt.query(params![instance_id]).map_err(map_sql_err)?;
+    decode_rows(rows, |r| artifact_from_row(r))
 }
 
 fn traces(conn: &Connection, instance_id: &str) -> Result<Vec<TraceRecord>, StoreError> {
@@ -568,17 +488,8 @@ fn traces(conn: &Connection, instance_id: &str) -> Result<Vec<TraceRecord>, Stor
             "SELECT {TRACE_COLUMNS} FROM traces WHERE instance_id = ?1 ORDER BY id ASC"
         ))
         .map_err(map_sql_err)?;
-    let rows = stmt
-        .query_map(params![instance_id], trace_from_row)
-        .map_err(map_sql_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_sql_err)?;
-    rows.into_iter()
-        .map(|(mut trace, payload)| {
-            trace.payload = serde_json::from_str(&payload)?;
-            Ok(trace)
-        })
-        .collect()
+    let rows = stmt.query(params![instance_id]).map_err(map_sql_err)?;
+    decode_rows(rows, |r| trace_from_row(r))
 }
 
 fn child_records(conn: &Connection, parent_id: &str) -> Result<Vec<SubagentRecord>, StoreError> {
@@ -588,12 +499,8 @@ fn child_records(conn: &Connection, parent_id: &str) -> Result<Vec<SubagentRecor
              WHERE parent_id = ?1 ORDER BY created_at_ms ASC, subagent_id ASC"
         ))
         .map_err(map_sql_err)?;
-    let rows = stmt
-        .query_map(params![parent_id], subagent_from_row)
-        .map_err(map_sql_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_sql_err)?;
-    rows.into_iter().map(parse_subagent_row).collect()
+    let rows = stmt.query(params![parent_id]).map_err(map_sql_err)?;
+    decode_rows(rows, |r| subagent_from_row(r))
 }
 
 fn export_one(

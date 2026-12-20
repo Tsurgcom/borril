@@ -5,14 +5,13 @@ use crate::store::{
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
     InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, MetricsGroup, MetricsQuery,
     MetricsSummary, ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule,
-    ScheduleCreator, ScheduleKind, SpendBucket, SqliteOptions, SqliteSynchronous, StoreError,
-    SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, UpgradePolicy,
-    VaultEntry,
+    SpendBucket, SqliteOptions, SqliteSynchronous, StoreError, SubagentRecord, SubagentSeed,
+    SubagentStatus, TraceQuery, TraceRecord, UpgradePolicy, VaultEntry,
 };
 use async_trait::async_trait;
 use borril_kernel::{
-    CoreProfile, EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges,
-    HostEvent, InstanceId, JUDGE_INTERACTION_KIND, Limit, ModelRef, PermissionMode, SteerMessage,
+    CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, HostEvent,
+    InstanceId, JUDGE_INTERACTION_KIND, Limit, ModelRef, PermissionMode, SteerMessage,
     SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use rusqlite::{
@@ -28,10 +27,11 @@ use super::shared::TRACE_MODEL_CALL;
 use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS,
-    SCHEMA_VERSION, SUBAGENT_COLUMNS, SubagentRow, cap_from_sql, cap_to_sql, event_turn_id,
+    SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_COLUMNS, artifact_from_row,
+    artifact_summary_from_row, cap_from_sql, cap_to_sql, event_turn_id, frame_from_row,
     interrupted_tool_outcome, model_override_text, next_interval_fire, parse_model_override,
-    parse_permission_mode, parse_schedule_row, parse_subagent_row, permission_mode_text,
-    resolve_mailbox_turn_id, split_canonical,
+    parse_permission_mode, permission_mode_text, resolve_mailbox_turn_id, schedule_from_row,
+    split_canonical, subagent_from_row, trace_from_row, vault_from_row,
 };
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
@@ -43,6 +43,54 @@ fn map_sql_err(e: rusqlite::Error) -> StoreError {
     } else {
         StoreError::Db(e.to_string())
     }
+}
+
+impl StoredRow for rusqlite::Row<'_> {
+    fn int(&self, idx: usize) -> Result<i64, StoreError> {
+        self.get(idx).map_err(map_sql_err)
+    }
+
+    fn opt_int(&self, idx: usize) -> Result<Option<i64>, StoreError> {
+        self.get(idx).map_err(map_sql_err)
+    }
+
+    fn text(&self, idx: usize) -> Result<String, StoreError> {
+        self.get(idx).map_err(map_sql_err)
+    }
+
+    fn opt_text(&self, idx: usize) -> Result<Option<String>, StoreError> {
+        self.get(idx).map_err(map_sql_err)
+    }
+
+    fn real(&self, idx: usize) -> Result<f64, StoreError> {
+        self.get(idx).map_err(map_sql_err)
+    }
+
+    fn flag(&self, idx: usize) -> Result<bool, StoreError> {
+        self.get(idx).map_err(map_sql_err)
+    }
+
+    fn content(&self, idx: usize) -> Result<String, StoreError> {
+        self.get(idx).map_err(map_sql_err)
+    }
+}
+
+fn decode_rows<T>(
+    mut rows: rusqlite::Rows<'_>,
+    decode: impl Fn(&rusqlite::Row<'_>) -> Result<T, StoreError>,
+) -> Result<Vec<T>, StoreError> {
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(map_sql_err)? {
+        out.push(decode(row)?);
+    }
+    Ok(out)
+}
+
+fn decode_first<T>(
+    mut rows: rusqlite::Rows<'_>,
+    decode: impl Fn(&rusqlite::Row<'_>) -> Result<T, StoreError>,
+) -> Result<Option<T>, StoreError> {
+    rows.next().map_err(map_sql_err)?.map(decode).transpose()
 }
 
 const SCHEMA_SQL: &str = r#"
@@ -1115,81 +1163,17 @@ impl SqliteStore {
     }
 }
 
-fn schedule_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Schedule, String)> {
-    let kind: String = row.get(2)?;
-    let created_by: String = row.get(7)?;
-    let message: String = row.get(6)?;
-    Ok((
-        Schedule {
-            schedule_id: row.get(0)?,
-            instance_id: row.get(1)?,
-            kind: if kind == "every" {
-                ScheduleKind::Every
-            } else {
-                ScheduleKind::Once
-            },
-            next_fire_at_ms: row.get::<_, Option<i64>>(3)?.map(|v| v.max(0) as u64),
-            interval_ms: row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u64),
-            port_id: row.get(5)?,
-            message: Value::Null,
-            created_by: if created_by == "agent" {
-                ScheduleCreator::Agent
-            } else {
-                ScheduleCreator::Host
-            },
-            fire_count: row.get::<_, i64>(8)?.max(0) as u64,
-            last_dispatch_id: row.get(9)?,
-            cancelled_at_ms: row.get::<_, Option<i64>>(10)?.map(|v| v.max(0) as u64),
-            created_at_ms: row.get::<_, i64>(11)?.max(0) as u64,
-        },
-        message,
-    ))
-}
-
-fn subagent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SubagentRow> {
-    Ok((
-        SubagentRecord {
-            subagent_id: row.get(0)?,
-            template_id: row.get(1)?,
-            parent_id: row.get(2)?,
-            root_id: row.get(3)?,
-            parent_turn_id: row.get(4)?,
-            parent_call_id: row.get(5)?,
-            depth: row.get::<_, i64>(6)?.clamp(0, i64::from(u8::MAX)) as u8,
-            port_id: row.get(7)?,
-            task: Value::Null,
-            warm_fork: row.get::<_, i64>(9)? != 0,
-            allowed_tools: None,
-            max_steps: row.get::<_, i64>(11)?.clamp(0, i64::from(u32::MAX)) as u32,
-            max_depth: row.get::<_, i64>(12)?.clamp(0, i64::from(u8::MAX)) as u8,
-            prompt_cache_key: row.get(13)?,
-            seed_seq: row.get::<_, i64>(14)?.max(0) as u64,
-            status: SubagentStatus::Stopped,
-            outcome: None,
-            runs: row.get::<_, i64>(17)?.clamp(0, i64::from(u32::MAX)) as u32,
-            created_at_ms: row.get::<_, i64>(18)?.max(0) as u64,
-            updated_at_ms: row.get::<_, i64>(19)?.max(0) as u64,
-        },
-        row.get(8)?,
-        row.get(10)?,
-        row.get(15)?,
-        row.get(16)?,
-    ))
-}
-
 fn load_subagent(
     conn: &Connection,
     subagent_id: &str,
 ) -> Result<Option<SubagentRecord>, StoreError> {
-    conn.query_row(
-        &format!("SELECT {SUBAGENT_COLUMNS} FROM subagents WHERE subagent_id = ?1"),
-        params![subagent_id],
-        subagent_from_row,
-    )
-    .optional()
-    .map_err(map_sql_err)?
-    .map(parse_subagent_row)
-    .transpose()
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {SUBAGENT_COLUMNS} FROM subagents WHERE subagent_id = ?1"
+        ))
+        .map_err(map_sql_err)?;
+    let rows = stmt.query(params![subagent_id]).map_err(map_sql_err)?;
+    decode_first(rows, |r| subagent_from_row(r))
 }
 
 fn record_subagent_outcome(
@@ -1488,26 +1472,8 @@ fn hidden_ranges(conn: &Connection, id_str: &str) -> Result<HiddenRanges, StoreE
              ORDER BY seq ASC",
         )
         .map_err(map_sql_err)?;
-    let rows = stmt
-        .query_map(params![id_str], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })
-        .map_err(map_sql_err)?;
-    let mut markers = Vec::new();
-    for row in rows {
-        let (seq, turn_id, kind_json, meta_json) = row.map_err(map_sql_err)?;
-        markers.push(FrameEntry {
-            seq: seq as u64,
-            turn_id,
-            kind: serde_json::from_str(&kind_json)?,
-            metadata: serde_json::from_str(&meta_json)?,
-        });
-    }
+    let rows = stmt.query(params![id_str]).map_err(map_sql_err)?;
+    let markers = decode_rows(rows, |r| frame_from_row(r))?;
     Ok(HiddenRanges::from_markers(&markers))
 }
 
@@ -2031,28 +1997,10 @@ impl BorrilStore for SqliteStore {
                 )
                 .map_err(map_sql_err)?;
 
-            let entries_iter = stmt
-                .query_map(params![id_str, checkpoint_seq as i64], |r| {
-                    let seq: i64 = r.get(0)?;
-                    let turn_id: String = r.get(1)?;
-                    let kind_json: String = r.get(2)?;
-                    let meta_json: String = r.get(3)?;
-                    Ok((seq, turn_id, kind_json, meta_json))
-                })
+            let rows = stmt
+                .query(params![id_str, checkpoint_seq as i64])
                 .map_err(map_sql_err)?;
-
-            let mut frame_entries = Vec::new();
-            for item in entries_iter {
-                let (seq, turn_id, kind_json, meta_json) = item.map_err(map_sql_err)?;
-                let kind: FrameEntryKind = serde_json::from_str(&kind_json)?;
-                let metadata: EntryMetadata = serde_json::from_str(&meta_json)?;
-                frame_entries.push(FrameEntry {
-                    seq: seq as u64,
-                    turn_id,
-                    kind,
-                    metadata,
-                });
-            }
+            let frame_entries = decode_rows(rows, |r| frame_from_row(r))?;
             drop(stmt);
 
             tx.commit().map_err(map_sql_err)?;
@@ -2918,25 +2866,13 @@ impl BorrilStore for SqliteStore {
                 None => Default::default(),
             };
             let fetch = if hidden.is_empty() { limit as i64 } else { -1 };
-            let rows = stmt
-                .query_map(params![ns, safe_query, fetch], |r| {
-                    Ok(VaultEntry {
-                        id: r.get(0)?,
-                        namespace: r.get(1)?,
-                        category: r.get(2)?,
-                        content: r.get(3)?,
-                        source_turn_id: r.get(4)?,
-                        confidence: r.get(5)?,
-                        citation_count: r.get::<_, i64>(6)? as u64,
-                        last_cited_at_ms: r.get::<_, Option<i64>>(7)?.map(|v| v as u64),
-                        created_at_ms: r.get::<_, i64>(8)? as u64,
-                    })
-                })
+            let mut rows = stmt
+                .query(params![ns, safe_query, fetch])
                 .map_err(map_sql_err)?;
 
             let mut out = Vec::new();
-            for row in rows {
-                let entry = row.map_err(map_sql_err)?;
+            while let Some(row) = rows.next().map_err(map_sql_err)? {
+                let entry = vault_from_row(row)?;
                 if hidden.contains(&entry.source_turn_id) {
                     continue;
                 }
@@ -2991,27 +2927,14 @@ impl BorrilStore for SqliteStore {
     async fn load_artifact(&self, artifact_id: &str) -> Result<Option<ArtifactRecord>, StoreError> {
         let id = artifact_id.to_string();
         self.run_blocking(move |conn| {
-            conn.query_row(
-                "SELECT artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms, trusted
-                 FROM artifacts WHERE artifact_id = ?1",
-                params![id],
-                |r| {
-                    Ok(ArtifactRecord {
-                        artifact_id: r.get(0)?,
-                        instance_id: r.get(1)?,
-                        turn_id: r.get(2)?,
-                        bookmark_key: r.get(3)?,
-                        content_type: r.get(4)?,
-                        byte_len: r.get::<_, i64>(5)? as usize,
-                        sha256: r.get(6)?,
-                        content: r.get(7)?,
-                        created_at_ms: r.get::<_, i64>(8)? as u64,
-                        trusted: r.get(9)?,
-                    })
-                },
-            )
-            .optional()
-            .map_err(map_sql_err)
+            let mut stmt = conn
+                .prepare(
+                    "SELECT artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms, trusted
+                     FROM artifacts WHERE artifact_id = ?1",
+                )
+                .map_err(map_sql_err)?;
+            let rows = stmt.query(params![id]).map_err(map_sql_err)?;
+            decode_first(rows, |r| artifact_from_row(r))
         })
         .await
     }
@@ -3042,24 +2965,9 @@ impl BorrilStore for SqliteStore {
 
             let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(vals), |r| {
-                    Ok(ArtifactSummary {
-                        artifact_id: r.get(0)?,
-                        instance_id: r.get(1)?,
-                        turn_id: r.get(2)?,
-                        bookmark_key: r.get(3)?,
-                        content_type: r.get(4)?,
-                        byte_len: r.get::<_, i64>(5)? as usize,
-                        sha256: r.get(6)?,
-                        created_at_ms: r.get::<_, i64>(7)? as u64,
-                    })
-                })
+                .query(rusqlite::params_from_iter(vals))
                 .map_err(map_sql_err)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row.map_err(map_sql_err)?);
-            }
-            Ok(out)
+            decode_rows(rows, |r| artifact_summary_from_row(r))
         })
         .await
     }
@@ -3112,13 +3020,7 @@ impl BorrilStore for SqliteStore {
         let q = query.clone();
         let lim = if q.limit == 0 { 100 } else { q.limit.min(500) } as i64;
         self.run_blocking(move |conn| {
-            let mut sql = String::from(
-                "SELECT id, instance_id, turn_id, root_turn_id, step_index, event_type,
-                        provider, model, tokens_in, tokens_cached, tokens_cache_write,
-                        tokens_out, tokens_reasoning, cost_microdollars, latency_ms,
-                        payload_json, created_at_ms
-                 FROM traces WHERE 1=1",
-            );
+            let mut sql = format!("SELECT {TRACE_COLUMNS} FROM traces WHERE 1=1");
             let mut vals: Vec<SqlVal> = Vec::new();
             if let Some(ref inst) = q.instance_id {
                 vals.push(SqlVal::Text(inst.clone()));
@@ -3153,73 +3055,9 @@ impl BorrilStore for SqliteStore {
 
             let mut stmt = conn.prepare(&sql).map_err(map_sql_err)?;
             let rows = stmt
-                .query_map(rusqlite::params_from_iter(vals), |r| {
-                    let payload_str: String = r.get(15)?;
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)? as u32,
-                        r.get::<_, String>(5)?,
-                        r.get::<_, Option<String>>(6)?,
-                        r.get::<_, Option<String>>(7)?,
-                        r.get::<_, i64>(8)? as u32,
-                        r.get::<_, i64>(9)? as u32,
-                        r.get::<_, i64>(10)? as u32,
-                        r.get::<_, i64>(11)? as u32,
-                        r.get::<_, i64>(12)? as u32,
-                        r.get::<_, i64>(13)?,
-                        r.get::<_, i64>(14)? as u64,
-                        payload_str,
-                        r.get::<_, i64>(16)? as u64,
-                    ))
-                })
+                .query(rusqlite::params_from_iter(vals))
                 .map_err(map_sql_err)?;
-
-            let mut out = Vec::new();
-            for row in rows {
-                let (
-                    id,
-                    instance_id,
-                    turn_id,
-                    root_turn_id,
-                    step_index,
-                    event_type,
-                    provider,
-                    model,
-                    tokens_in,
-                    tokens_cached,
-                    tokens_cache_write,
-                    tokens_out,
-                    tokens_reasoning,
-                    cost_microdollars,
-                    latency_ms,
-                    payload_str,
-                    created_at_ms,
-                ) = row.map_err(map_sql_err)?;
-                let payload: Value = serde_json::from_str(&payload_str)?;
-                out.push(TraceRecord {
-                    id,
-                    instance_id,
-                    turn_id,
-                    root_turn_id,
-                    step_index,
-                    event_type,
-                    provider,
-                    model,
-                    tokens_in,
-                    tokens_cached,
-                    tokens_cache_write,
-                    tokens_out,
-                    tokens_reasoning,
-                    cost_microdollars,
-                    latency_ms,
-                    payload,
-                    created_at_ms,
-                });
-            }
-            Ok(out)
+            decode_rows(rows, |r| trace_from_row(r))
         })
         .await
     }
@@ -3509,28 +3347,14 @@ impl BorrilStore for SqliteStore {
                      ORDER BY seq ASC",
                 )
                 .map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map(params![id_str, after_seq as i64], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                })
+            let mut rows = stmt
+                .query(params![id_str, after_seq as i64])
                 .map_err(map_sql_err)?;
             let mut out = Vec::new();
-            for row in rows {
-                if out.len() as i64 >= lim {
-                    break;
-                }
-                let (seq, turn_id, kind_json, meta_json) = row.map_err(map_sql_err)?;
-                let entry = FrameEntry {
-                    seq: seq as u64,
-                    turn_id,
-                    kind: serde_json::from_str(&kind_json)?,
-                    metadata: serde_json::from_str(&meta_json)?,
-                };
+            while out.len() < lim as usize
+                && let Some(row) = rows.next().map_err(map_sql_err)?
+            {
+                let entry = frame_from_row(row)?;
                 if !ranges.hides(&entry) {
                     out.push(entry);
                 }
@@ -4163,12 +3987,8 @@ impl BorrilStore for SqliteStore {
                      ORDER BY next_fire_at_ms ASC, created_at_ms ASC"
                 ))
                 .map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map(params![id_str], schedule_from_row)
-                .map_err(map_sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(map_sql_err)?;
-            rows.into_iter().map(parse_schedule_row).collect()
+            let rows = stmt.query(params![id_str]).map_err(map_sql_err)?;
+            decode_rows(rows, |r| schedule_from_row(r))
         })
         .await
     }
@@ -4763,15 +4583,13 @@ impl BorrilStore for SqliteStore {
     async fn get_schedule(&self, schedule_id: &str) -> Result<Option<Schedule>, StoreError> {
         let schedule_id = schedule_id.to_string();
         self.run_blocking(move |conn| {
-            conn.query_row(
-                &format!("SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE schedule_id = ?1"),
-                params![schedule_id],
-                schedule_from_row,
-            )
-            .optional()
-            .map_err(map_sql_err)?
-            .map(parse_schedule_row)
-            .transpose()
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE schedule_id = ?1"
+                ))
+                .map_err(map_sql_err)?;
+            let rows = stmt.query(params![schedule_id]).map_err(map_sql_err)?;
+            decode_first(rows, |r| schedule_from_row(r))
         })
         .await
     }
@@ -5065,12 +4883,8 @@ impl BorrilStore for SqliteStore {
                      WHERE parent_id = ?1 ORDER BY created_at_ms ASC, subagent_id ASC"
                 ))
                 .map_err(map_sql_err)?;
-            let rows = stmt
-                .query_map(params![parent], subagent_from_row)
-                .map_err(map_sql_err)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(map_sql_err)?;
-            rows.into_iter().map(parse_subagent_row).collect()
+            let rows = stmt.query(params![parent]).map_err(map_sql_err)?;
+            decode_rows(rows, |r| subagent_from_row(r))
         })
         .await
     }
@@ -5276,7 +5090,8 @@ impl BorrilStore for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use borril_kernel::{ContentPart, SenderRef};
+    use crate::store::{ScheduleCreator, ScheduleKind};
+    use borril_kernel::{ContentPart, EntryMetadata, SenderRef};
     use serde_json::json;
 
     fn sample_envelope(turn_id: &str, ts: u64) -> Envelope {

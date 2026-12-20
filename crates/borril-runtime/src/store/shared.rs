@@ -1,11 +1,15 @@
 //! The store contract shared by the SQLite and PostgreSQL backends.
 
 use borril_kernel::{
-    Envelope, FailureCode, InstanceId, Limit, ModelRef, PermissionMode, TokenUsage, TurnOutcome,
+    Envelope, FailureCode, FrameEntry, InstanceId, Limit, ModelRef, PermissionMode, TokenUsage,
+    TurnOutcome,
 };
 use serde_json::Value;
 
-use crate::store::{Schedule, StoreError, SubagentRecord, SubagentStatus};
+use crate::store::{
+    ArtifactRecord, ArtifactSummary, Schedule, ScheduleCreator, ScheduleKind, StoreError,
+    SubagentRecord, SubagentStatus, TraceRecord, VaultEntry,
+};
 
 pub(crate) use crate::events::host_event_turn_id as event_turn_id;
 
@@ -45,13 +49,169 @@ pub(crate) const SUBAGENT_COLUMNS: &str =
      max_depth, prompt_cache_key, seed_seq, status, outcome_json, runs, created_at_ms,
      updated_at_ms";
 
-pub(crate) type SubagentRow = (
-    SubagentRecord,
-    String,
-    Option<String>,
-    String,
-    Option<String>,
-);
+pub(crate) const TRACE_COLUMNS: &str =
+    "id, instance_id, turn_id, root_turn_id, step_index, event_type,
+     provider, model, tokens_in, tokens_cached, tokens_cache_write, tokens_out,
+     tokens_reasoning, cost_microdollars, latency_ms, payload_json, created_at_ms";
+
+pub(crate) trait StoredRow {
+    fn int(&self, idx: usize) -> Result<i64, StoreError>;
+    fn opt_int(&self, idx: usize) -> Result<Option<i64>, StoreError>;
+    fn text(&self, idx: usize) -> Result<String, StoreError>;
+    fn opt_text(&self, idx: usize) -> Result<Option<String>, StoreError>;
+    fn real(&self, idx: usize) -> Result<f64, StoreError>;
+    fn flag(&self, idx: usize) -> Result<bool, StoreError>;
+    fn content(&self, idx: usize) -> Result<String, StoreError>;
+
+    fn uint(&self, idx: usize) -> Result<u64, StoreError> {
+        Ok(self.int(idx)?.max(0) as u64)
+    }
+
+    fn opt_uint(&self, idx: usize) -> Result<Option<u64>, StoreError> {
+        Ok(self.opt_int(idx)?.map(|v| v.max(0) as u64))
+    }
+
+    fn json<T: serde::de::DeserializeOwned>(&self, idx: usize) -> Result<T, StoreError> {
+        Ok(serde_json::from_str(&self.text(idx)?)?)
+    }
+}
+
+pub(crate) fn frame_from_row(row: &impl StoredRow) -> Result<FrameEntry, StoreError> {
+    Ok(FrameEntry {
+        seq: row.uint(0)?,
+        turn_id: row.text(1)?,
+        kind: row.json(2)?,
+        metadata: row.json(3)?,
+    })
+}
+
+pub(crate) fn schedule_from_row(row: &impl StoredRow) -> Result<Schedule, StoreError> {
+    Ok(Schedule {
+        schedule_id: row.text(0)?,
+        instance_id: row.text(1)?,
+        kind: if row.text(2)? == "every" {
+            ScheduleKind::Every
+        } else {
+            ScheduleKind::Once
+        },
+        next_fire_at_ms: row.opt_uint(3)?,
+        interval_ms: row.opt_uint(4)?,
+        port_id: row.text(5)?,
+        message: row.json(6)?,
+        created_by: if row.text(7)? == "agent" {
+            ScheduleCreator::Agent
+        } else {
+            ScheduleCreator::Host
+        },
+        fire_count: row.uint(8)?,
+        last_dispatch_id: row.opt_text(9)?,
+        cancelled_at_ms: row.opt_uint(10)?,
+        created_at_ms: row.uint(11)?,
+    })
+}
+
+pub(crate) fn subagent_from_row(row: &impl StoredRow) -> Result<SubagentRecord, StoreError> {
+    let clamp_u8 = |v: i64| v.clamp(0, i64::from(u8::MAX)) as u8;
+    let clamp_u32 = |v: i64| v.clamp(0, i64::from(u32::MAX)) as u32;
+    let status = row.text(15)?;
+    Ok(SubagentRecord {
+        subagent_id: row.text(0)?,
+        template_id: row.text(1)?,
+        parent_id: row.text(2)?,
+        root_id: row.text(3)?,
+        parent_turn_id: row.text(4)?,
+        parent_call_id: row.opt_text(5)?,
+        depth: clamp_u8(row.int(6)?),
+        port_id: row.text(7)?,
+        task: row.json(8)?,
+        warm_fork: row.int(9)? != 0,
+        allowed_tools: row
+            .opt_text(10)?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?,
+        max_steps: clamp_u32(row.int(11)?),
+        max_depth: clamp_u8(row.int(12)?),
+        prompt_cache_key: row.text(13)?,
+        seed_seq: row.uint(14)?,
+        status: SubagentStatus::parse(&status)
+            .ok_or_else(|| StoreError::Db(format!("unknown subagent status '{status}'")))?,
+        outcome: row
+            .opt_text(16)?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?,
+        runs: clamp_u32(row.int(17)?),
+        created_at_ms: row.uint(18)?,
+        updated_at_ms: row.uint(19)?,
+    })
+}
+
+pub(crate) fn vault_from_row(row: &impl StoredRow) -> Result<VaultEntry, StoreError> {
+    Ok(VaultEntry {
+        id: row.text(0)?,
+        namespace: row.text(1)?,
+        category: row.text(2)?,
+        content: row.text(3)?,
+        source_turn_id: row.text(4)?,
+        confidence: row.real(5)?,
+        citation_count: row.uint(6)?,
+        last_cited_at_ms: row.opt_uint(7)?,
+        created_at_ms: row.uint(8)?,
+    })
+}
+
+pub(crate) fn artifact_from_row(row: &impl StoredRow) -> Result<ArtifactRecord, StoreError> {
+    Ok(ArtifactRecord {
+        artifact_id: row.text(0)?,
+        instance_id: row.text(1)?,
+        turn_id: row.text(2)?,
+        bookmark_key: row.opt_text(3)?,
+        content_type: row.text(4)?,
+        byte_len: row.uint(5)? as usize,
+        sha256: row.text(6)?,
+        content: row.content(7)?,
+        created_at_ms: row.uint(8)?,
+        trusted: row.flag(9)?,
+    })
+}
+
+pub(crate) fn artifact_summary_from_row(
+    row: &impl StoredRow,
+) -> Result<ArtifactSummary, StoreError> {
+    Ok(ArtifactSummary {
+        artifact_id: row.text(0)?,
+        instance_id: row.text(1)?,
+        turn_id: row.text(2)?,
+        bookmark_key: row.opt_text(3)?,
+        content_type: row.text(4)?,
+        byte_len: row.uint(5)? as usize,
+        sha256: row.text(6)?,
+        created_at_ms: row.uint(7)?,
+    })
+}
+
+pub(crate) fn trace_from_row(row: &impl StoredRow) -> Result<TraceRecord, StoreError> {
+    Ok(TraceRecord {
+        id: row.int(0)?,
+        instance_id: row.text(1)?,
+        turn_id: row.text(2)?,
+        root_turn_id: row.text(3)?,
+        step_index: row.int(4)? as u32,
+        event_type: row.text(5)?,
+        provider: row.opt_text(6)?,
+        model: row.opt_text(7)?,
+        tokens_in: row.int(8)? as u32,
+        tokens_cached: row.int(9)? as u32,
+        tokens_cache_write: row.int(10)? as u32,
+        tokens_out: row.int(11)? as u32,
+        tokens_reasoning: row.int(12)? as u32,
+        cost_microdollars: row.int(13)?,
+        latency_ms: row.uint(14)?,
+        payload: row.json(15)?,
+        created_at_ms: row.uint(16)?,
+    })
+}
 
 pub(crate) fn artifact_owned_elsewhere(artifact_id: &str) -> StoreError {
     StoreError::InvalidId(format!(
@@ -68,12 +228,6 @@ pub(crate) fn cap_from_sql(raw: Option<i64>) -> Limit<u64> {
         Some(v) => Limit::At(u64::try_from(v).unwrap_or(0)),
         None => Limit::Unlimited,
     }
-}
-
-pub(crate) fn parse_schedule_row(pair: (Schedule, String)) -> Result<Schedule, StoreError> {
-    let (mut schedule, message) = pair;
-    schedule.message = serde_json::from_str(&message)?;
-    Ok(schedule)
 }
 
 pub(crate) fn next_interval_fire(previous_due_ms: u64, interval_ms: u64, now_ms: u64) -> u64 {
@@ -104,19 +258,6 @@ pub(crate) fn interrupted_tool_outcome() -> TurnOutcome {
         detail: "An interrupted turn may already have run tools. Verify external outcomes before retrying.".into(),
         usage: TokenUsage::default(),
     }
-}
-
-pub(crate) fn parse_subagent_row(row: SubagentRow) -> Result<SubagentRecord, StoreError> {
-    let (mut record, task, allowed_tools, status, outcome) = row;
-    record.task = serde_json::from_str(&task)?;
-    record.allowed_tools = allowed_tools
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()?;
-    record.status = SubagentStatus::parse(&status)
-        .ok_or_else(|| StoreError::Db(format!("unknown subagent status '{status}'")))?;
-    record.outcome = outcome.as_deref().map(serde_json::from_str).transpose()?;
-    Ok(record)
 }
 
 pub(crate) fn resolve_mailbox_turn_id(row_id: i64, turn_id: String, envelope: &str) -> String {
