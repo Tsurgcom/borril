@@ -103,7 +103,7 @@ pub fn mentioned_path(text: &str) -> Option<String> {
     Some(path.to_string())
 }
 
-/// The media type of an image path, by its extension.
+/// The media type an image path's extension claims; [`collect`] sends the one its bytes show.
 pub fn image_type(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     IMAGES.iter().find(|(e, _)| *e == ext).map(|(_, t)| *t)
@@ -201,6 +201,21 @@ pub fn mention_of(path: &str) -> String {
             out.push(c);
         }
         out
+    }
+}
+
+/// The media type of an image, by its leading bytes: PNG, JPEG, GIF or WebP.
+pub fn sniffed_image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
     }
 }
 
@@ -375,9 +390,17 @@ pub fn collect(line: &str, cwd: &Path, secrets: &SecretFiles) -> Mentions {
             continue;
         };
         let part = match image {
-            Some(media_type) => ContentPart::Image {
-                media_type: media_type.into(),
-                data_or_url: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            Some(_) => match sniffed_image_type(&bytes) {
+                Some(media_type) => ContentPart::Image {
+                    media_type: media_type.into(),
+                    data_or_url: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                },
+                None => {
+                    found
+                        .problems
+                        .push(format!("{shown} is not a png, jpeg, gif or webp image"));
+                    continue;
+                }
             },
             None => match String::from_utf8(bytes) {
                 Ok(text) => ContentPart::Text {
@@ -487,6 +510,36 @@ mod tests {
                 },
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn images_are_labelled_by_their_bytes_not_their_name() {
+        let dir = std::env::temp_dir().join(format!("borril-mention-sniff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("photo.jpg"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(dir.join("anim.png"), b"GIF89a").unwrap();
+        std::fs::write(dir.join("x.png"), b"not an image").unwrap();
+        let found = collect("photo.jpg anim.png x.png", &dir, &SecretFiles::default());
+        let types: Vec<&str> = found
+            .attachments
+            .iter()
+            .map(|part| match part {
+                ContentPart::Image { media_type, .. } => media_type.as_str(),
+                _ => panic!("expected an image"),
+            })
+            .collect();
+        assert_eq!(types, ["image/png", "image/gif"]);
+        assert_eq!(
+            found.problems,
+            ["x.png is not a png, jpeg, gif or webp image"]
+        );
+        assert_eq!(sniffed_image_type(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
+        assert_eq!(
+            sniffed_image_type(b"RIFF\0\0\0\0WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(sniffed_image_type(b"RIFF\0\0\0\0WAVE"), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
