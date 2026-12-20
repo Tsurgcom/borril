@@ -80,17 +80,21 @@ plugin, and the `--python-*` flags below configure them for the whole daemon.
 | `max_code_bytes` | 64 KiB | `--python-max-code-bytes N` | Rejected before parsing |
 | `max_output_bytes` | 32 KiB | `--python-max-output-bytes N` | `MemoryError: python output limit exceeded`; larger results are truncated |
 | `max_concurrency` | 4 | `--python-max-concurrency N` | Further calls wait for a permit |
+| `max_memory_bytes` | 512 MiB | `--python-max-memory-mib N` | `MemoryError`; applied only with a [`PythonWorker`], on Linux |
 
 The time limit uses Monty's execution clock. A hard wall-clock backstop also returns after
 the timeout plus 250 ms, and cancellation stops the wait. Sleeping is disabled, so code cannot
 hold a call open by sleeping. The limits are bounded: timeout from 100 ms to 10 minutes,
-recursion depth from 1 to 1000, code from 1 byte to 1 MiB, output from 1 byte to 8 MiB, and
-concurrency from 1 to 256.
+recursion depth from 1 to 1000, code from 1 byte to 1 MiB, output from 1 byte to 8 MiB,
+concurrency from 1 to 256, and memory from 16 MiB to 1 TiB.
 
-The interpreter runs in-process, so a call's memory is not capped by a numeric limit of its
-own. For multi-tenant deployments, put the daemon under a memory limit with a cgroup, systemd
-or a container. The `sandbox` plugin is the choice when code needs files, packages or
-process-level limits.
+By default calls run in the host process, with no memory limit. Give the plugin a
+[`PythonWorker`] to run each call in a new process instead: the worker caps its own data
+memory with `RLIMIT_DATA` and is killed when the call overruns its time limit or is
+cancelled, so neither takes the host down. The worker binary's `main` must check
+[`PYTHON_WORKER_ENV`] first and then call [`serve_python_worker`]; `borrild` and `borril` do,
+and run their built-in `python` plugin this way. The `sandbox` plugin is the choice when code
+needs files or packages.
 
 ## The sandbox
 

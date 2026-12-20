@@ -70,9 +70,36 @@ per call, and the result plus printed output come back to the model.
 bubblewrap for `2 + 2` costs latency and memory. A pure-Rust interpreter keeps the daemon
 self-contained, starts in microseconds and cannot reach the host even if the model writes a
 file path or imports `os`. Native shared libraries are not an option: they share the daemon's
-address space and privileges, and the design forbids loading them at run time. Memory is left
-to the daemon's deployment limits rather than a per-call ceiling, because Monty's hard memory
-bound needs a worker process and global allocator; code that needs those guarantees, files or
-third-party packages uses the `sandbox` plugin.
+address space and privileges, and the design forbids loading them at run time. Code that needs
+files or third-party packages uses the `sandbox` plugin.
 
 **Code.** [crates/borril-plugins/src/python.rs](../../crates/borril-plugins/src/python.rs)
+
+## Each Python call runs in a killable worker process
+
+**Decision.** `borrild` and `borril` run every `python` call in a new process of their own
+binary, started with one environment variable that names the memory limit and checked first
+in `main`, before any thread or async runtime starts. The worker sets `RLIMIT_DATA` to its
+current data size plus the limit, reads one call from stdin, runs it and writes one JSON reply
+to stdout. The host kills it when the call outlives its time limit or is cancelled, and holds
+the concurrency slot until it has exited. A worker that dies without a reply is reported as a
+`MemoryError`. `PythonPlugin` without a `PythonWorker` still runs calls in-process, for Rust
+embedders with no worker binary.
+
+**Why.** One call allocated a gigabyte inside the daemon, enough for a prompt-injected model to
+bring down every session. Monty's own `max_memory` counts the whole process through a global
+allocator that aborts it, so a per-call limit needs a separate process. A fresh process per
+call makes the limit exact and leaves no heap from an earlier call; it costs a few
+milliseconds, small next to a model round trip. `monty-pool` was considered: its workers must
+be the separate `monty` CLI binary, which Borril does not ship, and it brings a gRPC and TLS
+stack. `RLIMIT_DATA` counts the heap and private mappings, not the binary's code, so the
+baseline stays small; macOS has no enforced equivalent, so the limit is Linux-only there and
+only the time-limit kill applies.
+
+**Consequences.** Calls are stateless, so nothing is lost by a new process. The time limit is now
+a hard kill rather than a wait. Embedders that want the limit must give the plugin a binary
+whose `main` calls `borrild::run_python_worker_if_requested()`.
+
+**Code.** [crates/borril-plugins/src/python.rs](../../crates/borril-plugins/src/python.rs),
+[crates/borrild/src/lib.rs](../../crates/borrild/src/lib.rs) (`run_python_worker_if_requested`),
+[crates/borrild/src/sys.rs](../../crates/borrild/src/sys.rs) (`limit_data_memory`)

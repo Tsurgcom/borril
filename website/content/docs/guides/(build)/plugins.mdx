@@ -198,7 +198,7 @@ With the network on, a command can bring in text from anywhere. So `bash` output
 
 ### python
 
-`python` runs code in [Monty](https://github.com/pydantic/monty), a Python interpreter written in Rust and linked into the daemon. It needs no installed Python, no bubblewrap and no container, and starts in microseconds. Use it for calculations, data processing and short scripts.
+`python` runs code in [Monty](https://github.com/pydantic/monty), a Python interpreter written in Rust and built into the daemon. It needs no installed Python, no bubblewrap and no container. `borrild` and `borril` run each call in a new process of their own binary, which takes a few milliseconds to start. Use it for calculations, data processing and short scripts.
 
 Each call starts fresh, with no filesystem, environment or network. Imports outside a built-in subset of the standard library fail. The subset includes `math`, `statistics`, `decimal`, `json`, `re`, `datetime`, `collections`, `itertools`, `csv` and `random`. Sleeps return at once. The tool takes `code` and returns `{"result": ..., "output": ...}`: the value of the last expression, and everything `print` wrote. An exception or a limit comes back as a tool error with the traceback. The output is trusted, since it depends only on the code and the clock.
 
@@ -209,10 +209,9 @@ Each call starts fresh, with no filesystem, environment or network. Imports outs
 | Code size | 64 KiB | `--python-max-code-bytes` | 1 B to 1 MiB |
 | Output size | 32 KiB | `--python-max-output-bytes` | 1 B to 8 MiB |
 | Calls at once | 4 | `--python-max-concurrency` | 1 to 256 |
+| Memory per call | 512 MiB | `--python-max-memory-mib` | 16 MiB to 1 TiB |
 
-The interpreter checks the time limit between steps, not inside one built-in operation. A single huge operation, such as `7 ** (10 ** 8)`, can run past the limit. The call then returns a time-limit error, but the computation keeps its slot under "Calls at once" until it ends, so no more than that many run at once.
-
-The tool has no memory limit of its own: the interpreter runs inside the daemon, and one call can allocate as much as the daemon may. On a shared daemon, cap the daemon's memory, for example with `MemoryMax=` in its systemd unit, or lower "Calls at once".
+A call that allocates more than its memory limit fails with a `MemoryError` tool error. A call that runs past its time limit, or is cancelled, has its process killed. Either way the daemon and other calls keep running, and the next call starts in a new process. The memory limit is enforced on Linux only.
 
 <Tabs items={["Python", "Rust"]}>
 <Tab value="Python">
@@ -242,7 +241,7 @@ let python = PythonPlugin::new().limits(PythonLimits {
 </Tab>
 </Tabs>
 
-The interpreter runs inside the daemon, so a call's memory has no limit of its own. In a multi-tenant deployment, put the daemon under a memory limit with a cgroup, systemd or a container. Use `sandbox` when code needs files, packages or process limits.
+A Rust host that registers `PythonPlugin` itself runs calls inside its own process, with no memory limit, unless it gives the plugin a `PythonWorker`: a binary whose `main` calls `borrild::run_python_worker_if_requested()` first. Use `sandbox` when code needs files or packages.
 
 ### web
 

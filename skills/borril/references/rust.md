@@ -17,7 +17,7 @@ cargo add --dev borril-providers   # ScriptedProvider for tests (add as a normal
 - Use the same `1.0` version for every Borril crate. Cargo treats `1.x` → `2.0` as breaking.
 - `schemars` must be version 1. `borril_runtime::prelude::*` brings in the builder, `AgentDef`, `Session`, `TurnInput`, `TurnOutcome`, `AgentEvent`, the tool types (`tool_fn`, `ToolCx`, `ToolError`, `ToolOutput`, `Permission`), `PermissionMode`, `ResumeDecision`, `DialogAnswer`, `PendingInteraction`, `SqliteStore`, `RetentionPolicy`, `ModelProvider`, plus `JsonSchema`, `Value`, `json!`, `async_trait` and `StreamExt`. Import `Limit`, `LimitName`, `Profile`, `ReasoningEffort`, `UpgradePolicy`, `PostgresStore` and `PostgresOptions` from `borril_runtime` itself, and `PortSpec` from `borril_kernel`.
 - Features on `borril-runtime`: `postgres` (`PostgresStore`), `otel` (OTLP HTTP export), `conformance` (store test suite). All off by default.
-- Other crates: `borril-plugins` (coding, sandbox, python, web tools, WASM loader), `borril-eval` (recording, replay, grading), `borril-kernel` (types the prelude doesn't re-export, such as `FailureCode`, `BudgetPolicy`).
+- Other crates: `borril-plugins` (coding, sandbox, python, web tools, WASM loader; `PythonPlugin` runs calls in-process with no memory limit unless given `.worker(PythonWorker::new(bin))`, a binary whose `main` calls `borrild::run_python_worker_if_requested()` first), `borril-eval` (recording, replay, grading), `borril-kernel` (types the prelude doesn't re-export, such as `FailureCode`, `BudgetPolicy`).
 
 ## A complete host
 

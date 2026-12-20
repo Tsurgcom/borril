@@ -144,6 +144,11 @@ rules = []
 # request is refused as overloaded (--max-inflight-requests).
 # max_inflight_requests = 64
 
+# Memory one call of the built-in python plugin may allocate, in MiB, from 16 to 1048576
+# (--python-max-memory-mib). Each call runs in its own process; on Linux, one over this
+# fails with a MemoryError while the daemon keeps running.
+# python_max_memory_mib = 512
+
 # Extra catalog files, relative to this file. --models files are layered over these, so a
 # flag's model definition wins over one from these files.
 # models = []
