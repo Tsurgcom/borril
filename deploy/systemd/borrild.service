@@ -36,14 +36,10 @@ ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes
-ProtectKernelTunables=yes
 ProtectKernelModules=yes
-ProtectKernelLogs=yes
 ProtectControlGroups=yes
 ProtectClock=yes
-ProtectHostname=yes
 ProtectProc=invisible
-RestrictSUIDSGID=yes
 RestrictRealtime=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 LockPersonality=yes
@@ -53,7 +49,11 @@ AmbientCapabilities=
 UMask=0077
 LimitNOFILE=65536
 # bwrap needs unprivileged user namespaces: keep RestrictNamespaces and
-# PrivateUsers off. WebAssembly plugins run in the wasmi interpreter, not a JIT.
+# PrivateUsers off. It also mounts a fresh /proc, which the kernel refuses while
+# systemd's mounts cover files under /proc, so keep ProtectKernelTunables,
+# ProtectKernelLogs and ProtectHostname off; RestrictSUIDSGID's seccomp filter
+# makes bwrap fail to open the root it binds, so keep it off too.
+# WebAssembly plugins run in the wasmi interpreter, not a JIT.
 
 [Install]
 WantedBy=multi-user.target

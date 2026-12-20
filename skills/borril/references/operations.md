@@ -66,7 +66,7 @@ systemctl daemon-reload && systemctl enable --now borrild
 journalctl -u borrild
 ```
 
-Key unit settings: `User=borril`, `Group=borril`, `EnvironmentFile=-/etc/borril/borrild.env`, `Environment=BORRIL_PROFILE=production`, `Environment=BORRIL_CONFIG=/etc/borril/borril.toml`, `StateDirectory=borril borril/sandbox`, `RuntimeDirectory=borril` (mode 0700), `ConfigurationDirectory=borril`, `ExecStart=/usr/local/bin/borrild`, an `ExecStartPost` loop on `borrild health`, `Restart=on-failure`. It leaves `RestrictNamespaces`/`PrivateUsers` off (bubblewrap needs user namespaces) and `MemoryDenyWriteExecute` off (WASM plugins). The app must run as `borril`.
+Key unit settings: `User=borril`, `Group=borril`, `EnvironmentFile=-/etc/borril/borrild.env`, `Environment=BORRIL_PROFILE=production`, `Environment=BORRIL_CONFIG=/etc/borril/borril.toml`, `StateDirectory=borril borril/sandbox`, `RuntimeDirectory=borril` (mode 0700), `ConfigurationDirectory=borril`, `ExecStart=/usr/local/bin/borrild`, an `ExecStartPost` loop on `borrild health`, `Restart=on-failure`. It leaves `RestrictNamespaces`/`PrivateUsers` off (bubblewrap needs user namespaces), `ProtectKernelTunables`/`ProtectKernelLogs`/`ProtectHostname` off (they cover files under `/proc`, so bwrap's `--proc` fails with `Can't mount proc on /proc: Operation not permitted`), `RestrictSUIDSGID` off (bwrap then fails with `Can't open source /: Function not implemented`) and `MemoryDenyWriteExecute` off (WASM plugins). The app must run as `borril`.
 
 ## Docker
 
