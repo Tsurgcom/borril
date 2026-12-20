@@ -555,6 +555,38 @@ async fn large_files_are_left_out_and_binary_files_are_restored() {
     agent.rt.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_large_file_whose_name_is_not_utf8_is_left_out_as_too_large() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = TempDir::new();
+    let name = std::ffi::OsStr::from_bytes(b"big\xe9.bin");
+    let agent = Agent::new(
+        CodingPlugin::new(dir.proj())
+            .checkpoints(Checkpoints::new(dir.store()).max_file_bytes(1000)),
+        vec![vec![(
+            "b",
+            "bash",
+            json!({ "command": "head -c 5000 /dev/zero > \"$(printf 'big\\351.bin')\"" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    agent.session.undo(1).await.unwrap();
+    let plan = agent.restore(&[]).await;
+    let skipped: Vec<(&str, &SkipReason)> = plan
+        .skipped
+        .iter()
+        .map(|s| (s.path.as_str(), &s.reason))
+        .collect();
+    assert_eq!(skipped, [("big\u{FFFD}.bin", &SkipReason::TooLarge)]);
+    assert_eq!(
+        std::fs::metadata(dir.proj().join(name)).unwrap().len(),
+        5000
+    );
+    agent.rt.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_turn_that_changed_nothing_restores_to_the_turn_before_it() {
     let dir = TempDir::new();

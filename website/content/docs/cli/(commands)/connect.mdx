@@ -38,7 +38,7 @@ To choose the store yourself:
 | `PROVIDER` | The provider id from the [model catalog](/docs/reference/model-catalog), such as `anthropic`, `openai` or `openrouter`. |
 | `--list` | List the providers, whether each has a key and in which store. Values are never shown. |
 | `--remove PROVIDER` | Delete the stored key or base URL of a provider. When the keychain entry can't be deleted, Borril keeps track of it and says so; run `--remove` again to retry. |
-| `--base-url URL` | Store the base URL of a local provider in place of a key. `ollama`, `llama_cpp` and `vllm` take a base URL. |
+| `--base-url URL` | Store the base URL of a local provider in place of a key. `ollama`, `llama_cpp` and `vllm` take a base URL; a provider that needs a key refuses it. |
 | `--store keychain\|file` | Where to store the key. |
 
 ```sh

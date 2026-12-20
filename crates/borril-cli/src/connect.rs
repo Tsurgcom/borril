@@ -257,14 +257,15 @@ pub fn setup_interactive(
     let _ = writeln!(err, "Set up a model provider");
     let _ = writeln!(err, "Enter accepts the default; Esc or Ctrl-C cancels.");
     for (i, info) in providers.iter().enumerate() {
-        let state = if loaded.given.key(&info.id).is_some() {
-            "  [key stored]"
-        } else if loaded.given.base_url(&info.id).is_some() {
-            "  [base URL stored]"
-        } else if is_local(info) {
-            "  [local]"
-        } else {
-            ""
+        let state = match (
+            loaded.given.key(&info.id).is_some(),
+            loaded.given.base_url(&info.id),
+        ) {
+            (true, Some(url)) => format!("  [key stored, base URL {}]", clean_line(url)),
+            (true, None) => "  [key stored]".into(),
+            (false, Some(_)) => "  [base URL stored]".into(),
+            (false, None) if is_local(info) => "  [local]".into(),
+            (false, None) => String::new(),
         };
         let _ = writeln!(err, "  {:>2}) {}{state}", i + 1, label(info));
     }
@@ -487,6 +488,7 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
         if url.is_empty() {
             return Err(usage("--base-url needs a non-empty URL".into()));
         }
+        takes_base_url(&info).map_err(usage)?;
         check_base_url(url).map_err(usage)?;
         store(&creds, &info, None, Some(url), kind).map_err(failed)?;
         return Ok(Some(format!(
@@ -538,6 +540,18 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
     }))
 }
 
+fn takes_base_url(info: &ProviderInfo) -> Result<(), String> {
+    if is_local(info) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{} needs an API key and takes no base URL; --base-url is only for local providers \
+             that need no key",
+            clean_line(&info.id)
+        ))
+    }
+}
+
 /// Describes the store in use, for `--list` and `doctor`.
 pub fn store_in_use(creds: &Credentials, loaded: &Loaded) -> String {
     let in_keychain = loaded
@@ -570,7 +584,10 @@ fn list(catalog: &ModelCatalog, creds: &Credentials, loaded: &Loaded) -> String 
         let id = clean_line(&info.id);
         let stored = loaded.stored.iter().find(|s| s.provider == info.id);
         let state = match stored.map(|s| (s.key_in, &s.base_url)) {
-            Some((Some(kind), _)) => format!("key in {}", kind.as_str()),
+            Some((Some(kind), Some(url))) => {
+                format!("key in {}, base URL {}", kind.as_str(), clean_line(url))
+            }
+            Some((Some(kind), None)) => format!("key in {}", kind.as_str()),
             Some((None, Some(url))) => {
                 if !is_local(&info) {
                     missing_key = true;
@@ -808,15 +825,34 @@ mod tests {
             key_in: None,
             base_url: Some("https://example.test/v1".into()),
         });
+        loaded.stored.push(crate::credentials::Stored {
+            provider: "openai".into(),
+            key_in: Some(StoreKind::File),
+            base_url: Some("http://gateway.test/v1".into()),
+        });
         let listed = list(&ModelCatalog::builtin_shared(), &creds, &loaded);
         assert!(
             listed.contains("gemini") && listed.contains("base URL https://example.test/v1"),
             "{listed}"
         );
         assert!(
+            listed.contains("openai         key in file, base URL http://gateway.test/v1"),
+            "{listed}"
+        );
+        assert!(
             listed.contains("add a key with: borril connect PROVIDER"),
             "{listed}"
         );
+    }
+
+    #[test]
+    fn only_local_providers_take_a_base_url() {
+        let catalog = ModelCatalog::builtin_shared();
+        let anthropic = catalog.provider("anthropic").unwrap();
+        let err = takes_base_url(&anthropic).unwrap_err();
+        assert!(err.contains("anthropic needs an API key"), "{err}");
+        let ollama = catalog.provider("ollama").unwrap();
+        assert!(takes_base_url(&ollama).is_ok());
     }
 
     #[test]

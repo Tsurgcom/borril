@@ -174,6 +174,15 @@ impl Link {
         }
     }
 
+    /// Every later event of the conversation when this process runs it, or `None` when it is
+    /// attached to another process, whose one event stream the interface already follows.
+    pub fn local_events(&self) -> Option<BoxStream<'static, AgentEvent>> {
+        match &self.inner {
+            Inner::Local(_, session) => Some(session.events().into_stream()),
+            Inner::Remote(_) => None,
+        }
+    }
+
     /// The conversation's stored state, or `None` when nothing is stored yet.
     ///
     /// # Errors
@@ -938,7 +947,9 @@ impl Remote {
 /// process holds: long enough for an exiting owner to let go.
 pub const HELD_PATIENCE: Duration = Duration::from_secs(20);
 
-const HELD_RETRY: Duration = Duration::from_millis(200);
+const HELD_RETRY_FIRST: Duration = Duration::from_millis(25);
+
+const HELD_RETRY_MAX: Duration = Duration::from_millis(200);
 
 /// What [`open_or_attach_opt`] got: the database itself, or a connection to its holder.
 pub enum Opened<T> {
@@ -1013,6 +1024,7 @@ where
     Fut: std::future::Future<Output = Result<T, Box<dyn std::error::Error>>>,
 {
     let deadline = tokio::time::Instant::now() + HELD_PATIENCE;
+    let mut retry = HELD_RETRY_FIRST;
     loop {
         if let Some(socket) = db.and_then(attach_socket) {
             match Remote::connect(&socket, read_only, label.to_string()).await {
@@ -1032,7 +1044,8 @@ where
         if tokio::time::Instant::now() >= deadline {
             return Err(OpenFailure::Held(held));
         }
-        tokio::time::sleep(HELD_RETRY).await;
+        tokio::time::sleep(retry).await;
+        retry = (retry * 2).min(HELD_RETRY_MAX);
     }
 }
 

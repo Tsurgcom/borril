@@ -227,7 +227,7 @@ In `borril agent`, when the turns you undid changed files, the terminal offers t
 
 ## Output
 
-Replies render as Markdown once each block is complete, with code highlighted line by line. Tool calls are compact blocks of a header, a few lines of output or a short diff. `/expand` or Ctrl+O prints one in full. Links print their URL beside their text. The terminal strips control and escape sequences from all model, tool and host text, so that text can't move the cursor or rewrite the screen.
+Replies render as Markdown once each block is complete, with code highlighted line by line. Tool calls are compact blocks of a header, a few lines of output or a short diff. `/expand` or Ctrl+O prints one in full. Links print their URL beside their text, reference-style links included; a paragraph whose `[text][label]` link is defined further down waits until the definition arrives. The terminal strips control and escape sequences from all model, tool and host text, so that text can't move the cursor or rewrite the screen.
 
 `--no-reasoning` and `--no-tools` hide reasoning and tool calls. `/reasoning` toggles reasoning during a session.
 

@@ -175,7 +175,7 @@ These files are secret by default:
 ```text
 **/.env*   **/*.pem   **/*.key
 ~/.ssh/**  ~/.aws/**  ~/.gnupg/**
-~/.netrc   ~/.docker/config.json   ~/.config/gh/hosts.yml
+~/.netrc   ~/.pgpass   ~/.docker/config.json   ~/.config/gh/hosts.yml
 ```
 
 `read` and `grep` show `.env` files with every credential masked, as in `STRIPE_SECRET_KEY=***`, so the agent still sees ports, hosts and flags. The other secret files are refused, because nothing would be left once masked. `edit` refuses to write `***` back over a real value, so editing other lines of a `.env` keeps the values on disk. A `bash` command that hands a secret file to a program that prints or copies it, such as `cat .env` or `base64 .env`, is refused unless you approve it.

@@ -107,6 +107,9 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             observe_clock(state, now_ms);
             handle_model_failed(state, request_id, error, now_ms)
         }
+        KernelEvent::ModelUsageInterrupted { request_id, usage } => {
+            handle_model_usage_interrupted(state, request_id, usage)
+        }
         KernelEvent::ModelCallUnaffordable {
             request_id,
             spend_limit,
@@ -3689,6 +3692,22 @@ fn model_retry_exhausted(state: &mut InstanceState, detail: impl Into<String>) -
         return effects;
     }
     fail_active_turn(state, FailureCode::ModelFatal, detail)
+}
+
+fn handle_model_usage_interrupted(
+    state: &mut InstanceState,
+    request_id: u64,
+    usage: TokenUsage,
+) -> Vec<Effect> {
+    if let Some(turn) = state.active_turn.as_mut()
+        && matches!(
+            turn.phase,
+            TurnPhase::CallingModel { request_id: active_id, .. } if active_id == request_id
+        )
+    {
+        turn.usage.accumulate(&usage);
+    }
+    Vec::new()
 }
 
 fn handle_model_failed(

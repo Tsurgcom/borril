@@ -174,22 +174,33 @@ fn hash16(bytes: &[u8]) -> String {
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn exclude_pattern(path: &str) -> Option<String> {
-    if path.contains('\n') {
+fn exclude_pattern(path: &[u8]) -> Option<Vec<u8>> {
+    if path.contains(&b'\n') {
         return None;
     }
-    let mut out = String::from("/");
-    for c in path.chars() {
-        if matches!(c, '\\' | '*' | '?' | '[' | '!' | '#') {
-            out.push('\\');
+    let mut out = vec![b'/'];
+    for &b in path {
+        if matches!(b, b'\\' | b'*' | b'?' | b'[' | b'!' | b'#') {
+            out.push(b'\\');
         }
-        out.push(c);
+        out.push(b);
     }
-    if out.ends_with(' ') {
+    if out.ends_with(b" ") {
         out.pop();
-        out.push_str("\\ ");
+        out.extend_from_slice(b"\\ ");
     }
     Some(out)
+}
+
+#[cfg(unix)]
+fn raw_path(raw: &[u8]) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+}
+
+#[cfg(not(unix))]
+fn raw_path(raw: &[u8]) -> PathBuf {
+    PathBuf::from(String::from_utf8_lossy(raw).into_owned())
 }
 
 fn absolute(path: &Path) -> PathBuf {
@@ -454,12 +465,12 @@ impl Store {
         std::fs::create_dir_all(&info).map_err(|e| e.to_string())?;
         std::fs::write(info.join("attributes"), NEUTRAL_ATTRIBUTES).map_err(|e| e.to_string())?;
         let mut base_exclude =
-            std::fs::read_to_string(self.root.join(".git/info/exclude")).unwrap_or_default();
-        base_exclude.push('\n');
+            std::fs::read(self.root.join(".git/info/exclude")).unwrap_or_default();
+        base_exclude.push(b'\n');
         for prefix in &self.private {
-            if let Some(pattern) = exclude_pattern(prefix) {
-                base_exclude.push_str(&pattern);
-                base_exclude.push_str("*\n");
+            if let Some(pattern) = exclude_pattern(prefix.as_bytes()) {
+                base_exclude.extend_from_slice(&pattern);
+                base_exclude.extend_from_slice(b"*\n");
             }
         }
         let exclude = info.join("exclude");
@@ -476,32 +487,31 @@ impl Store {
         )?;
         let mut large = BTreeSet::new();
         for raw in listed.split(|b| *b == 0).filter(|p| !p.is_empty()) {
-            let path = String::from_utf8_lossy(raw).into_owned();
-            if let Ok(meta) = std::fs::symlink_metadata(self.root.join(&path))
+            if let Ok(meta) = std::fs::symlink_metadata(self.root.join(raw_path(raw)))
                 && meta.is_file()
                 && meta.len() > self.settings.max_file_bytes
             {
-                large.insert(path);
+                large.insert(raw.to_vec());
             }
         }
-        let large: Vec<String> = large.into_iter().collect();
-        let mut drop: Vec<String> = large.clone();
+        let large: Vec<Vec<u8>> = large.into_iter().collect();
+        let mut drop: Vec<Vec<u8>> = large.clone();
         if !self.private.is_empty() {
             let staged = self.git(&["ls-files", "-z", "--cached"], None)?;
             drop.extend(
                 staged
                     .split(|b| *b == 0)
                     .filter(|p| !p.is_empty())
-                    .map(|p| String::from_utf8_lossy(p).into_owned())
-                    .filter(|p| self.is_private(p)),
+                    .filter(|p| self.is_private(&String::from_utf8_lossy(p)))
+                    .map(<[u8]>::to_vec),
             );
         }
         if !large.is_empty() {
             let mut text = base_exclude;
             for path in &large {
                 if let Some(pattern) = exclude_pattern(path) {
-                    text.push_str(&pattern);
-                    text.push('\n');
+                    text.extend_from_slice(&pattern);
+                    text.push(b'\n');
                 }
             }
             std::fs::write(&exclude, text).map_err(|e| e.to_string())?;
@@ -509,7 +519,7 @@ impl Store {
         if !drop.is_empty() {
             let mut list = Vec::new();
             for path in &drop {
-                list.extend_from_slice(path.as_bytes());
+                list.extend_from_slice(path);
                 list.push(0);
             }
             self.git(
@@ -544,7 +554,10 @@ impl Store {
         nested.dedup();
         Ok(Snap {
             tree,
-            excluded: large,
+            excluded: large
+                .iter()
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect(),
             nested,
         })
     }
