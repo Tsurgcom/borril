@@ -23,7 +23,8 @@ export ANTHROPIC_API_KEY=sk-ant-...
     ```sh
     mkdir support-desk && cd support-desk
     uv init --bare
-    uv add borril
+    gh auth setup-git
+    uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
     ```
 
     Save this as `support.py`:

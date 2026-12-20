@@ -9,8 +9,10 @@ Contents: install · tools · agent and sessions · streaming · approvals and r
 ## Install
 
 ```sh
-uv add borril            # or: pip install borril
-curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh   # borril + borrild
+gh auth login
+gh auth setup-git
+uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
+gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2
 export ANTHROPIC_API_KEY=sk-ant-...   # the SDK and borrild read the environment
 ```
 

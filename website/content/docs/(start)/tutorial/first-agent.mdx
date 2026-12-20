@@ -15,7 +15,9 @@ Borril has two parts. The `borril` Python package is the SDK you import. It talk
 Install `borril` and `borrild` into `~/.local/bin`:
 
 ```sh
-curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh
+gh auth login
+gh auth setup-git
+gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2
 ```
 
 Check that `borrild` is on your `PATH` with `borrild --help`. If you keep it elsewhere, set `BORRILD_BIN` to its path.
@@ -28,7 +30,7 @@ Create a project and install the Python package. It uses only the standard libra
 ```sh
 mkdir fern-support && cd fern-support
 python3 -m venv .venv && . .venv/bin/activate
-pip install borril
+python -m pip install 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
 ```
 
 </Step>

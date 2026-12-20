@@ -133,7 +133,10 @@ fn preflight_theme(command: &Command) -> Result<(), ExitCode> {
         Command::Connect(_) => {
             borril_cli::connect::check_ui_config(env_var).map_err(|e| usage_error(&e))
         }
-        Command::Doctor(_) | Command::Agents(_) | Command::Completions { .. } => Ok(()),
+        Command::Doctor(_)
+        | Command::Upgrade(_)
+        | Command::Agents(_)
+        | Command::Completions { .. } => Ok(()),
     }
 }
 
@@ -3401,6 +3404,54 @@ fn restart_candidates(current: std::io::Result<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+fn cmd_upgrade(args: borril_cli::cli::UpgradeArgs) -> ExitCode {
+    let prefix = match args.prefix {
+        Some(path) => path,
+        None => match std::env::current_exe() {
+            Ok(path) if path.file_name().is_some_and(|name| name == "borril") => {
+                path.parent().unwrap().to_owned()
+            }
+            _ => return usage_error("cannot locate borril, pass --prefix DIR"),
+        },
+    };
+    let mut installer = std::process::Command::new("sh");
+    installer
+        .args([
+            "-c",
+            include_str!("../install.sh"),
+            "borril upgrade",
+            "--prefix",
+        ])
+        .arg(prefix)
+        .env_remove("BORRIL_VERSION")
+        .env_remove("BORRIL_CHANNEL");
+    if let Some(tag) = args.version {
+        installer.arg("--version").arg(tag);
+    }
+    if let Some(project) = args.project {
+        installer.arg("--project").arg(project);
+    } else if !args.no_sdk {
+        if args.python.is_some()
+            || ["BORRIL_PYTHON", "VIRTUAL_ENV"]
+                .iter()
+                .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+        {
+            installer
+                .arg("--python")
+                .arg(find_python(args.python.as_deref()));
+        } else {
+            eprintln!(
+                "No virtual environment selected. Updating binaries only. Use --python PATH or --project DIR to upgrade the SDK."
+            );
+        }
+    }
+    match installer.status() {
+        Ok(status) if status.success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(error) => usage_error(&format!("cannot start the installer: {error}")),
+    }
+}
+
 fn main() -> ExitCode {
     if let Some(code) = borrild::run_python_worker_if_requested() {
         return ExitCode::from(code);
@@ -3447,6 +3498,7 @@ fn main() -> ExitCode {
             Command::Agent(args) => cmd_agent(args).await,
             Command::Attach(args) => cmd_attach(args).await,
             Command::Doctor(args) => cmd_doctor(args).await,
+            Command::Upgrade(args) => cmd_upgrade(args),
             Command::Agents(command) => cmd_agents(command).await,
             Command::Completions { shell } => completions(shell),
             Command::Connect(_) => ExitCode::SUCCESS,

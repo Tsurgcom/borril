@@ -84,6 +84,28 @@ The default store is in memory. Use a SQLite file or PostgreSQL for durable sess
 
 Explore the [Python examples](sdk/python/examples/README.md), the [Rust runtime](crates/borril-runtime/README.md) or the [sandboxed coding agent](crates/borril-plugins/examples/coding_agent.rs).
 
+## Install from the private repository
+
+Use a GitHub account with read access. Sign in once with `gh auth login` and run `gh auth setup-git` so Git can use that login. Keep tokens out of dependency URLs and lockfiles.
+
+In a uv project, install the CLI, daemon and Python SDK together. This pins the Git dependency in `pyproject.toml` and updates `uv.lock`.
+
+```sh
+gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2 --project .
+uv run python -c 'from borril import Agent'
+```
+
+For a standalone virtual environment, use `--python .venv/bin/python` in place of `--project .`. The installer checks the release wheel against `SHA256SUMS` and installs it with uv or pip.
+
+If you already have `borrild`, choose one SDK command.
+
+```sh
+uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
+python -m pip install 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
+```
+
+For the next release, run `borril upgrade --project .` in a uv project or `borril upgrade` with your virtual environment active. Without a selected environment, the command updates only the binaries. [Installation and upgrade options](https://borril.com/docs/cli/upgrade).
+
 ## Install the CLI and daemon
 
 On Linux x86-64 and ARM64, the [installer](scripts/install.sh) checks the binaries against the release’s `SHA256SUMS` and installs `borril` and `borrild` in `~/.local/bin`. From a checkout, run these commands to get the latest successful build of `master`.
@@ -124,7 +146,7 @@ Run [`sh scripts/uninstall.sh`](scripts/uninstall.sh) from a checkout or use the
 
 </details>
 
-For a hosted daemon, see the [systemd unit](deploy/systemd/) and [Compose example](deploy/compose/). The container image is `ghcr.io/tsurgcom/borrild`. Stable builds use `X.Y` and `latest`, and builds from `master` use `edge` and `sha-<commit>`.
+For a hosted daemon, see the [systemd unit](deploy/systemd/) and [Compose example](deploy/compose/). The container image is `ghcr.io/tsurgcom/borrild`. Stable builds use `X.Y.Z` and `latest`, and builds from `master` use `edge` and `sha-<commit>`.
 
 ## Contributing
 

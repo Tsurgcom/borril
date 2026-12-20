@@ -1,0 +1,30 @@
+---
+title: borril upgrade
+description: Update the CLI, daemon and Python SDK from a private GitHub release.
+---
+
+`borril upgrade` downloads the latest stable release, checks its archive against `SHA256SUMS` and replaces `borril` and `borrild` beside the running executable. Restart any long-running daemon or agent to pick up the new code. The command leaves databases, configuration and credentials in place. For database migrations, see [Upgrades and backups](/docs/guides/upgrades-and-backups).
+
+On an older CLI without this command, run the [installer](/docs/installation#install-the-binaries) once. Private downloads require repository read access. Sign in with `gh auth login` or set `GH_TOKEN` in CI.
+
+## Pick the SDK destination
+
+For a uv project, run these commands at the project root. The upgrade pins the release's `sdk/python` Git source in `pyproject.toml`, updates `uv.lock` and syncs the project. Review and commit both files.
+
+```sh
+gh auth setup-git
+borril upgrade --project .
+uv run borril doctor
+```
+
+For an activated virtual environment, run `borril upgrade`. It installs the verified wheel with `uv pip` when available and falls back to the interpreter's pip. It selects `BORRIL_PYTHON` before the active environment. This path leaves project pins unchanged, so a later sync can restore an older version.
+
+| Option | Effect |
+| --- | --- |
+| `--python PATH` | Install the SDK into a specific virtual environment, such as `.venv/bin/python`. |
+| `--project DIR` | Pin and sync a uv project with Git access. |
+| `--no-sdk` | Only replace the binaries. This is the default when no environment is selected. |
+| `--version TAG` | Select a release, for example `--version v1.1.2`. SDK wheels start at this release. |
+| `--prefix DIR` | Install both binaries into a different writable directory. |
+
+Choose at most one of `--python`, `--project` and `--no-sdk`. Run `borril -v` and `borrild --version` to check the binaries on your PATH.

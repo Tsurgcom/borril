@@ -39,9 +39,9 @@ for path in Path("crates").glob("*/Cargo.toml"):
 for path in (Path("Cargo.lock"), Path("sdk/python/uv.lock")):
     update(path, rf'^(name = "borril[a-z-]*"\nversion = "){version}(?=")', new)
 
-for path in [*Path("website/content/docs").rglob("*.mdx"), *Path("skills/borril").rglob("*.md")]:
+for path in [Path("README.md"), *Path("website/content/docs").rglob("*.mdx"), *Path("skills/borril").rglob("*.md")]:
     update(path, rf'(borrild? |"(?:borril_)?version":\s*"){version}\b', new, required=False)
-    update(path, rf'(--version v|such as `v|Borril v|--help` \(v|ghcr\.io/tsurgcom/borrild:|tagged `){version}(?![.\w])',
+    update(path, rf'(--version v|such as `v|Borril v|--help` \(v|ghcr\.io/tsurgcom/borrild:|tagged `|borril\.git@v|gh release download v|--tag v){version}(?![.\w])',
            new, required=False)
 
 for path, text in changes.items():

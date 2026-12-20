@@ -1,6 +1,6 @@
 # Running Borril from the command line
 
-`borril` runs agents defined in files, inspects databases, and checks the setup. It never needs a host program, so it serves both for trying an agent while developing and for using Borril as a tool on its own. Flags below follow `--help` (v1.1.1); some descriptions are shortened. Docs: https://borril.com/docs/cli.
+`borril` runs agents defined in files, inspects databases, and checks the setup. It never needs a host program, so it serves both for trying an agent while developing and for using Borril as a tool on its own. Flags below follow `--help` (v1.1.2); some descriptions are shortened. Docs: https://borril.com/docs/cli.
 
 To serve agents to programs instead of a terminal, run the daemon on its own: `borrild --db PATH --socket PATH` (see [operations.md](operations.md)). Python apps connect with `Agent(socket=...)`, and any other language speaks the wire protocol on that socket: https://borril.com/docs/reference/protocol.
 
@@ -13,6 +13,7 @@ To serve agents to programs instead of a terminal, run the daemon on its own: `b
 | `borril agents list\|show\|history` | Read a database without changing it, even while a host serves it. |
 | `borril agents delete` | Delete an agent's stored conversation and memory for one user or all users. Irreversible. |
 | `borril doctor` | Check the Python SDK, provider credentials, database, profile and sandbox. |
+| `borril upgrade` | Upgrade the CLI, daemon and selected virtual environment. Use `--project .` to update a uv pin and lockfile, `--python .venv/bin/python` for a wheel or `--no-sdk` for binaries only. Check with `borril -v`. |
 | `borril connect PROVIDER` | Store a provider's API key for the CLI (read from stdin). `--list`, `--remove PROVIDER`, `--base-url URL` for local providers only, refused for providers that need a key (an absolute `http://` or `https://` URL), `--store keychain\|file`. Keys with spaces, line breaks or invisible characters are refused. |
 | `borril chat` | Talk to the built-in personal agent (no file). |
 | `borril agent` | The built-in coding agent for the current project. |

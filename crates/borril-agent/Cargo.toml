@@ -6,9 +6,9 @@ license-file.workspace = true
 description = "The borril agent: a coding agent's prompt, tools, permission defaults and settings, built on the Borril runtime"
 
 [dependencies]
-borril-runtime = { path = "../borril-runtime", version = "1.1.1" }
-borril-kernel = { path = "../borril-kernel", version = "1.1.1" }
-borril-plugins = { path = "../borril-plugins", version = "1.1.1", default-features = false }
+borril-runtime = { path = "../borril-runtime", version = "1.1.2" }
+borril-kernel = { path = "../borril-kernel", version = "1.1.2" }
+borril-plugins = { path = "../borril-plugins", version = "1.1.2", default-features = false }
 serde_json.workspace = true
 async-trait.workspace = true
 sha2.workspace = true

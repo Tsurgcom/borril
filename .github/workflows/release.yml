@@ -164,7 +164,7 @@ jobs:
 
   github-release:
     name: GitHub release
-    needs: [gate, binaries, image-manifest, website]
+    needs: [gate, binaries, image-manifest, website, python-build]
     runs-on: [self-hosted, linux, x64, sheath, borril]
     environment: release
     permissions:
@@ -179,6 +179,20 @@ jobs:
         uses: ./.github/actions/release-assets
         with:
           dir: ${{ runner.temp }}/assets
+
+      - name: Download the Python SDK
+        uses: actions/download-artifact@v8
+        with:
+          name: python-dist
+          path: ${{ runner.temp }}/assets
+
+      - name: Checksum the Python SDK
+        working-directory: ${{ runner.temp }}/assets
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          sha256sum "borril-$VERSION-py3-none-any.whl" "borril-$VERSION.tar.gz" >> SHA256SUMS
+          sha256sum --check SHA256SUMS
 
       - name: Publish the release
         env:
@@ -212,51 +226,51 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  pypi:
-    name: Publish to PyPI
-    needs: [gate, python-build, github-release]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
-    environment:
-      name: release
-      url: https://pypi.org/project/borril/${{ needs.gate.outputs.version }}/
-    permissions:
-      id-token: write
-    steps:
-      - name: Clear distributions from earlier runs
-        run: rm -rf dist
+  # pypi:
+  #   name: Publish to PyPI
+  #   needs: [gate, python-build, github-release]
+  #   runs-on: [self-hosted, linux, x64, sheath, borril]
+  #   environment:
+  #     name: release
+  #     url: https://pypi.org/project/borril/${{ needs.gate.outputs.version }}/
+  #   permissions:
+  #     id-token: write
+  #   steps:
+  #     - name: Clear distributions from earlier runs
+  #       run: rm -rf dist
 
-      - name: Download the distributions
-        uses: actions/download-artifact@v8
-        with:
-          name: python-dist
-          path: dist
+  #     - name: Download the distributions
+  #       uses: actions/download-artifact@v8
+  #       with:
+  #         name: python-dist
+  #         path: dist
 
-      - name: Publish with trusted publishing
-        uses: pypa/gh-action-pypi-publish@release/v1
+  #     - name: Publish with trusted publishing
+  #       uses: pypa/gh-action-pypi-publish@release/v1
 
-  crates:
-    name: Publish to crates.io
-    needs: [gate, github-release]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
-    environment: release
-    timeout-minutes: 60
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
+  # crates:
+  #   name: Publish to crates.io
+  #   needs: [gate, github-release]
+  #   runs-on: [self-hosted, linux, x64, sheath, borril]
+  #   environment: release
+  #   timeout-minutes: 60
+  #   steps:
+  #     - name: Checkout repository
+  #       uses: actions/checkout@v7
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+  #     - name: Setup Rust stable
+  #       uses: dtolnay/rust-toolchain@stable
 
-      - name: Publish crates in dependency order
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
-          VERSION: ${{ needs.gate.outputs.version }}
-        run: |
-          for crate in borril-kernel borril-plugin-guest borril-providers borril-runtime borril-eval borril-plugins borril-agent borrild borril-cli; do
-            if curl -fsS -A "borril-release (github actions)" \
-                "https://crates.io/api/v1/crates/$crate/$VERSION" >/dev/null 2>&1; then
-              echo "$crate $VERSION is already published"
-              continue
-            fi
-            cargo publish --locked -p "$crate"
-          done
+  #     - name: Publish crates in dependency order
+  #       env:
+  #         CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+  #         VERSION: ${{ needs.gate.outputs.version }}
+  #       run: |
+  #         for crate in borril-kernel borril-plugin-guest borril-providers borril-runtime borril-eval borril-plugins borril-agent borrild borril-cli; do
+  #           if curl -fsS -A "borril-release (github actions)" \
+  #               "https://crates.io/api/v1/crates/$crate/$VERSION" >/dev/null 2>&1; then
+  #             echo "$crate $VERSION is already published"
+  #             continue
+  #           fi
+  #           cargo publish --locked -p "$crate"
+  #         done

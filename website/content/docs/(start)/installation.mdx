@@ -17,24 +17,21 @@ Release binaries exist for Linux on amd64 and arm64. The Python SDK needs Python
 
 ## Install the binaries
 
-The install script downloads `borril` and `borrild` for your architecture, checks them against the release's `SHA256SUMS` file and puts them in `~/.local/bin`:
+Sign in with a GitHub account that can read `Tsurgcom/borril`. The installer checks both binaries against the release's `SHA256SUMS` and puts them in `~/.local/bin`.
 
 ```sh
-curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh
+gh auth login
+gh auth setup-git
+gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2
 ```
 
 The script needs `curl`, `tar`, `awk` and `sha256sum` (or `shasum`). If `~/.local/bin` isn't on your `PATH`, it prints the line to add.
 
-Pass options after `sh -s --`:
-
-```sh
-curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh -s -- --version v1.1.1
-curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh -s -- --prefix /usr/local/bin
-```
+Pass options after `sh -s --`. To install everything in one step, add `--project .` for a uv project or `--python .venv/bin/python` for a virtual environment.
 
 | Option | Environment variable | Meaning |
 | --- | --- | --- |
-| `--version TAG` | `BORRIL_VERSION` | Install exactly this release, such as `v1.1.1`. |
+| `--version TAG` | `BORRIL_VERSION` | Install exactly this release, such as `v1.1.2`. |
 | `--channel stable\|main` | `BORRIL_CHANNEL` | `stable` (the default) is the newest release. `main` is the newest development build. |
 | `--prefix DIR` | `BORRIL_PREFIX` | Where the binaries go. Defaults to `~/.local/bin`. |
 
@@ -46,18 +43,34 @@ borril --version
 
 ## Install the Python SDK
 
-<Tabs items={['pip', 'uv']}>
+If the binaries are already installed, choose one method below. Git uses the credentials from `gh auth setup-git`. Keep the `#subdirectory=sdk/python` fragment so the installer finds the Python package inside the repository. You need Python 3.10 or newer.
+
+<Tabs items={['pip', 'uv', 'Release wheel']}>
   <Tab value="pip">
     ```sh
-    pip install borril
+    python -m venv .venv
+    . .venv/bin/activate
+    python -m pip install 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
     ```
   </Tab>
   <Tab value="uv">
     ```sh
-    uv add borril
+    uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
+    uv run python -c 'from borril import Agent'
+    ```
+  </Tab>
+  <Tab value="Release wheel">
+    In a virtual environment, download the wheel without cloning the repository. For CI, give `gh` a `GH_TOKEN` with read access to this repository's contents.
+
+    ```sh
+    gh release download v1.1.2 -R Tsurgcom/borril -p '*.whl' -p SHA256SUMS -D sdk-dist
+    cd sdk-dist
+    sha256sum --check --ignore-missing SHA256SUMS && python -m pip install --no-index ./borril-*.whl
     ```
   </Tab>
 </Tabs>
+
+Commit `pyproject.toml` and `uv.lock` for a uv project. On another machine with Git access, run `uv sync --locked`. For pip, put the quoted requirement above in `requirements.txt` without the surrounding quotes. Use [borril upgrade](/docs/cli/upgrade) to move to a newer release.
 
 The SDK runs your agent through `borrild`. It looks for the binary in this order:
 
@@ -70,7 +83,8 @@ If none of these finds it, starting an agent raises `FileNotFoundError`.
 ## Add the Rust crates
 
 ```sh
-cargo add borril-runtime schemars
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime
+cargo add schemars
 cargo add serde --features derive
 cargo add tokio --features full
 ```
@@ -79,10 +93,10 @@ cargo add tokio --features full
 
 ## Run the daemon in a container
 
-The `borrild` image is published at `ghcr.io/tsurgcom/borrild`, tagged `1.1.1` and `latest`:
+The `borrild` image is published at `ghcr.io/tsurgcom/borrild`, tagged `1.1.2` and `latest`:
 
 ```sh
-docker pull ghcr.io/tsurgcom/borrild:1.1.1
+docker pull ghcr.io/tsurgcom/borrild:1.1.2
 ```
 
 The image runs `borrild` in the production profile and serves a Unix socket at `/run/borril/borril.sock`. It keeps no database until you configure one. [Deploy borrild](/docs/guides/deployment) shows a complete setup.
@@ -113,7 +127,7 @@ borril doctor
 ```
 
 ```text
-borril 1.1.1 (protocol 0.17)
+borril 1.1.2 (protocol 0.17)
   python     python3 (Python 3.12.3, borril SDK protocol 0.17)
   profile    development (from default)
   config     -
@@ -137,13 +151,13 @@ It ends with a `problems` list, each line marked `warn` or `fail` with what to c
 The installer records the files it wrote. `uninstall.sh` removes exactly those files and keeps your data:
 
 ```sh
-curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/uninstall.sh | sh
+gh release download -R Tsurgcom/borril -p uninstall.sh -O - | sh
 ```
 
 To delete Borril's data directories too (`$BORRIL_HOME`, `~/.local/share/borril` and `~/.config/borril`), add `--purge`. The script lists what it will delete and asks first, unless you also pass `--yes`:
 
 ```sh
-curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/uninstall.sh | sh -s -- --purge
+gh release download -R Tsurgcom/borril -p uninstall.sh -O - | sh -s -- --purge
 ```
 
 <Callout type="warn">

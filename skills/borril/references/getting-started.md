@@ -3,12 +3,14 @@
 ## Install
 
 ```sh
-curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh   # borril + borrild into ~/.local/bin (Linux amd64, arm64)
-uv add borril                 # Python SDK (or pip install borril); it does not include borrild
-cargo add borril-runtime      # Rust; tests also want: cargo add --dev borril-providers
+gh auth login
+gh auth setup-git
+gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2
+uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime      # Rust; tests also want: cargo add --dev borril-providers
 ```
 
-Before writing code, check which version the project pins (`pyproject.toml`, `uv.lock`, `Cargo.toml`). This skill describes 1.0. Use the same version for every Borril crate, and keep the SDK and `borrild` on the same release.
+Before writing code, check which version the project pins (`pyproject.toml`, `uv.lock`, `Cargo.toml`). Use the same version for every Borril crate, and keep the SDK and `borrild` on the same release.
 
 ## Pick the path
 

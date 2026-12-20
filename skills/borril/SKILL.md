@@ -1,6 +1,6 @@
 ---
 name: borril
-description: Build applications on Borril v1.1.1, the durable agent harness, and run Borril agents from the command line. Use this skill whenever the codebase imports the `borril` Python package, depends on the `borril-runtime` (or other `borril-*`) Rust crates, runs `borrild` or the `borril` CLI, has `*.borril.db` files, or when the user asks to add a persistent, per-user, approval-gated or scheduled AI agent with Borril, even if they only say "add an agent to this app" in a project that already uses Borril. Covers getting started, the Python SDK and Rust runtime APIs, tools, sessions, streaming, approvals, testing without a model, running agents with the `borril` CLI, deploying borrild, and fetching the full docs.
+description: Build applications on Borril v1.1.2, the durable agent harness, and run Borril agents from the command line. Use this skill whenever the codebase imports the `borril` Python package, depends on the `borril-runtime` (or other `borril-*`) Rust crates, runs `borrild` or the `borril` CLI, has `*.borril.db` files, or when the user asks to add a persistent, per-user, approval-gated or scheduled AI agent with Borril, even if they only say "add an agent to this app" in a project that already uses Borril. Covers getting started, the Python SDK and Rust runtime APIs, tools, sessions, streaming, approvals, testing without a model, running agents with the `borril` CLI, deploying borrild, and fetching the full docs.
 ---
 
 # Borril

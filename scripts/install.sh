@@ -14,6 +14,7 @@ DEFAULT_REPO=Tsurgcom/borril
 usage() {
 	cat <<'EOF'
 Usage: install.sh [--channel stable|main] [--version TAG] [--repo OWNER/NAME] [--prefix DIR]
+                  [--python PATH | --project DIR]
 
 Installs borril and borrild for Linux on amd64 or arm64.
 
@@ -23,6 +24,8 @@ Installs borril and borrild for Linux on amd64 or arm64.
                          (env BORRIL_VERSION; overrides --channel)
   --repo OWNER/NAME      the GitHub repository (env BORRIL_REPO, default Tsurgcom/borril)
   --prefix DIR           where the binaries go (env BORRIL_PREFIX, default ~/.local/bin)
+  --python PATH          install the verified SDK wheel into this virtual environment's Python
+  --project DIR          pin the SDK to this release in a uv project and sync it
   -h, --help             show this help
 
 Public releases download anonymously. For a private repository the token comes from
@@ -225,7 +228,42 @@ resolve_release() {
 	[ -n "$tag" ] || die "the release response from $api has no tag_name"
 }
 
+install_sdk() {
+	[ -n "$python" ] || [ -n "$project" ] || return 0
+	printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' ||
+		die "SDK installation needs a stable release with a Python wheel (v1.1.2 or newer)"
+	if [ -n "$project" ]; then
+		need uv
+		[ -f "$project/pyproject.toml" ] || die "no pyproject.toml in $project"
+		uv add --project "$project" "borril @ git+https://github.com/$repo.git@$tag#subdirectory=sdk/python" ||
+			die "could not update the uv project. Check Git access with gh auth setup-git"
+		return
+	fi
+	wheel="borril-${tag#v}-py3-none-any.whl"
+	download_asset "$wheel" "$tmp/$wheel"
+	verify_asset "$wheel"
+	"$python" -I -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' ||
+		die "choose a virtual environment with --python /path/to/venv/bin/python"
+	if command -v uv >/dev/null 2>&1; then
+		uv pip install --python "$python" --no-index --no-deps "$tmp/$wheel"
+	else
+		"$python" -I -m pip install --disable-pip-version-check --no-index --no-deps "$tmp/$wheel"
+	fi
+	"$python" -I -c 'import sys, importlib.metadata, borril; sys.exit(importlib.metadata.version("borril") != sys.argv[1])' "${tag#v}" ||
+		die "could not verify the SDK in $python"
+	say "  installed Python SDK $tag for $python"
+}
+
+verify_asset() {
+	expected=$(awk -v f="$1" '{ n = $2; sub(/^[*.]\//, "", n); sub(/^\*/, "", n) } n == f { print $1; exit }' "$tmp/SHA256SUMS")
+	[ -n "$expected" ] || die "SHA256SUMS has no entry for $1"
+	actual=$(sha256_of "$tmp/$1")
+	[ "$expected" = "$actual" ] || die "checksum mismatch for $1: expected $expected, got $actual; nothing was installed"
+}
+
 main() {
+	python=
+	project=
 	channel=${BORRIL_CHANNEL:-stable}
 	version=${BORRIL_VERSION:-}
 	repo=${BORRIL_REPO:-$DEFAULT_REPO}
@@ -241,11 +279,14 @@ main() {
 		--repo=*) repo=${1#*=}; shift ;;
 		--prefix) [ $# -ge 2 ] || die "--prefix needs a value"; prefix=$2; shift 2 ;;
 		--prefix=*) prefix=${1#*=}; shift ;;
+		--python) [ $# -ge 2 ] && [ -n "$2" ] || die "--python needs a path"; python=$2; shift 2 ;;
+		--project) [ $# -ge 2 ] && [ -n "$2" ] || die "--project needs a directory"; project=$2; shift 2 ;;
 		-h | --help) usage; exit 0 ;;
 		*) usage >&2; die "unknown argument: $1" ;;
 		esac
 	done
 
+	[ -z "$python" ] || [ -z "$project" ] || die "choose either --python or --project"
 	case $channel in
 	stable | main) ;;
 	*) die "--channel must be stable or main, not '$channel'" ;;
@@ -284,15 +325,13 @@ main() {
 	trap 'exit 1' INT TERM
 
 	resolve_release
+	printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+(\.([0-9]+|[0-9a-f]{7}))?$' || die "invalid release tag"
 	archive=borril-$tag-linux-$arch.tar.gz
 	say "Installing Borril $tag for linux-$arch from $repo"
 	download_asset SHA256SUMS "$tmp/SHA256SUMS"
 	download_asset "$archive" "$tmp/$archive"
 
-	expected=$(awk -v f="$archive" '{ n = $2; sub(/^[*.]\//, "", n); sub(/^\*/, "", n) } n == f { print $1; exit }' "$tmp/SHA256SUMS")
-	[ -n "$expected" ] || die "SHA256SUMS has no entry for $archive"
-	actual=$(sha256_of "$tmp/$archive")
-	[ "$expected" = "$actual" ] || die "checksum mismatch for $archive: expected $expected, got $actual; nothing was installed"
+	verify_asset "$archive"
 
 	mkdir "$tmp/x"
 	tar -xzf "$tmp/$archive" -C "$tmp/x"
@@ -301,6 +340,9 @@ main() {
 
 	mkdir -p "$prefix"
 	prefix=$(cd "$prefix" && pwd -P)
+	[ -x "$bindir/borril" ] && [ -x "$bindir/borrild" ] || die "archive is missing borril or borrild"
+	[ -w "$prefix" ] || die "cannot write to $prefix"
+	install_sdk
 	datadir=${XDG_DATA_HOME:-$HOME/.local/share}/borril
 	record=$datadir/install-manifest
 	mkdir -p "$datadir"

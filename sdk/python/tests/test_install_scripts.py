@@ -78,6 +78,7 @@ class FakeGitHub:
         version: str = "0.2.0",
         extra: dict[str, bytes] | None = None,
         corrupt: bool = False,
+        wheel: bytes | None = None,
     ) -> None:
         assets = {}
         for arch in ("amd64", "arm64"):
@@ -87,6 +88,8 @@ class FakeGitHub:
             }
             files.update(extra or {})
             assets[f"borril-{tag}-linux-{arch}.tar.gz"] = archive(tag, arch, files)
+        if wheel is not None:
+            assets[f"borril-{version}-py3-none-any.whl"] = wheel
         sums = "".join(
             f"{hashlib.sha256(b'x' if corrupt else data).hexdigest()}  {name}\n"
             for name, data in assets.items()
@@ -379,6 +382,43 @@ class InstallScriptTests(unittest.TestCase):
         result = self.install("--version", "v0.2.aaaa")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--version must look like", result.stderr)
+
+    def test_private_uv_project_pins_the_same_release_as_the_binaries(self) -> None:
+        self.github.require_token = True
+        self.github.add_release("v1.2.0", False, "1.2.0")
+        project = self.tmp / "my app"
+        project.mkdir()
+        (project / "pyproject.toml").touch()
+        uv = self.bin / "uv"
+        uv.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/uv-args"\n')
+        uv.chmod(0o755)
+        result = self.install("--project", str(project), GH_TOKEN=TOKEN)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed_version(), "borril 1.2.0 v1.2.0")
+        self.assertEqual(
+            (self.home / "uv-args").read_text().splitlines(),
+            [
+                "add",
+                "--project",
+                str(project),
+                f"borril @ git+https://github.com/{REPO}.git@v1.2.0#subdirectory=sdk/python",
+            ],
+        )
+        self.assert_token_not_leaked(result)
+
+    def test_corrupt_sdk_preserves_installed_binaries(self) -> None:
+        self.assertEqual(self.install().returncode, 0)
+        self.github.add_release("v1.2.0", False, "1.2.0", wheel=b"wheel")
+        asset = next(
+            a for a in self.github.releases[0]["assets"] if a["name"].endswith(".whl")
+        )
+        self.github.blobs[asset["id"]] = b"corrupt"
+        result = self.install("--python", "/unused/python")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "checksum mismatch for borril-1.2.0-py3-none-any.whl", result.stderr
+        )
+        self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2")
 
     def test_custom_prefix_and_arm64(self) -> None:
         self.fake_uname("Linux", "aarch64")

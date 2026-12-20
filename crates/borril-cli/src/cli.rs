@@ -51,6 +51,8 @@ In every mode, .env files show with secret values masked as *** and other secret
 #[command(
     name = "borril",
     version,
+    disable_version_flag = true,
+    arg(clap::Arg::new("version").long("version").short('V').visible_short_alias('v').action(clap::ArgAction::Version).help("Print version")),
     about = "Run, chat with and inspect Borril agents",
     long_about = LONG_ABOUT,
     after_help = EXIT_STATUS,
@@ -127,6 +129,8 @@ pub enum Command {
             Exits with 1 when a check fails."
     )]
     Doctor(DoctorArgs),
+    /// Upgrade borril, borrild and the selected Python environment from a GitHub release
+    Upgrade(UpgradeArgs),
     /// Store a model provider's API key
     #[command(
         long_about = "Store a model provider's API key, or a local provider's base URL, in \
@@ -465,6 +469,26 @@ pub struct HistoryArgs {
     pub last: usize,
 }
 
+/// Flags of `borril upgrade`.
+#[derive(Debug, Args)]
+pub struct UpgradeArgs {
+    /// Pin a release tag instead of the latest stable release
+    #[arg(long, value_name = "TAG")]
+    pub version: Option<String>,
+    /// Destination for both binaries (default: directory of this executable)
+    #[arg(long, value_name = "DIR")]
+    pub prefix: Option<PathBuf>,
+    /// Install the matching SDK wheel into this virtual environment (default: BORRIL_PYTHON or VIRTUAL_ENV)
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["project", "no_sdk"])]
+    pub python: Option<PathBuf>,
+    /// Update the Git dependency and lockfile of a uv project
+    #[arg(long, value_name = "DIR", conflicts_with = "no_sdk")]
+    pub project: Option<PathBuf>,
+    /// Only replace the binaries
+    #[arg(long)]
+    pub no_sdk: bool,
+}
+
 /// Flags of `borril doctor`.
 #[derive(Debug, Args)]
 pub struct DoctorArgs {
@@ -551,6 +575,18 @@ mod tests {
     #[test]
     fn the_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn version_aliases_and_upgrade_targets() {
+        for flag in ["-v", "-V", "--version"] {
+            assert_eq!(kind(&[flag]), ErrorKind::DisplayVersion);
+        }
+        parse(&["upgrade", "--version", "v1.2.0", "--project", "."]).unwrap();
+        assert_eq!(
+            kind(&["upgrade", "--no-sdk", "--python", "py"]),
+            ErrorKind::ArgumentConflict
+        );
     }
 
     #[test]

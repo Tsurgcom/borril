@@ -10,10 +10,10 @@ Borril 1.0 is the first stable release. This page explains what that promise cov
 Release tags include all three version numbers, even when the patch number is zero. For example, `1.2.0` uses `v1.2.0`. Earlier releases keep their original tags, including `v1.1`. The binaries, Python package and Rust crates share the same version. `borril --version` prints it, and the first line of `borril doctor` adds the protocol version.
 
 ```text
-borril 1.1.1 (protocol 0.17)
+borril 1.1.2 (protocol 0.17)
 ```
 
-To install a specific release, pass its tag to the installer with `--version v1.1.1`. See [Installation](/docs/installation).
+To install a specific release, pass its tag to the installer with `--version v1.1.2`. See [Installation](/docs/installation).
 
 ## What is stable
 
@@ -26,10 +26,10 @@ Within the 1.x series these stay compatible:
 
 ### Cargo and semantic versions
 
-Borril follows semantic versioning: a change that breaks the public API raises the major number. A Cargo requirement of `borril-runtime = "1.0"` accepts every `1.y.z` release and never `2.0.0`. Pin the Python package the same way to get the same guarantee:
+Borril follows semantic versioning: a change that breaks the public API raises the major number. A Cargo requirement of `borril-runtime = "1.0"` accepts every `1.y.z` release and never `2.0.0`. For a private installation, pin the Python SDK to a release tag and commit the resulting lockfile.
 
 ```sh
-pip install "borril>=1.0,<2"
+uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
 ```
 
 ## The wire protocol

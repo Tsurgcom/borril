@@ -9,6 +9,8 @@ Each Borril build reads and writes one database schema version. When a release c
 borrild upgrade --db /var/lib/borril/borril.db --check
 ```
 
+Use [borril upgrade](/docs/cli/upgrade) to replace the binaries and update the Python SDK. It leaves your database and running processes alone. Use `borrild upgrade` for the database steps below.
+
 ## How upgrades behave
 
 - **Development upgrades on open.** A development `borrild`, `borril repl` or Python agent that opens an older SQLite file first copies it to `<db>.v<old>.bak`, checks the copy, then upgrades the file.
@@ -160,7 +162,7 @@ The Python SDK and `borrild` talk over a versioned protocol. Borril 1.0 speaks p
 unsupported protocol_version '1.0'; daemon supports '0.15'..='0.17'
 ```
 
-Upgrade the daemon first, then the SDK in your applications. `borril doctor` prints both versions: `borril 1.1.1 (protocol 0.17)` for the binary and `borril SDK protocol 0.17` for the Python package it finds. [Versioning](/docs/reference/versioning) explains what 1.x keeps stable.
+Upgrade the daemon first, then the SDK in your applications. `borril doctor` prints both versions: `borril 1.1.2 (protocol 0.17)` for the binary and `borril SDK protocol 0.17` for the Python package it finds. [Versioning](/docs/reference/versioning) explains what 1.x keeps stable.
 
 ## Next steps
 
