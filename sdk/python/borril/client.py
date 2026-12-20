@@ -487,8 +487,10 @@ class BorrilClient:
                 when the client started its own daemon or when tools,
                 templates, hooks or other definitions were added to it, else
                 `"observer"`.
-            takeover: Replace another active host connection instead of
-                failing the handshake.
+            takeover: Join as a host alongside an active host connection
+                instead of failing the handshake. This connection becomes the
+                default host for callbacks; the earlier host keeps its role and
+                its registrations until it disconnects.
             ordered_requests: Handle daemon requests one at a time, in order.
             opt_out_notifications: Notification names sent to the daemon in
                 the handshake as ones this client does not want.
@@ -708,8 +710,10 @@ class BorrilClient:
             role: `"host"`, `"client"` or `"observer"`; `None` picks `"host"`
                 when tools, templates, hooks or other definitions were added
                 to the client, else `"observer"`.
-            takeover: Replace another active host connection instead of
-                failing the handshake.
+            takeover: Join as a host alongside an active host connection
+                instead of failing the handshake. This connection becomes the
+                default host for callbacks; the earlier host keeps its role and
+                its registrations until it disconnects.
             label: The name the daemon shows other terminals for this
                 connection, such as the `by` of an answer it sends.
             auto_reconnect: Reconnect after a lost socket. A host, or a client

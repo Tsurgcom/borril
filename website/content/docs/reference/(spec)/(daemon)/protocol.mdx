@@ -90,7 +90,7 @@ The first request on a connection must be `host.hello`. Before it, only `daemon.
 | `role` | string | `"host"` | `host`, `client` or `observer`. See [Roles](#roles). |
 | `observer` | boolean | — | Older form of `role`: `true` means `observer`. `role` wins. |
 | `label` | string | — | A name other clients see for your answers and messages, such as `"left terminal"`. Control characters are removed and it is cut to 64 characters. |
-| `takeover` | boolean | `false` | Replace a live host connection instead of failing with `-32005`. |
+| `takeover` | boolean | `false` | Join alongside a live host connection instead of failing with `-32005`. See [Roles](#roles). |
 | `scope` | object | — | From `0.16`, for a `client` or `observer`: the sessions this connection may reach, `{"keys": ["…"]}` with at least one non-empty key, or a non-empty `{"key_prefix": "…"}`. See [Scope](#scope). Below `0.16`, on a host, or empty, it fails with `-32602`. |
 | `capabilities.ordered_requests` | boolean | `false` | Handle your requests one at a time, in the order sent. |
 | `capabilities.opt_out_notifications` | list of strings | `[]` | Notification methods you never want. |
@@ -140,7 +140,7 @@ A version mismatch fails `host.hello` with `-32002`. See [Versioning](#versionin
 
 A connection's role decides which methods it may call. An unknown `role` fails `host.hello` with `-32602`. A method refused by role fails with `-32013` and `data` `{"method", "role"}` (`-32002` below `0.16`).
 
-- **host**: registers agents, tools, hooks and providers, and runs tool calls. One host connection is live at a time. A second `host.hello` with role `host` fails with `-32005` ("another host connection is already active") unless it passes `takeover: true`.
+- **host**: registers agents, tools, hooks and providers, and runs tool calls. A `host.hello` with role `host` while another host connection is live fails with `-32005` ("another host connection is already active") unless it passes `takeover: true`. With `takeover`, the new connection joins as a host and becomes the default host for callbacks that have no recorded owner. The earlier host keeps its role, and the tools and hooks it registered still run on it, until it disconnects.
 - **client**: talks to agents the host registered. It sends, steers and cancels, answers approvals, undoes and redoes, switches the model and permission mode and runs commands. It can't change tools, templates, plugins, hooks or configuration.
 - **observer**: reads state, history and events, and changes nothing.
 

@@ -40,7 +40,7 @@ Most applications use `Agent`, which starts or shares a client and registers its
 | `socket` | `Optional[str]` | `None` | Path of the daemon's Unix socket. `None` uses `BORRIL_SOCKET`, then `$XDG_RUNTIME_DIR/borril.sock`, then `/run/user/<uid>/borril.sock` when the client connects. |
 | `host_id` | `str` | `'borril-py'` | Name the client gives the daemon. |
 | `role` | `Optional[str]` | `None` | `"host"`, `"client"` or `"observer"`. `None` picks `"host"` when the client started its own daemon or when tools, templates, hooks or other definitions were added to it, else `"observer"`. |
-| `takeover` | `bool` | `False` | Replace another active host connection instead of failing the handshake. |
+| `takeover` | `bool` | `False` | Join as a host alongside an active host connection instead of failing the handshake. This connection becomes the default host for callbacks. The earlier host keeps its role and its registrations until it disconnects. |
 | `ordered_requests` | `bool` | `False` | Handle daemon requests one at a time, in order. |
 | `opt_out_notifications` | `Optional[list[str]]` | `None` | Notification names sent to the daemon in the handshake as ones this client does not want. |
 | `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
@@ -387,7 +387,7 @@ The client is not connected until `await connect()` or `async with`. With `socke
 | `socket_path` | `Optional[str \| Path]` | `None` | The daemon's Unix socket path, or `None` for the default socket. |
 | `host_id` | `str` | `'borril-py'` | Name the client gives the daemon. |
 | `role` | `Optional[str]` | `None` | `"host"`, `"client"` or `"observer"`; `None` picks `"host"` when tools, templates, hooks or other definitions were added to the client, else `"observer"`. |
-| `takeover` | `bool` | `False` | Replace another active host connection instead of failing the handshake. |
+| `takeover` | `bool` | `False` | Join as a host alongside an active host connection instead of failing the handshake. This connection becomes the default host for callbacks. The earlier host keeps its role and its registrations until it disconnects. |
 | `label` | `Optional[str]` | `None` | The name the daemon shows other terminals for this connection, such as the `by` of an answer it sends. |
 | `auto_reconnect` | `bool` | `True` | Reconnect after a lost socket. A host, or a client with subscribers or callbacks, reconnects at once; any other client reconnects on its next request. A host registers its definitions again on the new connection. When the connection cannot be restored, requests raise `BorrilConnectionLost`. |
 | `max_reconnect_attempts` | `Optional[int]` | `None` | Most connection attempts per reconnect, or `None` to keep trying until `reconnect_timeout`. |
