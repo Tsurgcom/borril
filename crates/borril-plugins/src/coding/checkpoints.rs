@@ -150,6 +150,7 @@ struct Entry {
     dst_mode: String,
     dst_sha: String,
     path: String,
+    utf8: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -571,6 +572,7 @@ impl Store {
                 dst_mode: fields[1].to_owned(),
                 dst_sha: fields[3].to_owned(),
                 status: fields[4].chars().next().unwrap_or('M'),
+                utf8: std::str::from_utf8(path).is_ok(),
                 path: String::from_utf8_lossy(path).into_owned(),
             });
         }
@@ -942,6 +944,7 @@ impl Store {
         let mut changes = Vec::new();
         let mut planned = Vec::new();
         let mut conflicts = Vec::new();
+        let mut unnamed = BTreeSet::new();
         for entry in self.diff(&current, &target_tree).map_err(failed)? {
             if skip.contains(&entry.path)
                 || self.is_private(&entry.path)
@@ -950,6 +953,10 @@ impl Store {
                 || !agent.contains(&entry.path)
                 || !safe_relative(&entry.path)
             {
+                continue;
+            }
+            if !entry.utf8 {
+                unnamed.insert(entry.path);
                 continue;
             }
             if user.contains(&entry.path) && !force.contains(entry.path.as_str()) {
@@ -986,6 +993,12 @@ impl Store {
                     reason: SkipReason::TooLarge,
                 });
             }
+        }
+        for path in unnamed {
+            skipped.push(SkippedPath {
+                path,
+                reason: SkipReason::UnsupportedName,
+            });
         }
         let mut plan = RestorePlan {
             target: target.clone(),

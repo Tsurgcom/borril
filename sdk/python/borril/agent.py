@@ -1141,8 +1141,9 @@ class Session:
             The plan: `target`, `changes` (each with `path` and `kind`, one of
             `modify`, `create` or `delete`), `conflicts` (paths changed outside
             the agent), `skipped` (paths left as they are, each with `path` and
-            `reason`: `nested_repository` or `too_large`) and `applied`
-            (whether files were changed).
+            `reason`: `nested_repository`, `too_large` or `unsupported_name`
+            for a name that is not valid UTF-8) and `applied` (whether files
+            were changed).
 
         Raises:
             BorrilRpcError: A turn is running (`data["checkpoint"]` is

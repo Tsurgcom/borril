@@ -85,6 +85,8 @@ pub enum SkipReason {
     NestedRepository,
     /// A file over the size limit, which is left out of snapshots.
     TooLarge,
+    /// A file name that is not valid UTF-8, which a restore can't name exactly.
+    UnsupportedName,
 }
 
 /// A path a restore does not put back, and why.

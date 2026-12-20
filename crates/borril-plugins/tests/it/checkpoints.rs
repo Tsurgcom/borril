@@ -384,6 +384,46 @@ async fn a_restore_swaps_files_and_directories_of_the_same_name_in_one_call() {
     agent.rt.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_name_that_is_not_utf8_is_reported_and_never_renamed() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = TempDir::new();
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    std::fs::write(dir.proj().join(name), "old\n").unwrap();
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![vec![(
+            "b",
+            "bash",
+            json!({ "command": "printf 'new\\n' > \"$(printf 'caf\\351.txt')\"" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    assert_eq!(
+        std::fs::read_to_string(dir.proj().join(name)).unwrap(),
+        "new\n"
+    );
+    agent.session.undo(1).await.unwrap();
+    let plan = agent.restore(&[]).await;
+    assert!(plan.changes.is_empty(), "{plan:?}");
+    assert!(!plan.applied);
+    let unsupported: Vec<&str> = plan
+        .skipped
+        .iter()
+        .filter(|s| s.reason == SkipReason::UnsupportedName)
+        .map(|s| s.path.as_str())
+        .collect();
+    assert_eq!(unsupported, ["caf\u{FFFD}.txt"]);
+    let entries: Vec<_> = std::fs::read_dir(dir.proj())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, [name.to_os_string()]);
+    agent.rt.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_restore_blocked_by_a_directory_it_cannot_remove_changes_nothing() {
     let dir = TempDir::new();
