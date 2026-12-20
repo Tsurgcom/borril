@@ -29,7 +29,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio_util::sync::CancellationToken;
 
 const EXIT_COMPLETED: u8 = 0;
 const EXIT_FAILED: u8 = 1;
@@ -1350,27 +1349,31 @@ async fn interactive(
         trust: banner.trust,
         project_root: banner.project_root,
     };
+    let signalled = stop_signals();
+    let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;
+    let title = guard.title_state();
+    let result = tokio::select! {
+        result = ui::run(link, stdout, size, opts, title) => result,
+        code = signalled => Ok(i32::from(code)),
+    };
+    drop(guard);
+    result.map_err(|e| format!("terminal error: {e}"))
+}
+
+fn stop_signals() -> impl std::future::Future<Output = u8> + Send + 'static {
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt()).ok();
     let mut quit = signal(SignalKind::quit()).ok();
     let mut terminate = signal(SignalKind::terminate()).ok();
     let mut hangup = signal(SignalKind::hangup()).ok();
-    let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;
-    let title = guard.title_state();
-    let signalled = async {
+    async move {
         tokio::select! {
-            _ = wait_signal(&mut interrupt) => 130,
+            _ = wait_signal(&mut interrupt) => EXIT_INTERRUPTED,
             _ = wait_signal(&mut quit) => 131,
             _ = wait_signal(&mut terminate) => 143,
             _ = wait_signal(&mut hangup) => 129,
         }
-    };
-    let result = tokio::select! {
-        result = ui::run(link, stdout, size, opts, title) => result,
-        code = signalled => Ok(code),
-    };
-    drop(guard);
-    result.map_err(|e| format!("terminal error: {e}"))
+    }
 }
 
 async fn wait_signal(signal: &mut Option<tokio::signal::unix::Signal>) {
@@ -1671,19 +1674,12 @@ async fn turn(
     let mut reasoning_open = false;
     let mut cost = 0.0;
     let mut outcome = None;
-    let interrupted = CancellationToken::new();
-    let watcher = {
-        let interrupted = interrupted.clone();
-        tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                interrupted.cancel();
-            }
-        })
-    };
+    let mut watcher = tokio::spawn(stop_signals());
     loop {
         let event = tokio::select! {
             event = stream.next() => event,
-            () = interrupted.cancelled() => {
+            code = &mut watcher => {
+                let code = code.unwrap_or(EXIT_INTERRUPTED);
                 session.cancel().await;
                 finish_interrupted_output(
                     &mut out,
@@ -1692,9 +1688,8 @@ async fn turn(
                     message_open,
                     reasoning_open,
                 );
-                watcher.abort();
                 report["status"] = json!("interrupted");
-                return Ok((EXIT_INTERRUPTED, report));
+                return Ok((code, report));
             }
         };
         let Some(event) = event else { break };

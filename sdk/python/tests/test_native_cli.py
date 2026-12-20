@@ -1967,6 +1967,64 @@ class TestConnect(unittest.IsolatedAsyncioTestCase):
         self.assertIn("parent=0", sent)
         self.assertNotIn("sk-ant-env", sent)
 
+    async def test_terminate_and_hangup_stop_a_one_turn_run_and_its_command(
+        self,
+    ) -> None:
+        seed_key(self.home, "anthropic", "sk-mock")
+        for sig, code in ((signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+            with self.subTest(signal=sig.name):
+                pidfile = Path(self.dir.name) / f"{sig.name}.pid"
+                self.mock._responses = [
+                    tool_use(
+                        "b1",
+                        "bash",
+                        {"command": f"echo $$ > {pidfile}; sleep 30; echo end"},
+                    ),
+                    text_reply("Done."),
+                ]
+                proc = subprocess.Popen(
+                    [
+                        str(CLI_BIN),
+                        "agent",
+                        "--temp",
+                        "-m",
+                        "go",
+                        "--json",
+                        "--mode",
+                        "allow-all",
+                        "--no-sandbox",
+                    ],
+                    env=self.env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    cwd=str(self.project),
+                )
+                deadline = time.monotonic() + 30
+                while not (pidfile.exists() and pidfile.read_text().endswith("\n")):
+                    if proc.poll() is not None or time.monotonic() > deadline:
+                        proc.kill()
+                        out, err = proc.communicate()
+                        self.fail(f"bash never started: {out}{err}")
+                    await asyncio.sleep(0.05)
+                pid = int(pidfile.read_text())
+                proc.send_signal(sig)
+                out, err = await asyncio.to_thread(proc.communicate, timeout=30)
+                self.assertEqual(proc.returncode, code, out + err)
+                report = json.loads(out.strip().splitlines()[-1])
+                self.assertEqual(report["status"], "interrupted")
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    if time.monotonic() > deadline:
+                        os.kill(pid, signal.SIGKILL)
+                        self.fail("the bash command outlived borril")
+                    await asyncio.sleep(0.05)
+
     async def test_first_run_and_slash_connect_ask_for_a_masked_key(self) -> None:
         self.mock._responses = [text_reply("Hi."), text_reply("Again.")]
         term = Pty([str(CLI_BIN), "chat"], self.env(), str(self.project))

@@ -312,6 +312,7 @@ A turn that waits for approval ends on a `result` line whose `status` is `suspen
 | `2` | Usage or configuration error, or the database is held by another process. |
 | `3` | The turn is suspended and waits for a person. |
 | `130` | Interrupted. Borril cancels the turn before it exits. |
+| `129`, `131`, `143` | Stopped by `SIGHUP`, `SIGQUIT` or `SIGTERM`. Borril cancels the turn before it exits. |
 
 ## borril repl
 

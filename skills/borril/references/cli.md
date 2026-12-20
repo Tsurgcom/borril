@@ -59,7 +59,7 @@ borril run [OPTIONS] <FILE>
       --no-tools                 Hide tool calls
 ```
 
-Exit status (run, and chat/agent with a message): `0` completed, `1` failed, `2` usage or configuration error, `3` waits for a person (resume with `--approve`, `--reject`, or `--answer`), `130` interrupted.
+Exit status (run, and chat/agent with a message): `0` completed, `1` failed, `2` usage or configuration error, `3` waits for a person (resume with `--approve`, `--reject`, or `--answer`), `130` interrupted (`129`, `131`, `143` for `SIGHUP`, `SIGQUIT`, `SIGTERM`; the turn is cancelled either way).
 
 `--json` prints one object with `status` (`completed`, `suspended`, ...), `text`, `output`, `cost_usd`, `usage`, `instance_id`, `turn_id`, and for a suspension `interaction_id`, `kind`, `prompt`, `payload` and `dialog`. `--jsonl` prints `{"type":"start",...}`, then `{"type":"event","event":{...}}` per event (the same events the daemon sends to SDKs), then `{"type":"result",...}` with the `--json` fields; a failure before the turn prints `{"type":"error","message":...}`.
 

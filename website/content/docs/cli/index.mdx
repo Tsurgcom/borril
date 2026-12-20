@@ -98,6 +98,7 @@ The process that holds a database is its owner, the host. It runs the agent's to
 | `2` | Usage or configuration error, such as an unknown flag, a missing file, missing credentials, or another user's agent without `--write`. |
 | `3` | The turn is suspended and waits for a person. Resume it with `--approve` or `--reject`, or answer its question with `--answer` or `--answer-text`. |
 | `130` | Interrupted with Ctrl+C. Borril cancels the turn first. |
+| `129`, `131`, `143` | Stopped by `SIGHUP`, `SIGQUIT` or `SIGTERM`, as sent by `timeout`, `docker stop` or a closed SSH session. Borril cancels the turn as it does for Ctrl+C. |
 
 `borril doctor` exits with `1` when a check fails and `0` otherwise.
 
