@@ -2728,3 +2728,58 @@ async fn compat_refusal_streams_its_text_and_stops_as_content_filter() {
         })
     ));
 }
+
+#[test]
+fn openrouter_replays_reasoning_details_of_every_reasoning_block_in_order() {
+    let block = |text: &str, sig: &str| {
+        ProjectedBlock::Thinking(ReasoningBlock {
+            provider_kind: "compat_reasoning".into(),
+            id: None,
+            text: Some(text.into()),
+            signature: Some(
+                json!([{ "type": "reasoning.text", "text": text, "signature": sig }]).to_string(),
+            ),
+            encrypted_content: None,
+        })
+    };
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![ProjectedMessage {
+        seq: 1,
+        role: ProjectedRole::Assistant,
+        blocks: vec![
+            block("first thought", "SIG1"),
+            ProjectedBlock::Text {
+                text: "Let me check.".into(),
+            },
+            block("second thought", "SIG2"),
+            ProjectedBlock::ToolUse {
+                call_id: "call_1".into(),
+                tool_name: "lookup".into(),
+                args: json!({}),
+            },
+        ],
+        repair_id: None,
+    }];
+    let body = build_openai_compat_request_body(
+        &OpenAiCompatConfig::openrouter("sk-or-test"),
+        &SessionConfig {
+            model: "anthropic/claude-sonnet-5".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+    );
+    let assistant = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    let sigs: Vec<&str> = assistant["reasoning_details"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["signature"].as_str().unwrap())
+        .collect();
+    assert_eq!(sigs, ["SIG1", "SIG2"]);
+}

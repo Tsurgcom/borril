@@ -778,7 +778,7 @@ fn convert_openai_messages(
         ProjectedRole::Assistant => {
             let mut text_buf = String::new();
             let mut reasoning_texts: Vec<String> = Vec::new();
-            let mut reasoning_details: Option<Value> = None;
+            let mut reasoning_details: Option<Vec<Value>> = None;
             let mut tool_calls: Vec<Value> = Vec::new();
             let mut trailing_fragments: Vec<Value> = Vec::new();
             let mut tool_extra_content: HashMap<&str, Value> = HashMap::new();
@@ -805,10 +805,12 @@ fn convert_openai_messages(
                             }
                             if replay_reasoning_details
                                 && let Some(sig) = &rb.signature
-                                && let Ok(val) = serde_json::from_str::<Value>(sig)
-                                && val.is_array()
+                                && let Ok(Value::Array(details)) =
+                                    serde_json::from_str::<Value>(sig)
                             {
-                                reasoning_details = Some(val);
+                                reasoning_details
+                                    .get_or_insert_with(Vec::new)
+                                    .extend(details);
                             }
                         }
                     }
@@ -865,7 +867,7 @@ fn convert_openai_messages(
                     obj.insert("tool_calls".into(), Value::Array(tool_calls));
                 }
                 if let Some(details) = reasoning_details {
-                    obj.insert("reasoning_details".into(), details);
+                    obj.insert("reasoning_details".into(), Value::Array(details));
                 } else if let Some(field) = reasoning_field {
                     if !reasoning_texts.is_empty() {
                         obj.insert(field.into(), json!(reasoning_texts.join("\n")));
