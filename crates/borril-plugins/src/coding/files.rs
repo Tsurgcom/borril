@@ -612,24 +612,41 @@ pub(crate) fn write(
         )));
     }
     let shown = project.show(&resolved.real);
-    let before = match std::fs::metadata(&resolved.real) {
-        Ok(_) => Some(read_text(project, &resolved.real)?),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(io_error(project, &resolved.real, e)),
-    };
     let is_secret = secret(&resolved.real);
     let mask = masker(&resolved.real, is_secret);
-    if let Some(old) = before.as_deref() {
-        check_masked_write(&shown, old, content, mask, known)?;
+    let before = match std::fs::metadata(&resolved.real) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(ToolError::model(format!("{shown} is not a regular file")));
+        }
+        Ok(meta) if meta.len() > MAX_EDIT_BYTES => None,
+        Ok(_) => {
+            let bytes =
+                std::fs::read(&resolved.real).map_err(|e| io_error(project, &resolved.real, e))?;
+            (!looks_binary(&bytes)).then(|| String::from_utf8_lossy(&bytes).into_owned())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
+        Err(e) => return Err(io_error(project, &resolved.real, e)),
+    };
+    match before.as_deref() {
+        Some(old) => check_masked_write(&shown, old, content, mask, known)?,
+        None if (is_secret || !known.is_empty()) && content.contains(borril_kernel::MASK) => {
+            return Err(ToolError::model(format!(
+                "Not written to {shown}: {MASKED_WRITE}"
+            )));
+        }
+        None => {}
     }
     let created = write_atomically(project, &resolved.real, content)?;
     let rev = file_rev(project, &resolved.real, is_secret, known, content);
-    let result = json!({
+    let mut result = json!({
         "path": shown,
         "rev": rev,
         "bytes_written": content.len(),
         "created": created,
     });
+    if before.is_none() {
+        result["note"] = json!("The replaced content was binary or too large to show a diff.");
+    }
     let old_masked = before
         .as_deref()
         .map_or_else(String::new, |old| masked(mask, known, old));
@@ -1227,43 +1244,37 @@ mod tests {
     }
 
     #[test]
-    fn writing_an_existing_file_that_cannot_be_read_as_text_is_refused() {
+    fn writing_replaces_files_that_are_not_utf8_binary_or_oversized() {
         let (root, project) = temp_project("unreadable");
         let secret = |_: &Path| false;
-        let invalid = root.join("invalid.txt");
-        let invalid_bytes = b"value = \xff\xfe\n";
-        std::fs::write(&invalid, invalid_bytes).unwrap();
-        let err = write(&project, "invalid.txt", "replacement\n", &secret, &[]).unwrap_err();
-        assert!(
-            matches!(err, ToolError::Model(ref msg) if msg.contains("UTF-8")),
-            "{err:?}"
-        );
-        assert_eq!(std::fs::read(&invalid).unwrap(), invalid_bytes);
-        let binary = root.join("binary.dat");
-        let binary_bytes = b"header\0payload";
-        std::fs::write(&binary, binary_bytes).unwrap();
-        let err = write(&project, "binary.dat", "replacement\n", &secret, &[]).unwrap_err();
-        assert!(
-            matches!(err, ToolError::Model(ref msg) if msg.contains("binary")),
-            "{err:?}"
-        );
-        assert_eq!(std::fs::read(&binary).unwrap(), binary_bytes);
+        std::fs::write(root.join("latin1.txt"), b"caf\xe9\n").unwrap();
+        std::fs::write(root.join("binary.dat"), b"header\0payload").unwrap();
+        let file = std::fs::File::create(root.join("big.txt")).unwrap();
+        file.set_len(MAX_EDIT_BYTES + 1).unwrap();
+        for name in ["latin1.txt", "binary.dat", "big.txt"] {
+            write(&project, name, "café\n", &secret, &[]).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(root.join(name)).unwrap(),
+                "café\n",
+                "{name}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
-    fn writing_an_oversized_existing_file_is_refused() {
-        let (root, project) = temp_project("oversized");
-        let path = root.join("big.txt");
-        let file = std::fs::File::create(&path).unwrap();
-        file.set_len(MAX_EDIT_BYTES + 1).unwrap();
-        let secret = |_: &Path| false;
-        let err = write(&project, "big.txt", "replacement\n", &secret, &[]).unwrap_err();
+    fn writing_stars_over_an_unreadable_secret_file_is_refused() {
+        let (root, project) = temp_project("opaque-secret");
+        let secret = |_: &Path| true;
+        let path = root.join("key.bin");
+        let bytes = b"KEY=\0abc";
+        std::fs::write(&path, bytes).unwrap();
+        let err = write(&project, "key.bin", "KEY=***\n", &secret, &[]).unwrap_err();
         assert!(
-            matches!(err, ToolError::Model(ref msg) if msg.contains("larger than")),
+            matches!(err, ToolError::Model(ref msg) if msg.contains("Not written")),
             "{err:?}"
         );
-        assert_eq!(std::fs::metadata(&path).unwrap().len(), MAX_EDIT_BYTES + 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&root);
     }
 
