@@ -4507,14 +4507,30 @@ impl BorrilRuntime {
             .await?)
     }
 
-    /// Prunes stored rows as `policy` says. The daily spend cap keeps its own record of spend,
-    /// so pruning traces does not lower it.
+    /// Prunes stored rows as `policy` says, keeping traces from the last 24 hours, from which a
+    /// turn redelivered after a crash recounts what it spent.
     ///
     /// # Errors
     ///
     /// Returns [`RuntimeError::Store`] when the store cannot be written.
     pub async fn gc(&self, policy: &RetentionPolicy) -> Result<GcStats, RuntimeError> {
-        Ok(self.inner.store.gc(policy).await?)
+        let floor = now_epoch_ms().saturating_sub(crate::spend::DAILY_WINDOW_MS);
+        let traces_unsafe =
+            policy.prune_traces && policy.created_before_ms.is_none_or(|cutoff| cutoff > floor);
+        if !traces_unsafe {
+            return Ok(self.inner.store.gc(policy).await?);
+        }
+        let mut rest = policy.clone();
+        rest.prune_traces = false;
+        let mut stats = self.inner.store.gc(&rest).await?;
+        let traces = RetentionPolicy {
+            created_before_ms: Some(floor),
+            instance_id: policy.instance_id.clone(),
+            prune_traces: true,
+            ..RetentionPolicy::default()
+        };
+        stats.traces_deleted = self.inner.store.gc(&traces).await?.traces_deleted;
+        Ok(stats)
     }
 
     pub async fn shutdown_with_timeout(&self, drain_timeout: Duration) -> bool {
