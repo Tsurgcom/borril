@@ -9,8 +9,11 @@ use crate::highlight::{CodeState, Highlighter};
 use crate::sanitize::clean;
 use crate::screen::{Line, Span};
 use crate::theme::{Hue, Style};
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    BrokenLink, CowStr, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
@@ -33,7 +36,28 @@ pub struct Markdown {
     held_blank: bool,
     blank_pending: bool,
     started: bool,
+    defs: HashMap<String, String>,
+    held: Vec<Held>,
     preview_cache: RefCell<Option<Vec<Line>>>,
+}
+
+enum Held {
+    Lines(Vec<Line>),
+    Block { text: String, blank: bool },
+}
+
+struct Rendered {
+    lines: Vec<Line>,
+    defs: Vec<(String, String)>,
+    unresolved: bool,
+}
+
+fn label_key(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 fn fence_open(line: &str) -> Option<(char, usize, usize, String)> {
@@ -101,6 +125,8 @@ impl Markdown {
             held_blank: false,
             blank_pending: false,
             started: false,
+            defs: HashMap::new(),
+            held: Vec::new(),
             preview_cache: RefCell::new(None),
         }
     }
@@ -138,9 +164,11 @@ impl Markdown {
             let rendered = crate::diff::render(&diff.join("\n"), usize::MAX);
             self.emit(&mut out, rendered);
         }
+        self.release(&mut out, true);
         self.held_blank = false;
         self.blank_pending = false;
         self.started = false;
+        self.defs.clear();
         out
     }
 
@@ -167,6 +195,24 @@ impl Markdown {
     }
 
     fn preview_lines(&self) -> Vec<Line> {
+        let mut shown = Vec::new();
+        for held in &self.held {
+            match held {
+                Held::Lines(lines) => shown.extend(lines.iter().cloned()),
+                Held::Block { text, blank } => {
+                    if *blank {
+                        shown.push(Line::blank());
+                    }
+                    shown.extend(render_with(text, &self.defs).lines);
+                }
+            }
+        }
+        shown.extend(self.pending_lines());
+        shown
+    }
+
+    fn pending_lines(&self) -> Vec<Line> {
+        let render = |text: &str| render_with(text, &self.defs).lines;
         let partial = clean(&self.partial);
         if let Some(fence) = &self.fence {
             if let Some(diff) = &fence.diff {
@@ -188,9 +234,9 @@ impl Markdown {
         }
         let mut lines: Vec<&str> = self.block.iter().map(String::as_str).collect();
         if self.held_blank && !partial.trim().is_empty() && !continues_item(&partial) {
-            let mut shown = render_block(&lines.join("\n"));
+            let mut shown = render(&lines.join("\n"));
             shown.push(Line::blank());
-            shown.extend(render_block(&partial));
+            shown.extend(render(&partial));
             return shown;
         }
         if !partial.trim().is_empty() && (!self.held_blank || continues_item(&partial)) {
@@ -202,19 +248,74 @@ impl Markdown {
         if lines.is_empty() {
             return Vec::new();
         }
-        render_block(&lines.join("\n"))
+        render(&lines.join("\n"))
+    }
+
+    fn take_blank(&mut self) -> bool {
+        let blank = self.blank_pending && self.started;
+        self.blank_pending = false;
+        self.started = true;
+        blank
     }
 
     fn emit(&mut self, out: &mut Vec<Line>, lines: Vec<Line>) {
         if lines.is_empty() {
             return;
         }
-        if self.blank_pending && self.started {
-            out.push(Line::blank());
+        let mut chunk = Vec::with_capacity(lines.len() + 1);
+        if self.take_blank() {
+            chunk.push(Line::blank());
         }
-        self.blank_pending = false;
-        self.started = true;
-        out.extend(lines);
+        chunk.extend(lines);
+        if self.held.is_empty() {
+            out.extend(chunk);
+        } else {
+            self.held.push(Held::Lines(chunk));
+        }
+    }
+
+    fn emit_block(&mut self, out: &mut Vec<Line>, text: String) {
+        let rendered = render_with(&text, &self.defs);
+        let learned = !rendered.defs.is_empty();
+        for (label, dest) in rendered.defs {
+            self.defs.entry(label).or_insert(dest);
+        }
+        if rendered.unresolved {
+            let blank = self.take_blank();
+            self.held.push(Held::Block { text, blank });
+        } else {
+            let mut lines = rendered.lines;
+            if lines.is_empty() {
+                lines = text
+                    .lines()
+                    .map(|l| Line::styled(vec![Span::new(l.trim(), Style::hue(Hue::Muted).dim())]))
+                    .collect();
+            }
+            self.emit(out, lines);
+        }
+        if learned {
+            self.release(out, false);
+        }
+    }
+
+    fn release(&mut self, out: &mut Vec<Line>, force: bool) {
+        while let Some(first) = self.held.first() {
+            if let Held::Block { text, .. } = first
+                && !force
+                && render_with(text, &self.defs).unresolved
+            {
+                return;
+            }
+            match self.held.remove(0) {
+                Held::Lines(lines) => out.extend(lines),
+                Held::Block { text, blank } => {
+                    if blank {
+                        out.push(Line::blank());
+                    }
+                    out.extend(render_with(&text, &self.defs).lines);
+                }
+            }
+        }
     }
 
     fn flush_block(&mut self, out: &mut Vec<Line>) {
@@ -222,14 +323,7 @@ impl Markdown {
             return;
         }
         let text = std::mem::take(&mut self.block).join("\n");
-        let mut lines = render_block(&text);
-        if lines.is_empty() {
-            lines = text
-                .lines()
-                .map(|l| Line::styled(vec![Span::new(l.trim(), Style::hue(Hue::Muted).dim())]))
-                .collect();
-        }
-        self.emit(out, lines);
+        self.emit_block(out, text);
     }
 
     fn code_line(&self, code: &mut Option<CodeState>, indent: usize, line: &str) -> Line {
@@ -296,7 +390,7 @@ impl Markdown {
         if is_heading(line) {
             self.release_blank(out);
             self.flush_block(out);
-            let lines = render_block(line);
+            let lines = render_with(line, &self.defs).lines;
             self.emit(out, lines);
             return;
         }
@@ -557,12 +651,31 @@ impl Writer {
     }
 }
 
-/// Renders one block of Markdown, such as a paragraph, a list or a table.
-pub fn render_block(text: &str) -> Vec<Line> {
+fn render_with(text: &str, known: &HashMap<String, String>) -> Rendered {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut unresolved = false;
+    let parser = Parser::new_with_broken_link_callback(
+        text,
+        options,
+        Some(
+            |link: BrokenLink<'_>| match known.get(&label_key(&link.reference)) {
+                Some(dest) => Some((CowStr::from(dest.clone()), CowStr::from(""))),
+                None => {
+                    unresolved |=
+                        matches!(link.link_type, LinkType::Reference | LinkType::Collapsed);
+                    None
+                }
+            },
+        ),
+    );
+    let defs: Vec<(String, String)> = parser
+        .reference_definitions()
+        .iter()
+        .map(|(label, def)| (label_key(label), def.dest.to_string()))
+        .collect();
     let mut w = Writer::default();
-    for event in Parser::new_ext(text, options) {
+    for event in parser {
         match event {
             Event::Start(tag) => w.start(tag),
             Event::End(tag) => w.end(tag),
@@ -588,7 +701,11 @@ pub fn render_block(text: &str) -> Vec<Line> {
         }
     }
     w.newline(false);
-    w.lines
+    Rendered {
+        lines: w.lines,
+        defs,
+        unresolved,
+    }
 }
 
 #[cfg(test)]
@@ -695,7 +812,7 @@ mod tests {
                 "2. Second item",
                 "   Continued paragraph of item two.",
                 "",
-                "See the [guide][1].",
+                "See the guide (https://r.example).",
                 "",
                 "[1]: https://r.example",
             ]
@@ -710,6 +827,61 @@ mod tests {
         for cut in (1..LOOSE.len()).filter(|i| LOOSE.is_char_boundary(*i)) {
             assert_eq!(streamed(LOOSE, &[cut], &hl), whole, "split at {cut}");
         }
+    }
+
+    const REFS: &str = concat!(
+        "[Docs]: https://d.example\n",
+        "\n",
+        "Read [docs][] and [Docs] first.\n",
+        "\n",
+        "Then the [API][api ref], *later*.\n",
+        "\n",
+        "## Notes\n",
+        "\n",
+        "[api   REF]: https://a.example\n",
+        "\n",
+        "Plain [x] stays and [y][nowhere] too.\n",
+    );
+
+    #[test]
+    fn reference_links_resolve_across_the_message_even_when_defined_later() {
+        let lines = Markdown::render(REFS, None);
+        assert_eq!(
+            texts(&lines),
+            [
+                "[Docs]: https://d.example",
+                "",
+                "Read docs (https://d.example) and Docs (https://d.example) first.",
+                "",
+                "Then the API (https://a.example), later.",
+                "",
+                "Notes",
+                "",
+                "[api   REF]: https://a.example",
+                "",
+                "Plain [x] stays and [y][nowhere] too.",
+            ]
+        );
+        let hl = Some(Arc::new(Highlighter::new()));
+        let whole = Markdown::render(REFS, hl.clone());
+        for cut in (1..REFS.len()).filter(|i| REFS.is_char_boundary(*i)) {
+            assert_eq!(streamed(REFS, &[cut], &hl), whole, "split at {cut}");
+        }
+        let mut md = Markdown::new(None);
+        let mut out = md.push("Use [it][r].\n\nMore text.\n\n");
+        assert!(out.is_empty(), "{:?}", texts(&out));
+        assert_eq!(texts(&md.preview()), ["Use [it][r].", "", "More text."]);
+        out.extend(md.push("[r]: https://r.example\n\n"));
+        assert_eq!(
+            texts(&out),
+            [
+                "Use it (https://r.example).",
+                "",
+                "More text.",
+                "",
+                "[r]: https://r.example"
+            ]
+        );
     }
 
     #[test]
