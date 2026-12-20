@@ -56,6 +56,16 @@
 
 **Code.** [crates/borril-cli/src/agents.rs](../../crates/borril-cli/src/agents.rs)
 
+## Backends share decoding, not transactions or DDL
+
+**Decision.** The SQLite and Postgres stores share everything that does not depend on the dialect: one `StoredRow` trait over both row types, one decoder per stored record, the column lists those decoders read, the export assembly rules and the usage-metrics fold, all in `shared.rs`. Each backend keeps its own SQL text, its own transaction and locking code, and its own schema DDL and migrations.
+
+**Why.** Decoders and column lists were copied line for line and drifted, such as negative integers clamping on one path and not another; sharing them makes a column change one edit. The rest is not a copy. SQLite serialises writes behind an IMMEDIATE transaction on one connection, while Postgres takes row and advisory locks across a pool (see above), and the fenced write paths are built around those differences; a sync/async executor abstraction over both would hide the locking that makes them correct. Placeholders (`?N` and `$N`), upserts, casts, full-text search and `SKIP LOCKED` differ in most remaining statements. SQLite stores `CREATE` text verbatim and rewrites it on `ADD COLUMN`, and it replays its schema from version 1 while Postgres starts from a version 14 baseline, so DDL generated from one description would change existing schemas.
+
+**Consequences.** A behavioural fix in a fenced write path, the mailbox or schedules is still made in both backends, and the conformance suite, run against both, is what catches divergence. Row decoding needs one edit for both backends.
+
+**Code.** [crates/borril-runtime/src/store/shared.rs](../../crates/borril-runtime/src/store/shared.rs), [crates/borril-runtime/src/store/sqlite.rs](../../crates/borril-runtime/src/store/sqlite.rs), [crates/borril-runtime/src/store/postgres.rs](../../crates/borril-runtime/src/store/postgres.rs)
+
 ## Event seqs per instance id never go backwards, even across erasure
 
 **Decision.** Each instance row records `first_event_seq`, the first event seq of this incarnation of its id. A new instance in a store that has issued durable-event cursors starts both `next_event_seq` and `first_event_seq` two above the highest cursor ever issued, and takes the cursor in between itself, so its first seq minus one is a seq no earlier incarnation of its id can have used. A store that has never issued a cursor starts instances at 1. The highest cursor comes from the store's own counter, SQLite's `sqlite_sequence` row for `durable_events` and Postgres's `durable_events_cursor_seq`, which erasure does not reset. Inspection reports `first_event_seq` and `oldest_event_seq`, the oldest seq still stored, or the next seq when none is.
