@@ -3287,8 +3287,14 @@ fn import_keys(present: &[(String, String, String)]) {
             "{var} is set, but borril no longer reads provider keys from the environment. \
              Import it into Borril's credential store? [y/N] "
         );
-        let yes = borril_cli::connect::read_line(&question)
-            .is_ok_and(|a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes"));
+        let answer = borril_cli::connect::read_line(&question);
+        if answer
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
+        {
+            std::process::exit(i32::from(EXIT_INTERRUPTED));
+        }
+        let yes = answer.is_ok_and(|a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes"));
         let Some(info) = catalog.provider(provider) else {
             continue;
         };
