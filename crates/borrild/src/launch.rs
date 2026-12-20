@@ -67,6 +67,9 @@ pub struct DaemonOptions {
     pub no_attach: bool,
     /// Requests one connection may have running at once, from `--max-inflight-requests`.
     pub max_inflight_requests: Option<usize>,
+    /// Whether `--python-max-memory-mib` was given, so it wins over the config file's
+    /// `daemon.python_max_memory_mib`.
+    pub python_max_memory_flag: bool,
 }
 
 /// The profile, config file and limits [`DaemonOptions::prepare`] resolved.
@@ -102,6 +105,7 @@ struct DaemonSection {
     coding_sandbox: Option<bool>,
     coding_secret_paths: Option<Vec<String>>,
     max_inflight_requests: Option<usize>,
+    python_max_memory_mib: Option<u64>,
 }
 
 fn parse_inflight(val: &str) -> Result<usize, String> {
@@ -135,12 +139,13 @@ impl Default for DaemonOptions {
             attach_dir: None,
             no_attach: false,
             max_inflight_requests: None,
+            python_max_memory_flag: false,
         }
     }
 }
 
 /// The usage line `borrild --help` prints.
-pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--coding-root DIR [--coding-sandbox] [--no-coding-instructions] [--coding-checkpoints DIR | --no-coding-checkpoints] [--coding-checkpoint-turns N] [--coding-checkpoint-max-mib N] [--coding-checkpoint-file-mib N] [--coding-secret-path PATTERN]...] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--db-schema NAME] [--attach-dir DIR | --no-attach] [--max-inflight-requests N] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited] [--wrap-up-warning-at FRACTION] [--wrap-up-allowance-usd USD] [--wrap-up-steps N] [--wrap-up-notice-amounts true|false] [--switch-confirm-context-tokens N|unlimited]\n       borrild --version\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--db-schema NAME] [--config FILE] [--profile development|production] [--check]";
+pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--coding-root DIR [--coding-sandbox] [--no-coding-instructions] [--coding-checkpoints DIR | --no-coding-checkpoints] [--coding-checkpoint-turns N] [--coding-checkpoint-max-mib N] [--coding-checkpoint-file-mib N] [--coding-secret-path PATTERN]...] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--python-max-memory-mib N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--db-schema NAME] [--attach-dir DIR | --no-attach] [--max-inflight-requests N] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited] [--wrap-up-warning-at FRACTION] [--wrap-up-allowance-usd USD] [--wrap-up-steps N] [--wrap-up-notice-amounts true|false] [--switch-confirm-context-tokens N|unlimited]\n       borrild --version\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--db-schema NAME] [--config FILE] [--profile development|production] [--check]";
 
 impl DaemonOptions {
     /// Parses `borrild`'s flags, without the program name.
@@ -269,7 +274,11 @@ impl DaemonOptions {
                     || flag == "--no-sandbox" =>
                 {
                     match opts.builtin_plugins.apply_flag(flag, || args.next()) {
-                        Ok(true) => {}
+                        Ok(true) => {
+                            if flag == "--python-max-memory-mib" {
+                                opts.python_max_memory_flag = true;
+                            }
+                        }
                         Ok(false) => {
                             return Err(format!("unknown argument: {flag}"));
                         }
@@ -426,6 +435,19 @@ impl DaemonOptions {
                 }
                 if self.max_inflight_requests.is_none() {
                     self.max_inflight_requests = section.max_inflight_requests;
+                }
+                if !self.python_max_memory_flag
+                    && let Some(mib) = section.python_max_memory_mib
+                {
+                    let mut python = self.builtin_plugins.python_limits.clone();
+                    python.max_memory_bytes = mib.saturating_mul(1 << 20);
+                    python.validate().map_err(|e| {
+                        format!(
+                            "config file {}: [daemon] python_max_memory_mib: {e}",
+                            file.path.display()
+                        )
+                    })?;
+                    self.builtin_plugins.python_limits = python;
                 }
                 if self.builtin_plugins.coding_root.is_none()
                     && let Some(root) = section.coding_root.map(|p| base.join(p))

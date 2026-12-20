@@ -634,7 +634,9 @@ pub async fn launch_read_only(
 }
 
 /// Launches the daemon with credentials the caller already loaded, sealed and masked the
-/// same way as [`launch_with_store`], so the keychain is asked only once.
+/// same way as [`launch_with_store`], so the keychain is asked only once. Unless `opts` names
+/// a Python worker, `python` calls run in worker processes of the running binary, which must
+/// be `borril`.
 ///
 /// # Errors
 ///
@@ -644,6 +646,9 @@ pub async fn launch_with_loaded(
     loaded: &Loaded,
 ) -> Result<borrild::launch::Launched, Box<dyn std::error::Error>> {
     opts.config.credentials = ProviderCredentials::Given(loaded.given.clone());
+    if opts.builtin_plugins.python_worker.is_none() {
+        opts.builtin_plugins.python_worker = borrild::python_worker_for_this_binary();
+    }
     if let Some(file) = crate::credentials::file_path(|n| std::env::var(n).ok()) {
         opts.builtin_plugins.coding_sealed_paths.push(file);
     }

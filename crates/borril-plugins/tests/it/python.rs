@@ -315,6 +315,26 @@ async fn truncates_large_results() {
 }
 
 #[tokio::test]
+async fn without_a_worker_calls_run_in_process_with_no_memory_limit() {
+    assert!(PythonPlugin::new().get_worker().is_none());
+    let requests = run_turns(
+        PythonLimits {
+            max_memory_bytes: 16 << 20,
+            ..PythonLimits::default()
+        },
+        vec![vec![(
+            "big",
+            "python",
+            json!({"code": "len('a' * (32 * 10**6))"}),
+        )]],
+    )
+    .await;
+    let (big, is_error) = result(&requests, "big");
+    assert!(!is_error, "{big}");
+    assert_eq!(big["result"], "32000000");
+}
+
+#[tokio::test]
 async fn invalid_limits_fail_registration() {
     let provider = Arc::new(ScriptedProvider::new("mock", vec![]));
     let result = BorrilRuntime::builder()
