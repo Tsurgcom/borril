@@ -2,19 +2,22 @@ use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 
-use borril_kernel::{CoreProfile, FrameEntry, HiddenRanges, InstanceId};
-use tokio_postgres::{GenericClient, Transaction};
+use borril_kernel::InstanceId;
+use tokio_postgres::{GenericClient, Row, Transaction};
 
 use super::conn::map_pg_err;
 use super::{
     SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, TRACE_COLUMNS, artifact_from_row, frame_from_row,
-    lock_instances, schedule_from_row, subagent_from_row, trace_from_row, u64_of, vault_from_row,
+    lock_instances, schedule_from_row, subagent_from_row, trace_from_row, vault_from_row,
 };
 pub(super) use crate::store::shared::parse_instance_ids as parse_ids;
-use crate::store::shared::vault_namespace;
+use crate::store::shared::{
+    ARTIFACT_COLUMNS, EXPORT_EVENT_COLUMNS, EXPORT_MESSAGE_COLUMNS, EXPORT_STATE_COLUMNS,
+    FRAME_COLUMNS, VAULT_COLUMNS, export_event_from_row, export_message_from_row,
+    export_state_from_row, hidden_history_seqs, non_empty_export, vault_namespace,
+};
 use crate::store::{
-    DurableEventRecord, ExportedInstanceState, ExportedMessage, ExportedSubagent, InstanceDeletion,
-    InstanceExport, StoreError, SubagentRecord,
+    ExportedSubagent, InstanceDeletion, InstanceExport, StoreError, SubagentRecord,
 };
 
 const INSTANCE_IDS_WITH_KEY: &str = "SELECT id FROM (
@@ -335,56 +338,35 @@ pub(super) async fn delete_instance(
     Ok(deletion)
 }
 
-async fn instance_state<C: GenericClient>(
+async fn load<C: GenericClient, T>(
     client: &C,
-    instance_id: &str,
-) -> Result<Option<ExportedInstanceState>, StoreError> {
-    let Some(row) = client
-        .query_opt(
-            "SELECT lifecycle, core_profile_json, compaction_summary, host_truth_baseline,
-                    suspended_state_json, timezone, last_active_at_ms, last_message_at_ms,
-                    updated_at_ms
-             FROM instances WHERE instance_id = $1",
-            &[&instance_id],
-        )
+    sql: &str,
+    key: &str,
+    decode: impl Fn(&Row) -> Result<T, StoreError>,
+) -> Result<Vec<T>, StoreError> {
+    client
+        .query(sql, &[&key])
         .await
         .map_err(map_pg_err)?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(ExportedInstanceState {
-        lifecycle: row.get(0),
-        core_profile: serde_json::from_str::<CoreProfile>(row.get(1))?,
-        compaction_summary: row.get(2),
-        host_truth: serde_json::from_str(row.get(3))?,
-        suspended: row
-            .get::<_, Option<&str>>(4)
-            .map(serde_json::from_str)
-            .transpose()?,
-        timezone: row.get(5),
-        last_active_at_ms: u64_of(row.get(6)),
-        last_message_at_ms: row.get::<_, Option<i64>>(7).map(u64_of),
-        updated_at_ms: u64_of(row.get(8)),
-    }))
+        .iter()
+        .map(decode)
+        .collect()
 }
 
 pub(super) async fn child_records<C: GenericClient>(
     client: &C,
     parent_id: &str,
 ) -> Result<Vec<SubagentRecord>, StoreError> {
-    client
-        .query(
-            &format!(
-                "SELECT {SUBAGENT_COLUMNS} FROM subagents
-                 WHERE parent_id = $1 ORDER BY created_at_ms ASC, subagent_id ASC"
-            ),
-            &[&parent_id],
-        )
-        .await
-        .map_err(map_pg_err)?
-        .iter()
-        .map(subagent_from_row)
-        .collect()
+    load(
+        client,
+        &format!(
+            "SELECT {SUBAGENT_COLUMNS} FROM subagents
+             WHERE parent_id = $1 ORDER BY created_at_ms ASC, subagent_id ASC"
+        ),
+        parent_id,
+        subagent_from_row,
+    )
+    .await
 }
 
 fn export_one<'a, C: GenericClient + Sync>(
@@ -395,131 +377,99 @@ fn export_one<'a, C: GenericClient + Sync>(
 ) -> Pin<Box<dyn Future<Output = Result<InstanceExport, StoreError>> + Send + 'a>> {
     Box::pin(async move {
         let instance_id = instance.canonical();
+        let id = instance_id.as_str();
         let mut subagents = Vec::new();
-        for record in child_records(client, &instance_id).await? {
+        for record in child_records(client, id).await? {
             let child = record.instance_id();
             if seen.insert(child.canonical()) {
                 let export = export_one(client, &child, now_ms, seen).await?;
                 subagents.push(ExportedSubagent { record, export });
             }
         }
-        let id = instance_id.as_str();
-        let history = client
-            .query(
-                "SELECT seq, turn_id, kind_json, metadata_json FROM frame_entries
-                 WHERE instance_id = $1 ORDER BY seq ASC",
+        let history = load(
+            client,
+            &format!(
+                "SELECT {FRAME_COLUMNS} FROM frame_entries WHERE instance_id = $1 ORDER BY seq ASC"
+            ),
+            id,
+            frame_from_row,
+        )
+        .await?;
+        let state = client
+            .query_opt(
+                &format!("SELECT {EXPORT_STATE_COLUMNS} FROM instances WHERE instance_id = $1"),
                 &[&id],
             )
             .await
             .map_err(map_pg_err)?
-            .iter()
-            .map(frame_from_row)
-            .collect::<Result<Vec<FrameEntry>, _>>()?;
-        let ranges = HiddenRanges::from_markers(&history);
-        let hidden_history_seqs = history
-            .iter()
-            .filter(|e| ranges.hides(e))
-            .map(|e| e.seq)
-            .collect();
-        let messages = client
-            .query(
-                "SELECT status, attempts, envelope_json, created_at_ms FROM mailbox
-                 WHERE instance_id = $1 ORDER BY id ASC",
-                &[&id],
-            )
-            .await
-            .map_err(map_pg_err)?
-            .iter()
-            .map(|row| {
-                Ok(ExportedMessage {
-                    status: row.get(0),
-                    attempts: u64_of(row.get(1)) as u32,
-                    envelope: serde_json::from_str(row.get(2))?,
-                    created_at_ms: u64_of(row.get(3)),
-                })
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?;
-        let events = client
-            .query(
-                "SELECT event_seq, turn_id, event_json, created_at_ms FROM durable_events
-                 WHERE instance_id = $1 ORDER BY event_seq ASC",
-                &[&id],
-            )
-            .await
-            .map_err(map_pg_err)?
-            .iter()
-            .map(|row| {
-                Ok(DurableEventRecord {
-                    instance_id: instance_id.clone(),
-                    event_seq: u64_of(row.get(0)),
-                    turn_id: row.get(1),
-                    event: serde_json::from_str(row.get(2))?,
-                    created_at_ms: u64_of(row.get(3)),
-                })
-            })
-            .collect::<Result<Vec<_>, StoreError>>()?;
-        let vault = client
-            .query(
-                "SELECT id, namespace, category, content, source_turn_id, confidence,
-                        citation_count, last_cited_at_ms, created_at_ms
-                 FROM vault_entries WHERE namespace = $1 ORDER BY created_at_ms ASC, id ASC",
-                &[&vault_namespace(id)],
-            )
-            .await
-            .map_err(map_pg_err)?
-            .iter()
-            .map(vault_from_row)
-            .collect::<Result<Vec<_>, _>>()?;
-        let schedules = client
-            .query(
-                &format!(
-                    "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE instance_id = $1
-                     ORDER BY created_at_ms ASC, schedule_id ASC"
-                ),
-                &[&id],
-            )
-            .await
-            .map_err(map_pg_err)?
-            .iter()
-            .map(schedule_from_row)
-            .collect::<Result<Vec<_>, _>>()?;
-        let artifacts = client
-            .query(
-                "SELECT artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len,
-                        sha256, content, created_at_ms, trusted
-                 FROM artifacts WHERE instance_id = $1 ORDER BY created_at_ms ASC, artifact_id ASC",
-                &[&id],
-            )
-            .await
-            .map_err(map_pg_err)?
-            .iter()
-            .map(artifact_from_row)
-            .collect::<Result<Vec<_>, _>>()?;
-        let traces = client
-            .query(
-                &format!(
-                    "SELECT {TRACE_COLUMNS} FROM traces WHERE instance_id = $1 ORDER BY id ASC"
-                ),
-                &[&id],
-            )
-            .await
-            .map_err(map_pg_err)?
-            .iter()
-            .map(trace_from_row)
-            .collect::<Result<Vec<_>, _>>()?;
+            .as_ref()
+            .map(export_state_from_row)
+            .transpose()?;
         Ok(InstanceExport {
             template_id: instance.template_id.clone(),
             key: instance.key.clone(),
             exported_at_ms: now_ms,
-            state: instance_state(client, id).await?,
+            state,
+            hidden_history_seqs: hidden_history_seqs(&history),
             history,
-            hidden_history_seqs,
-            messages,
-            events,
-            vault,
-            schedules,
-            artifacts,
-            traces,
+            messages: load(
+                client,
+                &format!(
+                    "SELECT {EXPORT_MESSAGE_COLUMNS} FROM mailbox WHERE instance_id = $1 ORDER BY id ASC"
+                ),
+                id,
+                export_message_from_row,
+            )
+            .await?,
+            events: load(
+                client,
+                &format!(
+                    "SELECT {EXPORT_EVENT_COLUMNS} FROM durable_events
+                     WHERE instance_id = $1 ORDER BY event_seq ASC"
+                ),
+                id,
+                |r| export_event_from_row(r, id),
+            )
+            .await?,
+            vault: load(
+                client,
+                &format!(
+                    "SELECT {VAULT_COLUMNS} FROM vault_entries
+                     WHERE namespace = $1 ORDER BY created_at_ms ASC, id ASC"
+                ),
+                &vault_namespace(id),
+                vault_from_row,
+            )
+            .await?,
+            schedules: load(
+                client,
+                &format!(
+                    "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE instance_id = $1
+                     ORDER BY created_at_ms ASC, schedule_id ASC"
+                ),
+                id,
+                schedule_from_row,
+            )
+            .await?,
+            artifacts: load(
+                client,
+                &format!(
+                    "SELECT {ARTIFACT_COLUMNS} FROM artifacts
+                     WHERE instance_id = $1 ORDER BY created_at_ms ASC, artifact_id ASC"
+                ),
+                id,
+                artifact_from_row,
+            )
+            .await?,
+            traces: load(
+                client,
+                &format!(
+                    "SELECT {TRACE_COLUMNS} FROM traces WHERE instance_id = $1 ORDER BY id ASC"
+                ),
+                id,
+                trace_from_row,
+            )
+            .await?,
             subagents,
             instance_id,
         })
@@ -533,14 +483,5 @@ pub(super) async fn export_instance<C: GenericClient + Sync>(
 ) -> Result<Option<InstanceExport>, StoreError> {
     let mut seen = BTreeSet::from([instance.canonical()]);
     let export = export_one(client, instance, now_ms, &mut seen).await?;
-    let empty = export.state.is_none()
-        && export.history.is_empty()
-        && export.messages.is_empty()
-        && export.events.is_empty()
-        && export.vault.is_empty()
-        && export.schedules.is_empty()
-        && export.artifacts.is_empty()
-        && export.traces.is_empty()
-        && export.subagents.is_empty();
-    Ok((!empty).then_some(export))
+    Ok(non_empty_export(export))
 }

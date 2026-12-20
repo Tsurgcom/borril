@@ -1,16 +1,16 @@
 use super::{
-    SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, TRACE_COLUMNS, artifact_from_row, decode_rows,
-    frame_from_row, map_sql_err, schedule_from_row, subagent_from_row, trace_from_row,
+    SCHEDULE_COLUMNS, SUBAGENT_COLUMNS, TRACE_COLUMNS, artifact_from_row, decode_first,
+    decode_rows, frame_from_row, map_sql_err, schedule_from_row, subagent_from_row, trace_from_row,
     vault_from_row,
 };
 pub(super) use crate::store::shared::parse_instance_ids as parse_ids;
-use crate::store::shared::vault_namespace;
-use crate::store::{
-    ArtifactRecord, DurableEventRecord, ExportedInstanceState, ExportedMessage, ExportedSubagent,
-    InstanceDeletion, InstanceExport, Schedule, StoreError, SubagentRecord, TraceRecord,
-    VaultEntry,
+use crate::store::shared::{
+    ARTIFACT_COLUMNS, EXPORT_EVENT_COLUMNS, EXPORT_MESSAGE_COLUMNS, EXPORT_STATE_COLUMNS,
+    FRAME_COLUMNS, VAULT_COLUMNS, export_event_from_row, export_message_from_row,
+    export_state_from_row, hidden_history_seqs, non_empty_export, vault_namespace,
 };
-use borril_kernel::{CoreProfile, FrameEntry, HostEvent, InstanceId};
+use crate::store::{ExportedSubagent, InstanceDeletion, InstanceExport, StoreError};
+use borril_kernel::InstanceId;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::collections::BTreeSet;
 
@@ -306,201 +306,15 @@ pub(super) fn delete_instance(
     Ok(deletion)
 }
 
-fn instance_state(
+fn load<T>(
     conn: &Connection,
-    instance_id: &str,
-) -> Result<Option<ExportedInstanceState>, StoreError> {
-    type Row = (
-        String,
-        String,
-        Option<String>,
-        String,
-        Option<String>,
-        Option<String>,
-        i64,
-        Option<i64>,
-        i64,
-    );
-    let row: Option<Row> = conn
-        .query_row(
-            "SELECT lifecycle, core_profile_json, compaction_summary, host_truth_baseline,
-                    suspended_state_json, timezone, last_active_at_ms, last_message_at_ms,
-                    updated_at_ms
-             FROM instances WHERE instance_id = ?1",
-            params![instance_id],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(map_sql_err)?;
-    let Some((
-        lifecycle,
-        core_profile,
-        compaction_summary,
-        host_truth,
-        suspended,
-        timezone,
-        last_active_at_ms,
-        last_message_at_ms,
-        updated_at_ms,
-    )) = row
-    else {
-        return Ok(None);
-    };
-    Ok(Some(ExportedInstanceState {
-        lifecycle,
-        core_profile: serde_json::from_str::<CoreProfile>(&core_profile)?,
-        compaction_summary,
-        host_truth: serde_json::from_str(&host_truth)?,
-        suspended: suspended.as_deref().map(serde_json::from_str).transpose()?,
-        timezone,
-        last_active_at_ms: last_active_at_ms.max(0) as u64,
-        last_message_at_ms: last_message_at_ms.map(|v| v.max(0) as u64),
-        updated_at_ms: updated_at_ms.max(0) as u64,
-    }))
-}
-
-fn history(conn: &Connection, instance_id: &str) -> Result<Vec<FrameEntry>, StoreError> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT seq, turn_id, kind_json, metadata_json FROM frame_entries
-             WHERE instance_id = ?1 ORDER BY seq ASC",
-        )
-        .map_err(map_sql_err)?;
-    let rows = stmt.query(params![instance_id]).map_err(map_sql_err)?;
-    decode_rows(rows, |r| frame_from_row(r))
-}
-
-fn messages(conn: &Connection, instance_id: &str) -> Result<Vec<ExportedMessage>, StoreError> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT status, attempts, envelope_json, created_at_ms FROM mailbox
-             WHERE instance_id = ?1 ORDER BY id ASC",
-        )
-        .map_err(map_sql_err)?;
-    let rows = stmt
-        .query_map(params![instance_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(map_sql_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_sql_err)?;
-    rows.into_iter()
-        .map(|(status, attempts, envelope, created_at_ms)| {
-            Ok(ExportedMessage {
-                status,
-                attempts: attempts.max(0) as u32,
-                envelope: serde_json::from_str(&envelope)?,
-                created_at_ms: created_at_ms.max(0) as u64,
-            })
-        })
-        .collect()
-}
-
-fn events(conn: &Connection, instance_id: &str) -> Result<Vec<DurableEventRecord>, StoreError> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT event_seq, turn_id, event_json, created_at_ms FROM durable_events
-             WHERE instance_id = ?1 ORDER BY event_seq ASC",
-        )
-        .map_err(map_sql_err)?;
-    let rows = stmt
-        .query_map(params![instance_id], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-            ))
-        })
-        .map_err(map_sql_err)?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(map_sql_err)?;
-    rows.into_iter()
-        .map(|(event_seq, turn_id, event, created_at_ms)| {
-            Ok(DurableEventRecord {
-                instance_id: instance_id.to_string(),
-                event_seq: event_seq.max(0) as u64,
-                turn_id,
-                event: serde_json::from_str::<HostEvent>(&event)?,
-                created_at_ms: created_at_ms.max(0) as u64,
-            })
-        })
-        .collect()
-}
-
-fn vault(conn: &Connection, instance_id: &str) -> Result<Vec<VaultEntry>, StoreError> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT id, namespace, category, content, source_turn_id, confidence,
-                    citation_count, last_cited_at_ms, created_at_ms
-             FROM vault_entries WHERE namespace = ?1 ORDER BY created_at_ms ASC, id ASC",
-        )
-        .map_err(map_sql_err)?;
-    let rows = stmt
-        .query(params![vault_namespace(instance_id)])
-        .map_err(map_sql_err)?;
-    decode_rows(rows, |r| vault_from_row(r))
-}
-
-fn schedules(conn: &Connection, instance_id: &str) -> Result<Vec<Schedule>, StoreError> {
-    let mut stmt = conn
-        .prepare_cached(&format!(
-            "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE instance_id = ?1
-             ORDER BY created_at_ms ASC, schedule_id ASC"
-        ))
-        .map_err(map_sql_err)?;
-    let rows = stmt.query(params![instance_id]).map_err(map_sql_err)?;
-    decode_rows(rows, |r| schedule_from_row(r))
-}
-
-fn artifacts(conn: &Connection, instance_id: &str) -> Result<Vec<ArtifactRecord>, StoreError> {
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len,
-                    sha256, content, created_at_ms, trusted
-             FROM artifacts WHERE instance_id = ?1 ORDER BY created_at_ms ASC, artifact_id ASC",
-        )
-        .map_err(map_sql_err)?;
-    let rows = stmt.query(params![instance_id]).map_err(map_sql_err)?;
-    decode_rows(rows, |r| artifact_from_row(r))
-}
-
-fn traces(conn: &Connection, instance_id: &str) -> Result<Vec<TraceRecord>, StoreError> {
-    let mut stmt = conn
-        .prepare_cached(&format!(
-            "SELECT {TRACE_COLUMNS} FROM traces WHERE instance_id = ?1 ORDER BY id ASC"
-        ))
-        .map_err(map_sql_err)?;
-    let rows = stmt.query(params![instance_id]).map_err(map_sql_err)?;
-    decode_rows(rows, |r| trace_from_row(r))
-}
-
-fn child_records(conn: &Connection, parent_id: &str) -> Result<Vec<SubagentRecord>, StoreError> {
-    let mut stmt = conn
-        .prepare_cached(&format!(
-            "SELECT {SUBAGENT_COLUMNS} FROM subagents
-             WHERE parent_id = ?1 ORDER BY created_at_ms ASC, subagent_id ASC"
-        ))
-        .map_err(map_sql_err)?;
-    let rows = stmt.query(params![parent_id]).map_err(map_sql_err)?;
-    decode_rows(rows, |r| subagent_from_row(r))
+    sql: &str,
+    key: &str,
+    decode: impl Fn(&rusqlite::Row<'_>) -> Result<T, StoreError>,
+) -> Result<Vec<T>, StoreError> {
+    let mut stmt = conn.prepare_cached(sql).map_err(map_sql_err)?;
+    let rows = stmt.query(params![key]).map_err(map_sql_err)?;
+    decode_rows(rows, decode)
 }
 
 fn export_one(
@@ -510,34 +324,98 @@ fn export_one(
     seen: &mut BTreeSet<String>,
 ) -> Result<InstanceExport, StoreError> {
     let instance_id = instance.canonical();
+    let id = instance_id.as_str();
     let mut subagents = Vec::new();
-    for record in child_records(conn, &instance_id)? {
+    let children = load(
+        conn,
+        &format!(
+            "SELECT {SUBAGENT_COLUMNS} FROM subagents
+             WHERE parent_id = ?1 ORDER BY created_at_ms ASC, subagent_id ASC"
+        ),
+        id,
+        |r| subagent_from_row(r),
+    )?;
+    for record in children {
         let child = record.instance_id();
         if seen.insert(child.canonical()) {
             let export = export_one(conn, &child, now_ms, seen)?;
             subagents.push(ExportedSubagent { record, export });
         }
     }
-    let history = history(conn, &instance_id)?;
-    let ranges = borril_kernel::HiddenRanges::from_markers(&history);
-    let hidden_history_seqs = history
-        .iter()
-        .filter(|e| ranges.hides(e))
-        .map(|e| e.seq)
-        .collect();
+    let history = load(
+        conn,
+        &format!(
+            "SELECT {FRAME_COLUMNS} FROM frame_entries WHERE instance_id = ?1 ORDER BY seq ASC"
+        ),
+        id,
+        |r| frame_from_row(r),
+    )?;
+    let state = {
+        let mut stmt = conn
+            .prepare_cached(&format!(
+                "SELECT {EXPORT_STATE_COLUMNS} FROM instances WHERE instance_id = ?1"
+            ))
+            .map_err(map_sql_err)?;
+        let rows = stmt.query(params![id]).map_err(map_sql_err)?;
+        decode_first(rows, |r| export_state_from_row(r))?
+    };
     Ok(InstanceExport {
         template_id: instance.template_id.clone(),
         key: instance.key.clone(),
         exported_at_ms: now_ms,
-        state: instance_state(conn, &instance_id)?,
+        state,
+        hidden_history_seqs: hidden_history_seqs(&history),
         history,
-        hidden_history_seqs,
-        messages: messages(conn, &instance_id)?,
-        events: events(conn, &instance_id)?,
-        vault: vault(conn, &instance_id)?,
-        schedules: schedules(conn, &instance_id)?,
-        artifacts: artifacts(conn, &instance_id)?,
-        traces: traces(conn, &instance_id)?,
+        messages: load(
+            conn,
+            &format!(
+                "SELECT {EXPORT_MESSAGE_COLUMNS} FROM mailbox WHERE instance_id = ?1 ORDER BY id ASC"
+            ),
+            id,
+            |r| export_message_from_row(r),
+        )?,
+        events: load(
+            conn,
+            &format!(
+                "SELECT {EXPORT_EVENT_COLUMNS} FROM durable_events
+                 WHERE instance_id = ?1 ORDER BY event_seq ASC"
+            ),
+            id,
+            |r| export_event_from_row(r, id),
+        )?,
+        vault: load(
+            conn,
+            &format!(
+                "SELECT {VAULT_COLUMNS} FROM vault_entries
+                 WHERE namespace = ?1 ORDER BY created_at_ms ASC, id ASC"
+            ),
+            &vault_namespace(id),
+            |r| vault_from_row(r),
+        )?,
+        schedules: load(
+            conn,
+            &format!(
+                "SELECT {SCHEDULE_COLUMNS} FROM schedules WHERE instance_id = ?1
+                 ORDER BY created_at_ms ASC, schedule_id ASC"
+            ),
+            id,
+            |r| schedule_from_row(r),
+        )?,
+        artifacts: load(
+            conn,
+            &format!(
+                "SELECT {ARTIFACT_COLUMNS} FROM artifacts
+                 WHERE instance_id = ?1 ORDER BY created_at_ms ASC, artifact_id ASC"
+            ),
+            id,
+            |r| artifact_from_row(r),
+        )?,
+        traces: load(
+            conn,
+            &format!("SELECT {TRACE_COLUMNS} FROM traces WHERE instance_id = ?1 ORDER BY id ASC"),
+            id,
+            |r| trace_from_row(r),
+        )?,
         subagents,
         instance_id,
     })
@@ -549,15 +427,7 @@ pub(super) fn export_instance(
     now_ms: u64,
 ) -> Result<Option<InstanceExport>, StoreError> {
     let mut seen = BTreeSet::from([instance.canonical()]);
-    let export = export_one(conn, instance, now_ms, &mut seen)?;
-    let empty = export.state.is_none()
-        && export.history.is_empty()
-        && export.messages.is_empty()
-        && export.events.is_empty()
-        && export.vault.is_empty()
-        && export.schedules.is_empty()
-        && export.artifacts.is_empty()
-        && export.traces.is_empty()
-        && export.subagents.is_empty();
-    Ok((!empty).then_some(export))
+    Ok(non_empty_export(export_one(
+        conn, instance, now_ms, &mut seen,
+    )?))
 }

@@ -1,14 +1,15 @@
 //! The store contract shared by the SQLite and PostgreSQL backends.
 
 use borril_kernel::{
-    Envelope, FailureCode, FrameEntry, InstanceId, Limit, ModelRef, PermissionMode, TokenUsage,
-    TurnOutcome,
+    CoreProfile, Envelope, FailureCode, FrameEntry, HiddenRanges, InstanceId, Limit, ModelRef,
+    PermissionMode, TokenUsage, TurnOutcome,
 };
 use serde_json::Value;
 
 use crate::store::{
-    ArtifactRecord, ArtifactSummary, Schedule, ScheduleCreator, ScheduleKind, StoreError,
-    SubagentRecord, SubagentStatus, TraceRecord, VaultEntry,
+    ArtifactRecord, ArtifactSummary, DurableEventRecord, ExportedInstanceState, ExportedMessage,
+    InstanceExport, Schedule, ScheduleCreator, ScheduleKind, StoreError, SubagentRecord,
+    SubagentStatus, TraceRecord, VaultEntry,
 };
 
 pub(crate) use crate::events::host_event_turn_id as event_turn_id;
@@ -53,6 +54,24 @@ pub(crate) const TRACE_COLUMNS: &str =
     "id, instance_id, turn_id, root_turn_id, step_index, event_type,
      provider, model, tokens_in, tokens_cached, tokens_cache_write, tokens_out,
      tokens_reasoning, cost_microdollars, latency_ms, payload_json, created_at_ms";
+
+pub(crate) const FRAME_COLUMNS: &str = "seq, turn_id, kind_json, metadata_json";
+
+pub(crate) const VAULT_COLUMNS: &str =
+    "id, namespace, category, content, source_turn_id, confidence,
+     citation_count, last_cited_at_ms, created_at_ms";
+
+pub(crate) const ARTIFACT_COLUMNS: &str =
+    "artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len,
+     sha256, content, created_at_ms, trusted";
+
+pub(crate) const EXPORT_STATE_COLUMNS: &str =
+    "lifecycle, core_profile_json, compaction_summary, host_truth_baseline,
+     suspended_state_json, timezone, last_active_at_ms, last_message_at_ms, updated_at_ms";
+
+pub(crate) const EXPORT_MESSAGE_COLUMNS: &str = "status, attempts, envelope_json, created_at_ms";
+
+pub(crate) const EXPORT_EVENT_COLUMNS: &str = "event_seq, turn_id, event_json, created_at_ms";
 
 pub(crate) trait StoredRow {
     fn int(&self, idx: usize) -> Result<i64, StoreError>;
@@ -211,6 +230,70 @@ pub(crate) fn trace_from_row(row: &impl StoredRow) -> Result<TraceRecord, StoreE
         payload: row.json(15)?,
         created_at_ms: row.uint(16)?,
     })
+}
+
+pub(crate) fn export_state_from_row(
+    row: &impl StoredRow,
+) -> Result<ExportedInstanceState, StoreError> {
+    Ok(ExportedInstanceState {
+        lifecycle: row.text(0)?,
+        core_profile: row.json::<CoreProfile>(1)?,
+        compaction_summary: row.opt_text(2)?,
+        host_truth: row.json(3)?,
+        suspended: row
+            .opt_text(4)?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?,
+        timezone: row.opt_text(5)?,
+        last_active_at_ms: row.uint(6)?,
+        last_message_at_ms: row.opt_uint(7)?,
+        updated_at_ms: row.uint(8)?,
+    })
+}
+
+pub(crate) fn export_message_from_row(row: &impl StoredRow) -> Result<ExportedMessage, StoreError> {
+    Ok(ExportedMessage {
+        status: row.text(0)?,
+        attempts: row.uint(1)? as u32,
+        envelope: row.json(2)?,
+        created_at_ms: row.uint(3)?,
+    })
+}
+
+pub(crate) fn export_event_from_row(
+    row: &impl StoredRow,
+    instance_id: &str,
+) -> Result<DurableEventRecord, StoreError> {
+    Ok(DurableEventRecord {
+        instance_id: instance_id.to_string(),
+        event_seq: row.uint(0)?,
+        turn_id: row.text(1)?,
+        event: row.json(2)?,
+        created_at_ms: row.uint(3)?,
+    })
+}
+
+pub(crate) fn hidden_history_seqs(history: &[FrameEntry]) -> Vec<u64> {
+    let ranges = HiddenRanges::from_markers(history);
+    history
+        .iter()
+        .filter(|e| ranges.hides(e))
+        .map(|e| e.seq)
+        .collect()
+}
+
+pub(crate) fn non_empty_export(export: InstanceExport) -> Option<InstanceExport> {
+    let empty = export.state.is_none()
+        && export.history.is_empty()
+        && export.messages.is_empty()
+        && export.events.is_empty()
+        && export.vault.is_empty()
+        && export.schedules.is_empty()
+        && export.artifacts.is_empty()
+        && export.traces.is_empty()
+        && export.subagents.is_empty();
+    (!empty).then_some(export)
 }
 
 pub(crate) fn artifact_owned_elsewhere(artifact_id: &str) -> StoreError {
