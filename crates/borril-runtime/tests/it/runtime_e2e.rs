@@ -1265,7 +1265,9 @@ async fn e2e_subagent_batch_prefix_cache_gate_staggers_siblings_until_leader_ttf
         }),
     )
     .await;
-    rt.register_template(build_template()).await.unwrap();
+    let mut parent_tpl = build_template();
+    parent_tpl.budget_policy.idle_evict_ms = 60_000;
+    rt.register_template(parent_tpl).await.unwrap();
     rt.register_template(build_critic_template("stagger_prov"))
         .await
         .unwrap();
