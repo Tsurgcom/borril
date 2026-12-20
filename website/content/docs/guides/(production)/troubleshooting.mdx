@@ -129,7 +129,7 @@ The SDK and the daemon share no protocol version. Upgrade the older of the two, 
 /var/lib/borril/borril.db: resource lock '/var/lib/borril/borril.db.lock' is already held by another borrild process
 ```
 
-Only one process at a time owns a SQLite database. Another daemon, a host application or a `borril repl` has it open. Stop that process, or connect to it instead of opening the database again: applications connect to the daemon's socket, and terminals attach with `borril attach`. `borril run` and `borril chat -m` fail at once on a held database rather than attaching. `borril agents` reads a held database without the lock.
+Only one process at a time owns a SQLite database. Another daemon, a host application or a `borril repl` has it open. Stop that process, or connect to it instead of opening the database again: applications connect to the daemon's socket, and terminals attach with `borril repl FILE --db PATH`, and Python code with `borril.attach(db_path)`. See [Attach to a running agent](/docs/cli/attach). `borril run` and `borril chat -m` fail at once on a held database rather than attaching. `borril agents` reads a held database without the lock.
 
 On Postgres the message is `another borrild is using this database schema`. See [Use Postgres](/docs/guides/postgres#one-daemon-per-schema).
 

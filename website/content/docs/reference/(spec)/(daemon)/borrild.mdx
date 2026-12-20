@@ -35,7 +35,7 @@ With `--stdio`, the daemon serves one host over stdin and stdout and exits when 
 
 ### Attach socket
 
-When the database is a SQLite file, the daemon also serves an attach socket, so `borril attach` and other terminals can join its agents as clients or observers but never as a second host. The socket is `attach-HASH.sock`, where `HASH` comes from the database's canonical path, in `--attach-dir`, else `$XDG_RUNTIME_DIR/borril/`, else `/tmp/borril-UID/`. `--no-attach` turns it off.
+When the database is a SQLite file, the daemon also serves an attach socket, so `borril repl`, `borril.attach()` from Python and other terminals can join its agents as clients or observers but never as a second host. The socket is `attach-HASH.sock`, where `HASH` comes from the database's canonical path, in `--attach-dir`, else `$XDG_RUNTIME_DIR/borril/`, else `/tmp/borril-UID/`. `--no-attach` turns it off.
 
 ## Database
 
