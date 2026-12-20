@@ -32,7 +32,7 @@ models_files = []
 # [catalog.providers.local.models.my-model]
 # context_window = 32768
 # max_output_tokens = 4096
-# pricing = { input = 0.10, output = 0.40 }   # dollars per million tokens
+# pricing = { input = 0.10, output = 0.40 }   # dollars per million tokens; input_per_mtok_usd etc. also work
 
 # Limits take a number or "unlimited". Dollar amounts take a number of dollars, such as 2.5.
 # The wrap-up settings take no "unlimited": wrap_up_warning_at is a fraction from 0 to 1,
