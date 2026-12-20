@@ -830,6 +830,7 @@ enum MaskMode {
     SecretFile,
     ConfigFile,
     SecretConfigFile,
+    Pgpass,
 }
 
 const DEPENDENCY_SECTIONS: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
@@ -1033,11 +1034,56 @@ fn config_value(
     let value = &line[value_start..value_end];
     if !active
         && !version_like(value)
-        && let Some(found) = secret_span(Some(key), value)
+        && let Some(found) = secret_span(Some(key), value).or_else(|| registry_secret(key, value))
     {
         ranges.push(value_start + found.start..value_start + found.end);
     }
     next
+}
+
+const REGISTRY_SECRET_KEYS: &[&str] = &["auth", "identitytoken", "registrytoken"];
+
+fn registry_secret(key: &str, value: &str) -> Option<Range<usize>> {
+    let key = key.trim_matches(['"', '\'']);
+    if trivial(value)
+        || !REGISTRY_SECRET_KEYS
+            .iter()
+            .any(|candidate| key.eq_ignore_ascii_case(candidate))
+    {
+        return None;
+    }
+    let lead = value.len() - value.trim_start().len();
+    Some(lead..lead + value.trim().len())
+}
+
+fn pgpass_file(name: &str) -> bool {
+    let normalized = name.replace('\\', "/");
+    let base = normalized.rsplit('/').next().unwrap_or(&normalized);
+    base.eq_ignore_ascii_case(".pgpass") || base.eq_ignore_ascii_case("pgpass.conf")
+}
+
+fn pgpass_password(line: &str, ranges: &mut Vec<Range<usize>>) {
+    if line.trim_start().starts_with('#') {
+        return;
+    }
+    let end = line.trim_end_matches(['\r', '\n']).len();
+    let mut fields = 0;
+    let mut escaped = false;
+    for (at, c) in line[..end].char_indices() {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == ':' {
+            fields += 1;
+            if fields == 4 {
+                if at + 1 < end {
+                    ranges.push(at + 1..end);
+                }
+                return;
+            }
+        }
+    }
 }
 
 fn config_entries(line: &str, config: &mut ConfigTracker, ranges: &mut Vec<Range<usize>>) {
@@ -1146,6 +1192,7 @@ fn mask_body(line: &str, mode: MaskMode, config: &mut ConfigTracker) -> String {
             config_entries(line, config, &mut ranges);
             netrc_passwords(line, &mut ranges);
         }
+        MaskMode::Pgpass => pgpass_password(line, &mut ranges),
     }
     mask_ranges(line, ranges)
 }
@@ -1223,7 +1270,9 @@ fn file_mask_mode(name: &str, secret: bool) -> Option<MaskMode> {
     let base = normalized.rsplit('/').next().unwrap_or(&normalized);
     let lower = base.to_ascii_lowercase();
     let config = config_file(name);
-    if secret || lower.starts_with(".env") || lower.ends_with(".env") {
+    if pgpass_file(name) {
+        Some(MaskMode::Pgpass)
+    } else if secret || lower.starts_with(".env") || lower.ends_with(".env") {
         Some(if config {
             MaskMode::SecretConfigFile
         } else {
@@ -1539,8 +1588,10 @@ pub fn mask_config_file(text: &str) -> String {
 }
 
 /// Returns the text of a file called `name` masked for the model: a `.env` file as
-/// [`mask_secret_file`] masks it, a configuration file as [`mask_config_file`] does, and any
-/// other file, such as source code, as [`mask_text`] does.
+/// [`mask_secret_file`] masks it, a configuration file as [`mask_config_file`] does, a
+/// `.pgpass` or `pgpass.conf` file with the password field of each line masked, and any
+/// other file, such as source code, as [`mask_text`] does. In a configuration file, the
+/// values of docker's `auth`, `identitytoken` and `registrytoken` keys are masked too.
 pub fn mask_file(name: &str, text: &str) -> String {
     let mode = file_mask_mode(name, false).unwrap_or(MaskMode::Text);
     mask_lines(text, mode)
@@ -1551,6 +1602,7 @@ pub fn mask_file(name: &str, text: &str) -> String {
 /// recognises `name`, the entries [`mask_config_file`] would hide are recorded too.
 pub fn secret_file_values(name: &str, text: &str) -> Vec<(Option<String>, String)> {
     let config = config_file(name);
+    let pgpass = pgpass_file(name);
     let mut tracker = ConfigTracker::default();
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
@@ -1589,6 +1641,9 @@ pub fn secret_file_values(name: &str, text: &str) -> Vec<(Option<String>, String
         if config {
             config_entries(line, &mut tracker, &mut config_ranges);
             netrc_passwords(line, &mut config_ranges);
+        }
+        if pgpass {
+            pgpass_password(line, &mut config_ranges);
         }
         let mut recorded = false;
         if let Some((key, span)) = entry(line)
@@ -1910,6 +1965,41 @@ mod tests {
         assert_eq!(
             mask_text("--- PASS: TestParseConfig (0.00s)\nDB_PASSWORD: hunter2\n"),
             "--- PASS: TestParseConfig (0.00s)\nDB_PASSWORD: ***\n"
+        );
+    }
+
+    #[test]
+    fn pgpass_passwords_and_docker_registry_credentials_are_masked() {
+        assert_eq!(
+            mask_file(
+                "/home/me/.pgpass",
+                "# local\ndb.example.com:5432:prod:admin:S3cretPgPass\n*:*:*:app\\:ro:pa\\:ss:word\r\nhost:5432:db:user:\n",
+            ),
+            "# local\ndb.example.com:5432:prod:admin:***\n*:*:*:app\\:ro:***\r\nhost:5432:db:user:\n",
+        );
+        assert_eq!(
+            LineMasker::for_file("pgpass.conf", true).mask_str("h:1:d:u:hunter2\n"),
+            "h:1:d:u:***\n"
+        );
+        assert_eq!(
+            secret_file_values(".pgpass", "h:1:d:u:hunter2\n"),
+            vec![(None, "hunter2".to_string())]
+        );
+        let docker = "{\n  \"auths\": {\n    \"https://index.docker.io/v1/\": {\n      \"auth\": \"Ym9iOmh1bnRlcjJwYXNz\"\n    },\n    \"ghcr.io\": {\"identitytoken\": \"abcdef123\", \"registrytoken\": \"ghi456\"}\n  },\n  \"credsStore\": \"desktop\"\n}\n";
+        let masked = mask_file("/home/me/.docker/config.json", docker);
+        for hidden in ["Ym9iOmh1bnRlcjJwYXNz", "abcdef123", "ghi456"] {
+            assert!(!masked.contains(hidden), "{masked}");
+        }
+        assert!(
+            masked.contains("\"auth\": \"***\"") && masked.contains("\"credsStore\": \"desktop\""),
+            "{masked}"
+        );
+        let recorded = secret_file_values("config.json", docker);
+        assert!(
+            recorded
+                .iter()
+                .any(|(_, value)| value == "Ym9iOmh1bnRlcjJwYXNz"),
+            "{recorded:?}"
         );
     }
 

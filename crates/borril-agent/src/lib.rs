@@ -56,6 +56,7 @@ pub const SECRET_PATHS: &[&str] = &[
     "~/.aws/**",
     "~/.gnupg/**",
     "~/.netrc",
+    "~/.pgpass",
     "~/.docker/config.json",
     "~/.config/gh/hosts.yml",
 ];
