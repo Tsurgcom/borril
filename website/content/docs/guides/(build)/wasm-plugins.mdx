@@ -242,7 +242,7 @@ Every call runs under five limits. They cover the whole call, including the modu
 | Result size, in bytes of JSON | 1 MiB | 1 B to 8 MiB | `max_output_bytes=` | `--wasm-max-output-bytes N` |
 | Calls of the plugin running at once, across all agents | 4 | 1 to 256 | `max_concurrency=` | `--wasm-max-concurrency N` |
 
-Further calls wait for a free slot when the concurrency limit is reached. So one plugin never holds more than `max_concurrency × memory` at once, however many agents use it. Between calls it holds only its compiled code.
+Further calls wait for a free slot when the concurrency limit is reached. So one plugin never holds more than `max_concurrency × memory` at once, however many agents use it, plus one function table of at most 100,000 entries per call. A module that declares more than one table is refused when it loads. Between calls it holds only its compiled code.
 
 The daemon checks limits against the accepted range and rejects a module or flag outside it, for example `invalid WASM plugin limits: the timeout must be between 1 ms and 600 s`. Python's `WasmPlugin` raises `ValueError` for a limit that is not positive. Rust hosts set `WasmLimits` directly, and Borril does not check those values, so tests and trusted hosts can raise them past the range.
 

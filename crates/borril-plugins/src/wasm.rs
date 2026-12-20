@@ -36,6 +36,7 @@ const OLDEST_ABI_VERSION: i32 = 1;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const FUEL_SLICE: u64 = 2_000_000;
 const MAX_TABLE_ELEMENTS: usize = 100_000;
+const MAX_TABLES: usize = 1;
 const PANIC_FUEL: u64 = 1_000_000;
 const MAX_LOG_LINE_BYTES: usize = 1024;
 const MAX_LOG_LINES_PER_CALL: u32 = 100;
@@ -52,8 +53,9 @@ const MAX_CONCURRENT_CALLS: usize = 256;
 /// Each call runs in a fresh instance, so the limits are per call, and they cover the
 /// module's start function, which runs at the beginning of every call. At most
 /// `max_concurrent_calls` calls of one loaded plugin run at once, which bounds its memory to
-/// `max_concurrent_calls * memory_bytes` no matter how many agents use it. Between calls it
-/// holds only its compiled code.
+/// `max_concurrent_calls * memory_bytes` no matter how many agents use it, plus one table of
+/// at most 100,000 entries per call; a module with more than one table is refused. Between
+/// calls it holds only its compiled code.
 ///
 /// # Examples
 ///
@@ -775,6 +777,7 @@ impl Call {
                 limits: StoreLimitsBuilder::new()
                     .memory_size(limits.memory_bytes)
                     .table_elements(MAX_TABLE_ELEMENTS)
+                    .tables(MAX_TABLES)
                     .build(),
                 memory_exceeded: false,
                 log: LogSink {
