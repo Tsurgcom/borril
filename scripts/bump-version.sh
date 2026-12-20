@@ -32,6 +32,7 @@ def update(path, pattern, replacement, *, required=True):
 
 
 version = re.escape(old)
+update(Path("website/package.json"), rf'^(  "version": "){version}(?=")', new)
 for path in (Path("Cargo.toml"), Path("sdk/python/pyproject.toml")):
     update(path, rf'^(version = "){version}(?=")', new)
 for path in Path("crates").glob("*/Cargo.toml"):

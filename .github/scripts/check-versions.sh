@@ -14,6 +14,8 @@ cargo_version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1
 python_version="$(sed -n 's/^version = "\(.*\)"$/\1/p' sdk/python/pyproject.toml | head -n 1)"
 lock_version="$(sed -n '/^name = "borril"$/{n;s/^version = "\(.*\)"$/\1/p;}' sdk/python/uv.lock)"
 
+website_version="$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' website/package.json)"
+
 failed=0
 fail() {
 	echo "::error::$1" >&2
@@ -21,6 +23,7 @@ fail() {
 }
 
 [[ "$cargo_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "the workspace version in Cargo.toml is '$cargo_version', not X.Y.Z"
+[ "$website_version" = "$cargo_version" ] || fail "website/package.json is $website_version but Cargo.toml is $cargo_version"
 [ "$python_version" = "$cargo_version" ] || fail "sdk/python/pyproject.toml is $python_version but Cargo.toml is $cargo_version"
 [ "$lock_version" = "$cargo_version" ] || fail "sdk/python/uv.lock records borril $lock_version but Cargo.toml is $cargo_version"
 

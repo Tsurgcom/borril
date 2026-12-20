@@ -1,7 +1,8 @@
 import { createGetUrl } from "fumadocs-core/source";
+import { version } from "../../package.json";
 
 export const appName = "Borril";
-export const appVersion = "v0.3";
+export const appVersion = `v${version}`;
 export const siteUrl = "https://borril.com";
 export const siteTitle = `${appName}: durable agents for your product`;
 export const siteDescription =
