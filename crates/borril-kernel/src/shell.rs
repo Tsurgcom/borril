@@ -2226,7 +2226,7 @@ fn safe_part(cx: &Cx<'_>, words: &[String], cwd: &mut String) -> bool {
         return false;
     }
     if prog == "git" {
-        return git_ok(args, cx.policy.sandboxed);
+        return normalize(cwd) == normalize(&cx.policy.root) && git_ok(args, cx.policy.sandboxed);
     }
     if read_only_ok(prog, args, cx.policy.sandboxed) {
         return true;
@@ -2497,6 +2497,12 @@ mod tests {
             ("cat < .env", true),
             ("cd /etc && ls", true),
             ("cd .. && cargo test", true),
+            ("cd evil && git status", false),
+            ("cd src/sub && git log", true),
+            ("GIT_DIR=evil git log", false),
+            ("git --git-dir=evil status", false),
+            ("git --work-tree=.. status", false),
+            ("git -C evil status", false),
             ("xxd a b", true),
             ("cat a | sh", true),
             ("echo x > notes.txt", true),
