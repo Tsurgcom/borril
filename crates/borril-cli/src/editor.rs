@@ -94,6 +94,7 @@ pub struct Editor {
     commands: Vec<MenuItem>,
     arguments: HashMap<String, Vec<MenuItem>>,
     files: Option<Vec<String>>,
+    files_stale: bool,
     menu_selected: usize,
     menu_offset: usize,
     menu_rows: Option<usize>,
@@ -239,13 +240,22 @@ impl Editor {
     /// Gives the `@` menu the project's files.
     pub fn set_files(&mut self, files: Vec<String>) {
         self.files = Some(files);
+        self.files_stale = false;
         self.menu_selected = 0;
         self.menu_offset = 0;
     }
 
-    /// Whether an `@` is being typed and the project's files are not listed yet.
+    /// Marks the listed files as possibly out of date, such as after a turn whose tools may
+    /// have changed them, so the next `@` lists them again; the old list shows meanwhile.
+    pub fn files_changed(&mut self) {
+        self.files_stale = true;
+    }
+
+    /// Whether an `@` is being typed and the project's files are not listed yet, or may have
+    /// changed since they were.
     pub fn wants_files(&self) -> bool {
-        self.files.is_none() && mention::token_at(&self.buffer, self.cursor).is_some()
+        (self.files.is_none() || self.files_stale)
+            && mention::token_at(&self.buffer, self.cursor).is_some()
     }
 
     /// Tells the editor whether a turn is running, which makes Alt+Enter and Tab queue the
@@ -2037,6 +2047,15 @@ mod tests {
         assert_eq!(e.menu().unwrap().kind, MenuKind::File);
         assert!(e.accept_menu_row(0));
         assert_eq!(e.text(), "look at @README.md ");
+
+        e.set_text("look at @");
+        assert!(!e.wants_files());
+        e.files_changed();
+        assert!(e.wants_files());
+        assert_eq!(e.menu().unwrap().kind, MenuKind::File);
+        e.set_files(vec!["README.md".into(), "new.rs".into()]);
+        assert!(!e.wants_files());
+        assert_eq!(names(&e.menu().unwrap()), ["new.rs", "README.md"]);
 
         e.set_text("look at @\"my no");
         e.set_files(vec!["my notes.txt".into()]);

@@ -3394,6 +3394,7 @@ impl<W: Write> Ui<W> {
             AgentEvent::TurnFinished { turn_id, outcome } => {
                 self.finished.insert(turn_id.clone());
                 self.settle(&turn_id);
+                self.editor.files_changed();
                 let lines = self.transcript.end_turn(false);
                 self.print(lines);
                 match outcome {
