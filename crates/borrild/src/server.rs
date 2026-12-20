@@ -777,8 +777,9 @@ async fn write_frame_safe<W: AsyncWrite + Unpin>(
                 write_frame(writer, fallback).await.map_err(|_| ())
             }
             WireFrame::Request { .. } => {
-                eprintln!(
-                    "borrild warning: outbound callback request ({len} bytes) exceeded max frame size"
+                tracing::warn!(
+                    bytes = len,
+                    "outbound callback request exceeded the max frame size"
                 );
                 Ok(())
             }
@@ -7190,7 +7191,7 @@ pub(crate) fn spawn_proactive_forwarder(state: &Arc<DaemonState>) {
             let head = match state.runtime.event_log_head().await {
                 Ok(head) => head,
                 Err(error) => {
-                    eprintln!("borrild warning: proactive events not read: {error}");
+                    tracing::warn!(error = %error, "proactive events not read");
                     continue;
                 }
             };
@@ -7327,7 +7328,7 @@ async fn deliver_template_events(
         None => match state.runtime.proactive_boot_cursor().await {
             Ok(boot) => boot,
             Err(error) => {
-                eprintln!("borrild warning: proactive events not read: {error}");
+                tracing::warn!(error = %error, "proactive events not read");
                 return;
             }
         },
@@ -7345,7 +7346,7 @@ async fn deliver_template_events(
         ) {
             (Ok(head), Ok(event_log)) => (head, event_log),
             (Err(error), _) | (_, Err(error)) => {
-                eprintln!("borrild warning: proactive events not read: {error}");
+                tracing::warn!(error = %error, "proactive events not read");
                 break;
             }
         };
@@ -7360,7 +7361,7 @@ async fn deliver_template_events(
             {
                 Ok(page) => page,
                 Err(error) => {
-                    eprintln!("borrild warning: proactive events not read: {error}");
+                    tracing::warn!(error = %error, "proactive events not read");
                     break 'pass;
                 }
             };
@@ -7488,7 +7489,11 @@ async fn forward_live_proactive_event(
         .resolve_template_peer(&instance_id.template_id)
         .await
     else {
-        eprintln!("borrild warning: no host is connected to receive {method} for {canonical}");
+        tracing::warn!(
+            method = %method,
+            instance_id = %canonical,
+            "no host is connected to receive the notification"
+        );
         return;
     };
     let _ = tokio::time::timeout(

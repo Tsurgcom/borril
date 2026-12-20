@@ -105,10 +105,10 @@ The daemon isn't running, is still starting, or listens elsewhere. Check `system
 
 ### The daemon rejects your process
 
-The daemon logs:
+The daemon logs a warning:
 
 ```text
-borrild rejected unauthorized UDS peer: peer uid 1001 is not authorized to connect to this borrild instance
+rejected an unauthorized UDS peer error=peer uid 1001 is not authorized to connect to this borrild instance
 ```
 
 `borrild` accepts only processes running as its own user. Run your application as the daemon's user. `--allow-uid 1001` or `allowed_uids = [1001]` in `[daemon]` lets the daemon accept another user, but the Python SDK applies its own rule and still raises `Refusing to connect to UDS socket '…' owned by uid …` or `Refusing the process on UDS socket '…': it runs as uid …` when the socket or the daemon belongs to another user.

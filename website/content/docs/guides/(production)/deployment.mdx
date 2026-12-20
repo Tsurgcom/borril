@@ -71,7 +71,7 @@ The socket is the daemon's only authentication. Anything that can connect to it 
 
 - It binds the socket with mode `0600` and needs its parent directory to be owned by the daemon's user.
 - It checks each connecting process's user ID with `SO_PEERCRED` and accepts only its own, unless you add more with `--allow-uid UID` (repeatable) or `allowed_uids = [1000]` in `[daemon]`.
-- It refuses any other peer and logs `borrild rejected unauthorized UDS peer: peer uid 1001 is not authorized to connect to this borrild instance`.
+- It refuses any other peer and logs the warning `rejected an unauthorized UDS peer` with `error=peer uid 1001 is not authorized to connect to this borrild instance`.
 
 Run your application as the same user as the daemon. `--allow-uid` lets a client running as another user connect if it can reach the socket's directory. The Python SDK makes its own check, though, and refuses a socket or daemon owned by another user (see [Connect your application](#connect-your-application)). A Python application must therefore share the daemon's user.
 

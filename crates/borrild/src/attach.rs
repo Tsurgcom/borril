@@ -118,14 +118,25 @@ pub fn serve(
     let tasks = state.tasks.clone();
     Ok(tokio::spawn(async move {
         let connections = CancellationToken::new();
+        let mut backoff = crate::AcceptBackoff::default();
         loop {
             let accepted = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => break,
                 accepted = listener.accept() => accepted,
             };
-            let Ok((stream, _)) = accepted else {
-                continue;
+            let stream = match accepted {
+                Ok((stream, _)) => {
+                    backoff.succeeded();
+                    stream
+                }
+                Err(e) => {
+                    if backoff.failed() {
+                        tracing::error!(error = %e, "attach socket accept failed; retrying until it succeeds");
+                    }
+                    backoff.pause(&shutdown).await;
+                    continue;
+                }
             };
             let permitted = stream
                 .peer_cred()
@@ -221,6 +232,27 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn a_failing_accept_logs_once_per_burst_and_pauses() {
+        let mut backoff = crate::AcceptBackoff::default();
+        assert!(backoff.failed());
+        assert!(!backoff.failed());
+        assert!(!backoff.failed());
+        backoff.succeeded();
+        assert!(backoff.failed());
+
+        let running = CancellationToken::new();
+        let started = std::time::Instant::now();
+        backoff.pause(&running).await;
+        assert!(started.elapsed() >= std::time::Duration::from_millis(50));
+
+        let stopped = CancellationToken::new();
+        stopped.cancel();
+        let started = std::time::Instant::now();
+        backoff.pause(&stopped).await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
     }
 
     #[test]
