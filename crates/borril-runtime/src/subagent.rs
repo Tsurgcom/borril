@@ -1599,15 +1599,37 @@ struct ChildLoop {
 
 impl ChildLoop {
     async fn epoch_facts(&self, now_ms: u64) -> borril_kernel::EpochFacts {
-        let root_zone = match self.rt.residents.read().await.get(&self.record.root_id) {
-            Some(root) => root
-                .timezone
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+        let resident_zone = self
+            .rt
+            .residents
+            .read()
+            .await
+            .get(&self.record.root_id)
+            .map(|root| {
+                root.timezone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            });
+        let root = crate::store::shared::split_canonical(&self.record.root_id);
+        let stored_zone = match (resident_zone, &root) {
+            (Some(zone), _) => zone,
+            (None, Some(root)) => self.rt.store.instance_timezone(root).await.ok().flatten(),
+            (None, None) => None,
+        };
+        let root_template_zone = match &root {
+            Some(root) => self
+                .rt
+                .templates
+                .read()
+                .await
+                .get(&root.template_id)
+                .and_then(|entry| entry.spec.time.timezone.clone()),
             None => None,
         };
-        let zone = root_zone.or_else(|| self.template.time.timezone.clone());
+        let zone = stored_zone
+            .or(root_template_zone)
+            .or_else(|| self.template.time.timezone.clone());
         crate::prompts::epoch_facts(&self.session_context, zone.as_deref(), now_ms).await
     }
 

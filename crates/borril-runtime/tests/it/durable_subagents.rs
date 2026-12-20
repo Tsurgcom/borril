@@ -1949,3 +1949,52 @@ async fn a_subagent_cannot_warm_fork_the_root_conversation_to_its_own_subagent()
     );
     rt.shutdown().await;
 }
+
+fn zone_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
+    match (request.layer1_persona.as_str(), last_result(request)) {
+        ("BOSS", None) => call(
+            "c_spawn",
+            "spawn_subagent",
+            json!({"template_id": "helper", "brief": "what day is it"}),
+        ),
+        ("BOSS", Some(_)) => text("boss done"),
+        _ => text("helper done"),
+    }
+}
+
+#[tokio::test]
+async fn a_subagent_takes_the_time_zone_of_its_root_agents_template() {
+    let router = Router::new(zone_script);
+    let rt = BorrilRuntime::builder()
+        .provider(router.clone())
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .time(borril_kernel::TimeSettings {
+                    timezone: Some("Pacific/Kiritimati".into()),
+                    ..Default::default()
+                })
+                .subagents(["helper"]),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER"),
+        )
+        .build()
+        .await
+        .unwrap();
+    allow_spawns(&rt, &["boss", "helper"]);
+
+    let done = rt.session("boss", "alice").run("go").await.unwrap();
+    assert_eq!(done.text, "boss done", "{:?}", done.outcome);
+    let helper = router.requests_for("HELPER").remove(0);
+    let epoch = borril_providers::http_common::render_layer2_epoch(&helper)
+        .expect("the subagent gets an epoch block");
+    assert!(
+        epoch.contains("in the time zone Pacific/Kiritimati"),
+        "{epoch}"
+    );
+    rt.shutdown().await;
+}
