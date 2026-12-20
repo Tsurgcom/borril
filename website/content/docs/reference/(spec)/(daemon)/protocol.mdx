@@ -442,7 +442,7 @@ Strict. Registers an agent from the runtime's full template structure: `id`, `ve
 | --- | --- | --- | --- |
 | `hooks` | list | `[]` | Hooks to receive: `before_provider_request`, `before_tool`, `after_tool`, `on_yield`, `before_compact`, `after_compact`. |
 | `timeout_ms` | number | `15000` | Time the host has to answer. |
-| `hook_timeouts_ms` | object | `{}` | Per-hook timeouts. |
+| `hook_timeouts_ms` | object | `{}` | Per-hook timeouts, keyed by hook name. An unknown name fails with `-32602`. |
 | `on_error` | object | `{}` | Per hook, `"deny"` (fail closed) or `"allow"` when the host fails or times out. |
 
 Result: `{"ok": true, "hooks", "timeout_ms"}`. See [`host.invoke_hook`](#hostinvoke_hook).
@@ -900,7 +900,7 @@ Calls a hook registered with `registry.register_hooks`. Params: `{"hook": NAME, 
 | `before_compact` | `instance_id`, `turn_id`, `reason`, `entries_count`, `new_checkpoint_seq`, `previous_summary` | `{"action": "proceed"}`, `{"action": "decline"}` or `{"action": "custom_summary", "summary"}`. |
 | `after_compact` | `instance_id`, `turn_id`, `reason`, `new_checkpoint_seq`, `summary_chars` | Ignored. |
 
-When the host fails or doesn't answer in time, `on_error` decides: `deny` refuses the tool call, `allow` lets it run. A malformed `before_tool` reply counts as a failure.
+When the host fails or doesn't answer within the hook's timeout, `on_error` decides. For `before_tool`, `deny` refuses the tool call and `allow` lets it run; a malformed reply counts as a failure. For `after_tool`, `deny` replaces the outcome with an error and `allow` keeps the tool's own outcome. The other hooks go on as if the host had no hook.
 
 ### host.cancel and host.cancel_tool
 

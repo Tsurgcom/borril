@@ -75,6 +75,14 @@ impl OwnerHookRegistration {
             .max(100)
     }
 
+    pub fn longest_timeout_ms(&self) -> u64 {
+        self.enabled_hooks
+            .iter()
+            .map(|name| self.timeout_ms_for(name))
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn error_policy_for(&self, hook_name: &str) -> HookErrorPolicy {
         if let Some(p) = self.on_error.get(hook_name) {
             return *p;
@@ -405,6 +413,16 @@ impl PeerRpcHub {
                 break;
             }
         }
+    }
+
+    pub async fn longest_hook_timeout_ms(&self) -> u64 {
+        self.hooks
+            .read()
+            .await
+            .values()
+            .map(OwnerHookRegistration::longest_timeout_ms)
+            .max()
+            .unwrap_or(0)
     }
 
     pub async fn active_hook_names(&self) -> Vec<String> {
@@ -1613,6 +1631,12 @@ impl HookHandler for RemoteHostHooks {
             HookInvocationOutcome::Ok(val) if !val.is_null() => {
                 parse_tool_reply_opt(val).unwrap_or(outcome)
             }
+            HookInvocationOutcome::Failed {
+                reason,
+                policy: HookErrorPolicy::Deny,
+            } => ToolExecutionOutcome::Error {
+                message: format!("after_tool hook failed (fail-closed): {reason}"),
+            },
             _ => outcome,
         }
     }
@@ -1796,6 +1820,52 @@ mod tests {
         assert!(
             matches!(decision, BeforeToolDecision::Deny { .. }),
             "{decision:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_after_tool_hook_honours_deny_and_its_timeout_counts_toward_the_longest() {
+        let hub = PeerRpcHub::new();
+        hub.register_connection(peer(1)).await;
+        hub.promote_host_peer(1, "solo".into(), false)
+            .await
+            .unwrap();
+        assert_eq!(hub.longest_hook_timeout_ms().await, 0);
+        let reg = OwnerHookRegistration::new(
+            ["after_tool".to_string(), "before_tool".to_string()],
+            1_000,
+            HashMap::from([("after_tool".to_string(), 30_000)]),
+            HashMap::from([("after_tool".to_string(), HookErrorPolicy::Deny)]),
+        );
+        hub.set_owner_hooks(&owner(1, "solo"), Some(reg)).await;
+        hub.record_template_owner("t".into(), 1, &HashSet::from([1]), &[], owner(1, "solo"))
+            .await;
+        assert_eq!(hub.longest_hook_timeout_ms().await, 30_000);
+
+        hub.detach_peer(1).await;
+        let hooks = RemoteHostHooks::new(Arc::new(hub));
+        let outcome = hooks
+            .after_tool(
+                AfterToolInput {
+                    instance_id: "t:x".into(),
+                    turn_id: "turn".into(),
+                    call_id: "c".into(),
+                    tool_name: "web_search".into(),
+                    args: json!({}),
+                },
+                ToolExecutionOutcome::Ok {
+                    content: json!("secret"),
+                    raw_byte_len: 8,
+                    profile_patch: None,
+                    trust: TrustLevel::Trusted,
+                    details: None,
+                    attachments: Vec::new(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&outcome, ToolExecutionOutcome::Error { message } if message.contains("fail-closed")),
+            "{outcome:?}"
         );
     }
 

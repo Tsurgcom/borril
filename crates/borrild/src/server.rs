@@ -2415,6 +2415,8 @@ fn default_hook_timeout_ms() -> u64 {
     15_000
 }
 
+const WIRE_HOOK_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
+
 async fn handle_register_hooks(
     state: &DaemonState,
     conn_id: u64,
@@ -2438,6 +2440,13 @@ async fn handle_register_hooks(
             )));
         }
     }
+    for name in p.hook_timeouts_ms.keys() {
+        if !VALID_HOOK_NAMES.contains(&name.as_str()) {
+            return Err(RpcError::invalid_params(format!(
+                "unknown hook '{name}' in hook_timeouts_ms"
+            )));
+        }
+    }
 
     let mut hooks = p.hooks;
     hooks.sort();
@@ -2452,6 +2461,10 @@ async fn handle_register_hooks(
         state.hub.set_owner_hooks(&owner, Some(reg)).await;
         state.install_hook_router().await;
     }
+    let longest = Duration::from_millis(state.hub.longest_hook_timeout_ms().await);
+    state.runtime.set_hook_timeout(
+        borril_runtime::DEFAULT_HOOK_TIMEOUT.max(longest.saturating_add(WIRE_HOOK_TIMEOUT_MARGIN)),
+    );
 
     Ok(json!({
         "ok": true,
