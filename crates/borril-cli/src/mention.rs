@@ -26,9 +26,68 @@ const IMAGES: &[(&str, &str)] = &[
     ("webp", "image/webp"),
 ];
 
-fn masked(path: &Path, text: &str) -> String {
-    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    borril_kernel::mask_file(&real.to_string_lossy(), text)
+/// The files a mention treats as secret, as the coding agent's `read` tool does.
+#[derive(Clone, Debug)]
+pub struct SecretFiles {
+    patterns: Vec<String>,
+    reads: borril_agent::SecretReads,
+}
+
+impl Default for SecretFiles {
+    fn default() -> Self {
+        Self::from_config(&borril_agent::AgentConfig::default())
+    }
+}
+
+impl SecretFiles {
+    /// The secret files of the agent `config` describes.
+    pub fn from_config(config: &borril_agent::AgentConfig) -> Self {
+        Self {
+            patterns: config.secret_paths.clone(),
+            reads: config.secret_reads,
+        }
+    }
+
+    fn check(&self, real: &Path) -> Secrecy {
+        let home = borril_agent::home_dir();
+        let matching: Vec<&String> = self
+            .patterns
+            .iter()
+            .filter(|pattern| {
+                borril_agent::is_secret_path_against(
+                    real,
+                    home.as_deref(),
+                    std::slice::from_ref(*pattern),
+                )
+            })
+            .collect();
+        if matching.is_empty() {
+            Secrecy::Public
+        } else if self.reads == borril_agent::SecretReads::Mask
+            && matching
+                .iter()
+                .all(|pattern| borril_agent::maskable(pattern))
+        {
+            Secrecy::Masked
+        } else {
+            Secrecy::Refused
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Secrecy {
+    Public,
+    Masked,
+    Refused,
+}
+
+fn masked(real: &Path, secrecy: Secrecy, text: &str) -> String {
+    if secrecy == Secrecy::Masked {
+        borril_kernel::mask_secret_file(text)
+    } else {
+        borril_kernel::mask_file(&real.to_string_lossy(), text)
+    }
 }
 
 /// Wraps a mentioned file's contents for the model.
@@ -44,30 +103,127 @@ pub fn mentioned_path(text: &str) -> Option<String> {
     Some(path.to_string())
 }
 
-/// The media type of an image path, by its extension.
+/// The media type an image path's extension claims; [`collect`] sends the one its bytes show.
 pub fn image_type(path: &Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     IMAGES.iter().find(|(e, _)| *e == ext).map(|(_, t)| *t)
 }
 
-/// The `@` token the cursor is in: where it starts, in characters, and what follows the `@`.
+fn opens_quote(text: &[char], start: usize, at: usize) -> bool {
+    let looks_like_path = matches!(text.get(at + 1), Some('/' | '~'));
+    matches!(text[at], '\'' | '"')
+        && ((at == start && looks_like_path) || (at == start + 1 && text[start] == '@'))
+}
+
+fn spans(text: &[char], open_quote_runs_on: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        if text[at].is_whitespace() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < text.len() && !text[at].is_whitespace() {
+            if opens_quote(text, start, at) {
+                let quote = text[at];
+                at = match text[at + 1..].iter().position(|c| *c == quote) {
+                    Some(len) => at + len + 2,
+                    None if open_quote_runs_on => text.len(),
+                    None => at + 1,
+                };
+            } else if text[at] == '\\' {
+                at = (at + 2).min(text.len());
+            } else {
+                at += 1;
+            }
+        }
+        out.push((start, at));
+    }
+    out
+}
+
+fn unquote(text: &[char]) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    while at < text.len() {
+        if opens_quote(text, 0, at) {
+            let quote = text[at];
+            match text[at + 1..].iter().position(|c| *c == quote) {
+                Some(len) => {
+                    out.extend(&text[at + 1..at + 1 + len]);
+                    at += len + 2;
+                }
+                None => {
+                    out.extend(&text[at + 1..]);
+                    at = text.len();
+                }
+            }
+        } else if text[at] == '\\' && at + 1 < text.len() {
+            out.push(text[at + 1]);
+            at += 2;
+        } else {
+            out.push(text[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+fn words(line: &str) -> Vec<String> {
+    let text: Vec<char> = line.chars().collect();
+    spans(&text, false)
+        .into_iter()
+        .map(|(start, end)| unquote(&text[start..end]))
+        .collect()
+}
+
+/// Writes `path` as an `@` mention that [`collect`] reads back as one path: quoted when it
+/// holds whitespace, a quote or a backslash.
+pub fn mention_of(path: &str) -> String {
+    if !path.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
+        format!("@{path}")
+    } else if !path.contains('"') {
+        format!("@\"{path}\"")
+    } else {
+        let mut out = String::from("@");
+        for c in path.chars() {
+            if c.is_whitespace() || matches!(c, '"' | '\'' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    }
+}
+
+/// The media type of an image, by its leading bytes: PNG, JPEG, GIF or WebP.
+pub fn sniffed_image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// The `@` token the cursor ends: where it starts, in characters, and the path it names so
+/// far, with its quotes and escapes taken off.
 pub fn token_at(text: &[char], cursor: usize) -> Option<(usize, String)> {
     let cursor = cursor.min(text.len());
-    let start = text[..cursor]
-        .iter()
-        .rposition(|c| c.is_whitespace())
-        .map_or(0, |i| i + 1);
-    if text.get(start) != Some(&'@') {
+    let (start, _) = spans(text, true)
+        .into_iter()
+        .find(|(start, end)| *start < cursor && *end == cursor)?;
+    if text[start] != '@' {
         return None;
     }
-    let end = text[start..]
-        .iter()
-        .position(|c| c.is_whitespace())
-        .map_or(text.len(), |i| start + i);
-    if end != cursor && cursor < end {
-        return None;
-    }
-    Some((start, text[start + 1..cursor].iter().collect()))
+    let word = unquote(&text[start..cursor]);
+    Some((start, word.strip_prefix('@').unwrap_or(&word).to_string()))
 }
 
 fn score(query: &str, path: &str) -> Option<i64> {
@@ -159,11 +315,12 @@ fn resolve(token: &str, cwd: &Path) -> PathBuf {
 }
 
 fn candidates(line: &str) -> Vec<(String, bool)> {
-    line.split_whitespace()
+    words(line)
+        .iter()
         .filter_map(|word| {
             let (word, mentioned) = match word.strip_prefix('@') {
                 Some(rest) => (rest, true),
-                None => (word, false),
+                None => (word.as_str(), false),
             };
             let word = word.trim_matches(|c| c == '\'' || c == '"');
             (!word.is_empty()).then(|| (word.to_string(), mentioned))
@@ -173,7 +330,10 @@ fn candidates(line: &str) -> Vec<(String, bool)> {
 
 /// Finds the files a message mentions with `@path`, and image files it names by path, such
 /// as one dropped into the terminal, and reads them as attachments.
-pub fn collect(line: &str, cwd: &Path) -> Mentions {
+///
+/// A file `secrets` marks is masked when its secret rules show it masked and refused
+/// otherwise, as the coding agent's `read` tool treats it.
+pub fn collect(line: &str, cwd: &Path, secrets: &SecretFiles) -> Mentions {
     let mut found = Mentions::default();
     let mut total = 0;
     for (word, mentioned) in candidates(line) {
@@ -183,6 +343,11 @@ pub fn collect(line: &str, cwd: &Path) -> Mentions {
             .map(|w| (w, resolve(w, cwd)))
             .find(|(_, p)| p.is_file());
         let Some((shown, path)) = path else {
+            if mentioned && trimmed.contains(['/', '.']) {
+                found
+                    .problems
+                    .push(format!("{trimmed} names no file and was not attached"));
+            }
             continue;
         };
         let image = image_type(&path);
@@ -190,6 +355,14 @@ pub fn collect(line: &str, cwd: &Path) -> Mentions {
             continue;
         }
         if found.names.iter().any(|n| n == shown) {
+            continue;
+        }
+        let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let secrecy = secrets.check(&real);
+        if secrecy == Secrecy::Refused || (secrecy == Secrecy::Masked && image.is_some()) {
+            found
+                .problems
+                .push(format!("{shown} is a secret file and was not attached"));
             continue;
         }
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -211,13 +384,21 @@ pub fn collect(line: &str, cwd: &Path) -> Mentions {
             continue;
         };
         let part = match image {
-            Some(media_type) => ContentPart::Image {
-                media_type: media_type.into(),
-                data_or_url: base64::engine::general_purpose::STANDARD.encode(&bytes),
+            Some(_) => match sniffed_image_type(&bytes) {
+                Some(media_type) => ContentPart::Image {
+                    media_type: media_type.into(),
+                    data_or_url: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                },
+                None => {
+                    found
+                        .problems
+                        .push(format!("{shown} is not a png, jpeg, gif or webp image"));
+                    continue;
+                }
             },
             None => match String::from_utf8(bytes) {
                 Ok(text) => ContentPart::Text {
-                    text: file_part(shown, &masked(&path, &text)),
+                    text: file_part(shown, &masked(&real, secrecy, &text)),
                 },
                 Err(_) => {
                     found
@@ -285,6 +466,7 @@ mod tests {
         let found = collect(
             "see @src/a.rs, and pic.png plus @blob.bin @missing.rs @src/a.rs",
             &dir,
+            &SecretFiles::default(),
         );
         assert_eq!(found.names, ["src/a.rs", "pic.png"]);
         assert_eq!(
@@ -299,7 +481,10 @@ mod tests {
         );
         assert_eq!(
             found.problems,
-            ["blob.bin is not text or a supported image"]
+            [
+                "blob.bin is not text or a supported image",
+                "missing.rs names no file and was not attached",
+            ]
         );
         assert_eq!(
             mentioned_path(&file_part("src/a.rs", "x")),
@@ -307,7 +492,7 @@ mod tests {
         );
         std::fs::write(dir.join(".env"), "db_password=abc\nPORT=1\n").unwrap();
         std::fs::write(dir.join("cfg.sh"), "export GITHUB_TOKEN=x1y2z3\n").unwrap();
-        let found = collect("@.env @cfg.sh", &dir);
+        let found = collect("@.env @cfg.sh", &dir, &SecretFiles::default());
         assert_eq!(
             found.attachments,
             [
@@ -318,6 +503,119 @@ mod tests {
                     text: "<file path=\"cfg.sh\">\nexport GITHUB_TOKEN=***\n\n</file>".into()
                 },
             ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn images_are_labelled_by_their_bytes_not_their_name() {
+        let dir = std::env::temp_dir().join(format!("borril-mention-sniff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("photo.jpg"), b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::write(dir.join("anim.png"), b"GIF89a").unwrap();
+        std::fs::write(dir.join("x.png"), b"not an image").unwrap();
+        let found = collect("photo.jpg anim.png x.png", &dir, &SecretFiles::default());
+        let types: Vec<&str> = found
+            .attachments
+            .iter()
+            .map(|part| match part {
+                ContentPart::Image { media_type, .. } => media_type.as_str(),
+                _ => panic!("expected an image"),
+            })
+            .collect();
+        assert_eq!(types, ["image/png", "image/gif"]);
+        assert_eq!(
+            found.problems,
+            ["x.png is not a png, jpeg, gif or webp image"]
+        );
+        assert_eq!(sniffed_image_type(b"\xff\xd8\xff\xe0"), Some("image/jpeg"));
+        assert_eq!(
+            sniffed_image_type(b"RIFF\0\0\0\0WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(sniffed_image_type(b"RIFF\0\0\0\0WAVE"), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_with_spaces_are_read_quoted_or_escaped() {
+        let dir =
+            std::env::temp_dir().join(format!("borril-mention-spaces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("my notes.txt"), "hello").unwrap();
+        std::fs::write(dir.join("my pic.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        let pic = dir.join("my pic.png").to_string_lossy().into_owned();
+        let secrets = SecretFiles::default();
+        for line in [
+            "read @\"my notes.txt\" now".to_string(),
+            "read @'my notes.txt', now".to_string(),
+            "read @my\\ notes.txt now".to_string(),
+            format!("read {} now", mention_of("my notes.txt")),
+        ] {
+            let found = collect(&line, &dir, &secrets);
+            assert_eq!(found.names, ["my notes.txt"], "{line}");
+            assert!(found.problems.is_empty(), "{line}");
+        }
+        for line in [format!("'{pic}'"), pic.replace(' ', "\\ ")] {
+            let found = collect(&line, &dir, &secrets);
+            assert_eq!(found.names, [pic.as_str()], "{line}");
+        }
+        let found = collect("explain \"why @my\\ notes.txt fails\"", &dir, &secrets);
+        assert_eq!(found.names, ["my notes.txt"]);
+        let found = collect("don't @my\\ nope.txt", &dir, &secrets);
+        assert!(found.attachments.is_empty());
+        assert_eq!(
+            found.problems,
+            ["my nope.txt names no file and was not attached"]
+        );
+        assert_eq!(mention_of("src/a.rs"), "@src/a.rs");
+        assert_eq!(mention_of("a \"b\".txt"), "@a\\ \\\"b\\\".txt");
+        let typing: Vec<char> = "see @\"my no".chars().collect();
+        assert_eq!(token_at(&typing, typing.len()), Some((4, "my no".into())));
+        let escaped: Vec<char> = "see @my\\ no".chars().collect();
+        assert_eq!(token_at(&escaped, escaped.len()), Some((4, "my no".into())));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_files_are_masked_or_refused_as_the_read_tool_treats_them() {
+        let dir =
+            std::env::temp_dir().join(format!("borril-mention-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "db_password=abc\nPORT=1\n").unwrap();
+        std::fs::write(dir.join("id.key"), "plain words\n").unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            "{\"auth\": \"Ym9iOmh1bnRlcjJwYXNz\"}\n",
+        )
+        .unwrap();
+        let mut config = borril_agent::AgentConfig::default();
+        let real = std::fs::canonicalize(&dir).unwrap();
+        config
+            .secret_paths
+            .push(real.join("auth.json").to_string_lossy().into_owned());
+        let secrets = SecretFiles::from_config(&config);
+        let found = collect("@.env @id.key @auth.json", &dir, &secrets);
+        assert_eq!(found.names, [".env"]);
+        assert_eq!(
+            found.attachments,
+            [ContentPart::Text {
+                text: "<file path=\".env\">\ndb_password=***\nPORT=1\n\n</file>".into()
+            }]
+        );
+        assert_eq!(
+            found.problems,
+            [
+                "id.key is a secret file and was not attached",
+                "auth.json is a secret file and was not attached",
+            ]
+        );
+        config.secret_reads = borril_agent::SecretReads::Deny;
+        let found = collect("@.env", &dir, &SecretFiles::from_config(&config));
+        assert!(found.attachments.is_empty());
+        assert_eq!(
+            found.problems,
+            [".env is a secret file and was not attached"]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -335,7 +633,7 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(dir.join(".env"), dir.join("notes.txt")).unwrap();
         std::os::unix::fs::symlink(dir.join("config.json"), dir.join("settings.txt")).unwrap();
-        let found = collect("@notes.txt @settings.txt", &dir);
+        let found = collect("@notes.txt @settings.txt", &dir, &SecretFiles::default());
         assert_eq!(
             found.attachments,
             [

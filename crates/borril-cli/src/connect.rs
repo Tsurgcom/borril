@@ -1,7 +1,7 @@
 //! Setting up model providers: `borril connect`, the first-run prompt, `/connect`, and the
 //! provider keys the CLI finds in its environment and refuses to use.
 
-use crate::credentials::{Credentials, Loaded, Removal, StoreKind};
+use crate::credentials::{Credentials, Loaded, Removal, StoreKind, check_base_url, check_key};
 use crate::sanitize::clean_line;
 use borril_providers::{ModelCatalog, ModelProvider, ProviderInfo, build_provider};
 use borril_runtime::BorrilRuntime;
@@ -123,16 +123,56 @@ fn read_plain_line() -> std::io::Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-/// Prints `prompt` to stderr and reads an echoed line from stdin.
+/// Prints `prompt` to stderr and reads an echoed line from stdin. On a terminal the keys are
+/// read raw, so Ctrl-C cancels the prompt instead of interrupting the process.
 ///
 /// # Errors
 ///
-/// Returns an error when stdin closes first.
+/// Returns an error when stdin closes first, or `Interrupted` when the person pressed
+/// Ctrl-C, Ctrl-D or Esc at a terminal.
 pub fn read_line(prompt: &str) -> std::io::Result<String> {
     let mut err = std::io::stderr();
     write!(err, "{prompt}")?;
     err.flush()?;
-    read_plain_line()
+    if !std::io::stdin().is_terminal() {
+        return read_plain_line();
+    }
+    crossterm::terminal::enable_raw_mode()?;
+    let result = read_echoed();
+    let _ = crossterm::terminal::disable_raw_mode();
+    writeln!(err)?;
+    result
+}
+
+fn read_echoed() -> std::io::Result<String> {
+    use crossterm::event::{Event, KeyEventKind, read};
+    let mut err = std::io::stderr();
+    let mut text = String::new();
+    loop {
+        let before = text.chars().count();
+        let done = match read()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => masked_key(&mut text, key),
+            Event::Paste(pasted) => {
+                text.push_str(pasted.trim_end_matches(['\r', '\n']));
+                None
+            }
+            _ => None,
+        };
+        write!(err, "{}", echo_change(&text, before))?;
+        err.flush()?;
+        if let Some(done) = done {
+            return done.map(|()| text);
+        }
+    }
+}
+
+fn echo_change(text: &str, before: usize) -> String {
+    let after = text.chars().count();
+    if after < before {
+        "\u{8} \u{8}".repeat(before - after)
+    } else {
+        clean_line(&text.chars().skip(before).collect::<String>())
+    }
 }
 
 /// A provider that now has credentials. Its `Debug` output never shows the key.
@@ -215,10 +255,7 @@ pub fn setup_interactive(
     }
     let mut err = std::io::stderr();
     let _ = writeln!(err, "Set up a model provider");
-    let _ = writeln!(
-        err,
-        "Enter accepts the default; Esc cancels at the key prompt."
-    );
+    let _ = writeln!(err, "Enter accepts the default; Esc or Ctrl-C cancels.");
     for (i, info) in providers.iter().enumerate() {
         let state = if loaded.given.key(&info.id).is_some() {
             "  [key stored]"
@@ -258,23 +295,38 @@ pub fn setup_interactive(
         }
     };
     let (key, base_url) = if is_local(&info) {
-        let url = match read_line(&format!(
-            "Base URL of {} [{}]: ",
-            clean_line(&info.id),
-            clean_line(&info.base_url)
-        )) {
-            Ok(url) if url.trim().is_empty() => info.base_url.clone(),
-            Ok(url) => url,
-            Err(_) => return Ok(None),
-        };
-        (None, Some(url))
+        loop {
+            let url = match read_line(&format!(
+                "Base URL of {} [{}]: ",
+                clean_line(&info.id),
+                clean_line(&info.base_url)
+            )) {
+                Ok(url) if url.trim().is_empty() => info.base_url.clone(),
+                Ok(url) => url,
+                Err(_) => return Ok(None),
+            };
+            match check_base_url(&url) {
+                Ok(()) => break (None, Some(url)),
+                Err(e) => {
+                    let _ = writeln!(err, "{}", clean_line(&e));
+                }
+            }
+        }
     } else {
-        match read_secret(&format!(
-            "API key for {} (not shown; Esc cancels): ",
-            clean_line(&info.id)
-        )) {
-            Ok(key) if !key.trim().is_empty() => (Some(key), None),
-            _ => return Ok(None),
+        loop {
+            let key = match read_secret(&format!(
+                "API key for {} (not shown; Esc cancels): ",
+                clean_line(&info.id)
+            )) {
+                Ok(key) if !key.trim().is_empty() => key,
+                _ => return Ok(None),
+            };
+            match check_key(&key) {
+                Ok(()) => break (Some(key), None),
+                Err(e) => {
+                    let _ = writeln!(err, "{}", clean_line(&e));
+                }
+            }
         }
     };
     let (connected, notice) = store(creds, &info, key.as_deref(), base_url.as_deref(), None)?;
@@ -324,13 +376,18 @@ pub fn guard_keys(runtime: &BorrilRuntime, given: &GivenCredentials) {
 }
 
 /// A model of `provider` to switch to: the coding agent's default when it is that
-/// provider's, else the provider's first model in the catalog.
+/// provider's, else the provider's first model in the catalog that is not deprecated, else
+/// its first model.
 pub fn model_for(catalog: &ModelCatalog, provider: &str) -> Option<String> {
     if borril_agent::DEFAULT_MODEL.split_once('/').map(|(p, _)| p) == Some(provider) {
         return Some(borril_agent::DEFAULT_MODEL.to_string());
     }
     let info = catalog.provider(provider)?;
-    info.models.keys().next().map(|m| format!("{provider}/{m}"))
+    info.models
+        .iter()
+        .find(|(_, model)| !model.deprecated)
+        .or_else(|| info.models.iter().next())
+        .map(|(m, _)| format!("{provider}/{m}"))
 }
 
 /// Loads the stored credentials for a runtime the CLI starts, printing what the keychain
@@ -430,6 +487,7 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
         if url.is_empty() {
             return Err(usage("--base-url needs a non-empty URL".into()));
         }
+        check_base_url(url).map_err(usage)?;
         store(&creds, &info, None, Some(url), kind).map_err(failed)?;
         return Ok(Some(format!(
             "stored the base URL of {} in {}",
@@ -453,6 +511,7 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
                 clean_line(&info.id)
             )));
         }
+        check_base_url(&url).map_err(usage)?;
         store(&creds, &info, None, Some(&url), kind).map_err(failed)?;
         return Ok(Some(format!(
             "{} needs no key; stored its base URL {} in {}",
@@ -471,6 +530,7 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
     if key.trim().is_empty() {
         return Err(usage("no key read from stdin".into()));
     }
+    check_key(&key).map_err(usage)?;
     let (_, notice) = store(&creds, &info, Some(&key), None, kind).map_err(failed)?;
     Ok(Some(match notice {
         Some(notice) => format!("{}: {}", clean_line(&info.id), clean_line(&notice)),
@@ -601,6 +661,19 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     #[test]
+    fn switching_to_a_provider_picks_a_model_that_is_not_deprecated() {
+        let catalog = ModelCatalog::with_builtin_defaults();
+        for info in catalog.providers() {
+            if !info.models.values().any(|m| !m.deprecated) {
+                continue;
+            }
+            let picked = model_for(&catalog, &info.id).unwrap();
+            let name = picked.split_once('/').unwrap().1;
+            assert!(!info.models[name].deprecated, "{picked}");
+        }
+    }
+
+    #[test]
     fn escaping_the_key_prompt_cancels_connect_cleanly() {
         let interrupted = std::io::Error::from(std::io::ErrorKind::Interrupted);
         assert!(classify_secret_input(Err(interrupted)).unwrap().is_none());
@@ -615,6 +688,14 @@ mod tests {
             classify_secret_input(Ok("sk-test".into())).unwrap(),
             Some("sk-test".into())
         );
+    }
+
+    #[test]
+    fn the_echoed_prompt_shows_typing_and_erases_what_is_removed() {
+        assert_eq!(echo_change("ab", 1), "b");
+        assert_eq!(echo_change("a", 2), "\u{8} \u{8}");
+        assert_eq!(echo_change("", 3), "\u{8} \u{8}".repeat(3));
+        assert_eq!(echo_change("x\u{1b}[2J", 1), clean_line("\u{1b}[2J"));
     }
 
     #[test]

@@ -227,15 +227,31 @@ impl Link {
     ///
     /// Returns a description when the line is refused.
     pub async fn submit(&self, text: &str) -> Result<Submitted, String> {
+        self.submit_with_attachments(text, Vec::new()).await
+    }
+
+    /// Sends a line as [`submit`](Self::submit) does, with `attachments`, such as files a
+    /// prompt command's arguments mention, sent along with the message it becomes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the line is refused.
+    pub async fn submit_with_attachments(
+        &self,
+        text: &str,
+        attachments: Vec<ContentPart>,
+    ) -> Result<Submitted, String> {
         match &self.inner {
-            Inner::Local(_, session) => match session.submit(text).await {
-                Ok(SessionInput::Turn(stream)) => Ok(Submitted::Turn(stream.turn_id().into())),
-                Ok(SessionInput::Command(outcome)) => Ok(Submitted::Command(outcome)),
-                Err(RuntimeError::ConfirmationRequired(required)) => {
-                    Ok(Submitted::Confirm(*required))
+            Inner::Local(_, session) => {
+                match session.submit_with_attachments(text, attachments).await {
+                    Ok(SessionInput::Turn(stream)) => Ok(Submitted::Turn(stream.turn_id().into())),
+                    Ok(SessionInput::Command(outcome)) => Ok(Submitted::Command(outcome)),
+                    Err(RuntimeError::ConfirmationRequired(required)) => {
+                        Ok(Submitted::Confirm(*required))
+                    }
+                    Err(e) => Err(e.to_string()),
                 }
-                Err(e) => Err(e.to_string()),
-            },
+            }
             Inner::Remote(remote) => {
                 let reply = match remote
                     .request(
@@ -243,6 +259,7 @@ impl Link {
                         json!({
                             "instance_id": self.id.canonical(),
                             "payload": { "message": text },
+                            "attachments": attachments,
                             "parse_commands": true,
                             "subscribe_deltas": false,
                         }),

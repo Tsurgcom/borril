@@ -87,7 +87,7 @@ You can switch the model during a conversation with `/model`, to any model whose
 
 The mode decides which calls run without asking. Set it with `--mode`, or with `mode` in the `[agent]` table. The default is `ask`.
 
-The coding agent spells two modes with a hyphen. `allow-all` is the runtime's `allow_all` mode. `accept-edits` is the runtime's `ask` mode plus rules that allow the file tools inside the project. The other names match the [permission modes](/docs/concepts/permissions#permission-modes) one to one.
+The coding agent spells two modes with a hyphen. `allow-all` is the runtime's `allow_all` mode. `accept-edits` is the runtime's `ask` mode plus rules that allow the file tools inside the project. When the terminal that runs the agent started in `accept-edits`, `/approvals` offers it as a fourth choice, and choosing any other mode drops those rules until you choose `accept-edits` again. The other names match the [permission modes](/docs/concepts/permissions#permission-modes) one to one.
 
 | Mode | What runs without asking |
 | --- | --- |

@@ -680,17 +680,41 @@ impl Session {
     /// # }
     /// ```
     pub async fn submit(&self, text: &str) -> Result<SessionInput, RuntimeError> {
+        self.submit_with_attachments(text, Vec::new()).await
+    }
+
+    /// Handles a line the user typed, as [`submit`](Self::submit) does, sending
+    /// `attachments`, such as files the line mentions, with the message it becomes.
+    ///
+    /// # Errors
+    ///
+    /// Fails as [`submit`](Self::submit) does, and with [`RuntimeError::Validation`] when
+    /// the line runs a command and there are attachments, which a command can't take.
+    pub async fn submit_with_attachments(
+        &self,
+        text: &str,
+        attachments: Vec<ContentPart>,
+    ) -> Result<SessionInput, RuntimeError> {
         match self
             .runtime
             .parse_input(&self.instance_id.template_id, text)
             .await?
         {
+            crate::ParsedInput::Command { name, .. } if !attachments.is_empty() => {
+                Err(RuntimeError::Validation(format!(
+                    "/{name} runs a command, which can't take attachments"
+                )))
+            }
             crate::ParsedInput::Command { name, args } => Ok(SessionInput::Command(
                 self.invoke_command(&name, args).await?,
             )),
             crate::ParsedInput::Message { text, preamble } => Ok(SessionInput::Turn(
-                self.send_with_preamble(TurnInput::text(text), None, preamble)
-                    .await?,
+                self.send_with_preamble(
+                    TurnInput::text(text).with_attachments(attachments),
+                    None,
+                    preamble,
+                )
+                .await?,
             )),
         }
     }

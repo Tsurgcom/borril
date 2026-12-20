@@ -1142,6 +1142,39 @@ fn read_only_owner_only_agent_flags_are_refused_before_creating_directories() {
 }
 
 #[test]
+fn a_json_agent_without_credentials_names_borril_connect() {
+    let dir = temp_dir("borril_cli_json_agent_no_credentials");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let agent = dir.join("coach.json");
+    std::fs::write(
+        &agent,
+        r#"{"name":"coach","model":"anthropic/claude-sonnet-5-5"}"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_borril"))
+        .arg("run")
+        .arg(&agent)
+        .args(["--temp", "-m", "hi"])
+        .env("USER", "ada")
+        .env("HOME", &home)
+        .env("BORRIL_HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("BORRIL_CREDENTIAL_STORE", "file")
+        .env_remove("BORRIL_CONFIG")
+        .env_remove("BORRIL_MODEL")
+        .env_remove("ANTHROPIC_API_KEY")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("borril connect anthropic"), "{stderr}");
+    assert!(!stderr.contains("not registered"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn jsonl_pre_turn_failures_print_only_an_error_line() {
     let dir = temp_dir("borril_cli_jsonl_validation");
     let home = dir.join("home");
@@ -1239,6 +1272,38 @@ fn connect_a_keyless_provider_from_piped_stdin_stores_only_a_base_url() {
     assert!(!stored.contains("key ="), "{stored}");
     let stdout = String::from_utf8_lossy(&given.stdout);
     assert!(stdout.contains("needs no key"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn connect_refuses_a_key_or_base_url_no_request_could_use_without_echoing_it() {
+    let dir = temp_dir("borril_cli_connect_refusals");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let credentials = home.join("credentials.toml");
+    for (provider, input) in [
+        ("ollama", "sk-oops-this-is-a-key\n"),
+        ("ollama", "localhost:11434\n"),
+        ("anthropic", "sk-sp ace\n"),
+        ("anthropic", "sk-\u{200b}z\n"),
+    ] {
+        let output = connect_with_stdin(&home, provider, input);
+        assert_eq!(output.status.code(), Some(2), "{input:?}: {output:?}");
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!shown.contains(input.trim()), "{input:?}: {shown}");
+        assert!(
+            !std::fs::read_to_string(&credentials)
+                .unwrap_or_default()
+                .contains(input.trim()),
+            "{input:?}"
+        );
+    }
+    let output = connect_with_stdin(&home, "ollama", "http://localhost:11434/v1\n");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

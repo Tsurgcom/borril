@@ -13,7 +13,7 @@ To serve agents to programs instead of a terminal, run the daemon on its own: `b
 | `borril agents list\|show\|history` | Read a database without changing it, even while a host serves it. |
 | `borril agents delete` | Delete an agent's stored conversation and memory for one user or all users. Irreversible. |
 | `borril doctor` | Check the Python SDK, provider credentials, database, profile and sandbox. |
-| `borril connect PROVIDER` | Store a provider's API key for the CLI (read from stdin). `--list`, `--remove PROVIDER`, `--base-url URL` for local providers, `--store keychain\|file`. |
+| `borril connect PROVIDER` | Store a provider's API key for the CLI (read from stdin). `--list`, `--remove PROVIDER`, `--base-url URL` for local providers (an absolute `http://` or `https://` URL), `--store keychain\|file`. Keys with spaces, line breaks or invisible characters are refused. |
 | `borril chat` | Talk to the built-in personal agent (no file). |
 | `borril agent` | The built-in coding agent for the current project. |
 | `borril completions SHELL` | Print a completion script (`bash`, `elvish`, `fish`, `powershell`, `zsh`). |
@@ -59,7 +59,7 @@ borril run [OPTIONS] <FILE>
       --no-tools                 Hide tool calls
 ```
 
-Exit status (run, and chat/agent with a message): `0` completed, `1` failed, `2` usage or configuration error, `3` waits for a person (resume with `--approve`, `--reject`, or `--answer`), `130` interrupted.
+Exit status (run, and chat/agent with a message): `0` completed, `1` failed, `2` usage or configuration error, `3` waits for a person (resume with `--approve`, `--reject`, or `--answer`), `130` interrupted (`129`, `131`, `143` for `SIGHUP`, `SIGQUIT`, `SIGTERM`; the turn is cancelled either way).
 
 `--json` prints one object with `status` (`completed`, `suspended`, ...), `text`, `output`, `cost_usd`, `usage`, `instance_id`, `turn_id`, and for a suspension `interaction_id`, `kind`, `prompt`, `payload` and `dialog`. `--jsonl` prints `{"type":"start",...}`, then `{"type":"event","event":{...}}` per event (the same events the daemon sends to SDKs), then `{"type":"result",...}` with the `--json` fields; a failure before the turn prints `{"type":"error","message":...}`.
 

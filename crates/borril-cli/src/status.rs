@@ -83,6 +83,9 @@ pub struct Status {
     pub mode: Option<PermissionMode>,
     /// Whether the session is in plan mode.
     pub plan: bool,
+    /// Whether edits inside the project run without asking in `ask` mode, so the mode
+    /// shows as `accept-edits`.
+    pub accept_edits: bool,
 }
 
 impl From<&InstanceInspection> for Status {
@@ -97,6 +100,7 @@ impl From<&InstanceInspection> for Status {
             session: info.usage_summary.clone(),
             mode: info.permission_mode,
             plan: info.permission_mode == Some(borril_kernel::PermissionMode::Plan),
+            accept_edits: false,
         }
     }
 }
@@ -306,6 +310,7 @@ pub fn status_report(info: &Status, now_ms: u64) -> Vec<crate::screen::Line> {
         Some(PermissionMode::Plan) => ("plan mode", Style::hue(Hue::Warn).bold()),
         Some(PermissionMode::AllowAll) => ("allow-all", Style::hue(Hue::Warn).bold()),
         Some(PermissionMode::Auto) => ("auto", Style::hue(Hue::Accent)),
+        Some(PermissionMode::Ask) if info.accept_edits => ("accept-edits", Style::default()),
         Some(PermissionMode::Ask) => ("ask", Style::default()),
         None => ("default", Style::hue(Hue::Muted)),
     };
@@ -846,6 +851,7 @@ mod tests {
             },
             mode: Some(PermissionMode::Plan),
             plan: true,
+            accept_edits: false,
         };
         let report = status_report(&info, 10_000);
         let joined = report
@@ -984,6 +990,7 @@ mod tests {
             },
             mode: Some(PermissionMode::Ask),
             plan: false,
+            accept_edits: false,
         };
         assert_eq!(
             status_line(&info, 10_000),

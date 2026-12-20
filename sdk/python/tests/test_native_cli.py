@@ -565,7 +565,9 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await term.expect("One.")
         term.send("/export\r")
         await term.expect("exported to")
-        self.assertEqual(len(list(Path(self.dir.name).glob("borril-export-*.json"))), 1)
+        exports = list(Path(self.dir.name).glob("borril-export-*.json"))
+        self.assertEqual(len(exports), 1)
+        self.assertEqual(exports[0].stat().st_mode & 0o777, 0o600)
         term.send("/fork\r")
         await term.expect("/fork is not available here")
         term.send("/clear\r")
@@ -1131,7 +1133,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
 
-    async def test_an_edit_approval_shows_its_diff_and_the_result_keeps_it(
+    async def test_a_host_edit_approval_shows_its_arguments_and_the_result_its_diff(
         self,
     ) -> None:
         self.mock._responses[:] = [
@@ -1155,8 +1157,8 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await term.expect("approve?")
         text = term.text()
         self.assertIn("⏺ edit_file notes.txt", text)
-        self.assertIn("    - old line", text)
-        self.assertIn("    + new line", text)
+        self.assertIn('"old_string": "old line"', text)
+        self.assertIn('"new_string": "new line"', text)
         self.assertEqual(text.count("? Approve tool 'edit_file'?"), 1)
         self.assertNotIn("Run edit_file?", text)
         self.assertEqual(text.count("1. Approve · Run this call once."), 1)
@@ -1964,6 +1966,64 @@ class TestConnect(unittest.IsolatedAsyncioTestCase):
         self.assertIn("k=none", sent)
         self.assertIn("parent=0", sent)
         self.assertNotIn("sk-ant-env", sent)
+
+    async def test_terminate_and_hangup_stop_a_one_turn_run_and_its_command(
+        self,
+    ) -> None:
+        seed_key(self.home, "anthropic", "sk-mock")
+        for sig, code in ((signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+            with self.subTest(signal=sig.name):
+                pidfile = Path(self.dir.name) / f"{sig.name}.pid"
+                self.mock._responses = [
+                    tool_use(
+                        "b1",
+                        "bash",
+                        {"command": f"echo $$ > {pidfile}; sleep 30; echo end"},
+                    ),
+                    text_reply("Done."),
+                ]
+                proc = subprocess.Popen(
+                    [
+                        str(CLI_BIN),
+                        "agent",
+                        "--temp",
+                        "-m",
+                        "go",
+                        "--json",
+                        "--mode",
+                        "allow-all",
+                        "--no-sandbox",
+                    ],
+                    env=self.env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    cwd=str(self.project),
+                )
+                deadline = time.monotonic() + 30
+                while not (pidfile.exists() and pidfile.read_text().endswith("\n")):
+                    if proc.poll() is not None or time.monotonic() > deadline:
+                        proc.kill()
+                        out, err = proc.communicate()
+                        self.fail(f"bash never started: {out}{err}")
+                    await asyncio.sleep(0.05)
+                pid = int(pidfile.read_text())
+                proc.send_signal(sig)
+                out, err = await asyncio.to_thread(proc.communicate, timeout=30)
+                self.assertEqual(proc.returncode, code, out + err)
+                report = json.loads(out.strip().splitlines()[-1])
+                self.assertEqual(report["status"], "interrupted")
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        break
+                    if time.monotonic() > deadline:
+                        os.kill(pid, signal.SIGKILL)
+                        self.fail("the bash command outlived borril")
+                    await asyncio.sleep(0.05)
 
     async def test_first_run_and_slash_connect_ask_for_a_masked_key(self) -> None:
         self.mock._responses = [text_reply("Hi."), text_reply("Again.")]

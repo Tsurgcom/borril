@@ -33,7 +33,7 @@ The default theme uses your terminal's own sixteen ANSI colours. Choose a named 
 | `>>` at the start | Queue the rest of the line for after the turn. |
 | Shift+Enter, Ctrl+J | Add a line. |
 | `\` at the end of the line | Enter adds a line instead of sending. |
-| Ctrl+G | Edit the message in `$VISUAL`, else `$EDITOR`, else `vi`. |
+| Ctrl+G | Edit the message in `$VISUAL`, else `$EDITOR`, else `vi`. Ctrl+C while the editor runs goes to the editor and leaves the session running. |
 
 [Turns](/docs/concepts/turns) explains how steering and queued messages differ.
 
@@ -100,14 +100,14 @@ Keys
 | `/exit`, `/quit` | Leave. |
 | `/status` | Print a labeled report of the model, permission mode, context, cache timers, tokens and costs. |
 | `/model [model [effort]]` | Open the model selector with no argument (a plain list in plain output), including `default` to go back to the agent's own model; `/model default` takes no effort, and `/model NAME [effort]` switches this conversation to `provider/model`. |
-| `/connect` | Pick a provider and type its API key, which is not shown. Borril stores the key, registers the provider for this session and, if the current model has no credentials, switches to one of the provider's models. It never takes the key as an argument and refuses in a terminal attached to another process or in a read-only view. See [borril connect](/docs/cli/connect). |
+| `/connect` | Pick a provider and type its API key, which is not shown. Esc or Ctrl+C at any of its prompts cancels it and returns to the session. Borril stores the key, registers the provider for this session and, if the current model has no credentials, switches to one of the provider's models. It never takes the key as an argument and refuses in a terminal attached to another process or in a read-only view. See [borril connect](/docs/cli/connect). |
 | `/effort [LEVEL]` | Open the effort selector with no argument, or switch the reasoning effort of the current model directly. In plain output or a terminal too short for the menu, `/effort` lists the current effort and available choices instead. |
-| `/approvals [ask\|auto\|allow-all]` | Choose the approval mode. With no argument it opens a three-choice selector in safety order that marks and highlights the current mode when it is one of the three; in plan mode no choice is marked (use `/plan` or `/approvals ask` to leave it). A valid mode changes it directly and leaves plan mode, and an invalid mode leaves it unchanged and lists the choices. |
+| `/approvals [ask\|auto\|allow-all]` | Choose the approval mode. With no argument it opens a three-choice selector in safety order that marks and highlights the current mode when it is one of the three; in plan mode no choice is marked (use `/plan` or `/approvals ask` to leave it). A valid mode changes it directly and leaves plan mode, and an invalid mode leaves it unchanged and lists the choices. A coding agent this terminal started with `--mode accept-edits` also offers `accept-edits`, after `ask`; `/approvals ask` then makes edits ask again. |
 | `/reasoning` | Show or hide the model's reasoning. |
 | `/compact [instructions]` | Summarize older history now, optionally guided by your instructions. |
 | `/undo [n]` | Take back the last `n` turns, 1 by default. Tool side effects stay done, and the terminal lists the calls that ran. |
 | `/redo` | Bring back what the last `/undo` took back. |
-| `/export` | Export everything stored for this conversation. |
+| `/export` | Export everything stored for this conversation to a new `borril-export-USER-TIME.json` in the current directory, readable only by you, and print its full path. Writes nothing when nothing is stored yet. |
 | `/clear` | Ask for confirmation, then delete this user's conversation, memory and persisted input history. The same agent continues empty. |
 | `/plan` | Toggle plan mode: the agent reads and proposes a plan and changes nothing until you approve it. |
 | `/expand [n]` | Print the full output of a tool call; 1 is the latest. |
@@ -147,7 +147,7 @@ Type `@` to complete a path from the project, the files under the current direct
 › Does @src/orders.py handle partial refunds?
 ```
 
-A text file travels as an attachment that wraps its contents in a `<file path="…">` element, and the message stays as you typed it in the history. Credentials in the file are masked as `***` before it is sent. An image (`png`, `jpg`, `jpeg`, `gif`, `webp`) is attached as an image, and you can name it by path without `@`, for example by dropping it onto the terminal. `~/` expands to your home directory.
+A text file travels as an attachment that wraps its contents in a `<file path="…">` element, and the message stays as you typed it in the history. Credentials in the file are masked as `***` before it is sent. A file the coding agent's [secret files](/docs/cli/coding-agent#secret-files) cover is treated as its `read` tool treats it: a `.env` file is masked and the others are skipped with a warning; with `secret_reads = "deny"` or `"ask"`, every secret file is skipped. An image (`png`, `jpg`, `jpeg`, `gif`, `webp`) is attached as an image, and you can name it by path without `@`, for example by dropping it onto the terminal. Its type is read from its contents rather than its name, so a PNG saved as `photo.jpg` is sent as a PNG. `~/` expands to your home directory. Quote a path that holds a space, as in `@"my notes.txt"`, or escape the space as `my\ notes.txt`; completion inserts the quotes for you. A mention that names no file is reported. Mentions in the arguments of a prompt or skill command, such as `/review @src/orders.py`, are attached to the message the command sends.
 
 | Limit | Value |
 | --- | --- |
@@ -176,6 +176,11 @@ approve? y / n [reason] / a / e · 1-3 or ↑↓/Enter › y
   ⎿ refunded A-1001
 Refunded A-1001.
 ```
+
+An approval hides nothing:
+
+- For the coding agent's `write`, `edit`, `multi_edit` and `edit_lines`, the terminal shows the target path in full, resolved against the project, and marks a target outside the project. In `borril agent` it reads the current file to show the lines the call removes, with their numbers. It also says when `replace_all` replaces every match and when a `write` replaces an existing file, and lists every other argument. Any other tool shows its full arguments.
+- Escape and other control characters show as symbols such as `␛`, and invisible formatting characters as their code points, such as `<U+202E>`.
 
 | Answer | Effect |
 | --- | --- |

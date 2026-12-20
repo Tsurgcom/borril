@@ -286,7 +286,12 @@ pub fn stats(diff: &str) -> (usize, usize) {
 /// Added and removed lines get a `+` or `-` gutter in their colour and, when the diff has
 /// hunk headers, the line number in the new file, or in the old one for a removal.
 pub fn render(diff: &str, max: usize) -> Vec<Line> {
-    let rows = parsed(diff);
+    render_rows(parsed(diff), max)
+}
+
+/// Draws diff lines given as their number, sign and text, like [`render`], with nothing
+/// parsed out of the text.
+pub fn render_rows<T: AsRef<str>>(rows: Vec<(Option<u64>, char, T)>, max: usize) -> Vec<Line> {
     let width = rows
         .iter()
         .filter_map(|r| r.0)
@@ -316,7 +321,7 @@ pub fn render(diff: &str, max: usize) -> Vec<Line> {
             } else {
                 Style::hue(hue)
             };
-            spans.push(Span::new(clean_line(text), style));
+            spans.push(Span::new(clean_line(text.as_ref()), style));
             Line::styled(spans)
         })
         .collect();
@@ -329,14 +334,6 @@ pub fn render(diff: &str, max: usize) -> Vec<Line> {
         )]));
     }
     lines
-}
-
-/// A unified diff of replacing `old` with `new`, without file headers.
-pub fn unified(old: &str, new: &str) -> String {
-    similar::TextDiff::from_lines(old, new)
-        .unified_diff()
-        .context_radius(3)
-        .to_string()
 }
 
 #[cfg(test)]
@@ -379,10 +376,16 @@ mod tests {
             texts(&render("-old\n+new\u{1b}[2J\n", 10)),
             ["- old", "+ new"]
         );
-        let made = unified("a\nb\nc\n", "a\nB\nc\n");
+        let rows = vec![
+            (Some(1), ' ', "a"),
+            (Some(2), '-', "--- a/x"),
+            (Some(2), '+', "+++ b/x"),
+            (None, '⋮', ""),
+            (Some(9), '+', "c"),
+        ];
         assert_eq!(
-            texts(&render(&made, 10)),
-            ["1   a", "2 - b", "2 + B", "3   c"]
+            texts(&render_rows(rows, 10)),
+            ["1   a", "2 - --- a/x", "2 + +++ b/x", "  ⋮ ", "9 + c"]
         );
     }
 

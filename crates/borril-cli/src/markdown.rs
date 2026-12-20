@@ -30,6 +30,7 @@ pub struct Markdown {
     partial: String,
     block: Vec<String>,
     fence: Option<Fence>,
+    held_blank: bool,
     blank_pending: bool,
     started: bool,
     preview_cache: RefCell<Option<Vec<Line>>>,
@@ -66,6 +67,29 @@ fn is_heading(line: &str) -> bool {
     (1..=6).contains(&hashes) && trimmed[hashes..].chars().next().is_none_or(|c| c == ' ')
 }
 
+fn is_list_item(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let after_marker = match trimmed.chars().next() {
+        Some('-' | '*' | '+') => &trimmed[1..],
+        Some(c) if c.is_ascii_digit() => {
+            let digits = trimmed.chars().take_while(char::is_ascii_digit).count();
+            match trimmed[digits..].strip_prefix(['.', ')']) {
+                Some(rest) if digits <= 9 => rest,
+                _ => return false,
+            }
+        }
+        _ => return false,
+    };
+    after_marker.is_empty() || after_marker.starts_with([' ', '\t'])
+}
+
+fn continues_item(line: &str) -> bool {
+    line.starts_with("  ") || line.starts_with('\t')
+}
+
 impl Markdown {
     /// Starts a stream; code is highlighted when a highlighter is given.
     pub fn new(highlighter: Option<Arc<Highlighter>>) -> Self {
@@ -74,6 +98,7 @@ impl Markdown {
             partial: String::new(),
             block: Vec::new(),
             fence: None,
+            held_blank: false,
             blank_pending: false,
             started: false,
             preview_cache: RefCell::new(None),
@@ -113,6 +138,7 @@ impl Markdown {
             let rendered = crate::diff::render(&diff.join("\n"), usize::MAX);
             self.emit(&mut out, rendered);
         }
+        self.held_blank = false;
         self.blank_pending = false;
         self.started = false;
         out
@@ -161,7 +187,16 @@ impl Markdown {
             return vec![self.code_line(&mut code, fence.indent, &partial)];
         }
         let mut lines: Vec<&str> = self.block.iter().map(String::as_str).collect();
-        if !partial.trim().is_empty() {
+        if self.held_blank && !partial.trim().is_empty() && !continues_item(&partial) {
+            let mut shown = render_block(&lines.join("\n"));
+            shown.push(Line::blank());
+            shown.extend(render_block(&partial));
+            return shown;
+        }
+        if !partial.trim().is_empty() && (!self.held_blank || continues_item(&partial)) {
+            if self.held_blank {
+                lines.push("");
+            }
             lines.push(&partial);
         }
         if lines.is_empty() {
@@ -187,7 +222,13 @@ impl Markdown {
             return;
         }
         let text = std::mem::take(&mut self.block).join("\n");
-        let lines = render_block(&text);
+        let mut lines = render_block(&text);
+        if lines.is_empty() {
+            lines = text
+                .lines()
+                .map(|l| Line::styled(vec![Span::new(l.trim(), Style::hue(Hue::Muted).dim())]))
+                .collect();
+        }
         self.emit(out, lines);
     }
 
@@ -224,6 +265,7 @@ impl Markdown {
             return;
         }
         if let Some((marker, len, indent, lang)) = fence_open(line) {
+            self.release_blank(out);
             self.flush_block(out);
             let is_diff = lang == "diff";
             let code = if is_diff {
@@ -243,17 +285,34 @@ impl Markdown {
             return;
         }
         if line.trim().is_empty() {
-            self.flush_block(out);
-            self.blank_pending = true;
+            if self.block.iter().any(|l| is_list_item(l)) {
+                self.held_blank = true;
+            } else {
+                self.flush_block(out);
+                self.blank_pending = true;
+            }
             return;
         }
         if is_heading(line) {
+            self.release_blank(out);
             self.flush_block(out);
             let lines = render_block(line);
             self.emit(out, lines);
             return;
         }
+        if self.held_blank && continues_item(line) {
+            self.held_blank = false;
+            self.block.push(String::new());
+        }
+        self.release_blank(out);
         self.block.push(line.to_string());
+    }
+
+    fn release_blank(&mut self, out: &mut Vec<Line>) {
+        if std::mem::take(&mut self.held_blank) {
+            self.flush_block(out);
+            self.blank_pending = true;
+        }
     }
 }
 
@@ -606,6 +665,58 @@ mod tests {
             whole,
             "one character at a time"
         );
+    }
+
+    const LOOSE: &str = concat!(
+        "1. First item\n",
+        "\n",
+        "    - nested after blank\n",
+        "    - second nested\n",
+        "\n",
+        "2. Second item\n",
+        "\n",
+        "   Continued paragraph of item two.\n",
+        "\n",
+        "See the [guide][1].\n",
+        "\n",
+        "[1]: https://r.example\n",
+    );
+
+    #[test]
+    fn loose_lists_keep_their_nesting_across_blank_lines() {
+        let lines = Markdown::render(LOOSE, None);
+        assert_eq!(
+            texts(&lines),
+            [
+                "1. First item",
+                "   • nested after blank",
+                "   • second nested",
+                "",
+                "2. Second item",
+                "   Continued paragraph of item two.",
+                "",
+                "See the [guide][1].",
+                "",
+                "[1]: https://r.example",
+            ]
+        );
+        let nested = lines
+            .iter()
+            .find(|l| l.text.contains("nested after"))
+            .unwrap();
+        assert!(nested.spans.iter().all(|s| s.style.hue != Hue::Code));
+        let hl = Some(Arc::new(Highlighter::new()));
+        let whole = Markdown::render(LOOSE, hl.clone());
+        for cut in (1..LOOSE.len()).filter(|i| LOOSE.is_char_boundary(*i)) {
+            assert_eq!(streamed(LOOSE, &[cut], &hl), whole, "split at {cut}");
+        }
+    }
+
+    #[test]
+    fn the_preview_shows_text_streaming_after_a_list() {
+        let mut md = Markdown::new(None);
+        assert!(md.push("- a\n\nNext par").is_empty());
+        assert_eq!(texts(&md.preview()), ["• a", "", "Next par"]);
     }
 
     #[test]

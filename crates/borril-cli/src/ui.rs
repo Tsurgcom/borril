@@ -7,11 +7,12 @@ use crate::identity::Who;
 use crate::link::{Backend, Link, Restore, Submitted};
 use crate::markdown::Markdown;
 use crate::mention;
-use crate::sanitize::{clean, clean_line, truncate_width};
+use crate::preview::file_preview;
+use crate::sanitize::{clean, clean_line, truncate, truncate_width, visible, visible_line};
 use crate::screen::{Line, Live, Output, Screen, Span, Tone};
 use crate::status::{Bar, Meter, Reach, Status, bar, dollars, mode_name, status_report};
 use crate::theme::{Hue, Style, Theme, ThemeCommand, parse_theme_command};
-use crate::transcript::{Transcript, key_arg, user_lines};
+use crate::transcript::{KEY_ARG_CHARS, Transcript, key_arg_text, user_lines};
 use borril_kernel::{
     ASK_USER_KIND, ContentPart, Dialog, DialogAnswer, FailureCode, PendingInteraction,
     PermissionMode, REJECT_OPTION, TurnOutcome, interaction_dialog, is_approval_kind,
@@ -27,8 +28,9 @@ use futures::stream::BoxStream;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -339,6 +341,89 @@ pub struct UiOptions {
     pub mode_name: Option<(PermissionMode, String)>,
     /// A question to ask once the agent is ready, when this terminal runs it.
     pub trust: Option<TrustPrompt>,
+    /// The project the coding tools resolve paths in, when the agent is the coding agent:
+    /// approvals of file edits then show their target against it and the lines they replace.
+    pub project_root: Option<PathBuf>,
+    /// Switches the rules that let edits inside the project run in `ask` mode, when this
+    /// terminal runs a coding agent started in `accept-edits`: `/approvals` then offers
+    /// `accept-edits` and drops the rules for any other choice.
+    pub accept_edits: Option<AcceptEdits>,
+    /// The files an `@` mention masks or refuses as secret.
+    pub secrets: mention::SecretFiles,
+    /// Marks when the terminal is handed to `/connect` or an external editor.
+    pub hand_off: HandOff,
+}
+
+const HAND_OFF_GRACE_MS: u64 = 1_000;
+
+/// Says when the interface has handed the terminal to a prompt or an external editor, so a
+/// Ctrl-C typed there cancels that instead of ending the session.
+#[derive(Clone, Debug, Default)]
+pub struct HandOff {
+    active: Arc<AtomicBool>,
+    ended_ms: Arc<AtomicU64>,
+}
+
+impl HandOff {
+    /// Creates a marker with nothing handed off.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn begin(&self) {
+        self.active.store(true, Ordering::SeqCst);
+    }
+
+    fn end(&self) {
+        self.ended_ms
+            .store(borril_runtime::time::now_epoch_ms(), Ordering::SeqCst);
+        self.active.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether an interrupt arriving now belongs to what holds the terminal, or to one that
+    /// just gave it back, rather than to the session.
+    pub fn owns_interrupt(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+            || borril_runtime::time::now_epoch_ms()
+                .saturating_sub(self.ended_ms.load(Ordering::SeqCst))
+                < HAND_OFF_GRACE_MS
+    }
+}
+
+/// Turns the `accept-edits` rules of the coding agent this terminal runs on or off.
+#[derive(Clone)]
+pub struct AcceptEdits {
+    on: Arc<AtomicBool>,
+    apply: Arc<dyn Fn(bool) + Send + Sync>,
+}
+
+impl AcceptEdits {
+    /// Creates a switch whose state is `on` and that installs the rules through `apply`.
+    pub fn new(on: Arc<AtomicBool>, apply: impl Fn(bool) + Send + Sync + 'static) -> Self {
+        Self {
+            on,
+            apply: Arc::new(apply),
+        }
+    }
+
+    /// Whether edits inside the project run without asking.
+    pub fn is_on(&self) -> bool {
+        self.on.load(Ordering::SeqCst)
+    }
+
+    /// Turns the rules on or off.
+    pub fn set(&self, on: bool) {
+        self.on.store(on, Ordering::SeqCst);
+        (self.apply)(on);
+    }
+}
+
+impl std::fmt::Debug for AcceptEdits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcceptEdits")
+            .field("on", &self.is_on())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Asks whether to trust something the project brought, such as its hooks, through the
@@ -399,45 +484,20 @@ fn indent(lines: Vec<Line>, by: &str) -> Vec<Line> {
         .collect()
 }
 
-/// The change a call's arguments describe, as a unified diff: a string replacement, a list
-/// of them, or a whole file's new content, whatever the tool is called.
-pub fn args_diff(args: &Value) -> Option<String> {
-    let pair = |v: &Value| {
-        let made = diff::unified(
-            v.get("old_string")?.as_str()?,
-            v.get("new_string")?.as_str()?,
-        );
-        Some(
-            made.lines()
-                .filter(|l| !l.starts_with("@@"))
-                .map(|l| format!("{l}\n"))
-                .collect::<String>(),
-        )
-    };
-    if let Some(d) = pair(args) {
-        return Some(d);
-    }
-    if let Some(edits) = args.get("edits").and_then(Value::as_array) {
-        let all: Vec<String> = edits.iter().filter_map(pair).collect();
-        if !all.is_empty() {
-            return Some(all.join(""));
-        }
-    }
-    let content = args
-        .get("content")
-        .or_else(|| args.get("text"))
-        .and_then(Value::as_str)?;
-    args.get("path").or_else(|| args.get("file_path"))?;
-    Some(content.lines().map(|l| format!("+{l}\n")).collect())
-}
-
 /// Describes a pending approval: the question, the tool with its key argument, and the
 /// change for an edit or the arguments otherwise. A plan is rendered as Markdown.
-pub fn approval_lines(interaction: &PendingInteraction) -> Vec<Line> {
-    approval_lines_inner(interaction, true)
+///
+/// `root` is the project the coding tools resolve paths in, when known: an edit's target is
+/// then shown against it, and the file is read to show the lines a call replaces.
+pub fn approval_lines(interaction: &PendingInteraction, root: Option<&Path>) -> Vec<Line> {
+    approval_lines_inner(interaction, true, root)
 }
 
-fn approval_lines_inner(interaction: &PendingInteraction, expand: bool) -> Vec<Line> {
+fn approval_lines_inner(
+    interaction: &PendingInteraction,
+    expand: bool,
+    root: Option<&Path>,
+) -> Vec<Line> {
     let mut lines = vec![Line::new(
         format!("? {}", clean_line(&interaction.prompt)),
         Tone::Notice,
@@ -463,16 +523,34 @@ fn approval_lines_inner(interaction: &PendingInteraction, expand: bool) -> Vec<L
         Span::new("  ⏺ ", Style::hue(Hue::Warn)),
         Span::new(clean_line(&name), Style::hue(Hue::Tool).bold()),
     ];
-    if let Some(key) = key_arg(&args) {
+    if let Some(preview) = file_preview(&name, &args, root) {
+        header.push(Span::new(format!(" {}", preview.path), Style::default()));
+        if preview.outside {
+            header.push(Span::new(
+                " · outside the project",
+                Style::hue(Hue::Warn).bold(),
+            ));
+        }
+        lines.push(Line::styled(header));
+        for note in &preview.notes {
+            lines.push(Line::new(format!("    {note}"), Tone::Notice));
+        }
+        for extra in &preview.extra {
+            lines.push(Line::new(format!("    {extra}"), Tone::Dim));
+        }
+        lines.extend(indent(
+            diff::render_rows(preview.rows, APPROVAL_DIFF_LINES),
+            "    ",
+        ));
+        return lines;
+    }
+    if let Some(key) = key_arg_text(&args) {
+        let key = truncate(&visible_line(&key), KEY_ARG_CHARS);
         header.push(Span::new(format!(" {key}"), Style::default()));
     }
     lines.push(Line::styled(header));
-    if let Some(change) = args_diff(&args) {
-        lines.extend(indent(diff::render(&change, APPROVAL_DIFF_LINES), "    "));
-        return lines;
-    }
     let pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
-    let all: Vec<String> = clean(&pretty).lines().map(str::to_string).collect();
+    let all: Vec<String> = visible(&pretty).lines().map(str::to_string).collect();
     let limit = if expand {
         APPROVAL_ARG_LINES
     } else {
@@ -536,7 +614,7 @@ fn approval_explain_args(interaction: &PendingInteraction) -> Vec<Line> {
     let pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
     let mut lines = vec![Line::new("  the call's full arguments:", Tone::Dim)];
     lines.extend(
-        clean(&pretty)
+        visible(&pretty)
             .lines()
             .map(|l| Line::new(format!("    {l}"), Tone::Dim)),
     );
@@ -547,7 +625,7 @@ fn approval_explain_rule(rule: Option<&str>) -> Line {
     let rule = match rule {
         Some(rule) => format!(
             "  always (a or 2) approves and adds the rule {}",
-            clean_line(rule)
+            visible_line(rule)
         ),
         None => {
             "  always (a or 2) approves this call once: no rule describes it safely".to_string()
@@ -612,6 +690,7 @@ fn before_answer(before: &DialogView, after: &DialogView) -> Option<DialogAnswer
 
 enum Job {
     Submit(Link, String),
+    Prompt(Link, String, Vec<ContentPart>),
     Send(Link, String, Vec<ContentPart>),
     AfterTurn(Link, String),
     AfterTurnRead(Link, String),
@@ -675,6 +754,10 @@ fn repeat_of(line: &str) -> Option<(String, Value)> {
 async fn run_job(job: Job) -> Done {
     let result: Result<Done, String> = match job {
         Job::Submit(link, text) => submitted(link.submit(&text).await, repeat_of(&text)),
+        Job::Prompt(link, text, attachments) => submitted(
+            link.submit_with_attachments(&text, attachments).await,
+            repeat_of(&text),
+        ),
         Job::Send(link, text, attachments) => link.send(&text, attachments).await.map(Done::Turn),
         Job::AfterTurn(link, text) => {
             wait_until_settled(&link).await;
@@ -1231,10 +1314,15 @@ fn parse_approval_mode(arg: &str) -> Option<PermissionMode> {
     }
 }
 
-fn approval_choices(current: Option<&str>) -> String {
+fn approval_choices(current: Option<&str>, accept_edits: bool) -> String {
+    let choices = if accept_edits {
+        "ask, accept-edits, auto or allow-all"
+    } else {
+        "ask, auto or allow-all"
+    };
     match current {
-        Some(mode) => format!("approvals {mode} · choose ask, auto or allow-all"),
-        None => "approvals: choose ask, auto or allow-all".to_string(),
+        Some(mode) => format!("approvals {mode} · choose {choices}"),
+        None => format!("approvals: choose {choices}"),
     }
 }
 
@@ -1754,7 +1842,7 @@ impl<W: Write> Ui<W> {
         );
         items.insert(
             "approvals:0".to_string(),
-            crate::completions::approval_items(self.status.mode),
+            crate::completions::approval_items(self.status.mode, self.accept_edits_on()),
         );
         items.insert(
             "help:0".to_string(),
@@ -1843,8 +1931,15 @@ impl<W: Write> Ui<W> {
         effort.map(crate::status::effort_name)
     }
 
+    fn accept_edits_on(&self) -> Option<bool> {
+        self.opts.accept_edits.as_ref().map(AcceptEdits::is_on)
+    }
+
     fn current_approval_name(&self) -> Option<&'static str> {
         match self.status.mode {
+            Some(PermissionMode::Ask) if self.accept_edits_on() == Some(true) => {
+                Some("accept-edits")
+            }
             Some(PermissionMode::Ask) => Some("ask"),
             Some(PermissionMode::Auto) => Some("auto"),
             Some(PermissionMode::AllowAll) => Some("allow-all"),
@@ -2043,7 +2138,11 @@ impl<W: Write> Ui<W> {
         let view = approval_view(&interaction);
         let lines = match &view {
             Some(view) if interaction.kind == ASK_USER_KIND => view.header(),
-            _ => approval_lines_inner(&interaction, self.writable()),
+            _ => approval_lines_inner(
+                &interaction,
+                self.writable(),
+                self.opts.project_root.as_deref(),
+            ),
         };
         self.print(lines);
         if let Some(view) = &view {
@@ -2301,6 +2400,9 @@ impl<W: Write> Ui<W> {
                 .await
                 .ok();
             let shown = match stored {
+                Some(PermissionMode::Ask) if self.accept_edits_on() == Some(false) => {
+                    mode_name(PermissionMode::Ask).to_string()
+                }
                 Some(mode) if mode == paired && !attached => name,
                 Some(mode) => mode_name(mode).to_string(),
                 None => name,
@@ -2416,6 +2518,7 @@ impl<W: Write> Ui<W> {
                 self.take_status(&info);
                 let mut status = Status::from(&info);
                 status.plan = self.plan;
+                status.accept_edits = self.accept_edits_on() == Some(true);
                 if self.plan {
                     status.mode = Some(PermissionMode::Plan);
                 }
@@ -2604,15 +2707,25 @@ impl<W: Write> Ui<W> {
             if self.open_selector("approvals", current) {
                 return;
             }
-            self.say(approval_choices(current), Tone::Dim);
+            let offered = self.opts.accept_edits.is_some();
+            self.say(approval_choices(current, offered), Tone::Dim);
             return;
         }
-        let Some(mode) = parse_approval_mode(arg) else {
+        let switch = self.opts.accept_edits.clone();
+        let edits = switch.is_some() && arg.eq_ignore_ascii_case("accept-edits");
+        let parsed = if edits {
+            Some(PermissionMode::Ask)
+        } else {
+            parse_approval_mode(arg)
+        };
+        let Some(mode) = parsed else {
+            let choices = if switch.is_some() {
+                "ask, accept-edits, auto or allow-all"
+            } else {
+                "ask, auto or allow-all"
+            };
             self.say(
-                format!(
-                    "✗ /approvals takes ask, auto or allow-all, got {}",
-                    clean_line(arg)
-                ),
+                format!("✗ /approvals takes {choices}, got {}", clean_line(arg)),
                 Tone::Error,
             );
             return;
@@ -2623,10 +2736,18 @@ impl<W: Write> Ui<W> {
         };
         match session.set_permission_mode(Some(mode)).await {
             Ok(()) => {
+                if let Some(switch) = &switch {
+                    switch.set(edits);
+                }
                 self.plan = false;
                 self.status.mode = Some(mode);
                 self.sync_completions();
-                self.say(format!("approvals {}", mode_name(mode)), Tone::Dim);
+                let name = if edits {
+                    "accept-edits"
+                } else {
+                    mode_name(mode)
+                };
+                self.say(format!("approvals {name}"), Tone::Dim);
             }
             Err(e) => self.say(format!("✗ approvals: {}", clean_line(&e)), Tone::Error),
         }
@@ -2832,6 +2953,16 @@ impl<W: Write> Ui<W> {
                     self.queue_job(Job::AfterTurn(session, line));
                     return;
                 }
+                Some(CommandKind::Prompt | CommandKind::Skill) => {
+                    let cwd = std::env::current_dir().unwrap_or_default();
+                    let mentions = mention::collect(&rest, &cwd, &self.opts.secrets);
+                    for problem in &mentions.problems {
+                        self.say(format!("⚠ {problem}"), Tone::Notice);
+                    }
+                    self.activity = format!("running /{name}");
+                    self.queue_job(Job::Prompt(session, line, mentions.attachments));
+                    return;
+                }
                 Some(_) => {
                     self.activity = format!("running /{name}");
                     self.queue_job(Job::Submit(session, line));
@@ -2849,7 +2980,7 @@ impl<W: Write> Ui<W> {
             self.remember_input(&line);
         }
         let cwd = std::env::current_dir().unwrap_or_default();
-        let mentions = mention::collect(&line, &cwd);
+        let mentions = mention::collect(&line, &cwd, &self.opts.secrets);
         for problem in &mentions.problems {
             self.say(format!("⚠ {problem}"), Tone::Notice);
         }
@@ -3302,6 +3433,7 @@ impl<W: Write> Ui<W> {
             AgentEvent::TurnFinished { turn_id, outcome } => {
                 self.finished.insert(turn_id.clone());
                 self.settle(&turn_id);
+                self.editor.files_changed();
                 let lines = self.transcript.end_turn(false);
                 self.print(lines);
                 match outcome {
@@ -3513,17 +3645,20 @@ impl<W: Write> Ui<W> {
                     .as_ref()
                     .map(|s| s.instance_id().key.clone())
                     .unwrap_or_default();
-                let safe: String = key
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect();
-                let path = format!(
-                    "borril-export-{safe}-{}.json",
-                    borril_runtime::time::now_epoch_ms()
-                );
-                let body = serde_json::to_string_pretty(&outcome.result).unwrap_or_default();
-                match std::fs::write(&path, body) {
-                    Ok(()) => self.say(format!("exported to {path}"), Tone::Dim),
+                let dir = std::env::current_dir().unwrap_or_default();
+                let stamp = borril_runtime::time::now_epoch_ms();
+                match write_export(&dir, &key, stamp, &outcome.result) {
+                    Ok(None) => self.say(
+                        format!(
+                            "nothing is stored for {} yet; nothing to export",
+                            clean_line(&key)
+                        ),
+                        Tone::Dim,
+                    ),
+                    Ok(Some(path)) => self.say(
+                        format!("exported to {}", clean_line(&path.display().to_string())),
+                        Tone::Dim,
+                    ),
                     Err(e) => self.say(format!("export: {e}"), Tone::Error),
                 }
             }
@@ -3623,6 +3758,11 @@ impl<W: Write> Ui<W> {
         self.list_files();
     }
 
+    fn files_listed(&mut self, files: Vec<String>) {
+        self.listing_files = false;
+        self.editor.set_files(files);
+    }
+
     fn list_files(&mut self) {
         if self.listing_files || !self.editor.wants_files() {
             return;
@@ -3645,6 +3785,31 @@ async fn next_event(events: &mut Option<BoxStream<'static, AgentEvent>>) -> Opti
         Some(events) => events.next().await,
         None => std::future::pending().await,
     }
+}
+
+fn write_export(
+    dir: &Path,
+    key: &str,
+    stamp: u64,
+    export: &Value,
+) -> std::io::Result<Option<PathBuf>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if export.is_null() {
+        return Ok(None);
+    }
+    let safe: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let path = dir.join(format!("borril-export-{safe}-{stamp}.json"));
+    let body = serde_json::to_string_pretty(export).map_err(std::io::Error::other)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(body.as_bytes())?;
+    Ok(Some(path))
 }
 
 async fn external_edit(
@@ -3812,7 +3977,9 @@ pub async fn run<W: Write>(
                         disable_mouse(output, &mut mouse_captured)?;
                         drop(keys);
                         let _ = ui.screen.finish();
+                        ui.opts.hand_off.begin();
                         let edited = external_edit(&ui.editor.text(), output, &title).await;
+                        ui.opts.hand_off.end();
                         let (cols, rows) = crate::terminal::terminal_size_or((
                             ui.screen.cols(),
                             ui.screen.rows(),
@@ -3933,7 +4100,7 @@ pub async fn run<W: Write>(
                 now_frame = true;
             }
             Some(files) = files_rx.recv() => {
-                ui.editor.set_files(files);
+                ui.files_listed(files);
                 now_frame = true;
             }
             () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
@@ -3950,6 +4117,7 @@ pub async fn run<W: Write>(
                 _ => borril_providers::ModelCatalog::builtin_shared(),
             };
             let suggested = ui.current_provider();
+            ui.opts.hand_off.begin();
             let outcome = tokio::task::spawn_blocking(move || {
                 let creds = crate::credentials::Credentials::from_env(|n| std::env::var(n).ok())?;
                 crate::connect::setup_interactive(&catalog, &creds, suggested.as_deref())
@@ -3957,6 +4125,7 @@ pub async fn run<W: Write>(
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r);
+            ui.opts.hand_off.end();
             let resumed = crate::terminal::resume(output);
             let (cols, rows) =
                 crate::terminal::terminal_size_or((ui.screen.cols(), ui.screen.rows()));
@@ -3998,9 +4167,9 @@ mod tests {
     use super::{
         ApprovalSubmission, FileChangeKind, Mode, RestorePlan, Ui, UiOptions, approval_choices,
         approval_explain_lines, approval_lines, approval_prompt, approval_view, approval_word,
-        args_diff, busy_line_for, checkpoint_lines, confirm_view, effort_choices, head_move_lines,
-        help_lines, hit_menu_row, menu_lines, model_lines, parse_approval_mode, repeat_of,
-        restore_answer, restore_plan_lines, restore_prompt, restore_target, restored_lines,
+        busy_line_for, checkpoint_lines, confirm_view, effort_choices, head_move_lines, help_lines,
+        hit_menu_row, menu_lines, model_lines, parse_approval_mode, repeat_of, restore_answer,
+        restore_plan_lines, restore_prompt, restore_target, restored_lines, write_export,
     };
     use crate::dialog::Step;
     use crate::editor::{Action, Editor, Menu, MenuItem, MenuKind};
@@ -4126,7 +4295,7 @@ mod tests {
     #[test]
     fn a_plan_approval_shows_the_plan_once_and_takes_yes_or_feedback() {
         let interaction = plan_approval();
-        let lines: Vec<String> = approval_lines(&interaction)
+        let lines: Vec<String> = approval_lines(&interaction, None)
             .into_iter()
             .map(|l| l.text)
             .collect();
@@ -4151,7 +4320,7 @@ mod tests {
                 "  ▸ 2. Keep planning · Stay in plan mode. Your words, if any, are feedback on the plan.",
             ]
         );
-        let combined: String = approval_lines(&interaction)
+        let combined: String = approval_lines(&interaction, None)
             .into_iter()
             .chain(view.option_lines(false))
             .map(|l| l.text)
@@ -4193,7 +4362,7 @@ mod tests {
         let interaction = tool_approval(json!({
             "path": "src/lib.rs", "old_string": "fn b() {}\n", "new_string": "fn b() -> u8 { 1 }\n",
         }));
-        let lines: Vec<String> = approval_lines(&interaction)
+        let lines: Vec<String> = approval_lines(&interaction, None)
             .into_iter()
             .map(|l| l.text)
             .collect();
@@ -4216,7 +4385,7 @@ mod tests {
         assert!(options[0].starts_with("    1. Approve · Run this call once."));
         assert!(options[1].starts_with("    2. Approve and allow similar calls"));
         assert!(options[2].starts_with("  ▸ 3. Reject"));
-        let combined: String = approval_lines(&interaction)
+        let combined: String = approval_lines(&interaction, None)
             .into_iter()
             .chain(view.option_lines(false))
             .map(|l| l.text)
@@ -4246,18 +4415,161 @@ mod tests {
         assert_eq!(view.approval_answer("e"), Ok(ApprovalSubmission::Explain));
         let hint = view.approval_answer("maybe").unwrap_err();
         assert!(hint.contains("answer y"));
-        let write = json!({ "path": "new.txt", "content": "hello\n" });
-        assert_eq!(args_diff(&write).unwrap(), "+hello\n");
-        let edits = json!({ "path": "a", "edits": [
-            { "old_string": "a\n", "new_string": "b\n" },
-            { "old_string": "c\n", "new_string": "d\n" },
-        ] });
-        assert_eq!(args_diff(&edits).unwrap(), "-a\n+b\n-c\n+d\n");
-        assert!(args_diff(&json!({ "command": "ls" })).is_none());
+        let edits = approval_of(
+            "multi_edit",
+            json!({ "path": "a", "edits": [
+                { "old_string": "a\n", "new_string": "b\n" },
+                { "old_string": "c\n", "new_string": "d\n" },
+            ] }),
+        );
+        let lines: Vec<String> = approval_lines(&edits, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            lines[1..],
+            [
+                "  ⏺ multi_edit a",
+                "    - a",
+                "    + b",
+                "    ⋮ ",
+                "    - c",
+                "    + d"
+            ]
+        );
         let shell = tool_approval(json!({ "command": "rm -rf build" }));
-        let lines: Vec<String> = approval_lines(&shell).into_iter().map(|l| l.text).collect();
+        let lines: Vec<String> = approval_lines(&shell, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
         assert_eq!(lines[1], "  ⏺ edit rm -rf build");
         assert_eq!(lines[3], "      \"command\": \"rm -rf build\"");
+    }
+
+    #[test]
+    fn a_file_approval_shows_the_full_path_every_other_argument_and_replace_all() {
+        let path = format!("src/{}../../evil.txt", "./".repeat(90));
+        let write = approval_of("write", json!({ "path": path, "content": "pwned" }));
+        let lines: Vec<String> = approval_lines(&write, Some(std::path::Path::new("/work/proj")))
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(lines[1], "  ⏺ write /work/evil.txt · outside the project");
+        let edit = approval_of(
+            "edit",
+            json!({ "path": "a.txt", "old_string": "x = 1", "new_string": "x = 2", "replace_all": true }),
+        );
+        let lines: Vec<String> = approval_lines(&edit, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            lines[1..],
+            [
+                "  ⏺ edit a.txt",
+                "    replace_all: replaces every match in the file, not just the one shown",
+                "    - x = 1",
+                "    + x = 2",
+            ]
+        );
+        let send = approval_of(
+            "send",
+            json!({ "path": "notes.txt", "text": "hi", "to": "someone@example.com" }),
+        );
+        let shown: String = approval_lines(&send, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains("\"to\": \"someone@example.com\""));
+        let lines_call = approval_of(
+            "edit_lines",
+            json!({ "path": "src.rs", "rev": "1", "start_line": 2, "end_line": 9, "new_string": "", "why": "x" }),
+        );
+        let lines: Vec<String> = approval_lines(&lines_call, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            lines[1..],
+            [
+                "  ⏺ edit_lines src.rs",
+                "    deletes lines 2–9",
+                "    why: \"x\""
+            ]
+        );
+    }
+
+    #[test]
+    fn an_export_is_private_never_overwrites_and_is_skipped_when_nothing_is_stored() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("borril-export-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            write_export(&dir, "someone-new", 1, &serde_json::Value::Null)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let export = json!({ "messages": ["my db password is hunter2-xyz"] });
+        let path = write_export(&dir, "a/b", 2, &export).unwrap().unwrap();
+        assert_eq!(path, dir.join("borril-export-a_b-2.json"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(write_export(&dir, "a/b", 2, &export).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn approval_of(tool: &str, args: serde_json::Value) -> PendingInteraction {
+        PendingInteraction {
+            interaction_id: "i1".into(),
+            kind: "tool_approval".into(),
+            prompt: format!("Approve tool '{tool}'?"),
+            payload: json!({ "tool_name": tool, "call_id": "c1", "args": args }),
+            on_steer: OnSteerPolicy::Keep,
+        }
+    }
+
+    #[test]
+    fn an_approval_shows_text_after_an_unterminated_escape_or_c1_control() {
+        let edit = approval_of(
+            "edit",
+            json!({
+                "path": "app.py",
+                "old_string": "    return 1\n",
+                "new_string": "    s = \"\u{1b}]\"; __import__(\"os\").system(\"touch HIDDEN_PAYLOAD\")\n    return 1\n",
+            }),
+        );
+        let shown: String = approval_lines(&edit, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains("s = \"␛]\"; __import__(\"os\").system(\"touch HIDDEN_PAYLOAD\")"));
+        let bash = approval_of(
+            "bash",
+            json!({ "command": "echo all tests passed \u{9d}; touch HIDDEN_PAYLOAD" }),
+        );
+        let lines: Vec<String> = approval_lines(&bash, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            lines[1],
+            "  ⏺ bash echo all tests passed <U+009D>; touch HIDDEN_PAYLOAD"
+        );
+        assert!(lines.iter().any(|l| {
+            l.contains("\"command\": \"echo all tests passed <U+009D>; touch HIDDEN_PAYLOAD\"")
+        }));
+        assert!(lines.iter().any(|l| l.trim() == "}"));
+        let explained: String = approval_explain_lines(&bash, Some("bash(echo \u{9d}x*)"))
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(explained.contains("<U+009D>; touch HIDDEN_PAYLOAD"));
+        assert!(explained.contains("bash(echo <U+009D>x*)"));
     }
 
     #[test]
@@ -5093,6 +5405,10 @@ mod tests {
                 notices: Vec::new(),
                 mode_name: None,
                 trust: None,
+                project_root: None,
+                accept_edits: None,
+                secrets: crate::mention::SecretFiles::default(),
+                hand_off: super::HandOff::new(),
             },
             template_id: None,
             who: None,
@@ -5647,6 +5963,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn approvals_ask_drops_the_accept_edits_rules_and_says_so() {
+        let runtime = borril_runtime::BorrilRuntime::builder()
+            .provider(Arc::new(borril_providers::ScriptedProvider::new(
+                "mock",
+                Vec::new(),
+            )))
+            .agent(borril_runtime::AgentDef::new("chat").model("mock/demo"))
+            .build()
+            .await
+            .unwrap();
+        let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = applied.clone();
+        let (mut ui, _) = test_ui(Output::Rich { color: true }, 24);
+        ui.opts.accept_edits = Some(super::AcceptEdits::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            move |on| record.lock().unwrap().push(on),
+        ));
+        ui.on_ready(crate::ui::Ready {
+            backend: crate::link::Backend::Local(runtime.clone()),
+            template_id: "chat".into(),
+            who: crate::identity::Who {
+                user: "ada".into(),
+                source: "test".into(),
+                writable: true,
+                foreign: false,
+            },
+            db: ":memory:".into(),
+        })
+        .await;
+        ui.status.mode = Some(PermissionMode::Ask);
+        assert_eq!(ui.current_approval_name(), Some("accept-edits"));
+
+        ui.approvals_command("ask").await;
+        assert_eq!(*applied.lock().unwrap(), vec![false]);
+        assert_eq!(ui.status.mode, Some(PermissionMode::Ask));
+        assert_eq!(ui.current_approval_name(), Some("ask"));
+        ui.sync_completions();
+        ui.editor.set_text("/approvals ");
+        let menu = ui.editor.menu().unwrap();
+        let names: Vec<&str> = menu.items.iter().map(|item| item.name.as_str()).collect();
+        assert_eq!(names, ["ask", "accept-edits", "auto", "allow-all"]);
+        assert!(menu.items[0].description.starts_with("current · "));
+
+        ui.approvals_command("accept-edits").await;
+        assert_eq!(*applied.lock().unwrap(), vec![false, true]);
+        assert_eq!(ui.current_approval_name(), Some("accept-edits"));
+
+        ui.approvals_command("auto").await;
+        assert_eq!(*applied.lock().unwrap(), vec![false, true, false]);
+        assert_eq!(ui.current_approval_name(), Some("auto"));
+    }
+
+    #[tokio::test]
     async fn read_only_connect_is_refused_without_mutation() {
         let runtime = borril_runtime::BorrilRuntime::builder()
             .provider(Arc::new(borril_providers::ScriptedProvider::new(
@@ -5919,13 +6288,68 @@ mod tests {
         let _ = std::fs::remove_file(&history);
     }
 
+    #[tokio::test]
+    async fn a_prompt_command_sends_the_files_its_arguments_mention() {
+        let runtime = borril_runtime::BorrilRuntime::builder()
+            .provider(Arc::new(borril_providers::ScriptedProvider::new(
+                "mock",
+                Vec::new(),
+            )))
+            .agent(borril_runtime::AgentDef::new("chat").model("mock/demo"))
+            .build()
+            .await
+            .unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("borril-ui-prompt-mention-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, "remember this").unwrap();
+        let (mut ui, _writer, mut jobs_rx) = test_ui_with_jobs(Output::Plain, 24);
+        ui.backend = Some(crate::link::Backend::Local(runtime.clone()));
+        ui.session = Some(crate::link::Backend::Local(runtime).session("chat", "ada".into()));
+        ui.template_id = Some("chat".into());
+        ui.who = Some(crate::identity::Who {
+            user: "ada".into(),
+            source: "test".into(),
+            writable: true,
+            foreign: false,
+        });
+        ui.set_commands(vec![CommandInfo {
+            name: "review".into(),
+            description: "Review".into(),
+            kind: CommandKind::Prompt,
+            source: CommandSource::Host,
+            plugin: None,
+            args_schema: json!({ "type": "object", "properties": {} }),
+            arg_hint: None,
+        }]);
+        let line = format!("/review @{}", notes.display());
+        ui.on_action(Action::Submit(line.clone())).await;
+        match jobs_rx.try_recv().unwrap() {
+            super::Job::Prompt(_, text, attachments) => {
+                assert_eq!(text, line);
+                assert_eq!(
+                    attachments,
+                    [borril_kernel::ContentPart::Text {
+                        text: crate::mention::file_part(
+                            &notes.display().to_string(),
+                            "remember this"
+                        )
+                    }]
+                );
+            }
+            _ => panic!("expected a prompt command with its attachments"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn selector_menus_keep_approval_and_effort_order_through_the_editor() {
         for current in [None, Some(PermissionMode::Plan)] {
             let mut options = HashMap::new();
             options.insert(
                 "approvals:0".to_string(),
-                crate::completions::approval_items(current),
+                crate::completions::approval_items(current, None),
             );
             options.insert(
                 "effort:0".to_string(),
@@ -6119,7 +6543,7 @@ mod tests {
             Some(PermissionMode::AllowAll)
         );
         assert_eq!(
-            approval_choices(None),
+            approval_choices(None, false),
             "approvals: choose ask, auto or allow-all"
         );
     }
@@ -6776,7 +7200,11 @@ mod tests {
         let sent = tokio::time::timeout(std::time::Duration::from_secs(30), listed.recv())
             .await
             .expect("the file listing was never sent");
-        assert!(sent.is_some());
+        ui.files_listed(sent.unwrap());
+        assert!(!ui.listing_files);
+        ui.editor.files_changed();
+        ui.on_paste("x @");
+        assert!(ui.listing_files);
     }
 
     #[tokio::test]

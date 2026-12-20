@@ -13,6 +13,7 @@ use borril_cli::host::{PythonHost, PythonTarget, attach, check_python_sdk, find_
 use borril_cli::identity::{self, Who, login_name};
 use borril_cli::jsonl::{self, Output};
 use borril_cli::link::{Backend, Opened, check_attached, open_or_attach, terminal_label};
+use borril_cli::mention;
 use borril_cli::sanitize::{clean, clean_line, truncate};
 use borril_cli::status::{dollars, tokens};
 use borril_cli::terminal::{self, RawTerminal};
@@ -29,7 +30,6 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio_util::sync::CancellationToken;
 
 const EXIT_COMPLETED: u8 = 0;
 const EXIT_FAILED: u8 = 1;
@@ -148,6 +148,7 @@ struct OneTurn {
     usage: bool,
     reply: Option<Reply>,
     display: Display,
+    project_root: Option<PathBuf>,
 }
 
 /// Reads `--answer QUESTION=OPTION[,OPTION]` and `--answer-text QUESTION=TEXT` into one
@@ -220,6 +221,7 @@ impl OneTurn {
             usage: turn.usage,
             reply,
             display: display.into(),
+            project_root: None,
         })
     }
 }
@@ -554,10 +556,14 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
                 Ok(launched) => launched,
                 Err(attached) => return Ok(attached),
             };
-            if !who.writable
-                && let Some(model) = &model_name
-                && let Err(e) =
-                    ensure_provider(&launched.runtime, &launched.env_providers, model, false).await
+            if let Some(model) = &model_name
+                && let Err(e) = ensure_provider(
+                    &launched.runtime,
+                    &launched.env_providers,
+                    model,
+                    who.writable,
+                )
+                .await
             {
                 Started::Local(Box::new(launched), None).stop().await;
                 return Err(e);
@@ -645,6 +651,15 @@ fn missing_credentials_message(provider: &str, model: &str) -> String {
     )
 }
 
+fn unknown_provider_message(provider: &str, model: &str) -> String {
+    format!(
+        "the {provider:?} provider of {model} is not in this command's model catalog, so \
+         `borril connect` cannot help: define it under [catalog] in the config file this \
+         command reads (`borril chat`, `borril run` and `borril repl` read only the file \
+         BORRIL_CONFIG names), or choose another model with --model or BORRIL_MODEL"
+    )
+}
+
 struct PlaceholderProvider {
     id: String,
 }
@@ -698,6 +713,9 @@ async fn ensure_provider(
         return Ok(());
     }
     if writable {
+        if !provider.is_empty() && runtime.catalog().provider(provider).is_none() {
+            return Err(unknown_provider_message(provider, model));
+        }
         return Err(missing_credentials_message(provider, model));
     }
     if !provider.is_empty()
@@ -984,6 +1002,9 @@ async fn agent_command(args: CodingArgs) -> Result<ExitCode, ExitCode> {
         )),
         owner_only,
         trust,
+        project_root: Some(coding.root.clone()),
+        accept_edits: None,
+        secrets: mention::SecretFiles::from_config(&coding.config),
     };
     Ok(exit_code(
         interactive_until_exit(
@@ -1068,6 +1089,46 @@ struct Banner {
     mode_name: Option<(borril_runtime::PermissionMode, String)>,
     owner_only: Vec<&'static str>,
     trust: Option<ui::TrustPrompt>,
+    project_root: Option<PathBuf>,
+    accept_edits: Option<ui::AcceptEdits>,
+    secrets: mention::SecretFiles,
+}
+
+fn accept_edits_switch(
+    target: &Target,
+    started: &Started,
+    on: &Arc<AtomicBool>,
+) -> Option<ui::AcceptEdits> {
+    let (Target::Coding(coding), Started::Local(launched, _)) = (target, started) else {
+        return None;
+    };
+    if coding.config.mode != borril_agent::Mode::AcceptEdits {
+        return None;
+    }
+    let runtime = launched.runtime.clone();
+    let user = launched
+        .prepared
+        .config_file
+        .as_ref()
+        .map(|f| f.permission_rules(launched.prepared.profile))
+        .unwrap_or_default();
+    let extensions = coding.extensions.clone();
+    let config = coding.config.clone();
+    let switch = ui::AcceptEdits::new(on.clone(), move |on| {
+        let mut config = config.clone();
+        config.mode = if on {
+            borril_agent::Mode::AcceptEdits
+        } else {
+            borril_agent::Mode::Ask
+        };
+        runtime.set_developer_permission_rules(rules_with_project(
+            &extensions.project,
+            &user,
+            &config,
+        ));
+    });
+    switch.set(switch.is_on());
+    Some(switch)
 }
 
 fn untrusted_hooks(coding: &Coding) -> bool {
@@ -1275,6 +1336,7 @@ async fn interactive_until_exit(
     } else {
         target
     };
+    let edits_on = Arc::new(AtomicBool::new(true));
     loop {
         let (started, link) = start(target.clone(), who.clone(), true).await?;
         if matches!(started, Started::Attached) && !banner.owner_only.is_empty() {
@@ -1291,12 +1353,14 @@ async fn interactive_until_exit(
                 }
             ));
         }
+        let mut shown = banner.clone();
+        shown.accept_edits = accept_edits_switch(&target, &started, &edits_on);
         let code = interactive(
             link,
             display.into(),
             Some(selected_theme.clone()),
             label.clone(),
-            banner.clone(),
+            shown,
         )
         .await;
         started.stop().await;
@@ -1334,6 +1398,7 @@ async fn interactive(
         Some(theme) => theme,
         None => resolve_cli_theme(display.theme.as_deref())?,
     };
+    let hand_off = ui::HandOff::new();
     let opts = UiOptions {
         reasoning: display.reasoning,
         tools: display.tools,
@@ -1343,28 +1408,50 @@ async fn interactive(
         notices: banner.notices,
         mode_name: banner.mode_name,
         trust: banner.trust,
+        project_root: banner.project_root,
+        accept_edits: banner.accept_edits,
+        secrets: banner.secrets,
+        hand_off: hand_off.clone(),
     };
+    let signalled = stop_signals(Some(hand_off));
+    let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;
+    let title = guard.title_state();
+    let result = tokio::select! {
+        result = ui::run(link, stdout, size, opts, title) => result,
+        code = signalled => Ok(i32::from(code)),
+    };
+    drop(guard);
+    result.map_err(|e| format!("terminal error: {e}"))
+}
+
+fn stop_signals(
+    hand_off: Option<ui::HandOff>,
+) -> impl std::future::Future<Output = u8> + Send + 'static {
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt()).ok();
     let mut quit = signal(SignalKind::quit()).ok();
     let mut terminate = signal(SignalKind::terminate()).ok();
     let mut hangup = signal(SignalKind::hangup()).ok();
-    let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;
-    let title = guard.title_state();
-    let signalled = async {
+    async move {
         tokio::select! {
-            _ = wait_signal(&mut interrupt) => 130,
+            _ = wait_interrupt(&mut interrupt, hand_off.as_ref()) => EXIT_INTERRUPTED,
             _ = wait_signal(&mut quit) => 131,
             _ = wait_signal(&mut terminate) => 143,
             _ = wait_signal(&mut hangup) => 129,
         }
-    };
-    let result = tokio::select! {
-        result = ui::run(link, stdout, size, opts, title) => result,
-        code = signalled => Ok(code),
-    };
-    drop(guard);
-    result.map_err(|e| format!("terminal error: {e}"))
+    }
+}
+
+async fn wait_interrupt(
+    signal: &mut Option<tokio::signal::unix::Signal>,
+    hand_off: Option<&ui::HandOff>,
+) {
+    loop {
+        wait_signal(signal).await;
+        if !hand_off.is_some_and(ui::HandOff::owns_interrupt) {
+            return;
+        }
+    }
 }
 
 async fn wait_signal(signal: &mut Option<tokio::signal::unix::Signal>) {
@@ -1494,7 +1581,11 @@ fn read_message(message: Option<String>) -> Result<String, String> {
     Ok(message)
 }
 
-fn suspended_report(report: &mut Value, interaction: &borril_kernel::PendingInteraction) -> u8 {
+fn suspended_report(
+    report: &mut Value,
+    interaction: &borril_kernel::PendingInteraction,
+    root: Option<&Path>,
+) -> u8 {
     report["status"] = json!("suspended");
     report["interaction_id"] = json!(interaction.interaction_id);
     report["kind"] = json!(interaction.kind);
@@ -1530,7 +1621,7 @@ fn suspended_report(report: &mut Value, interaction: &borril_kernel::PendingInte
             );
         }
         _ => {
-            for line in borril_cli::ui::approval_lines(interaction)
+            for line in borril_cli::ui::approval_lines(interaction, root)
                 .into_iter()
                 .skip(1)
             {
@@ -1600,6 +1691,8 @@ async fn turn(
     key: &str,
     opts: OneTurn,
 ) -> Result<(u8, Value), String> {
+    let root = opts.project_root.clone();
+    let root = root.as_deref();
     let session = runtime.session(&ready.template_id, key);
     let mut report = json!({
         "user": key,
@@ -1637,7 +1730,7 @@ async fn turn(
         }
         (None, Some(pending)) => {
             write_start_line(runtime, ready, key, output).await;
-            let code = suspended_report(&mut report, &pending);
+            let code = suspended_report(&mut report, &pending, root);
             return Ok((code, report));
         }
         (None, None) => {
@@ -1659,19 +1752,12 @@ async fn turn(
     let mut reasoning_open = false;
     let mut cost = 0.0;
     let mut outcome = None;
-    let interrupted = CancellationToken::new();
-    let watcher = {
-        let interrupted = interrupted.clone();
-        tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                interrupted.cancel();
-            }
-        })
-    };
+    let mut watcher = tokio::spawn(stop_signals(None));
     loop {
         let event = tokio::select! {
             event = stream.next() => event,
-            () = interrupted.cancelled() => {
+            code = &mut watcher => {
+                let code = code.unwrap_or(EXIT_INTERRUPTED);
                 session.cancel().await;
                 finish_interrupted_output(
                     &mut out,
@@ -1680,9 +1766,8 @@ async fn turn(
                     message_open,
                     reasoning_open,
                 );
-                watcher.abort();
                 report["status"] = json!("interrupted");
-                return Ok((EXIT_INTERRUPTED, report));
+                return Ok((code, report));
             }
         };
         let Some(event) = event else { break };
@@ -1766,7 +1851,7 @@ async fn turn(
             report["usage"] = serde_json::to_value(usage).unwrap_or_default();
             EXIT_COMPLETED
         }
-        Some(Err(interaction)) => suspended_report(&mut report, &interaction),
+        Some(Err(interaction)) => suspended_report(&mut report, &interaction, root),
         Some(Ok(TurnOutcome::Failed {
             code,
             detail,
@@ -1833,7 +1918,7 @@ async fn turn(
             EXIT_FAILED
         }
         Some(Ok(TurnOutcome::Suspended { interaction, .. })) => {
-            suspended_report(&mut report, &interaction)
+            suspended_report(&mut report, &interaction, root)
         }
         None => {
             report["status"] = json!("failed");
@@ -1870,8 +1955,11 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
     }
 }
 
-async fn run_target(target: Target, who: Who, opts: OneTurn) -> ExitCode {
+async fn run_target(target: Target, who: Who, mut opts: OneTurn) -> ExitCode {
     let output = opts.output;
+    if let Target::Coding(coding) = &target {
+        opts.project_root = Some(coding.root.clone());
+    }
     if !who.writable {
         return turn_error(output, &who.refusal());
     }
@@ -2727,6 +2815,11 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
     .await
     .map_err(|e| e.to_string())
     .and_then(|r| r);
+    if let Ok((_, loaded, _)) = &store {
+        for problem in &loaded.problems {
+            doctor.check("warn", "credentials", problem.clone());
+        }
+    }
     let credentials = match &store {
         Ok((path, loaded, kind)) => json!({
             "store": kind,
@@ -3209,8 +3302,14 @@ fn import_keys(present: &[(String, String, String)]) {
             "{var} is set, but borril no longer reads provider keys from the environment. \
              Import it into Borril's credential store? [y/N] "
         );
-        let yes = borril_cli::connect::read_line(&question)
-            .is_ok_and(|a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes"));
+        let answer = borril_cli::connect::read_line(&question);
+        if answer
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
+        {
+            std::process::exit(i32::from(EXIT_INTERRUPTED));
+        }
+        let yes = answer.is_ok_and(|a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes"));
         let Some(info) = catalog.provider(provider) else {
             continue;
         };
@@ -3545,10 +3644,17 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let err = ensure_provider(&runtime, &[], "mock/demo", true)
+        let err = ensure_provider(&runtime, &[], "anthropic/claude-sonnet-5-5", true)
             .await
             .unwrap_err();
         assert!(err.contains("no credentials for"), "{err}");
+        assert!(err.contains("borril connect anthropic"), "{err}");
+        let err = ensure_provider(&runtime, &[], "mock/demo", true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("not in this command's model catalog"), "{err}");
+        assert!(err.contains("BORRIL_CONFIG"), "{err}");
+        assert!(!err.contains("no credentials for"), "{err}");
         assert!(
             !runtime
                 .list_providers()

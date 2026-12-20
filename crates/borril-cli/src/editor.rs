@@ -94,6 +94,7 @@ pub struct Editor {
     commands: Vec<MenuItem>,
     arguments: HashMap<String, Vec<MenuItem>>,
     files: Option<Vec<String>>,
+    files_stale: bool,
     menu_selected: usize,
     menu_offset: usize,
     menu_rows: Option<usize>,
@@ -123,7 +124,11 @@ fn clean_input(text: &str) -> String {
             normalized.push(c);
         }
     }
-    crate::sanitize::clean(&normalized)
+    normalized
+        .split('\t')
+        .map(crate::sanitize::clean)
+        .collect::<Vec<_>>()
+        .join("\t")
 }
 
 fn fuzzy_score(query: &str, name: &str) -> Option<i64> {
@@ -235,13 +240,22 @@ impl Editor {
     /// Gives the `@` menu the project's files.
     pub fn set_files(&mut self, files: Vec<String>) {
         self.files = Some(files);
+        self.files_stale = false;
         self.menu_selected = 0;
         self.menu_offset = 0;
     }
 
-    /// Whether an `@` is being typed and the project's files are not listed yet.
+    /// Marks the listed files as possibly out of date, such as after a turn whose tools may
+    /// have changed them, so the next `@` lists them again; the old list shows meanwhile.
+    pub fn files_changed(&mut self) {
+        self.files_stale = true;
+    }
+
+    /// Whether an `@` is being typed and the project's files are not listed yet, or may have
+    /// changed since they were.
     pub fn wants_files(&self) -> bool {
-        self.files.is_none() && mention::token_at(&self.buffer, self.cursor).is_some()
+        (self.files.is_none() || self.files_stale)
+            && mention::token_at(&self.buffer, self.cursor).is_some()
     }
 
     /// Tells the editor whether a turn is running, which makes Alt+Enter and Tab queue the
@@ -725,11 +739,8 @@ impl Editor {
                 let Some((start, _)) = mention::token_at(&self.buffer, self.cursor) else {
                     return;
                 };
-                let end = self.buffer[start..]
-                    .iter()
-                    .position(|c| c.is_whitespace())
-                    .map_or(self.buffer.len(), |i| start + i);
-                let insert: Vec<char> = format!("@{name} ").chars().collect();
+                let end = self.cursor.min(self.buffer.len());
+                let insert: Vec<char> = format!("{} ", mention::mention_of(name)).chars().collect();
                 let len = insert.len();
                 self.record_undo(false);
                 self.buffer.splice(start..end, insert);
@@ -1345,7 +1356,7 @@ mod tests {
         e.handle(key(KeyCode::Backspace));
         assert_eq!(e.text(), "ello");
         e.paste("\u{1b}[2J x\r\ny\tz");
-        assert_eq!(e.text(), "ello x\ny    z");
+        assert_eq!(e.text(), "ello x\ny\tz");
         e.set_text("a\u{1b}[31mb");
         assert_eq!(e.text(), "ab");
 
@@ -1429,6 +1440,11 @@ mod tests {
         assert_eq!(e.text(), "one\ntwo\nthree\nfour");
         e.set_text("a\rb\r\nc");
         assert_eq!(e.text(), "a\nb\nc");
+        let mut e = Editor::new();
+        e.paste("all:\n\tgo build\nname\tqty\u{1b}[31m\u{200c}");
+        assert_eq!(e.text(), "all:\n\tgo build\nname\tqty\u{200c}");
+        e.set_text("a\tb");
+        assert_eq!(e.text(), "a\tb");
         let mut e = Editor::new();
         typed(&mut e, "éé");
         e.handle(with(KeyCode::Char('z'), KeyModifiers::CONTROL));
@@ -2032,6 +2048,21 @@ mod tests {
         assert!(e.accept_menu_row(0));
         assert_eq!(e.text(), "look at @README.md ");
 
+        e.set_text("look at @");
+        assert!(!e.wants_files());
+        e.files_changed();
+        assert!(e.wants_files());
+        assert_eq!(e.menu().unwrap().kind, MenuKind::File);
+        e.set_files(vec!["README.md".into(), "new.rs".into()]);
+        assert!(!e.wants_files());
+        assert_eq!(names(&e.menu().unwrap()), ["new.rs", "README.md"]);
+
+        e.set_text("look at @\"my no");
+        e.set_files(vec!["my notes.txt".into()]);
+        assert_eq!(e.menu().unwrap().kind, MenuKind::File);
+        assert!(e.accept_menu_row(0));
+        assert_eq!(e.text(), "look at @\"my notes.txt\" ");
+
         let mut options = std::collections::HashMap::new();
         options.insert("pick:0".to_string(), vec![item("one"), item("two")]);
         e.set_argument_items(options);
@@ -2129,7 +2160,7 @@ mod tests {
         e.set_text("read @");
         assert!(e.menu().is_some());
         assert!(e.accept_menu_row(0));
-        assert_eq!(e.text(), "read @bad name.txt ");
+        assert_eq!(e.text(), "read @\"bad name.txt\" ");
         assert!(
             !e.text()
                 .chars()

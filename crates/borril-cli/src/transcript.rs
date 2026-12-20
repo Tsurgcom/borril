@@ -38,7 +38,7 @@ const COLLAPSED_DIFF: usize = 14;
 const EXPANDED_MAX: usize = 2_000;
 const RUNNING_TAIL: usize = 3;
 const KEPT_BLOCKS: usize = 100;
-const KEY_ARG_CHARS: usize = 80;
+pub(crate) const KEY_ARG_CHARS: usize = 80;
 const LIST_ITEM_LIMIT: usize = 20;
 const LIST_DETAIL_LIMIT: usize = 4;
 
@@ -105,6 +105,11 @@ impl ToolBlock {
 
 /// The argument that says what a call is about, such as its path or command.
 pub fn key_arg(args: &Value) -> Option<String> {
+    key_arg_text(args).map(|text| truncate(&clean_line(&text), KEY_ARG_CHARS))
+}
+
+/// The argument that says what a call is about, uncleaned and in full.
+pub fn key_arg_text(args: &Value) -> Option<String> {
     let map = args.as_object()?;
     let value = KEY_ARGS
         .iter()
@@ -115,7 +120,7 @@ pub fn key_arg(args: &Value) -> Option<String> {
         None if map.is_empty() => return None,
         None => serde_json::to_string(args).ok()?,
     };
-    Some(truncate(&clean_line(&text), KEY_ARG_CHARS))
+    Some(text)
 }
 
 /// The key argument read from arguments still being streamed, such as the path of a file

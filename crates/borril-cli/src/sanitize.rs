@@ -20,6 +20,37 @@ pub fn clean(text: &str) -> String {
     out
 }
 
+/// Shows every character of text a person is asked to approve, with nothing dropped.
+///
+/// Newlines are kept and a tab becomes four spaces. Escape and other C0 controls are drawn
+/// as their control pictures, such as `␛`, and C1 controls and bidirectional overrides as
+/// their code points, such as `<U+202E>`, so text after them stays on screen and the reader
+/// sees that something unusual is there.
+pub fn visible(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push('\n'),
+            '\t' => out.push_str("    "),
+            '\u{7f}' => out.push('␡'),
+            c if (c as u32) < 0x20 => {
+                out.push(char::from_u32(0x2400 + c as u32).unwrap_or('�'));
+            }
+            c if c.is_control() || is_bidi(c) => {
+                out.push_str(&format!("<U+{:04X}>", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Shows one line of text a person is asked to approve, like [`visible`], with each newline
+/// drawn as `␤`.
+pub fn visible_line(text: &str) -> String {
+    visible(text).replace('\n', "␤")
+}
+
 /// Characters that may appear in the text of a message, tool output or a terminal label.
 pub(crate) fn printable(text: &str) -> impl Iterator<Item = char> + '_ {
     text.chars().filter(|&c| !c.is_control() && !is_bidi(c))
@@ -29,7 +60,7 @@ fn is_bidi(c: char) -> bool {
     matches!(
         c,
         '\u{061c}'
-            | '\u{200b}'..='\u{200f}'
+            | '\u{200e}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
@@ -101,24 +132,37 @@ fn skip_escape(chars: &mut Chars<'_>) {
 }
 
 fn skip_csi(chars: &mut Chars<'_>) {
-    for c in chars.by_ref() {
+    while let Some(&c) = chars.peek() {
         if ('@'..='~').contains(&c) {
+            chars.next();
             break;
         }
+        if !(' '..='?').contains(&c) {
+            break;
+        }
+        chars.next();
     }
 }
 
+const MAX_STRING_SEQUENCE: usize = 4096;
+
 fn skip_string(chars: &mut Chars<'_>) {
-    while let Some(c) = chars.next() {
-        match c {
-            '\u{7}' | '\u{9c}' => break,
-            '\u{1b}' => {
-                if chars.peek() == Some(&'\\') {
-                    chars.next();
-                }
-                break;
+    let mut probe = chars.clone();
+    for _ in 0..MAX_STRING_SEQUENCE {
+        match probe.next() {
+            None | Some('\n') => return,
+            Some('\u{7}' | '\u{9c}') => {
+                *chars = probe;
+                return;
             }
-            _ => {}
+            Some('\u{1b}') => {
+                if probe.peek() == Some(&'\\') {
+                    probe.next();
+                }
+                *chars = probe;
+                return;
+            }
+            Some(_) => {}
         }
     }
 }
@@ -139,11 +183,52 @@ mod tests {
         assert_eq!(clean("a\u{9b}2Jb"), "ab");
         assert_eq!(clean("left\u{202e}thgir"), "leftthgir");
         assert_eq!(
-            clean("ace\u{061c}mark \u{200b}zw \u{2060}wj \u{feff}bom"),
-            "acemark zw wj bom"
+            clean("ace\u{061c}mark \u{200e}lrm \u{2066}iso \u{2060}wj \u{feff}bom"),
+            "acemark lrm iso wj bom"
         );
         assert_eq!(clean("one\ntwo\tthree"), "one\ntwo    three");
         assert_eq!(clean("\u{1b}(Bok"), "ok");
+    }
+
+    #[test]
+    fn joiners_and_zero_width_spaces_are_kept() {
+        let persian = "می\u{200c}خواهم";
+        assert_eq!(clean(persian), persian);
+        let family = "👨\u{200d}👩\u{200d}👧";
+        assert_eq!(clean(family), family);
+        assert_eq!(clean("a\u{200b}b"), "a\u{200b}b");
+        assert_eq!(printable(family).collect::<String>(), family);
+        assert_eq!(clean("a\u{200f}b\u{202e}c\u{2066}d"), "abcd");
+    }
+
+    #[test]
+    fn an_unterminated_sequence_drops_only_its_introducer() {
+        assert_eq!(
+            clean("s = \"\u{1b}]\"; os.system(\"touch HIDDEN_PAYLOAD\")\nnext"),
+            "s = \"\"; os.system(\"touch HIDDEN_PAYLOAD\")\nnext"
+        );
+        assert_eq!(clean("a\u{1b}Pdata\nb\u{7}c"), "adata\nbc");
+        assert_eq!(
+            clean("echo ok \u{9d}; touch HIDDEN_PAYLOAD\"\n}"),
+            "echo ok ; touch HIDDEN_PAYLOAD\"\n}"
+        );
+        assert_eq!(clean("a\u{9b}2\nJb"), "a\nJb");
+        assert_eq!(clean("x\u{9d}title\u{9c}y"), "xy");
+    }
+
+    #[test]
+    fn visible_text_drops_nothing() {
+        assert_eq!(
+            visible("s = \"\u{1b}]\"; touch HIDDEN_PAYLOAD\n\tok"),
+            "s = \"␛]\"; touch HIDDEN_PAYLOAD\n    ok"
+        );
+        assert_eq!(
+            visible("echo \u{9d}; touch HIDDEN_PAYLOAD\u{9c}"),
+            "echo <U+009D>; touch HIDDEN_PAYLOAD<U+009C>"
+        );
+        assert_eq!(visible("a\rb\u{7f}\u{0}"), "a␍b␡␀");
+        assert_eq!(visible("left\u{202e}thgir"), "left<U+202E>thgir");
+        assert_eq!(visible_line("one\ntwo"), "one␤two");
     }
 
     #[test]
