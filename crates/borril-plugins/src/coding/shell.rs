@@ -126,6 +126,24 @@ fn hides_bus(approved_by_person: bool) -> bool {
     !approved_by_person || super::sealed::HIDE_SESSION_BUS_FROM_APPROVED
 }
 
+fn runtime_dirs(env: &[(OsString, OsString)], root: &Path) -> Vec<PathBuf> {
+    let configured = env
+        .iter()
+        .find(|(name, _)| name == "XDG_RUNTIME_DIR")
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|path| path.is_absolute());
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in std::iter::once(PathBuf::from("/run/user")).chain(configured) {
+        if path.is_dir()
+            && !root.starts_with(&path)
+            && !out.iter().any(|hidden| path.starts_with(hidden))
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
 const SANDBOX_TMP_DIRS: &[(&str, &str)] = &[
     ("TMPDIR", "/tmp/borril-sandbox/tmp"),
     ("XDG_CACHE_HOME", "/tmp/borril-sandbox/cache"),
@@ -426,7 +444,13 @@ impl Shell {
         self.probed.get_or_init(|| sandbox.check()).await.clone()
     }
 
-    fn sandbox_args(&self, sandbox: &OsSandbox, command: &str, cx: &SandboxCall) -> Vec<OsString> {
+    fn sandbox_args(
+        &self,
+        sandbox: &OsSandbox,
+        command: &str,
+        cx: &SandboxCall,
+        env: &[(OsString, OsString)],
+    ) -> Vec<OsString> {
         let mut args: Vec<OsString> = [
             "--ro-bind",
             "/",
@@ -449,6 +473,7 @@ impl Shell {
             "/tmp/borril-sandbox/state",
             "--dir",
             "/tmp/borril-sandbox/runtime",
+            "--new-session",
             "--die-with-parent",
             "--unshare-pid",
             "--unshare-ipc",
@@ -458,6 +483,11 @@ impl Shell {
         .to_vec();
         if !sandbox.network || cx.plan_mode {
             args.push("--unshare-net".into());
+        }
+        if hides_bus(cx.approved_by_person) {
+            for dir in runtime_dirs(env, &self.root) {
+                args.extend(["--tmpfs".into(), dir.into()]);
+            }
         }
         if cx.plan_mode {
             args.extend(["--ro-bind".into(), (&self.root).into(), (&self.root).into()]);
@@ -469,9 +499,8 @@ impl Shell {
         for path in self.protected.iter().filter(|p| p.exists()) {
             args.extend(["--ro-bind".into(), path.into(), path.into()]);
         }
-        let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
         let bus = if hides_bus(cx.approved_by_person) {
-            super::sealed::session_bus_paths(&env)
+            super::sealed::session_bus_paths(env)
         } else {
             Vec::new()
         };
@@ -573,7 +602,7 @@ impl Shell {
         let mut cmd = match sandbox {
             Some((sandbox, bwrap)) => {
                 let mut cmd = tokio::process::Command::new(bwrap);
-                let mut args = self.sandbox_args(sandbox, command, call);
+                let mut args = self.sandbox_args(sandbox, command, call, &env);
                 args.extend(["--chdir".into(), self.root.clone().into(), "--".into()]);
                 cmd.args(args).args(["bash", "-c", command]);
                 cmd
@@ -1039,6 +1068,7 @@ mod tests {
                     approved,
                     approved_by_person,
                 },
+                &[],
             )
         };
         let key = key.into_os_string();
@@ -1058,6 +1088,53 @@ mod tests {
                 .windows(3)
                 .any(|w| w[0] == "--ro-bind" && w[1] == "/")
         );
+        let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_call_no_person_approved_cannot_reach_the_users_runtime_dir_or_terminal() {
+        let (shell, _) = shell_with_secret();
+        let runtime = shell.root.parent().unwrap().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let env = [(
+            OsString::from("XDG_RUNTIME_DIR"),
+            runtime.clone().into_os_string(),
+        )];
+        let args_for = |approved_by_person| {
+            shell.sandbox_args(
+                &OsSandbox::new(),
+                "make test",
+                &SandboxCall {
+                    plan_mode: false,
+                    approved: true,
+                    approved_by_person,
+                },
+                &env,
+            )
+        };
+        let runtime = runtime.into_os_string();
+        let root = shell.root.clone().into_os_string();
+        let unasked = args_for(false);
+        let hidden = unasked
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == runtime);
+        let bound = unasked
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[1] == root);
+        assert!(hidden.is_some() && hidden < bound, "{unasked:?}");
+        if std::path::Path::new("/run/user").is_dir() {
+            assert!(
+                unasked
+                    .windows(2)
+                    .any(|w| w[0] == "--tmpfs" && w[1] == "/run/user"),
+                "{unasked:?}"
+            );
+        }
+        let by_person = args_for(true);
+        assert!(!by_person.contains(&runtime), "{by_person:?}");
+        for args in [unasked, by_person] {
+            assert!(args.contains(&OsString::from("--new-session")), "{args:?}");
+        }
         let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
     }
 
@@ -1265,6 +1342,7 @@ mod tests {
                 approved: false,
                 approved_by_person: false,
             },
+            &[],
         );
         for &(_, dir) in super::SANDBOX_TMP_DIRS {
             assert!(

@@ -1641,6 +1641,31 @@ async fn the_os_sandbox_hides_the_session_bus_from_an_unapproved_command() {
 }
 
 #[tokio::test]
+async fn the_os_sandbox_hides_the_users_runtime_dir_from_an_unapproved_command() {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.is_dir());
+    let Some(runtime) = runtime.filter(|_| bwrap_works()) else {
+        eprintln!("skipping: bubblewrap or a session runtime dir is missing here");
+        return;
+    };
+    let dir = TempDir::new();
+    let command = format!(
+        "if [ -n \"$(ls -A '{}' 2>/dev/null)\" ]; then echo visible; else echo empty; fi",
+        runtime.display()
+    );
+    let run = run(
+        CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("c", "bash", json!({ "command": command }))]],
+    )
+    .await;
+    let text = ok(&run.requests, "c").to_string();
+    assert!(text.contains("empty"), "{text}");
+}
+
+#[tokio::test]
 async fn glob_grep_and_list_hint_on_ignored_targets_and_support_include_ignored() {
     let dir = TempDir::new();
     dir.put(".gitignore", ".scratch/\n*.ignored\n");
