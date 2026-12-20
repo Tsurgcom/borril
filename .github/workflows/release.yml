@@ -23,7 +23,6 @@ jobs:
     runs-on: [self-hosted, linux, x64, sheath, borril]
     outputs:
       version: ${{ steps.version.outputs.version }}
-      image_tag: ${{ steps.version.outputs.image_tag }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Checkout repository
@@ -35,11 +34,9 @@ jobs:
         id: version
         run: |
           version="$(.github/scripts/check-versions.sh)"
-          image_tag="${version%.0}"
           {
             echo "version=$version"
-            echo "image_tag=$image_tag"
-            echo "tag=v$image_tag"
+            echo "tag=v$version"
           } >> "$GITHUB_OUTPUT"
 
       - name: Refuse a tag or release that already exists
@@ -125,7 +122,7 @@ jobs:
         uses: ./.github/actions/image-manifest
         with:
           image: ${{ env.IMAGE }}
-          tags: ${{ needs.gate.outputs.image_tag }} latest
+          tags: ${{ needs.gate.outputs.version }} latest
           immutable: "true"
 
   website:
