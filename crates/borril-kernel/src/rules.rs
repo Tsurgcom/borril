@@ -139,7 +139,7 @@ impl PermissionRule {
         match subject {
             Subject::Bare => false,
             Subject::Text(text) => glob_match(pattern, text, false),
-            Subject::Path(path) => path.matches(pattern, home),
+            Subject::Path(path) => path.matches(pattern, home, self.action != RuleAction::Allow),
         }
     }
 }
@@ -555,16 +555,23 @@ impl NormalPath {
         Some(Self { absolute, relative })
     }
 
-    fn matches(&self, pattern: &str, home: Option<&str>) -> bool {
+    fn matches(&self, pattern: &str, home: Option<&str>, loose: bool) -> bool {
+        let glob = |pattern: &str, path: &str| {
+            if loose {
+                path_overlaps(pattern, path)
+            } else {
+                path_glob(pattern, path)
+            }
+        };
         let pattern = expand_home(pattern, home);
         if pattern.starts_with('/') {
-            return normalize(&pattern).is_some_and(|p| path_glob(&p, &self.absolute))
-                || path_glob(&pattern, &self.absolute);
+            return normalize(&pattern).is_some_and(|p| glob(&p, &self.absolute))
+                || glob(&pattern, &self.absolute);
         }
         let pattern = pattern.strip_prefix("./").unwrap_or(&pattern);
         self.relative
             .as_deref()
-            .is_some_and(|relative| path_glob(pattern, relative))
+            .is_some_and(|relative| glob(pattern, relative))
     }
 }
 
@@ -575,6 +582,77 @@ fn path_glob(pattern: &str, path: &str) -> bool {
         return true;
     }
     glob_match(pattern, path, true)
+}
+
+fn path_overlaps(pattern: &str, path: &str) -> bool {
+    if !path.contains(['*', '?', '[']) {
+        return path_glob(pattern, path);
+    }
+    if let Some(dir) = pattern.strip_suffix("/**")
+        && glob_overlap(dir, path)
+    {
+        return true;
+    }
+    glob_overlap(pattern, path)
+}
+
+fn glob_overlap(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let mut memo = vec![vec![[None; 2]; t.len() + 1]; p.len() + 1];
+    overlap_at(&p, &t, 0, 0, false, &mut memo)
+}
+
+fn text_unit(t: &[char], ti: usize) -> usize {
+    if t[ti] == '['
+        && let Some(close) = t[ti + 1..].iter().skip(1).position(|c| *c == ']')
+    {
+        return close + 3;
+    }
+    1
+}
+
+fn overlap_at(
+    p: &[char],
+    t: &[char],
+    pi: usize,
+    ti: usize,
+    taken: bool,
+    memo: &mut Vec<Vec<[Option<bool>; 2]>>,
+) -> bool {
+    if let Some(known) = memo[pi][ti][usize::from(taken)] {
+        return known;
+    }
+    let hides_dot = ti < t.len() && (ti == 0 || t[ti - 1] == '/') && !taken;
+    let result = if pi == p.len() && ti == t.len() {
+        true
+    } else if pi < p.len() && p[pi] == '*' {
+        let double = p.get(pi + 1) == Some(&'*');
+        let next = if double { pi + 2 } else { pi + 1 };
+        (double && p.get(next) == Some(&'/') && overlap_at(p, t, next + 1, ti, false, memo))
+            || overlap_at(p, t, next, ti, taken, memo)
+            || (ti < t.len()
+                && (double || t[ti] != '/')
+                && overlap_at(p, t, pi, ti + text_unit(t, ti), false, memo))
+    } else if ti < t.len() && t[ti] == '*' {
+        overlap_at(p, t, pi, ti + 1, false, memo)
+            || (pi < p.len()
+                && p[pi] != '/'
+                && !(hides_dot && p[pi] == '.')
+                && overlap_at(p, t, pi + 1, ti, true, memo))
+    } else if pi < p.len() && ti < t.len() {
+        let unit = text_unit(t, ti);
+        let fits = if unit > 1 || t[ti] == '?' {
+            p[pi] != '/' && !(hides_dot && p[pi] == '.')
+        } else {
+            p[pi] == t[ti] || (p[pi] == '?' && t[ti] != '/')
+        };
+        fits && overlap_at(p, t, pi + 1, ti + unit, false, memo)
+    } else {
+        false
+    };
+    memo[pi][ti][usize::from(taken)] = Some(result);
+    result
 }
 
 /// Matches `text` against a glob where `*` matches any run of characters, `?` one, and,
@@ -1120,6 +1198,36 @@ mod tests {
         assert!(outside_root_asks(Some(&edit()), &args("../a"), None));
         assert!(outside_root_asks(Some(&edit()), &args("/etc/x"), None));
         assert!(!outside_root_asks(Some(&edit()), &json!({}), None));
+    }
+
+    #[test]
+    fn a_glob_in_a_path_meets_every_deny_or_ask_rule_it_could_expand_into() {
+        let deny = ["edit(**/.env*)=deny", "edit(secrets/**)=deny"];
+        for path in [
+            ".en?",
+            ".e*",
+            "*",
+            "config/.en[vx]",
+            "secret?/prod.conf",
+            "s*/prod.conf",
+            "*/prod.conf",
+            "secrets/*",
+            "**/x",
+        ] {
+            assert!(
+                matches!(on_edit(&deny, path), RuleVerdict::Deny(_)),
+                "{path}"
+            );
+        }
+        for path in ["src/*.rs", "?.md", "docs/[ab].md", ".github/*"] {
+            assert_eq!(on_edit(&deny, path), RuleVerdict::None, "{path}");
+        }
+        assert_eq!(
+            on_edit(&["edit(secrets/**)=ask"], "s?crets/a"),
+            RuleVerdict::Ask
+        );
+        assert_eq!(on_edit(&["edit(*.md)"], "*"), RuleVerdict::None);
+        assert_eq!(on_edit(&["edit(*.md)"], "a.md"), RuleVerdict::Allow);
     }
 
     #[test]

@@ -580,6 +580,34 @@ async fn bash_refuses_to_hash_or_feed_a_secret_file_to_an_option() {
 }
 
 #[tokio::test]
+async fn a_glob_in_a_bash_read_meets_deny_rules_and_the_secret_guard() {
+    let dir = TempDir::new();
+    dir.put(".env", "TOKEN_PLAIN=correct-horse-battery-4242\n");
+    dir.put("secrets/prod.conf", "correct-horse-battery-4242\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()).secret_path("secrets/**"),
+        PermissionMode::AllowAll,
+        &["read(**/.env*)=deny"],
+        vec![vec![
+            ("q", "bash", json!({ "command": "cat .en?" })),
+            ("e", "bash", json!({ "command": "head .e*" })),
+            ("s", "bash", json!({ "command": "cat secret?/prod.conf" })),
+            ("w", "bash", json!({ "command": "cat s*/prod.conf" })),
+        ]],
+    )
+    .await;
+    for id in ["q", "e"] {
+        let refused = err(&run.requests, id);
+        assert!(refused.contains("read(**/.env*)=deny"), "{id}: {refused}");
+    }
+    for id in ["s", "w"] {
+        let refused = err(&run.requests, id);
+        assert!(refused.contains("holds secrets"), "{id}: {refused}");
+        assert!(!refused.contains("correct-horse"), "{id}: {refused}");
+    }
+}
+
+#[tokio::test]
 async fn an_approved_bash_read_through_a_symlink_records_the_secret() {
     const KEY: &str = "sk-test/0123456789+abcdef";
     let dir = TempDir::new();

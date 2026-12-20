@@ -572,6 +572,42 @@ fn is_secret(rules: &[ScopedRule], subject: &RuleSubject, real: &Path) -> bool {
     false
 }
 
+const GLOB_MATCHES: usize = 256;
+
+fn expand_glob(path: &str) -> Vec<String> {
+    if !path.contains(['*', '?', '[']) || !path.starts_with('/') {
+        return vec![path.to_string()];
+    }
+    let mut found = vec![PathBuf::from("/")];
+    for part in path.split('/').filter(|part| !part.is_empty()) {
+        if !part.contains(['*', '?', '[']) {
+            for dir in &mut found {
+                dir.push(part);
+            }
+            continue;
+        }
+        let mut next = Vec::new();
+        for dir in &found {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if (part.starts_with('.') || !name.starts_with('.'))
+                    && borril_kernel::glob_match(part, &name, true)
+                    && next.len() < GLOB_MATCHES
+                {
+                    next.push(dir.join(name));
+                }
+            }
+        }
+        found = next;
+    }
+    let mut out: Vec<String> = found.iter().map(|p| p.display().to_string()).collect();
+    out.push(path.to_string());
+    out
+}
+
 fn names_secret(project: &Project, rules: &[ScopedRule], subject: &RuleSubject, raw: &str) -> bool {
     let real = project.resolve_real(raw);
     is_secret(rules, subject, &real)
@@ -1045,6 +1081,8 @@ impl Plugin for CodingPlugin {
                 async move {
                     let reads = s.reads(&args.command);
                     let (shown, found) = spawn_blocking_tool(move || {
+                        let reads: Vec<String> =
+                            reads.iter().flat_map(|path| expand_glob(path)).collect();
                         let shown = reads
                             .iter()
                             .find(|path| names_secret(&p, &rules, &subject, path))
