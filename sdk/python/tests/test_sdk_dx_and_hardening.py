@@ -783,6 +783,43 @@ class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
             }
             self.assertEqual(principals, {"first": None, "plain": None})
 
+    async def test_agents_sharing_a_client_refuse_a_clashing_tool_name(
+        self,
+    ) -> None:
+        @tool(name="lookup")
+        def lookup_orders(q: str) -> str:
+            """Look up an order."""
+            return "orders: " + q
+
+        @tool(name="lookup")
+        def lookup_hr(q: str) -> str:
+            """Look up an employee record."""
+            return "hr: " + q
+
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            name="support",
+            tools=[lookup_orders],
+            provider=ProviderSpec.scripted("anthropic", ["ok"]),
+            borrild_bin=BORRILD_BIN,
+        ) as support:
+            hr = Agent(
+                model="anthropic/claude-sonnet-5-5",
+                name="hr",
+                tools=[lookup_hr],
+                client=support.client,
+            )
+            with self.assertRaisesRegex(ValueError, "'lookup'"):
+                await hr.start()
+            self.assertIs(support.client._tools["lookup"].fn, lookup_orders.fn)
+            same = Agent(
+                model="anthropic/claude-sonnet-5-5",
+                name="orders",
+                tools=[lookup_orders],
+                client=support.client,
+            )
+            await same.start()
+
     async def test_an_empty_scripted_provider_connects_and_answers_nothing(
         self,
     ) -> None:

@@ -197,7 +197,7 @@ Where conversations are stored and which daemon runs them. `sandbox`, `daemon_ar
 | `db` | `str \| Path` | `':memory:'` | SQLite path for the private daemon, or `":memory:"` to keep conversations only for the life of the process. |
 | `socket` | `Optional[str \| Path]` | `None` | Connect to a running daemon's Unix socket instead of starting a private daemon. |
 | `trusted_daemon_uid` | `Optional[int]` | `None` | With `socket`, the uid the socket and the daemon process must belong to, for a daemon that runs as another user and lets this one connect with `--allow-uid`. `None` trusts only the current effective uid. |
-| `client` | `Optional[BorrilClient]` | `None` | An existing `BorrilClient` to use instead of starting a daemon, for sharing one connection between agents. |
+| `client` | `Optional[BorrilClient]` | `None` | An existing `BorrilClient` to use instead of starting a daemon, for sharing one connection between agents. Tools on one client are keyed by name, so `start` refuses a tool whose name another agent on the client already uses for a different function. |
 | `borrild_bin` | `Optional[str \| Path]` | `None` | Path to the `borrild` binary; `None` finds the binary on `PATH` or uses `BORRILD_BIN`. |
 | `profile` | `Optional[Profile \| str]` | `None` | The private daemon's profile, `Profile.DEVELOPMENT` or `Profile.PRODUCTION` (or `"development"` / `"production"`). Production applies tighter defaults and startup checks, requiring a durable database and refusing misconfigured or unpriced models. `None` leaves it to `BORRIL_PROFILE`, then the config file `BORRIL_CONFIG` names, then development. Only for a private daemon; cannot be combined with `socket` or `client`. |
 | `sandbox` | `Optional[Sandbox]` | `None` | Limits, quota, expiry, workspace root, read-only mounts and network for the daemon's built-in sandbox (see `Sandbox`). It configures every agent on that private daemon; it does not enable the sandbox for this agent; also pass `plugins=["sandbox"]` or `plugins=["sandbox-net"]` (the latter needs `Sandbox(network=True)`). `None` keeps daemon defaults (offline). Cannot be combined with `socket` or `client`. |
@@ -603,7 +603,7 @@ Against a daemon that is already running, skills and plugins that changed since 
 
 **Raises:**
 
-- `ValueError`: A skill or plugin path no longer holds a valid skill or plugin, or two different skills share a name.
+- `ValueError`: A skill or plugin path no longer holds a valid skill or plugin, two different skills share a name, or the shared `client` already has a different tool under one of this agent's tool names.
 - `OSError`: A skill or plugin file cannot be read.
 - `BorrilRpcError`: The daemon rejected a tool, skill, plugin or the template.
 

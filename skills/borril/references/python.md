@@ -116,7 +116,7 @@ asyncio.run(main())
 - Session methods: `run`, `stream`, `resume`, `answer`, `approve_plan`, `approve_always`, `approve_for_session`, `steer`, `cancel`, `undo`, `redo`, `edit`, `history`, `inspect`, `schedule`, `schedules`, `cancel_schedule`, `set_permission_mode`, `add_permission_rule`, `permission_rules`, `switch_model`, `set_reasoning_effort`, `compact`, `fork`, `delete`, `export`. Streaming variants: `resume_stream`, `submit_stream`, `edit_stream`.
 - Connection options on `Agent`: `rpc_timeout` (30 s), `reconnect_timeout` (30 s), `stream_idle_timeout` (120 s). A daemon that goes away for longer raises `BorrilConnectionLost`.
 - Subagents: `Agent(subagents=[researcher])`, with other `Agent`s or their template ids, lets the model delegate to them; `session.subagents()`, `resume_subagent`, `answer_subagent` and `stop_subagent` manage them. Guide: https://borril.com/docs/guides/subagents.
-- Several agents in one process: start the first, pass `client=first.client` to the others.
+- Several agents in one process: start the first, pass `client=first.client` to the others. Tools on one client are keyed by name: `start()` raises `ValueError` when another agent there already has a different tool with the same name, so name such tools apart.
 - Per-user spend: `await agent.daily_spend(key)`, `await agent.set_daily_spend_cap(key, 25.0)`; over the cap, turns raise `BorrilDailyLimitError`. Erasure: `await agent.delete_user(key)`.
 
 ## Streaming

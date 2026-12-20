@@ -1838,7 +1838,10 @@ class Agent:
                 on `PATH` or uses `BORRILD_BIN`.
             otel_file: File the private daemon writes OpenTelemetry spans to.
             client: An existing `BorrilClient` to use instead of starting a
-                daemon, for sharing one connection between agents.
+                daemon, for sharing one connection between agents. Tools on
+                one client are keyed by name, so `start` refuses a tool whose
+                name another agent on the client already uses for a
+                different function.
             rpc_timeout: Seconds to wait for an ordinary daemon reply.
             reconnect_timeout: Seconds to keep reconnecting to `socket` after
                 the daemon goes away, such as during a service restart, before
@@ -2089,7 +2092,9 @@ class Agent:
 
         Raises:
             ValueError: A skill or plugin path no longer holds a valid skill
-                or plugin, or two different skills share a name.
+                or plugin, two different skills share a name, or the shared
+                `client` already has a different tool under one of this
+                agent's tool names.
             OSError: A skill or plugin file cannot be read.
             BorrilRpcError: The daemon rejected a tool, skill, plugin or the
                 template.
@@ -2105,6 +2110,16 @@ class Agent:
         host_plugins = [p for p in self.plugins if isinstance(p, Plugin)]
         wasm_plugins = [p for p in self.plugins if isinstance(p, WasmPlugin)]
         mcp_servers = [p for p in self.plugins if isinstance(p, McpServer)]
+        if not self._owns_client:
+            for t in [*host_tools, *(t for p in host_plugins for t in p.tools)]:
+                held = self.client._tools.get(t.name)
+                if held is not None and held.fn is not t.fn:
+                    raise ValueError(
+                        f"the client already has a different tool named "
+                        f"{t.name!r}, from another agent sharing it; agents on "
+                        "one client share tools by name, so give the tools "
+                        "different names"
+                    )
         if self._owns_client:
             for prov in self._providers:
                 self.client.add_provider(prov)
