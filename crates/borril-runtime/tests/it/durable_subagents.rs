@@ -1815,6 +1815,7 @@ async fn chain_runtime(store: Arc<SqliteStore>, writes: Arc<AtomicUsize>) -> Bor
     let rt = BorrilRuntime::builder()
         .store(store)
         .provider(Router::new(chain_script))
+        .hitl_timeout(Duration::from_millis(500))
         .tool(Write { runs: writes })
         .agent(
             AgentDef::new("boss")
