@@ -648,8 +648,12 @@ class TestAgentNames(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "name="):
             Agent(model="m/x", client=shared)
         self.assertEqual(
-            Agent(model="m/x", name="Help Desk", db="app.db").template_id, "Help_Desk"
+            Agent(model="m/x", name="Help-Desk_2", db="app.db").template_id,
+            "Help-Desk_2",
         )
+        for name in ("客服", "é", "support/bot", "support bot", "a:b", ""):
+            with self.assertRaisesRegex(ValueError, "invalid agent name"):
+                Agent(model="m/x", name=name, db="app.db")
 
 
 class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):

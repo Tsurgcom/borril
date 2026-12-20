@@ -84,7 +84,7 @@ import asyncio
 from borril import Agent, BorrilSuspendedError, BorrilTurnError
 
 agent = Agent(
-    name="support",                       # required with db/socket/client; never rename
+    name="support",                       # required with db/socket/client; never rename; [A-Za-z0-9_-] only
     model="anthropic/claude-sonnet-5-5",
     db="support.db",                      # default ":memory:"
     instructions="You are the support assistant of a small online shop.",

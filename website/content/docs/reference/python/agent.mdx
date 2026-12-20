@@ -193,7 +193,7 @@ Where conversations are stored and which daemon runs them. `sandbox`, `daemon_ar
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
-| `name` | `Optional[str]` | `None` | Template id. Sessions are stored under it, so keep it stable to keep conversations across restarts. Required with a database file, `socket` or `client`, where conversations outlive the process or other agents share the daemon. Defaults to `"agent"` for an agent that starts its own in-memory daemon. |
+| `name` | `Optional[str]` | `None` | Template id. Sessions are stored under it, so keep it stable to keep conversations across restarts. Required with a database file, `socket` or `client`, where conversations outlive the process or other agents share the daemon. Defaults to `"agent"` for an agent that starts its own in-memory daemon. Only ASCII letters, digits, `_` and `-`; any other name raises `ValueError`. |
 | `db` | `str \| Path` | `':memory:'` | SQLite path for the private daemon, or `":memory:"` to keep conversations only for the life of the process. |
 | `socket` | `Optional[str \| Path]` | `None` | Connect to a running daemon's Unix socket instead of starting a private daemon. |
 | `trusted_daemon_uid` | `Optional[int]` | `None` | With `socket`, the uid the socket and the daemon process must belong to, for a daemon that runs as another user and lets this one connect with `--allow-uid`. `None` trusts only the current effective uid. |
@@ -226,7 +226,7 @@ Where conversations are stored and which daemon runs them. `sandbox`, `daemon_ar
 
 **Raises:**
 
-- `ValueError`: `base_prompt` or `environment` is not a known mode or a `CustomPrompt`; a skill or plugin path holds no valid skill or plugin; two different skills share a name; a plugin is listed twice; `name` is missing with a database file, `socket` or `client`; `profile` names no profile; `coding_secret_paths` holds an empty pattern; or `sandbox`, `daemon_args`, `coding_secret_paths` or `profile` is given with `socket` or `client`, whose daemon was configured by whoever started it.
+- `ValueError`: `base_prompt` or `environment` is not a known mode or a `CustomPrompt`; a skill or plugin path holds no valid skill or plugin; two different skills share a name; a plugin is listed twice; `name` holds a character other than an ASCII letter, digit, `_` or `-`; `name` is missing with a database file, `socket` or `client`; `profile` names no profile; `coding_secret_paths` holds an empty pattern; or `sandbox`, `daemon_args`, `coding_secret_paths` or `profile` is given with `socket` or `client`, whose daemon was configured by whoever started it.
 - `TypeError`: `sandbox` is not a `Sandbox`, `daemon_args` or `coding_secret_paths` is not a sequence of strings, or another option has the wrong type.
 - `OSError`: A skill or plugin file cannot be read.
 
