@@ -481,7 +481,11 @@ async fn grep_masks_each_file_exactly_as_read_does() {
             .as_str()
             .unwrap()
             .lines()
-            .map(|line| line.split_once('\t').unwrap().1.to_string())
+            .map(|line| {
+                line.split_once('\t')
+                    .map_or(line, |(_, text)| text)
+                    .to_string()
+            })
             .collect();
         let grep = ok(&run.requests, grep_id);
         let grep_lines: Vec<String> = grep["results"]
