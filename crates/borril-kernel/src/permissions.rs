@@ -302,6 +302,13 @@ pub fn decide(
         return match verdict {
             _ if read_asks && !approved => Decision::Ask,
             RuleVerdict::Ask if !approved => Decision::Ask,
+            RuleVerdict::None
+                if !approved
+                    && settings.tool(tool_name) == Permission::Ask
+                    && !settings.session_grants.contains(tool_name) =>
+            {
+                Decision::Ask
+            }
             _ => Decision::Run,
         };
     }

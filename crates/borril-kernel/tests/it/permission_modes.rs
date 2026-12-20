@@ -1417,6 +1417,23 @@ fn plan_mode_reads_like_ask_and_never_approves_a_plan_safe_tool_by_rule() {
 }
 
 #[test]
+fn plan_mode_asks_for_every_call_of_a_plan_safe_tool_marked_ask() {
+    let mut settings = PermissionSettings {
+        mode: PermissionMode::Plan,
+        ..Default::default()
+    };
+    settings.plan_safe.insert("bash".into());
+    settings.tools.insert("bash".into(), Permission::Ask);
+    let make = json!({ "command": "make clean" });
+    let cat = json!({ "command": "cat src/main.rs" });
+    assert_eq!(decide(&settings, "bash", &cat, false, false), Decision::Ask);
+    assert_eq!(decide(&settings, "bash", &make, true, false), Decision::Ask);
+    assert_eq!(decide(&settings, "bash", &make, true, true), Decision::Run);
+    settings.session_grants.insert("bash".into());
+    assert_eq!(decide(&settings, "bash", &make, true, false), Decision::Run);
+}
+
+#[test]
 fn plan_mode_is_the_strictest_mode() {
     use PermissionMode::*;
     for other in [AllowAll, Auto, Ask, Plan] {
