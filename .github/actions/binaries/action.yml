@@ -6,7 +6,7 @@ inputs:
     description: amd64 or arm64
     required: true
   tag:
-    description: The release tag the archive is named after, such as v1.0 or v1.0.85f1279
+    description: The release tag the archive is named after, such as v1.1 or v1.1.85f1279
     required: true
 
 runs:

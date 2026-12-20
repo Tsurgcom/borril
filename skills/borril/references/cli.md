@@ -1,6 +1,6 @@
 # Running Borril from the command line
 
-`borril` runs agents defined in files, inspects databases, and checks the setup. It never needs a host program, so it serves both for trying an agent while developing and for using Borril as a tool on its own. Flags below follow `--help` (v1.0); some descriptions are shortened. Docs: https://borril.com/docs/cli.
+`borril` runs agents defined in files, inspects databases, and checks the setup. It never needs a host program, so it serves both for trying an agent while developing and for using Borril as a tool on its own. Flags below follow `--help` (v1.1); some descriptions are shortened. Docs: https://borril.com/docs/cli.
 
 To serve agents to programs instead of a terminal, run the daemon on its own: `borrild --db PATH --socket PATH` (see [operations.md](operations.md)). Python apps connect with `Agent(socket=...)`, and any other language speaks the wire protocol on that socket: https://borril.com/docs/reference/protocol.
 

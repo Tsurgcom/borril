@@ -28,13 +28,13 @@ The script needs `curl`, `tar`, `awk` and `sha256sum` (or `shasum`). If `~/.loca
 Pass options after `sh -s --`:
 
 ```sh
-curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh -s -- --version v1.0
+curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh -s -- --version v1.1
 curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh -s -- --prefix /usr/local/bin
 ```
 
 | Option | Environment variable | Meaning |
 | --- | --- | --- |
-| `--version TAG` | `BORRIL_VERSION` | Install exactly this release, such as `v1.0`. |
+| `--version TAG` | `BORRIL_VERSION` | Install exactly this release, such as `v1.1`. |
 | `--channel stable\|main` | `BORRIL_CHANNEL` | `stable` (the default) is the newest release. `main` is the newest development build. |
 | `--prefix DIR` | `BORRIL_PREFIX` | Where the binaries go. Defaults to `~/.local/bin`. |
 
@@ -82,7 +82,7 @@ cargo add tokio --features full
 The `borrild` image is published at `ghcr.io/tsurgcom/borrild`, tagged `1.0` and `latest`:
 
 ```sh
-docker pull ghcr.io/tsurgcom/borrild:1.0
+docker pull ghcr.io/tsurgcom/borrild:1.1
 ```
 
 The image runs `borrild` in the production profile and serves a Unix socket at `/run/borril/borril.sock`. It keeps no database until you configure one. [Deploy borrild](/docs/guides/deployment) shows a complete setup.
@@ -113,7 +113,7 @@ borril doctor
 ```
 
 ```text
-borril 1.0.0 (protocol 0.17)
+borril 1.1.0 (protocol 0.17)
   python     python3 (Python 3.12.3, borril SDK protocol 0.17)
   profile    development (from default)
   config     -
