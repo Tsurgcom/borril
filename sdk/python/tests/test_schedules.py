@@ -31,6 +31,23 @@ def text_sse(text: str) -> str:
     )
 
 
+def tool_use_sse(name: str) -> str:
+    return (
+        "event: message_start\n"
+        'data: {"type":"message_start","message":{"usage":{"input_tokens":40}}}\n\n'
+        "event: content_block_start\n"
+        f'data: {{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"toolu_1","name":"{name}","input":{{}}}}}}\n\n'
+        "event: content_block_delta\n"
+        'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}\n\n'
+        "event: content_block_stop\n"
+        'data: {"type":"content_block_stop","index":0}\n\n'
+        "event: message_delta\n"
+        'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}\n\n'
+        "event: message_stop\n"
+        'data: {"type":"message_stop"}\n\n'
+    )
+
+
 async def inspect_instance(agent: Agent, instance_id: str) -> dict:
     state = (await agent.client.inspect(instance_id)).instance
     return state.raw if state is not None else {}
