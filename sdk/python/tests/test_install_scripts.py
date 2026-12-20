@@ -361,6 +361,12 @@ class InstallScriptTests(unittest.TestCase):
         self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2.bbbbbbb")
 
     def test_pinned_version(self) -> None:
+        for version in ("1.1.1", "1.2.0"):
+            tag = f"v{version}"
+            self.github.add_release(tag, prerelease=False, version=version)
+            result = self.install("--version", tag)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(self.installed_version(), f"borril {version} {tag}")
         result = self.install("--version", "v0.2.aaaaaaa")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2.aaaaaaa")

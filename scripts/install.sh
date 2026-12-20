@@ -253,7 +253,7 @@ main() {
 	if [ -n "$version" ]; then
 		case $version in v*) ;; *) version=v$version ;; esac
 		printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+(\.([0-9]+|[0-9a-f]{7}))?$' ||
-			die "--version must match a release or pre-release tag (v1.2.0, v1.1.1 or v1.1.85f1279), got '$version'"
+			die "--version must look like v1.2.0, v1.1.1 or v1.1.85f1279, got '$version'"
 	fi
 	printf '%s\n' "$repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' ||
 		die "--repo must be OWNER/NAME, not '$repo'"
