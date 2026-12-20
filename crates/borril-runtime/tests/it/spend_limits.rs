@@ -701,10 +701,12 @@ async fn a_warm_forked_subagents_judge_sees_only_its_brief_not_the_parents_host_
 struct Hanging {
     caps: ScriptedProvider,
     calls: Arc<std::sync::atomic::AtomicUsize>,
+    opening_usage: Option<TokenUsage>,
 }
 
 struct HangingSession {
     calls: Arc<std::sync::atomic::AtomicUsize>,
+    opening_usage: Option<TokenUsage>,
 }
 
 #[async_trait::async_trait]
@@ -723,6 +725,7 @@ impl ModelProvider for Hanging {
     ) -> Result<Box<dyn borril_providers::ProviderSession>, borril_providers::ProviderError> {
         Ok(Box::new(HangingSession {
             calls: self.calls.clone(),
+            opening_usage: self.opening_usage,
         }))
     }
 }
@@ -735,7 +738,11 @@ impl borril_providers::ProviderSession for HangingSession {
         _: tokio_util::sync::CancellationToken,
     ) -> Result<borril_providers::ProviderEventStream, borril_providers::ProviderError> {
         self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Ok(Box::pin(futures::stream::pending()))
+        let opening = self.opening_usage.map(ProviderEvent::Usage);
+        Ok(Box::pin(futures::StreamExt::chain(
+            futures::stream::iter(opening),
+            futures::stream::pending(),
+        )))
     }
 
     async fn reset_continuation(&mut self, _: &str) {}
@@ -765,6 +772,68 @@ async fn capped_on_file(path: &std::path::Path, provider: Arc<dyn ModelProvider>
     rt
 }
 
+#[tokio::test]
+async fn a_model_call_cancelled_mid_stream_counts_toward_the_daily_cap() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hanging = Arc::new(Hanging {
+        caps: ScriptedProvider::new("mock", vec![]),
+        calls: calls.clone(),
+        opening_usage: Some(TokenUsage {
+            input_tokens: 100_000,
+            ..Default::default()
+        }),
+    });
+    let rt = BorrilRuntime::builder()
+        .limit(LimitName::DailySpend, Limit::At(50_000))
+        .unwrap()
+        .provider(hanging)
+        .agent(AgentDef::new("assistant").model("mock/demo-1"))
+        .build()
+        .await
+        .unwrap();
+    rt.register_pricing("demo-1", pricing());
+
+    let session = rt.session("assistant", "erin");
+    let stream = session.send("a long answer please").await.unwrap();
+    for _ in 0..500 {
+        if calls.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    session.cancel().await;
+    let _ = stream.collect_result().await;
+
+    let mut spent = 0;
+    for _ in 0..200 {
+        spent = rt.daily_spend("erin").await.unwrap().spent_microdollars;
+        if spent > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(spent, 100_000, "the input the provider billed is counted");
+    let traces = rt
+        .query_traces(&borril_runtime::store::TraceQuery {
+            event_type: Some("model_call".into()),
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(traces.len(), 1);
+    assert_eq!(traces[0].tokens_in, 100_000);
+    assert_eq!(traces[0].payload["stop_reason"], "Cancelled");
+
+    match rt.session("assistant", "erin").run("again").await {
+        Err(RuntimeError::DailySpendLimitReached { .. }) => {}
+        Err(other) => panic!("expected the daily limit, got {other}"),
+        Ok(_) => panic!("expected the daily limit, got a turn"),
+    }
+    rt.shutdown().await;
+}
+
 #[test]
 fn a_turn_redelivered_after_a_crash_keeps_what_it_spent() {
     let path = temp_db();
@@ -775,6 +844,7 @@ fn a_turn_redelivered_after_a_crash_keeps_what_it_spent() {
         let hanging = Arc::new(Hanging {
             caps: ScriptedProvider::new("mock", vec![]),
             calls: calls.clone(),
+            opening_usage: None,
         });
         let rt = capped_on_file(&path, hanging).await;
         let stream = rt

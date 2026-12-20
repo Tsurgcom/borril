@@ -4922,6 +4922,18 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             }
         };
 
+        let interrupted = InterruptedCallTrace {
+            store: store.clone(),
+            pricing: pricing.clone(),
+            instance_id: instance_id.canonical(),
+            turn_id: turn_id.clone(),
+            root_turn_id: root_turn_id.clone(),
+            step_index,
+            depth,
+            provider_id: provider_id.clone(),
+            model_name: model_name.clone(),
+            started,
+        };
         let mut scrubber = FenceScrubber::from_tags(&scrub_tags);
         let mut runaway = RunawayStreamWatch::default();
         let mut output_latched = false;
@@ -4939,6 +4951,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                 biased;
                 () = cancel.cancelled() => {
                     drop(stream);
+                    interrupted.record(&usage, "Cancelled");
                     session.reset_continuation("cancelled").await;
                     *session_slot.lock().await = Some(session);
                     return;
@@ -4955,6 +4968,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                         drop(stream);
                         session.reset_continuation("runaway_repetition").await;
                         *session_slot.lock().await = Some(session);
+                        interrupted.record(&usage, "RunawayRepetition");
                         telemetry.emit(GenAiSpan {
                             provider_name: Some(provider_id.clone()),
                             request_model: Some(model_name.clone()),
@@ -5255,6 +5269,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     if !matches!(err, ProviderError::AuthFatal { .. }) {
                         *session_slot.lock().await = Some(session);
                     }
+                    interrupted.record(&usage, "ProviderError");
                     let _ = internal_tx
                         .send(KernelEvent::ModelFailed {
                             request_id,
@@ -5273,6 +5288,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             let detail = "model stream closed before Completed event".to_string();
             session.reset_continuation("premature_eof").await;
             *session_slot.lock().await = Some(session);
+            interrupted.record(&usage, "PrematureEof");
             telemetry.emit(GenAiSpan {
                 provider_name: Some(provider_id.clone()),
                 request_model: Some(model_name.clone()),
@@ -5452,6 +5468,65 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             })
             .await;
     })
+}
+
+struct InterruptedCallTrace {
+    store: Arc<dyn BorrilStore>,
+    pricing: Arc<PricingRegistry>,
+    instance_id: String,
+    turn_id: String,
+    root_turn_id: String,
+    step_index: u32,
+    depth: u8,
+    provider_id: String,
+    model_name: String,
+    started: Instant,
+}
+
+impl InterruptedCallTrace {
+    fn record(&self, usage: &TokenUsage, outcome: &str) {
+        if *usage == TokenUsage::default() {
+            return;
+        }
+        let cost = self
+            .pricing
+            .calculate(&self.provider_id, &self.model_name, usage);
+        let record = TraceRecord {
+            step_index: self.step_index,
+            latency_ms: self.started.elapsed().as_millis() as u64,
+            payload: serde_json::json!({
+                "stop_reason": outcome,
+                "tool_calls": 0,
+                "depth": self.depth,
+                "cost_usd": cost.total_usd,
+                "cache_savings_usd": cost.cache_savings_usd,
+                "pricing_known": cost.pricing_known,
+            }),
+            ..TraceRecord::new(
+                self.instance_id.clone(),
+                self.turn_id.clone(),
+                self.root_turn_id.clone(),
+                if self.depth > 0 {
+                    TRACE_SUBAGENT_MODEL_CALL
+                } else {
+                    TRACE_MODEL_CALL
+                },
+                now_epoch_ms(),
+            )
+            .with_model_usage(
+                self.provider_id.clone(),
+                self.model_name.clone(),
+                usage,
+                cost.cost_microdollars,
+            )
+        };
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            if let Err(error) = store.append_turn_trace(&record).await {
+                tracing::warn!(%error, "interrupted model call trace not recorded; daily spend will undercount it");
+            }
+        });
+    }
 }
 
 fn session_capabilities_max_output(provider: &dyn ModelProvider, model: &str) -> u32 {
