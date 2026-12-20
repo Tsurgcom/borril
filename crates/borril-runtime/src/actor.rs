@@ -6064,12 +6064,13 @@ fn signal_prefix_leader(gate: &mut Option<PrefixGateRole>) {
 }
 
 fn map_provider_error(err: ProviderError) -> ModelError {
-    if err.is_overloaded() {
-        return ModelError::Overloaded {
-            retry_after_ms: None,
-        };
-    }
     match err {
+        ProviderError::Overloaded { retry_after_ms, .. } => {
+            ModelError::Overloaded { retry_after_ms }
+        }
+        ProviderError::TransientNetwork { .. } if err.is_overloaded() => ModelError::Overloaded {
+            retry_after_ms: None,
+        },
         ProviderError::TransientRateLimit { retry_after_ms } => {
             ModelError::TransientRateLimit { retry_after_ms }
         }
@@ -6084,6 +6085,29 @@ fn map_provider_error(err: ProviderError) -> ModelError {
 #[cfg(test)]
 mod tests {
     use super::{EventBus, prompt_cache_cold};
+
+    #[test]
+    fn an_overloaded_provider_error_keeps_its_retry_after() {
+        use borril_kernel::ModelError;
+        use borril_providers::ProviderError;
+        assert_eq!(
+            super::map_provider_error(ProviderError::Overloaded {
+                retry_after_ms: Some(9_000),
+                detail: "HTTP 529".into(),
+            }),
+            ModelError::Overloaded {
+                retry_after_ms: Some(9_000)
+            }
+        );
+        assert_eq!(
+            super::map_provider_error(ProviderError::TransientNetwork {
+                detail: "primary model overloaded".into(),
+            }),
+            ModelError::Overloaded {
+                retry_after_ms: None
+            }
+        );
+    }
 
     #[test]
     fn last_seq_covers_every_delta_already_sent() {

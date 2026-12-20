@@ -1680,9 +1680,10 @@ pub fn classify_http_error(
     }
 
     if matches!(code, 408 | 500 | 502 | 503 | 504 | 520 | 524 | 525 | 529) {
-        if code == 529 || is_overloaded_text(&lower) {
-            return ProviderError::TransientNetwork {
-                detail: format!("overloaded (HTTP {code}): {}", truncate_body(body)),
+        if code == 529 || code == 503 || is_overloaded_text(&lower) {
+            return ProviderError::Overloaded {
+                retry_after_ms: parse_retry_after_ms(headers),
+                detail: format!("HTTP {code}: {}", truncate_body(body)),
             };
         }
         return ProviderError::TransientNetwork {
@@ -1789,12 +1790,13 @@ pub fn classify_stream_error(code_or_type: &str, message: &str) -> ProviderError
         || msg_low.contains("upstream sse stream failed")
         || msg_low.contains("stream was interrupted")
     {
-        let detail = if code_low.contains("overloaded") || is_overloaded_text(&msg_low) {
-            format!("overloaded: {combined}")
-        } else {
-            combined
-        };
-        return ProviderError::TransientNetwork { detail };
+        if code_low.contains("overloaded") || is_overloaded_text(&msg_low) {
+            return ProviderError::Overloaded {
+                retry_after_ms: None,
+                detail: combined,
+            };
+        }
+        return ProviderError::TransientNetwork { detail: combined };
     }
 
     if matches!(
@@ -2270,6 +2272,34 @@ mod tests {
             format_value_text(&timed),
             "log.txt:\n4-at 10:30:00 start\n5:error\n6-at 10:31:00 end"
         );
+    }
+
+    #[test]
+    fn an_overloaded_response_carries_its_retry_after() {
+        let mut headers = HeaderMap::new();
+        headers.insert("retry-after", HeaderValue::from_static("9"));
+        let body = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+        for code in [529, 503] {
+            let err = classify_http_error(StatusCode::from_u16(code).unwrap(), &headers, body);
+            assert!(
+                matches!(
+                    err,
+                    ProviderError::Overloaded {
+                        retry_after_ms: Some(9_000),
+                        ..
+                    }
+                ),
+                "{err:?}"
+            );
+            assert!(err.is_overloaded() && err.is_retryable());
+        }
+        assert!(matches!(
+            classify_http_error(StatusCode::SERVICE_UNAVAILABLE, &HeaderMap::new(), "busy"),
+            ProviderError::Overloaded {
+                retry_after_ms: None,
+                ..
+            }
+        ));
     }
 
     #[test]
