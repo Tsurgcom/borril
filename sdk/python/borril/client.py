@@ -2980,7 +2980,9 @@ class BorrilClient:
         close_message: str,
     ) -> AsyncGenerator[BorrilEvent, None]:
         while True:
-            item = await self._next_stream_item(slot.queue, instance_id, idle_timeout)
+            item = await self._next_stream_item(
+                slot.queue, instance_id, idle_timeout, slot.turn_id
+            )
             if isinstance(item, _StreamClosed):
                 if item.error is not None:
                     raise item.error
@@ -3374,7 +3376,9 @@ class BorrilClient:
         res = await self._rpc("instance.inspect", {"instance_id": instance_id})
         return InstanceInspection.from_wire(res)
 
-    async def _turn_in_progress(self, instance_id: str) -> bool:
+    async def _turn_in_progress(
+        self, instance_id: str, turn_id: Optional[str] = None
+    ) -> bool:
         try:
             res = await self.inspect(instance_id)
         except BorrilRpcError:
@@ -3383,8 +3387,19 @@ class BorrilClient:
             return False
         inst = res.instance
         if inst.lifecycle == "suspended" or inst.suspended_interaction:
-            return False
-        if inst.active_turn:
+            if not turn_id:
+                return False
+            try:
+                page = await self.events_since(
+                    instance_id,
+                    after_seq=max(inst.latest_event_seq - 1, 0),
+                    limit=4,
+                )
+            except BorrilRpcError:
+                return False
+            if not page.events or page.events[-1].turn_id == turn_id:
+                return False
+        elif inst.active_turn:
             return True
         return (
             int(inst.raw.get("mailbox_queued") or 0) > 0
@@ -3396,12 +3411,13 @@ class BorrilClient:
         queue: asyncio.Queue[BorrilEvent | _StreamClosed],
         instance_id: str,
         idle_timeout: Optional[float],
+        turn_id: Optional[str] = None,
     ) -> BorrilEvent | _StreamClosed:
         while True:
             try:
                 return await self._queue_get(queue, idle_timeout)
             except asyncio.TimeoutError:
-                if not await self._turn_in_progress(instance_id):
+                if not await self._turn_in_progress(instance_id, turn_id):
                     raise
 
     async def schedule_create(

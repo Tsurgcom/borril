@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import unittest
 
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
@@ -298,6 +299,39 @@ class TestPermissionRulesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
             await client.upsert_template(
                 id="a", model="scripted/large", utility_model="scripted/small"
             )
+
+
+class TestMessageQueuedBehindAnApproval(unittest.IsolatedAsyncioTestCase):
+    async def test_its_stream_waits_for_the_suspended_turn_to_finish(self) -> None:
+        @tool(permission=Permission.ASK)
+        def refund(order_id: str) -> str:
+            """Refund an order."""
+            return "refunded"
+
+        async with Agent(
+            model="scripted/x",
+            tools=[refund],
+            provider=ProviderSpec.scripted(
+                "scripted",
+                [
+                    [("refund", {"order_id": "A"})],
+                    "Refund done.",
+                    "Second answered.",
+                ],
+            ),
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            session = agent.session("u")
+            with self.assertRaises(BorrilSuspendedError) as asked:
+                await session.run("Refund A.")
+            pending = asked.exception.suspended
+            second = asyncio.create_task(session.run("Second message.", timeout=0.5))
+            await asyncio.sleep(2.0)
+            self.assertFalse(second.done())
+            first = await session.approve(pending.interaction_id)
+            self.assertEqual(first.text, "Refund done.")
+            reply = await asyncio.wait_for(second, timeout=10)
+            self.assertEqual(reply.text, "Second answered.")
 
 
 class TestPlanModeAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):

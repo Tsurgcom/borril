@@ -373,3 +373,45 @@ class TestRegistrationCache(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(BorrilRpcError):
             await client.register_plugin(Plugin("lookups", tools=[_lookup]))
         self.assertNotIn("lookups", client._plugins)
+
+
+class TestIdleStreamCheck(unittest.IsolatedAsyncioTestCase):
+    def _suspended_client(self, queued: int) -> BorrilClient:
+        client = BorrilClient()
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            if method == "instance.inspect":
+                return {
+                    "found": True,
+                    "instance": {
+                        "instance_id": "a:u",
+                        "lifecycle": "suspended",
+                        "latest_event_seq": 3,
+                        "suspended_interaction": {"interaction_id": "i1"},
+                        "mailbox_queued": queued,
+                    },
+                }
+            return {
+                "events": [
+                    {"type": "turn.suspended", "event_seq": 3, "turn_id": "t-held"}
+                ],
+                "latest_seq": 3,
+            }
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        return client
+
+    async def test_a_turn_queued_behind_a_suspension_is_in_progress(self) -> None:
+        client = self._suspended_client(queued=1)
+        self.assertTrue(await client._turn_in_progress("a:u", "t-queued"))
+
+    async def test_the_suspended_turn_itself_is_not_in_progress(self) -> None:
+        client = self._suspended_client(queued=1)
+        self.assertFalse(await client._turn_in_progress("a:u", "t-held"))
+        self.assertFalse(await client._turn_in_progress("a:u"))
+
+    async def test_nothing_queued_behind_a_suspension_is_not_in_progress(
+        self,
+    ) -> None:
+        client = self._suspended_client(queued=0)
+        self.assertFalse(await client._turn_in_progress("a:u", "t-queued"))
