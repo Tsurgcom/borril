@@ -347,7 +347,15 @@ impl ProviderSession for OpenAiCompatSession {
             &overrides.extra_headers,
         );
 
-        let resp = send_post_json_checked(&self.client, &url, &headers, &body, &cancel).await?;
+        let resp = send_post_json_checked(
+            &self.client,
+            &url,
+            &headers,
+            &body,
+            &cancel,
+            Some(self.config.transport.response_header_timeout),
+        )
+        .await?;
 
         Ok(drive_sse_stream(
             resp,
@@ -514,6 +522,9 @@ pub fn build_openai_compat_request_body_with_model(
 }
 
 fn compat_reasoning_effort(effort: ReasoningEffort, supported: &[String]) -> &'static str {
+    if let Some(listed) = crate::http_common::nearest_listed_reasoning_effort(effort, supported) {
+        return listed;
+    }
     match effort {
         ReasoningEffort::None => crate::http_common::lowest_reasoning_effort(supported),
         ReasoningEffort::Low => "low",
@@ -770,9 +781,10 @@ fn convert_openai_messages(
         ProjectedRole::Assistant => {
             let mut text_buf = String::new();
             let mut reasoning_texts: Vec<String> = Vec::new();
-            let mut reasoning_details: Option<Value> = None;
+            let mut reasoning_details: Option<Vec<Value>> = None;
             let mut tool_calls: Vec<Value> = Vec::new();
             let mut trailing_fragments: Vec<Value> = Vec::new();
+            let mut tool_extra_content: HashMap<&str, Value> = HashMap::new();
 
             for block in &msg.blocks {
                 match block {
@@ -780,7 +792,15 @@ fn convert_openai_messages(
                         text_buf.push_str(text);
                     }
                     ProjectedBlock::Thinking(rb) => {
-                        if rb.provider_kind == "compat_reasoning" {
+                        if rb.provider_kind == TOOL_EXTRA_CONTENT_KIND {
+                            if let Some(call_id) = rb.id.as_deref()
+                                && let Some(sig) = &rb.signature
+                                && let Ok(val) = serde_json::from_str::<Value>(sig)
+                                && val.is_object()
+                            {
+                                tool_extra_content.insert(call_id, val);
+                            }
+                        } else if rb.provider_kind == "compat_reasoning" {
                             if let Some(t) = &rb.text
                                 && !t.is_empty()
                             {
@@ -788,10 +808,12 @@ fn convert_openai_messages(
                             }
                             if replay_reasoning_details
                                 && let Some(sig) = &rb.signature
-                                && let Ok(val) = serde_json::from_str::<Value>(sig)
-                                && val.is_array()
+                                && let Ok(Value::Array(details)) =
+                                    serde_json::from_str::<Value>(sig)
                             {
-                                reasoning_details = Some(val);
+                                reasoning_details
+                                    .get_or_insert_with(Vec::new)
+                                    .extend(details);
                             }
                         }
                     }
@@ -826,6 +848,16 @@ fn convert_openai_messages(
                 }
             }
 
+            for call in &mut tool_calls {
+                if let Some(extra) = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| tool_extra_content.remove(id))
+                {
+                    call["extra_content"] = extra;
+                }
+            }
+
             if !text_buf.is_empty() || !tool_calls.is_empty() {
                 let mut obj = Map::new();
                 obj.insert("role".into(), json!("assistant"));
@@ -838,7 +870,7 @@ fn convert_openai_messages(
                     obj.insert("tool_calls".into(), Value::Array(tool_calls));
                 }
                 if let Some(details) = reasoning_details {
-                    obj.insert("reasoning_details".into(), details);
+                    obj.insert("reasoning_details".into(), Value::Array(details));
                 } else if let Some(field) = reasoning_field {
                     if !reasoning_texts.is_empty() {
                         obj.insert(field.into(), json!(reasoning_texts.join("\n")));
@@ -853,19 +885,24 @@ fn convert_openai_messages(
     }
 }
 
+const TOOL_EXTRA_CONTENT_KIND: &str = "compat_tool_extra_content";
+
 #[derive(Default)]
 struct OpenAiToolAccumulator {
     call_id: String,
     name: String,
     args_buf: String,
+    extra_content: Option<Value>,
     started_emitted: bool,
     ready_emitted: bool,
+    extra_emitted: bool,
 }
 
 struct OpenAiCompatStreamHandler {
     usage: TokenUsage,
     stop_reason: StopReason,
     saw_tool_calls: bool,
+    saw_refusal: bool,
     tools: BTreeMap<usize, OpenAiToolAccumulator>,
     id_to_index: HashMap<String, usize>,
     last_tool_index: Option<usize>,
@@ -881,6 +918,7 @@ impl Default for OpenAiCompatStreamHandler {
             usage: TokenUsage::default(),
             stop_reason: StopReason::EndTurn,
             saw_tool_calls: false,
+            saw_refusal: false,
             tools: BTreeMap::new(),
             id_to_index: HashMap::new(),
             last_tool_index: None,
@@ -999,6 +1037,29 @@ impl OpenAiCompatStreamHandler {
     fn flush_pending_tools(&mut self, out: &mut Vec<ProviderEvent>) {
         for (&index, acc) in self.tools.iter_mut() {
             Self::flush_tool_ready(index, acc, false, out);
+            if !acc.ready_emitted || acc.extra_emitted {
+                continue;
+            }
+            let Some(signature) = acc
+                .extra_content
+                .as_ref()
+                .and_then(|extra| serde_json::to_string(extra).ok())
+            else {
+                continue;
+            };
+            acc.extra_emitted = true;
+            let call_id = if acc.call_id.is_empty() {
+                format!("call_{index}")
+            } else {
+                acc.call_id.clone()
+            };
+            out.push(ProviderEvent::ReasoningBlock(ReasoningBlock {
+                provider_kind: TOOL_EXTRA_CONTENT_KIND.into(),
+                id: Some(call_id),
+                text: None,
+                signature: Some(signature),
+                encrypted_content: None,
+            }));
         }
     }
 }
@@ -1015,6 +1076,8 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
             self.flush_pending_tools(out);
             let final_stop = if self.stop_reason == StopReason::EndTurn && self.saw_tool_calls {
                 StopReason::ToolUse
+            } else if self.stop_reason == StopReason::EndTurn && self.saw_refusal {
+                StopReason::ContentFilter
             } else {
                 self.stop_reason
             };
@@ -1105,6 +1168,14 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
                 out.push(ProviderEvent::TextDelta(text.to_string()));
             }
 
+            if let Some(refusal) = delta.get("refusal").and_then(Value::as_str)
+                && !refusal.is_empty()
+            {
+                self.saw_refusal = true;
+                self.flush_reasoning_block(out);
+                out.push(ProviderEvent::TextDelta(refusal.to_string()));
+            }
+
             if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
                 self.flush_reasoning_block(out);
                 for tc in tc_arr {
@@ -1130,6 +1201,9 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
                         && acc.name.is_empty()
                     {
                         acc.name = name.to_string();
+                    }
+                    if let Some(extra) = tc.get("extra_content").filter(|v| v.is_object()) {
+                        acc.extra_content = Some(extra.clone());
                     }
                     if !acc.started_emitted && !acc.name.is_empty() {
                         acc.started_emitted = true;
@@ -1171,6 +1245,8 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
                 "stop" => {
                     if self.saw_tool_calls {
                         StopReason::ToolUse
+                    } else if self.saw_refusal {
+                        StopReason::ContentFilter
                     } else {
                         StopReason::EndTurn
                     }

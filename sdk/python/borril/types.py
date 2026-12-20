@@ -830,8 +830,8 @@ class ReasoningEffort(str, Enum):
     `NONE` asks for reasoning off, or the lowest supported level on models that
     cannot turn it off. `ADAPTIVE` selects a provider's adaptive thinking mode
     and maps to medium where adaptive thinking is unsupported. `MAX` requests
-    the highest supported level, mapped where needed (for example to `xhigh`
-    on OpenAI Responses and `high` on OpenAI-compatible chat).
+    the highest level the model lists, and a level the model does not list
+    moves to the nearest one it does.
 
     Attributes:
         NONE: No reasoning, or the lowest reasoning level the model supports.
@@ -1191,8 +1191,8 @@ class ProviderSpec:
             for the adapter's or model catalog's default.
         extra_headers: Extra HTTP headers, as `(name, value)` pairs, added to
             every request.
-        extra_body: Extra JSON fields merged into every request body by
-            adapters that support them.
+        extra_body: Extra JSON fields merged into every request body, for
+            every kind except `scripted`.
         pricing: Map of model name or prefix pattern to `ModelPricing`,
             registered when the provider is registered. Patterns match
             case-insensitively against `provider:model` or `model`.

@@ -142,7 +142,7 @@ A model the catalog doesn't list still runs with the defaults of its provider an
 | `stateful_continuation` | `openai_responses` | `true` | Continue from the previous response on the server instead of resending the conversation. Set `false` for stateless proxies. |
 | `max_output_tokens` | `openai_responses` | — | Output tokens to request. |
 | `strict_tools` | `openai_responses` | — | Force `strict` tool schema mode on or off for every tool sent to this provider. |
-| `extra_body` | `openai_responses` | — | Extra JSON fields merged into every request body sent to this provider. |
+| `extra_body` | `openai_responses`, `anthropic_messages` | — | Extra JSON fields merged into every request body sent to this provider. |
 | `max_tokens_field` | `openai_chat` | — | `max_completion_tokens` sends the limit under that name instead of `max_tokens`. |
 | `send_prompt_cache_key` | `openai_chat` | `false` | Send a prompt cache key. |
 | `cache_prompt` | `openai_chat` | `false` | Ask a local server to keep the prompt in its slot. |
@@ -177,6 +177,8 @@ In Rust, `ModelCatalog::refresh_remote` fetches a catalog over HTTP and merges i
 | `models_dev` | The models.dev API. |
 | `open_router` | OpenRouter's model list. |
 | `open_ai_models` | An OpenAI-style `/models` list, for the provider given with `with_provider_id` (default `openai_compat`). |
+
+The `open_router` and `open_ai_models` lists add or update models only. They leave the provider's `api` and other settings as they are, and a provider not yet in the catalog uses `openai_chat`.
 
 With `with_cache_path(path, ttl)` the response is cached on disk and reused for `ttl` (default 6 hours), and later fetches send `If-None-Match` and `If-Modified-Since`. A failed fetch keeps the catalog as it was and reports a warning. See the [providers reference](/docs/reference/rust/providers).
 

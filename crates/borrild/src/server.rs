@@ -1808,6 +1808,7 @@ async fn handle_register_provider(state: &DaemonState, params: Value) -> Result<
                 cfg.max_tokens = max_tok;
             }
             cfg.extra_headers = p.extra_headers;
+            cfg.extra_body = p.extra_body;
             let base = cfg.base_url.clone();
             (Arc::new(AnthropicMessagesProvider::new(cfg)), Some(base))
         }

@@ -189,7 +189,40 @@ impl ModelProvider for OpenAiResponsesProvider {
 struct ContinuationState {
     previous_response_id: Option<String>,
     last_sent_seq: u64,
+    chained_output: ResponsesChainedOutput,
     function_call_ids: HashMap<String, (String, String)>,
+}
+
+/// The assistant output of the response a request chains to with `previous_response_id`.
+///
+/// Only a newer assistant message with this text and these tool call IDs is left out of an
+/// incremental request; when history holds a different reply, the request is sent in full.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResponsesChainedOutput {
+    /// The text and refusal text the response streamed.
+    pub text: String,
+    /// The call IDs of the function calls the response made, in order.
+    pub call_ids: Vec<String>,
+}
+
+impl ResponsesChainedOutput {
+    fn matches(&self, msg: &ProjectedMessage) -> bool {
+        let mut text = String::new();
+        let mut call_ids: Vec<&str> = Vec::new();
+        for block in &msg.blocks {
+            match block {
+                ProjectedBlock::Text { text: t } => text.push_str(t),
+                ProjectedBlock::ToolUse { call_id, .. } => call_ids.push(call_id),
+                _ => {}
+            }
+        }
+        text.trim() == self.text.trim()
+            && call_ids.len() == self.call_ids.len()
+            && call_ids
+                .iter()
+                .zip(&self.call_ids)
+                .all(|(a, b)| *a == b.as_str())
+    }
 }
 
 struct OpenAiResponsesSession {
@@ -222,6 +255,7 @@ impl OpenAiResponsesSession {
         overrides: &ProviderRequestOverrides,
         prev_id: Option<&str>,
         last_seq: u64,
+        chained_output: &ResponsesChainedOutput,
         fc_ids: &HashMap<String, (String, String)>,
     ) -> Value {
         let model_info = self
@@ -234,6 +268,7 @@ impl OpenAiResponsesSession {
             &model_info,
             prev_id,
             last_seq,
+            Some(chained_output),
             overrides.reasoning_effort,
             Some(fc_ids),
         );
@@ -284,16 +319,22 @@ impl ProviderSession for OpenAiResponsesSession {
         cancel: CancellationToken,
     ) -> Result<ProviderEventStream, ProviderError> {
         let headers = self.build_headers(&overrides)?;
-        let (prev_id, last_seq, fc_ids) = {
+        let (prev_id, last_seq, chained_output, fc_ids) = {
             let guard = self.continuation.lock().unwrap_or_else(|e| e.into_inner());
             if self.config.stateful_continuation {
                 (
                     guard.previous_response_id.clone(),
                     guard.last_sent_seq,
+                    guard.chained_output.clone(),
                     guard.function_call_ids.clone(),
                 )
             } else {
-                (None, 0, guard.function_call_ids.clone())
+                (
+                    None,
+                    0,
+                    ResponsesChainedOutput::default(),
+                    guard.function_call_ids.clone(),
+                )
             }
         };
 
@@ -305,10 +346,26 @@ impl ProviderSession for OpenAiResponsesSession {
             .unwrap_or(0);
 
         let url = endpoint_url(&self.config.base_url, "/responses");
-        let body = self.build_body(&request, &overrides, prev_id.as_deref(), last_seq, &fc_ids);
+        let body = self.build_body(
+            &request,
+            &overrides,
+            prev_id.as_deref(),
+            last_seq,
+            &chained_output,
+            &fc_ids,
+        );
         let used_previous_id = body.get("previous_response_id").is_some();
 
-        let mut resp = send_post_json(&self.client, &url, &headers, &body, &cancel).await?;
+        let response_timeout = Some(self.config.transport.response_header_timeout);
+        let mut resp = send_post_json(
+            &self.client,
+            &url,
+            &headers,
+            &body,
+            &cancel,
+            response_timeout,
+        )
+        .await?;
 
         if !resp.status().is_success() {
             let (status, resp_headers, err_body) = response_error_parts(resp, &cancel).await?;
@@ -316,12 +373,27 @@ impl ProviderSession for OpenAiResponsesSession {
             if let Ok(mut g) = self.continuation.lock() {
                 g.previous_response_id = None;
                 g.last_sent_seq = 0;
+                g.chained_output = ResponsesChainedOutput::default();
             }
 
             if used_previous_id && is_stale_previous_response_error(status, &err_body) {
-                let full_body = self.build_body(&request, &overrides, None, 0, &fc_ids);
-                resp = send_post_json_checked(&self.client, &url, &headers, &full_body, &cancel)
-                    .await?;
+                let full_body = self.build_body(
+                    &request,
+                    &overrides,
+                    None,
+                    0,
+                    &ResponsesChainedOutput::default(),
+                    &fc_ids,
+                );
+                resp = send_post_json_checked(
+                    &self.client,
+                    &url,
+                    &headers,
+                    &full_body,
+                    &cancel,
+                    response_timeout,
+                )
+                .await?;
             } else {
                 return Err(classify_http_error(status, &resp_headers, &err_body));
             }
@@ -345,6 +417,7 @@ impl ProviderSession for OpenAiResponsesSession {
         if let Ok(mut g) = self.continuation.lock() {
             g.previous_response_id = None;
             g.last_sent_seq = 0;
+            g.chained_output = ResponsesChainedOutput::default();
         }
     }
 }
@@ -367,6 +440,7 @@ pub fn build_openai_responses_request_body(
         last_sent_seq,
         None,
         None,
+        None,
     )
 }
 
@@ -378,6 +452,7 @@ pub fn build_openai_responses_request_body_with_model(
     model_info: &ModelInfo,
     previous_response_id: Option<&str>,
     last_sent_seq: u64,
+    chained_output: Option<&ResponsesChainedOutput>,
     reasoning_effort_override: Option<ReasoningEffort>,
     function_call_ids: Option<&HashMap<String, (String, String)>>,
 ) -> Value {
@@ -389,8 +464,19 @@ pub fn build_openai_responses_request_body_with_model(
         instructions.push_str(&layer2);
     }
 
-    let use_incremental =
-        previous_response_id.is_some() && req.layer3_messages.iter().any(|m| m.seq > last_sent_seq);
+    let first_new_assistant = req
+        .layer3_messages
+        .iter()
+        .position(|m| m.seq > last_sent_seq && m.role == ProjectedRole::Assistant);
+    let chain_matches_history = match chained_output {
+        None => true,
+        Some(output) => {
+            first_new_assistant.is_some_and(|i| output.matches(&req.layer3_messages[i]))
+        }
+    };
+    let use_incremental = previous_response_id.is_some()
+        && chain_matches_history
+        && req.layer3_messages.iter().any(|m| m.seq > last_sent_seq);
 
     let mut input_items: Vec<Value> = Vec::new();
 
@@ -407,11 +493,14 @@ pub fn build_openai_responses_request_body_with_model(
         }));
     }
 
-    for msg in &req.layer3_messages {
+    for (i, msg) in req.layer3_messages.iter().enumerate() {
         if use_incremental && msg.seq <= last_sent_seq {
             continue;
         }
-        if use_incremental && msg.role == ProjectedRole::Assistant {
+        if use_incremental
+            && msg.role == ProjectedRole::Assistant
+            && (chained_output.is_none() || first_new_assistant == Some(i))
+        {
             continue;
         }
         convert_responses_items(msg, &session_cfg.model, function_call_ids, &mut input_items);
@@ -513,7 +602,28 @@ pub fn build_openai_responses_request_body_with_model(
     Value::Object(body)
 }
 
+fn responses_input_file(media_type: &str, data_or_url: &str, filename: Option<&str>) -> Value {
+    let trimmed = data_or_url.trim();
+    let mut obj = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        json!({ "type": "input_file", "file_url": trimmed })
+    } else if data_or_url.starts_with("data:") {
+        json!({ "type": "input_file", "file_data": data_or_url })
+    } else {
+        json!({
+            "type": "input_file",
+            "file_data": format!("data:{media_type};base64,{data_or_url}"),
+        })
+    };
+    if let Some(fname) = filename {
+        obj["filename"] = json!(fname);
+    }
+    obj
+}
+
 fn responses_reasoning_effort(effort: ReasoningEffort, supported: &[String]) -> &'static str {
+    if let Some(listed) = crate::http_common::nearest_listed_reasoning_effort(effort, supported) {
+        return listed;
+    }
     match effort {
         ReasoningEffort::None => crate::http_common::lowest_reasoning_effort(supported),
         ReasoningEffort::Low => "low",
@@ -604,19 +714,11 @@ fn render_responses_tool_output(content: &Value, attachments: &[ContentPart]) ->
                 data_or_url,
                 filename,
             } => {
-                let file_data = if data_or_url.starts_with("data:") {
-                    data_or_url.clone()
-                } else {
-                    format!("data:{media_type};base64,{data_or_url}")
-                };
-                let mut obj = json!({
-                    "type": "input_file",
-                    "file_data": file_data,
-                });
-                if let Some(fname) = filename {
-                    obj["filename"] = json!(fname);
-                }
-                parts.push(obj);
+                parts.push(responses_input_file(
+                    media_type,
+                    data_or_url,
+                    filename.as_deref(),
+                ));
             }
             ContentPart::Audio {
                 media_type,
@@ -694,19 +796,11 @@ fn convert_responses_items(
                         data_or_url,
                         filename,
                     } => {
-                        let file_data = if data_or_url.starts_with("data:") {
-                            data_or_url.clone()
-                        } else {
-                            format!("data:{media_type};base64,{data_or_url}")
-                        };
-                        let mut obj = json!({
-                            "type": "input_file",
-                            "file_data": file_data,
-                        });
-                        if let Some(fname) = filename {
-                            obj["filename"] = json!(fname);
-                        }
-                        parts.push(obj);
+                        parts.push(responses_input_file(
+                            media_type,
+                            data_or_url,
+                            filename.as_deref(),
+                        ));
                     }
                     ProjectedBlock::Audio {
                         media_type,
@@ -911,6 +1005,7 @@ struct ResponsesStreamHandler {
     stop_reason: StopReason,
     saw_tool_calls: bool,
     saw_refusal: bool,
+    output: ResponsesChainedOutput,
     active_calls: HashMap<String, (usize, String, String, String, bool)>,
     next_tool_index: usize,
 }
@@ -932,6 +1027,7 @@ impl ResponsesStreamHandler {
             stop_reason: StopReason::EndTurn,
             saw_tool_calls: false,
             saw_refusal: false,
+            output: ResponsesChainedOutput::default(),
             active_calls: HashMap::new(),
             next_tool_index: 0,
         }
@@ -963,6 +1059,7 @@ impl SseDialectHandler for ResponsesStreamHandler {
         {
             g.previous_response_id = Some(resp_id);
             g.last_sent_seq = self.max_seq_in_req;
+            g.chained_output = std::mem::take(&mut self.output);
         }
     }
 
@@ -989,6 +1086,7 @@ impl SseDialectHandler for ResponsesStreamHandler {
                 if let Some(delta) = val.get("delta").and_then(Value::as_str)
                     && !delta.is_empty()
                 {
+                    self.output.text.push_str(delta);
                     out.push(ProviderEvent::TextDelta(delta.to_string()));
                 }
             }
@@ -997,6 +1095,7 @@ impl SseDialectHandler for ResponsesStreamHandler {
                 if let Some(delta) = val.get("delta").and_then(Value::as_str)
                     && !delta.is_empty()
                 {
+                    self.output.text.push_str(delta);
                     out.push(ProviderEvent::TextDelta(delta.to_string()));
                 }
             }
@@ -1093,6 +1192,7 @@ impl SseDialectHandler for ResponsesStreamHandler {
                                     (idx, call_id, name, raw)
                                 };
                             self.record_fc_id(&call_id, item_id);
+                            self.output.call_ids.push(call_id.clone());
                             let args = parse_tool_arguments(&args_str);
                             out.push(ProviderEvent::ToolCallReady {
                                 index: idx,

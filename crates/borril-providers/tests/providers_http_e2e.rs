@@ -1733,6 +1733,13 @@ async fn provider_request_overrides_inject_body_headers_and_effort_across_all_ad
 
     let mut ant_cfg = AnthropicConfig::new("sk-ant-test");
     ant_cfg.base_url = base_url.clone();
+    ant_cfg
+        .extra_body
+        .insert("service_tier".into(), json!("standard_only"));
+    ant_cfg
+        .extra_body
+        .insert("metadata".into(), json!({ "user_id": "u-123" }));
+    ant_cfg.extra_body.insert("model".into(), json!("other"));
     let mut ant_sess = AnthropicMessagesProvider::new(ant_cfg)
         .open_session(SessionConfig {
             model: "claude-opus-5-5".into(),
@@ -1802,6 +1809,8 @@ async fn provider_request_overrides_inject_body_headers_and_effort_across_all_ad
         );
         assert_eq!(req.body["metadata"]["hook"], "before_provider");
     }
+    assert_eq!(captured[0].body["service_tier"], "standard_only");
+    assert_eq!(captured[0].body["model"], "claude-opus-5-5");
     assert_eq!(captured[0].body["thinking"]["type"], "adaptive");
     assert_eq!(captured[0].body["output_config"]["effort"], "high");
     assert_eq!(captured[1].body["reasoning"]["effort"], "high");
@@ -2315,4 +2324,598 @@ fn audio_and_document_attachments_render_on_user_and_tool_messages() {
         msgs[tool_idx + 1]["content"][0]["input_audio"]["format"],
         "mp3"
     );
+}
+
+#[test]
+fn anthropic_sends_only_pdf_as_base64_documents_and_text_documents_as_text() {
+    let documents = || {
+        vec![
+            borril_kernel::ContentPart::Document {
+                media_type: "application/pdf".into(),
+                data_or_url: "JVBERi0x".into(),
+                filename: Some("spec.pdf".into()),
+            },
+            borril_kernel::ContentPart::Document {
+                media_type: "text/csv".into(),
+                data_or_url: "YSxiCjEsMgo=".into(),
+                filename: Some("data.csv".into()),
+            },
+            borril_kernel::ContentPart::Document {
+                media_type: "application/octet-stream".into(),
+                data_or_url: "AAECAw==".into(),
+                filename: Some("blob.bin".into()),
+            },
+        ]
+    };
+    let to_blocks = |parts: Vec<borril_kernel::ContentPart>| {
+        parts
+            .into_iter()
+            .map(|part| match part {
+                borril_kernel::ContentPart::Document {
+                    media_type,
+                    data_or_url,
+                    filename,
+                } => ProjectedBlock::Document {
+                    media_type,
+                    data_or_url,
+                    filename,
+                },
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: to_blocks(documents()),
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 2,
+            role: ProjectedRole::Assistant,
+            blocks: vec![ProjectedBlock::ToolUse {
+                call_id: "call_docs".into(),
+                tool_name: "fetch_docs".into(),
+                args: json!({}),
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 3,
+            role: ProjectedRole::Tool,
+            blocks: vec![ProjectedBlock::ToolResult {
+                call_id: "call_docs".into(),
+                tool_name: "fetch_docs".into(),
+                content: json!(""),
+                is_error: false,
+                denial_source: None,
+                attachments: documents(),
+            }],
+            repair_id: None,
+        },
+    ];
+
+    let ant = build_anthropic_request_body("claude-sonnet-4-5", 4096, CacheRetention::None, &req);
+    let user = ant["messages"][0]["content"].as_array().unwrap();
+    let tool = ant["messages"][2]["content"][0]["content"]
+        .as_array()
+        .unwrap();
+    for blocks in [user, tool] {
+        assert_eq!(blocks.len(), 3, "{blocks:?}");
+        assert_eq!(blocks[0]["type"], "document");
+        assert_eq!(blocks[0]["source"]["type"], "base64");
+        assert_eq!(blocks[0]["source"]["media_type"], "application/pdf");
+        assert_eq!(blocks[1]["type"], "document");
+        assert_eq!(blocks[1]["source"]["type"], "text");
+        assert_eq!(blocks[1]["source"]["media_type"], "text/plain");
+        assert_eq!(blocks[1]["source"]["data"], "a,b\n1,2\n");
+        assert_eq!(blocks[2]["type"], "text");
+        assert!(
+            blocks[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("attached document: blob.bin")
+        );
+    }
+}
+
+#[test]
+fn anthropic_drops_whitespace_only_assistant_text_and_keeps_roles_alternating() {
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: vec![ProjectedBlock::Text { text: "hi".into() }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 2,
+            role: ProjectedRole::Assistant,
+            blocks: vec![
+                ProjectedBlock::Text {
+                    text: "\n\n".into(),
+                },
+                ProjectedBlock::ToolUse {
+                    call_id: "call_ws".into(),
+                    tool_name: "lookup".into(),
+                    args: json!({}),
+                },
+            ],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 3,
+            role: ProjectedRole::Tool,
+            blocks: vec![ProjectedBlock::ToolResult {
+                call_id: "call_ws".into(),
+                tool_name: "lookup".into(),
+                content: json!("done"),
+                is_error: false,
+                denial_source: None,
+                attachments: vec![],
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 4,
+            role: ProjectedRole::Assistant,
+            blocks: vec![ProjectedBlock::Text {
+                text: "  \n".into(),
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 5,
+            role: ProjectedRole::User,
+            blocks: vec![ProjectedBlock::Text {
+                text: "again".into(),
+            }],
+            repair_id: None,
+        },
+    ];
+
+    let ant = build_anthropic_request_body("claude-sonnet-4-5", 4096, CacheRetention::None, &req);
+    let messages = ant["messages"].as_array().unwrap();
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["user", "assistant", "user"]);
+    for message in messages {
+        for block in message["content"].as_array().unwrap() {
+            if block["type"] == "text" {
+                assert!(
+                    !block["text"].as_str().unwrap().trim().is_empty(),
+                    "{block}"
+                );
+            }
+        }
+    }
+    assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+}
+
+#[test]
+fn anthropic_replaces_an_image_over_its_encoded_limit_with_a_placeholder() {
+    let over = borril_providers::anthropic::ANTHROPIC_MAX_IMAGE_BASE64_BYTES + 4;
+    assert!(over * 3 / 4 < MAX_IMAGE_BYTES);
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![ProjectedMessage {
+        seq: 1,
+        role: ProjectedRole::User,
+        blocks: vec![ProjectedBlock::Image {
+            media_type: "image/png".into(),
+            data_or_url: "A".repeat(over),
+        }],
+        repair_id: None,
+    }];
+    let ant = build_anthropic_request_body("claude-sonnet-4-5", 4096, CacheRetention::None, &req);
+    assert_eq!(ant["messages"][0]["content"][0]["type"], "text");
+    assert!(
+        ant["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("exceeded the supported size limit")
+    );
+}
+
+#[tokio::test]
+async fn compat_replays_each_tool_call_extra_content_on_that_call() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"function-call-1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"SIG_A\"}}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"function-call-2\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"city\\\":\\\"Rome\\\"}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"SIG_B\"}}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"function-call-3\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"city\\\":\\\"Oslo\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (base_url, _seen, server) = spawn_mock_http_server(vec![MockResponse::sse_200(sse)]).await;
+    let mut cfg = OpenAiCompatConfig::gemini("gm-test");
+    cfg.base_url = base_url;
+    let provider = OpenAiCompatProvider::new(cfg.clone());
+    let evs = collect_stream(&provider, "gemini-3.5-flash").await;
+    server.await.unwrap();
+
+    let blocks: Vec<ReasoningBlock> = evs
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::ReasoningBlock(rb) => Some(rb.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+
+    let mut blocks_out: Vec<ProjectedBlock> =
+        blocks.into_iter().map(ProjectedBlock::Thinking).collect();
+    for (id, city) in [
+        ("function-call-1", "Paris"),
+        ("function-call-2", "Rome"),
+        ("function-call-3", "Oslo"),
+    ] {
+        blocks_out.push(ProjectedBlock::ToolUse {
+            call_id: id.into(),
+            tool_name: "lookup".into(),
+            args: json!({ "city": city }),
+        });
+    }
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![ProjectedMessage {
+        seq: 1,
+        role: ProjectedRole::Assistant,
+        blocks: blocks_out,
+        repair_id: None,
+    }];
+    let body = build_openai_compat_request_body(
+        &cfg,
+        &SessionConfig {
+            model: "gemini-3.5-flash".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+    );
+    let assistant = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    let calls = assistant["tool_calls"].as_array().unwrap();
+    assert_eq!(
+        calls[0]["extra_content"],
+        json!({"google": {"thought_signature": "SIG_A"}})
+    );
+    assert_eq!(
+        calls[1]["extra_content"],
+        json!({"google": {"thought_signature": "SIG_B"}})
+    );
+    assert!(calls[2].get("extra_content").is_none());
+    assert!(assistant.get("reasoning_content").is_none());
+}
+
+fn text_message(seq: u64, role: ProjectedRole, text: &str) -> ProjectedMessage {
+    ProjectedMessage {
+        seq,
+        role,
+        blocks: vec![ProjectedBlock::Text { text: text.into() }],
+        repair_id: None,
+    }
+}
+
+fn responses_text_sse(id: &str, delta_type: &str, text: &str, terminal: &str) -> String {
+    format!(
+        concat!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{id}\"}}}}\n\n",
+            "event: {dt}\ndata: {{\"type\":\"{dt}\",\"delta\":\"{text}\"}}\n\n",
+            "event: {term}\ndata: {{\"type\":\"{term}\",\"response\":{{\"id\":\"{id}\",\"incomplete_details\":{{\"reason\":\"max_output_tokens\"}}}}}}\n\n"
+        ),
+        id = id,
+        dt = delta_type,
+        text = text,
+        term = terminal,
+    )
+}
+
+#[tokio::test]
+async fn responses_chain_resends_assistant_replies_the_chained_response_did_not_produce() {
+    let text = "response.output_text.delta";
+    let done = "response.completed";
+    let (base_url, seen, server) = spawn_mock_http_server(vec![
+        MockResponse::sse_200(&responses_text_sse("resp_1", text, "Hi there", done)),
+        MockResponse::sse_200(&responses_text_sse(
+            "resp_2",
+            "response.refusal.delta",
+            "I can't help with that.",
+            done,
+        )),
+        MockResponse::sse_200(&responses_text_sse("resp_3", text, "Berlin", done)),
+        MockResponse::sse_200(&responses_text_sse(
+            "resp_4",
+            text,
+            "PARTIAL ESSAY",
+            "response.incomplete",
+        )),
+        MockResponse::sse_200(&responses_text_sse("resp_5", text, "Done", done)),
+    ])
+    .await;
+
+    let mut cfg = OpenAiResponsesConfig::new("sk-test");
+    cfg.base_url = format!("{base_url}/v1");
+    let provider = OpenAiResponsesProvider::new(cfg);
+    let mut session = provider
+        .open_session(SessionConfig {
+            model: "gpt-5.5".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+
+    let history = [
+        text_message(1, ProjectedRole::User, "hi"),
+        text_message(2, ProjectedRole::Assistant, "Hi there"),
+        text_message(3, ProjectedRole::User, "capital of France?"),
+        text_message(4, ProjectedRole::Assistant, "FALLBACK ANSWER"),
+        text_message(5, ProjectedRole::User, "and Germany?"),
+        text_message(6, ProjectedRole::Assistant, "Berlin"),
+        text_message(7, ProjectedRole::User, "write an essay"),
+        text_message(8, ProjectedRole::Assistant, "PARTIAL ESSAY"),
+        text_message(9, ProjectedRole::User, "continue"),
+    ];
+    for upto in [1, 3, 5, 7, 9] {
+        let mut req = sample_projected_request();
+        req.layer3_messages = history[..upto].to_vec();
+        let evs: Vec<_> = session
+            .stream(req, CancellationToken::new())
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(count_terminal_events(&evs), 1);
+    }
+    server.await.unwrap();
+
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 5);
+    let input = |i: usize| captured[i]["input"].to_string();
+
+    assert_eq!(captured[1]["previous_response_id"], "resp_1");
+    assert!(!input(1).contains("Hi there"));
+
+    assert!(captured[2].get("previous_response_id").is_none());
+    assert!(input(2).contains("FALLBACK ANSWER"));
+    assert!(input(2).contains("\"hi\""));
+
+    assert_eq!(captured[3]["previous_response_id"], "resp_3");
+    assert!(!input(3).contains("Berlin"));
+
+    assert_eq!(captured[4]["previous_response_id"], "resp_3");
+    assert!(!input(4).contains("Berlin"));
+    assert!(input(4).contains("write an essay"));
+    assert!(input(4).contains("PARTIAL ESSAY"));
+    assert!(input(4).contains("continue"));
+}
+
+#[tokio::test]
+async fn compat_refusal_streams_its_text_and_stops_as_content_filter() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"refusal\":\"\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"I'm sorry, I can't help with that.\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (base_url, _seen, server) = spawn_mock_http_server(vec![MockResponse::sse_200(sse)]).await;
+    let mut cfg = OpenAiCompatConfig::openai("sk-test");
+    cfg.base_url = base_url;
+    let provider = OpenAiCompatProvider::new(cfg);
+    let evs = collect_stream(&provider, "gpt-5.5").await;
+    server.await.unwrap();
+
+    let text: String = evs
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::TextDelta(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "I'm sorry, I can't help with that.");
+    assert!(matches!(
+        evs.last(),
+        Some(ProviderEvent::Completed {
+            stop_reason: StopReason::ContentFilter,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn openrouter_replays_reasoning_details_of_every_reasoning_block_in_order() {
+    let block = |text: &str, sig: &str| {
+        ProjectedBlock::Thinking(ReasoningBlock {
+            provider_kind: "compat_reasoning".into(),
+            id: None,
+            text: Some(text.into()),
+            signature: Some(
+                json!([{ "type": "reasoning.text", "text": text, "signature": sig }]).to_string(),
+            ),
+            encrypted_content: None,
+        })
+    };
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![ProjectedMessage {
+        seq: 1,
+        role: ProjectedRole::Assistant,
+        blocks: vec![
+            block("first thought", "SIG1"),
+            ProjectedBlock::Text {
+                text: "Let me check.".into(),
+            },
+            block("second thought", "SIG2"),
+            ProjectedBlock::ToolUse {
+                call_id: "call_1".into(),
+                tool_name: "lookup".into(),
+                args: json!({}),
+            },
+        ],
+        repair_id: None,
+    }];
+    let body = build_openai_compat_request_body(
+        &OpenAiCompatConfig::openrouter("sk-or-test"),
+        &SessionConfig {
+            model: "anthropic/claude-sonnet-5".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+    );
+    let assistant = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    let sigs: Vec<&str> = assistant["reasoning_details"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["signature"].as_str().unwrap())
+        .collect();
+    assert_eq!(sigs, ["SIG1", "SIG2"]);
+}
+
+#[test]
+fn openai_adapters_pick_reasoning_effort_from_the_models_listed_levels() {
+    let session = |model: &str| SessionConfig {
+        model: model.into(),
+        prompt_cache_key: None,
+        cache_retention: CacheRetention::Standard,
+    };
+    let with_effort = |effort| {
+        let mut req = sample_projected_request();
+        req.reasoning_effort = Some(effort);
+        req
+    };
+    let responses = |model: &str, effort| {
+        build_openai_responses_request_body(
+            &OpenAiResponsesConfig::new("sk-test"),
+            &session(model),
+            &with_effort(effort),
+            None,
+            0,
+        )["reasoning"]["effort"]
+            .clone()
+    };
+    let compat = |cfg: &OpenAiCompatConfig, model: &str, effort| {
+        build_openai_compat_request_body(cfg, &session(model), &with_effort(effort))
+            ["reasoning_effort"]
+            .clone()
+    };
+    let openai_chat = OpenAiCompatConfig::openai("sk-test");
+    let deepseek = OpenAiCompatConfig::deepseek("sk-test");
+
+    assert_eq!(responses("gpt-5.6", ReasoningEffort::Max), "max");
+    assert_eq!(compat(&openai_chat, "gpt-5.6", ReasoningEffort::Max), "max");
+    assert_eq!(
+        compat(&deepseek, "deepseek-v4-pro", ReasoningEffort::Max),
+        "max"
+    );
+    assert_eq!(responses("gpt-5.2-pro", ReasoningEffort::Low), "medium");
+    assert_eq!(responses("gpt-5.2-pro", ReasoningEffort::Max), "xhigh");
+    assert_eq!(
+        compat(&deepseek, "deepseek-v4-pro", ReasoningEffort::Medium),
+        "high"
+    );
+    assert_eq!(responses("gpt-5.6", ReasoningEffort::High), "high");
+}
+
+#[test]
+fn responses_sends_url_documents_as_file_url() {
+    let url = "https://example.com/report.pdf";
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: vec![
+                ProjectedBlock::Text {
+                    text: "read".into(),
+                },
+                ProjectedBlock::Document {
+                    media_type: "application/pdf".into(),
+                    data_or_url: url.into(),
+                    filename: None,
+                },
+            ],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 2,
+            role: ProjectedRole::Assistant,
+            blocks: vec![ProjectedBlock::ToolUse {
+                call_id: "call_doc".into(),
+                tool_name: "fetch".into(),
+                args: json!({}),
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 3,
+            role: ProjectedRole::Tool,
+            blocks: vec![ProjectedBlock::ToolResult {
+                call_id: "call_doc".into(),
+                tool_name: "fetch".into(),
+                content: json!("ok"),
+                is_error: false,
+                denial_source: None,
+                attachments: vec![
+                    borril_kernel::ContentPart::Document {
+                        media_type: "application/pdf".into(),
+                        data_or_url: url.into(),
+                        filename: Some("report.pdf".into()),
+                    },
+                    borril_kernel::ContentPart::Document {
+                        media_type: "application/pdf".into(),
+                        data_or_url: "JVBERi0x".into(),
+                        filename: None,
+                    },
+                ],
+            }],
+            repair_id: None,
+        },
+    ];
+    let resp = build_openai_responses_request_body(
+        &OpenAiResponsesConfig::new("sk-test"),
+        &SessionConfig {
+            model: "gpt-5.5".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+        None,
+        0,
+    );
+    let user_file = &resp["input"][0]["content"][1];
+    assert_eq!(user_file, &json!({ "type": "input_file", "file_url": url }));
+    let output = &resp["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "function_call_output")
+        .unwrap()["output"];
+    let files: Vec<&Value> = output
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["type"] == "input_file")
+        .collect();
+    assert_eq!(
+        files[0],
+        &json!({ "type": "input_file", "file_url": url, "filename": "report.pdf" })
+    );
+    assert_eq!(
+        files[1]["file_data"],
+        "data:application/pdf;base64,JVBERi0x"
+    );
+    assert!(!resp.to_string().contains("base64,https://"));
 }

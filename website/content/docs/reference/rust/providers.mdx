@@ -197,6 +197,7 @@ Each adapter takes a config struct with public fields and has `new(config)`, `wi
 | `api_version` | the catalog's `api_version` option, `2026-10-21` |
 | `max_tokens` | `64_000` |
 | `extra_headers` | none |
+| `extra_body` | empty; fields merged into every request body, except `model`, `messages` and `stream` |
 | `transport` | `HttpTransportConfig::default()` |
 | `strict_tools` | `None` |
 | `eager_input_streaming` | `false` |
@@ -224,6 +225,7 @@ For any server that speaks OpenAI chat completions: Gemini, DeepSeek, OpenRouter
 | Field | Default |
 | --- | --- |
 | `connect_timeout` | 15 s |
+| `response_header_timeout` | 300 s: a request whose response headers take longer fails as a transient network error |
 | `idle_stream_timeout` | 120 s: a stream with no data for this long fails as a transient network error |
 | `pool_idle_timeout` | 90 s |
 | `tcp_keepalive` | 30 s |

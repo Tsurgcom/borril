@@ -218,17 +218,25 @@ impl ProviderInfo {
     }
 
     pub fn cache_mode(&self) -> CacheMode {
-        match self.option_str("cache_mode") {
-            Some("ExplicitBreakpoints") | Some("explicit_breakpoints") => {
-                CacheMode::ExplicitBreakpoints
-            }
-            Some("ExplicitHandle") | Some("explicit_handle") => CacheMode::ExplicitHandle,
-            Some("LocalSlot") | Some("local_slot") => CacheMode::LocalSlot,
-            _ => match self.api {
+        match self
+            .option_str("cache_mode")
+            .and_then(parse_cache_mode_option)
+        {
+            Some(mode) => mode,
+            None => match self.api {
                 ProviderApi::AnthropicMessages => CacheMode::ExplicitBreakpoints,
                 ProviderApi::OpenAiResponses | ProviderApi::OpenAiChat => CacheMode::ImplicitPrefix,
             },
         }
+    }
+}
+
+fn parse_cache_mode_option(value: &str) -> Option<CacheMode> {
+    match value {
+        "ExplicitBreakpoints" | "explicit_breakpoints" => Some(CacheMode::ExplicitBreakpoints),
+        "ExplicitHandle" | "explicit_handle" => Some(CacheMode::ExplicitHandle),
+        "LocalSlot" | "local_slot" => Some(CacheMode::LocalSlot),
+        _ => None,
     }
 }
 
@@ -1272,6 +1280,9 @@ where
             if let Some(mt) = info.option_u64("max_tokens") {
                 cfg.max_tokens = mt as u32;
             }
+            if let Some(extra_body) = info.options.get("extra_body").and_then(Value::as_object) {
+                cfg.extra_body = extra_body.clone();
+            }
             cfg.extra_headers = extra_headers;
             Ok(Arc::new(AnthropicMessagesProvider::with_catalog(
                 cfg,
@@ -1647,7 +1658,6 @@ pub fn parse_openrouter_models(
         provider_id.to_string(),
         ProviderPatch {
             id: Some(provider_id.to_string()),
-            api: Some(ProviderApi::OpenAiChat),
             models,
             ..ProviderPatch::default()
         },
@@ -1698,7 +1708,6 @@ pub fn parse_openai_models(raw: &str, provider_id: &str) -> Result<CatalogDocume
         provider_id.to_string(),
         ProviderPatch {
             id: Some(provider_id.to_string()),
-            api: Some(ProviderApi::OpenAiChat),
             models,
             ..ProviderPatch::default()
         },
@@ -1717,7 +1726,11 @@ fn normalize_provider_alias(id: &str) -> String {
 
 fn is_local_provider_patch(pp: &ProviderPatch) -> bool {
     if let Some(opts) = &pp.options
-        && opts.get("cache_mode").and_then(Value::as_str) == Some("LocalSlot")
+        && opts
+            .get("cache_mode")
+            .and_then(Value::as_str)
+            .and_then(parse_cache_mode_option)
+            == Some(CacheMode::LocalSlot)
     {
         return true;
     }
@@ -2066,6 +2079,46 @@ mod tests {
         );
     }
 
+    #[test]
+    fn merging_a_model_list_keeps_an_existing_providers_api() {
+        let cat = ModelCatalog::with_builtin_defaults();
+        let doc = parse_remote_catalog(
+            r#"{"object":"list","data":[{"id":"gpt-5.5"}]}"#,
+            RemoteCatalogFormat::OpenAiModels,
+            Some("openai"),
+        )
+        .unwrap();
+        cat.merge_document(&doc);
+        assert_eq!(
+            cat.provider("openai").unwrap().api,
+            ProviderApi::OpenAiResponses
+        );
+
+        let doc = parse_remote_catalog(
+            r#"{"data":[{"id":"claude-sonnet-4-5","context_length":200000}]}"#,
+            RemoteCatalogFormat::OpenRouter,
+            Some("anthropic"),
+        )
+        .unwrap();
+        cat.merge_document(&doc);
+        assert_eq!(
+            cat.provider("anthropic").unwrap().api,
+            ProviderApi::AnthropicMessages
+        );
+
+        let doc = parse_remote_catalog(
+            r#"{"data":[{"id":"local-llama"}]}"#,
+            RemoteCatalogFormat::OpenAiModels,
+            Some("brand-new"),
+        )
+        .unwrap();
+        cat.merge_document(&doc);
+        assert_eq!(
+            cat.provider("brand-new").unwrap().api,
+            ProviderApi::OpenAiChat
+        );
+    }
+
     #[tokio::test]
     async fn remote_refresh_uses_etag_cache_and_falls_back_silently_when_offline() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2172,5 +2225,31 @@ mod tests {
         assert!(resolved.known);
         assert_eq!(resolved.context_window, 400_000);
         assert!(resolved.capabilities.reasoning);
+    }
+
+    #[test]
+    fn snake_case_local_slot_keeps_a_local_model_off_hosted_entries() {
+        for spelling in ["LocalSlot", "local_slot"] {
+            let cat = ModelCatalog::with_builtin_defaults();
+            cat.merge_json_str(&format!(
+                r#"{{"providers": {{"mylocal": {{
+                    "api": "openai_chat",
+                    "base_url": "http://127.0.0.1:9/v1",
+                    "options": {{"cache_mode": "{spelling}"}}
+                }}}}}}"#
+            ))
+            .unwrap();
+            assert!(
+                cat.resolve_model(Some("openai"), "gpt-5.2")
+                    .pricing
+                    .is_some()
+            );
+            let resolved = cat.resolve_model(Some("mylocal"), "gpt-5.2");
+            assert!(resolved.pricing.is_none(), "{spelling}");
+            assert!(
+                resolved.capabilities.reasoning_efforts.is_empty(),
+                "{spelling}"
+            );
+        }
     }
 }

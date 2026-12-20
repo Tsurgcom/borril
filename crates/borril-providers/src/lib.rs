@@ -76,6 +76,11 @@ pub enum ProviderError {
     TransientRateLimit { retry_after_ms: Option<u64> },
     #[error("transient network error: {detail}")]
     TransientNetwork { detail: String },
+    #[error("provider overloaded (retry_after_ms={retry_after_ms:?}): {detail}")]
+    Overloaded {
+        retry_after_ms: Option<u64>,
+        detail: String,
+    },
     #[error("context overflow (limit={limit_tokens:?}): {detail}")]
     ContextOverflow {
         limit_tokens: Option<u32>,
@@ -91,16 +96,19 @@ pub enum ProviderError {
 
 impl ProviderError {
     pub fn is_overloaded(&self) -> bool {
-        matches!(
-            self,
-            Self::TransientNetwork { detail } if detail.to_ascii_lowercase().contains("overloaded")
-        )
+        match self {
+            Self::Overloaded { .. } => true,
+            Self::TransientNetwork { detail } => detail.to_ascii_lowercase().contains("overloaded"),
+            _ => false,
+        }
     }
 
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
-            Self::TransientRateLimit { .. } | Self::TransientNetwork { .. }
+            Self::TransientRateLimit { .. }
+                | Self::TransientNetwork { .. }
+                | Self::Overloaded { .. }
         )
     }
 }
