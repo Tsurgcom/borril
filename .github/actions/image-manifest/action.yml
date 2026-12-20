@@ -1,0 +1,78 @@
+name: Borril image manifest
+description: Combine the per-architecture image digests uploaded by the image action into one multi-arch manifest, tag it and sign it keylessly with cosign. Check out the repository first; the job needs packages write and id-token write.
+
+inputs:
+  image:
+    description: The image name without a tag
+    required: true
+  tags:
+    description: Space-separated tags for the manifest; the first one is the one inspected for the digest
+    required: true
+  immutable:
+    description: When "true", fail if the first tag already exists instead of moving it
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Clear digests from earlier runs
+      shell: bash
+      run: rm -rf digests
+
+    - name: Download digests
+      uses: actions/download-artifact@v8
+      with:
+        pattern: digest-*
+        merge-multiple: true
+        path: digests
+
+    - name: Log in to GHCR
+      uses: docker/login-action@v4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ github.token }}
+
+    - name: Refuse to move an existing version tag
+      if: inputs.immutable == 'true'
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TAGS: ${{ inputs.tags }}
+      run: |
+        read -r -a tags <<<"$TAGS"
+        if docker buildx imagetools inspect "$IMAGE:${tags[0]}" >/dev/null 2>&1; then
+          echo "::error::$IMAGE:${tags[0]} already exists. Releases are immutable: bump the version and push again."
+          exit 1
+        fi
+
+    - name: Create the multi-arch manifest
+      id: manifest
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        TAGS: ${{ inputs.tags }}
+      run: |
+        read -r -a tags <<<"$TAGS"
+        targets=()
+        for tag in "${tags[@]}"; do
+          targets+=(-t "$IMAGE:$tag")
+        done
+        sources=()
+        for digest in digests/*; do
+          sources+=("$IMAGE@sha256:$(basename "$digest")")
+        done
+        docker buildx imagetools create "${targets[@]}" "${sources[@]}"
+        digest="$(docker buildx imagetools inspect "$IMAGE:${tags[0]}" --format '{{json .Manifest}}' | jq -r .digest)"
+        echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+    - name: Install cosign
+      uses: sigstore/cosign-installer@v4.1.4
+
+    - name: Sign the image keylessly
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        DIGEST: ${{ steps.manifest.outputs.digest }}
+      run: cosign sign --yes "$IMAGE@$DIGEST"
