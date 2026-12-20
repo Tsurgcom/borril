@@ -9,7 +9,7 @@ Each Borril build reads and writes one database schema version. When a release c
 borrild upgrade --db /var/lib/borril/borril.db --check
 ```
 
-Use [borril upgrade](/docs/cli/upgrade) to replace the binaries and update the Python SDK. It leaves your database and running processes alone. Use `borrild upgrade` for the database steps below.
+Use [borril upgrade](/docs/cli/upgrade) to replace the binaries and update the Python SDK. It migrates the local project databases managed by `borril agent` unless you pass `--skip-databases`. For a separate production database, follow the `borrild upgrade` steps below.
 
 ## How upgrades behave
 

@@ -104,7 +104,7 @@ uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=
 python -m pip install 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
 ```
 
-For the next release, run `borril upgrade --project .` in a uv project or `borril upgrade` with your virtual environment active. Without a selected environment, the command updates only the binaries. [Installation and upgrade options](https://borril.com/docs/cli/upgrade).
+Run `borril upgrade --channel stable` for the latest release or `borril upgrade --channel main` for the newest published build of master. Add `--project .` for a uv project or activate a virtual environment for the SDK. The command replaces both binaries and upgrades the project databases used by `borril agent`. It reports how many changed and lists any failures. See [upgrade options](https://borril.com/docs/cli/upgrade).
 
 ## Install the CLI and daemon
 

@@ -7,6 +7,7 @@ import json
 import os
 import select
 import shutil
+import sqlite3
 import subprocess
 import tarfile
 import tempfile
@@ -362,6 +363,97 @@ class InstallScriptTests(unittest.TestCase):
         result = self.install(BORRIL_CHANNEL="main")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2.bbbbbbb")
+
+    def test_upgrade_channels_and_project_sdk(self) -> None:
+        from test_native_cli import CLI_BIN
+
+        if CLI_BIN is None:
+            self.skipTest("build the native CLI first")
+        self.github.releases[0]["target_commitish"] = "b" * 40
+        (self.home / "pyproject.toml").touch()
+        uv = self.bin / "uv"
+        uv.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/args"\n')
+        uv.chmod(0o755)
+        for channel, tag in [("stable", "v0.2"), ("main", "v0.2.bbbbbbb")]:
+            result = subprocess.run(
+                [
+                    CLI_BIN,
+                    "upgrade",
+                    "--prefix",
+                    self.prefix,
+                    "--channel",
+                    channel,
+                    "--project",
+                    self.home,
+                ],
+                env=self.env(),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("0 upgraded, 0 unchanged, 0 errors", result.stdout)
+            self.assertEqual(self.installed_version(), f"borril 0.2.0 {tag}")
+            ref = tag if channel == "stable" else "b" * 40
+            self.assertIn(
+                f"@{ref}#subdirectory=sdk/python", (self.home / "args").read_text()
+            )
+
+    def test_agent_upgrade_counts_changes_and_keeps_going_after_errors(self) -> None:
+        from test_native_cli import CLI_BIN
+
+        if CLI_BIN is None:
+            self.skipTest("build the native CLI first")
+        home = self.tmp / "agent home"
+        root = home / "projects"
+        old = root / "first" / "agent.borril.db"
+        bad = root / "second" / old.name
+        link = root / "third" / old.name
+        for path in (old, bad, link):
+            path.parent.mkdir(parents=True)
+        fixture = ROOT / "crates/borril-runtime/tests/fixtures/schema/v20.sqlite.sql"
+        conn = sqlite3.connect(old)
+        try:
+            conn.executescript(fixture.read_text())
+        finally:
+            conn.close()
+        bad.write_bytes(b"broken database" * 50)
+        outside = home / "chat.db"
+        shutil.copy(old, outside)
+        link.symlink_to(outside)
+
+        def upgrade():
+            return subprocess.run(
+                [CLI_BIN, "upgrade", "--databases-only"],
+                env=self.env(BORRIL_HOME=str(home)),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+        result = upgrade()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("1 upgraded, 0 unchanged, 2 errors", result.stdout)
+        self.assertIn(str(bad), result.stderr)
+        self.assertIn(str(link), result.stderr)
+        self.assertTrue(Path(f"{old}.v20.bak").exists())
+        self.assertFalse(Path(f"{outside}.v20.bak").exists())
+        bad.unlink()
+        link.unlink()
+        shutil.copy(outside, bad)
+        with Path(f"{bad}.lock").open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = upgrade()
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("0 upgraded, 1 unchanged, 1 errors", result.stdout)
+            self.assertIn("already held", result.stderr)
+            self.assertFalse(Path(f"{bad}.v20.bak").exists())
+        result = upgrade()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 upgraded, 1 unchanged, 0 errors", result.stdout)
+        result = upgrade()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("0 upgraded, 2 unchanged, 0 errors", result.stdout)
 
     def test_pinned_version(self) -> None:
         for version in ("1.1.1", "1.2.0"):

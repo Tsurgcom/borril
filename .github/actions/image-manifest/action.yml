@@ -27,6 +27,12 @@ runs:
         merge-multiple: true
         path: digests
 
+    - name: Use a separate Docker login for this manifest
+      shell: bash
+      run: |
+        config="$(mktemp -d "$RUNNER_TEMP/manifest-docker.XXXXXXXX")"
+        echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
+
     - name: Log in to GHCR
       uses: docker/login-action@v4
       with:

@@ -3404,6 +3404,8 @@ fn restart_candidates(current: std::io::Result<PathBuf>) -> Vec<PathBuf> {
     out
 }
 
+mod upgrade;
+
 fn cmd_upgrade(args: borril_cli::cli::UpgradeArgs) -> ExitCode {
     let prefix = match args.prefix {
         Some(path) => path,
@@ -3414,6 +3416,10 @@ fn cmd_upgrade(args: borril_cli::cli::UpgradeArgs) -> ExitCode {
             _ => return usage_error("cannot locate borril, pass --prefix DIR"),
         },
     };
+    let daemon = prefix.join("borrild");
+    if args.databases_only {
+        return upgrade::projects(&daemon);
+    }
     let mut installer = std::process::Command::new("sh");
     installer
         .args([
@@ -3423,6 +3429,8 @@ fn cmd_upgrade(args: borril_cli::cli::UpgradeArgs) -> ExitCode {
             "--prefix",
         ])
         .arg(prefix)
+        .arg("--channel")
+        .arg(args.channel)
         .env_remove("BORRIL_VERSION")
         .env_remove("BORRIL_CHANNEL");
     if let Some(tag) = args.version {
@@ -3441,13 +3449,17 @@ fn cmd_upgrade(args: borril_cli::cli::UpgradeArgs) -> ExitCode {
                 .arg(find_python(args.python.as_deref()));
         } else {
             eprintln!(
-                "No virtual environment selected. Updating binaries only. Use --python PATH or --project DIR to upgrade the SDK."
+                "No virtual environment selected. Use --python PATH or --project DIR to upgrade the SDK."
             );
         }
     }
     match installer.status() {
-        Ok(status) if status.success() => ExitCode::SUCCESS,
-        Ok(_) => ExitCode::FAILURE,
+        Ok(status) if status.success() && args.skip_databases => ExitCode::SUCCESS,
+        Ok(status) if status.success() => upgrade::projects(&daemon),
+        Ok(status) => {
+            eprintln!("borril: installer failed ({status}). No project databases upgraded.");
+            ExitCode::FAILURE
+        }
         Err(error) => usage_error(&format!("cannot start the installer: {error}")),
     }
 }

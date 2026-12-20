@@ -13,7 +13,7 @@ To serve agents to programs instead of a terminal, run the daemon on its own: `b
 | `borril agents list\|show\|history` | Read a database without changing it, even while a host serves it. |
 | `borril agents delete` | Delete an agent's stored conversation and memory for one user or all users. Irreversible. |
 | `borril doctor` | Check the Python SDK, provider credentials, database, profile and sandbox. |
-| `borril upgrade` | Upgrade the CLI, daemon and selected virtual environment. Use `--project .` to update a uv pin and lockfile, `--python .venv/bin/python` for a wheel or `--no-sdk` for binaries only. Check with `borril -v`. |
+| `borril upgrade` | Upgrade the CLI, daemon, selected SDK and project databases. Choose `--channel stable` (default) or `--channel main`. Use `--project .` for uv, `--python .venv/bin/python` for a virtual environment or `--no-sdk` to skip Python. Use `--skip-databases` to defer migrations or `--databases-only` to retry after closing active agents. |
 | `borril connect PROVIDER` | Store a provider's API key for the CLI (read from stdin). `--list`, `--remove PROVIDER`, `--base-url URL` for local providers only, refused for providers that need a key (an absolute `http://` or `https://` URL), `--store keychain\|file`. Keys with spaces, line breaks or invisible characters are refused. |
 | `borril chat` | Talk to the built-in personal agent (no file). |
 | `borril agent` | The built-in coding agent for the current project. |

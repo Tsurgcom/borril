@@ -472,19 +472,28 @@ pub struct HistoryArgs {
 /// Flags of `borril upgrade`.
 #[derive(Debug, Args)]
 pub struct UpgradeArgs {
+    /// Select the latest stable release or the newest master pre-release
+    #[arg(long, value_parser = ["stable", "main"], default_value = "stable", conflicts_with = "version")]
+    pub channel: String,
+    /// Retry project database upgrades without installing software
+    #[arg(long, conflicts_with_all = ["channel", "version", "python", "project", "no_sdk", "skip_databases"])]
+    pub databases_only: bool,
+    /// Leave project databases untouched
+    #[arg(long)]
+    pub skip_databases: bool,
     /// Pin a release tag instead of the latest stable release
     #[arg(long, value_name = "TAG")]
     pub version: Option<String>,
     /// Destination for both binaries (default: directory of this executable)
     #[arg(long, value_name = "DIR")]
     pub prefix: Option<PathBuf>,
-    /// Install the matching SDK wheel into this virtual environment (default: BORRIL_PYTHON or VIRTUAL_ENV)
+    /// Install the matching SDK into this virtual environment (default: BORRIL_PYTHON or VIRTUAL_ENV)
     #[arg(long, value_name = "PATH", conflicts_with_all = ["project", "no_sdk"])]
     pub python: Option<PathBuf>,
     /// Update the Git dependency and lockfile of a uv project
     #[arg(long, value_name = "DIR", conflicts_with = "no_sdk")]
     pub project: Option<PathBuf>,
-    /// Only replace the binaries
+    /// Skip the Python SDK
     #[arg(long)]
     pub no_sdk: bool,
 }
@@ -583,6 +592,12 @@ mod tests {
             assert_eq!(kind(&[flag]), ErrorKind::DisplayVersion);
         }
         parse(&["upgrade", "--version", "v1.2.0", "--project", "."]).unwrap();
+        parse(&["upgrade", "--databases-only"]).unwrap();
+        for channel in ["main", "stable"] {
+            parse(&["upgrade", "--channel", channel]).unwrap();
+        }
+        assert!(parse(&["upgrade", "--channel", "nightly"]).is_err());
+        assert!(parse(&["upgrade", "--channel", "main", "--version", "v1.2.0"]).is_err());
         assert_eq!(
             kind(&["upgrade", "--no-sdk", "--python", "py"]),
             ErrorKind::ArgumentConflict

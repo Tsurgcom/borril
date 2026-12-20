@@ -24,7 +24,7 @@ Installs borril and borrild for Linux on amd64 or arm64.
                          (env BORRIL_VERSION; overrides --channel)
   --repo OWNER/NAME      the GitHub repository (env BORRIL_REPO, default Tsurgcom/borril)
   --prefix DIR           where the binaries go (env BORRIL_PREFIX, default ~/.local/bin)
-  --python PATH          install the verified SDK wheel into this virtual environment's Python
+  --python PATH          install the matching SDK into this virtual environment's Python
   --project DIR          pin the SDK to this release in a uv project and sync it
   -h, --help             show this help
 
@@ -230,20 +230,37 @@ resolve_release() {
 
 install_sdk() {
 	[ -n "$python" ] || [ -n "$project" ] || return 0
-	printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' ||
-		die "SDK installation needs a stable release with a Python wheel (v1.1.2 or newer)"
+	ref=$tag
+	if [ "$(json_get "$tmp/release.tsv" .prerelease)" = true ]; then
+		commit=$(json_get "$tmp/release.tsv" .target_commitish)
+		if printf '%s\n' "$commit" | grep -Eq '^[0-9a-f]{40}$'; then
+			ref=$commit
+		fi
+	fi
+	source_spec="borril @ git+https://github.com/$repo.git@$ref#subdirectory=sdk/python"
 	if [ -n "$project" ]; then
 		need uv
 		[ -f "$project/pyproject.toml" ] || die "no pyproject.toml in $project"
-		uv add --project "$project" "borril @ git+https://github.com/$repo.git@$tag#subdirectory=sdk/python" ||
+		uv add --project "$project" "$source_spec" ||
 			die "could not update the uv project. Check Git access with gh auth setup-git"
 		return
 	fi
 	wheel="borril-${tag#v}-py3-none-any.whl"
+	if [ -z "$(asset_id "$tmp/release.tsv" "$wheel")" ]; then
+		check_venv
+		say "No release wheel for $tag. Installing the SDK from Git at $ref."
+		if command -v uv >/dev/null 2>&1; then
+			uv pip install --python "$python" --no-deps --reinstall-package borril "$source_spec"
+		else
+			"$python" -I -m pip install --disable-pip-version-check --no-deps --force-reinstall "$source_spec"
+		fi
+		"$python" -I -c 'from borril import Agent'
+		say "  installed Python SDK $tag for $python"
+		return
+	fi
 	download_asset "$wheel" "$tmp/$wheel"
 	verify_asset "$wheel"
-	"$python" -I -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' ||
-		die "choose a virtual environment with --python /path/to/venv/bin/python"
+	check_venv
 	if command -v uv >/dev/null 2>&1; then
 		uv pip install --python "$python" --no-index --no-deps "$tmp/$wheel"
 	else
@@ -252,6 +269,11 @@ install_sdk() {
 	"$python" -I -c 'import sys, importlib.metadata, borril; sys.exit(importlib.metadata.version("borril") != sys.argv[1])' "${tag#v}" ||
 		die "could not verify the SDK in $python"
 	say "  installed Python SDK $tag for $python"
+}
+
+check_venv() {
+	"$python" -I -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' ||
+		die "choose a virtual environment with --python /path/to/venv/bin/python"
 }
 
 verify_asset() {
