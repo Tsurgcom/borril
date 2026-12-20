@@ -3513,17 +3513,20 @@ impl<W: Write> Ui<W> {
                     .as_ref()
                     .map(|s| s.instance_id().key.clone())
                     .unwrap_or_default();
-                let safe: String = key
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect();
-                let path = format!(
-                    "borril-export-{safe}-{}.json",
-                    borril_runtime::time::now_epoch_ms()
-                );
-                let body = serde_json::to_string_pretty(&outcome.result).unwrap_or_default();
-                match std::fs::write(&path, body) {
-                    Ok(()) => self.say(format!("exported to {path}"), Tone::Dim),
+                let dir = std::env::current_dir().unwrap_or_default();
+                let stamp = borril_runtime::time::now_epoch_ms();
+                match write_export(&dir, &key, stamp, &outcome.result) {
+                    Ok(None) => self.say(
+                        format!(
+                            "nothing is stored for {} yet; nothing to export",
+                            clean_line(&key)
+                        ),
+                        Tone::Dim,
+                    ),
+                    Ok(Some(path)) => self.say(
+                        format!("exported to {}", clean_line(&path.display().to_string())),
+                        Tone::Dim,
+                    ),
                     Err(e) => self.say(format!("export: {e}"), Tone::Error),
                 }
             }
@@ -3645,6 +3648,31 @@ async fn next_event(events: &mut Option<BoxStream<'static, AgentEvent>>) -> Opti
         Some(events) => events.next().await,
         None => std::future::pending().await,
     }
+}
+
+fn write_export(
+    dir: &Path,
+    key: &str,
+    stamp: u64,
+    export: &Value,
+) -> std::io::Result<Option<PathBuf>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if export.is_null() {
+        return Ok(None);
+    }
+    let safe: String = key
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let path = dir.join(format!("borril-export-{safe}-{stamp}.json"));
+    let body = serde_json::to_string_pretty(export).map_err(std::io::Error::other)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    file.write_all(body.as_bytes())?;
+    Ok(Some(path))
 }
 
 async fn external_edit(
@@ -4000,7 +4028,7 @@ mod tests {
         approval_explain_lines, approval_lines, approval_prompt, approval_view, approval_word,
         busy_line_for, checkpoint_lines, confirm_view, effort_choices, head_move_lines, help_lines,
         hit_menu_row, menu_lines, model_lines, parse_approval_mode, repeat_of, restore_answer,
-        restore_plan_lines, restore_prompt, restore_target, restored_lines,
+        restore_plan_lines, restore_prompt, restore_target, restored_lines, write_export,
     };
     use crate::dialog::Step;
     use crate::editor::{Action, Editor, Menu, MenuItem, MenuKind};
@@ -4329,6 +4357,27 @@ mod tests {
                 "    why: \"x\""
             ]
         );
+    }
+
+    #[test]
+    fn an_export_is_private_never_overwrites_and_is_skipped_when_nothing_is_stored() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("borril-export-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            write_export(&dir, "someone-new", 1, &serde_json::Value::Null)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let export = json!({ "messages": ["my db password is hunter2-xyz"] });
+        let path = write_export(&dir, "a/b", 2, &export).unwrap().unwrap();
+        assert_eq!(path, dir.join("borril-export-a_b-2.json"));
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(write_export(&dir, "a/b", 2, &export).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn approval_of(tool: &str, args: serde_json::Value) -> PendingInteraction {

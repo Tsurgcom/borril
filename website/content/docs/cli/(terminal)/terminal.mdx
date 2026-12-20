@@ -107,7 +107,7 @@ Keys
 | `/compact [instructions]` | Summarize older history now, optionally guided by your instructions. |
 | `/undo [n]` | Take back the last `n` turns, 1 by default. Tool side effects stay done, and the terminal lists the calls that ran. |
 | `/redo` | Bring back what the last `/undo` took back. |
-| `/export` | Export everything stored for this conversation. |
+| `/export` | Export everything stored for this conversation to a new `borril-export-USER-TIME.json` in the current directory, readable only by you, and print its full path. Writes nothing when nothing is stored yet. |
 | `/clear` | Ask for confirmation, then delete this user's conversation, memory and persisted input history. The same agent continues empty. |
 | `/plan` | Toggle plan mode: the agent reads and proposes a plan and changes nothing until you approve it. |
 | `/expand [n]` | Print the full output of a tool call; 1 is the latest. |
