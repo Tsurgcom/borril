@@ -161,7 +161,7 @@ let triage = AgentDef::new("triage")
 | --- | --- |
 | `ProactiveSettings::new(every, instructions)` | Checks every `every`, at least one hour. |
 | `ProactiveSettings::on_demand(instructions)` | Checks only when the host calls `check_proactive`. |
-| `.active_hours(ActiveHours)` | Restricts wakes to local hours. `ActiveHours::parse("08:00", "21:00")`. An end before the start wraps past midnight. |
+| `.active_hours(ActiveHours)` | Restricts wakes to local hours. `ActiveHours::parse("08:00", "21:00")`. An end before the start wraps past midnight. A wake due outside them is skipped and the next moves to their start. |
 | `.max_per_day(n)` | Most wakes that may start a turn per local day. 4 by default, at least 1. |
 
 ```rust

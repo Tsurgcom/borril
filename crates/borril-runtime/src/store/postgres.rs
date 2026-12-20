@@ -3577,6 +3577,25 @@ impl BorrilStore for PostgresStore {
         Ok(changed > 0)
     }
 
+    async fn bring_schedule_forward(
+        &self,
+        schedule_id: &str,
+        next_fire_at_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let next = next_fire_at_ms.min(i64::MAX as u64) as i64;
+        let client = self.pool.get().await?;
+        let changed = client
+            .execute(
+                "UPDATE schedules SET next_fire_at_ms = $2
+                 WHERE schedule_id = $1 AND cancelled_at_ms IS NULL
+                   AND next_fire_at_ms IS NOT NULL AND next_fire_at_ms > $2",
+                &[&schedule_id, &next],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(changed > 0)
+    }
+
     async fn create_subagent(
         &self,
         record: &SubagentRecord,

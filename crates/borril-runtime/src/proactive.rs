@@ -604,6 +604,17 @@ impl RuntimeInner {
             && let Some(hours) = settings.active_hours
             && !hours.contains(local_time)
         {
+            if from_schedule {
+                let opens_at_ms = now_ms - now_ms % 60_000
+                    + u64::from(hours.minutes_until_start(local_time)) * 60_000;
+                if let Err(error) = self
+                    .store
+                    .bring_schedule_forward(&schedule_id, opens_at_ms)
+                    .await
+                {
+                    tracing::warn!(%error, instance_id = %instance_id.canonical(), "proactive wake not moved to the active hours");
+                }
+            }
             return skipped(ProactiveSkip::OutsideActiveHours);
         }
         if let Err(error) = self.check_daily_spend(instance_id, now_ms).await {

@@ -1667,6 +1667,16 @@ impl BorrilStore for LaggingStore {
             .await
     }
 
+    async fn bring_schedule_forward(
+        &self,
+        schedule_id: &str,
+        next_fire_at_ms: u64,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .bring_schedule_forward(schedule_id, next_fire_at_ms)
+            .await
+    }
+
     async fn create_subagent(
         &self,
         record: &SubagentRecord,

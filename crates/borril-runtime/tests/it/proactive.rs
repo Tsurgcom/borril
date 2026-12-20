@@ -445,6 +445,58 @@ async fn active_hours_follow_the_instance_time_zone() {
 }
 
 #[tokio::test]
+async fn a_daily_wake_that_falls_outside_the_active_hours_moves_to_their_start() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![
+            completed_turn("Hello."),
+            completed_turn(r#"{"act": false}"#),
+            completed_turn(r#"{"act": false}"#),
+        ],
+    ));
+    let armed_at = now_ms();
+    let minute = (armed_at % DAY_MS) / 60_000;
+    let clock = |m: u64| format!("{:02}:{:02}", (m % 1440) / 60, m % 60);
+    let start = clock(minute + 120);
+    let end = clock(minute + 180);
+    let settings = ProactiveSettings::new(Duration::from_secs(86_400), INSTRUCTIONS)
+        .active_hours(ActiveHours::parse(&start, &end).unwrap());
+    let rt = build_runtime(store.clone(), provider.clone(), agent(None, settings)).await;
+    let mut feed = rt.subscribe_proactive();
+    let session = rt.session("assistant", "night-owl");
+    let id = session.instance_id().clone();
+    session.run("Hi").await.unwrap();
+
+    let due = proactive_due(&store, &id).await;
+    rt.sweep_schedules_at(due).await;
+    assert_eq!(
+        next_check(&mut feed).await,
+        ProactiveOutcome::Skipped {
+            reason: ProactiveSkip::OutsideActiveHours
+        }
+    );
+    let due_minute = (due % DAY_MS) / 60_000;
+    let until_start = (minute + 120 + 1440 - due_minute) % 1440;
+    let opens = due - due % 60_000 + until_start * 60_000;
+    assert_eq!(proactive_due(&store, &id).await, opens);
+    assert!(opens > due && opens < due + DAY_MS, "{opens} {due}");
+
+    rt.sweep_schedules_at(opens).await;
+    assert!(matches!(
+        next_check(&mut feed).await,
+        ProactiveOutcome::Declined { .. }
+    ));
+    assert_eq!(proactive_due(&store, &id).await, opens + DAY_MS);
+
+    rt.sweep_schedules_at(opens + DAY_MS).await;
+    assert!(matches!(
+        next_check(&mut feed).await,
+        ProactiveOutcome::Declined { .. }
+    ));
+}
+
+#[tokio::test]
 async fn acts_are_capped_per_local_day() {
     let store = Arc::new(SqliteStore::open_in_memory().unwrap());
     let act = r#"{"act": true, "message": "Check in."}"#;

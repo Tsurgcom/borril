@@ -1539,6 +1539,21 @@ pub trait BorrilStore: Send + Sync {
         next_fire_at_ms: u64,
     ) -> Result<bool, StoreError>;
 
+    /// Moves an active schedule's next firing earlier, to `next_fire_at_ms`; a repeating
+    /// schedule then keeps its interval from there.
+    ///
+    /// Returns `false`, changing nothing, when the schedule is cancelled, will not fire again,
+    /// or already fires at or before `next_fire_at_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn bring_schedule_forward(
+        &self,
+        schedule_id: &str,
+        next_fire_at_ms: u64,
+    ) -> Result<bool, StoreError>;
+
     /// Records a new subagent and creates its instance from `seed`, or returns the existing record.
     ///
     /// Returns the stored record and whether this call created it. Creation writes the

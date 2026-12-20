@@ -188,7 +188,7 @@ Proactive(
 | `active_hours` | Local start and end, `("HH:MM", "HH:MM")`, in the session's time zone. An end before the start wraps past midnight. `None` allows any time. |
 | `max_per_day` | Most wakes that may start a turn per local day. Defaults to 4. |
 
-Proactive messages interrupt people, so the defaults favour fewer of them: off unless you enable them, at most hourly, and quiet outside the active hours. A wake is skipped while a turn runs or the session waits for an approval.
+Proactive messages interrupt people, so the defaults favour fewer of them: off unless you enable them, at most hourly, and quiet outside the active hours. A wake that comes due outside the active hours is skipped and the next one moves to their start, so a daily check first set up at night still runs every day. A wake is skipped while a turn runs or the session waits for an approval.
 
 ### Check when something happens
 

@@ -4876,6 +4876,27 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
+    async fn bring_schedule_forward(
+        &self,
+        schedule_id: &str,
+        next_fire_at_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let schedule_id = schedule_id.to_string();
+        let next = next_fire_at_ms.min(i64::MAX as u64) as i64;
+        self.run_blocking(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE schedules SET next_fire_at_ms = ?2
+                     WHERE schedule_id = ?1 AND cancelled_at_ms IS NULL
+                       AND next_fire_at_ms IS NOT NULL AND next_fire_at_ms > ?2",
+                    params![schedule_id, next],
+                )
+                .map_err(map_sql_err)?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
     async fn create_subagent(
         &self,
         record: &SubagentRecord,

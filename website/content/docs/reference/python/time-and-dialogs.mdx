@@ -71,7 +71,7 @@ Proactive(
 
 A standing instruction the agent checks on an interval or on demand.
 
-The daemon checks proactive wakes only inside the active hours, in the session's time zone, and at most `max_per_day` times a day. With no `every`, nothing is checked on a timer: the host calls `Session.check_proactive`, usually with the event that prompted it.
+The daemon checks proactive wakes only inside the active hours, in the session's time zone, and at most `max_per_day` times a day. A wake that comes due outside them is skipped, and the next one moves to the start of the active hours, then continues every `every` from there. With no `every`, nothing is checked on a timer: the host calls `Session.check_proactive`, usually with the event that prompted it.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |

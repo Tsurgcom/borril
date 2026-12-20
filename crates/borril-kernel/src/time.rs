@@ -210,6 +210,28 @@ impl ActiveHours {
             t >= s || t < e
         }
     }
+
+    /// Returns the minutes from a local time of day until the window next opens, from 1 to
+    /// 1440; a time at the start counts the next day's opening.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_kernel::{ActiveHours, ClockTime};
+    ///
+    /// let hours = ActiveHours::parse("08:00", "21:00").unwrap();
+    /// assert_eq!(hours.minutes_until_start(ClockTime::new(22, 30).unwrap()), 570);
+    /// assert_eq!(hours.minutes_until_start(ClockTime::new(7, 0).unwrap()), 60);
+    /// ```
+    pub fn minutes_until_start(&self, time: ClockTime) -> u16 {
+        const MINUTES_PER_DAY: u16 = 24 * 60;
+        let (s, t) = (self.start.minute_of_day(), time.minute_of_day());
+        if s > t {
+            s - t
+        } else {
+            MINUTES_PER_DAY - t + s
+        }
+    }
 }
 
 /// A local time of day with minute precision, written `HH:MM`.
@@ -624,6 +646,9 @@ mod tests {
         assert!(night.contains("05:59".parse().unwrap()));
         assert!(!night.contains("06:00".parse().unwrap()));
         assert!(!night.contains("12:00".parse().unwrap()));
+        assert_eq!(night.minutes_until_start("12:00".parse().unwrap()), 600);
+        assert_eq!(night.minutes_until_start("23:30".parse().unwrap()), 1350);
+        assert_eq!(night.minutes_until_start("22:00".parse().unwrap()), 1440);
     }
 
     #[test]
