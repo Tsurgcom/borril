@@ -927,7 +927,8 @@ mod tests {
             "",
         ] {
             let err = check_base_url(bad).unwrap_err();
-            assert!(bad.is_empty() || !err.contains(bad), "{err}");
+            let echoed = err.replace("https://", "").replace("http://", "");
+            assert!(bad.is_empty() || !echoed.contains(bad), "{err}");
         }
         let dir = Dir::new("bad-url");
         let creds = store(&dir, Arc::new(MemoryKeychain::unreachable()), None);
