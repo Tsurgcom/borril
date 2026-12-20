@@ -252,7 +252,7 @@ main() {
 	esac
 	if [ -n "$version" ]; then
 		case $version in v*) ;; *) version=v$version ;; esac
-		printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9a-f]+)?$' ||
+		printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9a-f]{7})?$' ||
 			die "--version must look like v1.0 or v1.0.85f1279, not '$version'"
 	fi
 	printf '%s\n' "$repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' ||
