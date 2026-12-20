@@ -717,6 +717,8 @@ Params `template_id` or `instance_id`. Result: `{"commands": […]}`.
 
 Params `instance_id`, `name` and `args`, and `stream_id` and `deliver` as for `instance.dispatch`. Result: `{"name", "kind", "result", "switch_to", "is_error"}`.
 
+The built-in `/delete` and `/fork` follow the rule of [`instance.delete`](#instancedelete): a client runs them only on the attach socket, and a client of the daemon's own socket gets `-32013`. The same holds for `instance.dispatch` with `parse_commands: true`.
+
 ## Users and data
 
 ### instance.delete

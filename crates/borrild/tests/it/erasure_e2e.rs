@@ -247,6 +247,35 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
         "a client of the daemon's own socket can't delete: {}",
         refused.message
     );
+    for (method, params) in [
+        (
+            "command.invoke",
+            json!({ "instance_id": "notes:bob", "name": "delete", "args": { "confirm": true } }),
+        ),
+        (
+            "command.invoke",
+            json!({ "instance_id": "notes:bob", "name": "fork" }),
+        ),
+        (
+            "instance.dispatch",
+            json!({ "instance_id": "notes:bob", "payload": "/fork", "parse_commands": true }),
+        ),
+    ] {
+        let refused = client.call(method, params.clone()).await.unwrap_err();
+        assert!(
+            refused.message.contains("attach socket"),
+            "{method} {params}: {}",
+            refused.message
+        );
+    }
+    let exported = client
+        .call(
+            "command.invoke",
+            json!({ "instance_id": "notes:bob", "name": "export" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exported["name"], "export");
     let gone = host.call("instance.export", alice.clone()).await.unwrap();
     assert!(gone["export"].is_null());
     let listed = host.call("subagent.list", alice.clone()).await.unwrap();

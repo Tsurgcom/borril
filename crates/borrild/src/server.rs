@@ -30,9 +30,9 @@ use borril_runtime::skills::{
     Resources, SkillResources, add_resource_hint, skill_resources_from_text,
 };
 use borril_runtime::{
-    AgentEvent, BorrilRuntime, Command, CommandKind, CommandSet, Confirmation, EventSubscription,
-    InstanceListQuery, KeyScope, MetricsQuery, NewSchedule, Origin, ParsedInput, Permission,
-    PermissionMode, Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord,
+    AgentEvent, BorrilRuntime, Command, CommandKind, CommandSet, CommandSource, Confirmation,
+    EventSubscription, InstanceListQuery, KeyScope, MetricsQuery, NewSchedule, Origin, ParsedInput,
+    Permission, PermissionMode, Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord,
     ProactiveOutcome, PromptSettings, RuntimeError, SequencedAgentEvent, SequencedHostEvent,
     StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone,
     is_proactive_turn, is_scheduled_turn, scheduling_tool_specs, subagent_tool_specs,
@@ -1406,7 +1406,7 @@ async fn handle_request(
         Method::InstanceExport => (handle_instance_export(state, session, params).await, None),
         Method::InstanceCompact => (handle_instance_compact(state, params).await, None),
         Method::CommandList => (handle_command_list(state, params).await, None),
-        Method::CommandInvoke => (handle_command_invoke(state, params).await, None),
+        Method::CommandInvoke => (handle_command_invoke(state, session, params).await, None),
         Method::InstanceUndo => (handle_instance_undo(state, params).await, None),
         Method::InstanceRedo => (handle_instance_redo(state, params).await, None),
         Method::InstanceCheckpoints => (handle_instance_checkpoints(state, params).await, None),
@@ -3593,10 +3593,61 @@ struct CommandInvokeParams {
     _stream_id: Option<String>,
 }
 
-async fn handle_command_invoke(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+fn refuse_client_off_attach(
+    session: &ConnSession,
+    what: &str,
+    verb: &str,
+    method: &str,
+) -> Result<(), RpcError> {
+    if session.role() != PeerRole::Client || session.ceiling == PeerRole::Client {
+        return Ok(());
+    }
+    let message = format!(
+        "{what} is not permitted on a 'client' connection; a client {verb} only through the \
+         attach socket of the process that holds the database"
+    );
+    Err(if session.speaks("0.16") {
+        RpcError::with_code(
+            ROLE_FORBIDDEN_CODE,
+            message,
+            json!({ "method": method, "role": "client" }),
+        )
+    } else {
+        RpcError::validation(message)
+    })
+}
+
+async fn command_allowed(
+    state: &DaemonState,
+    session: &ConnSession,
+    id: &InstanceId,
+    name: &str,
+    method: &str,
+) -> Result<(), RpcError> {
+    let Ok(commands) = state.runtime.commands(&id.template_id).await else {
+        return Ok(());
+    };
+    let builtin = commands
+        .iter()
+        .any(|c| c.name == name && c.source == CommandSource::Builtin);
+    match name {
+        "delete" if builtin => {
+            refuse_client_off_attach(session, "command '/delete'", "deletes", method)
+        }
+        "fork" if builtin => refuse_client_off_attach(session, "command '/fork'", "forks", method),
+        _ => Ok(()),
+    }
+}
+
+async fn handle_command_invoke(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: CommandInvokeParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    command_allowed(state, session, &id, &p.name, "command.invoke").await?;
     let outcome = state
         .runtime
         .invoke_command(&id, &p.name, p.args.unwrap_or_else(|| json!({})))
@@ -3634,6 +3685,11 @@ async fn handle_dispatch(
         };
         match state.runtime.parse_input(&id.template_id, &text).await {
             Ok(ParsedInput::Command { name, args }) => {
+                if let Err(e) =
+                    command_allowed(state, session, &id, &name, "instance.dispatch").await
+                {
+                    return (Err(e), None);
+                }
                 return (
                     match state.runtime.invoke_command(&id, &name, args).await {
                         Ok(outcome) => Ok(json!({ "turn_id": null, "command": outcome })),
@@ -4279,21 +4335,12 @@ async fn handle_instance_delete(
     session: &ConnSession,
     params: Value,
 ) -> Result<Value, RpcError> {
-    if session.role() == PeerRole::Client && session.ceiling != PeerRole::Client {
-        let message = "method 'instance.delete' is not permitted on a 'client' connection; a \
-                       client deletes only through the attach socket of the process that holds \
-                       the database"
-            .to_string();
-        return Err(if session.speaks("0.16") {
-            RpcError::with_code(
-                ROLE_FORBIDDEN_CODE,
-                message,
-                json!({ "method": "instance.delete", "role": "client" }),
-            )
-        } else {
-            RpcError::validation(message)
-        });
-    }
+    refuse_client_off_attach(
+        session,
+        "method 'instance.delete'",
+        "deletes",
+        "instance.delete",
+    )?;
     let id = InstanceKeyParams::parse(params)?;
     let deletion = state
         .runtime
