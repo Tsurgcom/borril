@@ -187,6 +187,12 @@ impl Markdown {
             return vec![self.code_line(&mut code, fence.indent, &partial)];
         }
         let mut lines: Vec<&str> = self.block.iter().map(String::as_str).collect();
+        if self.held_blank && !partial.trim().is_empty() && !continues_item(&partial) {
+            let mut shown = render_block(&lines.join("\n"));
+            shown.push(Line::blank());
+            shown.extend(render_block(&partial));
+            return shown;
+        }
         if !partial.trim().is_empty() && (!self.held_blank || continues_item(&partial)) {
             if self.held_blank {
                 lines.push("");
@@ -704,6 +710,13 @@ mod tests {
         for cut in (1..LOOSE.len()).filter(|i| LOOSE.is_char_boundary(*i)) {
             assert_eq!(streamed(LOOSE, &[cut], &hl), whole, "split at {cut}");
         }
+    }
+
+    #[test]
+    fn the_preview_shows_text_streaming_after_a_list() {
+        let mut md = Markdown::new(None);
+        assert!(md.push("- a\n\nNext par").is_empty());
+        assert_eq!(texts(&md.preview()), ["• a", "", "Next par"]);
     }
 
     #[test]
