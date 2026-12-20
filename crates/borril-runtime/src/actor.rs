@@ -1115,6 +1115,7 @@ enum CompactionTaskOutcome {
 }
 
 pub(crate) const IDLE_COMPACTION_MISSED_MARGIN_MS: u64 = 10_000;
+const REVIEW_EVICTION_HOLD_MS: u64 = 300_000;
 
 fn idle_compaction_deadline(last_model_call_ms: u64, ttl_secs: u32) -> (u64, u64) {
     let ttl_ms = u64::from(ttl_secs) * 1_000;
@@ -1148,6 +1149,7 @@ struct ActorExecutionState {
     active_yield_cancel: Option<CancellationToken>,
     active_recall_cancel: Option<CancellationToken>,
     active_review_cancel: Option<CancellationToken>,
+    active_review_done: Option<(CancellationToken, u64)>,
     active_proactive_cancel: Option<CancellationToken>,
     active_judge_cancel: Option<CancellationToken>,
     last_model_call_ms: Option<u64>,
@@ -1182,6 +1184,7 @@ impl ActorExecutionState {
             active_yield_cancel: None,
             active_recall_cancel: None,
             active_review_cancel: None,
+            active_review_done: None,
             active_proactive_cancel: None,
             active_judge_cancel: None,
             last_model_call_ms: None,
@@ -1209,9 +1212,18 @@ impl ActorExecutionState {
         if let Some(c) = self.active_review_cancel.take() {
             c.cancel();
         }
+        self.active_review_done = None;
         if let Some(c) = self.active_proactive_cancel.take() {
             c.cancel();
         }
+    }
+
+    fn review_holds_eviction(&self, now_ms: u64) -> bool {
+        self.active_review_done
+            .as_ref()
+            .is_some_and(|(done, started_ms)| {
+                !done.is_cancelled() && now_ms.saturating_sub(*started_ms) < REVIEW_EVICTION_HOLD_MS
+            })
     }
 
     fn cancel_judge(&mut self) {
@@ -2713,12 +2725,15 @@ impl<'a> ActorDriver<'a> {
                             self.exec.cancel_background_review();
                             let review_cancel = CancellationToken::new();
                             self.exec.active_review_cancel = Some(review_cancel.clone());
+                            let review_done = CancellationToken::new();
+                            self.exec.active_review_done = Some((review_done.clone(), now));
                             spawn_background_review(
                                 state,
                                 self.handles,
                                 turn_id.clone(),
                                 turn_port_id,
                                 review_cancel,
+                                review_done,
                             )
                             .await;
                         }
@@ -3833,7 +3848,11 @@ async fn run_instance_actor_inner(
                             if state.idle_since_ms.is_none() {
                                 state.mark_idle(now_epoch_ms());
                             }
-                            Some(ActorInternalEvent::Kernel(KernelEvent::IdleTimerFired { now_ms: now_epoch_ms() }))
+                            if driver.exec.review_holds_eviction(now_epoch_ms()) {
+                                None
+                            } else {
+                                Some(ActorInternalEvent::Kernel(KernelEvent::IdleTimerFired { now_ms: now_epoch_ms() }))
+                            }
                         }
                     }
                 } else if state.active_turn.is_none() && state.lifecycle == LifecycleState::Suspended {
@@ -5867,7 +5886,9 @@ async fn spawn_background_review(
     turn_id: String,
     port_id: String,
     cancel: CancellationToken,
+    done: CancellationToken,
 ) {
+    let finished = done.drop_guard();
     let review = borril_kernel::background_memory_review(state);
     if review == borril_kernel::BackgroundMemoryReview::Drop {
         return;
@@ -5912,6 +5933,7 @@ async fn spawn_background_review(
     let runtime = handles.runtime.upgrade();
 
     let fut = async move {
+        let _finished = finished;
         if cancel.is_cancelled() {
             return;
         }
