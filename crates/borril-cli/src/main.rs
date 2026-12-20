@@ -556,10 +556,14 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
                 Ok(launched) => launched,
                 Err(attached) => return Ok(attached),
             };
-            if !who.writable
-                && let Some(model) = &model_name
-                && let Err(e) =
-                    ensure_provider(&launched.runtime, &launched.env_providers, model, false).await
+            if let Some(model) = &model_name
+                && let Err(e) = ensure_provider(
+                    &launched.runtime,
+                    &launched.env_providers,
+                    model,
+                    who.writable,
+                )
+                .await
             {
                 Started::Local(Box::new(launched), None).stop().await;
                 return Err(e);
@@ -647,6 +651,15 @@ fn missing_credentials_message(provider: &str, model: &str) -> String {
     )
 }
 
+fn unknown_provider_message(provider: &str, model: &str) -> String {
+    format!(
+        "the {provider:?} provider of {model} is not in this command's model catalog, so \
+         `borril connect` cannot help: define it under [catalog] in the config file this \
+         command reads (`borril chat`, `borril run` and `borril repl` read only the file \
+         BORRIL_CONFIG names), or choose another model with --model or BORRIL_MODEL"
+    )
+}
+
 struct PlaceholderProvider {
     id: String,
 }
@@ -700,6 +713,9 @@ async fn ensure_provider(
         return Ok(());
     }
     if writable {
+        if !provider.is_empty() && runtime.catalog().provider(provider).is_none() {
+            return Err(unknown_provider_message(provider, model));
+        }
         return Err(missing_credentials_message(provider, model));
     }
     if !provider.is_empty()
@@ -3544,10 +3560,17 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let err = ensure_provider(&runtime, &[], "mock/demo", true)
+        let err = ensure_provider(&runtime, &[], "anthropic/claude-sonnet-5-5", true)
             .await
             .unwrap_err();
         assert!(err.contains("no credentials for"), "{err}");
+        assert!(err.contains("borril connect anthropic"), "{err}");
+        let err = ensure_provider(&runtime, &[], "mock/demo", true)
+            .await
+            .unwrap_err();
+        assert!(err.contains("not in this command's model catalog"), "{err}");
+        assert!(err.contains("BORRIL_CONFIG"), "{err}");
+        assert!(!err.contains("no credentials for"), "{err}");
         assert!(
             !runtime
                 .list_providers()

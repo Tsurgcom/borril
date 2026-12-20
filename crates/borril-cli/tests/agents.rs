@@ -1142,6 +1142,39 @@ fn read_only_owner_only_agent_flags_are_refused_before_creating_directories() {
 }
 
 #[test]
+fn a_json_agent_without_credentials_names_borril_connect() {
+    let dir = temp_dir("borril_cli_json_agent_no_credentials");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let agent = dir.join("coach.json");
+    std::fs::write(
+        &agent,
+        r#"{"name":"coach","model":"anthropic/claude-sonnet-5-5"}"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_borril"))
+        .arg("run")
+        .arg(&agent)
+        .args(["--temp", "-m", "hi"])
+        .env("USER", "ada")
+        .env("HOME", &home)
+        .env("BORRIL_HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("BORRIL_CREDENTIAL_STORE", "file")
+        .env_remove("BORRIL_CONFIG")
+        .env_remove("BORRIL_MODEL")
+        .env_remove("ANTHROPIC_API_KEY")
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("borril connect anthropic"), "{stderr}");
+    assert!(!stderr.contains("not registered"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn jsonl_pre_turn_failures_print_only_an_error_line() {
     let dir = temp_dir("borril_cli_jsonl_validation");
     let home = dir.join("home");
