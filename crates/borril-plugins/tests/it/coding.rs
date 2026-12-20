@@ -400,6 +400,11 @@ async fn glob_and_grep_skip_what_gitignore_excludes() {
         ])
     );
     assert_eq!(
+        ok(&run.requests, "c")["paths"],
+        json!(["src/main.rs", "src/util.rs"])
+    );
+    assert!(ok(&run.requests, "n").get("paths").is_none());
+    assert_eq!(
         ok(&run.requests, "n")["results"],
         json!(["src/main.rs:1", "src/util.rs:1"])
     );

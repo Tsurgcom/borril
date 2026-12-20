@@ -781,24 +781,30 @@ fn grep_rest_after<'a>(line: &'a str, path: &str) -> Option<&'a str> {
     (digits > 0 && rest.as_bytes().get(digits) == Some(&sep)).then_some(rest)
 }
 
-fn grep_line_path<'a>(line: &str, paths: &[&'a str]) -> Option<&'a str> {
-    paths
+fn grep_line_path<'a>(line: &str, paths: &[&'a str], longest: bool) -> Option<&'a str> {
+    let fitting = paths
         .iter()
         .copied()
-        .filter(|path| grep_rest_after(line, path).is_some())
-        .min_by_key(|path| path.len())
+        .filter(|path| grep_rest_after(line, path).is_some());
+    if longest {
+        fitting.max_by_key(|path| path.len())
+    } else {
+        fitting.min_by_key(|path| path.len())
+    }
 }
 
-fn render_grouped_results(arr: &[Value], out: &mut String) {
+fn render_grouped_results<'a>(arr: &'a [Value], known: Option<Vec<&'a str>>, out: &mut String) {
     let items: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
-    let mut paths: Vec<&str> = items.iter().filter_map(|l| grep_match_path(l)).collect();
+    let longest = known.is_some();
+    let mut paths: Vec<&str> =
+        known.unwrap_or_else(|| items.iter().filter_map(|l| grep_match_path(l)).collect());
     paths.sort_unstable();
     paths.dedup();
     let mut i = 0;
     while i < items.len() {
-        if let Some(path) = grep_line_path(items[i], &paths) {
+        if let Some(path) = grep_line_path(items[i], &paths, longest) {
             let mut end = i + 1;
-            while end < items.len() && grep_line_path(items[end], &paths) == Some(path) {
+            while end < items.len() && grep_line_path(items[end], &paths, longest) == Some(path) {
                 end += 1;
             }
             if end - i >= 2 {
@@ -945,7 +951,11 @@ fn render_structured_tool_object(map: &Map<String, Value>) -> Option<String> {
         {
             let mut meta = Vec::new();
             let mut extra_lines = Vec::new();
-            let mut keys: Vec<&String> = map.keys().filter(|k| k.as_str() != list_key).collect();
+            let mut keys: Vec<&String> = map
+                .keys()
+                .filter(|k| k.as_str() != list_key)
+                .filter(|k| !(list_key == "results" && k.as_str() == "paths"))
+                .collect();
             keys.sort();
             for k in keys {
                 let v = &map[k];
@@ -973,8 +983,13 @@ fn render_structured_tool_object(map: &Map<String, Value>) -> Option<String> {
                 out.push_str(&meta.join(" | "));
                 out.push('\n');
             }
-            if list_key == "results" {
-                render_grouped_results(arr, &mut out);
+            let mode = map.get("mode").and_then(Value::as_str);
+            if list_key == "results" && !matches!(mode, Some("count" | "files_with_matches")) {
+                let known = map
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .map(|paths| paths.iter().filter_map(Value::as_str).collect());
+                render_grouped_results(arr, known, &mut out);
             } else {
                 for item in arr {
                     if let Some(s) = item.as_str() {
@@ -2186,6 +2201,45 @@ mod tests {
         assert_eq!(
             format_value_text(&timed),
             "log.txt:\n4-at 10:30:00 start\n5:error\n6-at 10:31:00 end"
+        );
+    }
+
+    #[test]
+    fn grouped_grep_takes_file_headers_from_the_paths_grep_reports() {
+        let colons = serde_json::json!({
+            "mode": "content",
+            "truncated": false,
+            "paths": ["logs/run-10:30:00.txt"],
+            "results": [
+                "logs/run-10:30:00.txt-1-a",
+                "logs/run-10:30:00.txt:2:err one",
+                "logs/run-10:30:00.txt-3-b"
+            ]
+        });
+        assert_eq!(
+            format_value_text(&colons),
+            "mode: content\nlogs/run-10:30:00.txt:\n1-a\n2:err one\n3-b"
+        );
+
+        let prefix = serde_json::json!({
+            "mode": "content",
+            "truncated": false,
+            "paths": ["log", "log-2-old.txt"],
+            "results": ["log:3:x", "log:4:y", "log-2-old.txt:7:x", "log-2-old.txt-8-y"]
+        });
+        assert_eq!(
+            format_value_text(&prefix),
+            "mode: content\nlog:\n3:x\n4:y\nlog-2-old.txt:\n7:x\n8-y"
+        );
+
+        let counts = serde_json::json!({
+            "mode": "count",
+            "truncated": false,
+            "results": ["logs/10:30:00.txt:3", "logs/10:31:00.txt:5"]
+        });
+        assert_eq!(
+            format_value_text(&counts),
+            "mode: count\nlogs/10:30:00.txt:3\nlogs/10:31:00.txt:5"
         );
     }
 }

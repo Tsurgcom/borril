@@ -210,6 +210,7 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
     };
     let searched_files = files.len();
     let mut results: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
     let mut truncated = false;
     let mut matched_files = 0usize;
     let mut skipped = 0usize;
@@ -252,6 +253,7 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
             OutputMode::FilesWithMatches => results.push(shown),
             OutputMode::Count => results.push(format!("{shown}:{}", hits.len())),
             OutputMode::Content => {
+                paths.push(shown.clone());
                 let mut printed_to = 0usize;
                 for &hit in &hits {
                     let from = hit.saturating_sub(context).max(printed_to);
@@ -297,6 +299,9 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
         "files_matched": matched_files,
         "truncated": truncated,
     });
+    if query.mode == OutputMode::Content && !paths.is_empty() {
+        out["paths"] = json!(paths);
+    }
     if skipped > 0 {
         out["skipped_protected_files"] = json!(skipped);
     }
