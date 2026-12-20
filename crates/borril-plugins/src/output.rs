@@ -227,6 +227,34 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_that_drops_a_private_key_begin_line_still_masks_its_body() {
+        let notes: String = (0..160)
+            .map(|i| format!("note {i:04} some ordinary text here\n"))
+            .collect();
+        let body: Vec<String> = (0..50)
+            .map(|i| format!("K{i:03}{}", "Ab3dEf9hQz7+Wx1/".repeat(4))[..64].to_string())
+            .collect();
+        let key = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\n",
+            body.join("\n")
+        );
+        let log: String = (0..220)
+            .map(|i| format!("log {i:04} request served in 12ms with status ok\n"))
+            .collect();
+        let input = format!("{notes}{key}{log}");
+        let (text, total) = collect_output(input.as_bytes(), 16_000, true, |_| {});
+        assert_eq!(total, input.len());
+        assert!(text.contains("[output truncated:"), "{text}");
+        assert!(!text.contains("BEGIN"), "{text}");
+        let masked = borril_kernel::mask_text(&text);
+        assert!(masked.contains("-----END RSA PRIVATE KEY-----"), "{masked}");
+        for line in &body {
+            assert!(!masked.contains(line.as_str()), "{line} in {masked}");
+        }
+        assert!(masked.contains("log 0219 request served"), "{masked}");
+    }
+
+    #[test]
     fn clean_terminal_noise_strips_ansi_and_collapses_cr_progress_bars() {
         let raw = "\x1b[1;32mCompiling\x1b[0m app v1.0\r\n\
                    Downloading 10%\rDownloading 50%\rDownloading 100%\n\

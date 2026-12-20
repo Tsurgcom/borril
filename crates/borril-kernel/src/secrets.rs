@@ -1168,6 +1168,37 @@ fn pem_begin(line: &str) -> Option<(usize, usize)> {
     None
 }
 
+fn pem_end(line: &str) -> bool {
+    if pem_begin(line).is_some() {
+        return false;
+    }
+    let mut from = 0;
+    while let Some(found) = line[from..].find("-----END ") {
+        let label = from + found + "-----END ".len();
+        let len = line[label..]
+            .chars()
+            .take_while(|c| c.is_ascii_uppercase() || *c == ' ')
+            .count();
+        if line[label..label + len].ends_with("PRIVATE KEY")
+            && line[label + len..].starts_with("-----")
+        {
+            return true;
+        }
+        from = label;
+    }
+    false
+}
+
+fn key_body_line(line: &str, last: bool) -> bool {
+    let line = line.trim();
+    !line.is_empty()
+        && line.len() <= 100
+        && (last || line.len() >= 40)
+        && line
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='))
+}
+
 fn pem_prefix(before: &str) -> bool {
     if line_start(before) {
         return true;
@@ -1266,14 +1297,32 @@ impl LineMasker {
 
     /// Masks `text` as [`mask_file`] would from this masker's current state, keeping multi-line
     /// private key state for subsequent calls.
+    ///
+    /// Unlike [`LineMasker::mask_line`], it also masks the body of a private key whose `BEGIN`
+    /// line is missing, as in the end of a cut output or `tail` of a key file: the base64
+    /// lines just before an `END … PRIVATE KEY` line that no `BEGIN` opened.
     pub fn mask_str(&mut self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
+        let mut lines: Vec<(&str, String, &str)> = Vec::new();
         for line in text.split_inclusive('\n') {
             let (body, newline) = match line.strip_suffix('\n') {
                 Some(body) => (body, "\n"),
                 None => (line, ""),
             };
-            out.push_str(&self.mask_body_line(body));
+            let open = self.in_key;
+            let masked = self.mask_body_line(body);
+            if !open && pem_end(body) {
+                for (index, (raw, out, _)) in lines.iter_mut().rev().enumerate() {
+                    if !key_body_line(*raw, index == 0) {
+                        break;
+                    }
+                    *out = MASK.to_string();
+                }
+            }
+            lines.push((body, masked, newline));
+        }
+        let mut out = String::with_capacity(text.len());
+        for (_, masked, newline) in lines {
+            out.push_str(&masked);
             out.push_str(newline);
         }
         out
@@ -2387,6 +2436,36 @@ mod tests {
         ] {
             assert_eq!(mask_text(line), line, "{line}");
         }
+    }
+
+    #[test]
+    fn a_key_body_before_an_orphan_end_line_is_masked() {
+        let body = "MIIEowIBAAKCAQEAv7Nq9Yb2W8pZJ0rT4mQx1LkHsV3cDfGa6eUi5oRtYwPnBzCj\n\
+                    Qx1LkHsV3cDfGa6eUi5oRtYwPnBzCjMIIEowIBAAKCAQEAv7Nq9Yb2W8pZJ0rT4m\n\
+                    AbC9xYz==\n";
+        let tail = format!("app started\n{body}-----END RSA PRIVATE KEY-----\nlog line\n");
+        let masked = mask_text(&tail);
+        assert_eq!(
+            masked,
+            "app started\n***\n***\n***\n-----END RSA PRIVATE KEY-----\nlog line\n"
+        );
+        assert_eq!(mask_text(&masked), masked);
+        let separated =
+            format!("short line\n\n{body}-----END PRIVATE KEY-----\n").replace("AbC9xYz==\n", "");
+        assert_eq!(
+            mask_text(&separated),
+            "short line\n\n***\n***\n-----END PRIVATE KEY-----\n"
+        );
+        let cert = format!("{body}-----END CERTIFICATE-----\n");
+        assert_eq!(mask_text(&cert), cert);
+        let whole =
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{body}-----END RSA PRIVATE KEY-----\n");
+        assert_eq!(
+            mask_text(&whole),
+            "-----BEGIN RSA PRIVATE KEY-----\n***\n***\n***\n-----END RSA PRIVATE KEY-----\n"
+        );
+        let mut lines = LineMasker::text();
+        assert_eq!(lines.mask_str(&tail), masked);
     }
 
     #[test]
