@@ -502,6 +502,7 @@ struct ChildDriver {
     cancel: CancellationToken,
     root_events: Option<EventBus>,
     caller_mode: PermissionMode,
+    caller: InstanceId,
 }
 
 struct ChildRun {
@@ -605,6 +606,67 @@ impl RuntimeInner {
         })
     }
 
+    async fn ancestry_mode(&self, caller: &InstanceId) -> Result<PermissionMode, RuntimeError> {
+        let mut id = caller.clone();
+        let mut mode = self.session_mode(&id).await?;
+        for _ in 0..u8::MAX {
+            let key = id.canonical();
+            let live = self.residents.read().await.contains_key(&key) || self.is_subagent_live(&id);
+            if live {
+                break;
+            }
+            let Some(record) = self.store.subagent(&id.key).await? else {
+                break;
+            };
+            if record.instance_id() != id {
+                break;
+            }
+            let Some(parent) = crate::store::shared::split_canonical(&record.parent_id) else {
+                break;
+            };
+            id = parent;
+            mode = mode.stricter(self.session_mode(&id).await?);
+        }
+        Ok(mode)
+    }
+
+    async fn live_caller_mode(&self, caller: &InstanceId) -> Option<PermissionMode> {
+        let residents = self.residents.read().await;
+        let mut modes: Vec<(String, Option<PermissionMode>)> = Vec::new();
+        let mut key = caller.canonical();
+        {
+            let active = self
+                .active_subagents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for _ in 0..u8::MAX {
+                if let Some(entry) = residents.get(&key) {
+                    let own = *entry
+                        .permission_mode
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(id) = crate::store::shared::split_canonical(&key) {
+                        modes.push((id.template_id, own));
+                    }
+                    break;
+                }
+                let Some(entry) = active.get(&key) else {
+                    break;
+                };
+                modes.push((entry.template.id.clone(), Some(entry.mode)));
+                modes.push((entry.template.id.clone(), None));
+                key = entry.parent_canonical.clone();
+            }
+        }
+        drop(residents);
+        modes
+            .into_iter()
+            .map(|(template_id, mode)| {
+                mode.unwrap_or_else(|| self.template_permissions(&template_id).mode)
+            })
+            .reduce(PermissionMode::stricter)
+    }
+
     async fn resident_events(&self, instance_id: &InstanceId) -> Option<EventBus> {
         self.residents
             .read()
@@ -617,6 +679,7 @@ impl RuntimeInner {
         self: &Arc<Self>,
         caller: &Caller<'_>,
         template: &TemplateSpec,
+        record_parent: &str,
     ) -> Result<ChildDriver, RuntimeError> {
         Ok(match caller {
             Caller::Parent(ctx) => ChildDriver {
@@ -626,17 +689,26 @@ impl RuntimeInner {
                 tree_budget: ctx.tree_budget.clone(),
                 cancel: ctx.cancel.child_token(),
                 root_events: self.resident_events(&ctx.root_instance_id).await,
-                caller_mode: self.session_mode(&ctx.instance_id).await?,
+                caller_mode: self.ancestry_mode(&ctx.instance_id).await?,
+                caller: ctx.instance_id.clone(),
             },
-            Caller::Host(parent) => ChildDriver {
-                sender: SenderRef::Host,
-                root_instance_id: parent.clone(),
-                root_turn_id: format!("turn_{}", Uuid::new_v4().simple()),
-                tree_budget: fresh_turn_tree_budget(template),
-                cancel: CancellationToken::new(),
-                root_events: self.resident_events(parent).await,
-                caller_mode: self.session_mode(parent).await?,
-            },
+            Caller::Host(parent) => {
+                let direct = crate::store::shared::split_canonical(record_parent)
+                    .unwrap_or_else(|| (*parent).clone());
+                ChildDriver {
+                    sender: SenderRef::Host,
+                    root_instance_id: parent.clone(),
+                    root_turn_id: format!("turn_{}", Uuid::new_v4().simple()),
+                    tree_budget: fresh_turn_tree_budget(template),
+                    cancel: CancellationToken::new(),
+                    root_events: self.resident_events(parent).await,
+                    caller_mode: self
+                        .ancestry_mode(&direct)
+                        .await?
+                        .stricter(self.session_mode(parent).await?),
+                    caller: direct,
+                }
+            }
         })
     }
 
@@ -786,7 +858,7 @@ impl RuntimeInner {
             updated_at_ms: now_ms,
         };
         let driver = self
-            .driver_for(&Caller::Parent(parent_ctx), &entry.spec)
+            .driver_for(&Caller::Parent(parent_ctx), &entry.spec, &record.parent_id)
             .await?;
         let tools = entry.resolve_handlers(&self.tools).await;
         let (child_template, _) = effective_template(&entry, &tools, &record);
@@ -845,7 +917,9 @@ impl RuntimeInner {
             }));
         };
         let entry = self.template_entry(&record.template_id).await?;
-        let driver = self.driver_for(caller, &entry.spec).await?;
+        let driver = self
+            .driver_for(caller, &entry.spec, &record.parent_id)
+            .await?;
         let run = self
             .child_run(record, input, entry, driver, prefix_gate)
             .await?;
@@ -1105,7 +1179,9 @@ impl RuntimeInner {
         }
         let caller = Caller::Host(parent.clone());
         let entry = self.template_entry(&record.template_id).await?;
-        let driver = self.driver_for(&caller, &entry.spec).await?;
+        let driver = self
+            .driver_for(&caller, &entry.spec, &record.parent_id)
+            .await?;
         let input = ChildInput::Answer {
             interaction_id: interaction_id.to_string(),
             decision,
@@ -2062,7 +2138,33 @@ impl ChildLoop {
         Some((provider, model))
     }
 
-    async fn refresh_permissions(&self, state: &mut InstanceState, policies: &ToolPolicies) {
+    async fn refresh_mode(&mut self) {
+        let Some(caller) = self.rt.live_caller_mode(&self.driver.caller).await else {
+            return;
+        };
+        let current = self
+            .rt
+            .template_permissions(&self.template.id)
+            .mode
+            .stricter(caller);
+        let mode = self.mode.stricter(current);
+        if mode == self.mode {
+            return;
+        }
+        self.mode = mode;
+        if let Some(entry) = self
+            .rt
+            .active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.instance_id.canonical())
+        {
+            entry.mode = entry.mode.stricter(mode);
+        }
+    }
+
+    async fn refresh_permissions(&mut self, state: &mut InstanceState, policies: &ToolPolicies) {
+        self.refresh_mode().await;
         let judge_available = self.judge(state).await.is_some();
         let inputs = self
             .rt
@@ -2073,7 +2175,7 @@ impl ChildLoop {
             judge_available,
             self.hooks.snapshot().await.is_some(),
             inputs.rules,
-            inputs.session_grants,
+            Default::default(),
             inputs.secrets,
         );
         state.set_permissions(permissions);

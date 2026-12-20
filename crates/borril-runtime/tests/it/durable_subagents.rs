@@ -1603,3 +1603,288 @@ async fn a_subagents_answer_reaches_its_parent_marked_as_untrusted_data() {
     );
     rt.shutdown().await;
 }
+
+fn asked_tool(outcome: &TurnOutcome) -> Option<String> {
+    match outcome {
+        TurnOutcome::Suspended { interaction, .. } => interaction.payload["tool_name"]
+            .as_str()
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+async fn approve_spawns(session: &Session, mut result: TurnResult) -> TurnResult {
+    while asked_tool(&result.outcome).as_deref() == Some("spawn_subagent") {
+        let interaction = suspended(&result.outcome);
+        result = session
+            .approve(interaction.interaction_id)
+            .await
+            .unwrap()
+            .collect_result()
+            .await
+            .unwrap();
+    }
+    result
+}
+
+fn shared_grant_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
+    let result = last_result(request).map(|(id, _)| id);
+    if request.layer1_persona == "HELPER" {
+        return match result {
+            None => call("c_helper_write", "write", json!({})),
+            Some(_) => text("helper wrote"),
+        };
+    }
+    match result.as_deref() {
+        None => call("c_boss_write", "write", json!({})),
+        Some("c_boss_write") => call(
+            "c_spawn",
+            "spawn_subagent",
+            json!({"template_id": "helper", "brief": "write too"}),
+        ),
+        Some(_) => text("boss done"),
+    }
+}
+
+#[tokio::test]
+async fn a_session_grant_on_the_root_does_not_reach_its_subagents() {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let rt = BorrilRuntime::builder()
+        .provider(Router::new(shared_grant_script))
+        .tool(Write {
+            runs: writes.clone(),
+        })
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .tools(["write"])
+                .subagents(["helper"]),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER")
+                .tools(["write"]),
+        )
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("boss", PermissionMode::Ask)
+        .unwrap();
+    rt.set_template_permission_mode("helper", PermissionMode::Ask)
+        .unwrap();
+    let session = rt.session("boss", "alice");
+
+    let first = session.run("go").await.unwrap();
+    assert_eq!(asked_tool(&first.outcome).as_deref(), Some("write"));
+    let granted = session
+        .approve_for_session(suspended(&first.outcome).interaction_id)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    let result = approve_spawns(&session, granted).await;
+    assert_eq!(
+        asked_tool(&result.outcome).as_deref(),
+        Some("write"),
+        "the root's grant ran the helper's write unasked: {:?}",
+        result.outcome
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    rt.shutdown().await;
+}
+
+struct Hold {
+    entered: mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Tool for Hold {
+    type Args = EmptyArgs;
+    fn name(&self) -> &str {
+        "hold"
+    }
+    fn description(&self) -> &str {
+        "Waits until the test releases it."
+    }
+    fn effect(&self) -> ToolEffect {
+        ToolEffect::ReadOnly
+    }
+    async fn call(&self, _: EmptyArgs, _: ToolCx) -> Result<ToolOutput, ToolError> {
+        let _ = self.entered.send(());
+        self.release.notified().await;
+        Ok(ToolOutput::text("held"))
+    }
+}
+
+fn hold_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
+    let result = last_result(request).map(|(id, _)| id);
+    if request.layer1_persona == "HELPER" {
+        return match result.as_deref() {
+            None => call("c_hold", "hold", json!({})),
+            Some("c_hold") => call("c_write", "write", json!({})),
+            Some(_) => text("helper done"),
+        };
+    }
+    match result {
+        None => call(
+            "c_spawn",
+            "spawn_subagent",
+            json!({"template_id": "helper", "brief": "hold, then write"}),
+        ),
+        Some(_) => text("boss done"),
+    }
+}
+
+#[tokio::test]
+async fn a_running_subagent_follows_a_stricter_mode_set_on_its_session() {
+    let writes = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let rt = BorrilRuntime::builder()
+        .provider(Router::new(hold_script))
+        .tool(Hold {
+            entered: entered_tx,
+            release: release.clone(),
+        })
+        .tool(Write {
+            runs: writes.clone(),
+        })
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .subagents(["helper"]),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER")
+                .tools(["hold", "write"]),
+        )
+        .build()
+        .await
+        .unwrap();
+    allow_spawns(&rt, &["boss", "helper"]);
+    let session = rt.session("boss", "alice");
+
+    let runner = rt.clone();
+    let run = tokio::spawn(async move { runner.session("boss", "alice").run("go").await });
+    wait_for(&mut entered_rx).await;
+    session
+        .set_permission_mode(Some(PermissionMode::Ask))
+        .await
+        .unwrap();
+    release.notify_one();
+    let result = run.await.unwrap().unwrap();
+    assert_eq!(
+        asked_tool(&result.outcome).as_deref(),
+        Some("write"),
+        "the subagent kept its spawn-time mode: {:?}",
+        result.outcome
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    rt.shutdown().await;
+}
+
+fn chain_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
+    let result = last_result(request).map(|(id, _)| id);
+    match (request.layer1_persona.as_str(), result.as_deref()) {
+        ("BOSS", None) => call(
+            "c_mid",
+            "spawn_subagent",
+            json!({"template_id": "mid", "brief": "delegate"}),
+        ),
+        ("BOSS", Some(_)) => text("boss done"),
+        ("MID", None) => call(
+            "c_leaf",
+            "spawn_subagent",
+            json!({"template_id": "leaf", "brief": "write twice"}),
+        ),
+        ("MID", Some(_)) => text("mid done"),
+        (_, None) => call("c_write_1", "write", json!({})),
+        (_, Some("c_write_1")) => call("c_write_2", "write", json!({})),
+        _ => text("leaf done"),
+    }
+}
+
+async fn chain_runtime(store: Arc<SqliteStore>, writes: Arc<AtomicUsize>) -> BorrilRuntime {
+    let rt = BorrilRuntime::builder()
+        .store(store)
+        .provider(Router::new(chain_script))
+        .tool(Write { runs: writes })
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .subagents(["mid"]),
+        )
+        .agent(
+            AgentDef::new("mid")
+                .model("mock/m1")
+                .instructions("MID")
+                .subagents(["leaf"]),
+        )
+        .agent(
+            AgentDef::new("leaf")
+                .model("mock/m1")
+                .instructions("LEAF")
+                .tools(["write"]),
+        )
+        .build()
+        .await
+        .unwrap();
+    allow_spawns(&rt, &["boss", "leaf"]);
+    rt.set_template_permission_mode("mid", PermissionMode::Ask)
+        .unwrap();
+    rt
+}
+
+#[tokio::test]
+async fn answering_a_nested_subagent_keeps_every_ancestors_mode() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let writes = Arc::new(AtomicUsize::new(0));
+
+    let first = chain_runtime(store.clone(), writes.clone()).await;
+    let session = first.session("boss", "alice");
+    let started = session.run("go").await.unwrap();
+    let asked = approve_spawns(&session, started).await;
+    assert_eq!(
+        asked_tool(&asked.outcome).as_deref(),
+        Some("write"),
+        "the leaf asks under a parent in ask: {:?}",
+        asked.outcome
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    first.shutdown().await;
+
+    let second = chain_runtime(store.clone(), writes.clone()).await;
+    let session = second.session("boss", "alice");
+    let mid = session.subagents().await.unwrap().remove(0);
+    let leaf = second
+        .subagents(&mid.instance_id())
+        .await
+        .unwrap()
+        .remove(0);
+    assert_eq!(leaf.status, SubagentStatus::Waiting);
+    let interaction = suspended(leaf.outcome.as_ref().unwrap());
+    let answered = session
+        .answer_subagent(
+            &leaf.subagent_id,
+            &interaction.interaction_id,
+            ResumeDecision::Approve,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        answered.status,
+        SubagentStatus::Waiting,
+        "the leaf's second write ran without asking: {:?}",
+        answered.outcome
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 1);
+    second.shutdown().await;
+}
