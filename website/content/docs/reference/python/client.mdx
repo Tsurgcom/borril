@@ -1755,6 +1755,7 @@ Answers the approval a waiting subagent of a session asks for and waits for its 
 
 **Raises:**
 
+- `ValueError`: `decision` grants the tool for the session, which a subagent's approval can't do.
 - `BorrilRpcError`: The session has no such subagent, it isn't waiting for `interaction_id`, or a turn of the session still waits on it.
 
 ### BorrilClient.subagent_discard()

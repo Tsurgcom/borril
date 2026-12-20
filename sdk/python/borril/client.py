@@ -3536,9 +3536,13 @@ class BorrilClient:
             How the run ended.
 
         Raises:
+            ValueError: `decision` grants the tool for the session, which a
+                subagent's approval can't do.
             BorrilRpcError: The session has no such subagent, it isn't waiting for
                 `interaction_id`, or a turn of the session still waits on it.
         """
+        if decision.for_session:
+            raise ValueError("a subagent's approval can't grant a tool for the session")
         res = await self._rpc(
             "subagent.answer",
             {

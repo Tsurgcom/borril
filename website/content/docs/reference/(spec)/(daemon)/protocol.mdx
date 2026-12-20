@@ -755,7 +755,7 @@ Params `template_id`, `key`, `subagent_id` and `message`. Result: the subagent's
 
 ### subagent.answer
 
-Params `template_id`, `key`, `subagent_id`, `interaction_id` and `decision` (as in `instance.resume`). Result as `subagent.resume`.
+Params `template_id`, `key`, `subagent_id`, `interaction_id` and `decision` (as in `instance.resume`). A decision with `for_session: true` fails with `-32602`: a subagent's approval can't grant a tool for the session. Result as `subagent.resume`.
 
 ### subagent.stop
 

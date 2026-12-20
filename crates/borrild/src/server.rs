@@ -4029,6 +4029,14 @@ async fn handle_subagent_answer(
 ) -> Result<Value, RpcError> {
     let p: SubagentAnswerParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if matches!(
+        p.decision,
+        WireResumeDecision::Approve { for_session: true }
+    ) {
+        return Err(RpcError::invalid_params(
+            "a subagent's approval can't grant a tool for the session",
+        ));
+    }
     let id = schedule_instance(&p.template_id, &p.key)?;
     let result = state
         .runtime
