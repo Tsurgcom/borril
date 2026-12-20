@@ -610,6 +610,7 @@ class BorrilClient:
         self._pricing: dict[str, ModelPricing] = {}
         self._skills: dict[str, Skill] = {}
         self._tools: dict[str, Tool] = {}
+        self._tool_owners: dict[str, object] = {}
         self._plugins: dict[str, Plugin] = {}
         self._plugin_contents: dict[str, tuple[Any, ...]] = {}
         self._plugins_sent: set[str] = set()

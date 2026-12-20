@@ -2126,16 +2126,20 @@ class Agent:
         host_plugins = [p for p in self.plugins if isinstance(p, Plugin)]
         wasm_plugins = [p for p in self.plugins if isinstance(p, WasmPlugin)]
         mcp_servers = [p for p in self.plugins if isinstance(p, McpServer)]
-        if not self._owns_client:
-            for t in [*host_tools, *(t for p in host_plugins for t in p.tools)]:
-                held = self.client._tools.get(t.name)
-                if held is not None and held.fn is not t.fn:
-                    raise ValueError(
-                        f"the client already has a different tool named "
-                        f"{t.name!r}, from another agent sharing it; agents on "
-                        "one client share tools by name, so give the tools "
-                        "different names"
-                    )
+        own_tools = [*host_tools, *(t for p in host_plugins for t in p.tools)]
+        owners = self.client._tool_owners
+        for t in own_tools:
+            held = self.client._tools.get(t.name)
+            owner = owners.get(t.name)
+            if held is not None and held.fn is not t.fn and owner is not self:
+                raise ValueError(
+                    f"the client already has a different tool named "
+                    f"{t.name!r}, from another agent sharing it; agents on "
+                    "one client share tools by name, so give the tools "
+                    "different names"
+                )
+        for t in own_tools:
+            owners.setdefault(t.name, self)
         if self._owns_client:
             for prov in self._providers:
                 self.client.add_provider(prov)
