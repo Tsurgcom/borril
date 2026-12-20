@@ -112,6 +112,8 @@ struct Point {
     excluded: Vec<String>,
     #[serde(default)]
     nested: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    restored: Vec<String>,
 }
 
 impl Point {
@@ -123,6 +125,7 @@ impl Point {
             at_ms: borril_runtime::time::now_epoch_ms(),
             excluded: snap.excluded,
             nested: snap.nested,
+            restored: Vec::new(),
         }
     }
 }
@@ -651,6 +654,7 @@ impl Store {
                 at_ms: borril_runtime::time::now_epoch_ms(),
                 excluded: Vec::new(),
                 nested: Vec::new(),
+                restored: Vec::new(),
             });
         } else {
             return Ok(());
@@ -890,21 +894,30 @@ impl Store {
         for pair in points.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let opens = matches!(a.kind, Kind::Before | Kind::Resume);
-            let segment = if b.kind == Kind::Restore
-                || (opens && matches!(b.kind, Kind::After | Kind::Pause) && a.turn_id == b.turn_id)
-            {
-                Segment::Agent
-            } else if opens {
-                Segment::Both
-            } else {
-                Segment::User
-            };
+            let segment =
+                if opens && matches!(b.kind, Kind::After | Kind::Pause) && a.turn_id == b.turn_id {
+                    Segment::Agent
+                } else if opens {
+                    Segment::Both
+                } else {
+                    Segment::User
+                };
             let paths = self
                 .changed_paths(
                     a.tree.as_deref().unwrap_or_default(),
                     b.tree.as_deref().unwrap_or_default(),
                 )
                 .map_err(failed)?;
+            if b.kind == Kind::Restore {
+                let (restored, rest): (BTreeSet<String>, BTreeSet<String>) =
+                    paths.into_iter().partition(|p| b.restored.contains(p));
+                agent.extend(restored);
+                if segment != Segment::User {
+                    agent.extend(rest.iter().cloned());
+                }
+                user.extend(rest);
+                continue;
+            }
             if segment != Segment::User {
                 agent.extend(paths.iter().cloned());
             }
@@ -985,14 +998,17 @@ impl Store {
             return Ok(plan);
         }
         let mut errors = Vec::new();
+        let mut restored = Vec::new();
         for entry in &planned {
-            if let Err(e) = self.apply(entry) {
-                errors.push(format!("{}: {e}", entry.path));
+            match self.apply(entry) {
+                Ok(()) => restored.push(entry.path.clone()),
+                Err(e) => errors.push(format!("{}: {e}", entry.path)),
             }
         }
         let snap = self.snapshot().map_err(failed)?;
-        meta.points
-            .push(Point::taken(&target.turn_id, Kind::Restore, snap));
+        let mut point = Point::taken(&target.turn_id, Kind::Restore, snap);
+        point.restored = restored;
+        meta.points.push(point);
         meta.head = Some(target);
         self.save(instance, &meta).map_err(failed)?;
         if !errors.is_empty() {

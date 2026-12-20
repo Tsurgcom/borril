@@ -322,6 +322,37 @@ async fn user_edits_since_the_agent_block_a_restore_unless_forced_per_file() {
 }
 
 #[tokio::test]
+async fn user_edits_before_an_earlier_restore_still_block_a_later_one() {
+    let dir = TempDir::new();
+    dir.put("a.txt", "a0\n");
+    dir.put("b.txt", "b0\n");
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![
+            vec![("a", "write", json!({ "path": "a.txt", "content": "a1\n" }))],
+            vec![("b", "write", json!({ "path": "b.txt", "content": "b1\n" }))],
+        ],
+    )
+    .await;
+    agent.turn().await;
+    agent.turn().await;
+    dir.put("a.txt", "a-user\n");
+
+    agent.session.undo(1).await.unwrap();
+    let first = agent.restore(&[]).await;
+    assert!(first.applied, "{first:?}");
+    assert_eq!(first.changes, [change("b.txt", FileChangeKind::Modify)]);
+    assert_eq!(dir.get("b.txt").unwrap(), "b0\n");
+
+    agent.session.undo(1).await.unwrap();
+    let second = agent.restore(&[]).await;
+    assert_eq!(second.conflicts, ["a.txt"]);
+    assert!(!second.applied);
+    assert_eq!(dir.get("a.txt").unwrap(), "a-user\n");
+    agent.rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn files_the_agent_did_not_create_survive_and_ignored_ones_are_left_alone() {
     let dir = TempDir::new();
     dir.put(".gitignore", "build/\n");
