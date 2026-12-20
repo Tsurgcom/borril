@@ -133,10 +133,11 @@ function HomePage() {
       <div className="text-lg tabular-nums">
         <section id="top" className={styles.hero}>
           <div className="mx-auto max-w-6xl px-6">
-            <h1
-              className={`font-display text-[clamp(6rem,11vw,10rem)] leading-[0.8]`}
-            >
+            <h1 className="flex items-start gap-[0.12em] font-display text-[clamp(min(25vw,6rem),11vw,10rem)] leading-[0.8]">
               Borril
+              <span className="mt-[0.45em] font-serif text-[clamp(1.125rem,2vw,1.75rem)] leading-none text-fd-muted-foreground">
+                {appVersion}
+              </span>
             </h1>
             <p className="mt-6 max-w-2xl text-balance text-2xl leading-snug md:text-[1.7rem]">
               A runtime for durable AI agents in Python and Rust.
