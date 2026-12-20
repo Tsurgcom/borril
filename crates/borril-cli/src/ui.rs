@@ -5975,8 +5975,8 @@ mod tests {
         let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
         let record = applied.clone();
         let (mut ui, _) = test_ui(Output::Rich { color: true }, 24);
-        ui.opts.accept_edits = Some(AcceptEdits::new(
-            Arc::new(AtomicBool::new(true)),
+        ui.opts.accept_edits = Some(super::AcceptEdits::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
             move |on| record.lock().unwrap().push(on),
         ));
         ui.on_ready(crate::ui::Ready {
