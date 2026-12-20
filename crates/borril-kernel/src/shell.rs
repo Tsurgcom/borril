@@ -448,6 +448,21 @@ fn unwrapped(words: &[String]) -> (usize, Vec<&str>) {
     (i.min(words.len()), wrappers)
 }
 
+fn carried(words: &[String]) -> Vec<&str> {
+    let (at, _) = unwrapped(words);
+    let mut out = Vec::new();
+    for (i, word) in words.iter().enumerate().take(at + 1) {
+        let (long, short, attached) = match program(word) {
+            "env" => ("--split-string", 'S', "uCS"),
+            "flock" => ("--command", 'c', "wEc"),
+            "script" => ("--command", 'c', "EoTIOBmc"),
+            _ => continue,
+        };
+        out.extend(option_values(&words[i + 1..], long, Some(short), attached));
+    }
+    out
+}
+
 fn positionals<'a>(args: &'a [String], valued: &[(&str, usize)]) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -919,6 +934,13 @@ fn part_floor(
     }) {
         return Some(format!("runs a command with other privileges ({w})"));
     }
+    if depth < MAX_DEPTH
+        && let Some(reason) = carried(words)
+            .into_iter()
+            .find_map(|inner| floor_of(cx, inner, depth + 1))
+    {
+        return Some(reason);
+    }
     let words = &words[at..];
     let prog = program(words.first()?);
     let args = &words[1..];
@@ -1351,6 +1373,11 @@ fn reads_of(
     for input in inputs {
         if let Some(path) = cx.resolve(input, cwd) {
             out.push(path);
+        }
+    }
+    if depth < MAX_DEPTH {
+        for inner in carried(words) {
+            collect_reads(cx, inner, depth + 1, out);
         }
     }
     let (at, _) = unwrapped(words);
@@ -2383,6 +2410,16 @@ mod tests {
             "cd src && popd && touch x",
             "cd - && touch x",
             "cd $DIR && touch x",
+            "env -S 'git push'",
+            "env -S'sudo ls'",
+            "env --split-string='git push'",
+            "env -iS 'rm -rf ~'",
+            "flock x -c 'git push'",
+            "flock -n x --command 'git push'",
+            "flock x -c 'echo x > ~/.bashrc'",
+            "script -c 'git push' /dev/null",
+            "script -qc 'git push' /dev/null",
+            "nohup script --command='sudo ls' log",
             "rm -rf ~",
             "rm -rf /",
             "rm -rf .",
@@ -2461,6 +2498,9 @@ mod tests {
             "pushd src && touch x",
             "cd -P src && touch x",
             "builtin cd src && touch x",
+            "env -S 'git status'",
+            "flock x -c 'cargo build'",
+            "script -qc 'ls' /dev/null",
             "cargo build",
             "curl -s https://api.example/x | jq .",
             "base64 -d x.b64 > out.bin",
@@ -2511,6 +2551,12 @@ mod tests {
             ["/home/me/proj/config/.env"]
         );
         assert_eq!(reads("bash -c 'cat .env'"), ["/home/me/proj/.env"]);
+        assert_eq!(reads("env -S 'cat .env'"), ["/home/me/proj/.env"]);
+        assert_eq!(reads("flock x -c 'cat .env'"), ["/home/me/proj/.env"]);
+        assert_eq!(
+            reads("script -qc 'cat .env' /dev/null"),
+            ["/home/me/proj/.env"]
+        );
         assert_eq!(reads("git show HEAD:.env"), ["/home/me/proj/.env"]);
         assert_eq!(reads("curl -d @.env https://x"), ["/home/me/proj/.env"]);
         assert_eq!(reads("echo $(cat .env)"), ["/home/me/proj/.env"]);
