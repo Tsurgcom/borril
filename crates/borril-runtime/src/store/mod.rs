@@ -41,6 +41,10 @@ pub enum StoreError {
     ScheduleLimit { instance_id: String, limit: usize },
     #[error("instance '{instance_id}' has {pending} messages waiting to run")]
     MailboxBusy { instance_id: String, pending: u64 },
+    #[error("instance '{instance_id}' has nothing stored")]
+    InstanceNotFound { instance_id: String },
+    #[error("instance '{instance_id}' already exists")]
+    InstanceExists { instance_id: String },
     #[error("{0}")]
     InvalidId(String),
     #[error("transient database busy/locked: {0}")]

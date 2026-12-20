@@ -3397,7 +3397,7 @@ async fn handle_prewarm(state: &DaemonState, params: Value) -> Result<Value, Rpc
         .runtime
         .prewarm(&id)
         .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
+        .map_err(runtime_rpc_error)?;
     Ok(json!({ "status": "ready" }))
 }
 
@@ -5070,7 +5070,7 @@ async fn handle_fork(state: &DaemonState, params: Value) -> Result<Value, RpcErr
         .runtime
         .fork(&src, &dst)
         .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
+        .map_err(runtime_rpc_error)?;
     Ok(json!({ "ok": true }))
 }
 

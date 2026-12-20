@@ -2460,7 +2460,19 @@ impl BorrilStore for PostgresStore {
             )
             .await
             .map_err(map_pg_err)?
-            .ok_or_else(|| StoreError::Db(format!("source instance '{src_id}' not found")))?;
+            .ok_or_else(|| StoreError::InstanceNotFound {
+                instance_id: src_id.clone(),
+            })?;
+        let target_exists = tx
+            .query_opt("SELECT 1 FROM instances WHERE instance_id = $1", &[&dst_id])
+            .await
+            .map_err(map_pg_err)?
+            .is_some();
+        if target_exists {
+            return Err(StoreError::InstanceExists {
+                instance_id: dst_id,
+            });
+        }
         let lifecycle: &str = row.get(0);
         if lifecycle == "deleting" {
             return Err(StoreError::Db(format!(

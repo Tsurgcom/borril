@@ -1292,13 +1292,13 @@ async fn a_fork_copies_history_and_leaves_the_source_alone<B: ConformanceBackend
         .await
         .unwrap();
     assert!(
-        store
-            .fork_instance(&source, &target, true, 5)
-            .await
-            .is_err(),
+        matches!(
+            store.fork_instance(&source, &target, true, 5).await,
+            Err(StoreError::InstanceExists { .. })
+        ),
         "a fork never overwrites an existing instance"
     );
-    assert!(
+    assert!(matches!(
         store
             .fork_instance(
                 &InstanceId::new("assistant", "missing"),
@@ -1306,9 +1306,9 @@ async fn a_fork_copies_history_and_leaves_the_source_alone<B: ConformanceBackend
                 true,
                 5
             )
-            .await
-            .is_err()
-    );
+            .await,
+        Err(StoreError::InstanceNotFound { .. })
+    ));
 
     let forked = store
         .claim_and_hydrate(&target, "boot", 60_000, 6)

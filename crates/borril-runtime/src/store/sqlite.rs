@@ -3521,7 +3521,24 @@ impl BorrilStore for SqliteStore {
                 )
                 .optional()
                 .map_err(map_sql_err)?
-                .ok_or_else(|| StoreError::Db(format!("source instance '{src_id}' not found")))?;
+                .ok_or_else(|| StoreError::InstanceNotFound {
+                    instance_id: src_id.clone(),
+                })?;
+
+            let target_exists = tx
+                .query_row(
+                    "SELECT 1 FROM instances WHERE instance_id = ?1",
+                    params![dst_id],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .is_some();
+            if target_exists {
+                return Err(StoreError::InstanceExists {
+                    instance_id: dst_id,
+                });
+            }
 
             let (
                 lifecycle,

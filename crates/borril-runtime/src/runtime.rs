@@ -4380,6 +4380,13 @@ impl BorrilRuntime {
     }
 
     pub async fn fork(&self, source: &InstanceId, target: &InstanceId) -> Result<(), RuntimeError> {
+        if source == target {
+            return Err(RuntimeError::Validation(format!(
+                "cannot fork instance '{}' onto itself",
+                source.canonical()
+            )));
+        }
+        self.inner.template_entry(&target.template_id).await?;
         let _src_lock = self.inner.acquire_instance_lock(source).await;
         let allow_idle_active = {
             let map = self.inner.residents.read().await;
@@ -4403,11 +4410,17 @@ impl BorrilRuntime {
         };
         self.inner.reject_if_deleting(source)?;
         self.inner.reject_if_deleting(target)?;
-        Ok(self
-            .inner
+        self.inner
             .store
             .fork_instance(source, target, allow_idle_active, now_epoch_ms())
-            .await?)
+            .await
+            .map_err(|e| match e {
+                StoreError::InstanceNotFound { instance_id } => RuntimeError::NotFound(instance_id),
+                StoreError::InstanceExists { instance_id } => RuntimeError::Validation(format!(
+                    "target instance '{instance_id}' already exists"
+                )),
+                other => RuntimeError::Store(other),
+            })
     }
 
     pub async fn events_since(

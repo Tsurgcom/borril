@@ -510,7 +510,7 @@ Replaces the message of an earlier turn and runs from there. Params: `instance_i
 
 ### instance.prewarm
 
-Param `instance_id`. Loads the session into memory. Result: `{"status": "ready"}`.
+Param `instance_id`. Loads the session into memory, creating it if nothing is stored yet. Result: `{"status": "ready"}`. Fails with `-32002` when the agent is not registered.
 
 ## Events and state
 
@@ -566,7 +566,7 @@ Params `template_id`, `key` (an exact session key), `lifecycle`, `resident_only`
 
 ### instance.fork
 
-Params `source_instance_id` and `target_instance_id`. Result: `{"ok": true}`.
+Params `source_instance_id` and `target_instance_id`. Result: `{"ok": true}`. Fails with `-32002` when the source has nothing stored, the target already exists or is the source, or the target's agent is not registered.
 
 ### instance.export
 
@@ -592,7 +592,7 @@ Params `instance_id`, `turn_id` and `limit` (default `100`). Result: `{"artifact
 
 ### bus.send
 
-Params `from_instance_id`, `target_instance_id`, `port_id` and `payload`. Starts a turn in the target. Result: `{"turn_id"}`.
+Params `from_instance_id`, `target_instance_id`, `port_id` and `payload`. Starts a turn in the target. Result: `{"turn_id"}`. Refusals use the same codes as `instance.dispatch`: `-32002` for an unregistered agent and `-32007` when the target's user reached their daily spend cap.
 
 ### vault.insert
 
