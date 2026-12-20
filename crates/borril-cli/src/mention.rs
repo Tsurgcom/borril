@@ -174,13 +174,7 @@ fn words(line: &str) -> Vec<String> {
     let text: Vec<char> = line.chars().collect();
     spans(&text, false)
         .into_iter()
-        .map(|(start, end)| {
-            let word = &text[start..end];
-            match word.split_first() {
-                Some(('@', rest)) => format!("@{}", unquote(rest)),
-                _ => unquote(word),
-            }
-        })
+        .map(|(start, end)| unquote(&text[start..end]))
         .collect()
 }
 
@@ -228,7 +222,8 @@ pub fn token_at(text: &[char], cursor: usize) -> Option<(usize, String)> {
     if text[start] != '@' {
         return None;
     }
-    Some((start, unquote(&text[start + 1..cursor])))
+    let word = unquote(&text[start..cursor]);
+    Some((start, word.strip_prefix('@').unwrap_or(&word).to_string()))
 }
 
 fn score(query: &str, path: &str) -> Option<i64> {

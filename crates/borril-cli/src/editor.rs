@@ -2160,7 +2160,7 @@ mod tests {
         e.set_text("read @");
         assert!(e.menu().is_some());
         assert!(e.accept_menu_row(0));
-        assert_eq!(e.text(), "read @bad name.txt ");
+        assert_eq!(e.text(), "read @\"bad name.txt\" ");
         assert!(
             !e.text()
                 .chars()
