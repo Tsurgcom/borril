@@ -6179,6 +6179,13 @@ fn masked_provider_error(
         ProviderError::TransientRateLimit { retry_after_ms } => {
             ProviderError::TransientRateLimit { retry_after_ms }
         }
+        ProviderError::Overloaded {
+            retry_after_ms,
+            detail,
+        } => ProviderError::Overloaded {
+            retry_after_ms,
+            detail: mask(detail),
+        },
         ProviderError::TransientNetwork { detail } => ProviderError::TransientNetwork {
             detail: mask(detail),
         },
@@ -6204,6 +6211,7 @@ fn masked_provider_error(
 fn provider_error_type(err: &ProviderError) -> &'static str {
     match err {
         ProviderError::TransientRateLimit { .. } => "rate_limit",
+        ProviderError::Overloaded { .. } => "overloaded",
         ProviderError::TransientNetwork { .. } if err.is_overloaded() => "overloaded",
         ProviderError::TransientNetwork { .. } => "transient_network",
         ProviderError::ContextOverflow { .. } => "context_overflow",
