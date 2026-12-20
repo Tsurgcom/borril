@@ -278,9 +278,9 @@ mod tests {
         assert!(!text.contains(&token[token.len() - 10..]), "{text}");
         let (head, rest) = text.split_once("\n[output truncated: ").unwrap();
         let omitted: usize = rest.split(' ').next().unwrap().parse().unwrap();
-        let tail = rest.split_once("omitted]\n").unwrap().1;
-        assert_eq!(omitted, total - head.len() - tail.len());
-        assert!(tail.starts_with(" zzz"), "{}", &tail[..40]);
+        let kept_tail = rest.split_once("omitted]\n").unwrap().1;
+        assert_eq!(omitted, total - head.len() - kept_tail.len());
+        assert!(kept_tail.starts_with(" zzz"), "{}", &kept_tail[..40]);
         let solid = "A".repeat(30_000);
         let (text, _) = collect_output(solid.as_bytes(), 16_000, true, |_| {});
         assert!(!text.contains('A'), "{text}");

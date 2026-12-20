@@ -1312,7 +1312,7 @@ impl LineMasker {
             let masked = self.mask_body_line(body);
             if !open && pem_end(body) {
                 for (index, (raw, out, _)) in lines.iter_mut().rev().enumerate() {
-                    if !key_body_line(*raw, index == 0) {
+                    if !key_body_line(raw, index == 0) {
                         break;
                     }
                     *out = MASK.to_string();
