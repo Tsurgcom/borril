@@ -406,6 +406,40 @@ async fn glob_and_grep_skip_what_gitignore_excludes() {
 }
 
 #[tokio::test]
+async fn a_glob_without_a_slash_matches_file_names_at_any_depth() {
+    let dir = TempDir::new();
+    dir.put("src/main.rs", "fn main() {}\n");
+    dir.put("src/lib.rs", "\n");
+    dir.put("src/other.txt", "\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            ("name", "glob", json!({ "pattern": "main.rs" })),
+            ("any", "glob", json!({ "pattern": "ma?n.rs" })),
+            ("alt", "glob", json!({ "pattern": "{main,lib}.rs" })),
+            ("slash", "glob", json!({ "pattern": "x/main.rs" })),
+        ]],
+    )
+    .await;
+    let files = |id: &str| {
+        let mut files: Vec<String> = ok(&run.requests, id)["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_string())
+            .collect();
+        files.sort();
+        files
+    };
+    assert_eq!(files("name"), ["src/main.rs"]);
+    assert_eq!(files("any"), ["src/main.rs"]);
+    assert_eq!(files("alt"), ["src/lib.rs", "src/main.rs"]);
+    assert!(files("slash").is_empty());
+}
+
+#[tokio::test]
 async fn grep_masks_each_file_exactly_as_read_does() {
     let dir = TempDir::new();
     dir.put("prod.env", "A=1\nDB_PASSWORD=hunter2hunter2\nB=2\n");

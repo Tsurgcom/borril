@@ -57,6 +57,10 @@ fn relative<'a>(base: &Path, path: &'a Path) -> &'a Path {
     path.strip_prefix(base).unwrap_or(path)
 }
 
+fn glob_matches(glob: &GlobMatcher, base: &Path, path: &Path) -> bool {
+    glob.is_match(relative(base, path)) || path.file_name().is_some_and(|n| glob.is_match(n))
+}
+
 pub(crate) const PROTECTED_NOTE: &str = "These files hold secrets. Where reading them is \
      allowed, read and grep show each secret value as ***; otherwise reading them is refused or \
      needs a person's approval. bash refuses commands that print them unless a person approved \
@@ -95,7 +99,7 @@ pub(crate) fn glob(
         {
             continue;
         }
-        if !glob.is_match(relative(base, entry.path())) {
+        if !glob_matches(&glob, base, entry.path()) {
             continue;
         }
         if found.len() >= MAX_ENTRIES {
@@ -126,7 +130,7 @@ pub(crate) fn glob(
                 .filter_map(Result::ok)
                 .any(|e| {
                     e.file_type().is_some_and(|t| t.is_file() || t.is_symlink())
-                        && glob.is_match(relative(base, e.path()))
+                        && glob_matches(&glob, base, e.path())
                 });
             if has_ignored {
                 result["ignored_hint"] = json!(
@@ -195,10 +199,9 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
             .filter(|e| {
-                filter.as_ref().is_none_or(|g| {
-                    g.is_match(relative(&base, e.path()))
-                        || e.path().file_name().is_some_and(|n| g.is_match(n))
-                })
+                filter
+                    .as_ref()
+                    .is_none_or(|g| glob_matches(g, &base, e.path()))
             })
             .map(ignore::DirEntry::into_path)
             .collect();
@@ -315,10 +318,9 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
                 .filter_map(Result::ok)
                 .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
                 .any(|e| {
-                    filter.as_ref().is_none_or(|g| {
-                        g.is_match(relative(&base, e.path()))
-                            || e.path().file_name().is_some_and(|n| g.is_match(n))
-                    })
+                    filter
+                        .as_ref()
+                        .is_none_or(|g| glob_matches(g, &base, e.path()))
                 });
             if has_ignored {
                 out["ignored_hint"] = json!(
