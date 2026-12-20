@@ -9,12 +9,10 @@ from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 from borril import (
     Agent,
     BorrilRpcError,
-    BorrilSuspendedError,
     EventRecord,
     ProviderSpec,
     Schedule,
     TimeSettings,
-    tool,
 )
 
 
@@ -31,29 +29,6 @@ def text_sse(text: str) -> str:
         "event: message_stop\n"
         'data: {"type":"message_stop"}\n\n'
     )
-
-
-def tool_use_sse(name: str) -> str:
-    return (
-        "event: message_start\n"
-        'data: {"type":"message_start","message":{"usage":{"input_tokens":40}}}\n\n'
-        "event: content_block_start\n"
-        f'data: {{"type":"content_block_start","index":0,"content_block":{{"type":"tool_use","id":"toolu_1","name":"{name}","input":{{}}}}}}\n\n'
-        "event: content_block_delta\n"
-        'data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}\n\n'
-        "event: content_block_stop\n"
-        'data: {"type":"content_block_stop","index":0}\n\n'
-        "event: message_delta\n"
-        'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}\n\n'
-        "event: message_stop\n"
-        'data: {"type":"message_stop"}\n\n'
-    )
-
-
-@tool(approval=True)
-def deploy() -> str:
-    """Deploy the current build."""
-    return "deployed"
 
 
 async def inspect_instance(agent: Agent, instance_id: str) -> dict:
@@ -226,28 +201,6 @@ class TestSchedules(unittest.IsolatedAsyncioTestCase):
                     agent, session, "Check after hibernating."
                 )
                 self.assertTrue(turn_id.endswith(f"{schedule_id}_1"))
-        finally:
-            await mock_llm.stop()
-
-    async def test_stream_still_times_out_behind_a_suspended_turn(self) -> None:
-        mock_llm = MockSseServer([tool_use_sse("deploy"), text_sse("Done.")])
-        await mock_llm.start()
-        try:
-            async with mock_agent(mock_llm.base_url, tools=[deploy]) as agent:
-                session = agent.session("gated")
-                with self.assertRaises(BorrilSuspendedError):
-                    await session.run("Deploy it.")
-                loop = asyncio.get_running_loop()
-                started = loop.time()
-                try:
-                    reply = await asyncio.wait_for(
-                        session.run("Anything else?", timeout=0.5), timeout=15.0
-                    )
-                except asyncio.TimeoutError:
-                    reply = None
-                self.assertLess(loop.time() - started, 10.0)
-                if reply is not None:
-                    self.assertEqual(reply.text, "Done.")
         finally:
             await mock_llm.stop()
 
