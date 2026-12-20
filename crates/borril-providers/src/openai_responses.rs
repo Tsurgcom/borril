@@ -602,6 +602,24 @@ pub fn build_openai_responses_request_body_with_model(
     Value::Object(body)
 }
 
+fn responses_input_file(media_type: &str, data_or_url: &str, filename: Option<&str>) -> Value {
+    let trimmed = data_or_url.trim();
+    let mut obj = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        json!({ "type": "input_file", "file_url": trimmed })
+    } else if data_or_url.starts_with("data:") {
+        json!({ "type": "input_file", "file_data": data_or_url })
+    } else {
+        json!({
+            "type": "input_file",
+            "file_data": format!("data:{media_type};base64,{data_or_url}"),
+        })
+    };
+    if let Some(fname) = filename {
+        obj["filename"] = json!(fname);
+    }
+    obj
+}
+
 fn responses_reasoning_effort(effort: ReasoningEffort, supported: &[String]) -> &'static str {
     if let Some(listed) = crate::http_common::nearest_listed_reasoning_effort(effort, supported) {
         return listed;
@@ -696,19 +714,11 @@ fn render_responses_tool_output(content: &Value, attachments: &[ContentPart]) ->
                 data_or_url,
                 filename,
             } => {
-                let file_data = if data_or_url.starts_with("data:") {
-                    data_or_url.clone()
-                } else {
-                    format!("data:{media_type};base64,{data_or_url}")
-                };
-                let mut obj = json!({
-                    "type": "input_file",
-                    "file_data": file_data,
-                });
-                if let Some(fname) = filename {
-                    obj["filename"] = json!(fname);
-                }
-                parts.push(obj);
+                parts.push(responses_input_file(
+                    media_type,
+                    data_or_url,
+                    filename.as_deref(),
+                ));
             }
             ContentPart::Audio {
                 media_type,
@@ -786,19 +796,11 @@ fn convert_responses_items(
                         data_or_url,
                         filename,
                     } => {
-                        let file_data = if data_or_url.starts_with("data:") {
-                            data_or_url.clone()
-                        } else {
-                            format!("data:{media_type};base64,{data_or_url}")
-                        };
-                        let mut obj = json!({
-                            "type": "input_file",
-                            "file_data": file_data,
-                        });
-                        if let Some(fname) = filename {
-                            obj["filename"] = json!(fname);
-                        }
-                        parts.push(obj);
+                        parts.push(responses_input_file(
+                            media_type,
+                            data_or_url,
+                            filename.as_deref(),
+                        ));
                     }
                     ProjectedBlock::Audio {
                         media_type,

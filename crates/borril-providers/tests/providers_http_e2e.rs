@@ -2828,3 +2828,94 @@ fn openai_adapters_pick_reasoning_effort_from_the_models_listed_levels() {
     );
     assert_eq!(responses("gpt-5.6", ReasoningEffort::High), "high");
 }
+
+#[test]
+fn responses_sends_url_documents_as_file_url() {
+    let url = "https://example.com/report.pdf";
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: vec![
+                ProjectedBlock::Text {
+                    text: "read".into(),
+                },
+                ProjectedBlock::Document {
+                    media_type: "application/pdf".into(),
+                    data_or_url: url.into(),
+                    filename: None,
+                },
+            ],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 2,
+            role: ProjectedRole::Assistant,
+            blocks: vec![ProjectedBlock::ToolUse {
+                call_id: "call_doc".into(),
+                tool_name: "fetch".into(),
+                args: json!({}),
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 3,
+            role: ProjectedRole::Tool,
+            blocks: vec![ProjectedBlock::ToolResult {
+                call_id: "call_doc".into(),
+                tool_name: "fetch".into(),
+                content: json!("ok"),
+                is_error: false,
+                denial_source: None,
+                attachments: vec![
+                    borril_kernel::ContentPart::Document {
+                        media_type: "application/pdf".into(),
+                        data_or_url: url.into(),
+                        filename: Some("report.pdf".into()),
+                    },
+                    borril_kernel::ContentPart::Document {
+                        media_type: "application/pdf".into(),
+                        data_or_url: "JVBERi0x".into(),
+                        filename: None,
+                    },
+                ],
+            }],
+            repair_id: None,
+        },
+    ];
+    let resp = build_openai_responses_request_body(
+        &OpenAiResponsesConfig::new("sk-test"),
+        &SessionConfig {
+            model: "gpt-5.5".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+        None,
+        0,
+    );
+    let user_file = &resp["input"][0]["content"][1];
+    assert_eq!(user_file, &json!({ "type": "input_file", "file_url": url }));
+    let output = &resp["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["type"] == "function_call_output")
+        .unwrap()["output"];
+    let files: Vec<&Value> = output
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["type"] == "input_file")
+        .collect();
+    assert_eq!(
+        files[0],
+        &json!({ "type": "input_file", "file_url": url, "filename": "report.pdf" })
+    );
+    assert_eq!(
+        files[1]["file_data"],
+        "data:application/pdf;base64,JVBERi0x"
+    );
+    assert!(!resp.to_string().contains("base64,https://"));
+}
