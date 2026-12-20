@@ -110,7 +110,9 @@ pub fn image_type(path: &Path) -> Option<&'static str> {
 }
 
 fn opens_quote(text: &[char], start: usize, at: usize) -> bool {
-    matches!(text[at], '\'' | '"') && (at == start || (at == start + 1 && text[start] == '@'))
+    let looks_like_path = matches!(text.get(at + 1), Some('/' | '~'));
+    matches!(text[at], '\'' | '"')
+        && ((at == start && looks_like_path) || (at == start + 1 && text[start] == '@'))
 }
 
 fn spans(text: &[char], open_quote_runs_on: bool) -> Vec<(usize, usize)> {
@@ -168,9 +170,6 @@ fn unquote(text: &[char]) -> String {
     out
 }
 
-/// Splits a line into words at whitespace, keeping a word that starts with a quote, or with
-/// `@` and a quote, whole up to its closing quote, and taking a character after `\` as it is,
-/// so `@"my notes.txt"`, `'/tmp/my pic.png'` and `my\ notes.txt` are one word each.
 fn words(line: &str) -> Vec<String> {
     let text: Vec<char> = line.chars().collect();
     spans(&text, false)
@@ -566,6 +565,8 @@ mod tests {
             let found = collect(&line, &dir, &secrets);
             assert_eq!(found.names, [pic.as_str()], "{line}");
         }
+        let found = collect("explain \"why @my\\ notes.txt fails\"", &dir, &secrets);
+        assert_eq!(found.names, ["my notes.txt"]);
         let found = collect("don't @my\\ nope.txt", &dir, &secrets);
         assert!(found.attachments.is_empty());
         assert_eq!(
