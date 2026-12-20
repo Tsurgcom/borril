@@ -174,7 +174,7 @@ Use the `ghcr.io/tsurgcom/borrild` image or build with `--features postgres`.
 In production, `Agent(...)` raises `BorrilRpcError` on the first call when its setup can't work:
 
 ```text
-Borril RPC error -32002: registration validation failed: production profile: agent 'support' uses provider 'anthropic' for its main model, which has no credentials: set ANTHROPIC_API_KEY
+Borril RPC error -32002: production profile: agent 'support' uses provider 'anthropic' for its main model, which has no credentials: set ANTHROPIC_API_KEY
 ```
 
 The key has to be in the daemon's environment, not your application's. After setting it, restart the daemon and check the `env_providers` list in its `listening on` log line. Other refusals in this family name an unknown model, a model with no price while a spend cap is set, or the `allow_all` permission mode; [Run Borril in production](/docs/guides/production#what-production-refuses) shows how to fix each.

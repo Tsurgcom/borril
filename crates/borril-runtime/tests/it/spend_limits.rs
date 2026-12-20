@@ -290,19 +290,19 @@ async fn production_refuses_what_development_lets_through() {
         .await;
     assert_eq!(
         refusal(in_memory),
-        "registration validation failed: production profile: the runtime needs a durable store; pass sqlite_file(PATH) or store(...) with a file or Postgres database"
+        "production profile: the runtime needs a durable store; pass sqlite_file(PATH) or store(...) with a file or Postgres database"
     );
 
     let unknown = production(AgentDef::new("a").model("mock/ghost-1")).await;
     assert_eq!(
         refusal(unknown),
-        "registration validation failed: production profile: agent 'a' uses model 'mock/ghost-1' for its main model, which the model catalog does not know; add it to the catalog"
+        "production profile: agent 'a' uses model 'mock/ghost-1' for its main model, which the model catalog does not know; add it to the catalog"
     );
 
     let unpriced = production(AgentDef::new("a").model("mock/free-1")).await;
     assert_eq!(
         refusal(unpriced),
-        "registration validation failed: production profile: agent 'a' has a spend cap, but its main model 'mock/free-1' has no price, so the cap could never fire; add pricing for it to the catalog, register it in code (RuntimeBuilder::pricing, BorrilRuntime::register_pricing or the Python SDK's pricing) before the agent, or set the spend limits to unlimited"
+        "production profile: agent 'a' has a spend cap, but its main model 'mock/free-1' has no price, so the cap could never fire; add pricing for it to the catalog, register it in code (RuntimeBuilder::pricing, BorrilRuntime::register_pricing or the Python SDK's pricing) before the agent, or set the spend limits to unlimited"
     );
 
     let keyless = production(AgentDef::new("a").model("anthropic/claude-haiku-5-5")).await;

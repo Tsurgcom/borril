@@ -35,7 +35,7 @@ Docs: https://borril.com/docs/guides/troubleshooting
 | `config file ...: unknown key '...'; expected one of ...` / `--max-steps-per-turn: ... takes a whole number or 'unlimited'` / `unsupported --db scheme 'mysql'` | Fix the named key or flag; Borril rejects anything it doesn't understand. |
 | `postgres://...: this borrild was built without PostgreSQL support (cargo feature `postgres`)` | Use `ghcr.io/tsurgcom/borrild` or build with `--features postgres`. |
 | `postgres://...: another borrild is using this database schema` | One daemon per schema; stop the other or use another schema/role. |
-| `BorrilRpcError ... -32002: registration validation failed: production profile: agent 'X' uses provider 'anthropic' for its main model, which has no credentials: set ANTHROPIC_API_KEY` | Set the key in the **daemon's** environment, restart, check `env_providers` in the `listening on` line. |
+| `BorrilRpcError ... -32002: production profile: agent 'X' uses provider 'anthropic' for its main model, which has no credentials: set ANTHROPIC_API_KEY` | Set the key in the **daemon's** environment, restart, check `env_providers` in the `listening on` line. |
 | `... which the model catalog does not know; add it to the catalog` | Use a catalog ID (`provider/model`) or add the model with a catalog file. |
 | `... has a spend cap, but its main model '...' has no price, so the cap could never fire; ...` | Add pricing (`ModelPricing`, `RuntimeBuilder::pricing`, catalog file) or set the spend limits to `unlimited`. |
 | `production profile: the allow_all permission mode runs every tool call without asking or judging; confirm it with --confirm-allow-all, ...` | Use another mode, or confirm deliberately. |

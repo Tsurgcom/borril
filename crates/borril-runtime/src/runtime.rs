@@ -151,7 +151,7 @@ pub enum RuntimeError {
     UnknownTemplate(String),
     #[error("provider '{0}' is not registered")]
     UnknownProvider(String),
-    #[error("registration validation failed: {0}")]
+    #[error("{0}")]
     Validation(String),
     #[error("template '{parent}' does not allow spawning subagent '{child}'")]
     SubagentNotAllowed { parent: String, child: String },
