@@ -1738,14 +1738,14 @@ async def Repl.send(message: Any) -> Optional[TurnReply]
 
 Sends a message in the current session and streams the turn.
 
-If the turn suspends for approval, prompts on the terminal for a decision and resumes the turn until it finishes, fails or the user rejects it.
+If the turn suspends for a tool approval, prompts on the terminal for a decision; for a question or a plan approval, shows its options and sends the chosen answer. Resumes the turn until it finishes, fails or the user rejects it. When the daemon refuses an answer, prints why and asks again, unless the interaction was already answered or is no longer pending.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `message` | `Any` | required | Message content passed to `Session.stream`, such as text or a list of content parts. |
 
-**Returns:** The completed turn's reply, or `None` when the turn failed, was interrupted, or was rejected at an approval prompt. Failed and interrupted turns still count toward the REPL's usage totals.
+**Returns:** The completed turn's reply, or `None` when the turn failed, was interrupted, was rejected at an approval prompt, or its interaction was already answered elsewhere. Failed and interrupted turns still count toward the REPL's usage totals.
 
 **Raises:**
 
-- `Exception`: Any error from streaming or resuming the turn that is not a turn failure, cancellation or suspension, such as a `BorrilRpcError`.
+- `Exception`: Any error from streaming the turn, or from resuming it other than a refused answer, that is not a turn failure, cancellation or suspension, such as a `BorrilRpcError`.

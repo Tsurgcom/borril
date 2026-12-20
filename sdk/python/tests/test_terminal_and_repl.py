@@ -21,6 +21,7 @@ from borril import (
     ProviderSpec,
     ReasoningDelta,
     Repl,
+    ResumeDecision,
     Suspended,
     TerminalPrinter,
     TextDelta,
@@ -514,6 +515,55 @@ class TestPrintAndReplE2E(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(turns, 1)
         self.assertIn("Okay, I kept it.", out.getvalue())
         self.assertIn("I still need it", json.dumps(mock_llm.seen_bodies[-1]))
+
+    async def test_repl_answers_a_question_and_survives_a_refused_answer(
+        self,
+    ) -> None:
+        question = {
+            "title": "Pick",
+            "questions": [
+                {
+                    "text": "Which colour?",
+                    "options": [{"label": "Red"}, {"label": "Blue"}],
+                }
+            ],
+        }
+        inputs = iter(["hi", "9", "2"])
+        prompts: list[str] = []
+
+        def fake_input(prompt: str) -> str:
+            prompts.append(prompt)
+            try:
+                return next(inputs)
+            except StopIteration:
+                raise EOFError from None
+
+        out = io.StringIO()
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            provider=ProviderSpec.scripted(
+                "anthropic", [[("ask_user", question)], "Blue it is."]
+            ),
+            ask_user=True,
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            repl = Repl(agent, session="q1", out=out, input_fn=fake_input)
+            answer = repl._decide
+            decisions = iter([ResumeDecision.approve()])
+
+            def decide(suspended: Suspended) -> ResumeDecision:
+                return next(decisions, None) or answer(suspended)
+
+            repl._decide = decide  # type: ignore[method-assign]
+            await repl.run()
+
+        text = out.getvalue()
+        self.assertIn("it can't be approved", text)
+        self.assertIn("Which colour?", text)
+        self.assertIn("2. Blue", text)
+        self.assertIn("choose one of the numbers shown", text)
+        self.assertIn("Blue it is.", text)
+        self.assertFalse(any(p.startswith("approve?") for p in prompts))
 
 
 if __name__ == "__main__":
