@@ -445,6 +445,20 @@ fn token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_'
 }
 
+fn random_body(body: &str, upper_only: bool) -> bool {
+    let mut letters = body.chars().filter(char::is_ascii_alphanumeric);
+    let Some(first) = letters.next() else {
+        return false;
+    };
+    if letters.all(|c| c.eq_ignore_ascii_case(&first)) {
+        return false;
+    }
+    let digit = body.chars().any(|c| c.is_ascii_digit());
+    let mixed = body.chars().any(|c| c.is_ascii_uppercase())
+        && body.chars().any(|c| c.is_ascii_lowercase());
+    digit || (mixed && !upper_only)
+}
+
 fn token_at(text: &str, at: usize) -> Option<usize> {
     let rest = &text[at..];
     for token in TOKENS {
@@ -466,7 +480,7 @@ fn token_at(text: &str, at: usize) -> Option<usize> {
         let after = rest[body_start + body_len..].chars().next();
         if body_len >= token.min
             && body_len <= token.max
-            && body.chars().any(|c| c.is_ascii_digit())
+            && random_body(body, token.upper_only)
             && !after.is_some_and(token_char)
         {
             return Some(at + body_start + body_len);
@@ -2213,6 +2227,31 @@ mod tests {
             LineMasker::for_file(".env", true).mask_str(env),
             "API_KEY=***\nPORT=3000\n"
         );
+    }
+
+    #[test]
+    fn tokens_without_a_digit_are_masked_but_placeholders_are_not() {
+        for (text, masked) in [
+            ("glpat-AbCdEfGhIjKlMnOpQrSt", "***"),
+            ("token glpat-AbCdEfGhIjKlMnOpQrStUv", "token ***"),
+            ("sk_live_AbCdEfGhIjKlMnOpQrStUvWx", "***"),
+            ("rk_test_AbCdEfGhIjKlMnOpQrStUvWx", "***"),
+            ("sk_live_51HqLyjWDarjtT1zdp7dcAbCdEf", "***"),
+            ("key sk_live_4eC39HqLyjWDarjtT1zdp7dc", "key ***"),
+        ] {
+            assert_eq!(mask_text(text), masked, "{text}");
+        }
+        for text in [
+            "glpat-xxxxxxxxxxxxxxxxxxxx",
+            "glpat-XXXXXXXXXXXXXXXXXXXX",
+            "glpat-xXxXxXxXxXxXxXxXxXxX",
+            "sk_live_0000000000000000",
+            "ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            "sk-learn-is-a-python-library-name",
+            "AKIAABCDEFGHIJKLMNOP",
+        ] {
+            assert_eq!(mask_text(text), text, "{text}");
+        }
     }
 
     #[test]
