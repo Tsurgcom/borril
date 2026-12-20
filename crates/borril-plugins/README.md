@@ -24,7 +24,7 @@ name, for example `Agent(plugins=["sandbox"])` in Python.
 ## Plugins
 
 - `coding` ([`CodingPlugin`]): project tools for a coding agent on the host's own files:
-  `read`, `write`, `edit`, `multi_edit`, `glob`, `grep` and `list`, which respect
+  `read`, `view_image`, `write`, `edit`, `edit_lines`, `multi_edit`, `glob`, `grep` and `list`, which respect
   `.gitignore`, and `bash` with timeouts, process-group kill and background commands
   (`bash_output`, `bash_stop`). Bound to a project root the host chooses. Each tool declares
   its path or command so permission rules such as `edit(src/**)` or `bash(cargo test*)` match
