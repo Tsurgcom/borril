@@ -157,6 +157,7 @@ class _SubscriberSlot:
     until_terminal: bool = False
     after_seq: int = 0
     subscription_id: Optional[str] = None
+    limit: int = 0
     dropped_ephemeral: int = 0
     stream_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
@@ -501,7 +502,9 @@ class BorrilClient:
             rpc_timeout: Seconds to wait for each daemon reply.
             stream_idle_timeout: Seconds a turn stream may stay silent before
                 the client checks whether its turn is still running or queued.
-            stream_queue_size: Size of each subscriber's event queue. Values
+            stream_queue_size: Number of queued events past which a slow
+                subscriber skips text and argument deltas and tool progress,
+                reported by a `Gap`. Other events are always queued. Values
                 below 16 are raised to 16.
             auto_reconnect: Reconnect after a lost socket. A host, or a client
                 with subscribers or callbacks, reconnects at once; any other
@@ -2902,7 +2905,8 @@ class BorrilClient:
             ConnectionError: The connection closed and could not be restored.
         """
         slot = _SubscriberSlot(
-            queue=asyncio.Queue(maxsize=self.stream_queue_size),
+            queue=asyncio.Queue(),
+            limit=self.stream_queue_size,
             turn_id=turn_id,
             subscribe_deltas=subscribe_deltas,
             until_terminal=until_terminal,
@@ -3028,7 +3032,8 @@ class BorrilClient:
         """
 
         slot = _SubscriberSlot(
-            queue=asyncio.Queue(maxsize=self.stream_queue_size),
+            queue=asyncio.Queue(),
+            limit=self.stream_queue_size,
             subscribe_deltas=subscribe_deltas,
             until_terminal=True,
         )
@@ -3254,7 +3259,8 @@ class BorrilClient:
         """
 
         slot = _SubscriberSlot(
-            queue=asyncio.Queue(maxsize=self.stream_queue_size),
+            queue=asyncio.Queue(),
+            limit=self.stream_queue_size,
             subscribe_deltas=subscribe_deltas,
             until_terminal=True,
         )
@@ -4448,46 +4454,30 @@ class BorrilClient:
         seq = ev.event_seq
         if seq is not None and seq > slot.after_seq:
             slot.after_seq = seq
-        is_ephemeral = ev.type in _EPHEMERAL_EVENT_TYPES
-
-        if slot.dropped_ephemeral > 0 and not q.full():
-            gap = BorrilEvent(
-                type="stream.gap",
-                instance_id=ev.instance_id,
-                turn_id=ev.turn_id,
-                data={
-                    "instance_id": ev.instance_id,
-                    "turn_id": ev.turn_id,
-                    "kind": "client_queue_full",
-                    "skipped": slot.dropped_ephemeral,
-                    "durable": False,
-                },
+        if (
+            ev.type in _EPHEMERAL_EVENT_TYPES
+            and slot.limit > 0
+            and q.qsize() >= slot.limit
+        ):
+            slot.dropped_ephemeral += 1
+            return
+        if slot.dropped_ephemeral > 0:
+            q.put_nowait(
+                BorrilEvent(
+                    type="stream.gap",
+                    instance_id=ev.instance_id,
+                    turn_id=ev.turn_id,
+                    data={
+                        "instance_id": ev.instance_id,
+                        "turn_id": ev.turn_id,
+                        "kind": "client_queue_full",
+                        "skipped": slot.dropped_ephemeral,
+                        "durable": False,
+                    },
+                )
             )
-            try:
-                q.put_nowait(gap)
-                slot.dropped_ephemeral = 0
-            except asyncio.QueueFull:
-                pass
-
-        try:
-            q.put_nowait(ev)
-        except asyncio.QueueFull:
-            if is_ephemeral:
-                slot.dropped_ephemeral += 1
-            else:
-                try:
-                    evicted = q.get_nowait()
-                    if (
-                        isinstance(evicted, BorrilEvent)
-                        and evicted.type in _EPHEMERAL_EVENT_TYPES
-                    ):
-                        slot.dropped_ephemeral += 1
-                except asyncio.QueueEmpty:
-                    pass
-                try:
-                    q.put_nowait(ev)
-                except asyncio.QueueFull:
-                    pass
+            slot.dropped_ephemeral = 0
+        q.put_nowait(ev)
 
     def _fail_pending(self, exc: BaseException) -> None:
         for fut in list(self._pending.values()):
@@ -4500,16 +4490,7 @@ class BorrilClient:
         sentinel = _StreamClosed(error=exc)
         for slots in list(self._subscribers.values()):
             for slot in slots:
-                q = slot.queue
-                if q.full():
-                    try:
-                        q.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                try:
-                    q.put_nowait(sentinel)
-                except asyncio.QueueFull:
-                    pass
+                slot.queue.put_nowait(sentinel)
         self._subscribers.clear()
         self._streams.clear()
         for watches in self._watches.values():

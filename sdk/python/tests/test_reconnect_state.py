@@ -100,6 +100,70 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(slot_a.subscription_id, "sub-1")
         self.assertEqual(slot_b.subscription_id, "sub-2")
 
+    async def test_full_queue_keeps_durable_events_and_reports_skipped_deltas(
+        self,
+    ) -> None:
+        client = BorrilClient()
+        slot = _SubscriberSlot(queue=asyncio.Queue(), limit=16)
+        client._subscribe_slot("a:u", slot)
+        for seq in range(1, 31):
+            client._enqueue_subscriber_event(
+                slot,
+                BorrilEvent(
+                    type="tool.finished",
+                    instance_id="a:u",
+                    turn_id="t1",
+                    data={"event_seq": seq},
+                ),
+            )
+        for _ in range(3):
+            client._enqueue_subscriber_event(
+                slot,
+                BorrilEvent(
+                    type="stream.delta", instance_id="a:u", turn_id="t1", data={}
+                ),
+            )
+        while slot.queue.qsize() > 1:
+            slot.queue.get_nowait()
+        client._enqueue_subscriber_event(
+            slot,
+            BorrilEvent(
+                type="turn.completed",
+                instance_id="a:u",
+                turn_id="t1",
+                data={"event_seq": 31},
+            ),
+        )
+        client._fail_pending_and_close_subscribers(ConnectionError("closed"))
+        types = []
+        while not slot.queue.empty():
+            item = slot.queue.get_nowait()
+            types.append(item.type if isinstance(item, BorrilEvent) else "closed")
+        self.assertEqual(
+            types, ["tool.finished", "stream.gap", "turn.completed", "closed"]
+        )
+
+    async def test_full_queue_never_drops_durable_events(self) -> None:
+        client = BorrilClient()
+        slot = _SubscriberSlot(queue=asyncio.Queue(), limit=16)
+        client._subscribe_slot("a:u", slot)
+        for seq in range(1, 31):
+            client._enqueue_subscriber_event(
+                slot,
+                BorrilEvent(
+                    type="tool.finished",
+                    instance_id="a:u",
+                    turn_id="t1",
+                    data={"event_seq": seq},
+                ),
+            )
+        seqs = []
+        while not slot.queue.empty():
+            item = slot.queue.get_nowait()
+            assert isinstance(item, BorrilEvent)
+            seqs.append(item.event_seq)
+        self.assertEqual(seqs, list(range(1, 31)))
+
     async def test_new_event_log_resets_cursors(self) -> None:
         client = BorrilClient()
         slot = _SubscriberSlot(queue=asyncio.Queue(), after_seq=9)

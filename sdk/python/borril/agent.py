@@ -178,7 +178,8 @@ class TurnStream:
         self._started = True
         self._loop = asyncio.get_running_loop()
         slot = _SubscriberSlot(
-            queue=asyncio.Queue(maxsize=self._client.stream_queue_size),
+            queue=asyncio.Queue(),
+            limit=self._client.stream_queue_size,
             subscribe_deltas=self._subscribe_deltas,
             until_terminal=True,
         )
