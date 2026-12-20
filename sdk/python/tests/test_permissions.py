@@ -338,7 +338,9 @@ class TestMessageQueuedBehindAnApproval(unittest.IsolatedAsyncioTestCase):
             second = asyncio.create_task(session.run("Second message.", timeout=0.5))
             await asyncio.sleep(2.0)
             self.assertFalse(second.done())
-            first = await session.approve(pending.interaction_id)
+            first = await session.resume(
+                pending.interaction_id, ResumeDecision.approve()
+            )
             self.assertEqual(first.text, "Refund done.")
             reply = await asyncio.wait_for(second, timeout=10)
             self.assertEqual(reply.text, "Second answered.")
