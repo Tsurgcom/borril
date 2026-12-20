@@ -233,6 +233,7 @@ async fn enforces_parse_recursion_time_code_and_output_limits() {
         max_code_bytes: 512,
         max_output_bytes: 512,
         max_concurrency: 1,
+        ..PythonLimits::default()
     };
     let long_code = "x = 1\n".repeat(100);
     let (requests, elapsed) = run_turns_timed(
