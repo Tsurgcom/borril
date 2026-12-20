@@ -144,6 +144,50 @@ fn runtime_dirs(env: &[(OsString, OsString)], root: &Path) -> Vec<PathBuf> {
     out
 }
 
+struct EmptyFile {
+    dir: PathBuf,
+}
+
+impl EmptyFile {
+    fn new() -> Self {
+        Self {
+            dir: std::env::temp_dir().join(format!("borril-empty-{}", uuid::Uuid::new_v4())),
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let file = self.dir.join("empty");
+        let empty = |path: &Path| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+        };
+        if empty(&file) {
+            return file;
+        }
+        let made = std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&self.dir)
+            .is_ok()
+            && std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)
+                .is_ok();
+        if made || empty(&file) {
+            file
+        } else {
+            PathBuf::from("/dev/null")
+        }
+    }
+}
+
+impl Drop for EmptyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.dir.join("empty"));
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
 fn git_dirs(root: &Path) -> Vec<PathBuf> {
     let Some(dot_git) = root
         .ancestors()
@@ -409,6 +453,7 @@ pub(crate) struct Shell {
     jobs: Mutex<HashMap<String, Vec<Arc<Job>>>>,
     counter: AtomicU64,
     probed: OnceCell<Result<PathBuf, String>>,
+    empty: EmptyFile,
 }
 
 impl Drop for Shell {
@@ -461,6 +506,7 @@ impl Shell {
             jobs: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
             probed: OnceCell::new_with(probed),
+            empty: EmptyFile::new(),
         }
     }
 
@@ -545,7 +591,7 @@ impl Shell {
             if dir {
                 args.extend(["--tmpfs".into(), path.into()]);
             } else {
-                args.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
+                args.extend(["--ro-bind".into(), self.empty.path().into(), path.into()]);
             }
         }
         if cx.approved_by_person {
@@ -575,7 +621,7 @@ impl Shell {
             if dir {
                 args.extend(["--tmpfs".into(), path.into()]);
             } else {
-                args.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
+                args.extend(["--ro-bind".into(), self.empty.path().into(), path.into()]);
             }
         }
         args
@@ -1174,6 +1220,31 @@ mod tests {
             assert!(args.contains(&OsString::from("--new-session")), "{args:?}");
         }
         let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_secret_file_is_covered_by_an_empty_regular_file() {
+        let (shell, key) = shell_with_secret();
+        let args = shell.sandbox_args(
+            &OsSandbox::new(),
+            "make test",
+            &SandboxCall {
+                plan_mode: false,
+                approved: false,
+                approved_by_person: false,
+            },
+            &[],
+        );
+        let cover = args
+            .windows(3)
+            .find(|w| w[0] == "--ro-bind" && w[2].as_os_str() == key.as_os_str())
+            .map(|w| std::path::PathBuf::from(&w[1]))
+            .expect("the secret file is covered");
+        let meta = std::fs::metadata(&cover).unwrap();
+        assert!(meta.is_file() && meta.len() == 0, "{cover:?}");
+        drop(shell);
+        assert!(!cover.exists(), "{cover:?} outlived the shell");
+        let _ = std::fs::remove_dir_all(key.parent().unwrap());
     }
 
     #[test]

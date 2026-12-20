@@ -1550,7 +1550,13 @@ async fn the_os_sandbox_empties_a_sealed_file_for_an_approved_command() {
     let store = dir.proj().join("data").join("credentials.toml");
     std::fs::create_dir_all(store.parent().unwrap()).unwrap();
     std::fs::write(&store, format!("[anthropic]\nkey = \"{SEALED_KEY}\"\n")).unwrap();
-    dir.put("show.sh", &format!("cat {}\necho done\n", store.display()));
+    dir.put(
+        "show.sh",
+        &format!(
+            "cat {store}\ntest -f {store} && [ ! -s {store} ] && echo done\n",
+            store = store.display()
+        ),
+    );
     let (value, failed) = approved_bash(
         CodingPlugin::new(dir.proj())
             .seal_path(&store)
@@ -1638,6 +1644,32 @@ async fn the_os_sandbox_hides_the_session_bus_from_an_unapproved_command() {
     let text = ok(&run.requests, "c").to_string();
     assert!(text.contains("bus=none"), "{text}");
     assert!(text.contains("hidden"), "{text}");
+}
+
+#[tokio::test]
+async fn the_os_sandbox_shows_a_secret_file_as_an_empty_regular_file() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    dir.put(".env", "A_SECRET=topsecretvalue\n");
+    let command =
+        "f=.e; f=${f}nv; if test -f $f && [ ! -s $f ] && cat $f; then echo empty-file; fi";
+    let run = run(
+        CodingPlugin::new(dir.proj())
+            .secret_path("**/.env*")
+            .os_sandbox(OsSandbox::new()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("c", "bash", json!({ "command": command }))]],
+    )
+    .await;
+    let out = ok(&run.requests, "c");
+    assert_eq!(out["sandboxed"], true, "{out}");
+    let text = out.to_string();
+    assert!(text.contains("empty-file"), "{text}");
+    assert!(!text.contains("topsecretvalue"), "{text}");
 }
 
 #[tokio::test]
