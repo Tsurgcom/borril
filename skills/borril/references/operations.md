@@ -118,7 +118,7 @@ Choose it explicitly: `--profile production`, `BORRIL_PROFILE=production`, `prof
 
 A limit is unset (profile decides), `"unlimited"`/`UNLIMITED`/`Limit::Unlimited`, or a value. Flags: `--max-turn-spend-usd 5`, `--daily-spend-per-user-usd unlimited`, etc. The agent's own setting wins over all.
 
-Production refuses, at startup or agent registration: no database or `:memory:`; a temporary sandbox directory (set `--sandbox-root DIR` or `--no-sandbox`); an older schema (run `borrild upgrade`); a model whose provider has no key; a model unknown to the catalog; an unpriced model while a spend cap is set (add pricing or set caps `unlimited`); `allow_all` mode without `--confirm-allow-all`. Python sees `BorrilRpcError ... registration validation failed: ...`; Rust `RuntimeError::Validation`. It also logs JSON.
+Production refuses, at startup or agent registration: no database or `:memory:`; a temporary sandbox directory (set `--sandbox-root DIR` or `--no-sandbox`); an older schema (run `borrild upgrade`); a model whose provider has no key; a model unknown to the catalog; an unpriced model while a spend cap is set (add pricing or set caps `unlimited`); `allow_all` mode without `--confirm-allow-all` (a session already stored in `allow_all` runs as `ask` until it is confirmed again). Python sees `BorrilRpcError ... registration validation failed: ...`; Rust `RuntimeError::Validation`. It also logs JSON.
 
 Check everything: `BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile production --db /var/lib/borril/borril.db`.
 

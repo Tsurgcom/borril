@@ -591,6 +591,13 @@ impl RuntimeInner {
         &self,
         instance_id: &InstanceId,
     ) -> Result<PermissionMode, RuntimeError> {
+        Ok(self.permitted_mode(self.stored_session_mode(instance_id).await?))
+    }
+
+    async fn stored_session_mode(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<PermissionMode, RuntimeError> {
         let key = instance_id.canonical();
         let template_mode = self.template_permissions(&instance_id.template_id).mode;
         if let Some(entry) = self.residents.read().await.get(&key) {

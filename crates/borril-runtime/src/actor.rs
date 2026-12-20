@@ -740,8 +740,10 @@ async fn refresh_permissions(
         .as_ref()
         .map(|rt| rt.permission_scope(&state.id, policies))
         .unwrap_or_default();
+    let mode = own.unwrap_or(template.mode);
+    let mode = rt.as_ref().map_or(mode, |rt| rt.permitted_mode(mode));
     let permissions = crate::permissions::permission_settings(
-        own.unwrap_or(template.mode),
+        mode,
         policies,
         judge_available,
         handles.hooks.snapshot().await.is_some(),

@@ -368,6 +368,79 @@ async fn production_refuses_what_development_lets_through() {
     dev.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_stored_allow_all_session_asks_after_a_production_restart_without_confirmation() {
+    let path = temp_db();
+    let session = borril_kernel::InstanceId::new("a", "alice");
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let build = |confirmed: bool, script: Vec<Vec<ProviderEvent>>| {
+        let writes = writes.clone();
+        let path = path.clone();
+        async move {
+            let write_note = tool_fn("write_note", move |_: NoArgs, _cx: ToolCx| {
+                let writes = writes.clone();
+                async move {
+                    writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok::<_, ToolError>("written".to_string())
+                }
+            })
+            .description("Write a note.")
+            .mutating();
+            BorrilRuntime::builder()
+                .profile(Profile::Production)
+                .sqlite_file(&path)
+                .catalog(production_catalog())
+                .confirm_allow_all(confirmed)
+                .provider(Arc::new(ScriptedProvider::new("mock", script)))
+                .agent(
+                    AgentDef::new("a")
+                        .model("mock/demo-1")
+                        .with_tool(write_note),
+                )
+                .build()
+                .await
+                .unwrap()
+        }
+    };
+
+    let confirmed = build(true, vec![]).await;
+    confirmed
+        .set_permission_mode(&session, Some(borril_kernel::PermissionMode::AllowAll))
+        .await
+        .unwrap();
+    assert_eq!(
+        confirmed.permission_mode(&session).await.unwrap(),
+        borril_kernel::PermissionMode::AllowAll
+    );
+    confirmed.shutdown().await;
+
+    let unconfirmed = build(false, vec![call("w1", "write_note", json!({}))]).await;
+    assert_eq!(
+        unconfirmed.permission_mode(&session).await.unwrap(),
+        borril_kernel::PermissionMode::Ask
+    );
+    let asked = unconfirmed
+        .session("a", "alice")
+        .run("write it down")
+        .await
+        .unwrap();
+    assert!(
+        matches!(asked.outcome, TurnOutcome::Suspended { .. }),
+        "{:?}",
+        asked.outcome
+    );
+    assert_eq!(writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    unconfirmed.set_allow_all_confirmed(true);
+    assert_eq!(
+        unconfirmed.permission_mode(&session).await.unwrap(),
+        borril_kernel::PermissionMode::AllowAll,
+        "confirming again restores the stored mode"
+    );
+    unconfirmed.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
 fn priced_answer(text: &str, input_tokens: u32) -> Vec<ProviderEvent> {
     vec![
         ProviderEvent::TextDelta(text.into()),
