@@ -417,6 +417,33 @@ class TestTurnStreamCancelsOnlyItsTurn(unittest.IsolatedAsyncioTestCase):
         )
 
 
+class TestClientBoundToAnotherLoop(unittest.TestCase):
+    def test_request_from_another_loop_fails_at_once(self) -> None:
+        client = BorrilClient(rpc_timeout=30.0)
+        client._writer = object()  # type: ignore[assignment]
+        other = asyncio.new_event_loop()
+        reader_task = other.create_task(asyncio.sleep(3600))
+        client._reader_task = reader_task
+
+        async def request() -> None:
+            await asyncio.wait_for(
+                client._rpc("instance.inspect", {"instance_id": "a:u"}), 1.0
+            )
+
+        try:
+            with self.assertRaises(RuntimeError) as raised:
+                asyncio.run(request())
+            self.assertIn("another event loop", str(raised.exception))
+            self.assertEqual(client._pending, {})
+        finally:
+            reader_task.cancel()
+            try:
+                other.run_until_complete(reader_task)
+            except asyncio.CancelledError:
+                pass
+            other.close()
+
+
 class TestTimeoutsAreBuiltinTimeoutError(unittest.IsolatedAsyncioTestCase):
     async def test_idle_stream_raises_builtin_timeout_error(self) -> None:
         client = BorrilClient()

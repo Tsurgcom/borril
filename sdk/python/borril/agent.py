@@ -2614,7 +2614,9 @@ class Agent:
 
         This is the short form for scripts: it starts the agent if needed and
         runs its own event loop, so call it outside `asyncio` (inside async
-        code use `await agent.run(...)` or `agent.stream(...)`).
+        code use `await agent.run(...)` or `agent.stream(...)`). An agent
+        started this way stays on that loop: using it afterwards from async
+        code raises `RuntimeError`.
 
         Args:
             message: Text, or a JSON payload dict for a custom input port.

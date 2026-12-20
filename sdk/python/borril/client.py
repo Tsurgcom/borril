@@ -4538,6 +4538,17 @@ class BorrilClient:
         timeout: Optional[float] = None,
         wait: bool = False,
     ) -> Any:
+        reader_task = self._reader_task
+        if (
+            reader_task is not None
+            and not reader_task.done()
+            and reader_task.get_loop() is not asyncio.get_running_loop()
+        ):
+            raise RuntimeError(
+                "this BorrilClient is connected on another event loop, such as "
+                "the one Agent.ask() and `with agent:` run; use an agent either "
+                "from synchronous code or from one event loop"
+            )
         if self._lost and not self._reconnecting:
             await self._restore_connection()
         try:
