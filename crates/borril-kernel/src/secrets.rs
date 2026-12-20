@@ -48,6 +48,15 @@ const KEY_QUALIFIERS: &[&str] = &[
     "AUTH",
     "AUTHORIZATION",
     "REFRESH",
+    "APP",
+];
+
+const CONNECTION_SECRETS: &[&str] = &[
+    "password",
+    "pwd",
+    "accountkey",
+    "sharedaccesskey",
+    "sharedaccesssignature",
 ];
 
 const POINTER_WORDS: &[&str] = &["PATH", "FILE", "DIR", "SOCK", "SOCKET"];
@@ -392,6 +401,46 @@ fn url_passwords(line: &str) -> Vec<Range<usize>> {
     ranges
 }
 
+fn template(value: &str) -> bool {
+    trivial(value)
+        || value.starts_with(['<', '{', '%'])
+        || value.ends_with(['>', '}'])
+        || value.contains("{{")
+}
+
+fn connection_pairs(text: &str) -> Vec<Range<usize>> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = Vec::new();
+    for name in CONNECTION_SECRETS {
+        let mut from = 0;
+        while let Some(found) = lower[from..].find(name) {
+            let at = from + found;
+            from = at + name.len();
+            if lower[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            let eq = skip_spaces(&lower, at + name.len());
+            if !lower[eq..].starts_with('=') || lower[eq + 1..].starts_with('=') {
+                continue;
+            }
+            let start = skip_spaces(&lower, eq + 1);
+            let end = lower[start..]
+                .find(|c: char| c == ';' || c.is_whitespace() || "\"'`".contains(c))
+                .map_or(lower.len(), |len| start + len);
+            let joined = lower[..at].trim_end().ends_with(';') || lower[end..].starts_with(';');
+            let value = &text[start..end];
+            if joined && value != MASK && !template(value) {
+                out.push(start..end);
+            }
+        }
+    }
+    out
+}
+
 fn token_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '-' || c == '_'
 }
@@ -477,7 +526,9 @@ fn tokens(text: &str) -> Vec<Range<usize>> {
 /// A value is a credential when it has the shape of a known token, such as an OpenAI,
 /// Anthropic, GitHub, GitLab, Slack, AWS, Google, Hugging Face, npm, Stripe live or test key,
 /// or a JWT, whatever its name; when it is a URL, only its password is; and otherwise when
-/// [`secret_name`] says its name holds one. Empty values, booleans, short numbers,
+/// [`secret_name`] says its name holds one. In a `;`-separated connection string, the value of
+/// a `Password`, `Pwd`, `AccountKey`, `SharedAccessKey` or `SharedAccessSignature` entry, in
+/// any case, is a credential. Empty values, booleans, short numbers,
 /// references such as `$OTHER` and paths to a file are never credentials.
 pub fn secret_span(name: Option<&str>, value: &str) -> Option<Range<usize>> {
     if trivial(value) {
@@ -503,7 +554,7 @@ pub fn secret_span(name: Option<&str>, value: &str) -> Option<Range<usize>> {
         let lead = value.len() - value.trim_start().len();
         return Some(lead..lead + value.trim().len());
     }
-    None
+    connection_pairs(value).into_iter().min_by_key(|r| r.start)
 }
 
 /// Returns whether `value`, held by a variable or key called `name` if there is one, is a
@@ -976,6 +1027,7 @@ fn config_entries(line: &str, config: &mut ConfigTracker, ranges: &mut Vec<Range
 fn mask_body(line: &str, mode: MaskMode, config: &mut ConfigTracker) -> String {
     let mut ranges = tokens(line);
     ranges.extend(url_passwords(line));
+    ranges.extend(connection_pairs(line));
     assignments(line, &mut ranges);
     match mode {
         MaskMode::Text => {}
@@ -1368,6 +1420,7 @@ pub fn secret_file_values(text: &str) -> Vec<(Option<String>, String)> {
         if !recorded && !line.trim_start().starts_with('#') {
             let mut ranges = tokens(line);
             ranges.extend(url_passwords(line));
+            ranges.extend(connection_pairs(line));
             ranges.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
             let mut merged: Vec<Range<usize>> = Vec::new();
             for range in ranges {
@@ -2057,6 +2110,53 @@ mod tests {
             mask_value(Some("SENTRY_DSN2"), "https://abc123@o1.ingest.sentry.io/1"),
             "***"
         );
+    }
+
+    #[test]
+    fn connection_string_secrets_and_app_keys_are_masked() {
+        let env = "ConnectionStrings__Default=Server=db;Database=app;User Id=sa;Password=Sql5erverPw!;\n\
+                   DATABASE_CONNECTION=Host=db;Username=app;Password=npgsqlPw1234\n\
+                   AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=bG9uZ2Jhc2U2NGtleXZhbHVlaGVyZQ==;EndpointSuffix=core.windows.net\n\
+                   SERVICEBUS=Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=Root;SharedAccessKey=c2hhcmVkYWNjZXNza2V5dmFsdWU=\n\
+                   APP_KEY=base64:Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MDEyMzQ1Njc4OTA=\n";
+        let masked = "ConnectionStrings__Default=Server=db;Database=app;User Id=sa;Password=***;\n\
+                      DATABASE_CONNECTION=Host=db;Username=app;Password=***\n\
+                      AZURE_STORAGE_CONNECTION_STRING=DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=***;EndpointSuffix=core.windows.net\n\
+                      SERVICEBUS=Endpoint=sb://ns.servicebus.windows.net/;SharedAccessKeyName=Root;SharedAccessKey=***\n\
+                      APP_KEY=***\n";
+        assert_eq!(mask_text(env), masked);
+        assert_eq!(mask_text(masked), masked);
+        assert!(is_secret(
+            Some("AZURE_STORAGE_CONNECTION_STRING"),
+            "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=abc123==;EndpointSuffix=x"
+        ));
+        assert!(is_secret(
+            Some("DATABASE_CONNECTION"),
+            "Host=db;Username=app;Password=npgsqlPw1234"
+        ));
+        for name in ["APP_KEY", "APP_KEYS", "APPKEY"] {
+            assert!(secret_name(name), "{name}");
+        }
+        for name in [
+            "APP_NAME",
+            "APP_URL",
+            "APP_ENV",
+            "APP_DEBUG",
+            "APP_KEY_PATH",
+        ] {
+            assert!(!secret_name(name), "{name}");
+        }
+        for line in [
+            "Password=hunter2",
+            "Enter Password=",
+            "Server=db;Password={password};",
+            "Server=db;Password=%s;",
+            "Server=db;Password=${DB_PASSWORD};",
+            "Endpoint=sb://ns/;SharedAccessKeyName=Root;",
+            "APP_NAME=Laravel\nAPP_URL=http://localhost\n",
+        ] {
+            assert_eq!(mask_text(line), line, "{line}");
+        }
     }
 
     #[test]
