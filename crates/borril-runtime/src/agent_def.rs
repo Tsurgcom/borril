@@ -777,9 +777,14 @@ impl AgentDef {
         let primary_model = self.primary_model.ok_or_else(|| {
             RuntimeError::Validation(format!("agent '{}' requires .model(...)", self.id))
         })?;
+        let primary = parse_model_reference(
+            &format!("{primary_provider}/{primary_model}"),
+            None,
+            self.primary_reasoning,
+        )?;
 
         let parse_opt_model = |raw: Option<String>| -> Result<Option<ModelRef>, RuntimeError> {
-            raw.map(|r| parse_model_reference(&r, Some(&primary_provider), None))
+            raw.map(|r| parse_model_reference(&r, Some(&primary.provider), None))
                 .transpose()
         };
 
@@ -869,11 +874,7 @@ impl AgentDef {
             version: self.version,
             persona: self.instructions,
             model_policy: ModelPolicy {
-                primary: ModelRef {
-                    provider: primary_provider,
-                    model: primary_model,
-                    reasoning_effort: self.primary_reasoning,
-                },
+                primary,
                 utility,
                 fallback,
                 switchable,
@@ -892,5 +893,50 @@ impl AgentDef {
             prompt: self.prompt.resolve(&time),
             time,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn primary(agent: AgentDef, default_provider: Option<&str>) -> Result<ModelRef, String> {
+        match agent.into_template_spec(&HashMap::new(), default_provider) {
+            Ok(spec) => Ok(spec.model_policy.primary),
+            Err(RuntimeError::Validation(message)) => Err(message),
+            Err(other) => Err(format!("unexpected error: {other}")),
+        }
+    }
+
+    #[test]
+    fn primary_model_is_checked_and_trimmed_like_the_other_models() {
+        for model in ["anthropic/", "anthropic/ ", "/claude-sonnet-5-5", " /m"] {
+            let err = primary(AgentDef::new("a").model(model), None).unwrap_err();
+            assert_eq!(
+                err,
+                format!("invalid model '{model}': both provider and model must be non-empty")
+            );
+        }
+        assert!(primary(AgentDef::new("a").provider_model("anthropic", ""), None).is_err());
+        assert!(primary(AgentDef::new("a").model(" "), Some("anthropic")).is_err());
+
+        let trimmed = primary(
+            AgentDef::new("a").model(" anthropic/claude-sonnet-5-5 "),
+            None,
+        )
+        .unwrap();
+        assert_eq!(trimmed.provider, "anthropic");
+        assert_eq!(trimmed.model, "claude-sonnet-5-5");
+
+        let defaulted = primary(AgentDef::new("a").model("m1"), Some("local")).unwrap();
+        assert_eq!(
+            (defaulted.provider.as_str(), defaulted.model.as_str()),
+            ("local", "m1")
+        );
+        let nested = primary(AgentDef::new("a").model("openrouter/x/y"), None).unwrap();
+        assert_eq!(
+            (nested.provider.as_str(), nested.model.as_str()),
+            ("openrouter", "x/y")
+        );
     }
 }
