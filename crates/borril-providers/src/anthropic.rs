@@ -4,11 +4,11 @@ use crate::catalog::{
 use crate::http_common::{
     AnthropicUsageFields, HttpTransportConfig, MAX_IMAGE_BYTES, PreparedImage, RedactedHeaders,
     RedactedSecret, SseDialectHandler, StreamControl, build_auth_header_value,
-    build_http_client_or_default, build_sse_headers, classify_stream_error, drive_sse_stream,
-    endpoint_url, env_non_empty, format_value_text, is_system_notice, prepare_image_block,
-    prepare_strict_json_schema, render_compaction_summary, render_fragment_text,
-    render_layer1_system, render_layer2_epoch, required_env_non_empty, send_post_json_checked,
-    strip_data_url_base64, truncated_tool_args,
+    build_http_client_or_default, build_sse_headers, classify_stream_error, decode_base64,
+    drive_sse_stream, endpoint_url, env_non_empty, format_value_text, is_system_notice,
+    prepare_image_block, prepare_strict_json_schema, render_compaction_summary,
+    render_fragment_text, render_layer1_system, render_layer2_epoch, required_env_non_empty,
+    send_post_json_checked, strip_data_url_base64, truncated_tool_args,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -625,6 +625,61 @@ impl NoticeQueue {
     }
 }
 
+fn is_textual_media_type(media_type: &str) -> bool {
+    media_type.starts_with("text/")
+        || media_type.ends_with("+json")
+        || media_type.ends_with("+xml")
+        || matches!(
+            media_type,
+            "application/json"
+                | "application/x-ndjson"
+                | "application/xml"
+                | "application/yaml"
+                | "application/x-yaml"
+                | "application/toml"
+                | "application/csv"
+                | "application/javascript"
+                | "application/x-sh"
+                | "application/sql"
+        )
+}
+
+fn anthropic_document_block(media_type: &str, data_or_url: &str, filename: Option<&str>) -> Value {
+    if data_or_url.starts_with("http://") || data_or_url.starts_with("https://") {
+        return json!({
+            "type": "document",
+            "source": { "type": "url", "url": data_or_url },
+        });
+    }
+    let essence = media_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let payload = strip_data_url_base64(data_or_url);
+    if essence == "application/pdf" {
+        return json!({
+            "type": "document",
+            "source": { "type": "base64", "media_type": "application/pdf", "data": payload },
+        });
+    }
+    if is_textual_media_type(&essence)
+        && let Some(text) = decode_base64(payload).and_then(|bytes| String::from_utf8(bytes).ok())
+        && !text.trim().is_empty()
+    {
+        return json!({
+            "type": "document",
+            "source": { "type": "text", "media_type": "text/plain", "data": text },
+        });
+    }
+    let label = filename.unwrap_or(media_type);
+    json!({
+        "type": "text",
+        "text": format!("[attached document: {label} ({} bytes)]", data_or_url.len()),
+    })
+}
+
 fn build_anthropic_messages(req: &ProjectedRequest, supports_mid_convo_system: bool) -> Vec<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut notices = NoticeQueue {
@@ -707,19 +762,10 @@ fn build_anthropic_messages(req: &ProjectedRequest, supports_mid_convo_system: b
                 ProjectedBlock::Document {
                     media_type,
                     data_or_url,
-                    ..
+                    filename,
                 } => {
-                    let source = if data_or_url.starts_with("http://")
-                        || data_or_url.starts_with("https://")
-                    {
-                        json!({ "type": "url", "url": data_or_url })
-                    } else {
-                        json!({
-                            "type": "base64",
-                            "media_type": media_type,
-                            "data": strip_data_url_base64(data_or_url),
-                        })
-                    };
+                    let block =
+                        anthropic_document_block(media_type, data_or_url, filename.as_deref());
                     let role = if msg.role == ProjectedRole::Assistant {
                         notices.flush(&mut out);
                         "assistant"
@@ -727,11 +773,7 @@ fn build_anthropic_messages(req: &ProjectedRequest, supports_mid_convo_system: b
                         notices.before_user_content(&mut out);
                         "user"
                     };
-                    push_anthropic_message(
-                        &mut out,
-                        role,
-                        vec![json!({ "type": "document", "source": source })],
-                    );
+                    push_anthropic_message(&mut out, role, vec![block]);
                 }
                 ProjectedBlock::Audio {
                     media_type,
@@ -856,20 +898,13 @@ fn build_anthropic_messages(req: &ProjectedRequest, supports_mid_convo_system: b
                                 ContentPart::Document {
                                     media_type,
                                     data_or_url,
-                                    ..
+                                    filename,
                                 } => {
-                                    let source = if data_or_url.starts_with("http://")
-                                        || data_or_url.starts_with("https://")
-                                    {
-                                        json!({ "type": "url", "url": data_or_url })
-                                    } else {
-                                        json!({
-                                            "type": "base64",
-                                            "media_type": media_type,
-                                            "data": strip_data_url_base64(data_or_url),
-                                        })
-                                    };
-                                    blocks.push(json!({ "type": "document", "source": source }));
+                                    blocks.push(anthropic_document_block(
+                                        media_type,
+                                        data_or_url,
+                                        filename.as_deref(),
+                                    ));
                                 }
                                 ContentPart::Audio {
                                     media_type,

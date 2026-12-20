@@ -2316,3 +2316,98 @@ fn audio_and_document_attachments_render_on_user_and_tool_messages() {
         "mp3"
     );
 }
+
+#[test]
+fn anthropic_sends_only_pdf_as_base64_documents_and_text_documents_as_text() {
+    let documents = || {
+        vec![
+            borril_kernel::ContentPart::Document {
+                media_type: "application/pdf".into(),
+                data_or_url: "JVBERi0x".into(),
+                filename: Some("spec.pdf".into()),
+            },
+            borril_kernel::ContentPart::Document {
+                media_type: "text/csv".into(),
+                data_or_url: "YSxiCjEsMgo=".into(),
+                filename: Some("data.csv".into()),
+            },
+            borril_kernel::ContentPart::Document {
+                media_type: "application/octet-stream".into(),
+                data_or_url: "AAECAw==".into(),
+                filename: Some("blob.bin".into()),
+            },
+        ]
+    };
+    let to_blocks = |parts: Vec<borril_kernel::ContentPart>| {
+        parts
+            .into_iter()
+            .map(|part| match part {
+                borril_kernel::ContentPart::Document {
+                    media_type,
+                    data_or_url,
+                    filename,
+                } => ProjectedBlock::Document {
+                    media_type,
+                    data_or_url,
+                    filename,
+                },
+                _ => unreachable!(),
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: to_blocks(documents()),
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 2,
+            role: ProjectedRole::Assistant,
+            blocks: vec![ProjectedBlock::ToolUse {
+                call_id: "call_docs".into(),
+                tool_name: "fetch_docs".into(),
+                args: json!({}),
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 3,
+            role: ProjectedRole::Tool,
+            blocks: vec![ProjectedBlock::ToolResult {
+                call_id: "call_docs".into(),
+                tool_name: "fetch_docs".into(),
+                content: json!(""),
+                is_error: false,
+                denial_source: None,
+                attachments: documents(),
+            }],
+            repair_id: None,
+        },
+    ];
+
+    let ant = build_anthropic_request_body("claude-sonnet-4-5", 4096, CacheRetention::None, &req);
+    let user = ant["messages"][0]["content"].as_array().unwrap();
+    let tool = ant["messages"][2]["content"][0]["content"]
+        .as_array()
+        .unwrap();
+    for blocks in [user, tool] {
+        assert_eq!(blocks.len(), 3, "{blocks:?}");
+        assert_eq!(blocks[0]["type"], "document");
+        assert_eq!(blocks[0]["source"]["type"], "base64");
+        assert_eq!(blocks[0]["source"]["media_type"], "application/pdf");
+        assert_eq!(blocks[1]["type"], "document");
+        assert_eq!(blocks[1]["source"]["type"], "text");
+        assert_eq!(blocks[1]["source"]["media_type"], "text/plain");
+        assert_eq!(blocks[1]["source"]["data"], "a,b\n1,2\n");
+        assert_eq!(blocks[2]["type"], "text");
+        assert!(
+            blocks[2]["text"]
+                .as_str()
+                .unwrap()
+                .contains("attached document: blob.bin")
+        );
+    }
+}
