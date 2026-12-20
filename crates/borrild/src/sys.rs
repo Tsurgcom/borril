@@ -167,12 +167,7 @@ pub fn bind_private_unix_listener(socket_path: &Path) -> io::Result<UnixListener
 pub fn verify_peer_uid(stream: &UnixStream, allowed_uids: &[u32]) -> io::Result<u32> {
     let cred = stream.peer_cred()?;
     let peer_uid = cred.uid();
-    let permitted = if allowed_uids.is_empty() {
-        peer_uid == current_euid()
-    } else {
-        allowed_uids.contains(&peer_uid)
-    };
-    if !permitted {
+    if peer_uid != current_euid() && !allowed_uids.contains(&peer_uid) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("peer uid {peer_uid} is not authorized to connect to this borrild instance"),
@@ -295,5 +290,14 @@ mod tests {
         assert_eq!(meta.mode() & 0o777, 0o600);
         drop(listener);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn allowed_uids_add_to_the_daemons_own_uid() {
+        let (ours, _peer) = UnixStream::pair().unwrap();
+        let own = current_euid();
+        let other = own.wrapping_add(1);
+        assert_eq!(verify_peer_uid(&ours, &[]).unwrap(), own);
+        assert_eq!(verify_peer_uid(&ours, &[other]).unwrap(), own);
     }
 }

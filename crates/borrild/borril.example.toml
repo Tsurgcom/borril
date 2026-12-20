@@ -116,8 +116,7 @@ rules = []
 # Unix socket to listen on (--socket).
 # socket = "/run/borril/borril.sock"
 
-# UIDs allowed to connect to the socket (--allow-uid, repeatable). Empty allows only the
-# daemon's own UID.
+# UIDs allowed to connect to the socket besides the daemon's own (--allow-uid, repeatable).
 # allowed_uids = [1000]
 
 # Directory of sandbox workspaces (--sandbox-root). Production needs it, or sandbox = false.
