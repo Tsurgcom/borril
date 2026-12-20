@@ -494,6 +494,10 @@ pub const WRAP_UP_NOTICE: &str = "This turn has reached its limit, so it is time
 
 pub const BUDGET_EXHAUSTED_CLOSING: &str = "I had to stop here because this turn reached its spending limit. Some of the work may be unfinished; send another message and I'll continue from where I stopped.";
 
+pub const STEP_LIMIT_CLOSING: &str = "I had to stop here because this turn reached its step limit. Some of the work may be unfinished; send another message and I'll continue from where I stopped.";
+
+const TIME_LIMIT_CLOSING: &str = "I had to stop here because this turn reached its time limit. Some of the work may be unfinished; send another message and I'll continue from where I stopped.";
+
 const CHILD_STOPPED_AT_CAP: &str = "stopped: the turn reached its spending limit";
 
 const TIME_BUDGET_TOOL_STOPPED: &str = "Stopped: this turn used up its time budget while the tool was running. It may have partly run.";
@@ -1622,14 +1626,18 @@ fn handle_model_call_unaffordable(
     if spend_limit == SpendLimit::Cap && state.tree_budget.allowance_microdollars() > 0 {
         return advance_from_preparing(state);
     }
-    end_turn_budget_exhausted(state, turn_id)
+    end_turn_budget_exhausted(state, turn_id, BUDGET_EXHAUSTED_CLOSING)
 }
 
-fn end_turn_budget_exhausted(state: &mut InstanceState, turn_id: String) -> Vec<Effect> {
+fn end_turn_budget_exhausted(
+    state: &mut InstanceState,
+    turn_id: String,
+    closing: &str,
+) -> Vec<Effect> {
     let entry = state.frame.push(
         turn_id.clone(),
         FrameEntryKind::AssistantText {
-            text: BUDGET_EXHAUSTED_CLOSING.to_string(),
+            text: closing.to_string(),
             reasoning_blocks: Vec::new(),
         },
         EntryMetadata {
@@ -1642,7 +1650,7 @@ fn end_turn_budget_exhausted(state: &mut InstanceState, turn_id: String) -> Vec<
         return Vec::new();
     };
     let outcome = TurnOutcome::BudgetExhausted {
-        output: json!(BUDGET_EXHAUSTED_CLOSING),
+        output: json!(closing),
         usage: turn.usage,
     };
     turn.phase = TurnPhase::CommittingTurn {
@@ -2103,10 +2111,19 @@ fn refuse_final_completion_tool_calls(
     response: ModelResponse,
 ) -> Vec<Effect> {
     let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
-    let refusal = if time_budget_exhausted(state) {
-        TIME_BUDGET_TOOL_REFUSAL
+    let out_of_time = time_budget_exhausted(state);
+    let (refusal, closing, failure) = if out_of_time {
+        (
+            TIME_BUDGET_TOOL_REFUSAL,
+            TIME_LIMIT_CLOSING,
+            "turn reached its time limit",
+        )
     } else {
-        FINAL_COMPLETION_TOOL_REFUSAL
+        (
+            FINAL_COMPLETION_TOOL_REFUSAL,
+            STEP_LIMIT_CLOSING,
+            "turn reached its step limit",
+        )
     };
     let draft = response.structured_output.or_else(|| {
         response
@@ -2138,11 +2155,12 @@ fn refuse_final_completion_tool_calls(
     }];
     match draft {
         Some(draft) => effects.extend(finish_with_draft(state, draft, Vec::new())),
-        None => effects.extend(fail_active_turn(
+        None if state.is_child_subagent => effects.extend(fail_active_turn(
             state,
             FailureCode::BudgetExhausted,
-            "execution tree budget exhausted",
+            failure,
         )),
+        None => effects.extend(end_turn_budget_exhausted(state, turn_id, closing)),
     }
     effects
 }

@@ -70,7 +70,7 @@ Every turn ends with exactly one outcome. The table shows how each appears in th
 | Outcome | Rust `TurnOutcome` | Python event | Python `run` | Rust `Session::run` |
 | --- | --- | --- | --- | --- |
 | Completed | `Completed` | `TurnCompleted` | returns `TurnReply` | `Ok(TurnResult)` |
-| Completed at the spend limit | `BudgetExhausted` | `TurnCompleted` with `budget_exhausted=True` | returns `TurnReply` | `Ok(TurnResult)` |
+| Ended at a spend, step or time limit with a closing message | `BudgetExhausted` | `TurnCompleted` with `budget_exhausted=True` | returns `TurnReply` | `Ok(TurnResult)` |
 | Suspended | `Suspended` | `Suspended` | raises `BorrilSuspendedError` | `Ok(TurnResult)` |
 | Cancelled | `Failed`, code `Cancelled` | `TurnFailed`, code `"Cancelled"` | raises `BorrilTurnError` | `Err(RuntimeError::TurnFailed)` |
 | Needs recovery | `Failed`, code `RecoveryRequired` | `TurnFailed`, code `"RecoveryRequired"` | raises `BorrilTurnError` | `Err(RuntimeError::TurnFailed)` |
@@ -89,7 +89,7 @@ The failure codes are stable strings you can branch on:
 | `ContentFiltered` | The provider refused to produce the content. |
 | `TruncatedOutput`, `TruncatedToolCalls` | The model's reply or its tool calls were cut off by the output limit. |
 | `GuardrailHalted` | A guardrail stopped the turn, for example a model calling the same tools in a loop. |
-| `BudgetExhausted` | The turn used up its steps or its subagent tree's model calls without writing an answer. A turn that reaches its spend limit completes instead (see the table above). |
+| `BudgetExhausted` | A subagent's turn used up its steps, its time or its tree's model calls without writing an answer, or the tree's model calls ran out before a call could start. A root turn that reaches its step, time or spend limit without an answer ends with a closing message instead (see the table above). |
 | `UnknownPort` | The message was sent to an input port the agent does not have. |
 | `GateFailed` | The final answer did not pass the verifier gate on the agent's input port. This is a separate outcome in Rust (`TurnOutcome::GateFailed`); Python reports it as `TurnFailed` with code `"GateFailed"`. `output_schema` is not checked by Borril: it goes into the prompt and to providers that support structured output. |
 

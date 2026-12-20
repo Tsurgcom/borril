@@ -1046,16 +1046,20 @@ fn invariant_10_root_final_completion_keeps_tools_and_refuses_calls() {
             },
         },
     );
-    assert!(effects.iter().any(|e| matches!(
-        e,
-        Effect::CommitTurn {
-            outcome: TurnOutcome::Failed {
-                code: FailureCode::BudgetExhausted,
+    assert!(
+        effects.iter().any(|e| matches!(
+            e,
+            Effect::CommitTurn {
+                outcome: TurnOutcome::BudgetExhausted { output, .. },
                 ..
-            },
-            ..
-        }
-    )));
+            } if output == &json!(STEP_LIMIT_CLOSING)
+        )),
+        "a final completion with only tool calls ends with the closing message: {effects:?}"
+    );
+    assert!(matches!(
+        &root.frame.entries().last().unwrap().kind,
+        FrameEntryKind::AssistantText { text, .. } if text == STEP_LIMIT_CLOSING
+    ));
 }
 
 fn single_step_state(gated: bool) -> InstanceState {
@@ -1207,6 +1211,59 @@ fn invariant_10b_last_local_step_is_a_final_completion_not_a_silent_failure() {
             ..
         }
     )));
+}
+
+#[test]
+fn invariant_10e_a_step_limit_without_an_answer_ends_with_the_closing_message() {
+    for child in [false, true] {
+        let mut template = (*sample_template()).clone();
+        template.budget_policy.max_steps_per_turn = borril_kernel::Limit::At(1);
+        let mut state = InstanceState::new(
+            InstanceId::new("subject_tutor", "steps"),
+            Arc::new(template),
+            1,
+            Arc::new(ExecutionTreeBudget::new(10)),
+            child,
+        );
+        let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
+        let request_id = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::CallModel { request_id, .. } => Some(*request_id),
+                _ => None,
+            })
+            .expect("the last allowed step still calls the model");
+        let effects = step(
+            &mut state,
+            KernelEvent::ModelCompleted {
+                now_ms: 1_000,
+                request_id,
+                response: ModelResponse {
+                    text: None,
+                    structured_output: None,
+                    tool_calls: vec![PendingToolCall::new("c1", "check_sympy", json!({}))],
+                    reasoning_blocks: vec![],
+                    stop_reason: StopReason::ToolUse,
+                    usage: TokenUsage::default(),
+                },
+            },
+        );
+        let outcome = effects.iter().find_map(|e| match e {
+            Effect::CommitTurn { outcome, .. } => Some(outcome.clone()),
+            _ => None,
+        });
+        if child {
+            assert!(
+                matches!(&outcome, Some(TurnOutcome::Failed { code: FailureCode::BudgetExhausted, detail, .. }) if detail.contains("step limit")),
+                "{outcome:?}"
+            );
+        } else {
+            assert!(
+                matches!(&outcome, Some(TurnOutcome::BudgetExhausted { output, .. }) if output == &json!(STEP_LIMIT_CLOSING)),
+                "{outcome:?}"
+            );
+        }
+    }
 }
 
 #[test]

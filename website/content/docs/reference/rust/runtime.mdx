@@ -300,7 +300,7 @@ Schedules carry a payload only: an input with attachments or host truth fails wi
 | `Suspended { interaction, .. }` | The turn waits for a person. `interaction` is a `PendingInteraction` with `interaction_id`, `kind`, `prompt` and `payload`. |
 | `GateFailed { last_draft, diagnostics, .. }` | The port's verifier gate rejected every draft. |
 | `Failed { code, detail, .. }` | The turn failed. `code` is a `borril_kernel::FailureCode` (not in the prelude), such as `ModelFatal`, `Cancelled` or `RecoveryRequired`. |
-| `BudgetExhausted { output, .. }` | The turn reached its spend cap plus its wrap-up allowance. `output` is Borril's closing message. |
+| `BudgetExhausted { output, .. }` | The turn reached its spend cap plus its wrap-up allowance, or its step or time limit, before the model answered. `output` is Borril's closing message, which names the limit. |
 
 ## TurnStream
 
