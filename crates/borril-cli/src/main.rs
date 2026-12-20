@@ -13,6 +13,7 @@ use borril_cli::host::{PythonHost, PythonTarget, attach, check_python_sdk, find_
 use borril_cli::identity::{self, Who, login_name};
 use borril_cli::jsonl::{self, Output};
 use borril_cli::link::{Backend, Opened, check_attached, open_or_attach, terminal_label};
+use borril_cli::mention;
 use borril_cli::sanitize::{clean, clean_line, truncate};
 use borril_cli::status::{dollars, tokens};
 use borril_cli::terminal::{self, RawTerminal};
@@ -988,6 +989,7 @@ async fn agent_command(args: CodingArgs) -> Result<ExitCode, ExitCode> {
         trust,
         project_root: Some(coding.root.clone()),
         accept_edits: None,
+        secrets: mention::SecretFiles::from_config(&coding.config),
     };
     Ok(exit_code(
         interactive_until_exit(
@@ -1074,6 +1076,7 @@ struct Banner {
     trust: Option<ui::TrustPrompt>,
     project_root: Option<PathBuf>,
     accept_edits: Option<ui::AcceptEdits>,
+    secrets: mention::SecretFiles,
 }
 
 fn accept_edits_switch(
@@ -1391,6 +1394,7 @@ async fn interactive(
         trust: banner.trust,
         project_root: banner.project_root,
         accept_edits: banner.accept_edits,
+        secrets: banner.secrets,
     };
     let signalled = stop_signals();
     let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;

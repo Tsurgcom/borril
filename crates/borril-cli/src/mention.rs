@@ -26,9 +26,68 @@ const IMAGES: &[(&str, &str)] = &[
     ("webp", "image/webp"),
 ];
 
-fn masked(path: &Path, text: &str) -> String {
-    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    borril_kernel::mask_file(&real.to_string_lossy(), text)
+/// The files a mention treats as secret, as the coding agent's `read` tool does.
+#[derive(Clone, Debug)]
+pub struct SecretFiles {
+    patterns: Vec<String>,
+    reads: borril_agent::SecretReads,
+}
+
+impl Default for SecretFiles {
+    fn default() -> Self {
+        Self::from_config(&borril_agent::AgentConfig::default())
+    }
+}
+
+impl SecretFiles {
+    /// The secret files of the agent `config` describes.
+    pub fn from_config(config: &borril_agent::AgentConfig) -> Self {
+        Self {
+            patterns: config.secret_paths.clone(),
+            reads: config.secret_reads,
+        }
+    }
+
+    fn check(&self, real: &Path) -> Secrecy {
+        let home = borril_agent::home_dir();
+        let matching: Vec<&String> = self
+            .patterns
+            .iter()
+            .filter(|pattern| {
+                borril_agent::is_secret_path_against(
+                    real,
+                    home.as_deref(),
+                    std::slice::from_ref(*pattern),
+                )
+            })
+            .collect();
+        if matching.is_empty() {
+            Secrecy::Public
+        } else if self.reads == borril_agent::SecretReads::Mask
+            && matching
+                .iter()
+                .all(|pattern| borril_agent::maskable(pattern))
+        {
+            Secrecy::Masked
+        } else {
+            Secrecy::Refused
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Secrecy {
+    Public,
+    Masked,
+    Refused,
+}
+
+fn masked(real: &Path, secrecy: Secrecy, text: &str) -> String {
+    if secrecy == Secrecy::Masked {
+        borril_kernel::mask_secret_file(text)
+    } else {
+        borril_kernel::mask_file(&real.to_string_lossy(), text)
+    }
 }
 
 /// Wraps a mentioned file's contents for the model.
@@ -173,7 +232,10 @@ fn candidates(line: &str) -> Vec<(String, bool)> {
 
 /// Finds the files a message mentions with `@path`, and image files it names by path, such
 /// as one dropped into the terminal, and reads them as attachments.
-pub fn collect(line: &str, cwd: &Path) -> Mentions {
+///
+/// A file `secrets` marks is masked when its secret rules show it masked and refused
+/// otherwise, as the coding agent's `read` tool treats it.
+pub fn collect(line: &str, cwd: &Path, secrets: &SecretFiles) -> Mentions {
     let mut found = Mentions::default();
     let mut total = 0;
     for (word, mentioned) in candidates(line) {
@@ -190,6 +252,14 @@ pub fn collect(line: &str, cwd: &Path) -> Mentions {
             continue;
         }
         if found.names.iter().any(|n| n == shown) {
+            continue;
+        }
+        let real = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let secrecy = secrets.check(&real);
+        if secrecy == Secrecy::Refused || (secrecy == Secrecy::Masked && image.is_some()) {
+            found
+                .problems
+                .push(format!("{shown} is a secret file and was not attached"));
             continue;
         }
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -217,7 +287,7 @@ pub fn collect(line: &str, cwd: &Path) -> Mentions {
             },
             None => match String::from_utf8(bytes) {
                 Ok(text) => ContentPart::Text {
-                    text: file_part(shown, &masked(&path, &text)),
+                    text: file_part(shown, &masked(&real, secrecy, &text)),
                 },
                 Err(_) => {
                     found
@@ -285,6 +355,7 @@ mod tests {
         let found = collect(
             "see @src/a.rs, and pic.png plus @blob.bin @missing.rs @src/a.rs",
             &dir,
+            &SecretFiles::default(),
         );
         assert_eq!(found.names, ["src/a.rs", "pic.png"]);
         assert_eq!(
@@ -307,7 +378,7 @@ mod tests {
         );
         std::fs::write(dir.join(".env"), "db_password=abc\nPORT=1\n").unwrap();
         std::fs::write(dir.join("cfg.sh"), "export GITHUB_TOKEN=x1y2z3\n").unwrap();
-        let found = collect("@.env @cfg.sh", &dir);
+        let found = collect("@.env @cfg.sh", &dir, &SecretFiles::default());
         assert_eq!(
             found.attachments,
             [
@@ -318,6 +389,49 @@ mod tests {
                     text: "<file path=\"cfg.sh\">\nexport GITHUB_TOKEN=***\n\n</file>".into()
                 },
             ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_files_are_masked_or_refused_as_the_read_tool_treats_them() {
+        let dir =
+            std::env::temp_dir().join(format!("borril-mention-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(".env"), "db_password=abc\nPORT=1\n").unwrap();
+        std::fs::write(dir.join("id.key"), "plain words\n").unwrap();
+        std::fs::write(
+            dir.join("auth.json"),
+            "{\"auth\": \"Ym9iOmh1bnRlcjJwYXNz\"}\n",
+        )
+        .unwrap();
+        let mut config = borril_agent::AgentConfig::default();
+        let real = std::fs::canonicalize(&dir).unwrap();
+        config
+            .secret_paths
+            .push(real.join("auth.json").to_string_lossy().into_owned());
+        let secrets = SecretFiles::from_config(&config);
+        let found = collect("@.env @id.key @auth.json", &dir, &secrets);
+        assert_eq!(found.names, [".env"]);
+        assert_eq!(
+            found.attachments,
+            [ContentPart::Text {
+                text: "<file path=\".env\">\ndb_password=***\nPORT=1\n\n</file>".into()
+            }]
+        );
+        assert_eq!(
+            found.problems,
+            [
+                "id.key is a secret file and was not attached",
+                "auth.json is a secret file and was not attached",
+            ]
+        );
+        config.secret_reads = borril_agent::SecretReads::Deny;
+        let found = collect("@.env", &dir, &SecretFiles::from_config(&config));
+        assert!(found.attachments.is_empty());
+        assert_eq!(
+            found.problems,
+            [".env is a secret file and was not attached"]
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -335,7 +449,7 @@ mod tests {
         .unwrap();
         std::os::unix::fs::symlink(dir.join(".env"), dir.join("notes.txt")).unwrap();
         std::os::unix::fs::symlink(dir.join("config.json"), dir.join("settings.txt")).unwrap();
-        let found = collect("@notes.txt @settings.txt", &dir);
+        let found = collect("@notes.txt @settings.txt", &dir, &SecretFiles::default());
         assert_eq!(
             found.attachments,
             [

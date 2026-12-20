@@ -348,6 +348,8 @@ pub struct UiOptions {
     /// terminal runs a coding agent started in `accept-edits`: `/approvals` then offers
     /// `accept-edits` and drops the rules for any other choice.
     pub accept_edits: Option<AcceptEdits>,
+    /// The files an `@` mention masks or refuses as secret.
+    pub secrets: mention::SecretFiles,
 }
 
 /// Turns the `accept-edits` rules of the coding agent this terminal runs on or off.
@@ -2924,7 +2926,7 @@ impl<W: Write> Ui<W> {
             self.remember_input(&line);
         }
         let cwd = std::env::current_dir().unwrap_or_default();
-        let mentions = mention::collect(&line, &cwd);
+        let mentions = mention::collect(&line, &cwd, &self.opts.secrets);
         for problem in &mentions.problems {
             self.say(format!("⚠ {problem}"), Tone::Notice);
         }
@@ -5341,6 +5343,7 @@ mod tests {
                 trust: None,
                 project_root: None,
                 accept_edits: None,
+                secrets: mention::SecretFiles::default(),
             },
             template_id: None,
             who: None,
