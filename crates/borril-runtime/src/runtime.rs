@@ -439,7 +439,7 @@ impl RuntimeInner {
         Ok(())
     }
 
-    fn release_answer(&self, instance: &InstanceId, interaction_id: &str) {
+    pub(crate) fn release_answer(&self, instance: &InstanceId, interaction_id: &str) {
         let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
         let key = instance.canonical();
         if answers

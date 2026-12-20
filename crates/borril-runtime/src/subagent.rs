@@ -2029,6 +2029,8 @@ impl ChildLoop {
             interaction.interaction_id.clone(),
         );
         self.rt
+            .release_answer(&self.driver.root_instance_id, &interaction.interaction_id);
+        self.rt
             .proxied_interactions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2388,6 +2390,8 @@ impl ChildLoop {
                         Err(error) => return Flow::Done(self.store_failure(error)),
                     }
                     self.holding_lease = false;
+                    self.rt
+                        .release_answer(&self.instance_id, &interaction.interaction_id);
                     run_after_suspend_hook(
                         &self.hooks,
                         self.config.hook_timeout,

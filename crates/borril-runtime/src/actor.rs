@@ -2523,6 +2523,7 @@ impl<'a> ActorDriver<'a> {
                     Ok(()) => {
                         match self.handles.runtime.upgrade() {
                             Some(rt) => {
+                                rt.release_answer(&state.id, &interaction_id);
                                 let _inst_lock = rt.acquire_instance_lock(&state.id).await;
                                 self.cleanup.remove_now().await;
                             }

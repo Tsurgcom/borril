@@ -152,6 +152,55 @@ async fn a_subscriber_sees_turns_it_did_not_start_across_hibernation() {
 }
 
 #[tokio::test]
+async fn a_later_question_that_reuses_an_answered_id_can_be_answered() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![
+            call("c1", "pay", json!({})),
+            answer("paid once"),
+            call("c2", "pay", json!({})),
+            answer("paid twice"),
+        ],
+    ));
+    let pay = tool_fn("pay", |_: Value, cx: ToolCx| async move {
+        if cx.approved {
+            return Ok::<_, ToolError>("paid".to_string());
+        }
+        Err(ToolError::suspend(borril_kernel::PendingInteraction {
+            interaction_id: "confirm_payment".into(),
+            kind: "approval".into(),
+            prompt: "Pay?".into(),
+            payload: json!({}),
+            on_steer: borril_kernel::OnSteerPolicy::Keep,
+        }))
+    });
+    let rt = runtime(
+        provider,
+        AgentDef::new("assistant")
+            .model("scripted/model")
+            .with_tool(pay),
+    )
+    .await;
+    let session = rt.session("assistant", "payer");
+    for (ask, expected) in [("pay", "paid once"), ("pay again", "paid twice")] {
+        let asked = session.run(ask).await.unwrap();
+        let TurnOutcome::Suspended { interaction, .. } = asked.outcome else {
+            panic!("expected the tool to ask");
+        };
+        assert_eq!(interaction.interaction_id, "confirm_payment");
+        let done = session
+            .approve("confirm_payment")
+            .await
+            .unwrap()
+            .collect_result()
+            .await
+            .unwrap();
+        assert_eq!(done.text, expected);
+    }
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn the_first_answer_wins_and_every_subscriber_learns_who_gave_it() {
     let provider = Arc::new(ScriptedProvider::new(
         "scripted",
