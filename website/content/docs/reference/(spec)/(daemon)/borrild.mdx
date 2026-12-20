@@ -130,7 +130,7 @@ The built-in `sandbox` plugin runs shell commands in bubblewrap with no network.
 
 ### Python plugin
 
-The built-in `python` plugin runs code in a sandboxed interpreter with no files or network. Values must be positive and within the listed range.
+The built-in `python` plugin runs code in a sandboxed interpreter with no files or network. Values must be positive and within the listed range. The time limit is checked between interpreter steps, so one huge operation can overrun it while keeping its concurrency slot. There is no per-call memory limit; cap the daemon's memory instead, for example with systemd's `MemoryMax=`.
 
 | Flag | Value | Default | Description |
 | --- | --- | --- | --- |

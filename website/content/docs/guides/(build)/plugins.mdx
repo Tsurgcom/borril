@@ -210,6 +210,10 @@ Each call starts fresh, with no filesystem, environment or network. Imports outs
 | Output size | 32 KiB | `--python-max-output-bytes` | 1 B to 8 MiB |
 | Calls at once | 4 | `--python-max-concurrency` | 1 to 256 |
 
+The interpreter checks the time limit between steps, not inside one built-in operation. A single huge operation, such as `7 ** (10 ** 8)`, can run past the limit. The call then returns a time-limit error, but the computation keeps its slot under "Calls at once" until it ends, so no more than that many run at once.
+
+The tool has no memory limit of its own: the interpreter runs inside the daemon, and one call can allocate as much as the daemon may. On a shared daemon, cap the daemon's memory, for example with `MemoryMax=` in its systemd unit, or lower "Calls at once".
+
 <Tabs items={["Python", "Rust"]}>
 <Tab value="Python">
 
