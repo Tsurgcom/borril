@@ -116,7 +116,7 @@ borrild rejected unauthorized UDS peer: peer uid 1001 is not authorized to conne
 ### Protocol mismatch
 
 ```text
-unsupported protocol_version '…'; daemon supports '0.1'..='0.15'
+unsupported protocol_version '…'; daemon supports '0.15'..='0.17'
 ```
 
 The SDK and the daemon share no protocol version. Upgrade the older of the two, usually the daemon. `borril doctor` prints the protocol of the binary and of the Python SDK it finds. See [Upgrades and backups](/docs/guides/upgrades-and-backups#sdk-and-daemon-versions).

@@ -30,7 +30,7 @@ cargo add serde_json schemars
 The runtime runs on Tokio. Typed tools derive `serde::Deserialize` and `schemars::JsonSchema` for their arguments, so a host that writes tools also depends on `serde` and `schemars` (version 1).
 
 <Callout type="info">
-Borril follows Cargo's rules for `0.x` versions: a change in the minor version, such as `0.3` to `0.4`, may break the API. Depend on `"0.3"` to get compatible fixes only. See [Versions and stability](/docs/reference/versioning).
+Borril follows semantic versioning: only a change in the major version, such as `1.x` to `2.0`, may break the API. Depend on `"1.0"` to get every compatible release. See [Versions and stability](/docs/reference/versioning).
 </Callout>
 
 ## Cargo features
@@ -45,8 +45,8 @@ Borril follows Cargo's rules for `0.x` versions: a change in the minor version, 
 
 ```toml title="Cargo.toml"
 [dependencies]
-borril-runtime = { version = "0.3", features = ["postgres"] }
-borril-plugins = { version = "0.3", default-features = false }
+borril-runtime = { version = "1.0", features = ["postgres"] }
+borril-plugins = { version = "1.0", default-features = false }
 ```
 
 ## The prelude

@@ -1,48 +1,48 @@
 ---
 title: Versioning
-description: How Borril numbers its releases, what stays stable within 0.3, and how SDKs, daemons and databases of different versions work together.
+description: How Borril numbers its releases, what stays stable within 1.x, and how SDKs, daemons and databases of different versions work together.
 ---
 
-Borril 0.3 is the first stable release. This page explains what that promise covers, and what happens when the parts of a deployment are at different versions: the binaries, the SDK, the wire protocol between them, and the database.
+Borril 1.0 is the first stable release. This page explains what that promise covers, and what happens when the parts of a deployment are at different versions: the binaries, the SDK, the wire protocol between them, and the database.
 
 ## Release numbers
 
-Releases are tagged `vX.Y`, such as `v0.3`. The binaries, the Python package and the Rust crates of one release share its version, `0.3.0`. `borril --version` prints it, and the first line of `borril doctor` adds the protocol version:
+Releases are tagged `vX.Y`, such as `v1.0`. The binaries, the Python package and the Rust crates of one release share its version, `1.0.0`. `borril --version` prints it, and the first line of `borril doctor` adds the protocol version:
 
 ```text
-borril 0.3.0 (protocol 0.15)
+borril 1.0.0 (protocol 0.17)
 ```
 
-To install a specific release, pass its tag to the installer with `--version v0.3`. See [Installation](/docs/installation).
+To install a specific release, pass its tag to the installer with `--version v1.0`. See [Installation](/docs/installation).
 
 ## What is stable
 
-Within the 0.3 series these stay compatible:
+Within the 1.x series these stay compatible:
 
 - **The public Python API**: the names exported from the `borril` package, their parameters and their behaviour.
 - **The public Rust API** of `borril-runtime`: the items it exports, including its `prelude`.
 - **The wire protocol** between SDKs and `borrild`, within its version range (below).
 - **Your data**: a database written by an earlier release opens in a later one after an upgrade step.
 
-### Cargo and 0.x versions
+### Cargo and semantic versions
 
-Cargo treats the minor number of a `0.x` version as the breaking part. A requirement of `borril-runtime = "0.3"` accepts every `0.3.z` release and never `0.4.0`. Borril follows that rule: a change that breaks the public API raises the minor number. pip and uv apply no such rule, so pin the Python package the same way if you want the same guarantee:
+Borril follows semantic versioning: a change that breaks the public API raises the major number. A Cargo requirement of `borril-runtime = "1.0"` accepts every `1.y.z` release and never `2.0.0`. Pin the Python package the same way to get the same guarantee:
 
 ```sh
-pip install "borril~=0.3.0"
+pip install "borril>=1.0,<2"
 ```
 
 ## The wire protocol
 
-The Python SDK and `borrild` talk through a versioned protocol. Each side knows a range of versions it supports. Borril 0.3 speaks protocol `0.15` and accepts clients down to `0.1`.
+The Python SDK and `borrild` talk through a versioned protocol. Each side knows a range of versions it supports. Borril 1.0 speaks protocol `0.17` and accepts clients down to `0.15`.
 
 When a client connects, it sends its range in the `host.hello` handshake. The daemon picks the highest version both sides support. If the major numbers differ, or the ranges don't overlap, the daemon refuses the connection with an error that names its own range:
 
 ```text
-unsupported protocol_version '1.0'; daemon supports '0.1'..='0.15'
+unsupported protocol_version '1.0'; daemon supports '0.15'..='0.17'
 ```
 
-The Python SDK accepts only protocol `0.16` and later, so it needs a `borrild` that speaks `0.16`. In practice, keep the SDK and `borrild` on the same release, and upgrade the daemon first when you upgrade a shared one. [Protocol](/docs/reference/protocol) describes the handshake in full.
+The Python SDK accepts only protocol `0.16` and later, so it needs a `borrild` that speaks at least `0.16`. In practice, keep the SDK and `borrild` on the same release, and upgrade the daemon first when you upgrade a shared one. [Protocol](/docs/reference/protocol) describes the handshake in full.
 
 ## Database upgrades
 
