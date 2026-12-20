@@ -15,7 +15,9 @@ The key is read from standard input as one line. In a terminal it is not echoed;
 pass show anthropic | borril connect anthropic
 ```
 
-A provider that needs no key, such as `ollama`, `llama_cpp` or `vllm`, is asked for its base URL instead. An empty answer stores the catalog's default URL.
+A key with a space, a line break or an invisible character inside can't be sent, so Borril refuses it: `/connect` and the first-run prompt ask again, and `borril connect` exits with status 2. `borril doctor` warns about a stored key like that.
+
+A provider that needs no key, such as `ollama`, `llama_cpp` or `vllm`, is asked for its base URL instead. An empty answer stores the catalog's default URL. The URL must start with `http://` or `https://` and name a host, such as `http://127.0.0.1:11434/v1`. Borril refuses anything else without repeating it, so a key pasted at this prompt by mistake is neither stored nor shown.
 
 ## Where keys are stored
 

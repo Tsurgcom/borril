@@ -1,7 +1,7 @@
 //! Setting up model providers: `borril connect`, the first-run prompt, `/connect`, and the
 //! provider keys the CLI finds in its environment and refuses to use.
 
-use crate::credentials::{Credentials, Loaded, Removal, StoreKind};
+use crate::credentials::{Credentials, Loaded, Removal, StoreKind, check_base_url, check_key};
 use crate::sanitize::clean_line;
 use borril_providers::{ModelCatalog, ModelProvider, ProviderInfo, build_provider};
 use borril_runtime::BorrilRuntime;
@@ -258,23 +258,38 @@ pub fn setup_interactive(
         }
     };
     let (key, base_url) = if is_local(&info) {
-        let url = match read_line(&format!(
-            "Base URL of {} [{}]: ",
-            clean_line(&info.id),
-            clean_line(&info.base_url)
-        )) {
-            Ok(url) if url.trim().is_empty() => info.base_url.clone(),
-            Ok(url) => url,
-            Err(_) => return Ok(None),
-        };
-        (None, Some(url))
+        loop {
+            let url = match read_line(&format!(
+                "Base URL of {} [{}]: ",
+                clean_line(&info.id),
+                clean_line(&info.base_url)
+            )) {
+                Ok(url) if url.trim().is_empty() => info.base_url.clone(),
+                Ok(url) => url,
+                Err(_) => return Ok(None),
+            };
+            match check_base_url(&url) {
+                Ok(()) => break (None, Some(url)),
+                Err(e) => {
+                    let _ = writeln!(err, "{}", clean_line(&e));
+                }
+            }
+        }
     } else {
-        match read_secret(&format!(
-            "API key for {} (not shown; Esc cancels): ",
-            clean_line(&info.id)
-        )) {
-            Ok(key) if !key.trim().is_empty() => (Some(key), None),
-            _ => return Ok(None),
+        loop {
+            let key = match read_secret(&format!(
+                "API key for {} (not shown; Esc cancels): ",
+                clean_line(&info.id)
+            )) {
+                Ok(key) if !key.trim().is_empty() => key,
+                _ => return Ok(None),
+            };
+            match check_key(&key) {
+                Ok(()) => break (Some(key), None),
+                Err(e) => {
+                    let _ = writeln!(err, "{}", clean_line(&e));
+                }
+            }
         }
     };
     let (connected, notice) = store(creds, &info, key.as_deref(), base_url.as_deref(), None)?;
@@ -430,6 +445,7 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
         if url.is_empty() {
             return Err(usage("--base-url needs a non-empty URL".into()));
         }
+        check_base_url(url).map_err(usage)?;
         store(&creds, &info, None, Some(url), kind).map_err(failed)?;
         return Ok(Some(format!(
             "stored the base URL of {} in {}",
@@ -453,6 +469,7 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
                 clean_line(&info.id)
             )));
         }
+        check_base_url(&url).map_err(usage)?;
         store(&creds, &info, None, Some(&url), kind).map_err(failed)?;
         return Ok(Some(format!(
             "{} needs no key; stored its base URL {} in {}",
@@ -471,6 +488,7 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
     if key.trim().is_empty() {
         return Err(usage("no key read from stdin".into()));
     }
+    check_key(&key).map_err(usage)?;
     let (_, notice) = store(&creds, &info, Some(&key), None, kind).map_err(failed)?;
     Ok(Some(match notice {
         Some(notice) => format!("{}: {}", clean_line(&info.id), clean_line(&notice)),

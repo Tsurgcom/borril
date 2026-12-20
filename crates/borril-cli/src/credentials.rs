@@ -265,7 +265,8 @@ pub struct Loaded {
     pub given: GivenCredentials,
     /// What each provider has stored.
     pub stored: Vec<Stored>,
-    /// Keys the keychain was asked for and could not give, with the reason.
+    /// Keys the keychain could not give, or stored keys no request could send, with the
+    /// reason.
     pub problems: Vec<String>,
 }
 
@@ -286,6 +287,57 @@ impl std::fmt::Debug for Credentials {
             .field("configured", &self.configured)
             .finish()
     }
+}
+
+/// Checks that `key`, without its surrounding whitespace, could be sent as an API key: only
+/// visible ASCII characters, with no space, line break or invisible character inside.
+///
+/// # Errors
+///
+/// Returns why the key cannot be used, without repeating it.
+pub fn check_key(key: &str) -> Result<(), String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("the key is empty".into());
+    }
+    if key.chars().all(|c| c.is_ascii_graphic()) {
+        return Ok(());
+    }
+    Err(
+        "the key has a space, a line break or a character that is not visible ASCII \
+         inside it, so no request could send it; paste it again on one line"
+            .into(),
+    )
+}
+
+/// Checks that `url`, without its surrounding whitespace, is an absolute `http://` or
+/// `https://` URL with a host.
+///
+/// # Errors
+///
+/// Returns why the URL cannot be used, without repeating it.
+pub fn check_base_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err("the base URL is empty".into());
+    }
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"));
+    let host = rest
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+        .map(|authority| authority.rsplit('@').next().unwrap_or(authority))
+        .unwrap_or("");
+    let host = host.rsplit_once(':').map_or(host, |(host, _)| host);
+    if rest.is_none() || host.is_empty() || !url.chars().all(|c| c.is_ascii_graphic()) {
+        return Err(
+            "the base URL must be an absolute http:// or https:// URL with a host and no \
+             spaces, such as http://127.0.0.1:11434/v1"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Returns the credentials file: [`FILE_NAME`] in Borril's data directory, made absolute.
@@ -455,10 +507,11 @@ impl Credentials {
         let mut loaded = Loaded::default();
         for (provider, entry) in &doc.providers {
             let mut key_in = None;
+            let mut key = None;
             if entry.keychain && self.keychain_allowed() {
                 match self.keychain.get(provider) {
-                    Ok(Some(key)) => {
-                        loaded.given.set_key(provider, key);
+                    Ok(Some(found)) => {
+                        key = Some(found);
                         key_in = Some(StoreKind::Keychain);
                     }
                     Ok(None) => loaded
@@ -468,10 +521,19 @@ impl Credentials {
                 }
             }
             if key_in.is_none()
-                && let Some(key) = entry.key.as_deref().filter(|k| !k.trim().is_empty())
+                && let Some(found) = entry.key.as_deref().filter(|k| !k.trim().is_empty())
             {
-                loaded.given.set_key(provider, key);
+                key = Some(found.to_string());
                 key_in = Some(StoreKind::File);
+            }
+            if let Some(key) = key {
+                match check_key(&key) {
+                    Ok(()) => loaded.given.set_key(provider, key.trim()),
+                    Err(e) => loaded.problems.push(format!(
+                        "the stored {provider} key cannot be used: {e}; run `borril connect \
+                         {provider}` to store it again"
+                    )),
+                }
             }
             if let Some(url) = &entry.base_url {
                 loaded.given.set_base_url(provider, url);
@@ -493,10 +555,8 @@ impl Credentials {
     ///
     /// Returns why either store could not be written.
     pub fn save_key(&self, provider: &str, key: &str, kind: StoreKind) -> Result<(), String> {
+        check_key(key)?;
         let key = key.trim();
-        if key.is_empty() {
-            return Err("the key is empty".into());
-        }
         let _lock = self.lock()?;
         let mut doc = self.read()?;
         let entry = doc.providers.entry(provider.to_string()).or_default();
@@ -507,10 +567,14 @@ impl Credentials {
                 entry.key = None;
             }
             StoreKind::File => {
-                if entry.keychain && self.keychain_allowed() {
-                    self.keychain.delete(provider)?;
+                if entry.keychain {
+                    if self.keychain_allowed() {
+                        self.keychain.delete(provider)?;
+                        entry.keychain = false;
+                    } else {
+                        entry.keychain = self.keychain.delete(provider).is_err();
+                    }
                 }
-                entry.keychain = false;
                 entry.key = Some(key.to_string());
             }
         }
@@ -523,10 +587,8 @@ impl Credentials {
     ///
     /// Returns why the file could not be written.
     pub fn save_base_url(&self, provider: &str, url: &str) -> Result<(), String> {
+        check_base_url(url)?;
         let url = url.trim();
-        if url.is_empty() {
-            return Err("the base URL is empty".into());
-        }
         let _lock = self.lock()?;
         let mut doc = self.read()?;
         doc.providers
@@ -758,6 +820,118 @@ mod tests {
         assert_eq!(open.remove("anthropic").unwrap(), Removal::Removed);
         assert_eq!(keychain.get("anthropic").unwrap(), None);
         assert_eq!(open.remove("anthropic").unwrap(), Removal::Nothing);
+    }
+
+    #[test]
+    fn replacing_a_keychain_key_under_a_forced_file_store_leaves_none_behind() {
+        let dir = Dir::new("forced-replace");
+        let keychain = Arc::new(MemoryKeychain::default());
+        let open = store(&dir, keychain.clone(), None);
+        open.save_key("anthropic", "sk-ant-old-0123456789", StoreKind::Keychain)
+            .unwrap();
+        let forced = store(&dir, keychain.clone(), Some(StoreKind::File));
+        forced
+            .save_key("anthropic", "sk-ant-new-0123456789", StoreKind::File)
+            .unwrap();
+        assert_eq!(keychain.get("anthropic").unwrap(), None);
+        assert_eq!(
+            forced.load().unwrap().given.key("anthropic"),
+            Some("sk-ant-new-0123456789")
+        );
+        assert_eq!(forced.remove("anthropic").unwrap(), Removal::Removed);
+    }
+
+    #[test]
+    fn a_keychain_key_a_forced_file_store_cannot_delete_stays_recorded() {
+        let dir = Dir::new("forced-replace-locked");
+        let keychain = Arc::new(MemoryKeychain::default());
+        let open = store(&dir, keychain.clone(), None);
+        open.save_key("anthropic", "sk-ant-old-0123456789", StoreKind::Keychain)
+            .unwrap();
+        let forced = store(
+            &dir,
+            Arc::new(MemoryKeychain::unreachable()),
+            Some(StoreKind::File),
+        );
+        forced
+            .save_key("anthropic", "sk-ant-new-0123456789", StoreKind::File)
+            .unwrap();
+        assert_eq!(open.remove("anthropic").unwrap(), Removal::Removed);
+        assert_eq!(keychain.get("anthropic").unwrap(), None);
+    }
+
+    #[test]
+    fn keys_no_request_could_send_are_refused_and_flagged() {
+        for bad in [
+            "sk-a\nsk-b",
+            "sk-sp ace",
+            "sk-\u{200b}z",
+            "sk-é",
+            "sk-\ttab",
+        ] {
+            let err = check_key(bad).unwrap_err();
+            assert!(!err.contains(bad), "{err}");
+        }
+        assert!(check_key("  sk-ant-0123456789\n").is_ok());
+        assert!(check_key(" \n").is_err());
+        let dir = Dir::new("bad-key");
+        let creds = store(&dir, Arc::new(MemoryKeychain::unreachable()), None);
+        assert!(
+            creds
+                .save_key("anthropic", "sk-a\nsk-b", StoreKind::File)
+                .is_err()
+        );
+        std::fs::create_dir_all(creds.path().parent().unwrap()).unwrap();
+        write_private(
+            creds.path(),
+            &Document {
+                providers: [(
+                    "anthropic".to_string(),
+                    Entry {
+                        key: Some("sk-sp ace".into()),
+                        ..Entry::default()
+                    },
+                )]
+                .into(),
+            },
+        )
+        .unwrap();
+        let loaded = creds.load().unwrap();
+        assert_eq!(loaded.given.key("anthropic"), None);
+        assert_eq!(loaded.problems.len(), 1, "{:?}", loaded.problems);
+        assert!(
+            loaded.problems[0].contains("borril connect anthropic"),
+            "{:?}",
+            loaded.problems
+        );
+        assert!(!loaded.problems[0].contains("sp ace"));
+    }
+
+    #[test]
+    fn base_urls_must_be_absolute_http_urls_with_a_host() {
+        for good in [
+            "http://127.0.0.1:11434/v1",
+            "https://example.test",
+            " HTTP://localhost:8080/v1 ",
+            "http://[::1]:8000/v1",
+        ] {
+            assert!(check_base_url(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "sk-oops-this-is-a-key",
+            "localhost:11434",
+            "http://",
+            "http:///v1",
+            "ftp://host/v1",
+            "http://host/v 1",
+            "",
+        ] {
+            let err = check_base_url(bad).unwrap_err();
+            assert!(bad.is_empty() || !err.contains(bad), "{err}");
+        }
+        let dir = Dir::new("bad-url");
+        let creds = store(&dir, Arc::new(MemoryKeychain::unreachable()), None);
+        assert!(creds.save_base_url("ollama", "localhost:11434").is_err());
     }
 
     #[test]
