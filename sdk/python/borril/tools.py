@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
+import math
 import re
 import sys
 import types
@@ -428,7 +429,9 @@ def _infer_schema(
         description = _annotation_description(ann) or param_docs.get(p.name)
         if description:
             prop_schema["description"] = description
-        if isinstance(p.default, (str, int, float, bool)):
+        if isinstance(p.default, (str, int, bool)) or (
+            isinstance(p.default, float) and math.isfinite(p.default)
+        ):
             prop_schema.setdefault("default", p.default)
         properties[p.name] = prop_schema
         if p.default is inspect.Parameter.empty:

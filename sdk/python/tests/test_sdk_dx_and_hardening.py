@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Literal, Optional
+from unittest import mock
 
 from test_borril_uds_e2e import (
     BORRILD_BIN,
@@ -17,6 +18,7 @@ from test_borril_uds_e2e import (
     spawn_borrild,
 )
 
+import borril.client as client_module
 from borril import (
     Agent,
     BorrilClient,
@@ -42,7 +44,7 @@ from borril import (
     parse_wire_event,
     tool,
 )
-from borril.wire import WireError, read_frame
+from borril.wire import WireError, encode_frame, read_frame
 
 
 class Units(str, Enum):
@@ -554,6 +556,82 @@ class TestWireFrames(unittest.IsolatedAsyncioTestCase):
             reader.feed_eof()
             with self.assertRaises(WireError):
                 await read_frame(reader)
+
+    def test_values_json_cannot_carry_raise_wire_error(self) -> None:
+        for value in (float("nan"), float("inf"), float("-inf"), "file-\udcff.txt"):
+            with self.assertRaises(WireError):
+                encode_frame({"v": value})
+        frame = encode_frame({"v": "café"})
+        self.assertEqual(json.loads(frame[4:].decode("utf-8")), {"v": "café"})
+
+    async def test_tool_result_json_cannot_carry_fails_the_call_at_once(
+        self,
+    ) -> None:
+        client = BorrilClient()
+        client._writer = object()  # type: ignore[assignment]
+        sent: list[dict] = []
+
+        @tool
+        def weird(kind: str) -> object:
+            """Return a value JSON cannot carry.
+
+            Args:
+                kind: Which value.
+            """
+            return {"v": float("nan")} if kind == "nan" else "file-\udcff.txt"
+
+        client.tool(weird)
+
+        async def fake_write_frame(_writer, _lock, payload: dict) -> None:
+            encode_frame(payload)
+            sent.append(payload)
+
+        with mock.patch.object(client_module, "write_frame", fake_write_frame):
+            for rpc_id, kind in enumerate(("nan", "surrogate")):
+                await client._handle_invoke_tool(
+                    rpc_id,
+                    {
+                        "call_id": f"c{rpc_id}",
+                        "tool_name": "weird",
+                        "args": {"kind": kind},
+                    },
+                )
+        self.assertEqual([frame["id"] for frame in sent], [0, 1])
+        for frame in sent:
+            self.assertEqual(frame["result"]["kind"], "error")
+            self.assertIn("cannot be sent as JSON", frame["result"]["message"])
+
+    async def test_message_json_cannot_carry_fails_the_request_at_once(
+        self,
+    ) -> None:
+        client = BorrilClient(rpc_timeout=30.0)
+        client._writer = object()  # type: ignore[assignment]
+
+        async def fake_write_frame(_writer, _lock, payload: dict) -> None:
+            encode_frame(payload)
+
+        with mock.patch.object(client_module, "write_frame", fake_write_frame):
+            with self.assertRaises(WireError):
+                await asyncio.wait_for(
+                    client.dispatch("a:u", "chat", {"message": "name: \udcff"}), 1.0
+                )
+        self.assertEqual(client._pending, {})
+
+    def test_non_finite_float_defaults_are_left_out_of_the_schema(self) -> None:
+        @tool
+        def search(q: str, max_km: float = float("inf"), limit: float = 2.5) -> str:
+            """Search.
+
+            Args:
+                q: Query.
+                max_km: Furthest distance.
+                limit: Result limit.
+            """
+            return q
+
+        props = search.params_schema["properties"]
+        self.assertNotIn("default", props["max_km"])
+        self.assertEqual(props["limit"]["default"], 2.5)
 
 
 class TestAgentNames(unittest.TestCase):

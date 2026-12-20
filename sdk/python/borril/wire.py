@@ -126,9 +126,16 @@ def encode_frame(payload: dict[str, Any]) -> bytes:
         The four-byte big-endian length followed by the UTF-8 JSON body.
 
     Raises:
-        WireError: The encoded body exceeds `MAX_FRAME_BYTES`.
+        WireError: The payload holds a value JSON cannot carry, such as a NaN
+            or infinite float or a lone surrogate, or the encoded body exceeds
+            `MAX_FRAME_BYTES`.
     """
-    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    try:
+        raw = json.dumps(
+            payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+        ).encode("utf-8")
+    except ValueError as exc:
+        raise WireError(f"payload cannot be sent as JSON: {exc}") from exc
     if len(raw) > MAX_FRAME_BYTES:
         raise WireError(
             f"outbound frame length {len(raw)} exceeds max {MAX_FRAME_BYTES} bytes"
@@ -149,7 +156,7 @@ async def write_frame(
         payload: JSON-serializable dictionary to send.
 
     Raises:
-        WireError: The encoded body exceeds `MAX_FRAME_BYTES`.
+        WireError: The payload cannot be encoded, as `encode_frame` describes.
     """
     encoded = encode_frame(payload)
     async with lock:
