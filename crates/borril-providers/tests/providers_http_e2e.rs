@@ -2520,3 +2520,76 @@ fn anthropic_replaces_an_image_over_its_encoded_limit_with_a_placeholder() {
             .contains("exceeded the supported size limit")
     );
 }
+
+#[tokio::test]
+async fn compat_replays_each_tool_call_extra_content_on_that_call() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"function-call-1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"SIG_A\"}}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"function-call-2\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"city\\\":\\\"Rome\\\"}\"},\"extra_content\":{\"google\":{\"thought_signature\":\"SIG_B\"}}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":2,\"id\":\"function-call-3\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"city\\\":\\\"Oslo\\\"}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (base_url, _seen, server) = spawn_mock_http_server(vec![MockResponse::sse_200(sse)]).await;
+    let mut cfg = OpenAiCompatConfig::gemini("gm-test");
+    cfg.base_url = base_url;
+    let provider = OpenAiCompatProvider::new(cfg.clone());
+    let evs = collect_stream(&provider, "gemini-3.5-flash").await;
+    server.await.unwrap();
+
+    let blocks: Vec<ReasoningBlock> = evs
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::ReasoningBlock(rb) => Some(rb.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+
+    let mut blocks_out: Vec<ProjectedBlock> =
+        blocks.into_iter().map(ProjectedBlock::Thinking).collect();
+    for (id, city) in [
+        ("function-call-1", "Paris"),
+        ("function-call-2", "Rome"),
+        ("function-call-3", "Oslo"),
+    ] {
+        blocks_out.push(ProjectedBlock::ToolUse {
+            call_id: id.into(),
+            tool_name: "lookup".into(),
+            args: json!({ "city": city }),
+        });
+    }
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![ProjectedMessage {
+        seq: 1,
+        role: ProjectedRole::Assistant,
+        blocks: blocks_out,
+        repair_id: None,
+    }];
+    let body = build_openai_compat_request_body(
+        &cfg,
+        &SessionConfig {
+            model: "gemini-3.5-flash".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        },
+        &req,
+    );
+    let assistant = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["role"] == "assistant")
+        .unwrap();
+    let calls = assistant["tool_calls"].as_array().unwrap();
+    assert_eq!(
+        calls[0]["extra_content"],
+        json!({"google": {"thought_signature": "SIG_A"}})
+    );
+    assert_eq!(
+        calls[1]["extra_content"],
+        json!({"google": {"thought_signature": "SIG_B"}})
+    );
+    assert!(calls[2].get("extra_content").is_none());
+    assert!(assistant.get("reasoning_content").is_none());
+}

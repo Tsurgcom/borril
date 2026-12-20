@@ -781,6 +781,7 @@ fn convert_openai_messages(
             let mut reasoning_details: Option<Value> = None;
             let mut tool_calls: Vec<Value> = Vec::new();
             let mut trailing_fragments: Vec<Value> = Vec::new();
+            let mut tool_extra_content: HashMap<&str, Value> = HashMap::new();
 
             for block in &msg.blocks {
                 match block {
@@ -788,7 +789,15 @@ fn convert_openai_messages(
                         text_buf.push_str(text);
                     }
                     ProjectedBlock::Thinking(rb) => {
-                        if rb.provider_kind == "compat_reasoning" {
+                        if rb.provider_kind == TOOL_EXTRA_CONTENT_KIND {
+                            if let Some(call_id) = rb.id.as_deref()
+                                && let Some(sig) = &rb.signature
+                                && let Ok(val) = serde_json::from_str::<Value>(sig)
+                                && val.is_object()
+                            {
+                                tool_extra_content.insert(call_id, val);
+                            }
+                        } else if rb.provider_kind == "compat_reasoning" {
                             if let Some(t) = &rb.text
                                 && !t.is_empty()
                             {
@@ -834,6 +843,16 @@ fn convert_openai_messages(
                 }
             }
 
+            for call in &mut tool_calls {
+                if let Some(extra) = call
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| tool_extra_content.remove(id))
+                {
+                    call["extra_content"] = extra;
+                }
+            }
+
             if !text_buf.is_empty() || !tool_calls.is_empty() {
                 let mut obj = Map::new();
                 obj.insert("role".into(), json!("assistant"));
@@ -861,13 +880,17 @@ fn convert_openai_messages(
     }
 }
 
+const TOOL_EXTRA_CONTENT_KIND: &str = "compat_tool_extra_content";
+
 #[derive(Default)]
 struct OpenAiToolAccumulator {
     call_id: String,
     name: String,
     args_buf: String,
+    extra_content: Option<Value>,
     started_emitted: bool,
     ready_emitted: bool,
+    extra_emitted: bool,
 }
 
 struct OpenAiCompatStreamHandler {
@@ -1007,6 +1030,29 @@ impl OpenAiCompatStreamHandler {
     fn flush_pending_tools(&mut self, out: &mut Vec<ProviderEvent>) {
         for (&index, acc) in self.tools.iter_mut() {
             Self::flush_tool_ready(index, acc, false, out);
+            if !acc.ready_emitted || acc.extra_emitted {
+                continue;
+            }
+            let Some(signature) = acc
+                .extra_content
+                .as_ref()
+                .and_then(|extra| serde_json::to_string(extra).ok())
+            else {
+                continue;
+            };
+            acc.extra_emitted = true;
+            let call_id = if acc.call_id.is_empty() {
+                format!("call_{index}")
+            } else {
+                acc.call_id.clone()
+            };
+            out.push(ProviderEvent::ReasoningBlock(ReasoningBlock {
+                provider_kind: TOOL_EXTRA_CONTENT_KIND.into(),
+                id: Some(call_id),
+                text: None,
+                signature: Some(signature),
+                encrypted_content: None,
+            }));
         }
     }
 }
@@ -1138,6 +1184,9 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
                         && acc.name.is_empty()
                     {
                         acc.name = name.to_string();
+                    }
+                    if let Some(extra) = tc.get("extra_content").filter(|v| v.is_object()) {
+                        acc.extra_content = Some(extra.clone());
                     }
                     if !acc.started_emitted && !acc.name.is_empty() {
                         acc.started_emitted = true;
