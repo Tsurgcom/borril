@@ -8,7 +8,9 @@ use borril_providers::http_common::{
     HttpTransportConfig, MAX_IMAGE_BYTES, PreparedImage, prepare_image_block, render_layer1_system,
     render_layer2_epoch,
 };
-use borril_providers::openai_compat::build_openai_compat_request_body;
+use borril_providers::openai_compat::{
+    build_openai_compat_request_body, build_openai_compat_request_body_with_model,
+};
 use borril_providers::openai_responses::build_openai_responses_request_body;
 use borril_providers::{
     AnthropicConfig, AnthropicMessagesProvider, CacheRetention, ModelCatalog, ModelProvider,
@@ -620,6 +622,26 @@ fn catalog_flags_decide_whether_a_schema_format_and_images_are_sent() {
     );
     assert_eq!(vision["response_format"]["type"], "json_schema");
     assert!(vision["messages"].to_string().contains("iVBORw0KGgo="));
+
+    let catalog = ModelCatalog::with_builtin_defaults();
+    catalog
+        .merge_json_str(
+            r#"{"providers":{"groq":{"models":{"silent-1":{"context_window":32000}}}}}"#,
+        )
+        .unwrap();
+    let silent = catalog.resolve_model(Some("groq"), "silent-1");
+    assert!(silent.known);
+    assert!(silent.accepts_output_schema());
+    assert!(silent.accepts_images());
+    let silent_body = build_openai_compat_request_body_with_model(
+        &groq,
+        &session("silent-1"),
+        &req,
+        &silent,
+        None,
+    );
+    assert_eq!(silent_body["response_format"]["type"], "json_schema");
+    assert!(silent_body["messages"].to_string().contains("iVBORw0KGgo="));
 }
 
 #[test]
@@ -2250,7 +2272,7 @@ fn tool_result_image_attachments_render_on_all_three_adapters() {
     let compat = build_openai_compat_request_body(
         &OpenAiCompatConfig::deepseek("sk-ds-test"),
         &SessionConfig {
-            model: "deepseek-v4-pro".into(),
+            model: "vision-preview-1".into(),
             prompt_cache_key: None,
             cache_retention: CacheRetention::Standard,
         },
