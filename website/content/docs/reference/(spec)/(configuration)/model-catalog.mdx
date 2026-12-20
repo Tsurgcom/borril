@@ -94,7 +94,7 @@ A provider whose `api_key_env` is empty needs no key (including a local `openai_
 | `deprecated` | boolean | — | Marks a model the provider is retiring. |
 | `extra` | any | — | Free-form data kept with the model. |
 
-`capabilities` keys:
+`capabilities` keys. A key a model leaves out comes from its provider's `model_defaults`, then the catalog's; without either, a listed model accepts only text and gets no strict structured output, so set `input_modalities` and `structured_output` on a model you add.
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -102,10 +102,10 @@ A provider whose `api_key_env` is empty needs no key (including a local `openai_
 | `reasoning_efforts` | list of strings | — | The efforts it accepts, such as `low`, `medium`, `high`, `xhigh` and `max`. |
 | `adaptive_thinking` | boolean | — | The model decides how long to think. |
 | `thinking_always_on` | boolean | — | Reasoning can't be turned off. |
-| `input_modalities` | list of strings | — | `text`, `image`, `pdf` and so on. |
+| `input_modalities` | list of strings | — | `text`, `image`, `pdf` and so on. A listed model without `image` gets a short text note in place of each image. |
 | `output_modalities` | list of strings | — | What the model produces. |
-| `tool_call` | boolean | — | The model can call tools. |
-| `structured_output` | boolean | — | The model can follow a JSON schema for its answer. |
+| `tool_call` | boolean | — | The model can call tools. Reported to clients; Borril sends tools either way. |
+| `structured_output` | boolean | — | The model can follow a JSON schema for its answer. Borril requests strict structured output for an `output_schema` only when this is true or the model isn't listed; otherwise the schema reaches the model through the prompt alone. |
 | `strict_tools` | boolean | — | The provider enforces tool schemas. |
 | `web_search` | boolean | — | The provider can run a web search with its own search tool. |
 | `prompt_cache` | boolean | — | The provider caches prompts. |

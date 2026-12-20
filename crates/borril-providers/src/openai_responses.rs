@@ -4,10 +4,10 @@ use crate::http_common::{
     PreparedImage, RedactedBodyKeys, RedactedHeaders, RedactedSecret, SseDialectHandler,
     StreamControl, build_auth_header_value, build_http_client_or_default, build_sse_headers,
     classify_http_error, classify_stream_error, drive_sse_stream, endpoint_url, env_non_empty,
-    format_value_text, parse_tool_arguments, prepare_audio_block, prepare_image_block,
-    prepare_strict_json_schema, prompt_cache_key_for_retention, render_compaction_summary,
-    render_fragment_text, render_layer1_system, render_layer2_epoch, required_env_non_empty,
-    response_error_parts, send_post_json, send_post_json_checked,
+    format_value_text, images_for_model, parse_tool_arguments, prepare_audio_block,
+    prepare_image_block, prepare_strict_json_schema, prompt_cache_key_for_retention,
+    render_compaction_summary, render_fragment_text, render_layer1_system, render_layer2_epoch,
+    required_env_non_empty, response_error_parts, send_post_json, send_post_json_checked,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -457,6 +457,8 @@ pub fn build_openai_responses_request_body_with_model(
     function_call_ids: Option<&HashMap<String, (String, String)>>,
 ) -> Value {
     let caps = &model_info.capabilities;
+    let readable = images_for_model(req, model_info);
+    let req: &ProjectedRequest = &readable;
 
     let mut instructions = render_layer1_system(req);
     if let Some(layer2) = render_layer2_epoch(req) {
@@ -573,6 +575,7 @@ pub fn build_openai_responses_request_body_with_model(
     if let Some(schema) = req
         .layer1_output_schema
         .as_ref()
+        .filter(|_| model_info.accepts_output_schema())
         .and_then(prepare_strict_json_schema)
     {
         body.insert(

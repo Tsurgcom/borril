@@ -1,8 +1,8 @@
 ## Models are data
 
-**Decision.** Providers, models, capabilities and prices come from a JSON catalog that users can layer and override. Only the three wire adapters are code.
+**Decision.** Providers, models, capabilities and prices come from a JSON catalog that users can layer and override. Only the three wire adapters are code. The adapters honour the capabilities that change a request: a listed model without `structured_output` gets its output schema through the prompt only, and one without `image` input gets a text note in place of each image. A model the catalog doesn't list is sent both, as before.
 
-**Why.** New models appear every week. Adding one, or pointing at a local server with negotiated prices, shouldn't need a release.
+**Why.** New models appear every week. Adding one, or pointing at a local server with negotiated prices, shouldn't need a release. A capability the catalog records but no request respects is a promise the docs make and the provider breaks: a provider that rejects a schema format or an image fails every turn, where the prompt alone would have worked. Falling back quietly costs a stricter answer format or an image the model couldn't read anyway; an unlisted model keeps the old behaviour because the catalog knows nothing about it.
 
 **Code.** [crates/borril-providers/src/catalog.rs](../../crates/borril-providers/src/catalog.rs), [crates/borril-providers/data/models.default.json](../../crates/borril-providers/data/models.default.json)
 

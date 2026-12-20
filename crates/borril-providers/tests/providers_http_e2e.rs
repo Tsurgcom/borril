@@ -566,6 +566,63 @@ fn anthropic_c3_system_placement_and_empty_text_filtering_and_tool_id_normalizat
 }
 
 #[test]
+fn catalog_flags_decide_whether_a_schema_format_and_images_are_sent() {
+    let mut req = sample_projected_request();
+    req.layer1_output_schema = Some(json!({
+        "type": "object",
+        "properties": { "answer": { "type": "string" } },
+        "required": ["answer"]
+    }));
+    req.layer3_messages = vec![ProjectedMessage {
+        seq: 1,
+        role: ProjectedRole::User,
+        blocks: vec![
+            ProjectedBlock::Text {
+                text: "Grade this photo".into(),
+            },
+            ProjectedBlock::Image {
+                media_type: "image/png".into(),
+                data_or_url: "iVBORw0KGgo=".into(),
+            },
+        ],
+        repair_id: None,
+    }];
+    let session = |model: &str| SessionConfig {
+        model: model.into(),
+        prompt_cache_key: None,
+        cache_retention: CacheRetention::Standard,
+    };
+
+    let responses = OpenAiResponsesConfig::new("sk-test");
+    let pro =
+        build_openai_responses_request_body(&responses, &session("gpt-5.2-pro"), &req, None, 0);
+    assert!(pro.get("text").is_none(), "{pro}");
+    let unlisted = build_openai_responses_request_body(
+        &responses,
+        &session("totally-unknown-model-v9"),
+        &req,
+        None,
+        0,
+    );
+    assert_eq!(unlisted["text"]["format"]["type"], "json_schema");
+
+    let groq = OpenAiCompatConfig::groq("gsk-test");
+    let text_only = build_openai_compat_request_body(&groq, &session("llama-3.1-8b-instant"), &req);
+    assert!(text_only.get("response_format").is_none(), "{text_only}");
+    let sent = text_only["messages"].to_string();
+    assert!(!sent.contains("iVBORw0KGgo="), "{sent}");
+    assert!(sent.contains("does not accept images"), "{sent}");
+
+    let vision = build_openai_compat_request_body(
+        &OpenAiCompatConfig::openai("sk-test"),
+        &session("gpt-4o"),
+        &req,
+    );
+    assert_eq!(vision["response_format"]["type"], "json_schema");
+    assert!(vision["messages"].to_string().contains("iVBORw0KGgo="));
+}
+
+#[test]
 fn openai_places_compaction_summary_in_a_user_message() {
     let mut request = sample_projected_request();
     request.compaction_summary = Some("History reference".into());

@@ -158,6 +158,18 @@ impl ModelInfo {
         self.max_input_tokens
             .map_or(self.context_window, |limit| limit.min(self.context_window))
     }
+
+    /// Returns whether a request may ask the provider for strict JSON-schema output: the
+    /// catalog lists the model with `structured_output`, or doesn't list it at all.
+    pub fn accepts_output_schema(&self) -> bool {
+        !self.known || self.capabilities.structured_output
+    }
+
+    /// Returns whether a request may send the model images: the catalog lists the model with
+    /// `image` among its input modalities, or doesn't list it at all.
+    pub fn accepts_images(&self) -> bool {
+        !self.known || self.capabilities.supports_vision()
+    }
 }
 
 impl Default for ModelInfo {
