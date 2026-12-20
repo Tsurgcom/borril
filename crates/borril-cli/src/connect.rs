@@ -339,13 +339,18 @@ pub fn guard_keys(runtime: &BorrilRuntime, given: &GivenCredentials) {
 }
 
 /// A model of `provider` to switch to: the coding agent's default when it is that
-/// provider's, else the provider's first model in the catalog.
+/// provider's, else the provider's first model in the catalog that is not deprecated, else
+/// its first model.
 pub fn model_for(catalog: &ModelCatalog, provider: &str) -> Option<String> {
     if borril_agent::DEFAULT_MODEL.split_once('/').map(|(p, _)| p) == Some(provider) {
         return Some(borril_agent::DEFAULT_MODEL.to_string());
     }
     let info = catalog.provider(provider)?;
-    info.models.keys().next().map(|m| format!("{provider}/{m}"))
+    info.models
+        .iter()
+        .find(|(_, model)| !model.deprecated)
+        .or_else(|| info.models.iter().next())
+        .map(|(m, _)| format!("{provider}/{m}"))
 }
 
 /// Loads the stored credentials for a runtime the CLI starts, printing what the keychain
@@ -617,6 +622,19 @@ pub async fn launch_with_loaded(
 mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    #[test]
+    fn switching_to_a_provider_picks_a_model_that_is_not_deprecated() {
+        let catalog = ModelCatalog::with_builtin_defaults();
+        for info in catalog.providers() {
+            if !info.models.values().any(|m| !m.deprecated) {
+                continue;
+            }
+            let picked = model_for(&catalog, &info.id).unwrap();
+            let name = picked.split_once('/').unwrap().1;
+            assert!(!info.models[name].deprecated, "{picked}");
+        }
+    }
 
     #[test]
     fn escaping_the_key_prompt_cancels_connect_cleanly() {
