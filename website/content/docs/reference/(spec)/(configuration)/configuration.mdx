@@ -71,7 +71,7 @@ max_output_tokens = 4096
 pricing = { input = 0.10, output = 0.40 }
 ```
 
-The catalog is built in this order: the built-in catalog, then `BORRIL_MODELS`, then `models_file` and `models_files`, then `[catalog]`, then `borrild --models` files, then `[daemon] models` files.
+The catalog is built in this order: the built-in catalog, then `BORRIL_MODELS`, then `models_file` and `models_files`, then `[catalog]`, then `[daemon] models` files, then `borrild --models` files.
 
 ## Limits
 
@@ -183,7 +183,7 @@ A server has exactly one of `command` and `url`. `headers` applies only to a `ur
 | `coding_root` | path | — | Project directory of the built-in `coding` plugin. Its tools read, write and run commands there on the host. Without it, no `coding` plugin is offered. Must be a directory. Flag: `--coding-root`. |
 | `coding_sandbox` | boolean | `false` | `true` runs the `coding` plugin's `bash` in bubblewrap with the project writable. Flag: `--coding-sandbox`. |
 | `coding_secret_paths` | list of strings | `[]` | Path patterns, such as `"secrets/**"` or `"~/.aws/**"`, of files the `coding` plugin treats as secret: their values are masked in reads and every later result, and `bash` refuses to print or copy them unless a person approves. `--coding-secret-path` flags are added after these. |
-| `models` | list of paths | — | More catalog files. They are added after the `--models` files. Flag: `--models`. |
+| `models` | list of paths | — | More catalog files. They are added before the `--models` files, so a flag's file wins. Flag: `--models`. |
 | `log_format` | `"text"` or `"json"` | `json` in production, `text` in development | Log line format. Flag: `--log-format`. |
 | `log_level` | string | `RUST_LOG`, then `warn,borrild=info,borril_plugins::wasm=info` | Log filter, such as `"warn,borrild=info"`. Flag: `--log-level`. |
 | `confirm_allow_all` | boolean | `false` | `true` lets production register an agent whose permission mode is `allow_all`. Flag: `--confirm-allow-all`. |
