@@ -1347,7 +1347,7 @@ mod tests {
         assert!(err.contains("tool 'tagged'"), "{err}");
         let newtype = tool_spec_of(&tool_fn(
             "newtype",
-            |_args: NewtypeArgs, _cx: ToolCx| async move { Ok(json!({})) },
+            |args: NewtypeArgs, _cx: ToolCx| async move { Ok(json!({ "text": args.0 })) },
         ));
         assert!(check_object_parameters(&newtype).is_err());
         let wrapped = tool_spec_of(&tool_fn(
