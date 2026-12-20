@@ -23,6 +23,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// How long a hook may run when its `timeout` is not set.
 pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The longest `timeout` a hook may set, in seconds: one day.
+pub const MAX_HOOK_TIMEOUT_SECS: u64 = 86_400;
+
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const BLOCK_EXIT: i32 = 2;
 const READ_GRACE: Duration = Duration::from_millis(500);
@@ -123,9 +126,15 @@ pub fn parse_hooks(value: &Value) -> Result<Vec<HookDef>, String> {
                 "matcher" => matcher = Some(text()?),
                 "command" => command = Some(text()?),
                 "timeout" => {
-                    let secs = value.as_u64().filter(|s| *s > 0).ok_or_else(|| {
-                        format!("{at}.timeout must be a positive whole number of seconds")
-                    })?;
+                    let secs = value
+                        .as_u64()
+                        .filter(|s| (1..=MAX_HOOK_TIMEOUT_SECS).contains(s))
+                        .ok_or_else(|| {
+                            format!(
+                                "{at}.timeout must be a whole number of seconds from 1 to \
+                                 {MAX_HOOK_TIMEOUT_SECS}"
+                            )
+                        })?;
                     timeout = Duration::from_secs(secs);
                 }
                 other => {
@@ -544,9 +553,13 @@ impl ShellHooks {
     pub fn time_budget(&self) -> Duration {
         let mut sums: BTreeMap<HookEvent, Duration> = BTreeMap::new();
         for hook in self.user.iter().chain(&self.project) {
-            *sums.entry(hook.event).or_default() += hook.timeout;
+            let sum = sums.entry(hook.event).or_default();
+            *sum = sum.saturating_add(hook.timeout);
         }
-        sums.into_values().max().unwrap_or_default() + Duration::from_secs(5)
+        sums.into_values()
+            .max()
+            .unwrap_or_default()
+            .saturating_add(Duration::from_secs(5))
     }
 
     fn active(&self, event: HookEvent, tool: Option<&str>) -> Vec<&HookDef> {
@@ -888,10 +901,34 @@ mod tests {
             json!([{ "event": "before_tool", "command": "x", "approve": true }]),
             json!([{ "event": "after_turn", "command": "x", "matcher": "bash" }]),
             json!([{ "event": "after_tool", "command": "x", "timeout": 0 }]),
+            json!([{ "event": "after_tool", "command": "x", "timeout": 86_401 }]),
+            json!([{ "event": "after_tool", "command": "x", "timeout": 7_000_000_000_000_000_000u64 }]),
             json!([{ "event": "after_tool", "command": " " }]),
         ] {
             assert!(parse_hooks(&bad).is_err(), "{bad}");
         }
+        let longest = parse_hooks(&json!([
+            { "event": "after_turn", "command": "x", "timeout": MAX_HOOK_TIMEOUT_SECS }
+        ]))
+        .unwrap();
+        assert_eq!(
+            longest[0].timeout,
+            Duration::from_secs(MAX_HOOK_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn the_time_budget_saturates_instead_of_overflowing() {
+        let huge = hook("true", Duration::from_secs(u64::MAX / 2));
+        let hooks = ShellHooks::new(
+            temp_root("budget"),
+            vec![huge.clone(), huge.clone()],
+            vec![huge],
+            Arc::new(AtomicBool::new(false)),
+            String::new(),
+            Arc::new(|_| {}),
+        );
+        assert_eq!(hooks.time_budget(), Duration::MAX);
     }
 
     #[test]

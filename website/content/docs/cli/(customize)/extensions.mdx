@@ -117,7 +117,7 @@ command = "notify-send 'borril agent' 'Turn finished'"
 | `event` | yes | `before_tool`, `after_tool` or `after_turn`. |
 | `command` | yes | The shell command, run with `sh -c` in the project root. |
 | `matcher` | no | The tool names it runs for: `*` matches any characters and `\|` separates alternatives, as in `bash\|mcp__*`. Every tool when left out. Only tool events take one. |
-| `timeout` | no | Seconds the hook may run before it is stopped. Default `60`. |
+| `timeout` | no | Seconds the hook may run before it is stopped, from `1` to `86400` (one day). Default `60`. |
 
 A hook runs as you, with your environment, outside the `bash` sandbox. It gets the event as one JSON object on standard input:
 
