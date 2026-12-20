@@ -332,7 +332,7 @@ fn render_openai_responses(req: &ProjectedRequest) -> Value {
     };
     let info = ModelCatalog::builtin_shared().resolve_model(Some("openai"), &session.model);
     build_openai_responses_request_body_with_model(
-        &config, &session, req, &info, None, 0, None, None,
+        &config, &session, req, &info, None, 0, None, None, None,
     )
 }
 

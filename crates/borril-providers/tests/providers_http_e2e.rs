@@ -2593,3 +2593,106 @@ async fn compat_replays_each_tool_call_extra_content_on_that_call() {
     assert!(calls[2].get("extra_content").is_none());
     assert!(assistant.get("reasoning_content").is_none());
 }
+
+fn text_message(seq: u64, role: ProjectedRole, text: &str) -> ProjectedMessage {
+    ProjectedMessage {
+        seq,
+        role,
+        blocks: vec![ProjectedBlock::Text { text: text.into() }],
+        repair_id: None,
+    }
+}
+
+fn responses_text_sse(id: &str, delta_type: &str, text: &str, terminal: &str) -> String {
+    format!(
+        concat!(
+            "event: response.created\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{id}\"}}}}\n\n",
+            "event: {dt}\ndata: {{\"type\":\"{dt}\",\"delta\":\"{text}\"}}\n\n",
+            "event: {term}\ndata: {{\"type\":\"{term}\",\"response\":{{\"id\":\"{id}\",\"incomplete_details\":{{\"reason\":\"max_output_tokens\"}}}}}}\n\n"
+        ),
+        id = id,
+        dt = delta_type,
+        text = text,
+        term = terminal,
+    )
+}
+
+#[tokio::test]
+async fn responses_chain_resends_assistant_replies_the_chained_response_did_not_produce() {
+    let text = "response.output_text.delta";
+    let done = "response.completed";
+    let (base_url, seen, server) = spawn_mock_http_server(vec![
+        MockResponse::sse_200(&responses_text_sse("resp_1", text, "Hi there", done)),
+        MockResponse::sse_200(&responses_text_sse(
+            "resp_2",
+            "response.refusal.delta",
+            "I can't help with that.",
+            done,
+        )),
+        MockResponse::sse_200(&responses_text_sse("resp_3", text, "Berlin", done)),
+        MockResponse::sse_200(&responses_text_sse(
+            "resp_4",
+            text,
+            "PARTIAL ESSAY",
+            "response.incomplete",
+        )),
+        MockResponse::sse_200(&responses_text_sse("resp_5", text, "Done", done)),
+    ])
+    .await;
+
+    let mut cfg = OpenAiResponsesConfig::new("sk-test");
+    cfg.base_url = format!("{base_url}/v1");
+    let provider = OpenAiResponsesProvider::new(cfg);
+    let mut session = provider
+        .open_session(SessionConfig {
+            model: "gpt-5.5".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        })
+        .await
+        .unwrap();
+
+    let history = [
+        text_message(1, ProjectedRole::User, "hi"),
+        text_message(2, ProjectedRole::Assistant, "Hi there"),
+        text_message(3, ProjectedRole::User, "capital of France?"),
+        text_message(4, ProjectedRole::Assistant, "FALLBACK ANSWER"),
+        text_message(5, ProjectedRole::User, "and Germany?"),
+        text_message(6, ProjectedRole::Assistant, "Berlin"),
+        text_message(7, ProjectedRole::User, "write an essay"),
+        text_message(8, ProjectedRole::Assistant, "PARTIAL ESSAY"),
+        text_message(9, ProjectedRole::User, "continue"),
+    ];
+    for upto in [1, 3, 5, 7, 9] {
+        let mut req = sample_projected_request();
+        req.layer3_messages = history[..upto].to_vec();
+        let evs: Vec<_> = session
+            .stream(req, CancellationToken::new())
+            .await
+            .unwrap()
+            .collect()
+            .await;
+        assert_eq!(count_terminal_events(&evs), 1);
+    }
+    server.await.unwrap();
+
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 5);
+    let input = |i: usize| captured[i]["input"].to_string();
+
+    assert_eq!(captured[1]["previous_response_id"], "resp_1");
+    assert!(!input(1).contains("Hi there"));
+
+    assert!(captured[2].get("previous_response_id").is_none());
+    assert!(input(2).contains("FALLBACK ANSWER"));
+    assert!(input(2).contains("\"hi\""));
+
+    assert_eq!(captured[3]["previous_response_id"], "resp_3");
+    assert!(!input(3).contains("Berlin"));
+
+    assert_eq!(captured[4]["previous_response_id"], "resp_3");
+    assert!(!input(4).contains("Berlin"));
+    assert!(input(4).contains("write an essay"));
+    assert!(input(4).contains("PARTIAL ESSAY"));
+    assert!(input(4).contains("continue"));
+}
