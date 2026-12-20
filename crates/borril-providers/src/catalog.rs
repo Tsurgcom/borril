@@ -218,17 +218,25 @@ impl ProviderInfo {
     }
 
     pub fn cache_mode(&self) -> CacheMode {
-        match self.option_str("cache_mode") {
-            Some("ExplicitBreakpoints") | Some("explicit_breakpoints") => {
-                CacheMode::ExplicitBreakpoints
-            }
-            Some("ExplicitHandle") | Some("explicit_handle") => CacheMode::ExplicitHandle,
-            Some("LocalSlot") | Some("local_slot") => CacheMode::LocalSlot,
-            _ => match self.api {
+        match self
+            .option_str("cache_mode")
+            .and_then(parse_cache_mode_option)
+        {
+            Some(mode) => mode,
+            None => match self.api {
                 ProviderApi::AnthropicMessages => CacheMode::ExplicitBreakpoints,
                 ProviderApi::OpenAiResponses | ProviderApi::OpenAiChat => CacheMode::ImplicitPrefix,
             },
         }
+    }
+}
+
+fn parse_cache_mode_option(value: &str) -> Option<CacheMode> {
+    match value {
+        "ExplicitBreakpoints" | "explicit_breakpoints" => Some(CacheMode::ExplicitBreakpoints),
+        "ExplicitHandle" | "explicit_handle" => Some(CacheMode::ExplicitHandle),
+        "LocalSlot" | "local_slot" => Some(CacheMode::LocalSlot),
+        _ => None,
     }
 }
 
@@ -1718,7 +1726,11 @@ fn normalize_provider_alias(id: &str) -> String {
 
 fn is_local_provider_patch(pp: &ProviderPatch) -> bool {
     if let Some(opts) = &pp.options
-        && opts.get("cache_mode").and_then(Value::as_str) == Some("LocalSlot")
+        && opts
+            .get("cache_mode")
+            .and_then(Value::as_str)
+            .and_then(parse_cache_mode_option)
+            == Some(CacheMode::LocalSlot)
     {
         return true;
     }
@@ -2213,5 +2225,31 @@ mod tests {
         assert!(resolved.known);
         assert_eq!(resolved.context_window, 400_000);
         assert!(resolved.capabilities.reasoning);
+    }
+
+    #[test]
+    fn snake_case_local_slot_keeps_a_local_model_off_hosted_entries() {
+        for spelling in ["LocalSlot", "local_slot"] {
+            let cat = ModelCatalog::with_builtin_defaults();
+            cat.merge_json_str(&format!(
+                r#"{{"providers": {{"mylocal": {{
+                    "api": "openai_chat",
+                    "base_url": "http://127.0.0.1:9/v1",
+                    "options": {{"cache_mode": "{spelling}"}}
+                }}}}}}"#
+            ))
+            .unwrap();
+            assert!(
+                cat.resolve_model(Some("openai"), "gpt-5.2")
+                    .pricing
+                    .is_some()
+            );
+            let resolved = cat.resolve_model(Some("mylocal"), "gpt-5.2");
+            assert!(resolved.pricing.is_none(), "{spelling}");
+            assert!(
+                resolved.capabilities.reasoning_efforts.is_empty(),
+                "{spelling}"
+            );
+        }
     }
 }
