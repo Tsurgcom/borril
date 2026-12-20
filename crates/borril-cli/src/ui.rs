@@ -3757,6 +3757,11 @@ impl<W: Write> Ui<W> {
         self.list_files();
     }
 
+    fn files_listed(&mut self, files: Vec<String>) {
+        self.listing_files = false;
+        self.editor.set_files(files);
+    }
+
     fn list_files(&mut self) {
         if self.listing_files || !self.editor.wants_files() {
             return;
@@ -4094,7 +4099,7 @@ pub async fn run<W: Write>(
                 now_frame = true;
             }
             Some(files) = files_rx.recv() => {
-                ui.editor.set_files(files);
+                ui.files_listed(files);
                 now_frame = true;
             }
             () = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() => {
@@ -7194,7 +7199,11 @@ mod tests {
         let sent = tokio::time::timeout(std::time::Duration::from_secs(30), listed.recv())
             .await
             .expect("the file listing was never sent");
-        assert!(sent.is_some());
+        ui.files_listed(sent.unwrap());
+        assert!(!ui.listing_files);
+        ui.editor.files_changed();
+        ui.on_paste("x @");
+        assert!(ui.listing_files);
     }
 
     #[tokio::test]
