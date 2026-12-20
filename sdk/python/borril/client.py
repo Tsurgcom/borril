@@ -82,6 +82,8 @@ from .types import (
     rpc_error,
 )
 from .wire import (
+    CURSOR_EXPIRED_CODE,
+    CURSOR_INVALID_CODE,
     MAX_PRINCIPAL_CHARS,
     MIN_PROTOCOL_VERSION,
     PROTOCOL_VERSION,
@@ -1426,14 +1428,22 @@ class BorrilClient:
     async def _resubscribe(self) -> None:
         for inst_id, slots in list(self._subscribers.items()):
             for slot in list(slots):
-                reply = await self.subscribe(
-                    inst_id,
-                    after_seq=slot.after_seq,
-                    turn_id=slot.turn_id,
-                    subscribe_deltas=slot.subscribe_deltas,
-                    until_terminal=slot.until_terminal,
-                    stream_id=slot.stream_id,
-                )
+                try:
+                    reply = await self.subscribe(
+                        inst_id,
+                        after_seq=slot.after_seq,
+                        turn_id=slot.turn_id,
+                        subscribe_deltas=slot.subscribe_deltas,
+                        until_terminal=slot.until_terminal,
+                        stream_id=slot.stream_id,
+                    )
+                except BorrilRpcError as exc:
+                    if exc.code not in (CURSOR_EXPIRED_CODE, CURSOR_INVALID_CODE):
+                        raise
+                    self._unsubscribe_slot(inst_id, slot)
+                    slot.subscription_id = None
+                    slot.queue.put_nowait(_StreamClosed(error=exc))
+                    continue
                 sub_id = reply.get("subscription_id")
                 if slot not in self._subscribers.get(inst_id, []):
                     if (
@@ -2900,7 +2910,8 @@ class BorrilClient:
 
         Raises:
             BorrilRpcError: The daemon refused the cursor, as `subscribe`
-                describes.
+                describes, also when resubscribing after a reconnect, for
+                example because the session was deleted meanwhile.
             TimeoutError: The subscription was idle for `idle_timeout`.
             ConnectionError: The connection closed and could not be restored.
         """

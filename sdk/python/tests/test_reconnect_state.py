@@ -100,6 +100,44 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(slot_a.subscription_id, "sub-1")
         self.assertEqual(slot_b.subscription_id, "sub-2")
 
+    async def test_resubscribe_ends_only_the_slot_whose_cursor_expired(
+        self,
+    ) -> None:
+        client = BorrilClient()
+        gone = _SubscriberSlot(queue=asyncio.Queue(), after_seq=1)
+        kept = _SubscriberSlot(queue=asyncio.Queue(), after_seq=2)
+        client._subscribe_slot("a:gone", gone)
+        client._subscribe_slot("a:kept", kept)
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            if params["instance_id"] == "a:gone":
+                raise client_module.rpc_error(-32016, "cursor expired")
+            return {"subscription_id": "sub-kept"}
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        await client._resubscribe()
+
+        self.assertNotIn("a:gone", client._subscribers)
+        self.assertNotIn(gone.stream_id, client._streams)
+        closed = gone.queue.get_nowait()
+        assert isinstance(closed, client_module._StreamClosed)
+        self.assertIsInstance(closed.error, BorrilRpcError)
+        assert isinstance(closed.error, BorrilRpcError)
+        self.assertEqual(closed.error.code, -32016)
+        self.assertEqual(kept.subscription_id, "sub-kept")
+
+    async def test_resubscribe_fails_on_other_errors(self) -> None:
+        client = BorrilClient()
+        client._subscribe_slot("a:u", _SubscriberSlot(queue=asyncio.Queue()))
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            raise BorrilRpcError(-32603, "internal")
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        with self.assertRaises(BorrilRpcError):
+            await client._resubscribe()
+        self.assertIn("a:u", client._subscribers)
+
     async def test_full_queue_keeps_durable_events_and_reports_skipped_deltas(
         self,
     ) -> None:

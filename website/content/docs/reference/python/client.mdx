@@ -1911,7 +1911,7 @@ Most hosts want `Agent.on_reply` instead, which delivers the replies of turns th
 
 **Raises:**
 
-- `BorrilRpcError`: The cursor cannot be served (`CURSOR_EXPIRED_CODE` or `CURSOR_INVALID_CODE`).
+- `BorrilRpcError`: The cursor cannot be served (`CURSOR_EXPIRED_CODE` or `CURSOR_INVALID_CODE`), also when the client resubscribes after a reconnect, for example because the session was deleted meanwhile. The client's other subscriptions carry on.
 - `TimeoutError`: The subscription was idle for `idle_timeout`.
 - `ConnectionError`: The connection closed and could not be restored.
 
