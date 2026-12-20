@@ -60,7 +60,7 @@ Markdown uses pulldown-cmark and highlighting uses syntect with its pure-Rust re
 
 **Why.** Every comparable harness lets a person paste a key once and go, and exiting with an error that asks them to export a variable put the key exactly where a command could read it. Reusing one flow for the first run, `/connect` and the import of an exported key keeps the behaviour and the protections the same on every path. Sending a key over the attach socket would hand it to a process the person did not start this session from.
 
-**Consequences.** The catalog has no default model per provider, so switching takes the coding agent's default when it belongs to the provider and otherwise the provider's first catalog model; a provider whose catalog entry lists no models, such as a local server, asks for `/model`. A model chosen on the first run lasts for that run only.
+**Consequences.** The catalog has no default model per provider, so switching takes the coding agent's default when it belongs to the provider and otherwise the provider's first catalog model; a provider whose catalog entry lists no models, such as a local server, asks for `/model`. A model chosen on the first run lasts for that run only. `--base-url` is refused for a provider that needs a key, because a stored URL would send that key somewhere other than the provider; a URL already stored next to a key, from an older build or an edited file, is shown in `--list` and the picker, since it decides where the key goes.
 
 **Code.** [crates/borril-cli/src/connect.rs](../../crates/borril-cli/src/connect.rs), [crates/borril-cli/src/ui.rs](../../crates/borril-cli/src/ui.rs), [crates/borril-cli/src/main.rs](../../crates/borril-cli/src/main.rs)
 
