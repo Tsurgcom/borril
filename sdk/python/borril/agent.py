@@ -1957,9 +1957,10 @@ class Agent:
                 twice; `name` holds a character other than an ASCII letter,
                 digit, `_` or `-`; `name` is missing with a database file,
                 `socket` or `client`; `profile` names no profile; `coding_secret_paths`
-                holds an empty pattern; or `sandbox`, `daemon_args`,
-                `coding_secret_paths` or `profile` is given with `socket` or
-                `client`, whose daemon was configured by whoever started it.
+                holds an empty pattern; or a database file, `borrild_bin`,
+                `otel_file`, `sandbox`, `daemon_args`, `coding_secret_paths`
+                or `profile` is given with `socket` or `client`, whose daemon
+                was configured by whoever started it.
             TypeError: `sandbox` is not a `Sandbox`, `daemon_args` or
                 `coding_secret_paths` is not a sequence of strings, or another
                 option has the wrong type.
@@ -1976,10 +1977,14 @@ class Agent:
             or daemon_args
             or coding_secret_paths
             or profile is not None
+            or str(db) != ":memory:"
+            or borrild_bin is not None
+            or otel_file is not None
         ):
             raise ValueError(
-                "sandbox, daemon_args, coding_secret_paths and profile configure the "
-                "daemon the agent starts; "
+                "db, borrild_bin, otel_file, sandbox, daemon_args, "
+                "coding_secret_paths and profile configure the daemon the agent "
+                "starts; "
                 "with socket or client, pass them to whoever starts that daemon"
             )
         self.model = model

@@ -226,7 +226,7 @@ Where conversations are stored and which daemon runs them. `sandbox`, `daemon_ar
 
 **Raises:**
 
-- `ValueError`: `base_prompt` or `environment` is not a known mode or a `CustomPrompt`; a skill or plugin path holds no valid skill or plugin; two different skills share a name; a plugin is listed twice; `name` holds a character other than an ASCII letter, digit, `_` or `-`; `name` is missing with a database file, `socket` or `client`; `profile` names no profile; `coding_secret_paths` holds an empty pattern; or `sandbox`, `daemon_args`, `coding_secret_paths` or `profile` is given with `socket` or `client`, whose daemon was configured by whoever started it.
+- `ValueError`: `base_prompt` or `environment` is not a known mode or a `CustomPrompt`; a skill or plugin path holds no valid skill or plugin; two different skills share a name; a plugin is listed twice; `name` holds a character other than an ASCII letter, digit, `_` or `-`; `name` is missing with a database file, `socket` or `client`; `profile` names no profile; `coding_secret_paths` holds an empty pattern; or a database file, `borrild_bin`, `otel_file`, `sandbox`, `daemon_args`, `coding_secret_paths` or `profile` is given with `socket` or `client`, whose daemon was configured by whoever started it.
 - `TypeError`: `sandbox` is not a `Sandbox`, `daemon_args` or `coding_secret_paths` is not a sequence of strings, or another option has the wrong type.
 - `OSError`: A skill or plugin file cannot be read.
 

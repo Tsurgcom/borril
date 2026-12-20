@@ -284,7 +284,7 @@ agent = Agent(
 
 ## Connect to a shared daemon
 
-In production run one `borrild` as a service and point the app at its socket. `db`, `sandbox` and `profile` then belong to the daemon's command line (`sandbox`, `profile`, `daemon_args` or `coding_secret_paths` together with `socket=` or `client=` raise `ValueError`), and API keys must be in the daemon's environment.
+In production run one `borrild` as a service and point the app at its socket. `db`, `sandbox` and `profile` then belong to the daemon's command line (`db`, `borrild_bin`, `otel_file`, `sandbox`, `profile`, `daemon_args` or `coding_secret_paths` together with `socket=` or `client=` raise `ValueError`), and API keys must be in the daemon's environment.
 
 ```python
 import os

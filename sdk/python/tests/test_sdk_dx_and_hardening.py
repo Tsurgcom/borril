@@ -655,6 +655,19 @@ class TestAgentNames(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid agent name"):
                 Agent(model="m/x", name=name, db="app.db")
 
+    def test_a_shared_daemon_refuses_options_of_a_private_one(self) -> None:
+        shared = BorrilClient.local()
+        for where in ({"socket": "/tmp/none.sock"}, {"client": shared}):
+            for option in (
+                {"db": "app.db"},
+                {"borrild_bin": "/nonexistent"},
+                {"otel_file": "spans.jsonl"},
+            ):
+                with self.subTest(where=list(where), option=option):
+                    with self.assertRaisesRegex(ValueError, "configure the daemon"):
+                        Agent(model="m/x", name="s", **where, **option)  # type: ignore[arg-type]
+            Agent(model="m/x", name="s", db=":memory:", **where)  # type: ignore[arg-type]
+
 
 class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
     async def test_a_scripted_agent_inspects_a_new_session_and_answers(self) -> None:
