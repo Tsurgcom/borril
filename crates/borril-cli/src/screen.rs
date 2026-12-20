@@ -8,6 +8,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const BEGIN_SYNC: &str = "\u{1b}[?2026h";
 const END_SYNC: &str = "\u{1b}[?2026l";
+const TAB_COLUMNS: usize = 4;
 
 /// How a whole line of text is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -177,6 +178,24 @@ pub fn wrap_marked(spans: &[Span], cols: usize, mark: Option<usize>) -> (Vec<Row
     let mut index = 0;
     for span in spans {
         for c in span.text.chars() {
+            if c == '\t' {
+                for k in 0..TAB_COLUMNS {
+                    if width + 1 > cols && width > 0 {
+                        rows.push(Row::new());
+                        width = 0;
+                    }
+                    if k == 0
+                        && let Some(position) =
+                            mark_position(&mut rows, &mut width, cols, mark, index)
+                    {
+                        at = position;
+                    }
+                    push_char(rows.last_mut().expect("a row"), ' ', span.style);
+                    width += 1;
+                }
+                index += 1;
+                continue;
+            }
             if c.is_control() {
                 if let Some(position) = mark_position(&mut rows, &mut width, cols, mark, index) {
                     at = position;
@@ -427,7 +446,10 @@ fn break_line(row: &mut usize, col: &mut usize, top: &mut usize, rows: usize) {
 
 fn plain_row(prompt: &str, input: &str, cols: usize) -> String {
     let cols = cols.max(1);
-    let raw: String = format!("{}{}", prompt, input.replace('\n', "↵"))
+    let shown = input
+        .replace('\n', "↵")
+        .replace('\t', &" ".repeat(TAB_COLUMNS));
+    let raw: String = format!("{prompt}{shown}")
         .chars()
         .filter(|c| !c.is_control())
         .collect();
@@ -1422,6 +1444,11 @@ mod tests {
         let laid = layout(&hinted, 20, 10);
         assert_eq!(texts(&laid), ["> axy"]);
         assert_eq!((laid.cursor_row, laid.cursor_col), (0, 3));
+
+        let tabbed = layout(&live("> ", "a\tb", 2), 20, 10);
+        assert_eq!(texts(&tabbed), ["> a    b"]);
+        assert_eq!((tabbed.cursor_row, tabbed.cursor_col), (0, 7));
+        assert_eq!(plain_row("> ", "a\tb", 20), "> a    b");
 
         let (rows, at) = wrap_marked(&[Span::new("日本", Style::default())], 1, Some(0));
         assert!(

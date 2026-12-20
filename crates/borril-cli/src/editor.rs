@@ -123,7 +123,11 @@ fn clean_input(text: &str) -> String {
             normalized.push(c);
         }
     }
-    crate::sanitize::clean(&normalized)
+    normalized
+        .split('\t')
+        .map(crate::sanitize::clean)
+        .collect::<Vec<_>>()
+        .join("\t")
 }
 
 fn fuzzy_score(query: &str, name: &str) -> Option<i64> {
@@ -1429,6 +1433,11 @@ mod tests {
         assert_eq!(e.text(), "one\ntwo\nthree\nfour");
         e.set_text("a\rb\r\nc");
         assert_eq!(e.text(), "a\nb\nc");
+        let mut e = Editor::new();
+        e.paste("all:\n\tgo build\nname\tqty\u{1b}[31m\u{200c}");
+        assert_eq!(e.text(), "all:\n\tgo build\nname\tqty\u{200c}");
+        e.set_text("a\tb");
+        assert_eq!(e.text(), "a\tb");
         let mut e = Editor::new();
         typed(&mut e, "éé");
         e.handle(with(KeyCode::Char('z'), KeyModifiers::CONTROL));
