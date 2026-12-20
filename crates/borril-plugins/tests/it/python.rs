@@ -233,6 +233,7 @@ async fn enforces_parse_recursion_time_code_and_output_limits() {
         max_code_bytes: 512,
         max_output_bytes: 512,
         max_concurrency: 1,
+        ..PythonLimits::default()
     };
     let long_code = "x = 1\n".repeat(100);
     let (requests, elapsed) = run_turns_timed(
@@ -312,6 +313,26 @@ async fn truncates_large_results() {
     let text = big["result"].as_str().expect("result is text");
     assert!(text.ends_with("... [truncated]"), "{text}");
     assert!(text.len() < 300, "{}", text.len());
+}
+
+#[tokio::test]
+async fn without_a_worker_calls_run_in_process_with_no_memory_limit() {
+    assert!(PythonPlugin::new().get_worker().is_none());
+    let requests = run_turns(
+        PythonLimits {
+            max_memory_bytes: 16 << 20,
+            ..PythonLimits::default()
+        },
+        vec![vec![(
+            "big",
+            "python",
+            json!({"code": "len('a' * (32 * 10**6))"}),
+        )]],
+    )
+    .await;
+    let (big, is_error) = result(&requests, "big");
+    assert!(!is_error, "{big}");
+    assert_eq!(big["result"], "32000000");
 }
 
 #[tokio::test]

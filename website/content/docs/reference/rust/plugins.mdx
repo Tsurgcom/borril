@@ -116,9 +116,9 @@ The host maintains workspaces with `workspace_dir(&id)`, `lease_workspace(&id)` 
 
 ### PythonPlugin
 
-A Python interpreter linked into the process, for calculations and data processing. Each call starts fresh, with no files, environment or network, and a subset of the standard library. The tool takes `code` and returns `{"result": ..., "output": ...}`. Output is trusted.
+A Python interpreter for calculations and data processing. Each call starts fresh, with no files, environment or network, and a subset of the standard library. The tool takes `code` and returns `{"result": ..., "output": ...}`. Output is trusted.
 
-`PythonPlugin::new()` uses `PythonLimits::default()`, and `limits(PythonLimits)` replaces them.
+`PythonPlugin::new()` uses `PythonLimits::default()`, and `limits(PythonLimits)` replaces them. By default calls run inside the host process. `worker(PythonWorker::new(program))` runs each call in a new process of `program` instead, which applies `max_memory_bytes` on Linux and is killed when the call runs past its time limit or is cancelled. The program's `main` must first call `borrild::run_python_worker_if_requested()`, or check `PYTHON_WORKER_ENV`, limit its memory and call `serve_python_worker` on standard input and output. `borrild::python_worker_for_this_binary()` names the running binary.
 
 | `PythonLimits` field | Default | Bounds |
 | --- | --- | --- |
@@ -127,8 +127,9 @@ A Python interpreter linked into the process, for calculations and data processi
 | `max_code_bytes` | 64 KiB | 1 B to 1 MiB |
 | `max_output_bytes` | 32 KiB | 1 B to 8 MiB |
 | `max_concurrency` | 4 | 1 to 256 |
+| `max_memory_bytes` | 512 MiB | 16 MiB to 1 TiB; applied only with a worker |
 
-`PythonLimits::validate()` checks the bounds. Memory is not capped per call. Put the process under a cgroup or container limit.
+`PythonLimits::validate()` checks the bounds.
 
 ### WebPlugin
 

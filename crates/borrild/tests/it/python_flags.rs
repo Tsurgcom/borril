@@ -1,5 +1,5 @@
 use borril_kernel::{ProjectedBlock, ProjectedRequest, StopReason, TokenUsage};
-use borril_plugins::PythonLimits;
+use borril_plugins::{PythonLimits, PythonWorker};
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::{AgentDef, BorrilRuntime, OutputHygiene, SqliteStore};
 use borrild::BuiltinPlugins;
@@ -31,6 +31,8 @@ fn python_flags_set_limits() {
         "100",
         "--python-max-concurrency",
         "2",
+        "--python-max-memory-mib",
+        "128",
     ])
     .unwrap();
     assert_eq!(
@@ -41,7 +43,13 @@ fn python_flags_set_limits() {
             max_code_bytes: 1024,
             max_output_bytes: 2048,
             max_concurrency: 2,
+            max_memory_bytes: 128 << 20,
         }
+    );
+    assert!(
+        flags(&["--python-max-memory-mib", "1"])
+            .unwrap_err()
+            .contains("memory")
     );
     assert!(
         flags(&["--python-timeout-secs", "0"])
@@ -174,4 +182,45 @@ async fn builtin_python_plugin_runs_with_configured_limits() {
         "{}",
         borril_providers::http_common::render_layer1_system(&requests[0])
     );
+}
+
+#[tokio::test]
+async fn a_worker_call_over_its_memory_limit_fails_and_the_next_call_runs() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![
+            tool_call(
+                "hog",
+                "python",
+                json!({"code": "x = ['a' * (10**7) for _ in range(20)]\nlen(x)"}),
+            ),
+            tool_call("calc", "python", json!({"code": "6 * 7"})),
+            done(),
+        ],
+    ));
+    let rt = BorrilRuntime::new(
+        Arc::new(SqliteStore::open_in_memory().unwrap()),
+        OutputHygiene::default(),
+    );
+    rt.register_provider(provider.clone()).await;
+    let mut plugins = BuiltinPlugins::new("/unused");
+    plugins.python_limits.max_memory_bytes = 64 << 20;
+    plugins.python_worker = Some(PythonWorker::new(env!("CARGO_BIN_EXE_borrild")));
+    borrild::register_builtin_plugins(&rt, &plugins)
+        .await
+        .unwrap();
+    let template = AgentDef::new("analyst")
+        .model("scripted/demo-1")
+        .into_template_spec(&Default::default(), None)
+        .unwrap();
+    rt.register_template_with_plugins(template, &["python".into()], Default::default())
+        .await
+        .unwrap();
+    rt.session("analyst", "u").run("work").await.unwrap();
+    rt.shutdown().await;
+
+    let requests = provider.seen_requests();
+    let hog = tool_result(&requests, "hog");
+    assert!(hog.to_string().to_lowercase().contains("memory"), "{hog}");
+    assert_eq!(tool_result(&requests, "calc")["result"], "42");
 }

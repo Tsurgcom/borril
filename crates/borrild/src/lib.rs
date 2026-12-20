@@ -19,7 +19,8 @@ pub use server::{
 pub use sys::{ExclusiveFileLock, acquire_db_lock, default_socket_path};
 
 use borril_plugins::{
-    Checkpoints, CodingPlugin, OsSandbox, PythonLimits, PythonPlugin, SandboxLimits, SandboxPlugin,
+    Checkpoints, CodingPlugin, OsSandbox, PythonLimits, PythonPlugin, PythonWorker, SandboxLimits,
+    SandboxPlugin,
 };
 use borril_runtime::{BorrilRuntime, RuntimeError};
 use std::path::{Path, PathBuf};
@@ -59,6 +60,10 @@ pub struct BuiltinPlugins {
     pub sandbox_read_only_paths: Vec<PathBuf>,
     /// Resource limits of each sandboxed Python call.
     pub python_limits: PythonLimits,
+    /// The command each Python call runs in, so its memory is capped and a call over its time
+    /// limit is killed, or `None` to run calls in this process without a memory limit. The
+    /// `borrild` and `borril` binaries set it to themselves with [`python_worker_for_this_binary`].
+    pub python_worker: Option<PythonWorker>,
     /// The project directory of the `coding` plugin, which is registered only when this is
     /// set, because its tools read, write and run commands on the host.
     pub coding_root: Option<PathBuf>,
@@ -114,6 +119,7 @@ impl BuiltinPlugins {
             sandbox_sweep_every: Duration::from_secs(60 * 60),
             sandbox_read_only_paths: Vec::new(),
             python_limits: PythonLimits::default(),
+            python_worker: None,
             coding_root: None,
             coding_sealed_paths: Vec::new(),
             coding_secret_paths: Vec::new(),
@@ -205,6 +211,7 @@ impl BuiltinPlugins {
                 "--python-max-output-bytes",
                 "--python-max-recursion",
                 "--python-max-concurrency",
+                "--python-max-memory-mib",
             ];
             if !takes_value.contains(&flag) {
                 return Ok(false);
@@ -231,6 +238,9 @@ impl BuiltinPlugins {
                 "--python-max-concurrency" => {
                     limits.max_concurrency = usize::try_from(number)
                         .map_err(|_| format!("{flag} is too large: {raw}"))?;
+                }
+                "--python-max-memory-mib" => {
+                    limits.max_memory_bytes = number.saturating_mul(MIB);
                 }
                 _ => return Ok(false),
             }
@@ -308,6 +318,55 @@ impl BuiltinPlugins {
     }
 }
 
+fn python_plugin(plugins: &BuiltinPlugins) -> PythonPlugin {
+    let python = PythonPlugin::new().limits(plugins.python_limits.clone());
+    match &plugins.python_worker {
+        Some(worker) => python.worker(worker.clone()),
+        None => python,
+    }
+}
+
+/// Returns the worker command that runs Python calls in a new process of this binary.
+///
+/// Use it only from a binary whose `main` calls [`run_python_worker_if_requested`] first,
+/// as `borrild` and `borril` do. On Linux it names `/proc/self/exe`, so a replaced binary
+/// still starts the running one.
+pub fn python_worker_for_this_binary() -> Option<PythonWorker> {
+    let proc_exe = Path::new("/proc/self/exe");
+    if cfg!(target_os = "linux") && proc_exe.exists() {
+        return Some(PythonWorker::new(proc_exe));
+    }
+    std::env::current_exe().ok().map(PythonWorker::new)
+}
+
+/// Runs this process as a Python worker when the `python` plugin started it as one.
+///
+/// Call it first in `main`, before parsing arguments or starting threads or an async runtime.
+/// When [`borril_plugins::PYTHON_WORKER_ENV`] is set, it limits the process's memory to that
+/// many bytes above what it already holds, runs the one call on standard input, writes the
+/// reply to standard output and returns the exit code; otherwise it returns `None`.
+pub fn run_python_worker_if_requested() -> Option<u8> {
+    let raw = std::env::var_os(borril_plugins::PYTHON_WORKER_ENV)?;
+    let Some(bytes) = raw.to_str().and_then(|s| s.parse::<u64>().ok()) else {
+        eprintln!(
+            "{} must be a number of bytes",
+            borril_plugins::PYTHON_WORKER_ENV
+        );
+        return Some(2);
+    };
+    if let Err(e) = sys::limit_data_memory(bytes) {
+        eprintln!("python worker could not limit its memory: {e}");
+        return Some(1);
+    }
+    match borril_plugins::serve_python_worker(std::io::stdin().lock(), std::io::stdout().lock()) {
+        Ok(()) => Some(0),
+        Err(e) => {
+            eprintln!("python worker: {e}");
+            Some(1)
+        }
+    }
+}
+
 /// Registers the built-in plugins, so templates can enable them by name.
 ///
 /// They are `python`, a sandboxed Python interpreter without files or network, `sandbox`,
@@ -336,9 +395,7 @@ pub async fn register_builtin_plugins(
         borril_plugins::check_read_only_path(&plugins.sandbox_root, path)
             .map_err(RuntimeError::Validation)?;
     }
-    runtime
-        .register_plugin(PythonPlugin::new().limits(plugins.python_limits.clone()))
-        .await?;
+    runtime.register_plugin(python_plugin(plugins)).await?;
     runtime
         .register_plugin(borril_plugins::WebPlugin::new())
         .await?;

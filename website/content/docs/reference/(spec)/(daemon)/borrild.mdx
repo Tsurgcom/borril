@@ -130,7 +130,7 @@ The built-in `sandbox` plugin runs shell commands in bubblewrap with no network.
 
 ### Python plugin
 
-The built-in `python` plugin runs code in a sandboxed interpreter with no files or network. Values must be positive and within the listed range. The time limit is checked between interpreter steps, so one huge operation can overrun it while keeping its concurrency slot. There is no per-call memory limit; cap the daemon's memory instead, for example with systemd's `MemoryMax=`.
+The built-in `python` plugin runs code in a sandboxed interpreter with no files or network. Values must be positive and within the listed range. Each call runs in a new `borrild` process that limits its own memory, on Linux, and is killed when the call goes over its time limit or is cancelled. A call over its memory limit fails with a `MemoryError` tool error, and the daemon and other calls keep running.
 
 | Flag | Value | Default | Description |
 | --- | --- | --- | --- |
@@ -139,6 +139,7 @@ The built-in `python` plugin runs code in a sandboxed interpreter with no files 
 | `--python-max-output-bytes` | `N`, 1 B to 8 MiB | `32768` | Largest output, in bytes. |
 | `--python-max-recursion` | `N`, 1 to 1000 | `200` | Deepest recursion. |
 | `--python-max-concurrency` | `N`, 1 to 256 | `4` | Programs running at once. |
+| `--python-max-memory-mib` | `N`, 16 MiB to 1 TiB | `512` | Memory one program may allocate, in MiB. Also `[daemon] python_max_memory_mib`. |
 
 ### Coding plugin
 

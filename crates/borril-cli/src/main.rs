@@ -3402,6 +3402,9 @@ fn restart_candidates(current: std::io::Result<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = borrild::run_python_worker_if_requested() {
+        return ExitCode::from(code);
+    }
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {

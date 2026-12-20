@@ -68,6 +68,8 @@ journalctl -u borrild
 
 Key unit settings: `User=borril`, `Group=borril`, `EnvironmentFile=-/etc/borril/borrild.env`, `Environment=BORRIL_PROFILE=production`, `Environment=BORRIL_CONFIG=/etc/borril/borril.toml`, `StateDirectory=borril borril/sandbox`, `RuntimeDirectory=borril` (mode 0700), `ConfigurationDirectory=borril`, `ExecStart=/usr/local/bin/borrild`, an `ExecStartPost` loop on `borrild health`, `Restart=on-failure`. It leaves `RestrictNamespaces`/`PrivateUsers` off (bubblewrap needs user namespaces), `ProtectKernelTunables`/`ProtectKernelLogs`/`ProtectHostname` off (they cover files under `/proc`, so bwrap's `--proc` fails with `Can't mount proc on /proc: Operation not permitted`), `RestrictSUIDSGID` off (bwrap then fails with `Can't open source /: Function not implemented`) and `MemoryDenyWriteExecute` off (WASM plugins). The app must run as `borril`.
 
+The built-in `python` plugin runs each call in a new `borrild` process that caps its own memory (`--python-max-memory-mib`, `[daemon] python_max_memory_mib`, default 512, Linux only) and is killed past its time limit; a call over the limit fails with a `MemoryError` tool error and the daemon keeps running. Count `--python-max-concurrency` (default 4) times that limit when sizing `MemoryMax=`.
+
 ## Docker
 
 Image `ghcr.io/tsurgcom/borrild` (tags `1.0`, `latest`): built with Postgres support, distroless, UID/GID 65532, entrypoint `borrild --profile production`, `BORRIL_CONFIG=/etc/borril/borril.toml`, volumes `/var/lib/borril` and `/run/borril`, health check `borrild health --socket /run/borril/borril.sock`. The baked config sets the socket, JSON logs and `sandbox = false` (Docker's seccomp blocks bubblewrap), and no database.

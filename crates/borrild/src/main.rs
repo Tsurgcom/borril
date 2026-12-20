@@ -44,8 +44,17 @@ fn install_logging(flag: Option<String>, format: LogFormat) -> Result<(), String
     installed.map_err(|e| e.to_string())
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(code) = borrild::run_python_worker_if_requested() {
+        std::process::exit(i32::from(code));
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if let [flag] = args.as_slice()
         && (flag == "--version" || flag == "-V")
@@ -87,6 +96,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
+    opts.builtin_plugins.python_worker = borrild::python_worker_for_this_binary();
     if let Err(e) = opts.prepare() {
         eprintln!("{e}");
         std::process::exit(2);

@@ -98,6 +98,27 @@ fn flags_beat_the_config_file_and_production_defaults_to_json_logs() {
     .unwrap_err();
     assert!(err.contains("max_inflight_requests"), "{err}");
     assert!(prepare(&["--max-inflight-requests", "0"]).is_err());
+
+    std::fs::write(&path, "[daemon]\npython_max_memory_mib = 128\n").unwrap();
+    let from_file = prepare(&["--config", path.to_str().unwrap()]).unwrap();
+    assert_eq!(
+        from_file.builtin_plugins.python_limits.max_memory_bytes,
+        128 << 20
+    );
+    let from_flag = prepare(&[
+        "--config",
+        path.to_str().unwrap(),
+        "--python-max-memory-mib",
+        "64",
+    ])
+    .unwrap();
+    assert_eq!(
+        from_flag.builtin_plugins.python_limits.max_memory_bytes,
+        64 << 20
+    );
+    std::fs::write(&path, "[daemon]\npython_max_memory_mib = 1\n").unwrap();
+    let err = prepare(&["--config", path.to_str().unwrap()]).unwrap_err();
+    assert!(err.contains("python_max_memory_mib"), "{err}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
