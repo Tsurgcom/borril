@@ -1888,3 +1888,64 @@ async fn answering_a_nested_subagent_keeps_every_ancestors_mode() {
     assert_eq!(writes.load(Ordering::SeqCst), 1);
     second.shutdown().await;
 }
+
+fn nested_fork_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
+    let result = last_result(request);
+    match (request.layer1_persona.as_str(), result) {
+        ("BOSS", None) => call(
+            "c_mid",
+            "spawn_subagent",
+            json!({"template_id": "mid", "brief": "MID BRIEF"}),
+        ),
+        ("BOSS", Some(_)) => text("boss done"),
+        ("MID", None) => call(
+            "c_leaf",
+            "spawn_subagent",
+            json!({"template_id": "leaf", "brief": "LEAF BRIEF", "warm_fork": true}),
+        ),
+        ("MID", Some(_)) => text("mid done"),
+        _ => text("leaf done"),
+    }
+}
+
+#[tokio::test]
+async fn a_subagent_cannot_warm_fork_the_root_conversation_to_its_own_subagent() {
+    let router = Router::new(nested_fork_script);
+    let rt = BorrilRuntime::builder()
+        .provider(router.clone())
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .subagents(["mid"]),
+        )
+        .agent(
+            AgentDef::new("mid")
+                .model("mock/m1")
+                .instructions("MID")
+                .subagents(["leaf"]),
+        )
+        .agent(AgentDef::new("leaf").model("mock/m1").instructions("LEAF"))
+        .build()
+        .await
+        .unwrap();
+    allow_spawns(&rt, &["boss", "mid", "leaf"]);
+    let session = rt.session("boss", "alice");
+
+    let done = session.run("ROOT PRIVATE MESSAGE").await.unwrap();
+    assert_eq!(done.text, "boss done", "{:?}", done.outcome);
+    assert!(
+        router.requests_for("LEAF").is_empty(),
+        "a nested warm fork started a subagent"
+    );
+    let mid = router.requests_for("MID").last().cloned().unwrap();
+    assert!(
+        result_for(&mid, "c_leaf")
+            .unwrap()
+            .to_string()
+            .contains("warm_fork"),
+        "{:?}",
+        result_for(&mid, "c_leaf")
+    );
+    rt.shutdown().await;
+}

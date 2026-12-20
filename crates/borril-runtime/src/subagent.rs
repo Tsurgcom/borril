@@ -549,6 +549,16 @@ fn input_for(
     }
 }
 
+fn refuse_nested_warm_fork(parent_ctx: &ActorContext) -> Result<(), RuntimeError> {
+    if parent_ctx.instance_id == parent_ctx.root_instance_id {
+        return Ok(());
+    }
+    Err(RuntimeError::Validation(
+        "warm_fork is only available to the top-level agent; a subagent's own subagents start from their brief"
+            .into(),
+    ))
+}
+
 impl RuntimeInner {
     pub(crate) fn is_subagent_live(&self, instance_id: &InstanceId) -> bool {
         self.active_subagents
@@ -820,10 +830,11 @@ impl RuntimeInner {
         let (task, warm_fork) = match req.mode {
             SpawnMode::CleanRoom { brief } => (brief, None),
             SpawnMode::WarmFork { brief } => {
+                refuse_nested_warm_fork(parent_ctx)?;
                 let snap = match shared_warm_fork {
                     Some(s) => s,
                     None => {
-                        self.snapshot_parent_for_warm_fork(&parent_ctx.root_instance_id)
+                        self.snapshot_parent_for_warm_fork(&parent_ctx.instance_id)
                             .await?
                     }
                 };
@@ -1063,9 +1074,12 @@ impl RuntimeInner {
         let needs_warm_fork = reqs
             .iter()
             .any(|r| matches!(r.mode, SpawnMode::WarmFork { .. }));
+        if needs_warm_fork {
+            refuse_nested_warm_fork(parent_ctx)?;
+        }
         let shared_warm_fork = if needs_warm_fork {
             Some(
-                self.snapshot_parent_for_warm_fork(&parent_ctx.root_instance_id)
+                self.snapshot_parent_for_warm_fork(&parent_ctx.instance_id)
                     .await?,
             )
         } else {

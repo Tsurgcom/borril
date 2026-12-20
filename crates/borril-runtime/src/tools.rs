@@ -482,7 +482,7 @@ impl BorrilSpawnSubagentHandler {
                     },
                     "warm_fork": {
                         "type": "boolean",
-                        "description": "If true, share parent conversation prefix via O(1) WarmFork for KV-cache hits."
+                        "description": "If true, start the subagent from a copy of your conversation, which reuses its prompt cache. Only a top-level agent can warm fork; a subagent's own subagents start from their brief."
                     }
                 },
                 "required": ["template_id", "brief"]

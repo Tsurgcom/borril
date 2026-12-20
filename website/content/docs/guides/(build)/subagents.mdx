@@ -92,7 +92,7 @@ The `spawn_subagent` tool takes:
 | `template_id` | Which allowed agent to run. |
 | `brief` | The task and the context the subagent needs. It starts with no other knowledge of the conversation. |
 | `port_id` | Optional input port on the subagent; its first port by default. |
-| `warm_fork` | When true, the subagent starts from a copy of the parent's conversation instead of an empty one, which reuses the provider's prompt cache. |
+| `warm_fork` | When true, the subagent starts from a copy of the parent's conversation instead of an empty one, which reuses the provider's prompt cache. Only the top-level agent can warm fork: a subagent that asks for one gets an error, so its own subagents always start from their brief. |
 
 The result holds the `subagent_id`, its status and the subagent's answer. Write the lead's instructions so the model knows what each subagent is for and what a good brief contains.
 
