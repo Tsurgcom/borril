@@ -576,7 +576,7 @@ All optional: `instance_id`, `root_turn_id`, `turn_id`, `event_type`, `since_ms`
 
 ### metrics.summary
 
-All optional: `instance_id`, `template_id`, `root_turn_id`, `since_ms`, `until_ms`, `group_by`. Result: `{"total_calls", "tokens_in", "tokens_cached", "tokens_cache_write", "tokens_out", "tokens_reasoning", "cache_hit_rate", "avg_latency_ms", "cost_microdollars", "total_cost_usd", "groups"}`. `groups` appears with `group_by`.
+All optional: `instance_id`, `template_id`, `root_turn_id`, `since_ms`, `until_ms`, `group_by`. Result: `{"total_calls", "tokens_in", "tokens_cached", "tokens_cache_write", "tokens_out", "tokens_reasoning", "cache_hit_rate", "avg_latency_ms", "cost_microdollars", "total_cost_usd", "groups"}`. `groups` appears with `group_by`. The totals cover every paid model call: turns, subagents, proactive checks, the permission judge, web searches, compaction and background memory review, the same calls `user.daily_spend` counts.
 
 ### artifact.get
 

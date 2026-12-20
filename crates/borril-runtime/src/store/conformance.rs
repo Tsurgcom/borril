@@ -2120,6 +2120,36 @@ async fn artifacts_and_traces_are_listed_per_instance<B: ConformanceBackend>(
         .unwrap();
     assert_eq!(by_turn.total_calls, 1);
 
+    for (event_type, cost) in [
+        (super::TRACE_COMPACTION_CALL, 5),
+        (super::TRACE_REVIEW_CALL, 6),
+    ] {
+        let paid = TraceRecord {
+            event_type: event_type.into(),
+            tokens_in: 10,
+            cost_microdollars: cost,
+            ..turn_trace(&id, "t3")
+        };
+        store.append_trace(&paid).await.unwrap();
+    }
+    let background = store
+        .metrics_summary(&MetricsQuery {
+            instance_id: Some(id.canonical()),
+            root_turn_id: Some("t3".into()),
+            ..MetricsQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            background.total_calls,
+            background.tokens_in,
+            background.cost_microdollars
+        ),
+        (2, 20, 11),
+        "compaction and review calls count like every other paid call"
+    );
+
     let proactive = TraceRecord {
         event_type: super::TRACE_PROACTIVE_CHECK.into(),
         ..turn_trace(&id, "")

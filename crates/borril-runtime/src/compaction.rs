@@ -871,7 +871,7 @@ pub(crate) async fn record_compaction_cost(
             instance_id.canonical(),
             turn_id.to_string(),
             root_turn_id.to_string(),
-            "compaction_call",
+            crate::store::TRACE_COMPACTION_CALL,
             now_epoch_ms(),
         )
         .with_model_usage(
