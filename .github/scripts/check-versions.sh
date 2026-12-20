@@ -319,5 +319,24 @@ check_error_code - OUT_OF_SCOPE_CODE
 check_error_code - CURSOR_INVALID_CODE
 check_error_code - CURSOR_EXPIRED_CODE
 
+docs_dirs=(website/content skills)
+protocol_version="$(rust_wire_string "$wire_rust" PROTOCOL_VERSION)"
+min_protocol_version="$(rust_wire_string "$wire_rust" MIN_PROTOCOL_VERSION)"
+release_series="${cargo_version%.*}"
+
+check_docs_samples() {
+	local pattern="$1" expected="$2" what="$3" line
+	while IFS= read -r line; do
+		fail "the docs show $what other than '$expected': $line"
+	done < <(grep -rnoE "$pattern" "${docs_dirs[@]}" | grep -vF "$expected" || true)
+}
+
+check_docs_samples "daemon supports '[0-9.]+'\.\.='[0-9.]+'" \
+	"daemon supports '$min_protocol_version'..='$protocol_version'" "a daemon protocol range"
+check_docs_samples "borril [0-9]+\.[0-9]+\.[0-9]+ \(protocol [0-9.]+\)" \
+	"borril $cargo_version (protocol $protocol_version)" "a borril version line"
+check_docs_samples "borrild [0-9]+\.[0-9]+\.[0-9]+" "borrild $cargo_version" "a borrild version"
+check_docs_samples "ghcr\.io/tsurgcom/borrild:[0-9.]+" "ghcr.io/tsurgcom/borrild:$release_series" "an image tag"
+
 [ "$failed" = 0 ] || exit 1
 echo "$cargo_version"

@@ -90,7 +90,7 @@ The first request on a connection must be `host.hello`. Before it, only `daemon.
 | `role` | string | `"host"` | `host`, `client` or `observer`. See [Roles](#roles). |
 | `observer` | boolean | — | Older form of `role`: `true` means `observer`. `role` wins. |
 | `label` | string | — | A name other clients see for your answers and messages, such as `"left terminal"`. Control characters are removed and it is cut to 64 characters. |
-| `takeover` | boolean | `false` | Replace a live host connection instead of failing with `-32005`. |
+| `takeover` | boolean | `false` | Join alongside a live host connection instead of failing with `-32005`. See [Roles](#roles). |
 | `scope` | object | — | From `0.16`, for a `client` or `observer`: the sessions this connection may reach, `{"keys": ["…"]}` with at least one non-empty key, or a non-empty `{"key_prefix": "…"}`. See [Scope](#scope). Below `0.16`, on a host, or empty, it fails with `-32602`. |
 | `capabilities.ordered_requests` | boolean | `false` | Handle your requests one at a time, in the order sent. |
 | `capabilities.opt_out_notifications` | list of strings | `[]` | Notification methods you never want. |
@@ -140,7 +140,7 @@ A version mismatch fails `host.hello` with `-32002`. See [Versioning](#versionin
 
 A connection's role decides which methods it may call. An unknown `role` fails `host.hello` with `-32602`. A method refused by role fails with `-32013` and `data` `{"method", "role"}` (`-32002` below `0.16`).
 
-- **host**: registers agents, tools, hooks and providers, and runs tool calls. One host connection is live at a time. A second `host.hello` with role `host` fails with `-32005` ("another host connection is already active") unless it passes `takeover: true`.
+- **host**: registers agents, tools, hooks and providers, and runs tool calls. A `host.hello` with role `host` while another host connection is live fails with `-32005` ("another host connection is already active") unless it passes `takeover: true`. With `takeover`, the new connection joins as a host and becomes the default host for callbacks that have no recorded owner. The earlier host keeps its role, and the tools and hooks it registered still run on it, until it disconnects.
 - **client**: talks to agents the host registered. It sends, steers and cancels, answers approvals, undoes and redoes, switches the model and permission mode and runs commands. It can't change tools, templates, plugins, hooks or configuration.
 - **observer**: reads state, history and events, and changes nothing.
 
@@ -280,7 +280,7 @@ No params. `daemon.stats` returns the same.
 
 ```json
 {
-  "status": "ok", "profile": "development", "version": "0.3.0", "protocol_version": "0.17",
+  "status": "ok", "profile": "development", "version": "1.0.0", "protocol_version": "0.17",
   "daemon_boot_id": "d43423c4-…", "pid": 412932, "uptime_ms": 1,
   "connected_peers": 1, "callback_peer_id": 1, "resident_instances": 0, "active_turns": 0,
   "active_subagents": 0, "pending_host_callbacks": 0, "max_inflight_requests": 64,
@@ -412,7 +412,7 @@ Strict. Registers an agent, or replaces it, from a flat description. This is wha
 | `reasoning_effort` | string | — | `none`, `low`, `medium`, `high`, `max` or `adaptive`. |
 | `port_id` | string | `"chat"` | The input port. |
 | `stream_mode` | string | `"LiveText"` | `LiveText`, `BufferedGated` or `LiveWithRollback`. |
-| `output_schema` | object | — | JSON Schema the final answer must match. |
+| `output_schema` | object | — | JSON Schema the model is asked to answer with. Borril adds it to the prompt and requests strict structured output where the provider supports it. It does not validate the answer. |
 | `max_steps_per_turn`, `max_turn_model_calls`, `wrap_up_warning_permille`, `wrap_up_steps` | limit | unset | A number, `"unlimited"` or `null` for the runtime's value. |
 | `max_turn_spend_microdollars`, `wrap_up_allowance_microdollars` | limit | unset | Micro-dollars, `"unlimited"` or `null`. |
 | `wrap_up_notice_amounts` | boolean | — | See the limit of the same name. |
@@ -554,7 +554,7 @@ On 0.15 a record is `{"instance_id", "event_seq", "turn_id", "event", "created_a
 
 ### instance.history
 
-Params `instance_id`, `after_seq` (default `0`), `limit` (default `100`, at most 1000). Result: `{"entries": […], "latest_seq"}`. On client and observer connections, the text of user messages is redacted.
+Params `instance_id`, `after_seq` (default `0`), `limit` (default `100`, at most 1000). Result: `{"entries": […], "latest_seq"}`. On client and observer connections, credentials in user messages, steers and text attachments are masked, as in tool output. The rest of the text is returned as written.
 
 ### instance.inspect
 

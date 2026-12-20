@@ -174,7 +174,7 @@ struct ListArgs {
 /// stdout/stderr (truncated output keeps the beginning and the tail). Commands run non-interactively
 /// without a TTY, so avoid interactive prompts and pagers, and scope test/build commands to keep
 /// output concise. Set `run_in_background` for servers or long jobs (inspect with `bash_output`,
-/// stop with `bash_stop`). Prefer `read`, `edit`, `multi_edit`, `write`, `glob`, and `grep` over
+/// stop with `bash_stop`). Prefer `read`, `edit`, `edit_lines`, `multi_edit`, `write`, `glob`, and `grep` over
 /// shell file-reading or text-editing commands.
 #[derive(Deserialize, JsonSchema)]
 struct BashArgs {
@@ -213,8 +213,8 @@ struct BashStopArgs {
     background_id: String,
 }
 
-/// Project tools for a coding agent: read, write, edit, multi_edit, glob, grep, list and
-/// bash, bound to one directory on the host.
+/// Project tools for a coding agent: read, view_image, write, edit, edit_lines, multi_edit,
+/// glob, grep, list and bash, bound to one directory on the host.
 ///
 /// Relative paths resolve against the project root. Each tool declares its path or command
 /// argument, so permission rules such as `edit(src/**)` or `bash(cargo test*)` can match its
@@ -362,11 +362,11 @@ impl CodingPlugin {
     /// `~/.ssh/**`, as secret. `read` and `grep` show such a file with every credential in it
     /// replaced by `***`, and the values are recorded with [`ToolCx::secrets`], so they are
     /// masked in every later result and a call that would send one off the machine asks a
-    /// person first, whatever the mode and the rules. `write`, `edit` and `multi_edit` refuse
-    /// to put `***` where a masked value was. A `bash` command that names such a file to a
-    /// program that prints or copies it is refused unless a person approved it, because
-    /// what a program prints from a file can't be masked reliably. Whether such a file may be
-    /// read at all is up to the permission rules.
+    /// person first, whatever the mode and the rules. `write`, `edit`, `edit_lines` and
+    /// `multi_edit` refuse to put `***` where a masked value was. A `bash` command that names
+    /// such a file to a program that prints or copies it is refused unless a person approved
+    /// it, because what a program prints from a file can't be masked reliably. Whether such a
+    /// file may be read at all is up to the permission rules.
     pub fn secret_path(mut self, pattern: impl Into<String>) -> Self {
         self.secrets.push(pattern.into());
         self

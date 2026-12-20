@@ -366,7 +366,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 | Field | Checks |
 | --- | --- |
-| `outcome_kind` | `completed`, `suspended`, `gate_failed` or `failed` |
+| `outcome_kind` | `completed`, `budget_exhausted`, `suspended`, `gate_failed` or `failed` |
 | `failure_code` | the failure code of a failed turn |
 | `response_contains`, `response_not_contains` | substrings of the answer |
 | `tools_used`, `tools_not_used` | tool names called, or never called |

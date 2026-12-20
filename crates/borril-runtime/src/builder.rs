@@ -491,7 +491,8 @@ impl BorrilRuntime {
     /// # Errors
     ///
     /// Returns [`RuntimeError::Validation`] if the agent names no model or provider, a tool it
-    /// carries conflicts with a registered one, or a plugin it enables is unknown.
+    /// carries conflicts with a registered one, or a plugin it enables is unknown, and
+    /// [`RuntimeError::UnknownProvider`] if its model names a provider that is not registered.
     ///
     /// # Examples
     ///

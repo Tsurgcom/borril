@@ -214,7 +214,7 @@ writable_paths = ["/var/cache/sccache"]
 
 [[agent.hooks]]
 event = "after_tool"
-matcher = "write|edit|multi_edit"
+matcher = "write|edit|edit_lines|multi_edit"
 command = "cargo fmt"
 ```
 

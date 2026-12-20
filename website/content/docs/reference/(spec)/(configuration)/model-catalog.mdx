@@ -12,7 +12,7 @@ The catalog is built from layers, each merged field by field over the one before
 1. The built-in catalog, compiled into every binary. Its models are listed [below](#built-in-models).
 2. Files named in `BORRIL_MODELS`, separated by `:`.
 3. The config file's `models_file`, `models_files` and `[catalog]` table. See [Configuration](/docs/reference/configuration#catalog).
-4. `borrild --models` files, then `[daemon] models` files.
+4. `[daemon] models` files, then `borrild --models` files.
 5. In Rust, documents you merge with `ModelCatalog::merge_file`, `merge_document` or `refresh_remote`.
 
 A later layer changes only the fields it sets. A provider or model it doesn't name stays as it was.

@@ -133,7 +133,7 @@ async with attach("support.db", label="support-console") as client:
 
 An approval reaches every attached process. The first valid answer wins, and every process learns who gave it. When the owner exits, an attached terminal that can run the agent itself, such as `borril repl` on the same agent file, takes over the database, and recovery resumes the turn the owner left.
 
-The socket accepts only processes of the owner's OS user, so attaching is for your own terminals and tools, not for sharing an agent between people. Postgres databases have no attach socket. See [borril attach](/docs/cli/attach) and [Web apps](/docs/guides/web-apps).
+The socket accepts only processes of the owner's OS user, so attaching is for your own terminals and tools, not for sharing an agent between people. Postgres databases have no attach socket. See [Attach to a running agent](/docs/cli/attach) and [Web apps](/docs/guides/web-apps).
 
 ## Next steps
 

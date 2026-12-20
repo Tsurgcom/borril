@@ -105,7 +105,7 @@ A production runtime needs a durable store: `build` fails with an in-memory stor
 pub async fn build(self) -> Result<BorrilRuntime, RuntimeError>
 ```
 
-Opens the store, registers providers, tools, plugins and agents, recovers instances that a previous process left mid-turn, and starts the background sweeps. It fails with `RuntimeError::Validation` when an agent names an unknown tool, plugin or provider, two tools of one name differ, a time zone is unknown, or the production profile has no durable store, and with `RuntimeError::Store` when the store can't be opened.
+Opens the store, registers providers, tools, plugins and agents, recovers instances that a previous process left mid-turn, and starts the background sweeps. It fails with `RuntimeError::UnknownProvider` when an agent's model names a provider that is not registered, with `RuntimeError::Validation` when an agent names an unknown tool or plugin, two tools of one name differ, a time zone is unknown, or the production profile has no durable store, and with `RuntimeError::Store` when the store can't be opened.
 
 ## RuntimeConfig
 
@@ -203,6 +203,7 @@ A running runtime changes some of these with `set_tool_timeout`, `set_max_tool_t
 | `SubagentDepthExceeded { depth, max_depth }` | Subagents nested too deep. |
 | `Draining` | The runtime is shutting down. |
 | `InvalidResume { instance_id, interaction_id }` | The session is not suspended on that interaction. |
+| `AlreadyAnswered(Box<AnswerRecord>)` | Another answer already resumed the interaction. It carries the winning answer. |
 | `Deleting(String)`, `NotFound(String)` | The instance or its whole agent is being deleted, or the instance has nothing stored. |
 | `AgentDeletionIncomplete { agent, deleted, source }` | `delete_agent` stopped partway. `deleted` holds what it already removed; retry to finish. |
 | `PluginCleanup { plugin, instance_id, message }` | A plugin couldn't remove an instance's data during deletion. The deletion is retried. |

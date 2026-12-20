@@ -30,7 +30,7 @@ A length prefix is simpler and safer to parse than delimiters: no escaping, no s
 
 ## The handshake
 
-The first request on a connection is `host.hello`. The peer names a protocol version, optionally a range, and a role. The daemon negotiates the highest version both sides support within its own range, `0.1` to `0.15`, and refuses a version outside it. Features introduced in later protocol versions, such as richer live events, are sent only to peers that negotiated those versions, so an older SDK never receives events it cannot parse.
+The first request on a connection is `host.hello`. The peer names a protocol version, optionally a range, and a role. The daemon negotiates the highest version both sides support within its own range, `0.15` to `0.17`, and refuses a version outside it. Features introduced in later protocol versions, such as richer live events, are sent only to peers that negotiated those versions, so an older SDK never receives events it cannot parse.
 
 ## Roles
 

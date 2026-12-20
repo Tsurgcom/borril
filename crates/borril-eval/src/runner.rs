@@ -69,10 +69,11 @@ impl RunRecord {
             TurnOutcome::Completed { output, .. } => {
                 self.failure_code = None;
                 self.suspended_interaction_kind = None;
-                self.response_text = if !streamed_text.is_empty() {
+                let answer = value_to_text(output);
+                self.response_text = if answer.is_empty() {
                     streamed_text.to_string()
                 } else {
-                    value_to_text(output)
+                    answer
                 };
             }
             TurnOutcome::BudgetExhausted { output, .. } => {

@@ -31,7 +31,7 @@ Rust hosts that embed the runtime enable the feature on `borril-runtime`:
 
 ```toml title="Cargo.toml"
 [dependencies]
-borril-runtime = { version = "0.3", features = ["postgres"] }
+borril-runtime = { version = "1.0", features = ["postgres"] }
 ```
 
 ## Connect to Postgres
@@ -114,7 +114,7 @@ The same rules apply on both: every tool call is stored before it runs, and ever
 | --- | --- | --- |
 | Claim on the database | a file lock next to the database | an advisory lock per schema |
 | Leases left by a crashed daemon | taken over at once, since the file lock proves the old process is gone | waited out for one lease period before recovery resumes the turn |
-| Attach socket for `borril attach` and `borril repl` | yes | no |
+| Attach socket for `borril repl`, `borril chat`, `borril agent` and `borril.attach()` | yes | no |
 | Default sandbox directory | next to the database file | none: `--sandbox-root` is required, or `--no-sandbox` |
 | Default coding checkpoints directory | next to the database file | none |
 | Backup before a schema upgrade | taken and verified by Borril | yours to take with `pg_dump` |
@@ -127,7 +127,7 @@ A Postgres advisory lock proves less than a file lock. If a daemon's connection 
 
 ### No attach socket
 
-On SQLite, the daemon serves an attach socket next to the database so `borril attach` and other terminals of the same user can join a running session. A Postgres database can be shared by processes on several machines, and a Unix socket only reaches one machine, so a daemon on Postgres serves no attach socket. Your application still connects to the daemon's main socket as usual.
+On SQLite, the daemon serves an attach socket next to the database so `borril repl` and other terminals of the same user can join a running session. A Postgres database can be shared by processes on several machines, and a Unix socket only reaches one machine, so a daemon on Postgres serves no attach socket. Your application still connects to the daemon's main socket as usual.
 
 ## Upgrade a Postgres database
 

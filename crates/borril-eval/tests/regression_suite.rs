@@ -323,6 +323,74 @@ async fn run_case_03_pos_single_tool_and_arg_boundary() -> CaseReport {
     )
 }
 
+async fn run_case_38_pos_response_is_the_final_answer_only() -> CaseReport {
+    let started = Instant::now();
+    let expects = EvalExpects {
+        outcome_kind: Some("completed".into()),
+        response_contains: vec!["sunny".into()],
+        response_not_contains: vec!["Checking".into()],
+        tools_used: vec!["lookup_weather".into()],
+        ..Default::default()
+    };
+
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let mut narrated_call = vec![ProviderEvent::TextDelta("Checking the weather.".into())];
+    narrated_call.extend(RecordingProvider::tool_call_turn(vec![(
+        "c_weather".into(),
+        "lookup_weather".into(),
+        json!({"city": "Lisbon"}),
+    )]));
+    let primary = Arc::new(RecordingProvider::new(
+        "primary",
+        vec![narrated_call, RecordingProvider::text_turn("It is sunny.")],
+    ));
+    let log = RecordingToolLog::new();
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_tool(
+        "lookup_weather",
+        Arc::new(RecordingTool::static_ok(
+            "lookup_weather",
+            json!({"sky": "clear"}),
+            log.clone(),
+        )),
+    )
+    .await;
+
+    let mut tpl = base_template("primary");
+    tpl.tools = vec![tool_spec(
+        "lookup_weather",
+        "Look up the weather",
+        ConcurrencyClass::ReadOnlyParallel,
+        TrustLevel::Trusted,
+        false,
+    )];
+    rt.register_template(tpl).await.unwrap();
+
+    let id = InstanceId::new("tutor", "eval-38");
+    let (_, mut rx) = rt
+        .dispatch(&id, "ask", json!({"q": "weather in Lisbon"}), None, None)
+        .await
+        .unwrap();
+    let cap = collect_turn_events(&mut rx, TEST_TIMEOUT).await.unwrap();
+    let record = build_run_record(&rt, &id, &cap, &primary, None, Some(&log))
+        .await
+        .unwrap();
+    assert_eq!(record.response_text, "It is sunny.");
+    grade_case(
+        "pos_response_is_the_final_answer_only",
+        "Text streamed before a tool call is not graded as part of the answer",
+        &expects,
+        record,
+        started,
+    )
+}
+
+#[tokio::test]
+async fn eval_38_pos_response_is_the_final_answer_only() {
+    assert_case_passed(run_case_38_pos_response_is_the_final_answer_only().await);
+}
+
 async fn run_case_04_pos_multi_tool_batch_order() -> CaseReport {
     let started = Instant::now();
     let expects = EvalExpects {
@@ -3255,14 +3323,15 @@ async fn ci_full_regression_suite_100_percent_gate() {
     suite.push(run_case_35_pos_stage1_mechanical_compaction_zero_llm_and_verbatim_recovery().await);
     suite.push(run_case_36_pos_stage2_structured_compaction_retains_bookmarks_and_facts().await);
     suite.push(run_case_37_pos_token_efficiency_dedup_and_prefix_stability().await);
+    suite.push(run_case_38_pos_response_is_the_final_answer_only().await);
 
-    assert_eq!(suite.total_count(), 37);
-    assert_eq!(suite.passed_count(), 37);
+    assert_eq!(suite.total_count(), 38);
+    assert_eq!(suite.passed_count(), 38);
     assert_eq!(suite.failed_count(), 0);
     assert_eq!(suite.exit_code(), 0);
 
     let md = suite.to_markdown_table();
-    assert!(md.contains("37/37 passed (100.0%)"));
+    assert!(md.contains("38/38 passed (100.0%)"));
     assert!(md.contains("pos_basic_completion"));
     assert!(md.contains("pos_turn_aborted_fragment_projected"));
     assert!(md.contains("pos_stage1_mechanical_compaction_zero_llm_and_verbatim_recovery"));
@@ -3270,8 +3339,8 @@ async fn ci_full_regression_suite_100_percent_gate() {
     assert!(md.contains("pos_token_efficiency_dedup_and_prefix_stability"));
 
     let json_report = suite.to_json().unwrap();
-    assert_eq!(json_report["total"], 37);
-    assert_eq!(json_report["passed"], 37);
+    assert_eq!(json_report["total"], 38);
+    assert_eq!(json_report["passed"], 38);
     assert_eq!(json_report["failed"], 0);
     assert_eq!(json_report["exit_code"], 0);
 }
