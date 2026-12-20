@@ -60,7 +60,7 @@ fn is_bidi(c: char) -> bool {
     matches!(
         c,
         '\u{061c}'
-            | '\u{200b}'..='\u{200f}'
+            | '\u{200e}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}'
             | '\u{2060}'
             | '\u{2066}'..='\u{2069}'
@@ -183,11 +183,22 @@ mod tests {
         assert_eq!(clean("a\u{9b}2Jb"), "ab");
         assert_eq!(clean("left\u{202e}thgir"), "leftthgir");
         assert_eq!(
-            clean("ace\u{061c}mark \u{200b}zw \u{2060}wj \u{feff}bom"),
-            "acemark zw wj bom"
+            clean("ace\u{061c}mark \u{200e}lrm \u{2066}iso \u{2060}wj \u{feff}bom"),
+            "acemark lrm iso wj bom"
         );
         assert_eq!(clean("one\ntwo\tthree"), "one\ntwo    three");
         assert_eq!(clean("\u{1b}(Bok"), "ok");
+    }
+
+    #[test]
+    fn joiners_and_zero_width_spaces_are_kept() {
+        let persian = "می\u{200c}خواهم";
+        assert_eq!(clean(persian), persian);
+        let family = "👨\u{200d}👩\u{200d}👧";
+        assert_eq!(clean(family), family);
+        assert_eq!(clean("a\u{200b}b"), "a\u{200b}b");
+        assert_eq!(printable(family).collect::<String>(), family);
+        assert_eq!(clean("a\u{200f}b\u{202e}c\u{2066}d"), "abcd");
     }
 
     #[test]
