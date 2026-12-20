@@ -33,7 +33,7 @@ borril connect --list                                       # what is stored, ne
 
 - An agent is a definition plus a user, with one conversation per user. `--user <ID>` picks the user (default: your login name). Sending to another user's agent needs `--write`, otherwise: `borril: ana is not your login name, so its agent is read-only; pass --write to send to ana's agent` (exit 2).
 - `--temp`: run in memory, keep nothing.
-- Database: the agent's own `db`, else `--db`, else `STEM.borril.db` beside the file (or `$BORRIL_HOME/STEM.borril.db` when `BORRIL_HOME` is set). Add `*.borril.db*` to `.gitignore`.
+- Database: `--db`, else the agent's own `db`, else `STEM.borril.db` beside the file (or `$BORRIL_HOME/STEM.borril.db` when `BORRIL_HOME` is set). Add `*.borril.db*` to `.gitignore`.
 - Chat and coding-agent data live under `$BORRIL_HOME`, else `$XDG_DATA_HOME/borril`, else `~/.local/share/borril`. Point `BORRIL_HOME` at a scratch directory when experimenting.
 
 ## borril run
