@@ -493,6 +493,60 @@ class TestSdkHardeningAndAgentDxE2E(unittest.IsolatedAsyncioTestCase):
             proc.send_signal(signal.SIGTERM)
             await asyncio.wait_for(proc.wait(), timeout=5.0)
 
+    async def test_a_host_that_returns_without_its_hooks_drops_them(self) -> None:
+        sock = (
+            Path(tempfile.gettempdir()) / f"borril_py_hook_back_{uuid.uuid4().hex}.sock"
+        )
+        proc = await spawn_borrild(sock)
+        ran: list[str] = []
+
+        def host(with_hook: bool) -> BorrilClient:
+            client = BorrilClient.connect_uds(sock, host_id="returning-app")
+
+            @client.tool(description="t")
+            async def t(x: str) -> dict:
+                ran.append(x)
+                return {"ok": x}
+
+            if with_hook:
+
+                @client.hook("before_tool")
+                async def bt(inp: dict) -> dict:
+                    return {"action": "allow"}
+
+            client.add_provider(
+                ProviderSpec.scripted("sp", [[("t", {"x": "1"})], "done"])
+            )
+            client.add_template(
+                Template(
+                    id="a",
+                    persona="p",
+                    model_policy=ModelPolicy(
+                        primary=ModelRef(provider="sp", model="m")
+                    ),
+                    allowed_tools=[t],
+                    ports=[Port(id="chat")],
+                )
+            )
+            return client
+
+        try:
+            async with host(True) as first:
+                self.assertEqual(
+                    (await first.daemon_stats())["active_hooks"], ["before_tool"]
+                )
+                async for _ in first.dispatch_stream("a:u1", "chat", "go"):
+                    pass
+            self.assertEqual(ran, ["1"])
+            async with host(False) as second:
+                self.assertEqual((await second.daemon_stats())["active_hooks"], [])
+                async for _ in second.dispatch_stream("a:u2", "chat", "go"):
+                    pass
+            self.assertEqual(ran, ["1", "1"])
+        finally:
+            proc.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+
     async def test_uds_subscribe_stream_and_rpc_timeout(self) -> None:
         step1_sse = (
             "event: message_start\n"

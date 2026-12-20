@@ -447,6 +447,8 @@ Strict. Registers an agent from the runtime's full template structure: `id`, `ve
 
 Result: `{"ok": true, "hooks", "timeout_ms"}`. See [`host.invoke_hook`](#hostinvoke_hook).
 
+A host's hooks outlive its connection, so a call that comes while it is away fails as `on_error` says. A host that connects again under the same `host_id` keeps them until it calls `registry.register_hooks` again; `hooks: []` drops them. The Python SDK sends its current list, empty included, every time it connects. `active_hooks` in `daemon.stats` counts these kept hooks too.
+
 ### registry.list
 
 Param `include`: a list of sections to return, out of `providers`, `skills`, `tools`, `mounts`, `templates`, `plugins`, `hooks` and `catalog`. Unset, all of them. The result has one key per section.

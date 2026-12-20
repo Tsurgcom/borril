@@ -1227,7 +1227,7 @@ class BorrilClient:
             await self.register_template(template)
         for template_id, params in simple_templates:
             await self._send_upsert_template(template_id, params)
-        if include_hooks and self._hooks:
+        if include_hooks:
             await self.register_hooks()
 
     def _require_protocol(self, feature: str, required: str) -> None:

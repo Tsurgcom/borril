@@ -428,11 +428,7 @@ impl PeerRpcHub {
     pub async fn active_hook_names(&self) -> Vec<String> {
         let hooks = self.hooks.read().await;
         let mut set: HashSet<String> = HashSet::new();
-        for reg in hooks
-            .iter()
-            .filter(|(key, _)| matches!(key, HookOwnerKey::Conn(_)))
-            .map(|(_, reg)| reg)
-        {
+        for reg in hooks.values() {
             for h in &reg.enabled_hooks {
                 set.insert(h.clone());
             }
@@ -1779,7 +1775,7 @@ mod tests {
         );
 
         hub.detach_peer(2).await;
-        assert!(hub.active_hook_names().await.is_empty());
+        assert_eq!(hub.active_hook_names().await, vec!["after_tool"]);
         let (_, hooks) = hub
             .resolve_hook_owner("t:x")
             .await
@@ -1805,8 +1801,9 @@ mod tests {
             .await;
 
         hub.detach_peer(1).await;
-        assert!(hub.active_hook_names().await.is_empty());
-        let hooks = RemoteHostHooks::new(Arc::new(hub));
+        assert_eq!(hub.active_hook_names().await, vec!["before_tool"]);
+        let hub = Arc::new(hub);
+        let hooks = RemoteHostHooks::new(hub.clone());
         let decision = hooks
             .before_tool(BeforeToolInput {
                 instance_id: "t:x".into(),
@@ -1821,6 +1818,27 @@ mod tests {
             matches!(decision, BeforeToolDecision::Deny { .. }),
             "{decision:?}"
         );
+
+        hub.register_connection(peer(2)).await;
+        hub.promote_host_peer(2, "solo".into(), false)
+            .await
+            .unwrap();
+        hub.record_template_owner("t".into(), 2, &HashSet::from([2]), &[], owner(2, "solo"))
+            .await;
+        hub.set_owner_hooks(&owner(2, "solo"), None).await;
+        assert!(hub.active_hook_names().await.is_empty());
+        assert!(hub.resolve_hook_owner("t:x").await.is_none());
+        let decision = hooks
+            .before_tool(BeforeToolInput {
+                instance_id: "t:x".into(),
+                turn_id: "turn".into(),
+                call_id: "c".into(),
+                tool_name: "web_search".into(),
+                args: json!({}),
+                approved: false,
+            })
+            .await;
+        assert_eq!(decision, BeforeToolDecision::Allow);
     }
 
     #[tokio::test]
