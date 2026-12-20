@@ -303,20 +303,31 @@ impl Fetcher {
             }));
         }
         let (bytes, cut_bytes) = self.read_body(response, deadline, cx).await?;
-        let body = String::from_utf8_lossy(&bytes);
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        drop(bytes);
         let html = kind.contains("html")
             || (kind.is_empty()
                 && body.trim_start().get(..15).is_some_and(|s| {
                     s.to_ascii_lowercase().starts_with("<!doctype html")
                         || s.to_ascii_lowercase().starts_with("<html")
                 }));
-        let (title, text) = if html {
-            let page = html::to_markdown(&body, Some(&url));
-            (page.title, page.text)
-        } else {
-            (None, body.into_owned())
-        };
-        let (content, cut_chars) = shorten(&text, self.max_chars, prompt);
+        let base = url.clone();
+        let max_chars = self.max_chars;
+        let question = prompt.map(str::to_owned);
+        let (title, content, cut_chars) = crate::blocking::spawn_blocking(
+            move || {
+                let (title, text) = if html {
+                    let page = html::to_markdown(&body, Some(&base));
+                    (page.title, page.text)
+                } else {
+                    (None, body)
+                };
+                let (content, cut_chars) = shorten(&text, max_chars, question.as_deref());
+                Ok((title, content, cut_chars))
+            },
+            |e| ToolError::fatal(format!("converting the page failed: {e}")),
+        )
+        .await?;
         let mut result = json!({
             "url": url.as_str(),
             "status": status.as_u16(),
