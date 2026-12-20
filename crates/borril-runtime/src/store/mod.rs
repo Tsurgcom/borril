@@ -114,7 +114,8 @@ pub struct RetentionPolicy {
     pub created_before_ms: Option<u64>,
     /// Prunes only this instance's rows; `None` prunes every instance.
     pub instance_id: Option<String>,
-    /// Prunes stored artifacts.
+    /// Prunes stored artifacts, keeping those the instance's live context or compaction summary
+    /// still names.
     pub prune_artifacts: bool,
     /// Prunes model call traces.
     pub prune_traces: bool,

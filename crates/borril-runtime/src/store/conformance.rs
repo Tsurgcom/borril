@@ -93,6 +93,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         model_choices_are_fenced_stored_and_cleared,
         a_judge_wait_keeps_the_lease_and_survives_a_crash,
         artifacts_and_traces_are_listed_per_instance,
+        retention_keeps_artifacts_the_live_context_points_to,
         head_moves_are_atomic_fenced_hidden_and_survive_a_restart,
         pending_steers_are_fenced_survive_a_restart_and_clear_with_their_entry,
         spend_counts_a_users_roots_and_subagents_and_caps_survive_a_restart,
@@ -2995,6 +2996,95 @@ async fn proactive_events_list_by_template_in_cursor_order_and_cursors_survive_g
         .map(|e| e.record.turn_id.as_str())
         .collect();
     assert_eq!(turns, ["turn_sched_sch_1_1"]);
+}
+
+async fn retention_keeps_artifacts_the_live_context_points_to<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "retention");
+    let fence = store
+        .claim_and_hydrate(&id, "boot", 60_000, 1)
+        .await
+        .unwrap()
+        .fence;
+    let mentions = |seq: u64, artifact_id: &str| FrameEntry {
+        seq,
+        turn_id: format!("t{seq}"),
+        kind: FrameEntryKind::UserInput {
+            port_id: "chat".into(),
+            payload: json!({"text": format!("read_artifact(artifact_id=\"{artifact_id}\")")}),
+            attachments: Vec::new(),
+        },
+        metadata: EntryMetadata::default(),
+    };
+    store
+        .append_frame_fenced(
+            &id,
+            fence,
+            &[mentions(1, "art_compacted"), mentions(2, "art_compacted")],
+            &[],
+            None,
+            60_000,
+            2,
+        )
+        .await
+        .unwrap();
+    store
+        .advance_checkpoint_fenced(
+            &id,
+            fence,
+            2,
+            "Bookmarks: `art_in_summary`",
+            &CoreProfile::default(),
+            &json!({}),
+            3,
+            3,
+        )
+        .await
+        .unwrap();
+    store
+        .append_frame_fenced(
+            &id,
+            fence,
+            &[mentions(3, "art_in_tail")],
+            &[],
+            None,
+            60_000,
+            4,
+        )
+        .await
+        .unwrap();
+    for artifact_id in [
+        "art_compacted",
+        "art_in_summary",
+        "art_in_tail",
+        "art_unused",
+    ] {
+        store
+            .store_artifact(&turn_artifact(&id, artifact_id, "t1"))
+            .await
+            .unwrap();
+    }
+
+    let stats = store
+        .gc(&RetentionPolicy::all_created_before(5_000))
+        .await
+        .unwrap();
+    assert_eq!(stats.artifacts_deleted, 2);
+    for (artifact_id, kept) in [
+        ("art_compacted", false),
+        ("art_in_summary", true),
+        ("art_in_tail", true),
+        ("art_unused", false),
+    ] {
+        assert_eq!(
+            store.load_artifact(artifact_id).await.unwrap().is_some(),
+            kept,
+            "{artifact_id}"
+        );
+    }
 }
 
 fn turn_artifact(instance: &InstanceId, id: &str, turn: &str) -> ArtifactRecord {

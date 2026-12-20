@@ -5046,7 +5046,18 @@ impl BorrilStore for SqliteStore {
             };
 
             if p.prune_artifacts {
-                let (sql, vals) = build_delete("artifacts", None);
+                let (sql, vals) = build_delete(
+                    "artifacts",
+                    Some(
+                        "NOT EXISTS (SELECT 1 FROM instances i
+                                     WHERE i.instance_id = artifacts.instance_id
+                                       AND (instr(COALESCE(i.compaction_summary, ''), artifacts.artifact_id) > 0
+                                            OR EXISTS (SELECT 1 FROM frame_entries f
+                                                       WHERE f.instance_id = i.instance_id
+                                                         AND f.seq > i.checkpoint_seq
+                                                         AND instr(f.kind_json, artifacts.artifact_id) > 0)))",
+                    ),
+                );
                 stats.artifacts_deleted = tx
                     .execute(&sql, rusqlite::params_from_iter(vals))
                     .map_err(map_sql_err)? as u64;

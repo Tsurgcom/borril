@@ -3787,7 +3787,16 @@ impl BorrilStore for PostgresStore {
             ..
         } = &mut stats;
         if policy.prune_artifacts {
-            let (sql, vals) = build_delete("artifacts", "TRUE");
+            let (sql, vals) = build_delete(
+                "artifacts",
+                "NOT EXISTS (SELECT 1 FROM instances i
+                             WHERE i.instance_id = artifacts.instance_id
+                               AND (strpos(COALESCE(i.compaction_summary, ''), artifacts.artifact_id) > 0
+                                    OR EXISTS (SELECT 1 FROM frame_entries f
+                                               WHERE f.instance_id = i.instance_id
+                                                 AND f.seq > i.checkpoint_seq
+                                                 AND strpos(f.kind_json, artifacts.artifact_id) > 0)))",
+            );
             jobs.push((artifacts_deleted, sql, vals));
         }
         if policy.prune_traces {
