@@ -117,7 +117,7 @@ command = "notify-send 'borril agent' 'Turn finished'"
 | `event` | yes | `before_tool`, `after_tool` or `after_turn`. |
 | `command` | yes | The shell command, run with `sh -c` in the project root. |
 | `matcher` | no | The tool names it runs for: `*` matches any characters and `\|` separates alternatives, as in `bash\|mcp__*`. Every tool when left out. Only tool events take one. |
-| `timeout` | no | Seconds the hook may run before it is stopped. Default `60`. |
+| `timeout` | no | Seconds the hook may run before it is stopped, from `1` to `86400` (one day). Default `60`. |
 
 A hook runs as you, with your environment, outside the `bash` sandbox. It gets the event as one JSON object on standard input:
 
@@ -167,6 +167,8 @@ Either answer is remembered in `trusted-hooks.json` in your data folder (`$BORRI
 The check runs again before every hook event. When a script changes while the agent runs, for example because the agent edited it, the project's hooks stop at once with one warning. They stay stopped until you restart the agent and trust them again.
 
 The agent can't change the project's `.borril` folder: its file tools refuse to write there, and a shell command that writes there asks you in every mode but `allow-all`, where the sandbox, when it runs, still keeps the folder read-only. So a hook that only runs files in `.borril`, such as `sh .borril/hooks/check.sh`, keeps running the code you trusted.
+
+This holds for scripts run directly or by a shell, `python3`, `perl` or `ruby` without options that load other code. `node`, `bun`, `deno`, `tsx`, `lua` and `php` also load modules or configuration from the project root, such as `node_modules` or `bunfig.toml`, and options such as `perl -Ilib` add project folders. The trust dialog marks hooks run that way with ⚠, like any other hook that runs files outside `.borril`.
 
 <Callout type="warn">
 Trust covers the commands and the files they name, not what those files run in turn. A hook that runs `make check` is trusted together with nothing in the `Makefile`, package manifests or the scripts they call, and the agent can edit those. The trust dialog marks such hooks with ⚠. Read those files before you trust the hook, or move the script under `.borril/`.

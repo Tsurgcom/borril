@@ -23,6 +23,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// How long a hook may run when its `timeout` is not set.
 pub const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The longest `timeout` a hook may set, in seconds: one day.
+pub const MAX_HOOK_TIMEOUT_SECS: u64 = 86_400;
+
 const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 const BLOCK_EXIT: i32 = 2;
 const READ_GRACE: Duration = Duration::from_millis(500);
@@ -123,9 +126,15 @@ pub fn parse_hooks(value: &Value) -> Result<Vec<HookDef>, String> {
                 "matcher" => matcher = Some(text()?),
                 "command" => command = Some(text()?),
                 "timeout" => {
-                    let secs = value.as_u64().filter(|s| *s > 0).ok_or_else(|| {
-                        format!("{at}.timeout must be a positive whole number of seconds")
-                    })?;
+                    let secs = value
+                        .as_u64()
+                        .filter(|s| (1..=MAX_HOOK_TIMEOUT_SECS).contains(s))
+                        .ok_or_else(|| {
+                            format!(
+                                "{at}.timeout must be a whole number of seconds from 1 to \
+                                 {MAX_HOOK_TIMEOUT_SECS}"
+                            )
+                        })?;
                     timeout = Duration::from_secs(secs);
                 }
                 other => {
@@ -219,9 +228,17 @@ fn named_files(command: &str, root: &Path) -> Vec<Value> {
     files
 }
 
-const INTERPRETERS: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "ksh", "fish", "python", "python3", "node", "ruby", "perl", "php",
-    "lua", "bun", "deno", "tsx",
+const INTERPRETERS: &[(&str, &str)] = &[
+    ("sh", "euxvn"),
+    ("bash", "euxvn"),
+    ("zsh", "euxvn"),
+    ("dash", "euxvn"),
+    ("ksh", "euxvn"),
+    ("fish", "n"),
+    ("python", "BEIsuq"),
+    ("python3", "BEIsuq"),
+    ("perl", "wWT"),
+    ("ruby", "wW"),
 ];
 
 const INERT: &[&str] = &["true", "false", "exit", "echo", "printf", ":"];
@@ -232,8 +249,11 @@ const INERT: &[&str] = &["true", "false", "exit", "echo", "printf", ":"];
 ///
 /// `sh .borril/hooks/lint.sh` and `python3 .borril/check.py` are contained; `make lint`,
 /// `cargo clippy`, `npm test` and `sh scripts/a.sh` are not, since they run files such as
-/// a `Makefile`, build scripts or `package.json` scripts that the agent can edit. A command
-/// that the check cannot follow, such as one using `$VAR`, globs or `-c`, is not contained.
+/// a `Makefile`, build scripts or `package.json` scripts that the agent can edit. Only shells,
+/// Python, Perl and Ruby count as interpreters, with a few options each that load nothing:
+/// `node`, `bun`, `deno`, `tsx`, `lua` and `php` read modules or configuration from the
+/// project root, and options such as `-I` or `-M` add project code. A command that the check
+/// cannot follow, such as one using `$VAR`, globs, `-c` or an unknown option, is not contained.
 pub fn hook_is_contained(command: &str, root: &Path) -> bool {
     let root = std::fs::canonicalize(root).unwrap_or_else(|_| lexical(root));
     let folder = root.join(crate::extensions::PROJECT_DIR);
@@ -289,13 +309,13 @@ pub fn hook_is_contained(command: &str, root: &Path) -> bool {
             inside(program)
         } else if INERT.contains(&program) {
             true
-        } else if INTERPRETERS.contains(&program) {
+        } else if let Some(&(_, harmless)) = INTERPRETERS.iter().find(|(p, _)| *p == program) {
             match args.iter().find(|a| !a.starts_with('-')) {
                 Some(script) => {
-                    args.iter()
-                        .take_while(|a| a.starts_with('-'))
-                        .all(|a| !a.contains(['c', 'e', 'm', 'r', 'p']))
-                        && inside(script)
+                    args.iter().take_while(|a| a.starts_with('-')).all(|a| {
+                        let letters = &a[1..];
+                        !letters.is_empty() && letters.chars().all(|c| harmless.contains(c))
+                    }) && inside(script)
                 }
                 None => false,
             }
@@ -533,9 +553,13 @@ impl ShellHooks {
     pub fn time_budget(&self) -> Duration {
         let mut sums: BTreeMap<HookEvent, Duration> = BTreeMap::new();
         for hook in self.user.iter().chain(&self.project) {
-            *sums.entry(hook.event).or_default() += hook.timeout;
+            let sum = sums.entry(hook.event).or_default();
+            *sum = sum.saturating_add(hook.timeout);
         }
-        sums.into_values().max().unwrap_or_default() + Duration::from_secs(5)
+        sums.into_values()
+            .max()
+            .unwrap_or_default()
+            .saturating_add(Duration::from_secs(5))
     }
 
     fn active(&self, event: HookEvent, tool: Option<&str>) -> Vec<&HookDef> {
@@ -877,10 +901,34 @@ mod tests {
             json!([{ "event": "before_tool", "command": "x", "approve": true }]),
             json!([{ "event": "after_turn", "command": "x", "matcher": "bash" }]),
             json!([{ "event": "after_tool", "command": "x", "timeout": 0 }]),
+            json!([{ "event": "after_tool", "command": "x", "timeout": 86_401 }]),
+            json!([{ "event": "after_tool", "command": "x", "timeout": 7_000_000_000_000_000_000u64 }]),
             json!([{ "event": "after_tool", "command": " " }]),
         ] {
             assert!(parse_hooks(&bad).is_err(), "{bad}");
         }
+        let longest = parse_hooks(&json!([
+            { "event": "after_turn", "command": "x", "timeout": MAX_HOOK_TIMEOUT_SECS }
+        ]))
+        .unwrap();
+        assert_eq!(
+            longest[0].timeout,
+            Duration::from_secs(MAX_HOOK_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn the_time_budget_saturates_instead_of_overflowing() {
+        let huge = hook("true", Duration::from_secs(u64::MAX / 2));
+        let hooks = ShellHooks::new(
+            temp_root("budget"),
+            vec![huge.clone(), huge.clone()],
+            vec![huge],
+            Arc::new(AtomicBool::new(false)),
+            String::new(),
+            Arc::new(|_| {}),
+        );
+        assert_eq!(hooks.time_budget(), Duration::MAX);
     }
 
     #[test]
@@ -901,6 +949,9 @@ mod tests {
             ".borril/hooks/lint.sh",
             "sh .borril/hooks/lint.sh && python3 .borril/check.py",
             "sh .borril/hooks/missing.sh",
+            "sh -eu .borril/hooks/lint.sh",
+            "python3 -I .borril/check.py",
+            "perl -w .borril/check.pl",
         ] {
             assert!(hook_is_contained(command, &root), "{command}");
         }
@@ -920,6 +971,20 @@ mod tests {
             "sh $HOOKS/lint.sh",
             "sh .borril/hooks/*.sh",
             "",
+            "bun .borril/check.ts",
+            "node .borril/check.js",
+            "deno run .borril/check.ts",
+            "deno .borril/check.ts",
+            "tsx .borril/check.ts",
+            "lua .borril/check.lua",
+            "php .borril/check.php",
+            "perl -Ilib .borril/check.pl",
+            "perl -MFoo .borril/check.pl",
+            "perl -Ilib -MFoo .borril/check.pl",
+            "ruby -Ilib .borril/check.rb",
+            "ruby -rfoo .borril/check.rb",
+            "python3 -X dev .borril/check.py",
+            "sh - .borril/hooks/lint.sh",
         ] {
             assert!(!hook_is_contained(command, &root), "{command}");
         }
