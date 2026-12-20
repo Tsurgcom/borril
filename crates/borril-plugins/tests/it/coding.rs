@@ -1641,6 +1641,32 @@ async fn the_os_sandbox_hides_the_session_bus_from_an_unapproved_command() {
 }
 
 #[tokio::test]
+async fn the_os_sandbox_keeps_git_and_a_missing_guarded_folder_from_an_unapproved_command() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    dir.put(".git/hooks/README", "hooks\n");
+    let command = "g=.gi; echo x > ${g}t/hooks/pre-commit; d=.bor; mkdir -p ${d}ril/x; \
+                   echo planted > ${d}ril/x/file; echo done";
+    let run = run(
+        CodingPlugin::new(dir.proj())
+            .guard_path(".borril")
+            .os_sandbox(OsSandbox::new()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("c", "bash", json!({ "command": command }))]],
+    )
+    .await;
+    let out = ok(&run.requests, "c");
+    assert_eq!(out["sandboxed"], true, "{out}");
+    assert!(out.to_string().contains("done"), "{out}");
+    assert!(!dir.proj().join(".git/hooks/pre-commit").exists());
+    assert!(!dir.proj().join(".borril/x").exists());
+}
+
+#[tokio::test]
 async fn the_os_sandbox_hides_the_users_runtime_dir_from_an_unapproved_command() {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(std::path::PathBuf::from)

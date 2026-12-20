@@ -148,6 +148,7 @@ When the agent has a plan, it calls `propose_plan` and the terminal shows the pl
 
 - The whole file system is read-only, except the project and the paths in `writable_paths`.
 - `/tmp` is a private, empty directory.
+- For a command no person approved, the project's `.git` directory and `.borril` folder are read-only, because git and the agent run what they hold as you, outside the sandbox. Git commands that change the repository, such as `git commit`, then fail unless you approved the command. When the project has no `.borril` folder yet, the sandbox mounts an empty, throwaway one there, so an empty `.borril` folder appears in the project.
 - A command no person approved doesn't see your runtime folder (`/run/user/UID`, `$XDG_RUNTIME_DIR`), so it can't reach the agent's attach socket, your SSH and GPG agents, the session bus or your desktop's sockets.
 - Commands have no access to your terminal.
 - Secret files (see below) are hidden: files read as empty and folders as empty folders.

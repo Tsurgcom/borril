@@ -144,6 +144,35 @@ fn runtime_dirs(env: &[(OsString, OsString)], root: &Path) -> Vec<PathBuf> {
     out
 }
 
+fn git_dirs(root: &Path) -> Vec<PathBuf> {
+    let Some(dot_git) = root
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|path| std::fs::symlink_metadata(path).is_ok())
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![dot_git.clone()];
+    let Ok(text) = std::fs::read_to_string(&dot_git) else {
+        return out;
+    };
+    let Some(target) = text.lines().next().and_then(|l| l.strip_prefix("gitdir:")) else {
+        return out;
+    };
+    let gitdir = dot_git.parent().unwrap_or(root).join(target.trim());
+    if !gitdir.is_dir() {
+        return out;
+    }
+    if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
+        let common = gitdir.join(common.trim());
+        if common.is_dir() {
+            out.push(common);
+        }
+    }
+    out.push(gitdir);
+    out
+}
+
 const SANDBOX_TMP_DIRS: &[(&str, &str)] = &[
     ("TMPDIR", "/tmp/borril-sandbox/tmp"),
     ("XDG_CACHE_HOME", "/tmp/borril-sandbox/cache"),
@@ -522,8 +551,17 @@ impl Shell {
         if cx.approved_by_person {
             return args;
         }
-        for path in self.guarded.iter().filter(|p| p.exists()) {
-            args.extend(["--ro-bind".into(), path.into(), path.into()]);
+        for path in git_dirs(&self.root) {
+            args.extend(["--ro-bind".into(), (&path).into(), path.into()]);
+        }
+        for path in &self.guarded {
+            if path.exists() {
+                args.extend(["--ro-bind".into(), path.into(), path.into()]);
+            } else if std::fs::symlink_metadata(path).is_err()
+                && path_is_writable(path, &self.root, &sandbox.writable, cx.plan_mode)
+            {
+                args.extend(["--tmpfs".into(), path.into()]);
+            }
         }
         let shown: Vec<String> = if cx.approved {
             self.reads(command)
@@ -1134,6 +1172,54 @@ mod tests {
         assert!(!by_person.contains(&runtime), "{by_person:?}");
         for args in [unasked, by_person] {
             assert!(args.contains(&OsString::from("--new-session")), "{args:?}");
+        }
+        let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_call_no_person_approved_cannot_change_git_or_create_a_guarded_folder() {
+        let (mut shell, _) = shell_with_secret();
+        let guarded = shell.root.join(".borril");
+        shell.guarded.push(guarded.clone());
+        let git = shell.root.join(".git");
+        std::fs::create_dir_all(git.join("hooks")).unwrap();
+        let args_for = |approved_by_person| {
+            shell.sandbox_args(
+                &OsSandbox::new(),
+                "make test",
+                &SandboxCall {
+                    plan_mode: false,
+                    approved: true,
+                    approved_by_person,
+                },
+                &[],
+            )
+        };
+        let has = |args: &[OsString], flag: &str, path: &std::path::Path| {
+            args.windows(2)
+                .any(|w| w[0] == flag && w[1].as_os_str() == path.as_os_str())
+        };
+        let unasked = args_for(false);
+        assert!(has(&unasked, "--ro-bind", &git), "{unasked:?}");
+        assert!(has(&unasked, "--tmpfs", &guarded), "{unasked:?}");
+        let by_person = args_for(true);
+        assert!(!has(&by_person, "--ro-bind", &git), "{by_person:?}");
+        assert!(!has(&by_person, "--tmpfs", &guarded), "{by_person:?}");
+
+        std::fs::remove_dir_all(&git).unwrap();
+        let linked = shell
+            .root
+            .parent()
+            .unwrap()
+            .join("main.git")
+            .join("worktrees")
+            .join("w");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join("commondir"), "../..\n").unwrap();
+        std::fs::write(&git, format!("gitdir: {}\n", linked.display())).unwrap();
+        let unasked = args_for(false);
+        for path in [git.clone(), linked.join("../.."), linked.clone()] {
+            assert!(has(&unasked, "--ro-bind", &path), "{path:?} in {unasked:?}");
         }
         let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
     }
