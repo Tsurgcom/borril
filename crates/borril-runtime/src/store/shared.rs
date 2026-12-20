@@ -53,6 +53,12 @@ pub(crate) type SubagentRow = (
     Option<String>,
 );
 
+pub(crate) fn artifact_owned_elsewhere(artifact_id: &str) -> StoreError {
+    StoreError::InvalidId(format!(
+        "artifact '{artifact_id}' already belongs to another instance"
+    ))
+}
+
 pub(crate) fn cap_to_sql(cap: Limit<u64>) -> Option<i64> {
     cap.value().map(|v| i64::try_from(v).unwrap_or(i64::MAX))
 }

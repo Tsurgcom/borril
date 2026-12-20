@@ -2075,6 +2075,21 @@ async fn artifacts_and_traces_are_listed_per_instance<B: ConformanceBackend>(
         "an artifact remembers an untrusted source"
     );
     assert!(store.load_artifact("missing").await.unwrap().is_none());
+    assert!(
+        store
+            .store_artifact(&turn_artifact(&other, "a1", "t9"))
+            .await
+            .is_err(),
+        "an artifact id never moves to another instance"
+    );
+    assert_eq!(
+        store.load_artifact("a1").await.unwrap(),
+        Some(turn_artifact(&id, "a1", "t1"))
+    );
+    store
+        .store_artifact(&turn_artifact(&id, "a1", "t1"))
+        .await
+        .unwrap();
     assert_eq!(store.list_artifacts(&id, None, 10).await.unwrap().len(), 2);
     let in_turn = store.list_artifacts(&id, Some("t2"), 10).await.unwrap();
     assert_eq!(in_turn.len(), 1);

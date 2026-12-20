@@ -18,6 +18,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 
 use self::conn::{Pool, map_pg_err};
+use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS,
     SCHEMA_VERSION, SUBAGENT_COLUMNS, SubagentRow, cap_from_sql, cap_to_sql, event_turn_id,
@@ -657,6 +658,16 @@ async fn insert_vault_entry<C: GenericClient>(
 }
 
 async fn insert_artifact(tx: &Transaction<'_>, art: &ArtifactRecord) -> Result<(), StoreError> {
+    let owner = tx
+        .query_opt(
+            "SELECT instance_id FROM artifacts WHERE artifact_id = $1 FOR UPDATE",
+            &[&art.artifact_id],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    if owner.is_some_and(|row| row.get::<_, String>(0) != art.instance_id) {
+        return Err(artifact_owned_elsewhere(&art.artifact_id));
+    }
     if art.bookmark_key.is_some() {
         tx.execute(
             "DELETE FROM artifacts

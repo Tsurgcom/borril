@@ -90,6 +90,11 @@ fn sha256_hex(text: &str) -> String {
     format!("{:x}", hasher.finalize())
 }
 
+fn bookmark_artifact_id(canonical_instance: &str, seq: u64, digest: &str) -> String {
+    let scope = sha256_hex(canonical_instance);
+    format!("art_bk_{}_{}_{}", &scope[..8], seq, &digest[..12])
+}
+
 fn preview_for_stub(content: &Value) -> String {
     let text = match content {
         Value::Object(map) => ["output", "content", "text", "body_md", "message"]
@@ -116,7 +121,7 @@ pub(crate) async fn bookmark_pruned_candidates(
         let serialized = borril_providers::http_common::format_value_text(&cand.content);
         let digest = sha256_hex(&serialized);
         let bookmark_key = format!("obs:{}", cand.seq);
-        let artifact_id = format!("art_bk_{}_{}", cand.seq, &digest[..12]);
+        let artifact_id = bookmark_artifact_id(&canonical, cand.seq, &digest);
         let stored = store
             .store_turn_artifact(&ArtifactRecord {
                 artifact_id: artifact_id.clone(),
@@ -269,7 +274,7 @@ pub(crate) async fn bookmark_compaction_entries(
         }
         let digest = sha256_hex(&serialized);
         let bookmark_key = format!("obs:{}", entry.seq);
-        let artifact_id = format!("art_bk_{}_{}", entry.seq, &digest[..12]);
+        let artifact_id = bookmark_artifact_id(&canonical, entry.seq, &digest);
         let stored = store
             .store_turn_artifact(&ArtifactRecord {
                 artifact_id: artifact_id.clone(),

@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 use super::shared::TRACE_MODEL_CALL;
+use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS,
     SCHEMA_VERSION, SUBAGENT_COLUMNS, SubagentRow, cap_from_sql, cap_to_sql, event_turn_id,
@@ -1217,6 +1218,17 @@ fn insert_vault_entry(conn: &Connection, entry: &VaultEntry) -> Result<(), Store
 }
 
 fn insert_artifact(conn: &Connection, art: &ArtifactRecord) -> Result<(), StoreError> {
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT instance_id FROM artifacts WHERE artifact_id = ?1",
+            params![art.artifact_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    if owner.is_some_and(|owner| owner != art.instance_id) {
+        return Err(artifact_owned_elsewhere(&art.artifact_id));
+    }
     conn.execute(
         "INSERT OR REPLACE INTO artifacts
          (artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms, trusted)
