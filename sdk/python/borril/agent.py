@@ -284,9 +284,15 @@ class TurnStream:
         if self._cancelled or self._terminal_seen:
             return
         self._cancelled = True
-        if self._client._writer is not None and not self._client._closing:
+        if (
+            self.turn_id is not None
+            and self._client._writer is not None
+            and not self._client._closing
+        ):
             try:
-                await self._client.cancel(self._instance_id, scope=scope)
+                await self._client.cancel(
+                    self._instance_id, scope=scope, turn_id=self.turn_id
+                )
             except Exception:
                 pass
 
@@ -327,10 +333,13 @@ class TurnStream:
                         loop.create_task(client._teardown_slot(self._instance_id, slot))
                     except RuntimeError:
                         pass
-                try:
-                    loop.create_task(client.cancel(self._instance_id))
-                except RuntimeError:
-                    pass
+                if self.turn_id is not None:
+                    try:
+                        loop.create_task(
+                            client.cancel(self._instance_id, turn_id=self.turn_id)
+                        )
+                    except RuntimeError:
+                        pass
 
     async def __anext__(self) -> AgentEvent:
         if self._closed or self._terminal_seen:
@@ -378,10 +387,14 @@ class TurnStream:
             self._closed = True
             if not self._terminal_seen and not self._cancelled:
                 self._cancelled = True
-                if self._client._writer is not None and not self._client._closing:
+                if (
+                    self.turn_id is not None
+                    and self._client._writer is not None
+                    and not self._client._closing
+                ):
                     try:
                         asyncio.get_running_loop().create_task(
-                            self._client.cancel(self._instance_id)
+                            self._client.cancel(self._instance_id, turn_id=self.turn_id)
                         )
                     except RuntimeError:
                         pass

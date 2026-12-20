@@ -7,6 +7,7 @@ from unittest import mock
 
 import borril.client as client_module
 from borril import BorrilClient, ModelPricing, Plugin, tool
+from borril.agent import TurnStream
 from borril.client import _SubscriberSlot, _WatchSlot
 from borril.types import BorrilEvent, BorrilRpcError
 
@@ -373,6 +374,47 @@ class TestRegistrationCache(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(BorrilRpcError):
             await client.register_plugin(Plugin("lookups", tools=[_lookup]))
         self.assertNotIn("lookups", client._plugins)
+
+
+class TestTurnStreamCancelsOnlyItsTurn(unittest.IsolatedAsyncioTestCase):
+    def _client(self, calls: list[tuple[str, dict[str, Any]]]) -> BorrilClient:
+        client = BorrilClient()
+        client._writer = object()  # type: ignore[assignment]
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            calls.append((method, dict(params)))
+            if method == "instance.dispatch":
+                return {"turn_id": "t-queued"}
+            return {"cancelled": True}
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        return client
+
+    async def test_closing_a_queued_stream_cancels_its_own_turn(self) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+        stream = TurnStream(
+            self._client(calls), "a:u", port_id="chat", payload={"message": "hi"}
+        )
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(stream.__anext__(), 0.05)
+        await stream.aclose()
+        await asyncio.sleep(0)
+        cancels = [params for name, params in calls if name == "instance.cancel"]
+        self.assertEqual(
+            cancels, [{"instance_id": "a:u", "scope": "tree", "turn_id": "t-queued"}]
+        )
+
+    async def test_aclose_after_start_cancels_its_own_turn(self) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+        stream = TurnStream(
+            self._client(calls), "a:u", port_id="chat", payload={"message": "hi"}
+        )
+        await stream._ensure_started()
+        await stream.aclose()
+        cancels = [params for name, params in calls if name == "instance.cancel"]
+        self.assertEqual(
+            cancels, [{"instance_id": "a:u", "scope": "tree", "turn_id": "t-queued"}]
+        )
 
 
 class TestTimeoutsAreBuiltinTimeoutError(unittest.IsolatedAsyncioTestCase):
