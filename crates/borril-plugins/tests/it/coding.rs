@@ -2005,3 +2005,67 @@ async fn edit_lines_tool_edits_by_rev_and_line_range() {
         "<div>one</div>\n<div id=\"bank\"></div>\n<div>three</div>\n"
     );
 }
+
+#[tokio::test]
+async fn edits_copied_from_read_keep_the_line_endings_of_a_crlf_file() {
+    let dir = TempDir::new();
+    dir.put("a.txt", "alpha\r\nbeta\r\ngamma\r\n");
+    dir.put("b.txt", "one\r\ntwo\r\nthree\r\n");
+    dir.put("c.txt", "red\r\ngreen\r\nblue\r\n");
+    let provider = Arc::new(ScriptedProvider::from_turns(
+        "mock",
+        vec![
+            ScriptedTurn::Immediate(calls(&[
+                ("r", "read", json!({ "path": "c.txt" })),
+                (
+                    "e",
+                    "edit",
+                    json!({ "path": "a.txt", "old_string": "alpha\nbeta", "new_string": "ALPHA\nBETA\nmore" }),
+                ),
+                (
+                    "m",
+                    "multi_edit",
+                    json!({ "path": "b.txt", "edits": [
+                        { "old_string": "one\ntwo", "new_string": "ONE\nTWO" },
+                        { "old_string": "three", "new_string": "THREE" },
+                    ] }),
+                ),
+            ])),
+            ScriptedTurn::Dynamic(Arc::new(|req| {
+                let rev = ok(std::slice::from_ref(req), "r")["rev"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                calls(&[(
+                    "el",
+                    "edit_lines",
+                    json!({
+                        "path": "c.txt",
+                        "rev": rev,
+                        "start_line": 2,
+                        "new_string": "GREEN\nTEAL"
+                    }),
+                )])
+            })),
+            ScriptedTurn::Immediate(done()),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(CodingPlugin::new(dir.proj()))
+        .agent(AgentDef::new("coder").model("mock/m1").plugin("coding"))
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("coder", PermissionMode::AllowAll)
+        .unwrap();
+    rt.session("coder", "ada").run("work").await.unwrap();
+    rt.shutdown().await;
+    let requests = provider.seen_requests();
+    ok(&requests, "e");
+    ok(&requests, "m");
+    ok(&requests, "el");
+    assert_eq!(dir.get("a.txt"), "ALPHA\r\nBETA\r\nmore\r\ngamma\r\n");
+    assert_eq!(dir.get("b.txt"), "ONE\r\nTWO\r\nTHREE\r\n");
+    assert_eq!(dir.get("c.txt"), "red\r\nGREEN\r\nTEAL\r\nblue\r\n");
+}

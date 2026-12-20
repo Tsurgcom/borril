@@ -724,10 +724,16 @@ fn apply_line_range(
     let byte_start = spans[start_line - 1].0;
     let byte_end = spans[end_line - 1].1;
     let replaced_slice = &text[byte_start..byte_end];
+    let crlf = replaced_slice.ends_with("\r\n") && !new_string.contains('\r');
     let replacement = if new_string.is_empty() {
         String::new()
-    } else if replaced_slice.ends_with("\r\n") && !new_string.ends_with('\n') {
-        format!("{new_string}\r\n")
+    } else if crlf {
+        let converted = new_string.replace('\n', "\r\n");
+        if converted.ends_with('\n') {
+            converted
+        } else {
+            format!("{converted}\r\n")
+        }
     } else if replaced_slice.ends_with('\n') && !new_string.ends_with('\n') {
         format!("{new_string}\n")
     } else {
@@ -804,7 +810,26 @@ fn apply(
             "{label}old_string and new_string are the same, so nothing would change"
         )));
     }
-    match filetools::replace_text(text, &edit.old_string, &edit.new_string, edit.replace_all) {
+    let mut found =
+        filetools::replace_text(text, &edit.old_string, &edit.new_string, edit.replace_all);
+    if matches!(found, Err(ReplaceError::NotFound))
+        && text.contains("\r\n")
+        && edit.old_string.contains('\n')
+        && !edit.old_string.contains('\r')
+    {
+        let new_string = if edit.new_string.contains('\r') {
+            edit.new_string.clone()
+        } else {
+            edit.new_string.replace('\n', "\r\n")
+        };
+        found = filetools::replace_text(
+            text,
+            &edit.old_string.replace('\n', "\r\n"),
+            &new_string,
+            edit.replace_all,
+        );
+    }
+    match found {
         Ok(result) => Ok(result),
         Err(ReplaceError::NotFound) if edit.old_string.contains(borril_kernel::MASK) => {
             Err(ToolError::model(format!(
