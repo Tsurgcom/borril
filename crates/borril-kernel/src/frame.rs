@@ -774,7 +774,8 @@ const MIN_PRUNE_SAVINGS_TOKENS: u32 = 2_000;
 fn extract_call_target(tool_name: &str, args: &Value) -> Option<String> {
     let obj = args.as_object()?;
     let raw = match tool_name {
-        "read" | "view_image" | "write" | "edit" | "edit_lines" | "multi_edit" | "list" => {
+        "read" | "view_image" | "write" | "edit" | "edit_lines" | "multi_edit"
+        | "multi_edit_lines" | "list" => {
             let path = obj.get("path").and_then(Value::as_str)?;
             if tool_name == "read"
                 && let Some(offset) = obj.get("offset").and_then(Value::as_u64)
@@ -977,7 +978,8 @@ pub fn select_mechanical_pruning(
             && let Some((tool, args)) = call_args.get(res.call_id.as_str())
         {
             match *tool {
-                "read" | "view_image" | "write" | "edit" | "edit_lines" | "multi_edit" => {
+                "read" | "view_image" | "write" | "edit" | "edit_lines" | "multi_edit"
+                | "multi_edit_lines" => {
                     if let Some(path) = args.get("path").and_then(Value::as_str) {
                         latest_file_touch
                             .entry(path.to_string())

@@ -10,10 +10,18 @@ use std::path::{Component, Path, PathBuf};
 /// One line of a preview: its number in the file when known, its sign and its text.
 pub type Row = (Option<u64>, char, String);
 
-const FILE_TOOLS: &[&str] = &["edit", "multi_edit", "write", "edit_lines"];
+const FILE_TOOLS: &[&str] = &[
+    "edit",
+    "multi_edit",
+    "write",
+    "edit_lines",
+    "multi_edit_lines",
+];
 const REPLACEMENT_ARGS: &[&str] = &["old_string", "new_string", "replace_all"];
+const LINE_REPLACEMENT_ARGS: &[&str] = &["start_line", "end_line", "new_string"];
 const EDIT_ARGS: &[&str] = &["path", "old_string", "new_string", "replace_all"];
 const MULTI_EDIT_ARGS: &[&str] = &["path", "edits"];
+const MULTI_EDIT_LINES_ARGS: &[&str] = &["path", "rev", "edits"];
 const WRITE_ARGS: &[&str] = &["path", "content"];
 const EDIT_LINES_ARGS: &[&str] = &["path", "start_line", "end_line", "new_string", "rev"];
 const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
@@ -50,8 +58,8 @@ impl Current {
     }
 }
 
-/// Previews a call of `edit`, `multi_edit`, `write` or `edit_lines`, or returns `None` for
-/// any other tool or for arguments those tools don't take.
+/// Previews a call of `edit`, `multi_edit`, `write`, `edit_lines` or `multi_edit_lines`, or
+/// returns `None` for any other tool or for arguments those tools don't take.
 ///
 /// `root` is the project the tool resolves paths against, when this terminal knows it; the
 /// file is then read to number the lines and show the ones a call replaces.
@@ -87,6 +95,10 @@ pub fn file_preview(tool: &str, args: &Value, root: Option<&Path>) -> Option<Fil
         "write" => {
             write_rows(map, &current, &mut preview)?;
             WRITE_ARGS
+        }
+        "multi_edit_lines" => {
+            multi_edit_lines_rows(map, current.text(), &mut preview)?;
+            MULTI_EDIT_LINES_ARGS
         }
         _ => {
             edit_lines_rows(map, current.text(), &mut preview)?;
@@ -302,9 +314,10 @@ fn write_rows(
     Some(())
 }
 
-fn edit_lines_rows(
+fn line_range_rows(
     map: &Map<String, Value>,
     text: Option<&str>,
+    label: &str,
     preview: &mut FilePreview,
 ) -> Option<()> {
     let start = map.get("start_line")?.as_u64()?;
@@ -323,7 +336,7 @@ fn edit_lines_rows(
     } else {
         format!("lines {start}–{end}")
     };
-    preview.notes.push(format!("{verb} {range}"));
+    preview.notes.push(format!("{label}{verb} {range}"));
     let base = usize::try_from(start).ok()?.saturating_sub(1);
     let Some(text) = text else {
         change_rows("", new, None, &mut preview.rows);
@@ -333,9 +346,9 @@ fn edit_lines_rows(
     let last = usize::try_from(end).ok()?;
     if start == 0 || end < start || last > lines.len() {
         let n = lines.len();
-        preview
-            .notes
-            .push(format!("the file has {n} lines, so the call will fail"));
+        preview.notes.push(format!(
+            "{label}the file has {n} lines, so the call will fail"
+        ));
         change_rows("", new, None, &mut preview.rows);
         return Some(());
     }
@@ -348,6 +361,35 @@ fn edit_lines_rows(
         preview
             .rows
             .push((Some((base + i + 1) as u64), '+', line_text(line)));
+    }
+    Some(())
+}
+
+fn edit_lines_rows(
+    map: &Map<String, Value>,
+    text: Option<&str>,
+    preview: &mut FilePreview,
+) -> Option<()> {
+    line_range_rows(map, text, "", preview)
+}
+
+fn multi_edit_lines_rows(
+    map: &Map<String, Value>,
+    text: Option<&str>,
+    preview: &mut FilePreview,
+) -> Option<()> {
+    let edits = map.get("edits")?.as_array()?;
+    for (i, edit) in edits.iter().enumerate() {
+        let item = edit.as_object()?;
+        if i > 0 {
+            preview.rows.push((None, '⋮', String::new()));
+        }
+        let label = format!("edit {}: ", i + 1);
+        line_range_rows(item, text, &label, preview)?;
+        let prefix = format!("edits[{i}].");
+        preview
+            .extra
+            .extend(extra_args(item, LINE_REPLACEMENT_ARGS, &prefix));
     }
     Some(())
 }
@@ -449,6 +491,34 @@ mod tests {
         assert_eq!(preview.rows[7], (Some(9), '-', "fn f9() {}".to_string()));
         let blind = file_preview("edit_lines", &args, None).unwrap();
         assert_eq!(blind.notes, ["deletes lines 2–9"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn multi_edit_lines_shows_each_range_with_separators() {
+        let text: String = (1..=6).map(|i| format!("line {i}\n")).collect();
+        let root = project(&[("multi.rs", &text)]);
+        let args = json!({
+            "path": "multi.rs",
+            "rev": "1",
+            "edits": [
+                { "start_line": 2, "new_string": "" },
+                { "start_line": 5, "end_line": 6, "new_string": "five\nsix" }
+            ]
+        });
+        let preview = file_preview("multi_edit_lines", &args, Some(&root)).unwrap();
+        assert_eq!(
+            preview.notes,
+            ["edit 1: deletes line 2", "edit 2: replaces lines 5–6"]
+        );
+        assert!(preview.extra.is_empty());
+        assert!(preview.rows.iter().any(|r| r.1 == '⋮'));
+        assert_eq!(preview.rows[0], (Some(2), '-', "line 2".to_string()));
+        let blind = file_preview("multi_edit_lines", &args, None).unwrap();
+        assert_eq!(
+            blind.notes,
+            ["edit 1: deletes line 2", "edit 2: replaces lines 5–6"]
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 

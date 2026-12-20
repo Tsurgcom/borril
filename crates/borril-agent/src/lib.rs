@@ -108,10 +108,17 @@ pub const SECRET_TOOLS: &[&str] = &[
     "edit",
     "edit_lines",
     "multi_edit",
+    "multi_edit_lines",
 ];
 
 /// The file tools that change files, which `accept-edits` allows inside the project.
-pub const EDIT_TOOLS: &[&str] = &["write", "edit", "edit_lines", "multi_edit"];
+pub const EDIT_TOOLS: &[&str] = &[
+    "write",
+    "edit",
+    "edit_lines",
+    "multi_edit",
+    "multi_edit_lines",
+];
 
 /// How much the agent may do without asking.
 ///

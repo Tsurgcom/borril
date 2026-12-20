@@ -18,7 +18,7 @@ use borril_kernel::{
     TrustLevel,
 };
 use borril_runtime::{Permission, Plugin, PluginRegistrar, ToolCx, ToolError, ToolOutput, tool_fn};
-use files::Replacement;
+use files::{LineReplacement, Replacement};
 use paths::{Project, Refusal};
 use schemars::JsonSchema;
 use search::{GrepQuery, OutputMode};
@@ -82,7 +82,8 @@ struct EditArgs {
 }
 
 /// Replace or delete a 1-based inclusive line range in a project file, guarded by the `rev`
-/// token from the latest `read` or edit. Avoids repeating long existing blocks.
+/// token from the latest `read` or edit. Avoids repeating long existing blocks. Use
+/// `multi_edit_lines` for multiple non-overlapping line-range edits in one file.
 #[derive(Deserialize, JsonSchema)]
 struct EditLinesArgs {
     /// File path (relative to project root or absolute).
@@ -96,6 +97,19 @@ struct EditLinesArgs {
     end_line: Option<usize>,
     /// Replacement text (empty string deletes the line range). Omit `line<TAB>` prefixes.
     new_string: String,
+}
+
+/// Apply multiple non-overlapping 1-based line-range replacements to one file atomically
+/// (all or nothing), guarded by the `rev` token from the latest `read` or edit. Every
+/// range refers to the line numbers of the file at `rev`.
+#[derive(Deserialize, JsonSchema)]
+struct MultiEditLinesArgs {
+    /// File path (relative to project root or absolute).
+    path: String,
+    /// File revision (`rev`) from the latest `read` or edit.
+    rev: String,
+    /// Non-overlapping line-range replacements against the file at `rev`.
+    edits: Vec<LineReplacement>,
 }
 
 /// Apply multiple exact-text replacements to one file atomically (all or nothing).
@@ -174,7 +188,7 @@ struct ListArgs {
 /// stdout/stderr (truncated output keeps the beginning and the tail). Commands run non-interactively
 /// without a TTY, so avoid interactive prompts and pagers, and scope test/build commands to keep
 /// output concise. Set `run_in_background` for servers or long jobs (inspect with `bash_output`,
-/// stop with `bash_stop`). Prefer `read`, `edit`, `edit_lines`, `multi_edit`, `write`, `glob`, and `grep` over
+/// stop with `bash_stop`). Prefer `read`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `write`, `glob`, and `grep` over
 /// shell file-reading or text-editing commands.
 #[derive(Deserialize, JsonSchema)]
 struct BashArgs {
@@ -214,7 +228,7 @@ struct BashStopArgs {
 }
 
 /// Project tools for a coding agent: read, view_image, write, edit, edit_lines, multi_edit,
-/// glob, grep, list and bash, bound to one directory on the host.
+/// multi_edit_lines, glob, grep, list and bash, bound to one directory on the host.
 ///
 /// Relative paths resolve against the project root. Each tool declares its path or command
 /// argument, so permission rules such as `edit(src/**)` or `bash(cargo test*)` can match its
@@ -362,8 +376,8 @@ impl CodingPlugin {
     /// `~/.ssh/**`, as secret. `read` and `grep` show such a file with every credential in it
     /// replaced by `***`, and the values are recorded with [`ToolCx::secrets`], so they are
     /// masked in every later result and a call that would send one off the machine asks a
-    /// person first, whatever the mode and the rules. `write`, `edit`, `edit_lines` and
-    /// `multi_edit` refuse to put `***` where a masked value was. A `bash` command that names
+    /// person first, whatever the mode and the rules. `write`, `edit`, `edit_lines`,
+    /// `multi_edit` and `multi_edit_lines` refuse to put `***` where a masked value was. A `bash` command that names
     /// such a file to a program that prints or copies it is refused unless a person approved
     /// it, because what a program prints from a file can't be masked reliably. Whether such a
     /// file may be read at all is up to the permission rules.
@@ -472,8 +486,9 @@ impl CodingPlugin {
     fn instructions(&self, project: &Project) -> String {
         let mut text = format!(
             "Project root: {root}. Relative file paths resolve against it and `bash` runs there. \
-             Use `read`, `view_image`, `edit`, `edit_lines`, `multi_edit`, `write`, `glob`, \
-             `grep`, and `list` for file work, and `bash` for builds, tests, git, and diagnostics.",
+             Use `read`, `view_image`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, \
+             `write`, `glob`, `grep`, and `list` for file work, and `bash` for builds, tests, \
+             git, and diagnostics.",
             root = project.root.display()
         );
         if self.instruction_files {
@@ -942,6 +957,46 @@ impl Plugin for CodingPlugin {
                 Ok::<_, ToolError>(result)
             }
         })
+        .mutating()
+        .permission(Permission::AskIfMutating)
+        .rule_subject(path_subject(&root, "path", true, ask_outside));
+        plugin.tool(match file_limit {
+            Some(limit) => tool.timeout(limit),
+            None => tool,
+        });
+
+        let cp = store.clone();
+        let p = project.clone();
+        let s = secrets.clone();
+        let rs = read_subject.clone();
+        let tool = tool_fn(
+            "multi_edit_lines",
+            move |args: MultiEditLinesArgs, cx: ToolCx| {
+                let cp = cp.clone();
+                let p = p.clone();
+                let secrets = s.clone();
+                let read_subject = rs.clone();
+                let subject = path_subject(&p.root, "path", true, ask_outside);
+                async move {
+                    checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
+                    let p = guarded(&p, &cx, "multi_edit_lines", subject);
+                    let known = cx.known_secret_values().to_vec();
+                    let result = spawn_blocking_tool(move || {
+                        let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
+                        files::multi_edit_lines(
+                            &p,
+                            &args.path,
+                            &args.rev,
+                            &args.edits,
+                            &secret,
+                            &known,
+                        )
+                    })
+                    .await?;
+                    Ok::<_, ToolError>(result)
+                }
+            },
+        )
         .mutating()
         .permission(Permission::AskIfMutating)
         .rule_subject(path_subject(&root, "path", true, ask_outside));

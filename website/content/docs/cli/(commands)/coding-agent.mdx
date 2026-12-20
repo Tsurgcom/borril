@@ -66,6 +66,7 @@ The agent has these tools:
 | `edit` | Replace exact text in a file, returning its new `rev`. |
 | `edit_lines` | Replace or delete a 1-based line range guarded by `rev` without repeating existing code. |
 | `multi_edit` | Make several exact-text replacements in one file, all or nothing. |
+| `multi_edit_lines` | Replace or delete several non-overlapping 1-based line ranges against one `rev`, all or nothing. |
 | `glob` | Find files by name pattern (pass `include_ignored: true` to search ignored directories). |
 | `grep` | Search file contents with a regular expression (supports `include_ignored: true`). |
 | `list` | List a directory (supports `include_ignored: true`). |
@@ -92,7 +93,7 @@ The coding agent spells two modes with a hyphen. `allow-all` is the runtime's `a
 | Mode | What runs without asking |
 | --- | --- |
 | `ask` | Reads and searches inside the project. Edits, commands, writes outside the project and reads outside it ask you. |
-| `accept-edits` | As `ask`, and `write`, `edit`, `edit_lines` and `multi_edit` inside the project run too. |
+| `accept-edits` | As `ask`, and `write`, `edit`, `edit_lines`, `multi_edit` and `multi_edit_lines` inside the project run too. |
 | `auto` | A judge model decides each call that `ask` would put to you. It approves routine work toward your request and passes anything risky on to you. |
 | `allow-all` | Everything runs, except what a rule denies or asks for, a fetch of a private address and a call that would send a secret. |
 | `plan` | The agent reads and proposes a plan. Nothing changes until you approve it. |
@@ -134,7 +135,7 @@ borril agent --plan
 
 While plan mode is on:
 
-- `write`, `edit`, `edit_lines`, `multi_edit` and `bash_stop` are refused, and the model is told to describe the change in its plan instead. No allow rule or earlier grant runs them.
+- `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines` and `bash_stop` are refused, and the model is told to describe the change in its plan instead. No allow rule or earlier grant runs them.
 - `bash` runs with the project mounted read-only, a private `/tmp` and no network. Without a working sandbox, every command asks you first.
 - Reads, searches, `web_fetch` and `web_search` run as usual.
 
@@ -214,7 +215,7 @@ writable_paths = ["/var/cache/sccache"]
 
 [[agent.hooks]]
 event = "after_tool"
-matcher = "write|edit|edit_lines|multi_edit"
+matcher = "write|edit|edit_lines|multi_edit|multi_edit_lines"
 command = "cargo fmt"
 ```
 

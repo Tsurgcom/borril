@@ -168,9 +168,8 @@ pub(crate) async fn bookmark_pruned_candidates(
 fn extract_entry_target(tool_name: &str, args: &Value) -> Option<String> {
     let obj = args.as_object()?;
     let raw = match tool_name {
-        "read" | "view_image" | "write" | "edit" | "edit_lines" | "multi_edit" | "list" => {
-            obj.get("path").and_then(Value::as_str)?
-        }
+        "read" | "view_image" | "write" | "edit" | "edit_lines" | "multi_edit"
+        | "multi_edit_lines" | "list" => obj.get("path").and_then(Value::as_str)?,
         "bash" => obj.get("command").and_then(Value::as_str)?,
         "grep" | "glob" => obj.get("pattern").and_then(Value::as_str)?,
         "web_fetch" => obj.get("url").and_then(Value::as_str)?,
@@ -1066,7 +1065,7 @@ pub fn deterministic_fallback_digest(
                 for call in calls {
                     if let Some(path) = call.args.get("path").and_then(Value::as_str) {
                         match call.tool_name.as_str() {
-                            "write" | "edit" | "edit_lines" | "multi_edit" => {
+                            "write" | "edit" | "edit_lines" | "multi_edit" | "multi_edit_lines" => {
                                 modified_files.insert(path.to_string());
                             }
                             "read" => {

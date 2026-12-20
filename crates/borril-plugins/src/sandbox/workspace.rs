@@ -1,14 +1,90 @@
 use crate::fsutil::{LOCK_SUFFIX, create_private_dir, lock_path, open_lock};
 use borril_kernel::InstanceId;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
 const NAME_LEN: usize = 64;
+const USAGE_CACHE_LIMIT: usize = 4096;
+
+#[derive(Clone, Copy, Debug)]
+struct CachedUsage {
+    used: u64,
+    lease_mtime: SystemTime,
+}
+
+#[derive(Default)]
+pub(crate) struct UsageCache {
+    entries: Mutex<HashMap<PathBuf, CachedUsage>>,
+}
+
+impl UsageCache {
+    pub(crate) fn get(&self, dir: &Path, prev_modified: Option<SystemTime>) -> Option<u64> {
+        let prev = prev_modified?;
+        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(dir)
+            .and_then(|entry| (entry.lease_mtime == prev).then_some(entry.used))
+    }
+
+    pub(crate) fn invalidate(&self, dir: &Path) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(dir);
+    }
+
+    pub(crate) fn record_measured(&self, dir: PathBuf, used: u64, lease_mtime: Option<SystemTime>) {
+        let Some(lease_mtime) = lease_mtime else {
+            return;
+        };
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= USAGE_CACHE_LIMIT && !map.contains_key(&dir) {
+            map.clear();
+        }
+        map.insert(dir, CachedUsage { used, lease_mtime });
+    }
+
+    pub(crate) fn record_estimated(
+        &self,
+        dir: PathBuf,
+        prev_modified: Option<SystemTime>,
+        used: u64,
+        lease_mtime: Option<SystemTime>,
+    ) {
+        let (Some(prev), Some(lease_mtime)) = (prev_modified, lease_mtime) else {
+            return;
+        };
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(&dir)
+            && entry.lease_mtime == prev
+        {
+            entry.used = used;
+            entry.lease_mtime = lease_mtime;
+        }
+    }
+
+    pub(crate) fn refresh_mtime(
+        &self,
+        dir: &Path,
+        prev_modified: Option<SystemTime>,
+        lease_mtime: Option<SystemTime>,
+    ) {
+        let (Some(prev), Some(lease_mtime)) = (prev_modified, lease_mtime) else {
+            return;
+        };
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = map.get_mut(dir)
+            && entry.lease_mtime == prev
+        {
+            entry.lease_mtime = lease_mtime;
+        }
+    }
+}
 
 /// Keeps a workspace in use, so the expiry sweep and
 /// [`SandboxPlugin::remove_workspace`](crate::SandboxPlugin::remove_workspace) leave it alone.
@@ -20,6 +96,8 @@ const NAME_LEN: usize = 64;
 pub struct WorkspaceLease {
     file: File,
     dir: PathBuf,
+    prev_modified: Option<SystemTime>,
+    stamped: bool,
 }
 
 impl WorkspaceLease {
@@ -27,11 +105,26 @@ impl WorkspaceLease {
     pub fn path(&self) -> &Path {
         &self.dir
     }
+
+    pub(crate) fn prev_modified(&self) -> Option<SystemTime> {
+        self.prev_modified
+    }
+
+    pub(crate) fn stamp_modified(&mut self) -> Option<SystemTime> {
+        let _ = self.file.set_modified(SystemTime::now());
+        self.stamped = true;
+        self.file
+            .metadata()
+            .ok()
+            .and_then(|meta| meta.modified().ok())
+    }
 }
 
 impl Drop for WorkspaceLease {
     fn drop(&mut self) {
-        let _ = self.file.set_modified(SystemTime::now());
+        if !self.stamped {
+            let _ = self.file.set_modified(SystemTime::now());
+        }
     }
 }
 
@@ -80,14 +173,24 @@ pub(crate) fn acquire(root: &Path, instance: &InstanceId) -> io::Result<Workspac
     let lock = workspace_lock(root, &name);
     let dir = root.join(&name);
     loop {
-        let (file, _) = open_lock(&lock)?;
+        let (file, created) = open_lock(&lock)?;
         file.lock_shared()?;
         if !is_current(&file, &lock)? {
             continue;
         }
+        let prev_modified = if created {
+            None
+        } else {
+            file.metadata().ok().and_then(|meta| meta.modified().ok())
+        };
         file.set_modified(SystemTime::now())?;
         create_private_dir(&dir)?;
-        return Ok(WorkspaceLease { file, dir });
+        return Ok(WorkspaceLease {
+            file,
+            dir,
+            prev_modified,
+            stamped: false,
+        });
     }
 }
 
@@ -260,5 +363,27 @@ mod tests {
         assert!(is_workspace_name(&name));
         assert!(!is_workspace_name("lost+found"));
         assert!(!is_workspace_name(&name.to_uppercase()));
+    }
+
+    #[test]
+    fn usage_cache_cas_prevents_stale_reader_from_overwriting_newer_write() {
+        let cache = UsageCache::default();
+        let dir = PathBuf::from("/tmp/ws-cas");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(101);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(102);
+
+        cache.record_measured(dir.clone(), 4096, Some(t0));
+        assert_eq!(cache.get(&dir, Some(t0)), Some(4096));
+
+        cache.record_measured(dir.clone(), 16384, Some(t1));
+
+        cache.refresh_mtime(&dir, Some(t0), Some(t2));
+        cache.record_estimated(dir.clone(), Some(t0), 4096, Some(t2));
+        assert_eq!(cache.get(&dir, Some(t1)), Some(16384));
+        assert_eq!(cache.get(&dir, Some(t2)), None);
+
+        cache.refresh_mtime(&dir, Some(t1), Some(t2));
+        assert_eq!(cache.get(&dir, Some(t2)), Some(16384));
     }
 }

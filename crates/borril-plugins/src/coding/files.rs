@@ -1,13 +1,18 @@
 use super::paths::Project;
-pub(crate) use crate::filetools::looks_binary;
 use crate::filetools::{
-    self, ListCollector, MAX_LIST_ENTRIES, ReplaceError, SNIFF_BYTES, TextReadOptions,
+    self, ListCollector, MAX_LIST_ENTRIES, ReplaceError, SNIFF_BYTES, TextReadOptions, format_rev,
+    json_escaped_len, with_diff,
 };
+pub(crate) use crate::filetools::{LineReplacement, looks_binary};
+#[cfg(test)]
+use crate::filetools::{MAX_DIFF_BYTES, unified_diff};
 use borril_runtime::{ToolDetail, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read};
+use std::ops::Range;
 use std::path::Path;
 
 pub(crate) type RevKey = [u8; 32];
@@ -17,6 +22,33 @@ pub(crate) fn new_rev_key() -> RevKey {
     key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
     key
+}
+
+fn sorted_known(known: &[String]) -> Vec<&str> {
+    let mut values: Vec<&str> = known
+        .iter()
+        .map(String::as_str)
+        .filter(|value| !value.is_empty())
+        .collect();
+    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
+    values
+}
+
+fn replace_known_sorted<'a>(input: &'a str, sorted: &[&str]) -> Cow<'a, str> {
+    if sorted.is_empty() {
+        return Cow::Borrowed(input);
+    }
+    let mut out: Option<String> = None;
+    for &secret in sorted {
+        let current = out.as_deref().unwrap_or(input);
+        if current.contains(secret) {
+            out = Some(current.replace(secret, borril_kernel::MASK));
+        }
+    }
+    match out {
+        Some(replaced) => Cow::Owned(replaced),
+        None => Cow::Borrowed(input),
+    }
 }
 
 struct RevHasher {
@@ -41,30 +73,30 @@ impl RevHasher {
 
     fn finish(self, hidden: bool) -> String {
         let digest = if hidden { self.keyed } else { self.plain }.finalize();
-        format!(
-            "{:02x}{:02x}{:02x}{:02x}",
-            digest[0], digest[1], digest[2], digest[3]
-        )
+        format_rev(&digest)
     }
 }
 
 struct LineMasking<'a> {
     lines: borril_kernel::LineMasker,
-    known: &'a [String],
+    known: Vec<&'a str>,
     hidden: bool,
 }
 
 impl<'a> LineMasking<'a> {
     fn new(path: &Path, secret: bool, known: &'a [String]) -> Self {
+        let sorted = sorted_known(known);
+        let hidden = secret || sorted.iter().any(|value| value.contains('\n'));
         Self {
             lines: borril_kernel::LineMasker::for_file(&path.to_string_lossy(), secret),
-            known,
-            hidden: secret || known.iter().any(|value| value.contains('\n')),
+            known: sorted,
+            hidden,
         }
     }
 
     fn line(&mut self, text: &str) -> String {
-        let masked = self.lines.mask_line(&replace_known(text, self.known));
+        let replaced = replace_known_sorted(text, &self.known);
+        let masked = self.lines.mask_line(&replaced);
         self.hidden |= masked != text;
         masked
     }
@@ -75,18 +107,49 @@ pub(crate) fn masked_lines(path: &Path, secret: bool, known: &[String], text: &s
     text.lines().map(|line| masking.line(line)).collect()
 }
 
-fn file_rev(project: &Project, path: &Path, secret: bool, known: &[String], text: &str) -> String {
-    let mut masking = LineMasking::new(path, secret, known);
-    for line in text.split_inclusive('\n') {
-        if masking.hidden {
-            break;
-        }
-        let line = line.strip_suffix('\n').unwrap_or(line);
-        masking.line(line.strip_suffix('\r').unwrap_or(line));
+fn masked_text(path: &Path, secret: bool, sorted: &[&str], text: &str) -> String {
+    let replaced = replace_known_sorted(text, sorted);
+    borril_kernel::LineMasker::for_file(&path.to_string_lossy(), secret).mask_str(&replaced)
+}
+
+fn has_hidden_line(path: &Path, secret: bool, sorted: &[&str], text: &str) -> bool {
+    if secret || sorted.iter().any(|value| value.contains('\n')) {
+        return true;
     }
-    let mut hasher = RevHasher::new(&project.rev_key);
+    let mut lines = borril_kernel::LineMasker::for_file(&path.to_string_lossy(), secret);
+    for line in text.split_inclusive('\n') {
+        let line = line.strip_suffix('\n').unwrap_or(line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let replaced = replace_known_sorted(line, sorted);
+        if lines.mask_line(&replaced) != line {
+            return true;
+        }
+    }
+    false
+}
+
+fn rev_from_masked(
+    project: &Project,
+    path: &Path,
+    secret: bool,
+    sorted: &[&str],
+    text: &str,
+    masked: &str,
+) -> String {
+    let hidden = if secret || sorted.iter().any(|value| value.contains('\n')) {
+        true
+    } else if masked == text && !text.contains('\r') {
+        false
+    } else {
+        has_hidden_line(path, secret, sorted, text)
+    };
+    let mut hasher = Sha256::new();
+    if hidden {
+        hasher.update(project.rev_key);
+    }
     hasher.update(text.as_bytes());
-    hasher.finish(masking.hidden)
+    let digest = hasher.finalize();
+    format_rev(&digest)
 }
 
 struct HashingReader<R> {
@@ -119,47 +182,6 @@ const MAX_LINE_CHARS: usize = 2000;
 const MAX_EDIT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_VIEW_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 pub(crate) const MAX_ENTRIES: usize = MAX_LIST_ENTRIES;
-pub(crate) const MAX_DIFF_BYTES: usize = 48 * 1024;
-const DIFF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
-
-pub(crate) fn unified_diff(shown: &str, old: &str, new: &str) -> String {
-    let diff = similar::TextDiff::configure()
-        .timeout(DIFF_DEADLINE)
-        .diff_lines(old, new);
-    diff.unified_diff()
-        .context_radius(3)
-        .header(&format!("a/{shown}"), &format!("b/{shown}"))
-        .to_string()
-}
-
-pub(crate) fn with_diff(content: Value, shown: &str, old: &str, new: &str) -> ToolOutput {
-    let diff = unified_diff(shown, old, new);
-    let out = ToolOutput::json(content);
-    let escaped = |text: &str| serde_json::to_string(text).map_or(text.len(), |j| j.len() - 2);
-    if escaped(&diff) <= MAX_DIFF_BYTES {
-        return out.with_detail(ToolDetail::Diff {
-            path: shown.to_string(),
-            diff,
-        });
-    }
-    let mut cut = 0;
-    let mut used = 0;
-    for line in diff.split_inclusive('\n') {
-        used += escaped(line);
-        if used > MAX_DIFF_BYTES {
-            break;
-        }
-        cut += line.len();
-    }
-    out.with_detail(ToolDetail::Diff {
-        path: shown.to_string(),
-        diff: diff[..cut].to_string(),
-    })
-    .with_detail(ToolDetail::Truncated {
-        original_bytes: diff.len() as u64,
-        artifact_id: None,
-    })
-}
 
 fn io_error(project: &Project, path: &Path, err: std::io::Error) -> ToolError {
     ToolError::model(format!("{}: {err}", project.show(path)))
@@ -172,33 +194,10 @@ pub(crate) const MASKED_WRITE: &str = "*** in this file's content as you read it
      lines that show *** unchanged, edit only the other lines, and ask the person to change a \
      secret value themselves.";
 
-fn masker(path: &Path, secret: bool) -> fn(&str) -> String {
-    let config = borril_kernel::config_file(&path.to_string_lossy());
-    if secret && config {
-        borril_kernel::mask_secret_config_file
-    } else if secret {
-        borril_kernel::mask_secret_file
-    } else if config {
-        borril_kernel::mask_config_file
-    } else {
-        borril_kernel::mask_text
-    }
-}
-
-fn replace_known(input: &str, known: &[String]) -> String {
-    let mut out = input.to_string();
-    let mut values: Vec<&String> = known.iter().filter(|value| !value.is_empty()).collect();
-    values.sort_by_key(|value| std::cmp::Reverse(value.len()));
-    for secret in values {
-        if out.contains(secret.as_str()) {
-            out = out.replace(secret.as_str(), borril_kernel::MASK);
-        }
-    }
-    out
-}
-
+#[cfg(test)]
 fn masked(mask: fn(&str) -> String, known: &[String], text: &str) -> String {
-    mask(&replace_known(text, known))
+    let sorted = sorted_known(known);
+    mask(&replace_known_sorted(text, &sorted))
 }
 
 fn hidden_spans(old: &str, masked: &str) -> Vec<std::ops::Range<usize>> {
@@ -283,16 +282,14 @@ fn placeholder_lines(text: &str) -> usize {
         .count()
 }
 
-fn check_masked_write(
+fn check_masked_write_with(
     shown: &str,
     old: &str,
+    masked_old: &str,
     new: &str,
-    mask: fn(&str) -> String,
-    known: &[String],
 ) -> Result<(), ToolError> {
     let token = borril_kernel::MASK;
-    let masked_old = masked(mask, known, old);
-    let spans = hidden_spans(old, &masked_old);
+    let spans = hidden_spans(old, masked_old);
     if spans.is_empty() {
         return Ok(());
     }
@@ -312,6 +309,18 @@ fn check_masked_write(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn check_masked_write(
+    shown: &str,
+    old: &str,
+    new: &str,
+    mask: fn(&str) -> String,
+    known: &[String],
+) -> Result<(), ToolError> {
+    let masked_old = masked(mask, known, old);
+    check_masked_write_with(shown, old, &masked_old, new)
 }
 
 pub(crate) fn read(
@@ -398,7 +407,7 @@ pub(crate) fn read(
             masked
         };
         let numbered = format!("{total:>6}\t{shown}\n");
-        let cost = serde_json::to_string(&numbered).map_or(numbered.len(), |j| j.len());
+        let cost = json_escaped_len(&numbered) + 2;
         if !content.is_empty() && used + cost > MAX_READ_BYTES {
             cut_short = true;
             continue;
@@ -615,7 +624,7 @@ pub(crate) fn write(
     }
     let shown = project.show(&resolved.real);
     let is_secret = secret(&resolved.real);
-    let mask = masker(&resolved.real, is_secret);
+    let sorted = sorted_known(known);
     let before = match std::fs::metadata(&resolved.real) {
         Ok(meta) if !meta.is_file() => {
             return Err(ToolError::model(format!("{shown} is not a regular file")));
@@ -629,17 +638,29 @@ pub(crate) fn write(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
         Err(e) => return Err(io_error(project, &resolved.real, e)),
     };
-    match before.as_deref() {
-        Some(old) => check_masked_write(&shown, old, content, mask, known)?,
-        None if (is_secret || !known.is_empty()) && content.contains(borril_kernel::MASK) => {
+    let old_masked = match before.as_deref() {
+        Some(old) => {
+            let masked_old = masked_text(&resolved.real, is_secret, &sorted, old);
+            check_masked_write_with(&shown, old, &masked_old, content)?;
+            masked_old
+        }
+        None if (is_secret || !sorted.is_empty()) && content.contains(borril_kernel::MASK) => {
             return Err(ToolError::model(format!(
                 "Not written to {shown}: {MASKED_WRITE}"
             )));
         }
-        None => {}
-    }
+        None => String::new(),
+    };
     let created = write_atomically(project, &resolved.real, content)?;
-    let rev = file_rev(project, &resolved.real, is_secret, known, content);
+    let new_masked = masked_text(&resolved.real, is_secret, &sorted, content);
+    let rev = rev_from_masked(
+        project,
+        &resolved.real,
+        is_secret,
+        &sorted,
+        content,
+        &new_masked,
+    );
     let mut result = json!({
         "path": shown,
         "rev": rev,
@@ -649,15 +670,7 @@ pub(crate) fn write(
     if before.is_none() {
         result["note"] = json!("The replaced content was binary or too large to show a diff.");
     }
-    let old_masked = before
-        .as_deref()
-        .map_or_else(String::new, |old| masked(mask, known, old));
-    Ok(with_diff(
-        result,
-        &shown,
-        &old_masked,
-        &masked(mask, known, content),
-    ))
+    Ok(with_diff(result, &shown, &old_masked, &new_masked))
 }
 
 /// One exact-text replacement in a file.
@@ -672,17 +685,6 @@ pub(crate) struct Replacement {
     pub(crate) replace_all: bool,
 }
 
-fn line_byte_spans(text: &str) -> Vec<(usize, usize)> {
-    let mut spans = Vec::new();
-    let mut offset = 0usize;
-    for chunk in text.split_inclusive('\n') {
-        let end = offset + chunk.len();
-        spans.push((offset, end));
-        offset = end;
-    }
-    spans
-}
-
 fn check_rev(shown: &str, actual: &str, expected: &str) -> Result<(), ToolError> {
     if expected.trim() != actual {
         return Err(ToolError::model(format!(
@@ -694,122 +696,22 @@ fn check_rev(shown: &str, actual: &str, expected: &str) -> Result<(), ToolError>
     Ok(())
 }
 
-fn check_secret_range(
+fn check_secret_ranges(
     shown: &str,
     text: &str,
-    span: std::ops::Range<usize>,
-    mask: fn(&str) -> String,
-    known: &[String],
+    masked_text: &str,
+    ranges: &[Range<usize>],
 ) -> Result<(), ToolError> {
-    let masked_text = masked(mask, known, text);
-    let spans = hidden_spans(text, &masked_text);
+    let spans = hidden_spans(text, masked_text);
     if spans
         .iter()
-        .any(|s| s.start < span.end && span.start < s.end)
+        .any(|s| ranges.iter().any(|r| s.start < r.end && r.start < s.end))
     {
         return Err(ToolError::model(format!(
             "cannot replace lines containing masked secrets in {shown}. {MASKED_WRITE}"
         )));
     }
     Ok(())
-}
-
-fn apply_line_range(
-    text: &str,
-    start_line: usize,
-    end_line: usize,
-    new_string: &str,
-    shown: &str,
-    label: &str,
-) -> Result<(String, std::ops::Range<usize>), ToolError> {
-    let spans = line_byte_spans(text);
-    if spans.is_empty() {
-        return Err(ToolError::model(format!(
-            "{label}{shown} is empty; use write to add content"
-        )));
-    }
-    if start_line == 0 || start_line > spans.len() {
-        return Err(ToolError::model(format!(
-            "{label}start_line {start_line} is out of bounds for {shown} ({} lines)",
-            spans.len()
-        )));
-    }
-    if end_line < start_line || end_line > spans.len() {
-        return Err(ToolError::model(format!(
-            "{label}end_line {end_line} is invalid for start_line {start_line} in {shown} ({} lines)",
-            spans.len()
-        )));
-    }
-    let byte_start = spans[start_line - 1].0;
-    let byte_end = spans[end_line - 1].1;
-    let replaced_slice = &text[byte_start..byte_end];
-    let crlf = replaced_slice.ends_with("\r\n") && !new_string.contains('\r');
-    let replacement = if new_string.is_empty() {
-        String::new()
-    } else if crlf {
-        let converted = new_string.replace('\n', "\r\n");
-        if converted.ends_with('\n') {
-            converted
-        } else {
-            format!("{converted}\r\n")
-        }
-    } else if replaced_slice.ends_with('\n') && !new_string.ends_with('\n') {
-        format!("{new_string}\n")
-    } else {
-        new_string.to_string()
-    };
-    if replacement == replaced_slice {
-        return Err(ToolError::model(format!(
-            "{label}replacement matches existing lines {start_line}-{end_line}, so nothing would change"
-        )));
-    }
-    let mut out = String::with_capacity(text.len() - replaced_slice.len() + replacement.len());
-    out.push_str(&text[..byte_start]);
-    out.push_str(&replacement);
-    out.push_str(&text[byte_end..]);
-    Ok((out, byte_start..byte_end))
-}
-
-fn near_match_hint(text: &str, old_string: &str) -> String {
-    let needle_lines: Vec<&str> = old_string.lines().map(str::trim).collect();
-    if needle_lines.is_empty() {
-        return String::new();
-    }
-    let file_lines: Vec<&str> = text.lines().collect();
-    let trimmed_file: Vec<&str> = file_lines.iter().map(|l| l.trim()).collect();
-    if needle_lines.len() <= trimmed_file.len() {
-        for start in 0..=trimmed_file.len() - needle_lines.len() {
-            if trimmed_file[start..start + needle_lines.len()] == needle_lines[..] {
-                let first = start + 1;
-                let last = start + needle_lines.len();
-                return if first == last {
-                    format!(" A line matching after trimming whitespace appears at line {first}.")
-                } else {
-                    format!(
-                        " A block matching after trimming whitespace appears at lines {first}-{last}."
-                    )
-                };
-            }
-        }
-    }
-    if let Some(anchor) = needle_lines.iter().copied().find(|l| l.len() >= 6) {
-        let hits: Vec<usize> = trimmed_file
-            .iter()
-            .enumerate()
-            .filter(|(_, line)| line.contains(anchor))
-            .map(|(i, _)| i + 1)
-            .take(3)
-            .collect();
-        if !hits.is_empty() {
-            let locs = hits
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            return format!(" Closest anchor line appears near line {locs}.");
-        }
-    }
-    String::new()
 }
 
 fn apply(
@@ -829,26 +731,7 @@ fn apply(
             "{label}old_string and new_string are the same, so nothing would change"
         )));
     }
-    let mut found =
-        filetools::replace_text(text, &edit.old_string, &edit.new_string, edit.replace_all);
-    if matches!(found, Err(ReplaceError::NotFound))
-        && text.contains("\r\n")
-        && edit.old_string.contains('\n')
-        && !edit.old_string.contains('\r')
-    {
-        let new_string = if edit.new_string.contains('\r') {
-            edit.new_string.clone()
-        } else {
-            edit.new_string.replace('\n', "\r\n")
-        };
-        found = filetools::replace_text(
-            text,
-            &edit.old_string.replace('\n', "\r\n"),
-            &new_string,
-            edit.replace_all,
-        );
-    }
-    match found {
+    match filetools::replace_text_crlf(text, &edit.old_string, &edit.new_string, edit.replace_all) {
         Ok(result) => Ok(result),
         Err(ReplaceError::NotFound) if edit.old_string.contains(borril_kernel::MASK) => {
             Err(ToolError::model(format!(
@@ -856,7 +739,7 @@ fn apply(
             )))
         }
         Err(ReplaceError::NotFound) => {
-            let hint = near_match_hint(text, &edit.old_string);
+            let hint = filetools::near_match_hint(text, &edit.old_string);
             Err(ToolError::model(format!(
                 "{label}old_string was not found in {shown}.{hint} Read the target lines \
                  and copy the text verbatim, or use edit_lines with rev."
@@ -880,18 +763,22 @@ pub(crate) fn edit(
     let shown = project.show(&resolved.real);
     let text = read_text(project, &resolved.real)?;
     let is_secret = secret(&resolved.real);
-    let mask = masker(&resolved.real, is_secret);
+    let sorted = sorted_known(known);
     let (updated, replaced) = apply(&text, edit, &shown, None)?;
-    check_masked_write(&shown, &text, &updated, mask, known)?;
+    let old_masked = masked_text(&resolved.real, is_secret, &sorted, &text);
+    check_masked_write_with(&shown, &text, &old_masked, &updated)?;
     write_atomically(project, &resolved.real, &updated)?;
-    let rev = file_rev(project, &resolved.real, is_secret, known, &updated);
+    let new_masked = masked_text(&resolved.real, is_secret, &sorted, &updated);
+    let rev = rev_from_masked(
+        project,
+        &resolved.real,
+        is_secret,
+        &sorted,
+        &updated,
+        &new_masked,
+    );
     let result = json!({ "path": shown, "rev": rev, "replacements": replaced });
-    Ok(with_diff(
-        result,
-        &shown,
-        &masked(mask, known, &text),
-        &masked(mask, known, &updated),
-    ))
+    Ok(with_diff(result, &shown, &old_masked, &new_masked))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -909,30 +796,94 @@ pub(crate) fn edit_lines(
     let shown = project.show(&resolved.real);
     let text = read_text(project, &resolved.real)?;
     let is_secret = secret(&resolved.real);
+    let sorted = sorted_known(known);
+    let old_masked = masked_text(&resolved.real, is_secret, &sorted, &text);
     check_rev(
         &shown,
-        &file_rev(project, &resolved.real, is_secret, known, &text),
+        &rev_from_masked(
+            project,
+            &resolved.real,
+            is_secret,
+            &sorted,
+            &text,
+            &old_masked,
+        ),
         rev,
     )?;
     let end_line = end_line.unwrap_or(start_line);
-    let mask = masker(&resolved.real, is_secret);
-    let (updated, span) = apply_line_range(&text, start_line, end_line, new_string, &shown, "")?;
-    check_secret_range(&shown, &text, span, mask, known)?;
-    check_masked_write(&shown, &text, &updated, mask, known)?;
+    let (updated, span) =
+        filetools::apply_line_range(&text, start_line, end_line, new_string, &shown, "")?;
+    check_secret_ranges(&shown, &text, &old_masked, &[span])?;
+    check_masked_write_with(&shown, &text, &old_masked, &updated)?;
     write_atomically(project, &resolved.real, &updated)?;
-    let next_rev = file_rev(project, &resolved.real, is_secret, known, &updated);
+    let new_masked = masked_text(&resolved.real, is_secret, &sorted, &updated);
+    let next_rev = rev_from_masked(
+        project,
+        &resolved.real,
+        is_secret,
+        &sorted,
+        &updated,
+        &new_masked,
+    );
     let result = json!({
         "path": shown,
         "rev": next_rev,
         "start_line": start_line,
         "end_line": end_line,
     });
-    Ok(with_diff(
-        result,
+    Ok(with_diff(result, &shown, &old_masked, &new_masked))
+}
+
+pub(crate) fn multi_edit_lines(
+    project: &Project,
+    raw: &str,
+    rev: &str,
+    edits: &[LineReplacement],
+    secret: SecretCheck<'_>,
+    known: &[String],
+) -> Result<ToolOutput, ToolError> {
+    if edits.is_empty() {
+        return Err(ToolError::model("edits is empty; give at least one edit"));
+    }
+    let resolved = project.resolve_for_write(raw)?;
+    let shown = project.show(&resolved.real);
+    let text = read_text(project, &resolved.real)?;
+    let is_secret = secret(&resolved.real);
+    let sorted = sorted_known(known);
+    let old_masked = masked_text(&resolved.real, is_secret, &sorted, &text);
+    check_rev(
         &shown,
-        &masked(mask, known, &text),
-        &masked(mask, known, &updated),
-    ))
+        &rev_from_masked(
+            project,
+            &resolved.real,
+            is_secret,
+            &sorted,
+            &text,
+            &old_masked,
+        ),
+        rev,
+    )?;
+    let (updated, spans) = filetools::apply_line_ranges(&text, edits, &shown)?;
+    check_secret_ranges(&shown, &text, &old_masked, &spans)
+        .map_err(|e| ToolError::model(format!("{e} No edit was made: the file is unchanged.")))?;
+    check_masked_write_with(&shown, &text, &old_masked, &updated)
+        .map_err(|e| ToolError::model(format!("{e} No edit was made: the file is unchanged.")))?;
+    write_atomically(project, &resolved.real, &updated)?;
+    let new_masked = masked_text(&resolved.real, is_secret, &sorted, &updated);
+    let next_rev = rev_from_masked(
+        project,
+        &resolved.real,
+        is_secret,
+        &sorted,
+        &updated,
+        &new_masked,
+    );
+    let result = json!({
+        "path": shown,
+        "rev": next_rev,
+        "edits": edits.len(),
+    });
+    Ok(with_diff(result, &shown, &old_masked, &new_masked))
 }
 
 pub(crate) fn multi_edit(
@@ -949,8 +900,8 @@ pub(crate) fn multi_edit(
     let shown = project.show(&resolved.real);
     let original = read_text(project, &resolved.real)?;
     let is_secret = secret(&resolved.real);
-    let mask = masker(&resolved.real, is_secret);
-    let mut text = original.clone();
+    let sorted = sorted_known(known);
+    let mut text: Cow<'_, str> = Cow::Borrowed(&original);
     let mut replaced = 0;
     for (i, one) in edits.iter().enumerate() {
         let (updated, n) = apply(&text, one, &shown, Some(i)).map_err(|e| match e {
@@ -959,21 +910,25 @@ pub(crate) fn multi_edit(
             }
             other => other,
         })?;
-        text = updated;
+        text = Cow::Owned(updated);
         replaced += n;
     }
-    check_masked_write(&shown, &original, &text, mask, known)
+    let old_masked = masked_text(&resolved.real, is_secret, &sorted, &original);
+    check_masked_write_with(&shown, &original, &old_masked, &text)
         .map_err(|e| ToolError::model(format!("{e} No edit was made: the file is unchanged.")))?;
     write_atomically(project, &resolved.real, &text)?;
-    let rev = file_rev(project, &resolved.real, is_secret, known, &text);
+    let new_masked = masked_text(&resolved.real, is_secret, &sorted, &text);
+    let rev = rev_from_masked(
+        project,
+        &resolved.real,
+        is_secret,
+        &sorted,
+        &text,
+        &new_masked,
+    );
     let result =
         json!({ "path": shown, "rev": rev, "edits": edits.len(), "replacements": replaced });
-    Ok(with_diff(
-        result,
-        &shown,
-        &masked(mask, known, &original),
-        &masked(mask, known, &text),
-    ))
+    Ok(with_diff(result, &shown, &old_masked, &new_masked))
 }
 
 pub(crate) fn list(
@@ -1581,6 +1536,289 @@ mod tests {
             std::fs::read_to_string(&env_path).unwrap(),
             "API_KEY=sk_live_secret_value_123456\nPORT=8080\n"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn multi_edit_lines_applies_non_overlapping_ranges_atomically_and_guards_secrets() {
+        let (root, project) = temp_project("multi-line-range-edit");
+        let file_path = root.join("src.rs");
+        std::fs::write(
+            &file_path,
+            "fn one() {}\nfn two() {}\nfn three() {}\nfn four() {}\nfn five() {}\n",
+        )
+        .unwrap();
+        let no_secret = |_: &Path| false;
+
+        let rev = read(&project, "src.rs", None, None, &no_secret, &[])
+            .unwrap()
+            .content["rev"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let overlap = multi_edit_lines(
+            &project,
+            "src.rs",
+            &rev,
+            &[
+                LineReplacement {
+                    start_line: 1,
+                    end_line: Some(3),
+                    new_string: "fn a() {}".into(),
+                },
+                LineReplacement {
+                    start_line: 3,
+                    end_line: Some(4),
+                    new_string: "fn b() {}".into(),
+                },
+            ],
+            &no_secret,
+            &[],
+        )
+        .unwrap_err();
+        assert!(overlap.to_string().contains("overlaps"), "{overlap}");
+        assert!(
+            overlap.to_string().contains("file is unchanged"),
+            "{overlap}"
+        );
+
+        let edited = multi_edit_lines(
+            &project,
+            "src.rs",
+            &rev,
+            &[
+                LineReplacement {
+                    start_line: 4,
+                    end_line: Some(5),
+                    new_string: "fn quattro() {}\nfn cinque() {}\nfn sei() {}".into(),
+                },
+                LineReplacement {
+                    start_line: 2,
+                    end_line: None,
+                    new_string: String::new(),
+                },
+            ],
+            &no_secret,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(edited.content["edits"], 2);
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "fn one() {}\nfn three() {}\nfn quattro() {}\nfn cinque() {}\nfn sei() {}\n"
+        );
+        let after_rev = read(&project, "src.rs", None, None, &no_secret, &[])
+            .unwrap()
+            .content["rev"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(edited.content["rev"], after_rev);
+
+        let env_path = root.join(".env");
+        std::fs::write(
+            &env_path,
+            "PORT=3000\nAPI_KEY=sk_live_secret_value_123456\nHOST=localhost\n",
+        )
+        .unwrap();
+        let is_env = |p: &Path| p.file_name().is_some_and(|n| n == ".env");
+        let env_rev = read(&project, ".env", None, None, &is_env, &[])
+            .unwrap()
+            .content["rev"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let blocked = multi_edit_lines(
+            &project,
+            ".env",
+            &env_rev,
+            &[
+                LineReplacement {
+                    start_line: 1,
+                    end_line: None,
+                    new_string: "PORT=8080".into(),
+                },
+                LineReplacement {
+                    start_line: 2,
+                    end_line: None,
+                    new_string: "API_KEY=changed".into(),
+                },
+            ],
+            &is_env,
+            &[],
+        )
+        .unwrap_err();
+        assert!(blocked.to_string().contains("masked secrets"), "{blocked}");
+        assert_eq!(
+            std::fs::read_to_string(&env_path).unwrap(),
+            "PORT=3000\nAPI_KEY=sk_live_secret_value_123456\nHOST=localhost\n"
+        );
+
+        multi_edit_lines(
+            &project,
+            ".env",
+            &env_rev,
+            &[
+                LineReplacement {
+                    start_line: 1,
+                    end_line: None,
+                    new_string: "PORT=8080".into(),
+                },
+                LineReplacement {
+                    start_line: 3,
+                    end_line: None,
+                    new_string: "HOST=127.0.0.1".into(),
+                },
+            ],
+            &is_env,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&env_path).unwrap(),
+            "PORT=8080\nAPI_KEY=sk_live_secret_value_123456\nHOST=127.0.0.1\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn returned_rev_matches_read_across_all_edit_tools_and_file_shapes() {
+        let (root, project) = temp_project("rev-parity");
+        let is_env = |p: &Path| p.file_name().is_some_and(|n| n == ".env");
+        let cases: &[(&str, &str, bool)] = &[
+            ("plain.txt", "alpha\nbeta\ngamma\ndelta\n", false),
+            (
+                "masked.txt",
+                "API_KEY=sk-test/0123456789+abcdef\nalpha\nbeta\ngamma\ndelta\n",
+                false,
+            ),
+            (
+                "orphan_pem.txt",
+                "MIIEowIBAAKCAQEA1234567890abcd\n-----END RSA PRIVATE KEY-----\nalpha\nbeta\ngamma\ndelta\n",
+                false,
+            ),
+            (
+                ".env",
+                "DB_PASSWORD=summer2024\r\nalpha\r\nbeta\r\ngamma\r\ndelta\r\n",
+                true,
+            ),
+        ];
+
+        for &(name, initial, secret_flag) in cases {
+            let check: &dyn Fn(&Path) -> bool = if secret_flag {
+                &is_env
+            } else {
+                &|_: &Path| false
+            };
+
+            let w = write(&project, name, initial, check, &[]).unwrap();
+            let read_rev = read(&project, name, None, None, check, &[])
+                .unwrap()
+                .content["rev"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                w.content["rev"].as_str().unwrap(),
+                read_rev,
+                "write rev mismatch for {name}"
+            );
+
+            let e = edit(&project, name, &rep("alpha", "ALPHA", false), check, &[]).unwrap();
+            let read_rev = read(&project, name, None, None, check, &[])
+                .unwrap()
+                .content["rev"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                e.content["rev"].as_str().unwrap(),
+                read_rev,
+                "edit rev mismatch for {name}"
+            );
+
+            let line_count = std::fs::read_to_string(root.join(name))
+                .unwrap()
+                .lines()
+                .count();
+            let el = edit_lines(
+                &project,
+                name,
+                &read_rev,
+                line_count,
+                None,
+                "DELTA",
+                check,
+                &[],
+            )
+            .unwrap();
+            let read_rev = read(&project, name, None, None, check, &[])
+                .unwrap()
+                .content["rev"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                el.content["rev"].as_str().unwrap(),
+                read_rev,
+                "edit_lines rev mismatch for {name}"
+            );
+
+            let me = multi_edit(
+                &project,
+                name,
+                &[rep("beta", "BETA", false), rep("gamma", "GAMMA", false)],
+                check,
+                &[],
+            )
+            .unwrap();
+            let read_rev = read(&project, name, None, None, check, &[])
+                .unwrap()
+                .content["rev"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                me.content["rev"].as_str().unwrap(),
+                read_rev,
+                "multi_edit rev mismatch for {name}"
+            );
+
+            let mel = multi_edit_lines(
+                &project,
+                name,
+                &read_rev,
+                &[
+                    LineReplacement {
+                        start_line: line_count - 2,
+                        end_line: None,
+                        new_string: "beta2".into(),
+                    },
+                    LineReplacement {
+                        start_line: line_count - 1,
+                        end_line: None,
+                        new_string: "gamma2".into(),
+                    },
+                ],
+                check,
+                &[],
+            )
+            .unwrap();
+            let read_rev = read(&project, name, None, None, check, &[])
+                .unwrap()
+                .content["rev"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            assert_eq!(
+                mel.content["rev"].as_str().unwrap(),
+                read_rev,
+                "multi_edit_lines rev mismatch for {name}"
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

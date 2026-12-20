@@ -1170,3 +1170,157 @@ async fn a_networked_sandbox_command_asks_first_where_an_offline_one_would_not()
     assert_eq!(interaction.payload["tool_name"], "bash");
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn edit_file_supports_replace_all_crlf_and_near_match_hints() {
+    let root = TempRoot::new();
+    let sandbox = SandboxPlugin::new(root.path());
+    let workspace = sandbox.workspace_dir(&InstanceId::new("coder", "u"));
+    let requests = run_turns(
+        sandbox,
+        "u",
+        vec![
+            vec![(
+                "w",
+                "write_file",
+                json!({
+                    "path": "app.txt",
+                    "content": "alpha\r\n  beta = 1\r\nalpha\r\n"
+                }),
+            )],
+            vec![(
+                "crlf",
+                "edit_file",
+                json!({
+                    "path": "app.txt",
+                    "old_string": "alpha\n  beta = 1",
+                    "new_string": "ALPHA\n  beta = 2"
+                }),
+            )],
+            vec![(
+                "all",
+                "edit_file",
+                json!({
+                    "path": "app.txt",
+                    "old_string": "a",
+                    "new_string": "A",
+                    "replace_all": true
+                }),
+            )],
+        ],
+    )
+    .await;
+
+    let (w, is_err) = result(&requests, "w");
+    assert!(!is_err, "{w}");
+    assert!(
+        w.get("rev").is_none(),
+        "sandbox write_file omits unused rev"
+    );
+    assert!(!result(&requests, "crlf").1);
+    let (all, is_err) = result(&requests, "all");
+    assert!(!is_err, "{all}");
+    assert_eq!(all["replaced"], 3);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("app.txt")).unwrap(),
+        "ALPHA\r\n  betA = 2\r\nAlphA\r\n"
+    );
+}
+
+#[tokio::test]
+async fn edit_file_gives_near_match_hint_on_whitespace_mismatch() {
+    let root = TempRoot::new();
+    let sandbox = SandboxPlugin::new(root.path());
+    let requests = run_turns(
+        sandbox,
+        "u",
+        vec![
+            vec![(
+                "w",
+                "write_file",
+                json!({
+                    "path": "src.rs",
+                    "content": "fn main() {\n    let x = 1;\n    let y = 2;\n}\n"
+                }),
+            )],
+            vec![(
+                "miss",
+                "edit_file",
+                json!({
+                    "path": "src.rs",
+                    "old_string": "  let x = 1;\n  let y = 2;",
+                    "new_string": "  let x = 3;\n  let y = 4;"
+                }),
+            )],
+        ],
+    )
+    .await;
+
+    let (miss, is_err) = result(&requests, "miss");
+    assert!(is_err, "{miss}");
+    assert!(
+        miss.to_string().contains("lines 2-3"),
+        "expected whitespace range hint: {miss}"
+    );
+}
+
+#[tokio::test]
+async fn quota_cache_invalidates_on_external_lease_touch_and_falls_back_near_limit() {
+    let root = TempRoot::new();
+    let sandbox = SandboxPlugin::new(root.path()).workspace_quota(64 * 1024);
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            calls_turn(&[(
+                "w1",
+                "write_file",
+                json!({"path": "a.txt", "content": "x".repeat(8 * 1024)}),
+            )]),
+            done_turn(),
+            calls_turn(&[(
+                "w2",
+                "write_file",
+                json!({"path": "b.txt", "content": "y".repeat(20 * 1024)}),
+            )]),
+            done_turn(),
+            calls_turn(&[(
+                "w3",
+                "write_file",
+                json!({"path": "a.txt", "content": "z".repeat(4 * 1024)}),
+            )]),
+            done_turn(),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(sandbox.clone())
+        .agent(
+            AgentDef::new("coder")
+                .model("mock/demo-1")
+                .plugin("sandbox"),
+        )
+        .build()
+        .await
+        .unwrap();
+
+    rt.session("coder", "u").run("turn 1").await.unwrap();
+
+    {
+        let lease = sandbox
+            .lease_workspace(&InstanceId::new("coder", "u"))
+            .unwrap();
+        std::fs::write(lease.path().join("external.bin"), vec![0u8; 48 * 1024]).unwrap();
+    }
+
+    rt.session("coder", "u").run("turn 2").await.unwrap();
+    rt.session("coder", "u").run("turn 3").await.unwrap();
+    rt.shutdown().await;
+
+    let requests = provider.seen_requests();
+    assert!(!result(&requests, "w1").1);
+    let (w2, is_err) = result(&requests, "w2");
+    assert!(is_err, "external lease write should invalidate cache: {w2}");
+    assert!(w2.to_string().contains("workspace quota exceeded"), "{w2}");
+    let (w3, is_err) = result(&requests, "w3");
+    assert!(!is_err, "shrinking a.txt under quota should succeed: {w3}");
+}

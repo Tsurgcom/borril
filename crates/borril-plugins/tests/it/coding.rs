@@ -2258,3 +2258,71 @@ async fn edits_copied_from_read_keep_the_line_endings_of_a_crlf_file() {
     assert_eq!(dir.get("b.txt"), "ONE\r\nTWO\r\nTHREE\r\n");
     assert_eq!(dir.get("c.txt"), "red\r\nGREEN\r\nTEAL\r\nblue\r\n");
 }
+
+#[tokio::test]
+async fn multi_edit_lines_batches_ranges_and_chains_rev() {
+    let dir = TempDir::new();
+    dir.put(
+        "src/lib.rs",
+        "fn a() {}\nfn b() {}\nfn c() {}\nfn d() {}\nfn e() {}\n",
+    );
+    let provider = Arc::new(ScriptedProvider::from_turns(
+        "mock",
+        vec![
+            ScriptedTurn::Immediate(calls(&[("r", "read", json!({ "path": "src/lib.rs" }))])),
+            ScriptedTurn::Dynamic(Arc::new(|req| {
+                let rev = ok(std::slice::from_ref(req), "r")["rev"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                calls(&[(
+                    "m1",
+                    "multi_edit_lines",
+                    json!({
+                        "path": "src/lib.rs",
+                        "rev": rev,
+                        "edits": [
+                            { "start_line": 4, "end_line": 5, "new_string": "fn d2() {}\nfn e2() {}\nfn f2() {}" },
+                            { "start_line": 2, "new_string": "" }
+                        ]
+                    }),
+                )])
+            })),
+            ScriptedTurn::Dynamic(Arc::new(|req| {
+                let rev = ok(std::slice::from_ref(req), "m1")["rev"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                calls(&[(
+                    "m2",
+                    "edit_lines",
+                    json!({
+                        "path": "src/lib.rs",
+                        "rev": rev,
+                        "start_line": 1,
+                        "new_string": "fn a2() {}"
+                    }),
+                )])
+            })),
+            ScriptedTurn::Immediate(done()),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(CodingPlugin::new(dir.proj()))
+        .agent(AgentDef::new("coder").model("mock/m1").plugin("coding"))
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("coder", PermissionMode::AllowAll)
+        .unwrap();
+    rt.session("coder", "ada").run("work").await.unwrap();
+    rt.shutdown().await;
+    let requests = provider.seen_requests();
+    assert_eq!(ok(&requests, "m1")["edits"], 2);
+    ok(&requests, "m2");
+    assert_eq!(
+        dir.get("src/lib.rs"),
+        "fn a2() {}\nfn c() {}\nfn d2() {}\nfn e2() {}\nfn f2() {}\n"
+    );
+}

@@ -92,7 +92,7 @@ Add `borril-plugins` next to `borril-runtime`.
 </Tab>
 </Tabs>
 
-The agent gets `read`, `view_image`, `write`, `edit`, `edit_lines`, `multi_edit`, `glob`, `grep`, `list` and `bash`, all bound to the project directory. In `ask` mode, each call that changes a file or runs a command waits for a person to approve it. The terminal that `repl` opens shows each one and asks.
+The agent gets `read`, `view_image`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list` and `bash`, all bound to the project directory. In `ask` mode, each call that changes a file or runs a command waits for a person to approve it. The terminal that `repl` opens shows each one and asks.
 
 <Callout type="info">
 `borril agent` is a ready-made coding agent built on these tools, with a terminal UI, project settings and extensions. Use it if you want to code with Borril rather than build a product on it. See [the coding agent](/docs/cli/coding-agent).
@@ -105,7 +105,7 @@ Borril has two plugins for agents that run code. They answer different questions
 | | `coding` | `sandbox` |
 | --- | --- | --- |
 | Works on | a project directory on the host, the real files | a private workspace per session |
-| Tools | `read`, `view_image`, `write`, `edit`, `edit_lines`, `multi_edit`, `glob`, `grep`, `list`, `bash`, `bash_output`, `bash_stop` | `read_file`, `write_file`, `edit_file`, `list_files`, `bash` |
+| Tools | `read`, `view_image`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list`, `bash`, `bash_output`, `bash_stop` | `read_file`, `write_file`, `edit_file`, `list_files`, `bash` |
 | Main safeguard | permission rules and review of every change | isolation: the workspace is all it can touch |
 | Bubblewrap | optional second layer for `bash` | required |
 | Network | on, unless the OS sandbox turns it off | off, unless the operator offers `sandbox-net` |
@@ -118,7 +118,7 @@ Borril has two plugins for agents that run code. They answer different questions
 Relative paths resolve against the project root, and `bash` runs there. The tools are built for how models edit code:
 
 - `read` returns numbered lines, up to 2000 lines or 16 KiB at a time, with an offset to page on. It refuses binary files.
-- `edit` replaces exact text that must occur once, unless `replace_all` is set. `edit_lines` replaces or deletes a 1-based line range guarded by `rev`. `multi_edit` applies several exact replacements to one file, all or nothing. Writes are atomic.
+- `edit` replaces exact text that must occur once, unless `replace_all` is set. `edit_lines` replaces or deletes a 1-based line range guarded by `rev`. `multi_edit` applies several exact replacements to one file, and `multi_edit_lines` applies several non-overlapping line-range replacements against one `rev`, both all or nothing. Writes are atomic.
 - `glob`, `grep` and `list` skip what `.gitignore` and `.ignore` exclude, and the `.git` directory.
 - `bash` runs `bash -c` in its own process group, with a two-minute default timeout the model can raise to ten minutes. A timeout or a cancel kills the whole group. With `run_in_background`, it returns an ID for `bash_output` and `bash_stop`, and a notice tells the model when the command ends.
 

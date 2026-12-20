@@ -6,10 +6,12 @@ pub use workspace::{SweepReport, WorkspaceLease};
 
 use crate::bwrap::{self, ProbeError};
 use crate::filetools::{
-    self, ListCollector, MAX_LIST_ENTRIES, ReplaceError, TextReadOptions, workspace_path,
+    self, ListCollector, MAX_LIST_ENTRIES, ReplaceError, SNIFF_BYTES, TextReadOptions,
+    looks_binary, with_diff, workspace_path,
 };
+use crate::fsutil::write_atomic_in_dir;
 use borril_kernel::{InstanceId, Permission, TrustLevel};
-use borril_runtime::{Plugin, PluginRegistrar, ToolCx, ToolError, tool_fn};
+use borril_runtime::{Plugin, PluginRegistrar, ToolCx, ToolDetail, ToolError, ToolOutput, tool_fn};
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use limits::{
@@ -21,7 +23,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
@@ -29,6 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, SystemTime};
 use tokio::sync::OnceCell;
+use workspace::UsageCache;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
 const DEFAULT_MAX_OUTPUT: usize = 32 * 1024;
@@ -395,6 +398,7 @@ impl Plugin for SandboxPlugin {
             config: self.config.clone(),
             prepared: OnceCell::new(),
             cgroup_counter: AtomicU64::new(0),
+            usage_cache: Arc::new(UsageCache::default()),
         });
         let (bash_trust, bash_permission) = if sandbox.config.network {
             (TrustLevel::UntrustedExternal, Permission::AskIfMutating)
@@ -446,9 +450,10 @@ impl Plugin for SandboxPlugin {
             tool_fn("edit_file", move |args: EditFileArgs, cx: ToolCx| {
                 let s = s.clone();
                 async move {
-                    let (old, new) = (args.old_string, args.new_string);
+                    let (old, new, replace_all) =
+                        (args.old_string, args.new_string, args.replace_all);
                     s.with_workspace(&cx, &args.path, move |dir, path, quota| {
-                        edit_file(dir, path, &old, &new, quota)
+                        edit_file(dir, path, &old, &new, replace_all, quota)
                     })
                     .await
                 }
@@ -507,15 +512,18 @@ struct WriteFileArgs {
     content: String,
 }
 
-/// Replace one exact occurrence of a string in a workspace file.
+/// Replace exact text in a workspace file.
 #[derive(Deserialize, JsonSchema)]
 struct EditFileArgs {
     /// Path relative to the workspace, or starting with /workspace/.
     path: String,
-    /// Exact text to replace. It must occur exactly once in the file.
+    /// Exact text to replace. Must match once unless `replace_all` is true.
     old_string: String,
-    /// Replacement text.
+    /// Replacement text (empty string deletes the matched text).
     new_string: String,
+    /// Replace every occurrence of `old_string` (default false).
+    #[serde(default)]
+    replace_all: bool,
 }
 
 /// List files in a workspace directory. Directories end with `/` and symlinks with `@`.
@@ -533,6 +541,7 @@ struct Sandbox {
     config: SandboxConfig,
     prepared: OnceCell<Prepared>,
     cgroup_counter: AtomicU64,
+    usage_cache: Arc<UsageCache>,
 }
 
 struct Prepared {
@@ -540,27 +549,62 @@ struct Prepared {
     preamble: String,
 }
 
+enum QuotaUpdate {
+    Unchanged,
+    Measured(u64),
+    Estimated(u64),
+    Invalidate,
+}
+
 struct Quota<'a> {
     dir: &'a Path,
     limit: Option<u64>,
+    cached_used: Option<u64>,
+    update: QuotaUpdate,
+}
+
+fn estimated_disk_bytes(len: u64) -> u64 {
+    if len == 0 {
+        0
+    } else {
+        len.div_ceil(4096).saturating_mul(4096)
+    }
 }
 
 impl Quota<'_> {
-    fn check(&self, ws: &Dir, path: &Path, new_len: u64) -> Result<(), ToolError> {
+    fn invalidate(&mut self) {
+        self.update = QuotaUpdate::Invalidate;
+    }
+
+    fn check(&mut self, ws: &Dir, path: &Path, new_len: u64) -> Result<(), ToolError> {
         let Some(limit) = self.limit else {
             return Ok(());
         };
-        let used = workspace::disk_usage(self.dir)
-            .map_err(|e| ToolError::model(format!("cannot measure the workspace: {e}")))?;
         let replaced = ws
             .symlink_metadata(path)
             .ok()
             .filter(|meta| meta.is_file())
             .map_or(0, |meta| meta.len());
+        let new_disk = estimated_disk_bytes(new_len);
+        if let Some(cached) = self.cached_used
+            && cached <= limit
+        {
+            let optimistic = cached.saturating_sub(replaced).saturating_add(new_disk);
+            if optimistic <= limit {
+                self.update = QuotaUpdate::Estimated(optimistic);
+                return Ok(());
+            }
+        }
+        let used = workspace::disk_usage(self.dir)
+            .map_err(|e| ToolError::model(format!("cannot measure the workspace: {e}")))?;
+        self.cached_used = Some(used);
         let after = used.saturating_sub(replaced).saturating_add(new_len);
         if after <= limit {
+            self.update =
+                QuotaUpdate::Measured(used.saturating_sub(replaced).saturating_add(new_disk));
             return Ok(());
         }
+        self.update = QuotaUpdate::Measured(used);
         Err(ToolError::model(format!(
             "workspace quota exceeded: writing {} would bring the workspace to {}, over its \
              quota of {} ({} used now). Delete files you no longer need with bash, then try again.",
@@ -634,22 +678,48 @@ impl Sandbox {
     ) -> Result<T, ToolError>
     where
         T: Send + 'static,
-        F: FnOnce(&Dir, &Path, &Quota<'_>) -> Result<T, ToolError> + Send + 'static,
+        F: FnOnce(&Dir, &Path, &mut Quota<'_>) -> Result<T, ToolError> + Send + 'static,
     {
         let path = workspace_path(raw_path)?;
         let root = self.config.root.clone();
         let limit = self.config.quota;
         let instance = cx.instance_id.clone();
+        let cache = self.usage_cache.clone();
         tokio::task::spawn_blocking(move || {
-            let lease = workspace::acquire(&root, &instance)
+            let mut lease = workspace::acquire(&root, &instance)
                 .map_err(|e| ToolError::model(format!("cannot open the workspace: {e}")))?;
             let dir = Dir::open_ambient_dir(lease.path(), ambient_authority())
                 .map_err(|e| ToolError::model(format!("cannot open the workspace: {e}")))?;
-            let quota = Quota {
+            let prev = lease.prev_modified();
+            let cached_used = cache.get(lease.path(), prev);
+            let mut quota = Quota {
                 dir: lease.path(),
                 limit,
+                cached_used,
+                update: QuotaUpdate::Unchanged,
             };
-            op(&dir, &path, &quota)
+            let result = op(&dir, &path, &mut quota);
+            let update = quota.update;
+            let cached_used = quota.cached_used;
+            let mtime = lease.stamp_modified();
+            match (&result, update) {
+                (_, QuotaUpdate::Invalidate) => cache.invalidate(lease.path()),
+                (Ok(_), QuotaUpdate::Measured(used)) => {
+                    cache.record_measured(lease.path().to_path_buf(), used, mtime);
+                }
+                (Ok(_), QuotaUpdate::Estimated(used)) => {
+                    cache.record_estimated(lease.path().to_path_buf(), prev, used, mtime);
+                }
+                (Err(_), QuotaUpdate::Measured(_)) => {
+                    if let Some(used) = cached_used {
+                        cache.record_measured(lease.path().to_path_buf(), used, mtime);
+                    }
+                }
+                (_, QuotaUpdate::Unchanged) | (Err(_), QuotaUpdate::Estimated(_)) => {
+                    cache.refresh_mtime(lease.path(), prev, mtime);
+                }
+            }
+            result
         })
         .await
         .map_err(|e| ToolError::fatal(format!("workspace task failed: {e}")))?
@@ -806,7 +876,8 @@ impl Sandbox {
     async fn bash(self: Arc<Self>, args: BashArgs, cx: ToolCx) -> Result<Value, ToolError> {
         let bwrap = self.bwrap()?;
         let prepared = self.prepare(&bwrap).await?;
-        let lease = self.lease(&cx.instance_id).await?;
+        let mut lease = self.lease(&cx.instance_id).await?;
+        self.usage_cache.invalidate(lease.path());
         let limits = self.config.limits;
 
         let timeout = args
@@ -931,6 +1002,9 @@ impl Sandbox {
                 .await
                 .map_err(|e| ToolError::fatal(format!("workspace task failed: {e}")))?
                 .map_err(|e| ToolError::model(format!("cannot measure the workspace: {e}")))?;
+            let mtime = lease.stamp_modified();
+            self.usage_cache
+                .record_measured(lease.path().to_path_buf(), used, mtime);
             if used > quota {
                 notes.push(format!(
                     "workspace quota exceeded: the workspace holds {}, over its quota of {}. \
@@ -981,6 +1055,7 @@ fn read_text(dir: &Dir, path: &Path) -> Result<String, ToolError> {
     let too_large = |shown: &str| {
         format!("{shown} is larger than {MAX_FILE_BYTES} bytes; inspect it with bash instead")
     };
+    let binary = |shown: &str| format!("{shown} is a binary file; it can't be edited as text");
     filetools::read_text_with(
         path,
         meta.is_file(),
@@ -990,29 +1065,71 @@ fn read_text(dir: &Dir, path: &Path) -> Result<String, ToolError> {
         TextReadOptions {
             max_bytes: MAX_FILE_BYTES,
             too_large: &too_large,
-            binary: None,
+            binary: Some(&binary),
         },
     )
 }
 
-fn read_file(dir: &Dir, path: &Path, offset: usize, limit: usize) -> Result<Value, ToolError> {
-    let text = read_text(dir, path)?;
-    let lines: Vec<&str> = text.split_inclusive('\n').collect();
-    let total = lines.len();
-    if offset > total.max(1) {
+fn read_file(dir: &Dir, path: &Path, offset: usize, limit: usize) -> Result<ToolOutput, ToolError> {
+    let shown = path.display().to_string();
+    let meta = dir.metadata(path).map_err(|e| io_error(path, e))?;
+    if !meta.is_file() {
+        return Err(ToolError::model(format!("{shown} is not a regular file")));
+    }
+    if meta.len() > MAX_FILE_BYTES {
         return Err(ToolError::model(format!(
-            "offset {offset} is past the end of {} ({total} lines)",
-            path.display()
+            "{shown} is larger than {MAX_FILE_BYTES} bytes; inspect it with bash instead"
         )));
     }
+    let mut file = dir.open(path).map_err(|e| io_error(path, e))?;
+    let mut head = vec![0u8; SNIFF_BYTES];
+    let mut filled = 0;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) => return Err(io_error(path, e)),
+        }
+    }
+    head.truncate(filled);
+    if looks_binary(&head) {
+        return Err(ToolError::model(format!(
+            "{shown} is a binary file of {} bytes, so it isn't shown",
+            meta.len()
+        )));
+    }
+    let mut reader = BufReader::new(io::Cursor::new(head).chain(file));
+    let end_limit = offset.saturating_add(limit);
     let mut content = String::new();
+    let mut total = 0usize;
     let mut end = offset - 1;
-    for line in lines.iter().skip(offset - 1).take(limit) {
-        if !content.is_empty() && content.len() + line.len() > MAX_READ_BYTES {
+    let mut cut_short = false;
+    let mut raw_line = Vec::new();
+    loop {
+        raw_line.clear();
+        let n = reader
+            .read_until(b'\n', &mut raw_line)
+            .map_err(|e| io_error(path, e))?;
+        if n == 0 {
             break;
         }
+        total += 1;
+        let line = std::str::from_utf8(&raw_line)
+            .map_err(|_| ToolError::model(format!("{shown} is not UTF-8 text")))?;
+        if total < offset || total >= end_limit || cut_short {
+            continue;
+        }
+        if !content.is_empty() && content.len() + line.len() > MAX_READ_BYTES {
+            cut_short = true;
+            continue;
+        }
         content.push_str(line);
-        end += 1;
+        end = total;
+    }
+    if offset > total.max(1) {
+        return Err(ToolError::model(format!(
+            "offset {offset} is past the end of {shown} ({total} lines)"
+        )));
     }
     let mut result = json!({
         "path": path,
@@ -1024,32 +1141,69 @@ fn read_file(dir: &Dir, path: &Path, offset: usize, limit: usize) -> Result<Valu
     if end < total {
         result["next_offset"] = json!(end + 1);
     }
-    Ok(result)
+    let detail = ToolDetail::File {
+        path: shown,
+        start_line: (end >= offset).then_some(offset as u64),
+        end_line: (end >= offset).then_some(end as u64),
+    };
+    Ok(ToolOutput::json(result).with_detail(detail))
 }
 
 fn write_file(
     dir: &Dir,
     path: &Path,
     content: &str,
-    quota: &Quota<'_>,
-) -> Result<Value, ToolError> {
+    quota: &mut Quota<'_>,
+) -> Result<ToolOutput, ToolError> {
+    let shown = path.display().to_string();
+    let (created, before) = match dir.metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(ToolError::model(format!("{shown} is not a regular file")));
+        }
+        Ok(meta) if meta.len() > MAX_FILE_BYTES => (false, None),
+        Ok(_) => {
+            let bytes = dir.read(path).map_err(|e| io_error(path, e))?;
+            (
+                false,
+                (!looks_binary(&bytes)).then(|| String::from_utf8_lossy(&bytes).into_owned()),
+            )
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (true, Some(String::new())),
+        Err(e) => return Err(io_error(path, e)),
+    };
+    let mut created_dir = false;
     let written = filetools::write_text(
         content,
         |len| quota.check(dir, path, len),
         || {
-            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+                && dir.symlink_metadata(parent).is_err()
+            {
                 dir.create_dir_all(parent)
                     .map_err(|e| io_error(parent, e))?;
+                created_dir = true;
             }
             Ok(())
         },
-        || {
-            dir.write(path, content)
-                .map(|_| ())
-                .map_err(|e| io_error(path, e))
-        },
+        || write_atomic_in_dir(dir, path, content.as_bytes()).map_err(|e| io_error(path, e)),
     )?;
-    Ok(json!({ "path": path, "bytes_written": written }))
+    if created_dir {
+        quota.invalidate();
+    }
+    let mut result = json!({
+        "path": path,
+        "bytes_written": written,
+        "created": created,
+    });
+    if before.is_none() {
+        result["note"] = json!("The replaced content was binary or too large to show a diff.");
+    }
+    Ok(with_diff(
+        result,
+        &shown,
+        before.as_deref().unwrap_or(""),
+        content,
+    ))
 }
 
 fn edit_file(
@@ -1057,25 +1211,35 @@ fn edit_file(
     path: &Path,
     old: &str,
     new: &str,
-    quota: &Quota<'_>,
-) -> Result<Value, ToolError> {
+    replace_all: bool,
+    quota: &mut Quota<'_>,
+) -> Result<ToolOutput, ToolError> {
+    let shown = path.display().to_string();
     if old.is_empty() {
         return Err(ToolError::model("old_string must not be empty"));
     }
+    if old == new {
+        return Err(ToolError::model(
+            "old_string and new_string are the same, so nothing would change",
+        ));
+    }
     let text = read_text(dir, path)?;
-    match filetools::replace_text(&text, old, new, false) {
+    match filetools::replace_text_crlf(&text, old, new, replace_all) {
         Ok((updated, replaced)) => {
             quota.check(dir, path, updated.len() as u64)?;
-            dir.write(path, &updated).map_err(|e| io_error(path, e))?;
-            Ok(json!({ "path": path, "replaced": replaced }))
+            write_atomic_in_dir(dir, path, updated.as_bytes()).map_err(|e| io_error(path, e))?;
+            let result = json!({ "path": path, "replaced": replaced });
+            Ok(with_diff(result, &shown, &text, &updated))
         }
-        Err(ReplaceError::NotFound) => Err(ToolError::model(format!(
-            "old_string was not found in {}",
-            path.display()
-        ))),
+        Err(ReplaceError::NotFound) => {
+            let hint = filetools::near_match_hint(&text, old);
+            Err(ToolError::model(format!(
+                "old_string was not found in {shown}.{hint}"
+            )))
+        }
         Err(ReplaceError::Multiple(n)) => Err(ToolError::model(format!(
-            "old_string occurs {n} times in {}; include more surrounding text so it matches once",
-            path.display()
+            "old_string occurs {n} times in {shown}; include more surrounding text so it matches \
+             once, or set replace_all"
         ))),
     }
 }
@@ -1160,6 +1324,7 @@ mod tests {
             config: plugin.config.clone(),
             prepared: OnceCell::new(),
             cgroup_counter: AtomicU64::new(0),
+            usage_cache: Arc::new(UsageCache::default()),
         };
         let args = sandbox.base_args(true);
         let position = |flag: &str, value: &str| {
