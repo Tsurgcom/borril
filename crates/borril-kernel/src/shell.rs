@@ -487,6 +487,18 @@ fn has_flag(args: &[String], names: &[&str]) -> bool {
     })
 }
 
+fn names_any(args: &[String], names: &[&str]) -> bool {
+    args.iter().take_while(|w| *w != "--").any(|w| {
+        names.iter().any(|name| {
+            if name.starts_with("--") {
+                names_option(w, name, "")
+            } else {
+                has_flag(std::slice::from_ref(w), &[*name])
+            }
+        })
+    })
+}
+
 fn flag_values<'a>(args: &'a [String], names: &[&str]) -> Vec<&'a str> {
     let mut out = Vec::new();
     for (i, w) in args.iter().enumerate() {
@@ -625,8 +637,8 @@ fn git_floor(args: &[String]) -> Option<&'static str> {
         "push" => Some("pushes to a git remote"),
         "rebase" => Some("rewrites git history (rebase)"),
         "filter-branch" | "filter-repo" => Some("rewrites git history"),
-        "reset" if has_flag(rest, &["--hard"]) => Some("discards work with git reset --hard"),
-        "commit" if has_flag(rest, &["--amend"]) => Some("rewrites the last git commit (--amend)"),
+        "reset" if names_any(rest, &["--hard"]) => Some("discards work with git reset --hard"),
+        "commit" if names_any(rest, &["--amend"]) => Some("rewrites the last git commit (--amend)"),
         "reflog" if rest.first().is_some_and(|w| w == "expire" || w == "delete") => {
             Some("rewrites the git reflog")
         }
@@ -637,7 +649,12 @@ fn git_floor(args: &[String]) -> Option<&'static str> {
 
 fn install_floor(prog: &str, args: &[String]) -> Option<&'static str> {
     let first = positionals(args, &[]).first().copied().unwrap_or("");
-    let global = || has_flag(args, &["-g", "--global"]) || has_flag(args, &["--location=global"]);
+    let global = || {
+        names_any(args, &["-g", "--global"])
+            || option_values(args, "--location", None, "")
+                .iter()
+                .any(|value| *value == "global")
+    };
     let reason = "installs or removes packages outside the project";
     match prog {
         "npm"
@@ -672,8 +689,12 @@ fn install_floor(prog: &str, args: &[String]) -> Option<&'static str> {
         "yarn" if first == "global" => Some(reason),
         "pip" | "pip3" | "uv"
             if args.iter().any(|a| a == "install" || a == "uninstall")
-                && has_flag(
-                    args,
+                && names_any(
+                    &args
+                        .iter()
+                        .filter(|a| *a != "--pre")
+                        .cloned()
+                        .collect::<Vec<_>>(),
                     &[
                         "--user",
                         "--break-system-packages",
@@ -712,7 +733,7 @@ fn install_floor(prog: &str, args: &[String]) -> Option<&'static str> {
             Some(reason)
         }
         "dpkg"
-            if has_flag(
+            if names_any(
                 args,
                 &["-i", "--install", "-r", "--remove", "-P", "--purge"],
             ) =>
@@ -750,7 +771,7 @@ fn install_floor(prog: &str, args: &[String]) -> Option<&'static str> {
             Some(reason)
         }
         "nix-env"
-            if has_flag(
+            if names_any(
                 args,
                 &["-i", "--install", "-e", "--uninstall", "-u", "--upgrade"],
             ) =>
@@ -2308,6 +2329,17 @@ mod tests {
             "git reset --hard HEAD~1",
             "git filter-branch --tree-filter x",
             "git commit --amend -m x",
+            "git reset --ha HEAD~1",
+            "git commit --am -m x",
+            "git commit --ame --no-edit",
+            "npm i --glob x",
+            "npm install --location global x",
+            "npm install --loc=global x",
+            "pip install --break-system x",
+            "pip install --targ /usr/lib x",
+            "pip3 install --pre --user x",
+            "dpkg --inst x.deb",
+            "nix-env --inst x",
             "rm -rf ~",
             "rm -rf /",
             "rm -rf .",
@@ -2379,6 +2411,10 @@ mod tests {
             "cp a b",
             "npm install",
             "pip install -r requirements.txt",
+            "pip install --pre x",
+            "npm install --location project x",
+            "git commit --all -m x",
+            "git reset --soft HEAD~1",
             "cargo build",
             "curl -s https://api.example/x | jq .",
             "base64 -d x.b64 > out.bin",
