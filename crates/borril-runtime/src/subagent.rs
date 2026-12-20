@@ -503,6 +503,7 @@ struct ChildDriver {
     root_events: Option<EventBus>,
     caller_mode: PermissionMode,
     caller: InstanceId,
+    attended: bool,
 }
 
 struct ChildRun {
@@ -708,6 +709,7 @@ impl RuntimeInner {
                 root_events: self.resident_events(&ctx.root_instance_id).await,
                 caller_mode: self.ancestry_mode(&ctx.instance_id).await?,
                 caller: ctx.instance_id.clone(),
+                attended: ctx.attended,
             },
             Caller::Host(parent) => {
                 let direct = crate::store::shared::split_canonical(record_parent)
@@ -724,6 +726,7 @@ impl RuntimeInner {
                         .await?
                         .stricter(self.session_mode(parent).await?),
                     caller: direct,
+                    attended: false,
                 }
             }
         })
@@ -1928,6 +1931,7 @@ impl ChildLoop {
             preamble: Vec::new(),
             provenance: borril_kernel::Provenance {
                 delegated: matches!(self.driver.sender, SenderRef::Instance(_)),
+                attended: self.driver.attended,
                 ..Default::default()
             },
         };
@@ -2140,7 +2144,7 @@ impl ChildLoop {
         turn_id: String,
         cancel: CancellationToken,
     ) -> ActorContext {
-        ActorContext::new(
+        let mut ctx = ActorContext::new(
             self.instance_id.clone(),
             self.driver.root_instance_id.clone(),
             state.fence,
@@ -2153,7 +2157,9 @@ impl ChildLoop {
             cancel,
             false,
             false,
-        )
+        );
+        ctx.attended = self.driver.attended;
+        ctx
     }
 
     async fn refresh_policies(&mut self, state: &mut InstanceState) -> Arc<ToolPolicies> {

@@ -23,6 +23,9 @@ pub struct ActorContext {
     /// Whether a person or the host approved this specific call, rather than the judge, a
     /// grant or a permission rule.
     pub approved_by_person: bool,
+    /// Whether the host started the root turn this call serves, so a subagent started from it
+    /// can ask a person to approve its calls.
+    pub attended: bool,
 }
 
 impl ActorContext {
@@ -54,6 +57,7 @@ impl ActorContext {
             template_generation,
             plan_mode,
             approved_by_person,
+            attended: false,
         }
     }
 }

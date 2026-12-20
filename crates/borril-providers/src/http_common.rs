@@ -1,8 +1,9 @@
+use crate::catalog::ModelInfo;
 use crate::sse::{SseEvent, SseParser};
 use crate::{CacheRetention, ProviderError, ProviderEvent, ProviderEventStream, SessionConfig};
 use borril_kernel::{
-    ContextFragment, FragmentKind, InstructionSource, ProjectedRequest, ReasoningEffort,
-    StopReason, TokenUsage,
+    ContentPart, ContextFragment, FragmentKind, InstructionSource, ProjectedBlock,
+    ProjectedRequest, ReasoningEffort, StopReason, TokenUsage,
 };
 use futures::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -553,6 +554,52 @@ impl OpenAiUsageFields {
             reasoning_tokens: self.reasoning_tokens.unwrap_or(0),
         }
     }
+}
+
+pub const IMAGE_NOT_ACCEPTED_PLACEHOLDER: &str =
+    "image content omitted because this model does not accept images";
+
+pub fn images_for_model<'a>(
+    req: &'a ProjectedRequest,
+    model_info: &ModelInfo,
+) -> Cow<'a, ProjectedRequest> {
+    let has_images = req.layer3_messages.iter().any(|m| {
+        m.blocks.iter().any(|b| match b {
+            ProjectedBlock::Image { .. } => true,
+            ProjectedBlock::ToolResult { attachments, .. } => attachments
+                .iter()
+                .any(|p| matches!(p, ContentPart::Image { .. })),
+            _ => false,
+        })
+    });
+    if model_info.accepts_images() || !has_images {
+        return Cow::Borrowed(req);
+    }
+    let mut owned = req.clone();
+    for block in owned
+        .layer3_messages
+        .iter_mut()
+        .flat_map(|m| m.blocks.iter_mut())
+    {
+        match block {
+            ProjectedBlock::Image { .. } => {
+                *block = ProjectedBlock::Text {
+                    text: IMAGE_NOT_ACCEPTED_PLACEHOLDER.into(),
+                };
+            }
+            ProjectedBlock::ToolResult { attachments, .. } => {
+                for part in attachments.iter_mut() {
+                    if matches!(part, ContentPart::Image { .. }) {
+                        *part = ContentPart::Text {
+                            text: IMAGE_NOT_ACCEPTED_PLACEHOLDER.into(),
+                        };
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Cow::Owned(owned)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

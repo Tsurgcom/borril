@@ -2407,7 +2407,8 @@ impl<'a> ActorDriver<'a> {
                     .as_ref()
                     .map(|t| t.step_index)
                     .unwrap_or(0);
-                let ctx = ActorContext::new(
+                let attended = borril_kernel::turn_attended(state, &turn_id);
+                let mut ctx = ActorContext::new(
                     state.id.clone(),
                     state.id.clone(),
                     state.fence,
@@ -2421,6 +2422,7 @@ impl<'a> ActorDriver<'a> {
                     false,
                     false,
                 );
+                ctx.attended = attended;
                 let (registry, policies) = step_tools(state, self.handles, self.exec).await;
                 let calls = tighten_calls(calls, &policies);
                 let (calls, refused) = recheck_permissions(&state.permissions, calls);

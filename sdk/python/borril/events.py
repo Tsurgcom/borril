@@ -458,9 +458,9 @@ class TurnCompleted:
         turn_id: The turn.
         instance_id: The agent instance.
         event_seq: Position in the instance's event log; 0 for a live event.
-        budget_exhausted: Whether the turn ran out of its spending limit, so
-            Borril ended it with a short closing message instead of the
-            model's answer. The user can continue in the next message.
+        budget_exhausted: Whether the turn ran out of its spending, step or
+            time limit, so Borril ended it with a short closing message
+            instead of the model's answer. The user can continue in the next message.
     """
 
     text: str
@@ -574,8 +574,8 @@ class TurnReply:
         turn_id: The turn.
         instance_id: The agent instance.
         event_seq: Position in the instance's event log; 0 for a live event.
-        budget_exhausted: Whether the turn ran out of its spending limit and
-            ended with Borril's closing message.
+        budget_exhausted: Whether the turn ran out of its spending, step or
+            time limit and ended with Borril's closing message.
     """
 
     text: str

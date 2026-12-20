@@ -87,10 +87,16 @@ pub struct ModelCapabilities {
     pub reasoning_efforts: Vec<String>,
     pub adaptive_thinking: bool,
     pub thinking_always_on: bool,
-    pub input_modalities: Vec<String>,
+    /// The inputs the model accepts, or `None` when neither its entry nor its provider's
+    /// defaults say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_modalities: Option<Vec<String>>,
     pub output_modalities: Vec<String>,
     pub tool_call: bool,
-    pub structured_output: bool,
+    /// Whether the model follows a JSON schema for its answer, or `None` when neither its
+    /// entry nor its provider's defaults say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structured_output: Option<bool>,
     pub strict_tools: bool,
     /// Whether the provider can run a web search for the model with its own search tool,
     /// through [`ModelProvider::web_search`](crate::ModelProvider::web_search).
@@ -108,10 +114,10 @@ impl Default for ModelCapabilities {
             reasoning_efforts: Vec::new(),
             adaptive_thinking: false,
             thinking_always_on: false,
-            input_modalities: vec!["text".into()],
+            input_modalities: None,
             output_modalities: vec!["text".into()],
             tool_call: true,
-            structured_output: false,
+            structured_output: None,
             strict_tools: false,
             web_search: false,
             prompt_cache: false,
@@ -125,8 +131,8 @@ impl Default for ModelCapabilities {
 impl ModelCapabilities {
     pub fn supports_vision(&self) -> bool {
         self.input_modalities
-            .iter()
-            .any(|m| m.eq_ignore_ascii_case("image"))
+            .as_ref()
+            .is_none_or(|modalities| modalities.iter().any(|m| m.eq_ignore_ascii_case("image")))
     }
 }
 
@@ -157,6 +163,18 @@ impl ModelInfo {
     pub fn input_window(&self) -> u32 {
         self.max_input_tokens
             .map_or(self.context_window, |limit| limit.min(self.context_window))
+    }
+
+    /// Returns whether a request may ask the provider for strict JSON-schema output: false only
+    /// when the catalog lists the model with `structured_output` set to false.
+    pub fn accepts_output_schema(&self) -> bool {
+        !self.known || self.capabilities.structured_output != Some(false)
+    }
+
+    /// Returns whether a request may send the model images: false only when the catalog lists
+    /// the model with input modalities that leave out `image`.
+    pub fn accepts_images(&self) -> bool {
+        !self.known || self.capabilities.supports_vision()
     }
 }
 
@@ -381,7 +399,7 @@ impl CapabilitiesPatch {
             target.thinking_always_on = v;
         }
         if let Some(ref v) = self.input_modalities {
-            target.input_modalities = v.clone();
+            target.input_modalities = Some(v.clone());
         }
         if let Some(ref v) = self.output_modalities {
             target.output_modalities = v.clone();
@@ -390,7 +408,7 @@ impl CapabilitiesPatch {
             target.tool_call = v;
         }
         if let Some(v) = self.structured_output {
-            target.structured_output = v;
+            target.structured_output = Some(v);
         }
         if let Some(v) = self.strict_tools {
             target.strict_tools = v;
@@ -493,10 +511,10 @@ impl ModelPatch {
                 reasoning_efforts: Some(info.capabilities.reasoning_efforts.clone()),
                 adaptive_thinking: Some(info.capabilities.adaptive_thinking),
                 thinking_always_on: Some(info.capabilities.thinking_always_on),
-                input_modalities: Some(info.capabilities.input_modalities.clone()),
+                input_modalities: info.capabilities.input_modalities.clone(),
                 output_modalities: Some(info.capabilities.output_modalities.clone()),
                 tool_call: Some(info.capabilities.tool_call),
-                structured_output: Some(info.capabilities.structured_output),
+                structured_output: info.capabilities.structured_output,
                 strict_tools: Some(info.capabilities.strict_tools),
                 web_search: Some(info.capabilities.web_search),
                 prompt_cache: Some(info.capabilities.prompt_cache),
@@ -532,6 +550,18 @@ impl ModelPatch {
         let mut capabilities = ModelCapabilities::default();
         if let Some(ref cp) = combined.capabilities {
             cp.apply_to(&mut capabilities);
+        }
+        let stated = |pick: fn(&CapabilitiesPatch) -> bool| {
+            provider_defaults
+                .into_iter()
+                .chain(std::iter::once(self))
+                .any(|patch| patch.capabilities.as_ref().is_some_and(pick))
+        };
+        if !stated(|c| c.input_modalities.is_some()) {
+            capabilities.input_modalities = None;
+        }
+        if !stated(|c| c.structured_output.is_some()) {
+            capabilities.structured_output = None;
         }
 
         ModelInfo {

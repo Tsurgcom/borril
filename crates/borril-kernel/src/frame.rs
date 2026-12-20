@@ -43,6 +43,10 @@ pub struct EntryMetadata {
     pub steer_seq: Option<u64>,
     #[serde(skip_serializing_if = "InputOrigin::is_host")]
     pub origin: InputOrigin,
+    /// Whether a person waits on the root turn that a parent's message delegates from, so the
+    /// subagent's approvals can be asked of them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub attended: bool,
     /// The turn limit this notice is about. Only the kernel writes it, so text elsewhere that
     /// looks like a notice never moves a turn's limits.
     #[serde(skip_serializing_if = "Option::is_none")]

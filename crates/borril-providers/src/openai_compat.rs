@@ -3,8 +3,8 @@ use crate::http_common::{
     HttpTransportConfig, MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, OpenAiUsageFields, PreparedAudio,
     PreparedImage, RedactedBodyKeys, RedactedHeaders, RedactedOptionalSecret, SseDialectHandler,
     StreamControl, build_auth_header_value, build_http_client_or_default, build_sse_headers,
-    classify_stream_error, drive_sse_stream, endpoint_url, format_value_text, parse_tool_arguments,
-    prepare_audio_block, prepare_image_block, prepare_strict_json_schema,
+    classify_stream_error, drive_sse_stream, endpoint_url, format_value_text, images_for_model,
+    parse_tool_arguments, prepare_audio_block, prepare_image_block, prepare_strict_json_schema,
     prompt_cache_key_for_retention, render_compaction_summary, render_fragment_text,
     render_layer1_system, render_layer2_epoch, send_post_json_checked,
 };
@@ -385,6 +385,8 @@ pub fn build_openai_compat_request_body_with_model(
     model_info: &ModelInfo,
     reasoning_effort_override: Option<ReasoningEffort>,
 ) -> Value {
+    let readable = images_for_model(req, model_info);
+    let req: &ProjectedRequest = &readable;
     let mut messages: Vec<Value> = Vec::new();
 
     let mut system_text = render_layer1_system(req);
@@ -479,6 +481,7 @@ pub fn build_openai_compat_request_body_with_model(
     if let Some(schema) = req
         .layer1_output_schema
         .as_ref()
+        .filter(|_| model_info.accepts_output_schema())
         .and_then(prepare_strict_json_schema)
     {
         body.insert(

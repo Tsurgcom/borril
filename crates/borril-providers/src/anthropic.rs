@@ -5,8 +5,8 @@ use crate::http_common::{
     AnthropicUsageFields, HttpTransportConfig, PreparedImage, RedactedBodyKeys, RedactedHeaders,
     RedactedSecret, SseDialectHandler, StreamControl, build_auth_header_value,
     build_http_client_or_default, build_sse_headers, classify_stream_error, decode_base64,
-    drive_sse_stream, endpoint_url, env_non_empty, format_value_text, is_system_notice,
-    prepare_image_block, prepare_strict_json_schema, render_compaction_summary,
+    drive_sse_stream, endpoint_url, env_non_empty, format_value_text, images_for_model,
+    is_system_notice, prepare_image_block, prepare_strict_json_schema, render_compaction_summary,
     render_fragment_text, render_layer1_system, render_layer2_epoch, required_env_non_empty,
     send_post_json_checked, strip_data_url_base64, truncated_tool_args,
 };
@@ -370,6 +370,8 @@ pub fn build_anthropic_request_body_with_model(
 ) -> Value {
     let cc = cache_control_value(cache_retention);
     let caps = &model_info.capabilities;
+    let readable = images_for_model(req, model_info);
+    let req: &ProjectedRequest = &readable;
 
     let mut system_blocks = Vec::new();
     let layer1 = render_layer1_system(req);
@@ -464,6 +466,7 @@ pub fn build_anthropic_request_body_with_model(
     if let Some(schema) = req
         .layer1_output_schema
         .as_ref()
+        .filter(|_| model_info.accepts_output_schema())
         .and_then(prepare_strict_json_schema)
     {
         output_config.insert(

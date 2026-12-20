@@ -8,7 +8,9 @@ use borril_providers::http_common::{
     HttpTransportConfig, MAX_IMAGE_BYTES, PreparedImage, prepare_image_block, render_layer1_system,
     render_layer2_epoch,
 };
-use borril_providers::openai_compat::build_openai_compat_request_body;
+use borril_providers::openai_compat::{
+    build_openai_compat_request_body, build_openai_compat_request_body_with_model,
+};
 use borril_providers::openai_responses::build_openai_responses_request_body;
 use borril_providers::{
     AnthropicConfig, AnthropicMessagesProvider, CacheRetention, ModelCatalog, ModelProvider,
@@ -563,6 +565,83 @@ fn anthropic_c3_system_placement_and_empty_text_filtering_and_tool_id_normalizat
     );
     assert_eq!(s45_msgs[1]["role"], "assistant");
     assert_eq!(s45_msgs.last().unwrap()["role"], "user");
+}
+
+#[test]
+fn catalog_flags_decide_whether_a_schema_format_and_images_are_sent() {
+    let mut req = sample_projected_request();
+    req.layer1_output_schema = Some(json!({
+        "type": "object",
+        "properties": { "answer": { "type": "string" } },
+        "required": ["answer"]
+    }));
+    req.layer3_messages = vec![ProjectedMessage {
+        seq: 1,
+        role: ProjectedRole::User,
+        blocks: vec![
+            ProjectedBlock::Text {
+                text: "Grade this photo".into(),
+            },
+            ProjectedBlock::Image {
+                media_type: "image/png".into(),
+                data_or_url: "iVBORw0KGgo=".into(),
+            },
+        ],
+        repair_id: None,
+    }];
+    let session = |model: &str| SessionConfig {
+        model: model.into(),
+        prompt_cache_key: None,
+        cache_retention: CacheRetention::Standard,
+    };
+
+    let responses = OpenAiResponsesConfig::new("sk-test");
+    let pro =
+        build_openai_responses_request_body(&responses, &session("gpt-5.2-pro"), &req, None, 0);
+    assert!(pro.get("text").is_none(), "{pro}");
+    let unlisted = build_openai_responses_request_body(
+        &responses,
+        &session("totally-unknown-model-v9"),
+        &req,
+        None,
+        0,
+    );
+    assert_eq!(unlisted["text"]["format"]["type"], "json_schema");
+
+    let groq = OpenAiCompatConfig::groq("gsk-test");
+    let text_only = build_openai_compat_request_body(&groq, &session("llama-3.1-8b-instant"), &req);
+    assert!(text_only.get("response_format").is_none(), "{text_only}");
+    let sent = text_only["messages"].to_string();
+    assert!(!sent.contains("iVBORw0KGgo="), "{sent}");
+    assert!(sent.contains("does not accept images"), "{sent}");
+
+    let vision = build_openai_compat_request_body(
+        &OpenAiCompatConfig::openai("sk-test"),
+        &session("gpt-4o"),
+        &req,
+    );
+    assert_eq!(vision["response_format"]["type"], "json_schema");
+    assert!(vision["messages"].to_string().contains("iVBORw0KGgo="));
+
+    let catalog = ModelCatalog::with_builtin_defaults();
+    catalog
+        .merge_json_str(
+            r#"{"providers":{"groq":{"models":{"silent-1":{"context_window":32000}}}}}"#,
+        )
+        .unwrap();
+    let silent = catalog.resolve_model(Some("groq"), "silent-1");
+    assert!(silent.known);
+    assert!(silent.accepts_output_schema());
+    assert!(silent.accepts_images());
+    let silent_body = build_openai_compat_request_body_with_model(
+        &groq,
+        &session("silent-1"),
+        &req,
+        &silent,
+        None,
+    );
+    assert_eq!(silent_body["response_format"]["type"], "json_schema");
+    assert!(silent_body["messages"].to_string().contains("iVBORw0KGgo="));
 }
 
 #[test]
@@ -2193,7 +2272,7 @@ fn tool_result_image_attachments_render_on_all_three_adapters() {
     let compat = build_openai_compat_request_body(
         &OpenAiCompatConfig::deepseek("sk-ds-test"),
         &SessionConfig {
-            model: "deepseek-v4-pro".into(),
+            model: "vision-preview-1".into(),
             prompt_cache_key: None,
             cache_retention: CacheRetention::Standard,
         },

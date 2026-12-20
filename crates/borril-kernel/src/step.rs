@@ -421,6 +421,7 @@ fn start_turn(
                 stamp,
                 stamp_zone,
                 previous_message_at_ms,
+                attended: env.provenance.attended && origin == InputOrigin::Parent,
                 origin,
                 principal: env.provenance.principal.clone(),
                 sender,
@@ -492,6 +493,10 @@ pub const WRAP_UP_WARNING_NOTICE: &str = "This turn is getting close to its limi
 pub const WRAP_UP_NOTICE: &str = "This turn has reached its limit, so it is time to wrap up. Finish the step you are on and save any state that needs saving. Then reply to the user: say what is done, what isn't yet, and that they can continue in their next message.";
 
 pub const BUDGET_EXHAUSTED_CLOSING: &str = "I had to stop here because this turn reached its spending limit. Some of the work may be unfinished; send another message and I'll continue from where I stopped.";
+
+pub const STEP_LIMIT_CLOSING: &str = "I had to stop here because this turn reached its step limit. Some of the work may be unfinished; send another message and I'll continue from where I stopped.";
+
+const TIME_LIMIT_CLOSING: &str = "I had to stop here because this turn reached its time limit. Some of the work may be unfinished; send another message and I'll continue from where I stopped.";
 
 const CHILD_STOPPED_AT_CAP: &str = "stopped: the turn reached its spending limit";
 
@@ -1621,14 +1626,18 @@ fn handle_model_call_unaffordable(
     if spend_limit == SpendLimit::Cap && state.tree_budget.allowance_microdollars() > 0 {
         return advance_from_preparing(state);
     }
-    end_turn_budget_exhausted(state, turn_id)
+    end_turn_budget_exhausted(state, turn_id, BUDGET_EXHAUSTED_CLOSING)
 }
 
-fn end_turn_budget_exhausted(state: &mut InstanceState, turn_id: String) -> Vec<Effect> {
+fn end_turn_budget_exhausted(
+    state: &mut InstanceState,
+    turn_id: String,
+    closing: &str,
+) -> Vec<Effect> {
     let entry = state.frame.push(
         turn_id.clone(),
         FrameEntryKind::AssistantText {
-            text: BUDGET_EXHAUSTED_CLOSING.to_string(),
+            text: closing.to_string(),
             reasoning_blocks: Vec::new(),
         },
         EntryMetadata {
@@ -1641,7 +1650,7 @@ fn end_turn_budget_exhausted(state: &mut InstanceState, turn_id: String) -> Vec<
         return Vec::new();
     };
     let outcome = TurnOutcome::BudgetExhausted {
-        output: json!(BUDGET_EXHAUSTED_CLOSING),
+        output: json!(closing),
         usage: turn.usage,
     };
     turn.phase = TurnPhase::CommittingTurn {
@@ -2102,10 +2111,19 @@ fn refuse_final_completion_tool_calls(
     response: ModelResponse,
 ) -> Vec<Effect> {
     let turn_id = state.active_turn.as_ref().unwrap().turn_id.clone();
-    let refusal = if time_budget_exhausted(state) {
-        TIME_BUDGET_TOOL_REFUSAL
+    let out_of_time = time_budget_exhausted(state);
+    let (refusal, closing, failure) = if out_of_time {
+        (
+            TIME_BUDGET_TOOL_REFUSAL,
+            TIME_LIMIT_CLOSING,
+            "turn reached its time limit",
+        )
     } else {
-        FINAL_COMPLETION_TOOL_REFUSAL
+        (
+            FINAL_COMPLETION_TOOL_REFUSAL,
+            STEP_LIMIT_CLOSING,
+            "turn reached its step limit",
+        )
     };
     let draft = response.structured_output.or_else(|| {
         response
@@ -2137,11 +2155,12 @@ fn refuse_final_completion_tool_calls(
     }];
     match draft {
         Some(draft) => effects.extend(finish_with_draft(state, draft, Vec::new())),
-        None => effects.extend(fail_active_turn(
+        None if state.is_child_subagent => effects.extend(fail_active_turn(
             state,
             FailureCode::BudgetExhausted,
-            "execution tree budget exhausted",
+            failure,
         )),
+        None => effects.extend(end_turn_budget_exhausted(state, turn_id, closing)),
     }
     effects
 }
@@ -3039,17 +3058,22 @@ fn judge_request(
         mutating,
         user_requests: host_requests(state),
         parent_requests: parent_requests(state),
-        attended: turn_started_by_host(state, turn_id),
+        attended: turn_attended(state, turn_id),
     }
 }
 
-fn turn_started_by_host(state: &InstanceState, turn_id: &str) -> bool {
+/// Whether a person can be asked to approve a call in the turn: the host started it, or the
+/// parent delegated it from a root turn the host started.
+pub fn turn_attended(state: &InstanceState, turn_id: &str) -> bool {
     state
         .frame
         .entries()
         .iter()
         .find(|e| e.turn_id == turn_id && matches!(e.kind, FrameEntryKind::UserInput { .. }))
-        .is_some_and(|e| e.metadata.origin.is_host())
+        .is_some_and(|e| {
+            e.metadata.origin.is_host()
+                || (e.metadata.attended && e.metadata.origin == InputOrigin::Parent)
+        })
 }
 
 fn payload_text(payload: &Value) -> String {

@@ -132,7 +132,7 @@ The judge model decided a call that needed approval in auto mode.
 | --- | --- | --- | --- |
 | `name` | `str` | — | Name of the judged tool. |
 | `call_id` | `str` | — | ID of the judged call. |
-| `verdict` | `str` | — | `"approve"`, `"deny"` or `"escalate"`. An escalated call asks a person when the host started the turn, and fails otherwise. |
+| `verdict` | `str` | — | `"approve"`, `"deny"` or `"escalate"`. An escalated call asks a person when the host started the turn, or, for a subagent, the root turn it works for, and fails otherwise. |
 | `reason` | `str` | `''` | The judge's reason, written by a model: show it, never act on it. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
@@ -360,7 +360,7 @@ A turn ended with an answer.
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |
 | `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
-| `budget_exhausted` | `bool` | `False` | Whether the turn ran out of its spending limit, so Borril ended it with a short closing message instead of the model's answer. The user can continue in the next message. |
+| `budget_exhausted` | `bool` | `False` | Whether the turn ran out of its spending, step or time limit, so Borril ended it with a short closing message instead of the model's answer. The user can continue in the next message. |
 
 ## TurnFailed
 
@@ -444,7 +444,7 @@ The answer to one completed turn, as returned by `Agent.run` or `Session.run`.
 | `turn_id` | `str` | — | The turn. |
 | `instance_id` | `str` | — | The agent instance. |
 | `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
-| `budget_exhausted` | `bool` | `False` | Whether the turn ran out of its spending limit and ended with Borril's closing message. |
+| `budget_exhausted` | `bool` | `False` | Whether the turn ran out of its spending, step or time limit and ended with Borril's closing message. |
 
 ## CallUsage
 

@@ -193,7 +193,7 @@ The user spent their daily cap across all agents in the last 24 hours, so new tu
 
 In Python, `reply.budget_exhausted` is `True`.
 
-The turn reached its spend cap or its step limit, wrapped up and ended. Raise `max_turn_spend_usd` or `max_steps_per_turn` for the agent, or find out why it needs so many calls. `borril agents history` shows what it did.
+The turn reached its spend cap, step limit or time limit, and the model's last allowed call wrote no answer, so Borril ended the turn with a closing message that names the limit. When the model does answer during its wrap-up, the reply is its answer and `budget_exhausted` is `False`. Raise `max_turn_spend_usd` or `max_steps_per_turn` for the agent, or find out why it needs so many calls. `borril agents history` shows what it did.
 
 ### The turn is suspended
 

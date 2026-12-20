@@ -726,6 +726,34 @@ fn a_relayed_message_never_counts_as_the_users_request() {
 }
 
 #[test]
+fn a_subagent_turn_is_attended_only_when_its_root_turn_was_started_by_the_host() {
+    for (attended, delegated, expected) in [
+        (true, true, true),
+        (false, true, false),
+        (true, false, false),
+    ] {
+        let mut state = instance(PermissionMode::Auto, true);
+        let brief = envelope(
+            "sub1",
+            "Write the note",
+            SenderRef::Instance(InstanceId::new("lead", "alice")),
+            Provenance {
+                delegated,
+                attended,
+                ..Default::default()
+            },
+        );
+        let request = start_with(&mut state, brief);
+        let effects = call_tools(&mut state, request, &[("w1", "write_note")]);
+        let judged = judge_request(&persist_suspension(&mut state, &effects));
+        assert_eq!(
+            judged.attended, expected,
+            "attended {attended}, delegated {delegated}"
+        );
+    }
+}
+
+#[test]
 fn the_judge_sees_only_what_the_host_sent_as_the_users_request() {
     let mut state = instance(PermissionMode::Auto, true);
     let request = read_untrusted_page(&mut state);

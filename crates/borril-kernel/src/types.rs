@@ -811,9 +811,10 @@ pub enum TurnOutcome {
         detail: String,
         usage: TokenUsage,
     },
-    /// The turn reached the ceiling of its spend cap plus wrap-up allowance before it could
-    /// answer. `output` is Borril's short closing message, which the history keeps; a host may
-    /// word its own instead.
+    /// The turn reached the ceiling of its spend cap plus wrap-up allowance, or its last
+    /// allowed step or its time limit, before it could answer. `output` is Borril's short
+    /// closing message naming the limit, which the history keeps; a host may word its own
+    /// instead.
     BudgetExhausted {
         output: Value,
         usage: TokenUsage,
