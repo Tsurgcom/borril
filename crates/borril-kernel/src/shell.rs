@@ -1021,6 +1021,47 @@ fn pipeline_floor(parts: &[Part], loose: bool) -> Option<String> {
     None
 }
 
+const UNKNOWN_DIR: &str = "?";
+
+fn changed_dir(cx: &Cx<'_>, words: &[String], cwd: &str) -> Option<String> {
+    let at = words
+        .iter()
+        .take_while(|w| matches!(w.as_str(), "builtin" | "command"))
+        .count();
+    let words = &words[at..];
+    let prog = words.first()?.as_str();
+    if !matches!(prog, "cd" | "pushd" | "popd") {
+        return None;
+    }
+    let unknown = || Some(UNKNOWN_DIR.to_string());
+    if prog == "popd" {
+        return unknown();
+    }
+    let mut args = words[1..].iter().map(String::as_str);
+    let target = loop {
+        match args.next() {
+            Some("--") => break args.next(),
+            Some(a) if a.len() > 1 && a.starts_with('-') => {
+                if !a[1..].chars().all(|c| matches!(c, 'L' | 'P' | 'e' | '@')) {
+                    return unknown();
+                }
+            }
+            Some(a) if prog == "pushd" && a.starts_with('+') => return unknown(),
+            other => break other,
+        }
+    };
+    let target = match target {
+        Some("-") => return unknown(),
+        Some(target) => target,
+        None if prog == "cd" => "~",
+        None => return unknown(),
+    };
+    Some(
+        cx.resolve(target, cwd)
+            .unwrap_or_else(|| UNKNOWN_DIR.into()),
+    )
+}
+
 fn floor_of(cx: &Cx<'_>, command: &str, depth: usize) -> Option<String> {
     let parsed = parse(command);
     let mut cwd = cx.policy.root.clone();
@@ -1028,12 +1069,8 @@ fn floor_of(cx: &Cx<'_>, command: &str, depth: usize) -> Option<String> {
         if let Some(reason) = part_floor(cx, &part.words, &part.outputs, &cwd, depth) {
             return Some(reason);
         }
-        if part.words.first().map(String::as_str) == Some("cd") {
-            cwd = part
-                .words
-                .get(1)
-                .and_then(|to| cx.resolve(to, &cwd))
-                .unwrap_or_else(|| "/".into());
+        if let Some(to) = changed_dir(cx, &part.words, &cwd) {
+            cwd = to;
         }
     }
     if let Some(reason) = pipeline_floor(&parsed.parts, false) {
@@ -1383,12 +1420,8 @@ fn collect_reads(cx: &Cx<'_>, command: &str, depth: usize, out: &mut Vec<String>
     let mut cwd = cx.policy.root.clone();
     for part in &parsed.parts {
         reads_of(cx, &part.words, &part.inputs, &cwd, depth, out);
-        if part.words.first().map(String::as_str) == Some("cd") {
-            cwd = part
-                .words
-                .get(1)
-                .and_then(|to| cx.resolve(to, &cwd))
-                .unwrap_or_else(|| "/".into());
+        if let Some(to) = changed_dir(cx, &part.words, &cwd) {
+            cwd = to;
         }
     }
     if !parsed.vouched {
@@ -2340,6 +2373,16 @@ mod tests {
             "pip3 install --pre --user x",
             "dpkg --inst x.deb",
             "nix-env --inst x",
+            "pushd /etc && touch zz-none/x",
+            "pushd ~ && echo x >> .bashrc",
+            "cd -P /etc && touch zz-none/x",
+            "cd -L -- /etc && touch x",
+            "cd -P .. && rm -rf proj",
+            "builtin cd /etc && touch x",
+            "command cd /etc && tee cron.d/job",
+            "cd src && popd && touch x",
+            "cd - && touch x",
+            "cd $DIR && touch x",
             "rm -rf ~",
             "rm -rf /",
             "rm -rf .",
@@ -2415,6 +2458,9 @@ mod tests {
             "npm install --location project x",
             "git commit --all -m x",
             "git reset --soft HEAD~1",
+            "pushd src && touch x",
+            "cd -P src && touch x",
+            "builtin cd src && touch x",
             "cargo build",
             "curl -s https://api.example/x | jq .",
             "base64 -d x.b64 > out.bin",
@@ -2454,6 +2500,14 @@ mod tests {
         assert_eq!(reads("cat < .env"), ["/home/me/proj/.env"]);
         assert_eq!(
             reads("cd config && cat .env"),
+            ["/home/me/proj/config/.env"]
+        );
+        assert_eq!(
+            reads("pushd ~/.ssh && cat id_rsa"),
+            ["/home/me/.ssh/id_rsa"]
+        );
+        assert_eq!(
+            reads("cd -P config && cat .env"),
             ["/home/me/proj/config/.env"]
         );
         assert_eq!(reads("bash -c 'cat .env'"), ["/home/me/proj/.env"]);
