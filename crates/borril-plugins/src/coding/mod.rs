@@ -527,7 +527,7 @@ fn secret_file(
     let text = std::fs::read_to_string(&real).ok()?;
     let shown = project.show(&real);
     Some(
-        borril_kernel::secret_file_values(&text)
+        borril_kernel::secret_file_values(&real.to_string_lossy(), &text)
             .into_iter()
             .map(|(key, value)| match key {
                 Some(key) => (format!("{key} in {shown}"), value),

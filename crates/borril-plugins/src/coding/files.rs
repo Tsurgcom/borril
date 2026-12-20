@@ -169,7 +169,9 @@ pub(crate) const MASKED_WRITE: &str = "*** in this file's content as you read it
 
 fn masker(path: &Path, secret: bool) -> fn(&str) -> String {
     let config = borril_kernel::config_file(&path.to_string_lossy());
-    if secret {
+    if secret && config {
+        borril_kernel::mask_secret_config_file
+    } else if secret {
         borril_kernel::mask_secret_file
     } else if config {
         borril_kernel::mask_config_file

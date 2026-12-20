@@ -216,6 +216,29 @@ async fn read_write_and_list_work_in_the_project() {
 }
 
 #[tokio::test]
+async fn a_secret_json_file_is_masked_like_a_config_file() {
+    let dir = TempDir::new();
+    dir.put(
+        "secrets/creds.json",
+        "{\n  \"db\": {\n    \"password\": \"jsonpw12345\",\n    \"user\": \"x\"\n  },\n  \"api\": {\"token\": \"tok-abcdef123456\"}\n}\n",
+    );
+    let plugin = CodingPlugin::new(dir.proj()).secret_path("secrets/**");
+    let run = run(
+        plugin,
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("r", "read", json!({ "path": "secrets/creds.json" }))]],
+    )
+    .await;
+    let read = ok(&run.requests, "r");
+    let content = read["content"].as_str().unwrap();
+    assert!(content.contains("\"password\": \"***\""), "{read}");
+    assert!(content.contains("{\"token\": \"***\"}"), "{read}");
+    assert!(!content.contains("jsonpw12345"), "{read}");
+    assert!(!content.contains("tok-abcdef123456"), "{read}");
+}
+
+#[tokio::test]
 async fn a_learned_secret_cannot_be_written_back_as_stars() {
     let dir = TempDir::new();
     dir.put(".env", "API_KEY=supersecret123\n");

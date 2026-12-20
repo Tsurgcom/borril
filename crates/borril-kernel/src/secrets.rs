@@ -726,6 +726,7 @@ enum MaskMode {
     Text,
     SecretFile,
     ConfigFile,
+    SecretConfigFile,
 }
 
 const DEPENDENCY_SECTIONS: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
@@ -1036,6 +1037,11 @@ fn mask_body(line: &str, mode: MaskMode, config: &mut ConfigTracker) -> String {
             config_entries(line, config, &mut ranges);
             netrc_passwords(line, &mut ranges);
         }
+        MaskMode::SecretConfigFile => {
+            secret_file_entry(line, &mut ranges);
+            config_entries(line, config, &mut ranges);
+            netrc_passwords(line, &mut ranges);
+        }
     }
     mask_ranges(line, ranges)
 }
@@ -1081,9 +1087,14 @@ fn file_mask_mode(name: &str, secret: bool) -> Option<MaskMode> {
     let normalized = name.replace('\\', "/");
     let base = normalized.rsplit('/').next().unwrap_or(&normalized);
     let lower = base.to_ascii_lowercase();
+    let config = config_file(name);
     if secret || lower.starts_with(".env") || lower.ends_with(".env") {
-        Some(MaskMode::SecretFile)
-    } else if config_file(name) {
+        Some(if config {
+            MaskMode::SecretConfigFile
+        } else {
+            MaskMode::SecretFile
+        })
+    } else if config {
         Some(MaskMode::ConfigFile)
     } else {
         None
@@ -1114,7 +1125,8 @@ impl LineMasker {
 
     /// Returns a masker for a file called `name`, using the same masking style as [`mask_file`]:
     /// a secret file when `secret` is true or the name is a `.env` file, a configuration file
-    /// when [`config_file`] recognises it, and ordinary text otherwise.
+    /// when [`config_file`] recognises it, and ordinary text otherwise. A secret file that is
+    /// also a configuration file is masked in both styles.
     pub fn for_file(name: &str, secret: bool) -> Self {
         Self::new(file_mask_mode(name, secret).unwrap_or(MaskMode::Text))
     }
@@ -1263,6 +1275,13 @@ pub fn mask_secret_file(text: &str) -> String {
     mask_lines(text, MaskMode::SecretFile)
 }
 
+/// Returns the text of a secret file that is also a configuration file, such as a JSON or
+/// YAML file marked secret, masked as both [`mask_secret_file`] and [`mask_config_file`] mask
+/// it, so marking a configuration file secret never shows more of it.
+pub fn mask_secret_config_file(text: &str) -> String {
+    mask_lines(text, MaskMode::SecretConfigFile)
+}
+
 const CONFIG_EXTENSIONS: &[&str] = &[
     "yml",
     "yaml",
@@ -1375,8 +1394,11 @@ pub fn mask_file(name: &str, text: &str) -> String {
 }
 
 /// Returns the credentials in the text of a secret file, each with the name of its entry
-/// if it has one: what [`mask_secret_file`] would hide, for recording.
-pub fn secret_file_values(text: &str) -> Vec<(Option<String>, String)> {
+/// if it has one: what [`mask_secret_file`] would hide, for recording. When [`config_file`]
+/// recognises `name`, the entries [`mask_config_file`] would hide are recorded too.
+pub fn secret_file_values(name: &str, text: &str) -> Vec<(Option<String>, String)> {
+    let config = config_file(name);
+    let mut tracker = ConfigTracker::default();
     let mut out = Vec::new();
     let lines: Vec<&str> = text.lines().collect();
     let mut index = 0;
@@ -1410,6 +1432,11 @@ pub fn secret_file_values(text: &str) -> Vec<(Option<String>, String)> {
             }
             continue;
         }
+        let mut config_ranges = Vec::new();
+        if config {
+            config_entries(line, &mut tracker, &mut config_ranges);
+            netrc_passwords(line, &mut config_ranges);
+        }
         let mut recorded = false;
         if let Some((key, span)) = entry(line)
             && let Some(part) = secret_part(Some(key), &line[span])
@@ -1418,7 +1445,8 @@ pub fn secret_file_values(text: &str) -> Vec<(Option<String>, String)> {
             recorded = true;
         }
         if !recorded && !line.trim_start().starts_with('#') {
-            let mut ranges = tokens(line);
+            let mut ranges = config_ranges;
+            ranges.extend(tokens(line));
             ranges.extend(url_passwords(line));
             ranges.extend(connection_pairs(line));
             ranges.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
@@ -1802,7 +1830,7 @@ mod tests {
              export auth_token = ***\n"
         );
         assert_eq!(
-            secret_file_values(env),
+            secret_file_values(".env", env),
             vec![
                 (Some("API_KEY".into()), "sk-test/0123456789+abcdef".into()),
                 (Some("db_password".into()), "abc".into()),
@@ -1856,7 +1884,7 @@ mod tests {
                    MIIEowIBAAKCAQEA1234\nAAAA5678BBBB\n-----END RSA PRIVATE KEY-----\"\n\
                    API_KEY=abc12345\n";
         assert_eq!(
-            secret_file_values(env),
+            secret_file_values(".env", env),
             vec![
                 (
                     Some("PRIVATE_KEY".into()),
@@ -1867,7 +1895,7 @@ mod tests {
         );
         let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
         assert_eq!(
-            secret_file_values(pem),
+            secret_file_values("id_rsa", pem),
             vec![(None, "b3BlbnNzaC1rZXk\nAAAA".into())]
         );
     }
@@ -2017,7 +2045,7 @@ mod tests {
             "API_KEY=*** # prod\nDB_PASSWORD=\"***\" # local\nPORT=3000 # web\n"
         );
         assert_eq!(
-            secret_file_values(env),
+            secret_file_values(".env", env),
             vec![
                 (Some("API_KEY".into()), "supersecret123".into()),
                 (Some("DB_PASSWORD".into()), "hunter2".into()),
@@ -2025,10 +2053,13 @@ mod tests {
         );
         let url = "postgres://app:s3cret@db/app\n";
         assert_eq!(mask_secret_file(url), "postgres://app:***@db/app\n");
-        assert_eq!(secret_file_values(url), vec![(None, "s3cret".into())]);
+        assert_eq!(
+            secret_file_values(".env", url),
+            vec![(None, "s3cret".into())]
+        );
         let both = "postgres://u:pw12345@h https://u:token12345@h\n";
         assert_eq!(
-            secret_file_values(both),
+            secret_file_values(".env", both),
             vec![(None, "pw12345".into()), (None, "token12345".into())]
         );
         assert_eq!(
@@ -2038,7 +2069,7 @@ mod tests {
         let commented = "API_KEY=supersecret123\n# local note\n";
         assert_eq!(mask_secret_file(commented), "API_KEY=***\n# local note\n");
         assert_eq!(
-            secret_file_values(commented),
+            secret_file_values(".env", commented),
             vec![(Some("API_KEY".into()), "supersecret123".into())]
         );
     }
@@ -2157,6 +2188,31 @@ mod tests {
         ] {
             assert_eq!(mask_text(line), line, "{line}");
         }
+    }
+
+    #[test]
+    fn secret_config_files_are_masked_at_least_as_much_as_unmarked_ones() {
+        let json = "{\n  \"db\": {\n    \"password\": \"jsonpw12345\",\n    \"user\": \"x\"\n  },\n  \"api\": {\"token\": \"tok-abcdef123456\"}\n}\n";
+        let masked = "{\n  \"db\": {\n    \"password\": \"***\",\n    \"user\": \"x\"\n  },\n  \"api\": {\"token\": \"***\"}\n}\n";
+        assert_eq!(mask_file("secrets/creds.json", json), masked);
+        assert_eq!(mask_secret_config_file(json), masked);
+        assert_eq!(
+            LineMasker::for_file("secrets/creds.json", true).mask_str(json),
+            masked
+        );
+        assert_eq!(
+            secret_file_values("secrets/creds.json", json),
+            vec![
+                (None, "jsonpw12345".into()),
+                (None, "tok-abcdef123456".into()),
+            ]
+        );
+        assert!(secret_file_values("secrets/creds.txt", json).is_empty());
+        let env = "API_KEY=supersecret123\nPORT=3000\n";
+        assert_eq!(
+            LineMasker::for_file(".env", true).mask_str(env),
+            "API_KEY=***\nPORT=3000\n"
+        );
     }
 
     #[test]

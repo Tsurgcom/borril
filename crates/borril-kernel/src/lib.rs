@@ -55,8 +55,8 @@ pub use rules::{
     glob_match, suggest_rule, url_host,
 };
 pub use secrets::{
-    LineMasker, MASK, config_file, is_secret, mask_config_file, mask_file, mask_secret_file,
-    mask_text, mask_value, secret_file_values, secret_name, secret_part,
+    LineMasker, MASK, config_file, is_secret, mask_config_file, mask_file, mask_secret_config_file,
+    mask_secret_file, mask_text, mask_value, secret_file_values, secret_name, secret_part,
 };
 pub use shell::{ShellClass, ShellPolicy, classify_shell};
 pub use state::{
