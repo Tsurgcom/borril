@@ -22,6 +22,10 @@ pub const SCHEMA_STEPS: &[(i32, &str)] = &[
         20,
         "the first event seq of each instance, so a session recreated after erasure continues above every event seq its id had before, and an index that finds the stored answer to an interaction",
     ),
+    (
+        21,
+        "a spend ledger per user, so the daily spend cap keeps counting model calls of discarded subagents and deleted sessions; it starts with the last 24 hours of traces",
+    ),
 ];
 
 /// The schema version this build reads and writes.

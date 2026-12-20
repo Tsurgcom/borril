@@ -867,6 +867,33 @@ fn migrate(conn: &mut Connection, injected_step: Option<&str>) -> Result<(), Sto
             .map_err(map_sql_err)?;
     }
 
+    if current_version < 21 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS spend_ledger (
+                 key               TEXT NOT NULL,
+                 at_ms             INTEGER NOT NULL,
+                 cost_microdollars INTEGER NOT NULL,
+                 PRIMARY KEY (key, at_ms)
+             ) WITHOUT ROWID;",
+        )
+        .map_err(map_sql_err)?;
+        let since = crate::time::now_epoch_ms().saturating_sub(crate::spend::DAILY_WINDOW_MS);
+        tx.execute(
+            "INSERT INTO spend_ledger (key, at_ms, cost_microdollars)
+             SELECT substr(r.instance_id, length(r.template_id) + 2), t.created_at_ms,
+                    SUM(t.cost_microdollars)
+             FROM traces t
+             JOIN instances r ON r.instance_id = COALESCE(
+                 (SELECT s.root_id FROM subagents s WHERE s.instance_id = t.instance_id LIMIT 1),
+                 t.instance_id)
+             WHERE t.cost_microdollars > 0 AND t.created_at_ms >= ?1
+             GROUP BY 1, 2
+             ON CONFLICT (key, at_ms) DO NOTHING",
+            params![since as i64],
+        )
+        .map_err(map_sql_err)?;
+    }
+
     if let Some(step) = injected_step {
         tx.execute_batch(step).map_err(map_sql_err)?;
     }
@@ -890,19 +917,19 @@ const ANSWER_EVENT_SQL: &str = "SELECT event_seq, turn_id, event_json, created_a
      ORDER BY event_seq DESC
      LIMIT 1";
 
-pub(super) const SPEND_SINCE_SQL: &str = "WITH roots AS (
-         SELECT instance_id FROM instances
-         WHERE substr(instance_id, length(template_id) + 2) = ?1
-     )
-     SELECT (created_at_ms / 60000) * 60000, SUM(cost_microdollars)
-     FROM traces
-     WHERE created_at_ms >= ?2 AND cost_microdollars > 0
-       AND instance_id IN (
-           SELECT instance_id FROM roots
-           UNION SELECT s.instance_id FROM subagents s
-                 WHERE s.root_id IN (SELECT instance_id FROM roots)
-       )
+pub(super) const SPEND_SINCE_SQL: &str = "SELECT (at_ms / 60000) * 60000, SUM(cost_microdollars)
+     FROM spend_ledger
+     WHERE key = ?1 AND at_ms >= ?2
      GROUP BY 1 ORDER BY 1";
+
+const SPEND_LEDGER_SQL: &str = "INSERT INTO spend_ledger (key, at_ms, cost_microdollars)
+     SELECT substr(r.instance_id, length(r.template_id) + 2), ?2, ?3
+     FROM instances r
+     WHERE r.instance_id = COALESCE(
+         (SELECT s.root_id FROM subagents s WHERE s.instance_id = ?1 LIMIT 1), ?1)
+     ON CONFLICT (key, at_ms) DO UPDATE SET
+         cost_microdollars = spend_ledger.cost_microdollars + excluded.cost_microdollars
+     RETURNING key";
 
 /// Copies the database to `<path>.v<version>.bak` with `VACUUM INTO` and checks that the copy
 /// opens at the same version and passes an integrity check.
@@ -1278,6 +1305,30 @@ fn insert_trace(conn: &Connection, tr: &TraceRecord) -> Result<(), StoreError> {
         ],
     )
     .map_err(map_sql_err)?;
+    if tr.cost_microdollars > 0 {
+        let key: Option<String> = conn
+            .query_row(
+                SPEND_LEDGER_SQL,
+                params![
+                    tr.instance_id,
+                    tr.created_at_ms as i64,
+                    tr.cost_microdollars
+                ],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sql_err)?;
+        if let Some(key) = key {
+            let expired = tr
+                .created_at_ms
+                .saturating_sub(crate::spend::DAILY_WINDOW_MS);
+            conn.execute(
+                "DELETE FROM spend_ledger WHERE key = ?1 AND at_ms < ?2",
+                params![key, expired as i64],
+            )
+            .map_err(map_sql_err)?;
+        }
+    }
     Ok(())
 }
 
@@ -3015,7 +3066,14 @@ impl BorrilStore for SqliteStore {
 
     async fn append_trace(&self, trace: &TraceRecord) -> Result<(), StoreError> {
         let tr = trace.clone();
-        self.run_blocking(move |conn| insert_trace(conn, &tr)).await
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            insert_trace(&tx, &tr)?;
+            tx.commit().map_err(map_sql_err)
+        })
+        .await
     }
 
     async fn append_turn_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError> {
@@ -4623,6 +4681,16 @@ impl BorrilStore for SqliteStore {
                     )
                     .map_err(map_sql_err)?,
             };
+            Ok(())
+        })
+        .await
+    }
+
+    async fn forget_spend(&self, key: &str) -> Result<(), StoreError> {
+        let key = key.to_string();
+        self.run_blocking(move |conn| {
+            conn.execute("DELETE FROM spend_ledger WHERE key = ?1", params![key])
+                .map_err(map_sql_err)?;
             Ok(())
         })
         .await

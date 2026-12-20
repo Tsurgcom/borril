@@ -455,6 +455,57 @@ fn a_sqlite_upgrade_turns_stored_tainted_approvals_into_tool_approvals() {
     assert_approvals_renamed(&stored);
 }
 
+#[tokio::test]
+async fn a_sqlite_upgrade_carries_the_last_day_of_traces_into_the_spend_ledger() {
+    let dir = scratch();
+    let path = load_sqlite_fixture(19, dir.path());
+    let now = borril_runtime::time::now_epoch_ms();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute(
+        "UPDATE traces SET created_at_ms = ?1",
+        [i64::try_from(now - 60_000).unwrap()],
+    )
+    .unwrap();
+    let expected: i64 = conn
+        .query_row(
+            "SELECT SUM(cost_microdollars) FROM traces
+             WHERE instance_id = 'assistant:alice'
+                OR instance_id IN (SELECT instance_id FROM subagents
+                                   WHERE root_id = 'assistant:alice')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(expected > 0);
+    conn.execute(
+        "INSERT INTO traces (instance_id, turn_id, root_turn_id, step_index, event_type,
+                             cost_microdollars, payload_json, created_at_ms)
+         VALUES ('assistant:alice', 'turn_old', 'turn_old', 1, 'model_call', 777, '{}', 1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    SqliteStore::upgrade_file(&path).unwrap();
+    let store = SqliteStore::open_file(&path).unwrap();
+    let spent: u64 = store
+        .spend_since("alice", now - borril_runtime::DAILY_WINDOW_MS)
+        .await
+        .unwrap()
+        .iter()
+        .map(|bucket| bucket.cost_microdollars)
+        .sum();
+    assert_eq!(spent, u64::try_from(expected).unwrap());
+    assert!(
+        store
+            .spend_since("alice", 0)
+            .await
+            .unwrap()
+            .iter()
+            .all(|b| b.start_ms > 0)
+    );
+}
+
 fn tainted_alice_suspension(stored: &str) -> String {
     let mut snapshot: Value = serde_json::from_str(stored).unwrap();
     let gate = json!({

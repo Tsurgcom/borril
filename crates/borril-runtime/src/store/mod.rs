@@ -1362,6 +1362,10 @@ pub trait BorrilStore: Send + Sync {
     /// Returns what the user `key` spent on model calls since `since_ms`, in every agent and
     /// every subagent below them, summed into one-minute buckets, oldest first.
     ///
+    /// The spend is recorded when a trace with a cost is appended, under the key of the
+    /// instance's root session, and stays counted after its traces, subagents or sessions are
+    /// deleted, until [`forget_spend`](Self::forget_spend) removes it.
+    ///
     /// # Errors
     ///
     /// Returns [`StoreError`] when the store cannot be read.
@@ -1385,6 +1389,13 @@ pub trait BorrilStore: Send + Sync {
         cap: Option<Limit<u64>>,
         now_ms: u64,
     ) -> Result<(), StoreError>;
+
+    /// Removes the spend recorded for the user `key`, so the daily spend cap counts from zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn forget_spend(&self, key: &str) -> Result<(), StoreError>;
 
     /// Lists the instances with anything stored under `key`, in any template.
     ///

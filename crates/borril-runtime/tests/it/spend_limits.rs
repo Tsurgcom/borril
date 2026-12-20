@@ -527,6 +527,39 @@ async fn a_user_over_the_daily_cap_is_refused_new_turns_until_the_host_raises_it
     rt.shutdown().await;
 }
 
+#[tokio::test]
+async fn deleting_a_session_keeps_its_spend_until_the_user_is_erased() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![priced_answer("one", 2_000_000)],
+    ));
+    let rt = BorrilRuntime::builder()
+        .limit(LimitName::DailySpend, Limit::At(1_500_000))
+        .unwrap()
+        .provider(provider)
+        .agent(AgentDef::new("assistant").model("mock/demo-1"))
+        .build()
+        .await
+        .unwrap();
+    rt.register_pricing("demo-1", pricing());
+
+    let session = rt.session("assistant", "alice");
+    session.run("hi").await.unwrap();
+    rt.delete_instance(session.instance_id()).await.unwrap();
+
+    let spend = rt.daily_spend("alice").await.unwrap();
+    assert_eq!(spend.spent_microdollars, 2_000_000);
+    assert!(spend.limit_reached());
+    assert!(matches!(
+        rt.session("assistant", "alice").run("again").await,
+        Err(RuntimeError::DailySpendLimitReached { .. })
+    ));
+
+    rt.delete_key("alice").await.unwrap();
+    assert_eq!(rt.daily_spend("alice").await.unwrap().spent_microdollars, 0);
+    rt.shutdown().await;
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct NoArgs {}
 

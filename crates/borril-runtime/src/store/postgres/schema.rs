@@ -245,6 +245,26 @@ CREATE INDEX IF NOT EXISTS idx_events_answered
     WHERE substr(event_json, 1, 23) = '{"InteractionAnswered":';
 "#;
 
+const SCHEMA_V21: &str = r#"
+CREATE TABLE IF NOT EXISTS spend_ledger (
+    key               TEXT COLLATE "C" NOT NULL,
+    at_ms             BIGINT NOT NULL,
+    cost_microdollars BIGINT NOT NULL,
+    PRIMARY KEY (key, at_ms)
+);
+"#;
+
+const SPEND_LEDGER_BACKFILL: &str = "INSERT INTO spend_ledger (key, at_ms, cost_microdollars)
+     SELECT substr(r.instance_id, length(r.template_id) + 2), t.created_at_ms,
+            SUM(t.cost_microdollars)::bigint
+     FROM traces t
+     JOIN instances r ON r.instance_id = COALESCE(
+         (SELECT s.root_id FROM subagents s WHERE s.instance_id = t.instance_id LIMIT 1),
+         t.instance_id)
+     WHERE t.cost_microdollars > 0 AND t.created_at_ms >= $1
+     GROUP BY 1, 2
+     ON CONFLICT (key, at_ms) DO NOTHING";
+
 pub(super) enum Migration<'a> {
     NewOnly,
     Upgrade { injected_step: Option<&'a str> },
@@ -435,6 +455,13 @@ pub(super) async fn migrate(
     }
     if current < 20 {
         tx.batch_execute(SCHEMA_V20).await.map_err(map_pg_err)?;
+    }
+    if current < 21 {
+        tx.batch_execute(SCHEMA_V21).await.map_err(map_pg_err)?;
+        let since = crate::time::now_epoch_ms().saturating_sub(crate::spend::DAILY_WINDOW_MS);
+        tx.execute(SPEND_LEDGER_BACKFILL, &[&(since as i64)])
+            .await
+            .map_err(map_pg_err)?;
     }
     if let Some(step) = injected_step
         && current < SCHEMA_VERSION

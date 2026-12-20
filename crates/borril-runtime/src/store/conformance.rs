@@ -2312,6 +2312,39 @@ async fn spend_counts_a_users_roots_and_subagents_and_caps_survive_a_restart<
         ],
         "a user's spend counts every agent and subagent, inside the window only"
     );
+    assert_eq!(
+        store
+            .discard_subagent("sub_spend", 10_000_000)
+            .await
+            .unwrap(),
+        vec!["sub_spend".to_string()]
+    );
+    assert!(
+        store
+            .delete_instance(&root, "boot", 10_000_000)
+            .await
+            .unwrap()
+            .existed
+    );
+    store
+        .gc(&RetentionPolicy::all_created_before(10_000_000))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.spend_since("spender", 60_000).await.unwrap(),
+        buckets,
+        "discarding a subagent, deleting a session or pruning traces keeps the user's spend"
+    );
+    store.forget_spend("spender").await.unwrap();
+    assert!(store.spend_since("spender", 0).await.unwrap().is_empty());
+    assert_eq!(
+        store.spend_since("someone-else", 0).await.unwrap(),
+        vec![SpendBucket {
+            start_ms: 180_000,
+            cost_microdollars: 1_000
+        }],
+        "forgetting one user's spend leaves the others"
+    );
 
     assert_eq!(store.daily_spend_cap("spender").await.unwrap(), None);
     store

@@ -367,7 +367,8 @@ impl BorrilRuntime {
     /// workspace. Last, one store transaction removes their history, mailbox, pending
     /// approvals, schedules (proactive ones too), vault memories and their search index, core
     /// profile, events, artifacts, traces and subagent records, including subagents that are
-    /// suspended or stopped, at any depth.
+    /// suspended or stopped, at any depth. What their model calls cost keeps counting toward
+    /// the user's daily spend cap; [`delete_key`](Self::delete_key) removes that too.
     ///
     /// While the deletion runs, dispatches, resumes, subagent runs and schedule firings for
     /// the instance fail with [`RuntimeError::Deleting`], and schedule firings already under
@@ -432,7 +433,7 @@ impl BorrilRuntime {
     /// Runs [`delete_instance`](Self::delete_instance) for the instance with that key in each
     /// registered agent and in each agent the store still holds data for. Instances under
     /// other keys are not touched, including forks and sessions copied to a new key. The
-    /// host's daily spend cap for the key is removed last.
+    /// host's daily spend cap for the key and the spend recorded for it are removed last.
     ///
     /// Returns the deletions of the instances that had data stored, ordered by instance ID.
     ///
@@ -464,6 +465,7 @@ impl BorrilRuntime {
             .store
             .set_daily_spend_cap(key, None, crate::time::now_epoch_ms())
             .await?;
+        self.inner().store.forget_spend(key).await?;
         Ok(deleted)
     }
 
@@ -477,7 +479,8 @@ impl BorrilRuntime {
     /// own history and stays usable, without the subagent. The agent's
     /// definition is not touched: a registered agent stays registered, and a dispatch after
     /// the deletion starts a new, empty conversation. Per-user daily spend caps are kept,
-    /// since they span agents, but the deleted traces no longer count toward them.
+    /// since they span agents, and the spend of the deleted instances keeps counting toward
+    /// them for the rest of its 24 hours.
     ///
     /// Running turns are cancelled without a result, as with `delete_instance`. From the
     /// start of the deletion until it returns, dispatches, resumes and schedule firings for

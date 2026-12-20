@@ -20,7 +20,8 @@ deleted = await agent.delete_user("user-42")
 | Vault memories and their search index | database | deletion |
 | Artifacts the agent produced | database | deletion, retention |
 | Durable events for watchers | database | deletion, retention |
-| Traces: model, tokens and cost of every call | database | deletion, retention (never the last 24 hours) |
+| Traces: model, tokens and cost of every call | database | deletion, retention |
+| A user's spend over the last 24 hours: the key, the time and the cost of each call, nothing else | database | deletion of the user; older entries drop out as the user makes new calls |
 | A user's daily spend cap override | database | deletion of the user |
 | Sandbox workspaces | sandbox directory | deletion |
 | File checkpoints of the coding plugin | next to the SQLite database, or `--coding-checkpoints DIR` | deletion |
@@ -173,7 +174,7 @@ println!("{} traces, {} events pruned", stats.traces_deleted, stats.durable_even
 
 `gc` returns a `GcStats` with a count per kind: `artifacts_deleted`, `traces_deleted`, `durable_events_deleted`, `mailbox_rows_deleted`, `frame_entries_deleted` and `schedules_deleted`.
 
-`gc` never prunes traces from the last 24 hours, whatever the policy says, because the daily spend cap counts them.
+The daily spend cap keeps its own record of each user's spend, so pruning traces doesn't lower what the cap counts.
 
 The daemon doesn't run retention on its own and the wire protocol has no method for it, so a deployment that uses `borrild` keeps its records until it deletes them. [Stores](/docs/reference/rust/stores) documents `RetentionPolicy` and `GcStats`.
 

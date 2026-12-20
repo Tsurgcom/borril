@@ -1045,6 +1045,9 @@ impl BorrilStore for CountingStore {
     ) -> Result<(), borril_runtime::store::StoreError> {
         self.inner.set_daily_spend_cap(key, cap, now_ms).await
     }
+    async fn forget_spend(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.forget_spend(key).await
+    }
     async fn instances_with_template(
         &self,
         template_id: &str,

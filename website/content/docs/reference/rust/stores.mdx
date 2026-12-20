@@ -151,7 +151,7 @@ What `BorrilRuntime::gc` removes. All fields are public, and `Default` removes n
 | `created_before_ms` | `Option<u64>` | Only rows created before this time, in milliseconds since the Unix epoch. It is a cutoff, not an age. |
 | `instance_id` | `Option<String>` | Only rows of this instance, written as `InstanceId::canonical()` returns it: `agent:key`. |
 | `prune_artifacts` | `bool` | Stored artifacts, such as spilled tool results, except those the session's live context or compaction summary still names. |
-| `prune_traces` | `bool` | Traces. Traces from the last 24 hours are always kept. |
+| `prune_traces` | `bool` | Traces. The daily spend cap keeps its own record, so pruning them doesn't lower it. |
 | `prune_durable_events` | `bool` | Durable events used for replay. |
 | `prune_done_mailbox` | `bool` | Messages whose turns finished. |
 | `prune_compacted_frames` | `bool` | History entries that compaction replaced with a summary. |

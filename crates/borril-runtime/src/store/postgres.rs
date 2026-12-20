@@ -734,6 +734,36 @@ async fn insert_trace<C: GenericClient>(client: &C, tr: &TraceRecord) -> Result<
         )
         .await
         .map_err(map_pg_err)?;
+    if tr.cost_microdollars > 0 {
+        let expired = tr
+            .created_at_ms
+            .saturating_sub(crate::spend::DAILY_WINDOW_MS);
+        client
+            .execute(
+                "WITH recorded AS (
+                     INSERT INTO spend_ledger (key, at_ms, cost_microdollars)
+                     SELECT substr(r.instance_id, length(r.template_id) + 2), $2, $3
+                     FROM instances r
+                     WHERE r.instance_id = COALESCE(
+                         (SELECT s.root_id FROM subagents s WHERE s.instance_id = $1 LIMIT 1),
+                         $1)
+                     ON CONFLICT (key, at_ms) DO UPDATE SET
+                         cost_microdollars = spend_ledger.cost_microdollars
+                             + EXCLUDED.cost_microdollars
+                     RETURNING key
+                 )
+                 DELETE FROM spend_ledger
+                 WHERE key IN (SELECT key FROM recorded) AND at_ms < $4",
+                &[
+                    &tr.instance_id,
+                    &(tr.created_at_ms as i64),
+                    &tr.cost_microdollars,
+                    &(expired as i64),
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+    }
     Ok(())
 }
 
@@ -2203,8 +2233,10 @@ impl BorrilStore for PostgresStore {
     }
 
     async fn append_trace(&self, trace: &TraceRecord) -> Result<(), StoreError> {
-        let client = self.pool.get().await?;
-        insert_trace(&*client, trace).await
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        insert_trace(&tx, trace).await?;
+        tx.commit().await.map_err(map_pg_err)
     }
 
     async fn append_turn_trace(&self, trace: &TraceRecord) -> Result<bool, StoreError> {
@@ -3320,18 +3352,9 @@ impl BorrilStore for PostgresStore {
         let client = self.pool.get().await?;
         let rows = client
             .query(
-                "WITH roots AS (
-                     SELECT instance_id FROM instances
-                     WHERE substr(instance_id, length(template_id) + 2) = $1
-                 )
-                 SELECT (created_at_ms / 60000) * 60000, SUM(cost_microdollars)::bigint
-                 FROM traces
-                 WHERE created_at_ms >= $2 AND cost_microdollars > 0
-                   AND instance_id IN (
-                       SELECT instance_id FROM roots
-                       UNION SELECT s.instance_id FROM subagents s
-                             WHERE s.root_id IN (SELECT instance_id FROM roots)
-                   )
+                "SELECT (at_ms / 60000) * 60000, SUM(cost_microdollars)::bigint
+                 FROM spend_ledger
+                 WHERE key = $1 AND at_ms >= $2
                  GROUP BY 1 ORDER BY 1",
                 &[&key, &since],
             )
@@ -3387,6 +3410,15 @@ impl BorrilStore for PostgresStore {
                     .map_err(map_pg_err)?;
             }
         }
+        Ok(())
+    }
+
+    async fn forget_spend(&self, key: &str) -> Result<(), StoreError> {
+        let client = self.pool.get().await?;
+        client
+            .execute("DELETE FROM spend_ledger WHERE key = $1", &[&key])
+            .await
+            .map_err(map_pg_err)?;
         Ok(())
     }
 
