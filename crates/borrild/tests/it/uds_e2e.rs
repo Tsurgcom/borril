@@ -1013,6 +1013,17 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
         .expect_err("a bad include is refused");
         assert_eq!(err.code, -32602, "{err:?}");
     }
+    let unknown = send_rpc(
+        &mut o_writer,
+        &mut o_reader,
+        42,
+        "nope",
+        json!({}),
+        &mut o_notes,
+    )
+    .await
+    .expect_err("an unknown method");
+    assert_eq!(unknown.code, -32601, "{unknown:?}");
 
     let inst_list = send_rpc(
         &mut o_writer,

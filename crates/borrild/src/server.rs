@@ -1308,14 +1308,14 @@ async fn handle_request(
         Err(refused) => return (Err(refused), None),
     };
 
+    let Some(spec) = crate::methods::method_spec(method) else {
+        return (Err(RpcError::method_not_found(method)), None);
+    };
     if let Err(refused) = role_allows(session, method, &params) {
         return (Err(refused), None);
     }
 
     let conn_id = session.conn_id;
-    let Some(spec) = crate::methods::method_spec(method) else {
-        return (Err(RpcError::method_not_found(method)), None);
-    };
     if let Err(refused) = consistent_session_params(&params) {
         return (Err(refused), None);
     }
