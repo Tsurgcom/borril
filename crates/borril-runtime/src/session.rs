@@ -850,15 +850,38 @@ impl Session {
         ))
     }
 
+    /// Approves the tool call a suspended turn waits on and lets this session call that tool
+    /// again without asking.
+    ///
+    /// The tool comes from the pending approval itself. The grant is made only once this
+    /// answer has won, and is taken back when resuming fails. It lives in memory: a restart
+    /// or a changed tool definition asks again.
+    ///
+    /// # Errors
+    ///
+    /// Returns what [`resume`](Self::resume) returns, and [`RuntimeError::Validation`] when
+    /// the interaction is not the session's own approval of a tool call.
     pub async fn approve_for_session(
         &self,
         interaction_id: impl Into<String>,
-        tool_name: impl Into<String>,
     ) -> Result<TurnStream, RuntimeError> {
-        self.runtime
-            .approve_tool_for_session(&self.instance_id, tool_name)
-            .await;
-        self.resume(interaction_id, ResumeDecision::Approve).await
+        let (turn_id, sub) = self
+            .runtime
+            .resume_agent_events_for_session(
+                &self.instance_id,
+                interaction_id,
+                borril_kernel::Answerer {
+                    by: self.label.clone(),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        Ok(TurnStream::new(
+            self.runtime.clone(),
+            self.instance_id.clone(),
+            turn_id,
+            sub,
+        ))
     }
 
     /// Approves a pending call and adds `rule`, typically from

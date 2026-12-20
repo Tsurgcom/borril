@@ -167,7 +167,7 @@ if let TurnOutcome::Suspended { interaction, .. } = &result.outcome {
 }
 ```
 
-Answer with `approve`, `reject(id, reason)`, `approve_for_session(id, tool)` (Rust only), `approve_with_rule(..)` + `suggested_rule(..)`, `answer(id, Vec<DialogAnswer>)` for `ask_user` (use `borril_runtime::interaction_dialog(&interaction)`), or `approve_plan(id, Some(PermissionMode::Ask))`. Each returns a `TurnStream`. A suspended session hibernates; nothing waits in memory.
+Answer with `approve`, `reject(id, reason)`, `approve_for_session(id)` (grants the pending call's tool once the answer wins), `approve_with_rule(..)` + `suggested_rule(..)`, `answer(id, Vec<DialogAnswer>)` for `ask_user` (use `borril_runtime::interaction_dialog(&interaction)`), or `approve_plan(id, Some(PermissionMode::Ask))`. Each returns a `TurnStream`. A suspended session hibernates; nothing waits in memory.
 
 ## Storage
 

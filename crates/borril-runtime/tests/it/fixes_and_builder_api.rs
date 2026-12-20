@@ -2501,7 +2501,7 @@ async fn embedder_builder_typed_tool_validation_progress_approval_and_rich_event
     );
 
     let mut s1_resumed = session
-        .approve_for_session(approval_id.unwrap(), "calc")
+        .approve_for_session(approval_id.unwrap())
         .await
         .unwrap();
     let mut saw_progress = false;

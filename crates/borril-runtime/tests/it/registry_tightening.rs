@@ -349,7 +349,7 @@ async fn a_session_grant_ends_when_the_tool_definition_changes() {
     let first = turn(&provider, &session, "c1", "act", json!({})).await;
     let (_, id) = suspended_kind(&first).expect("act asks first");
     let id = id.to_string();
-    let granted = finish(session.approve_for_session(id, "act").await.unwrap()).await;
+    let granted = finish(session.approve_for_session(id).await.unwrap()).await;
     assert!(matches!(granted, TurnOutcome::Completed { .. }));
 
     let second = turn(&provider, &session, "c2", "act", json!({})).await;

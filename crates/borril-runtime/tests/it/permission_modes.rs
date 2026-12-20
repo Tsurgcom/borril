@@ -548,7 +548,7 @@ async fn a_session_grant_holds_after_untrusted_output() {
         panic!("write_note asks first, got {:?}", asked.outcome);
     };
     session
-        .approve_for_session(interaction.interaction_id, "write_note")
+        .approve_for_session(interaction.interaction_id)
         .await
         .unwrap()
         .collect_result()
@@ -622,6 +622,54 @@ async fn a_session_grant_takes_its_tool_from_the_pending_approval() {
         *writes.lock().unwrap(),
         vec!["one".to_string(), "two".to_string(), "three".to_string()]
     );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_session_approve_for_session_that_loses_grants_nothing() {
+    let writes: Log = Arc::default();
+    let primary = Arc::new(ScriptedProvider::new(
+        "primary",
+        vec![
+            tool_call_turn("w1", "write_note", json!({ "text": "one" })),
+            completed_turn("refused"),
+            tool_call_turn("w2", "write_note", json!({ "text": "two" })),
+            completed_turn("second"),
+        ],
+    ));
+    let judge = Arc::new(ScriptedProvider::new("judge", vec![]));
+    let agent = AgentDef::new("browser")
+        .model("primary/main-1")
+        .with_tool(write_note(writes.clone()).permission(Permission::Ask));
+    let rt = runtime(None, primary, judge, agent).await;
+    let session = rt.session("browser", "alice");
+
+    let asked = session.run("Write one").await.unwrap();
+    let TurnOutcome::Suspended { interaction, .. } = asked.outcome else {
+        panic!("write_note asks first, got {:?}", asked.outcome);
+    };
+    assert!(session.approve_for_session("int_missing").await.is_err());
+    session
+        .resume(
+            interaction.interaction_id,
+            ResumeDecision::Reject {
+                source: DenialSource::User,
+                reason: "no".into(),
+            },
+        )
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+
+    let asked = session.run("Write two").await.unwrap();
+    assert!(
+        matches!(asked.outcome, TurnOutcome::Suspended { .. }),
+        "a lost answer must leave write_note asking, got {:?}",
+        asked.outcome
+    );
+    assert!(writes.lock().unwrap().is_empty());
     rt.shutdown().await;
 }
 

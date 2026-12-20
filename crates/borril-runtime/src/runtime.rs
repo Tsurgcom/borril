@@ -2942,6 +2942,25 @@ impl BorrilRuntime {
         Ok((turn_id, agent_events))
     }
 
+    pub(crate) async fn resume_agent_events_for_session(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        answerer: borril_kernel::Answerer,
+    ) -> Result<(String, AgentEventSubscription), RuntimeError> {
+        let (turn_id, _, agent_events, _) = self
+            .resume_events_inner(
+                instance_id,
+                interaction_id.into(),
+                ResumeDecision::Approve,
+                None,
+                answerer,
+                true,
+            )
+            .await?;
+        Ok((turn_id, agent_events))
+    }
+
     async fn resume_events_inner(
         &self,
         instance_id: &InstanceId,
