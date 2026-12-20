@@ -2783,3 +2783,48 @@ fn openrouter_replays_reasoning_details_of_every_reasoning_block_in_order() {
         .collect();
     assert_eq!(sigs, ["SIG1", "SIG2"]);
 }
+
+#[test]
+fn openai_adapters_pick_reasoning_effort_from_the_models_listed_levels() {
+    let session = |model: &str| SessionConfig {
+        model: model.into(),
+        prompt_cache_key: None,
+        cache_retention: CacheRetention::Standard,
+    };
+    let with_effort = |effort| {
+        let mut req = sample_projected_request();
+        req.reasoning_effort = Some(effort);
+        req
+    };
+    let responses = |model: &str, effort| {
+        build_openai_responses_request_body(
+            &OpenAiResponsesConfig::new("sk-test"),
+            &session(model),
+            &with_effort(effort),
+            None,
+            0,
+        )["reasoning"]["effort"]
+            .clone()
+    };
+    let compat = |cfg: &OpenAiCompatConfig, model: &str, effort| {
+        build_openai_compat_request_body(cfg, &session(model), &with_effort(effort))
+            ["reasoning_effort"]
+            .clone()
+    };
+    let openai_chat = OpenAiCompatConfig::openai("sk-test");
+    let deepseek = OpenAiCompatConfig::deepseek("sk-test");
+
+    assert_eq!(responses("gpt-5.6", ReasoningEffort::Max), "max");
+    assert_eq!(compat(&openai_chat, "gpt-5.6", ReasoningEffort::Max), "max");
+    assert_eq!(
+        compat(&deepseek, "deepseek-v4-pro", ReasoningEffort::Max),
+        "max"
+    );
+    assert_eq!(responses("gpt-5.2-pro", ReasoningEffort::Low), "medium");
+    assert_eq!(responses("gpt-5.2-pro", ReasoningEffort::Max), "xhigh");
+    assert_eq!(
+        compat(&deepseek, "deepseek-v4-pro", ReasoningEffort::Medium),
+        "high"
+    );
+    assert_eq!(responses("gpt-5.6", ReasoningEffort::High), "high");
+}

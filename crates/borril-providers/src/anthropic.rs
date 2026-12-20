@@ -550,12 +550,10 @@ fn select_supported_effort(effort: ReasoningEffort, supported: &[String]) -> Opt
         ReasoningEffort::High => "high",
         ReasoningEffort::Max => "max",
     };
-    if supported.is_empty() || supported.iter().any(|s| s.eq_ignore_ascii_case(preferred)) {
+    if supported.is_empty() {
         return Some(preferred);
     }
-    ["high", "medium", "low"]
-        .into_iter()
-        .find(|&fallback| supported.iter().any(|s| s.eq_ignore_ascii_case(fallback)))
+    crate::http_common::nearest_listed_reasoning_effort(effort, supported)
 }
 
 fn is_cacheable_anthropic_message(msg: &Value) -> bool {

@@ -830,8 +830,8 @@ class ReasoningEffort(str, Enum):
     `NONE` asks for reasoning off, or the lowest supported level on models that
     cannot turn it off. `ADAPTIVE` selects a provider's adaptive thinking mode
     and maps to medium where adaptive thinking is unsupported. `MAX` requests
-    the highest supported level, mapped where needed (for example to `xhigh`
-    on OpenAI Responses and `high` on OpenAI-compatible chat).
+    the highest level the model lists, and a level the model does not list
+    moves to the nearest one it does.
 
     Attributes:
         NONE: No reasoning, or the lowest reasoning level the model supports.

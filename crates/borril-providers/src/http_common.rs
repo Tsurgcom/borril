@@ -1,7 +1,8 @@
 use crate::sse::{SseEvent, SseParser};
 use crate::{CacheRetention, ProviderError, ProviderEvent, ProviderEventStream, SessionConfig};
 use borril_kernel::{
-    ContextFragment, FragmentKind, InstructionSource, ProjectedRequest, StopReason, TokenUsage,
+    ContextFragment, FragmentKind, InstructionSource, ProjectedRequest, ReasoningEffort,
+    StopReason, TokenUsage,
 };
 use futures::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
@@ -1966,6 +1967,28 @@ fn truncate_body(s: &str) -> &str {
         end -= 1;
     }
     &s[..end]
+}
+
+pub(crate) fn nearest_listed_reasoning_effort(
+    effort: ReasoningEffort,
+    supported: &[String],
+) -> Option<&'static str> {
+    const LADDER: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+    let listed: Vec<usize> = (0..LADDER.len())
+        .filter(|&i| supported.iter().any(|s| s.eq_ignore_ascii_case(LADDER[i])))
+        .collect();
+    let wanted = match effort {
+        ReasoningEffort::None => return None,
+        ReasoningEffort::Low => 1,
+        ReasoningEffort::Medium | ReasoningEffort::Adaptive => 2,
+        ReasoningEffort::High => 3,
+        ReasoningEffort::Max => LADDER.len() - 1,
+    };
+    listed
+        .iter()
+        .copied()
+        .min_by_key(|&i| (i.abs_diff(wanted), std::cmp::Reverse(i)))
+        .map(|i| LADDER[i])
 }
 
 pub(crate) fn lowest_reasoning_effort(supported: &[String]) -> &'static str {

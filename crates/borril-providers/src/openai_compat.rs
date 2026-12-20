@@ -522,6 +522,9 @@ pub fn build_openai_compat_request_body_with_model(
 }
 
 fn compat_reasoning_effort(effort: ReasoningEffort, supported: &[String]) -> &'static str {
+    if let Some(listed) = crate::http_common::nearest_listed_reasoning_effort(effort, supported) {
+        return listed;
+    }
     match effort {
         ReasoningEffort::None => crate::http_common::lowest_reasoning_effort(supported),
         ReasoningEffort::Low => "low",
