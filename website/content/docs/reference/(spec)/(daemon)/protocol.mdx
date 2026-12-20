@@ -897,7 +897,7 @@ Calls a hook registered with `registry.register_hooks`. Params: `{"hook": NAME, 
 | --- | --- | --- |
 | `before_provider_request` | `instance_id`, `turn_id`, `step_index`, `provider`, `model` | `{"extra_body", "extra_headers", "reasoning_effort", "max_output_tokens"}`, each optional. |
 | `before_tool` | `instance_id`, `turn_id`, `call_id`, `tool_name`, `args`, `approved` | `{"action": "allow"}`, `{"action": "edit_args", "args"}`, `{"action": "deny", "reason"}` or `{"action": "suspend", "interaction"}`. |
-| `after_tool` | the `before_tool` fields without `approved`, plus `outcome` in the `host.invoke_tool` reply format | A replacement outcome in the same format. |
+| `after_tool` | the `before_tool` fields without `approved`, plus `outcome` in the `host.invoke_tool` reply format, `details` included | A replacement outcome in the same format. An `ok` outcome without `details` keeps the tool's own. |
 | `on_yield` | `instance_id`, `turn_id`, `output`, `yield_count` | `{"action": "finish"}` or `{"action": "continue", "message"}`. |
 | `before_compact` | `instance_id`, `turn_id`, `reason`, `entries_count`, `new_checkpoint_seq`, `previous_summary` | `{"action": "proceed"}`, `{"action": "decline"}` or `{"action": "custom_summary", "summary"}`. |
 | `after_compact` | `instance_id`, `turn_id`, `reason`, `new_checkpoint_seq`, `summary_chars` | Ignored. |

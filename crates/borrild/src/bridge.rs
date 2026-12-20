@@ -1225,6 +1225,7 @@ fn outcome_to_wire(outcome: &ToolExecutionOutcome) -> Value {
             content,
             raw_byte_len,
             profile_patch,
+            details,
             attachments,
             ..
         } => {
@@ -1232,6 +1233,9 @@ fn outcome_to_wire(outcome: &ToolExecutionOutcome) -> Value {
             obj.insert("kind".into(), json!("ok"));
             obj.insert("content".into(), content.clone());
             obj.insert("raw_byte_len".into(), json!(raw_byte_len));
+            if let Some(details) = details {
+                obj.insert("details".into(), details.clone());
+            }
             if let Some(patch) = profile_patch {
                 obj.insert(
                     "profile_patch".into(),
@@ -2003,5 +2007,18 @@ mod tests {
         }
         let wire = outcome_to_wire(&outcome);
         assert_eq!(wire["attachments"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn an_outcome_keeps_its_details_through_the_wire_and_back() {
+        let outcome = parse_tool_reply_opt(json!({
+            "kind": "ok",
+            "content": {"ok": "1"},
+            "details": {"type": "diff", "path": "a", "diff": "+1"}
+        }))
+        .unwrap();
+        let wire = outcome_to_wire(&outcome);
+        assert_eq!(wire["details"]["type"], "diff");
+        assert_eq!(parse_tool_reply_opt(wire).unwrap(), outcome);
     }
 }

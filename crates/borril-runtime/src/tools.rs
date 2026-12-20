@@ -1568,30 +1568,35 @@ async fn run_parallel_segment(
     out
 }
 
-fn keep_untrusted(
+fn merge_after_tool(
     raw: &ToolExecutionOutcome,
     patched: ToolExecutionOutcome,
 ) -> ToolExecutionOutcome {
     match (raw, patched) {
         (
             ToolExecutionOutcome::Ok {
-                trust: TrustLevel::UntrustedExternal,
+                trust: raw_trust,
+                details: raw_details,
                 ..
             },
             ToolExecutionOutcome::Ok {
                 content,
                 raw_byte_len,
                 profile_patch,
+                trust,
                 details,
                 attachments,
-                ..
             },
         ) => ToolExecutionOutcome::Ok {
-            details,
+            details: details.or_else(|| raw_details.clone()),
             content,
             raw_byte_len,
             profile_patch,
-            trust: TrustLevel::UntrustedExternal,
+            trust: if *raw_trust == TrustLevel::UntrustedExternal {
+                TrustLevel::UntrustedExternal
+            } else {
+                trust
+            },
             attachments,
         },
         (_, patched) => patched,
@@ -1750,7 +1755,7 @@ async fn run_single_tool_call(
                 match tokio::time::timeout(opts.hook_timeout, hook.after_tool(input, raw.clone()))
                     .await
                 {
-                    Ok(patched) => keep_untrusted(&raw, patched),
+                    Ok(patched) => merge_after_tool(&raw, patched),
                     Err(_) => {
                         tracing::warn!(
                             tool = %call.tool_name,
@@ -1982,13 +1987,44 @@ mod tests {
     #[test]
     fn an_after_tool_hook_cannot_make_an_untrusted_result_trusted() {
         let raw = ok("injected", TrustLevel::UntrustedExternal);
-        let rewritten = keep_untrusted(&raw, ok("redacted", TrustLevel::Trusted));
+        let rewritten = merge_after_tool(&raw, ok("redacted", TrustLevel::Trusted));
         assert_eq!(rewritten, ok("redacted", TrustLevel::UntrustedExternal));
-        let clean = keep_untrusted(
+        let clean = merge_after_tool(
             &ok("fine", TrustLevel::Trusted),
             ok("edited", TrustLevel::Trusted),
         );
         assert_eq!(clean, ok("edited", TrustLevel::Trusted));
+    }
+
+    #[test]
+    fn an_after_tool_hook_that_leaves_out_details_keeps_the_tools_own() {
+        let with_details = |content: &str, details: Value| match ok(content, TrustLevel::Trusted) {
+            ToolExecutionOutcome::Ok {
+                content,
+                raw_byte_len,
+                profile_patch,
+                trust,
+                attachments,
+                ..
+            } => ToolExecutionOutcome::Ok {
+                details: Some(details),
+                content,
+                raw_byte_len,
+                profile_patch,
+                trust,
+                attachments,
+            },
+            other => other,
+        };
+        let raw = with_details("fine", json!({"type": "diff", "diff": "+1"}));
+        assert_eq!(
+            merge_after_tool(&raw, ok("edited", TrustLevel::Trusted)),
+            with_details("edited", json!({"type": "diff", "diff": "+1"}))
+        );
+        assert_eq!(
+            merge_after_tool(&raw, with_details("edited", json!({"type": "masked"}))),
+            with_details("edited", json!({"type": "masked"}))
+        );
     }
 
     fn deferred(name: &str, description: &str) -> ToolSpec {
