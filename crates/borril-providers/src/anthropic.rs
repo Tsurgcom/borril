@@ -2,13 +2,13 @@ use crate::catalog::{
     DEFAULT_ANTHROPIC_API_VERSION, DEFAULT_ANTHROPIC_BASE_URL, ModelCatalog, ModelInfo,
 };
 use crate::http_common::{
-    AnthropicUsageFields, HttpTransportConfig, MAX_IMAGE_BYTES, PreparedImage, RedactedHeaders,
-    RedactedSecret, SseDialectHandler, StreamControl, build_auth_header_value,
-    build_http_client_or_default, build_sse_headers, classify_stream_error, decode_base64,
-    drive_sse_stream, endpoint_url, env_non_empty, format_value_text, is_system_notice,
-    prepare_image_block, prepare_strict_json_schema, render_compaction_summary,
-    render_fragment_text, render_layer1_system, render_layer2_epoch, required_env_non_empty,
-    send_post_json_checked, strip_data_url_base64, truncated_tool_args,
+    AnthropicUsageFields, HttpTransportConfig, PreparedImage, RedactedHeaders, RedactedSecret,
+    SseDialectHandler, StreamControl, build_auth_header_value, build_http_client_or_default,
+    build_sse_headers, classify_stream_error, decode_base64, drive_sse_stream, endpoint_url,
+    env_non_empty, format_value_text, is_system_notice, prepare_image_block,
+    prepare_strict_json_schema, render_compaction_summary, render_fragment_text,
+    render_layer1_system, render_layer2_epoch, required_env_non_empty, send_post_json_checked,
+    strip_data_url_base64, truncated_tool_args,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -25,6 +25,11 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt;
 use tokio_util::sync::CancellationToken;
+
+/// The largest base64-encoded image the Messages API accepts, 10 MB.
+pub const ANTHROPIC_MAX_IMAGE_BASE64_BYTES: usize = 10_000_000;
+
+const ANTHROPIC_MAX_IMAGE_BYTES: usize = ANTHROPIC_MAX_IMAGE_BASE64_BYTES / 4 * 3;
 
 #[derive(Clone)]
 pub struct AnthropicConfig {
@@ -723,33 +728,36 @@ fn build_anthropic_messages(req: &ProjectedRequest, supports_mid_convo_system: b
                     media_type,
                     data_or_url,
                 } => {
-                    let wire_block =
-                        match prepare_image_block(media_type, data_or_url, MAX_IMAGE_BYTES) {
-                            PreparedImage::Ready {
-                                is_url: true,
-                                data_or_url,
-                                ..
-                            } => json!({
-                                "type": "image",
-                                "source": { "type": "url", "url": data_or_url },
-                            }),
-                            PreparedImage::Ready {
-                                is_url: false,
-                                media_type,
-                                data_or_url,
-                            } => json!({
-                                "type": "image",
-                                "source": {
-                                    "type": "base64",
-                                    "media_type": media_type,
-                                    "data": data_or_url,
-                                },
-                            }),
-                            PreparedImage::OmittedPlaceholder(placeholder) => json!({
-                                "type": "text",
-                                "text": placeholder,
-                            }),
-                        };
+                    let wire_block = match prepare_image_block(
+                        media_type,
+                        data_or_url,
+                        ANTHROPIC_MAX_IMAGE_BYTES,
+                    ) {
+                        PreparedImage::Ready {
+                            is_url: true,
+                            data_or_url,
+                            ..
+                        } => json!({
+                            "type": "image",
+                            "source": { "type": "url", "url": data_or_url },
+                        }),
+                        PreparedImage::Ready {
+                            is_url: false,
+                            media_type,
+                            data_or_url,
+                        } => json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": media_type,
+                                "data": data_or_url,
+                            },
+                        }),
+                        PreparedImage::OmittedPlaceholder(placeholder) => json!({
+                            "type": "text",
+                            "text": placeholder,
+                        }),
+                    };
                     let role = if msg.role == ProjectedRole::Assistant {
                         notices.flush(&mut out);
                         "assistant"
@@ -869,7 +877,7 @@ fn build_anthropic_messages(req: &ProjectedRequest, supports_mid_convo_system: b
                                 } => match prepare_image_block(
                                     media_type,
                                     data_or_url,
-                                    MAX_IMAGE_BYTES,
+                                    ANTHROPIC_MAX_IMAGE_BYTES,
                                 ) {
                                     PreparedImage::Ready {
                                         is_url: true,

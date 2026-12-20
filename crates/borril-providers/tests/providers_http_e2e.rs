@@ -2487,3 +2487,27 @@ fn anthropic_drops_whitespace_only_assistant_text_and_keeps_roles_alternating() 
     }
     assert_eq!(messages[1]["content"][0]["type"], "tool_use");
 }
+
+#[test]
+fn anthropic_replaces_an_image_over_its_encoded_limit_with_a_placeholder() {
+    let over = borril_providers::anthropic::ANTHROPIC_MAX_IMAGE_BASE64_BYTES + 4;
+    assert!(over * 3 / 4 < MAX_IMAGE_BYTES);
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![ProjectedMessage {
+        seq: 1,
+        role: ProjectedRole::User,
+        blocks: vec![ProjectedBlock::Image {
+            media_type: "image/png".into(),
+            data_or_url: "A".repeat(over),
+        }],
+        repair_id: None,
+    }];
+    let ant = build_anthropic_request_body("claude-sonnet-4-5", 4096, CacheRetention::None, &req);
+    assert_eq!(ant["messages"][0]["content"][0]["type"], "text");
+    assert!(
+        ant["messages"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("exceeded the supported size limit")
+    );
+}
