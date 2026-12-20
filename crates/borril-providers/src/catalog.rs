@@ -1650,7 +1650,6 @@ pub fn parse_openrouter_models(
         provider_id.to_string(),
         ProviderPatch {
             id: Some(provider_id.to_string()),
-            api: Some(ProviderApi::OpenAiChat),
             models,
             ..ProviderPatch::default()
         },
@@ -1701,7 +1700,6 @@ pub fn parse_openai_models(raw: &str, provider_id: &str) -> Result<CatalogDocume
         provider_id.to_string(),
         ProviderPatch {
             id: Some(provider_id.to_string()),
-            api: Some(ProviderApi::OpenAiChat),
             models,
             ..ProviderPatch::default()
         },
@@ -2066,6 +2064,46 @@ mod tests {
         assert_eq!(
             oai_doc.providers["vllm"].models["llama3.3:70b"].context_window,
             Some(65_536)
+        );
+    }
+
+    #[test]
+    fn merging_a_model_list_keeps_an_existing_providers_api() {
+        let cat = ModelCatalog::with_builtin_defaults();
+        let doc = parse_remote_catalog(
+            r#"{"object":"list","data":[{"id":"gpt-5.5"}]}"#,
+            RemoteCatalogFormat::OpenAiModels,
+            Some("openai"),
+        )
+        .unwrap();
+        cat.merge_document(&doc);
+        assert_eq!(
+            cat.provider("openai").unwrap().api,
+            ProviderApi::OpenAiResponses
+        );
+
+        let doc = parse_remote_catalog(
+            r#"{"data":[{"id":"claude-sonnet-4-5","context_length":200000}]}"#,
+            RemoteCatalogFormat::OpenRouter,
+            Some("anthropic"),
+        )
+        .unwrap();
+        cat.merge_document(&doc);
+        assert_eq!(
+            cat.provider("anthropic").unwrap().api,
+            ProviderApi::AnthropicMessages
+        );
+
+        let doc = parse_remote_catalog(
+            r#"{"data":[{"id":"local-llama"}]}"#,
+            RemoteCatalogFormat::OpenAiModels,
+            Some("brand-new"),
+        )
+        .unwrap();
+        cat.merge_document(&doc);
+        assert_eq!(
+            cat.provider("brand-new").unwrap().api,
+            ProviderApi::OpenAiChat
         );
     }
 

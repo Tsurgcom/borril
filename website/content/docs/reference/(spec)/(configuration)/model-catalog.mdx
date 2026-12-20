@@ -178,6 +178,8 @@ In Rust, `ModelCatalog::refresh_remote` fetches a catalog over HTTP and merges i
 | `open_router` | OpenRouter's model list. |
 | `open_ai_models` | An OpenAI-style `/models` list, for the provider given with `with_provider_id` (default `openai_compat`). |
 
+The `open_router` and `open_ai_models` lists add or update models only. They leave the provider's `api` and other settings as they are, and a provider not yet in the catalog uses `openai_chat`.
+
 With `with_cache_path(path, ttl)` the response is cached on disk and reused for `ttl` (default 6 hours), and later fetches send `If-None-Match` and `If-Modified-Since`. A failed fetch keeps the catalog as it was and reports a warning. See the [providers reference](/docs/reference/rust/providers).
 
 ## Built-in models
