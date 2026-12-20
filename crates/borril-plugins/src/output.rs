@@ -83,6 +83,61 @@ impl ProgressMasker {
     }
 }
 
+pub(crate) struct StreamMasker {
+    masker: LineMasker,
+    partial: Vec<u8>,
+}
+
+impl StreamMasker {
+    pub(crate) fn new() -> Self {
+        Self {
+            masker: LineMasker::text(),
+            partial: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.partial.extend_from_slice(bytes);
+        while let Some(at) = self.partial.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.partial.drain(..=at).collect();
+            self.mask_into(&line, &mut out);
+        }
+        if self.partial.len() >= MAX_PARTIAL_LINE {
+            let mut cut = self.partial.len()
+                - self
+                    .partial
+                    .iter()
+                    .rev()
+                    .take_while(|b| token_byte(b))
+                    .count();
+            while cut > 0 && cut < self.partial.len() && (self.partial[cut] & 0xC0) == 0x80 {
+                cut -= 1;
+            }
+            if cut == 0 {
+                cut = self.partial.len();
+            }
+            let line: Vec<u8> = self.partial.drain(..cut).collect();
+            self.mask_into(&line, &mut out);
+        }
+        out
+    }
+
+    pub(crate) fn finish(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let line = std::mem::take(&mut self.partial);
+        if !line.is_empty() {
+            self.mask_into(&line, &mut out);
+        }
+        out
+    }
+
+    fn mask_into(&mut self, line: &[u8], out: &mut Vec<u8>) {
+        let text = String::from_utf8_lossy(line);
+        out.extend_from_slice(self.masker.mask_line(&text).as_bytes());
+    }
+}
+
 pub(crate) fn clean_terminal_noise(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut stripped = String::with_capacity(input.len());
@@ -288,6 +343,63 @@ mod tests {
         assert!(!cut.contains("ghp_"), "{cut}");
         assert!(!cut.contains(&token[20..]), "{cut}");
         assert!(cut.ends_with(" done"), "{cut}");
+    }
+
+    #[test]
+    fn a_streamed_key_body_stays_masked_in_chunks_without_begin_or_end() {
+        let body: Vec<String> = (0..40)
+            .map(|i| format!("K{i:03}{}", "Ab3dEf9hQz7+Wx1/".repeat(4))[..64].to_string())
+            .collect();
+        let input = format!(
+            "start\n-----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\nafter\n",
+            body.join("\n")
+        );
+        let first = input.find("K005").unwrap() + 7;
+        let second = input.find("K030").unwrap() + 3;
+        let middle = &input[first..second];
+        assert!(!middle.contains("-----"));
+        assert!(borril_kernel::mask_text(middle).contains("K010"));
+        let mut masker = StreamMasker::new();
+        let chunks = [
+            masker.push(&input.as_bytes()[..first]),
+            masker.push(&input.as_bytes()[first..second]),
+            masker.push(&input.as_bytes()[second..]),
+            masker.finish(),
+        ];
+        for chunk in &chunks {
+            let chunk = String::from_utf8_lossy(chunk);
+            for line in &body {
+                assert!(!chunk.contains(&line[..12]), "{chunk}");
+            }
+        }
+        let joined: String = chunks
+            .iter()
+            .map(|c| String::from_utf8_lossy(c).into_owned())
+            .collect();
+        assert!(
+            joined.starts_with("start\n-----BEGIN RSA PRIVATE KEY-----\n***\n"),
+            "{joined}"
+        );
+        assert!(
+            joined.ends_with("-----END RSA PRIVATE KEY-----\nafter\n"),
+            "{joined}"
+        );
+    }
+
+    #[test]
+    fn a_stream_keeps_long_lines_and_a_final_partial_line() {
+        let token = "ghp_Y2sAg5BANBJxTVJpeRATrFToJSYIaUzHytjI";
+        let line = format!("{} {token} end", "word ".repeat(MAX_PARTIAL_LINE / 5));
+        let mut masker = StreamMasker::new();
+        let split = MAX_PARTIAL_LINE + 10;
+        let mut out = masker.push(&line.as_bytes()[..split]);
+        out.extend(masker.push(&line.as_bytes()[split..]));
+        out.extend(masker.push(b"\nlast"));
+        out.extend(masker.finish());
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("ghp_"), "{out}");
+        assert!(out.ends_with(" *** end\nlast"), "{out}");
+        assert_eq!(out.matches("word").count(), MAX_PARTIAL_LINE / 5);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 use crate::bwrap::{self, ProbeError};
-use crate::output::{self, MAX_PARTIAL_LINE, ProgressMasker, after_newline, progress_chunk, tail};
+use crate::output::{
+    self, MAX_PARTIAL_LINE, ProgressMasker, StreamMasker, after_newline, progress_chunk, tail,
+};
 use crate::process::kill_group;
 use borril_kernel::{OnSteerPolicy, PendingInteraction};
 use borril_runtime::{NoticeSink, ProgressSink, ToolCx, ToolDetail, ToolError, ToolOutput};
@@ -414,6 +416,19 @@ struct Job {
 impl Job {
     fn state(&self) -> JobState {
         *self.state.borrow()
+    }
+
+    fn append(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut out = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        out.text.extend(bytes);
+        if out.text.len() > JOB_BUFFER_BYTES {
+            let excess = out.text.len() - JOB_BUFFER_BYTES;
+            out.text.drain(..excess);
+            out.dropped += excess;
+        }
     }
 
     fn take_new_output(&self) -> (String, usize) {
@@ -924,6 +939,7 @@ impl Shell {
         let reading = job.clone();
         let reader_task = tokio::task::spawn_blocking(move || {
             let mut buf = [0u8; 8192];
+            let mut masker = StreamMasker::new();
             loop {
                 let n = match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -931,14 +947,9 @@ impl Shell {
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 };
-                let mut out = reading.output.lock().unwrap_or_else(|e| e.into_inner());
-                out.text.extend(&buf[..n]);
-                if out.text.len() > JOB_BUFFER_BYTES {
-                    let excess = out.text.len() - JOB_BUFFER_BYTES;
-                    out.text.drain(..excess);
-                    out.dropped += excess;
-                }
+                reading.append(&masker.push(&buf[..n]));
             }
+            reading.append(&masker.finish());
         });
         let waiting = job.clone();
         let notices = cx.notices.clone();
