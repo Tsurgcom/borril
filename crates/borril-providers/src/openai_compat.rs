@@ -347,7 +347,15 @@ impl ProviderSession for OpenAiCompatSession {
             &overrides.extra_headers,
         );
 
-        let resp = send_post_json_checked(&self.client, &url, &headers, &body, &cancel).await?;
+        let resp = send_post_json_checked(
+            &self.client,
+            &url,
+            &headers,
+            &body,
+            &cancel,
+            Some(self.config.transport.idle_stream_timeout),
+        )
+        .await?;
 
         Ok(drive_sse_stream(
             resp,

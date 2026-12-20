@@ -308,7 +308,16 @@ impl ProviderSession for OpenAiResponsesSession {
         let body = self.build_body(&request, &overrides, prev_id.as_deref(), last_seq, &fc_ids);
         let used_previous_id = body.get("previous_response_id").is_some();
 
-        let mut resp = send_post_json(&self.client, &url, &headers, &body, &cancel).await?;
+        let response_timeout = Some(self.config.transport.idle_stream_timeout);
+        let mut resp = send_post_json(
+            &self.client,
+            &url,
+            &headers,
+            &body,
+            &cancel,
+            response_timeout,
+        )
+        .await?;
 
         if !resp.status().is_success() {
             let (status, resp_headers, err_body) = response_error_parts(resp, &cancel).await?;
@@ -320,8 +329,15 @@ impl ProviderSession for OpenAiResponsesSession {
 
             if used_previous_id && is_stale_previous_response_error(status, &err_body) {
                 let full_body = self.build_body(&request, &overrides, None, 0, &fc_ids);
-                resp = send_post_json_checked(&self.client, &url, &headers, &full_body, &cancel)
-                    .await?;
+                resp = send_post_json_checked(
+                    &self.client,
+                    &url,
+                    &headers,
+                    &full_body,
+                    &cancel,
+                    response_timeout,
+                )
+                .await?;
             } else {
                 return Err(classify_http_error(status, &resp_headers, &err_body));
             }

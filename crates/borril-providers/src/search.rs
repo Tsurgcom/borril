@@ -55,7 +55,7 @@ pub(crate) async fn post_json(
     body: &Value,
     cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Value, crate::ProviderError> {
-    let resp = send_post_json_checked(client, url, headers, body, cancel).await?;
+    let resp = send_post_json_checked(client, url, headers, body, cancel, None).await?;
     tokio::select! {
         biased;
         () = cancel.cancelled() => Err(crate::ProviderError::TransientNetwork {

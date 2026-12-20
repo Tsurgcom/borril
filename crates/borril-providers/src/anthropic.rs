@@ -277,7 +277,15 @@ impl ProviderSession for AnthropicSession {
         let body = self.build_body(&request, &overrides);
         let url = endpoint_url(&self.config.base_url, "/v1/messages");
 
-        let resp = send_post_json_checked(&self.client, &url, &headers, &body, &cancel).await?;
+        let resp = send_post_json_checked(
+            &self.client,
+            &url,
+            &headers,
+            &body,
+            &cancel,
+            Some(self.config.transport.idle_stream_timeout),
+        )
+        .await?;
 
         Ok(drive_sse_stream(
             resp,

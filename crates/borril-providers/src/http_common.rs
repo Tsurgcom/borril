@@ -344,8 +344,25 @@ pub async fn send_post_json(
     headers: &HeaderMap,
     body: &Value,
     cancel: &CancellationToken,
+    response_timeout: Option<Duration>,
 ) -> Result<reqwest::Response, ProviderError> {
     let req_builder = client.post(url).headers(headers.clone()).json(body);
+    let send = async {
+        match response_timeout {
+            Some(limit) => match tokio::time::timeout(limit, req_builder.send()).await {
+                Ok(res) => res,
+                Err(_) => {
+                    return Err(ProviderError::TransientNetwork {
+                        detail: format!("no response headers after {}ms", limit.as_millis()),
+                    });
+                }
+            },
+            None => req_builder.send().await,
+        }
+        .map_err(|e| ProviderError::TransientNetwork {
+            detail: e.to_string(),
+        })
+    };
     tokio::select! {
         biased;
         () = cancel.cancelled() => {
@@ -353,9 +370,7 @@ pub async fn send_post_json(
                 detail: "cancelled before HTTP response".into(),
             })
         }
-        res = req_builder.send() => {
-            res.map_err(|e| ProviderError::TransientNetwork { detail: e.to_string() })
-        }
+        res = send => res,
     }
 }
 
@@ -390,8 +405,9 @@ pub(crate) async fn send_post_json_checked(
     headers: &HeaderMap,
     body: &Value,
     cancel: &CancellationToken,
+    response_timeout: Option<Duration>,
 ) -> Result<reqwest::Response, ProviderError> {
-    let resp = send_post_json(client, url, headers, body, cancel).await?;
+    let resp = send_post_json(client, url, headers, body, cancel, response_timeout).await?;
     if resp.status().is_success() {
         return Ok(resp);
     }
@@ -2187,5 +2203,35 @@ mod tests {
             format_value_text(&timed),
             "log.txt:\n4-at 10:30:00 start\n5:error\n6-at 10:31:00 end"
         );
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_never_sends_response_headers_times_out_as_transient() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            while socket.read(&mut buf).await.unwrap_or(0) > 0 {}
+        });
+        let client = build_http_client_or_default(&HttpTransportConfig::default());
+        let err = send_post_json_checked(
+            &client,
+            &format!("http://{addr}/v1/messages"),
+            &HeaderMap::new(),
+            &json!({}),
+            &CancellationToken::new(),
+            Some(Duration::from_millis(200)),
+        )
+        .await
+        .unwrap_err();
+        match err {
+            ProviderError::TransientNetwork { detail } => {
+                assert!(detail.contains("no response headers"), "{detail}");
+            }
+            other => panic!("expected TransientNetwork, got {other:?}"),
+        }
+        server.abort();
     }
 }
