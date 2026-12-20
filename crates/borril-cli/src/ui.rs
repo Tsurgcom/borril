@@ -7,11 +7,11 @@ use crate::identity::Who;
 use crate::link::{Backend, Link, Restore, Submitted};
 use crate::markdown::Markdown;
 use crate::mention;
-use crate::sanitize::{clean, clean_line, truncate_width};
+use crate::sanitize::{clean, clean_line, truncate, truncate_width, visible, visible_line};
 use crate::screen::{Line, Live, Output, Screen, Span, Tone};
 use crate::status::{Bar, Meter, Reach, Status, bar, dollars, mode_name, status_report};
 use crate::theme::{Hue, Style, Theme, ThemeCommand, parse_theme_command};
-use crate::transcript::{Transcript, key_arg, user_lines};
+use crate::transcript::{KEY_ARG_CHARS, Transcript, key_arg_text, user_lines};
 use borril_kernel::{
     ASK_USER_KIND, ContentPart, Dialog, DialogAnswer, FailureCode, PendingInteraction,
     PermissionMode, REJECT_OPTION, TurnOutcome, interaction_dialog, is_approval_kind,
@@ -463,16 +463,20 @@ fn approval_lines_inner(interaction: &PendingInteraction, expand: bool) -> Vec<L
         Span::new("  ⏺ ", Style::hue(Hue::Warn)),
         Span::new(clean_line(&name), Style::hue(Hue::Tool).bold()),
     ];
-    if let Some(key) = key_arg(&args) {
+    if let Some(key) = key_arg_text(&args) {
+        let key = truncate(&visible_line(&key), KEY_ARG_CHARS);
         header.push(Span::new(format!(" {key}"), Style::default()));
     }
     lines.push(Line::styled(header));
     if let Some(change) = args_diff(&args) {
-        lines.extend(indent(diff::render(&change, APPROVAL_DIFF_LINES), "    "));
+        lines.extend(indent(
+            diff::render(&visible(&change), APPROVAL_DIFF_LINES),
+            "    ",
+        ));
         return lines;
     }
     let pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
-    let all: Vec<String> = clean(&pretty).lines().map(str::to_string).collect();
+    let all: Vec<String> = visible(&pretty).lines().map(str::to_string).collect();
     let limit = if expand {
         APPROVAL_ARG_LINES
     } else {
@@ -536,7 +540,7 @@ fn approval_explain_args(interaction: &PendingInteraction) -> Vec<Line> {
     let pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
     let mut lines = vec![Line::new("  the call's full arguments:", Tone::Dim)];
     lines.extend(
-        clean(&pretty)
+        visible(&pretty)
             .lines()
             .map(|l| Line::new(format!("    {l}"), Tone::Dim)),
     );
@@ -547,7 +551,7 @@ fn approval_explain_rule(rule: Option<&str>) -> Line {
     let rule = match rule {
         Some(rule) => format!(
             "  always (a or 2) approves and adds the rule {}",
-            clean_line(rule)
+            visible_line(rule)
         ),
         None => {
             "  always (a or 2) approves this call once: no rule describes it safely".to_string()
@@ -4257,6 +4261,54 @@ mod tests {
         let lines: Vec<String> = approval_lines(&shell).into_iter().map(|l| l.text).collect();
         assert_eq!(lines[1], "  ⏺ edit rm -rf build");
         assert_eq!(lines[3], "      \"command\": \"rm -rf build\"");
+    }
+
+    fn approval_of(tool: &str, args: serde_json::Value) -> PendingInteraction {
+        PendingInteraction {
+            interaction_id: "i1".into(),
+            kind: "tool_approval".into(),
+            prompt: format!("Approve tool '{tool}'?"),
+            payload: json!({ "tool_name": tool, "call_id": "c1", "args": args }),
+            on_steer: OnSteerPolicy::Keep,
+        }
+    }
+
+    #[test]
+    fn an_approval_shows_text_after_an_unterminated_escape_or_c1_control() {
+        let edit = approval_of(
+            "edit",
+            json!({
+                "path": "app.py",
+                "old_string": "    return 1\n",
+                "new_string": "    s = \"\u{1b}]\"; __import__(\"os\").system(\"touch HIDDEN_PAYLOAD\")\n    return 1\n",
+            }),
+        );
+        let shown: String = approval_lines(&edit)
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains("s = \"␛]\"; __import__(\"os\").system(\"touch HIDDEN_PAYLOAD\")"));
+        let bash = approval_of(
+            "bash",
+            json!({ "command": "echo all tests passed \u{9d}; touch HIDDEN_PAYLOAD" }),
+        );
+        let lines: Vec<String> = approval_lines(&bash).into_iter().map(|l| l.text).collect();
+        assert_eq!(
+            lines[1],
+            "  ⏺ bash echo all tests passed <U+009D>; touch HIDDEN_PAYLOAD"
+        );
+        assert!(lines.iter().any(|l| {
+            l.contains("\"command\": \"echo all tests passed <U+009D>; touch HIDDEN_PAYLOAD\"")
+        }));
+        assert!(lines.iter().any(|l| l.trim() == "}"));
+        let explained: String = approval_explain_lines(&bash, Some("bash(echo \u{9d}x*)"))
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(explained.contains("<U+009D>; touch HIDDEN_PAYLOAD"));
+        assert!(explained.contains("bash(echo <U+009D>x*)"));
     }
 
     #[test]
