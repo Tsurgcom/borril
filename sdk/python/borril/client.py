@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
@@ -13,7 +14,6 @@ import struct
 import unicodedata
 import uuid
 from collections import deque
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -397,7 +397,9 @@ class ToolGroup:
         return decorator(fn) if fn is not None else decorator
 
 
-_PRINCIPAL: ContextVar[Optional[str]] = ContextVar("borril_principal", default=None)
+_PRINCIPAL: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "borril_principal", default=None
+)
 
 
 class _ActingAs:
@@ -421,15 +423,27 @@ class _ActingAs:
         if inspect.isasyncgenfunction(target):
 
             async def stream(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
-                token = _PRINCIPAL.set(principal)
+                context = contextvars.copy_context()
+                context.run(_PRINCIPAL.set, principal)
+                items = target(*args, **kwargs)
                 try:
-                    async for item in target(*args, **kwargs):
+                    while True:
+                        try:
+                            item = await context.run(
+                                asyncio.ensure_future, _next_item(items)
+                            )
+                        except StopAsyncIteration:
+                            return
                         yield item
                 finally:
-                    _PRINCIPAL.reset(token)
+                    await context.run(asyncio.ensure_future, items.aclose())
 
             return stream
         return target
+
+
+async def _next_item(items: AsyncGenerator[Any, None]) -> Any:
+    return await items.__anext__()
 
 
 class _Unsent(Exception):

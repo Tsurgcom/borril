@@ -759,6 +759,30 @@ class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
             again = await session.run("Are you there?")
             self.assertEqual(again.text, "Still here.")
 
+    async def test_an_acting_as_stream_keeps_its_principal_to_itself(self) -> None:
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            provider=ProviderSpec.scripted("anthropic", ["1", "2", "3"]),
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            client = agent.client
+            await agent.run("first", session="u")
+            async for _ in client.acting_as("alice").subscribe_stream(
+                "agent:u", after_seq=0
+            ):
+                self.assertIsNone(client_module._PRINCIPAL.get())
+                break
+            turn = await client.dispatch("agent:u", "chat", {"message": "plain"})
+            await client.wait_turn("agent:u", turn)
+            principals = {
+                entry["kind"]["UserInput"]["payload"]["message"]: entry["metadata"].get(
+                    "principal"
+                )
+                for entry in (await agent.session("u").history()).entries
+                if "UserInput" in entry["kind"]
+            }
+            self.assertEqual(principals, {"first": None, "plain": None})
+
     async def test_an_empty_scripted_provider_connects_and_answers_nothing(
         self,
     ) -> None:
