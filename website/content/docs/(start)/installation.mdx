@@ -147,7 +147,7 @@ curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/uninstall
 ```
 
 <Callout type="warn">
-  `--purge` deletes conversations kept by `borril chat` and `borril agent`. Databases you created yourself, such as `support.db` or files named `NAME.borril.db` beside your agent files, are never touched.
+  `--purge` deletes conversations kept by `borril chat` and `borril agent`. When `BORRIL_HOME` is set, agent files keep their `NAME.borril.db` databases in it, so `--purge` deletes those too and lists each one before it asks. Databases you created yourself, such as `support.db`, and `NAME.borril.db` files beside your agent files are never touched.
 </Callout>
 
 To remove the SDK, run `pip uninstall borril` or `uv remove borril`.

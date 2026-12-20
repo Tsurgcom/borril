@@ -432,6 +432,17 @@ class InstallScriptTests(unittest.TestCase):
         self.assertTrue(agent_db.exists())
         self.assertIn("Left in place", result.stderr)
 
+    def test_purge_lists_agent_databases_under_borril_home(self) -> None:
+        self.assertEqual(self.install().returncode, 0)
+        borril_home = self.make_data()
+        agent_db = borril_home / "coach.borril.db"
+        agent_db.write_text("db")
+        result = self.uninstall("--purge", "--yes", BORRIL_HOME=str(borril_home))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(agent_db.exists())
+        self.assertIn(f"with the agent database {agent_db.resolve()}", result.stderr)
+        self.assertIn("outside these directories", result.stderr)
+
     def test_purge_without_a_terminal_refuses(self) -> None:
         self.make_data()
         result = self.uninstall("--purge")

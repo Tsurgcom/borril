@@ -22,8 +22,10 @@ Without that record it removes borril and borrild from the prefix, only when the
   --yes         with --purge, delete without asking
   -h, --help    show this help
 
-User data is kept unless --purge is given. Databases beside agent files (NAME.borril.db)
-and databases given with --db are never touched.
+User data is kept unless --purge is given. Databases given with --db, and databases
+beside agent files (NAME.borril.db) outside the directories above, are never touched.
+When BORRIL_HOME is set, agent files keep their databases in it, so --purge deletes
+them; it lists each one before asking.
 EOF
 }
 
@@ -139,8 +141,13 @@ $configdir"
 	say "--purge will delete:"
 	while IFS= read -r dir; do
 		say "  $dir"
+		for db in "$dir"/*.borril.db; do
+			if [ -f "$db" ]; then
+				say "    with the agent database $db"
+			fi
+		done
 	done <"$list"
-	say "Left in place: databases beside agent files (NAME.borril.db) and --db paths."
+	say "Left in place: databases beside agent files (NAME.borril.db) outside these directories, and --db paths."
 	if [ "$yes" = 0 ] && ! confirm; then
 		say "Nothing was deleted."
 		return 0
