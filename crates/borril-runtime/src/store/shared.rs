@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use crate::store::{
     ArtifactRecord, ArtifactSummary, DurableEventRecord, ExportedInstanceState, ExportedMessage,
-    InstanceExport, Schedule, ScheduleCreator, ScheduleKind, StoreError, SubagentRecord,
-    SubagentStatus, TraceRecord, VaultEntry,
+    InstanceExport, MetricsGroup, MetricsSummary, Schedule, ScheduleCreator, ScheduleKind,
+    StoreError, SubagentRecord, SubagentStatus, TraceRecord, VaultEntry,
 };
 
 pub(crate) use crate::events::host_event_turn_id as event_turn_id;
@@ -272,6 +272,49 @@ pub(crate) fn export_event_from_row(
         event: row.json(2)?,
         created_at_ms: row.uint(3)?,
     })
+}
+
+pub(crate) fn usage_group(
+    row: &impl StoredRow,
+    offset: usize,
+    key: String,
+) -> Result<MetricsGroup, StoreError> {
+    let tokens_in = row.uint(offset + 1)?;
+    let tokens_cached = row.uint(offset + 2)?;
+    let cost = row.int(offset + 7)?;
+    Ok(MetricsGroup {
+        key,
+        total_calls: row.uint(offset)?,
+        tokens_in,
+        tokens_cached,
+        tokens_cache_write: row.uint(offset + 3)?,
+        tokens_out: row.uint(offset + 4)?,
+        tokens_reasoning: row.uint(offset + 5)?,
+        cache_hit_rate: if tokens_in == 0 {
+            0.0
+        } else {
+            (tokens_cached as f64 / tokens_in as f64).clamp(0.0, 1.0)
+        },
+        avg_latency_ms: row.real(offset + 6)?,
+        cost_microdollars: cost,
+        total_cost_usd: cost as f64 / 1_000_000.0,
+    })
+}
+
+pub(crate) fn summary_of(group: MetricsGroup, groups: Vec<MetricsGroup>) -> MetricsSummary {
+    MetricsSummary {
+        total_calls: group.total_calls,
+        tokens_in: group.tokens_in,
+        tokens_cached: group.tokens_cached,
+        tokens_cache_write: group.tokens_cache_write,
+        tokens_out: group.tokens_out,
+        tokens_reasoning: group.tokens_reasoning,
+        cache_hit_rate: group.cache_hit_rate,
+        avg_latency_ms: group.avg_latency_ms,
+        cost_microdollars: group.cost_microdollars,
+        total_cost_usd: group.total_cost_usd,
+        groups,
+    }
 }
 
 pub(crate) fn hidden_history_seqs(history: &[FrameEntry]) -> Vec<u64> {

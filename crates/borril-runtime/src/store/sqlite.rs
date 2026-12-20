@@ -3,10 +3,10 @@ mod erasure;
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
-    InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, MetricsGroup, MetricsQuery,
-    MetricsSummary, ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule,
-    SpendBucket, SqliteOptions, SqliteSynchronous, StoreError, SubagentRecord, SubagentSeed,
-    SubagentStatus, TraceQuery, TraceRecord, UpgradePolicy, VaultEntry,
+    InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, MetricsQuery, MetricsSummary,
+    ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule, SpendBucket, SqliteOptions,
+    SqliteSynchronous, StoreError, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery,
+    TraceRecord, UpgradePolicy, VaultEntry,
 };
 use async_trait::async_trait;
 use borril_kernel::{
@@ -31,7 +31,7 @@ pub(super) use super::shared::{
     artifact_summary_from_row, cap_from_sql, cap_to_sql, event_turn_id, frame_from_row,
     interrupted_tool_outcome, model_override_text, next_interval_fire, parse_model_override,
     parse_permission_mode, permission_mode_text, resolve_mailbox_turn_id, schedule_from_row,
-    split_canonical, subagent_from_row, trace_from_row, vault_from_row,
+    split_canonical, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
 };
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
@@ -1659,57 +1659,32 @@ fn query_instance_metrics(
     id_str: &str,
     root_turn_id: Option<&str>,
 ) -> Result<MetricsSummary, StoreError> {
-    let row = conn
-        .query_row(
-            &format!(
-                "SELECT COUNT(*),
-                    COALESCE(SUM(tokens_in), 0),
-                    COALESCE(SUM(tokens_cached), 0),
-                    COALESCE(SUM(tokens_cache_write), 0),
-                    COALESCE(SUM(tokens_out), 0),
-                    COALESCE(SUM(tokens_reasoning), 0),
-                    COALESCE(AVG(latency_ms), 0.0),
-                    COALESCE(SUM(cost_microdollars), 0)
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {USAGE_COLUMNS}
              FROM traces
              WHERE instance_id = ?1 AND event_type IN {MODEL_CALL_EVENTS}
                AND (?2 IS NULL OR root_turn_id = ?2)"
-            ),
-            params![id_str, root_turn_id],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)? as u64,
-                    r.get::<_, i64>(1)? as u64,
-                    r.get::<_, i64>(2)? as u64,
-                    r.get::<_, i64>(3)? as u64,
-                    r.get::<_, i64>(4)? as u64,
-                    r.get::<_, i64>(5)? as u64,
-                    r.get::<_, f64>(6)?,
-                    r.get::<_, i64>(7)?,
-                ))
-            },
-        )
+        ))
         .map_err(map_sql_err)?;
-
-    let (calls, tin, tcached, tcwrite, tout, treason, avg_lat, cost_micro) = row;
-    let cache_hit_rate = if tin == 0 {
-        0.0
-    } else {
-        (tcached as f64 / tin as f64).clamp(0.0, 1.0)
-    };
-    Ok(MetricsSummary {
-        total_calls: calls,
-        tokens_in: tin,
-        tokens_cached: tcached,
-        tokens_cache_write: tcwrite,
-        tokens_out: tout,
-        tokens_reasoning: treason,
-        cache_hit_rate,
-        avg_latency_ms: avg_lat,
-        cost_microdollars: cost_micro,
-        total_cost_usd: cost_micro as f64 / 1_000_000.0,
-        groups: Vec::new(),
-    })
+    let mut rows = stmt
+        .query(params![id_str, root_turn_id])
+        .map_err(map_sql_err)?;
+    let row = rows
+        .next()
+        .map_err(map_sql_err)?
+        .ok_or_else(|| map_sql_err(rusqlite::Error::QueryReturnedNoRows))?;
+    Ok(summary_of(usage_group(row, 0, String::new())?, Vec::new()))
 }
+
+const USAGE_COLUMNS: &str = "COUNT(*),
+     COALESCE(SUM(tokens_in), 0),
+     COALESCE(SUM(tokens_cached), 0),
+     COALESCE(SUM(tokens_cache_write), 0),
+     COALESCE(SUM(tokens_out), 0),
+     COALESCE(SUM(tokens_reasoning), 0),
+     COALESCE(AVG(latency_ms), 0.0),
+     COALESCE(SUM(cost_microdollars), 0)";
 
 struct InspectionRow {
     id_str: String,
@@ -3091,31 +3066,18 @@ impl BorrilStore for SqliteStore {
                 where_clause.push_str(&format!(" AND created_at_ms <= ?{}", vals.len()));
             }
 
-            let totals_sql = format!(
-                "SELECT COUNT(*),
-                        COALESCE(SUM(tokens_in), 0),
-                        COALESCE(SUM(tokens_cached), 0),
-                        COALESCE(SUM(tokens_cache_write), 0),
-                        COALESCE(SUM(tokens_out), 0),
-                        COALESCE(SUM(tokens_reasoning), 0),
-                        COALESCE(AVG(latency_ms), 0.0),
-                        COALESCE(SUM(cost_microdollars), 0)
-                 FROM traces {where_clause}"
-            );
-            let (calls, tin, tcached, tcwrite, tout, treason, avg_lat, cost_micro) = conn
-                .query_row(&totals_sql, rusqlite::params_from_iter(vals.clone()), |r| {
-                    Ok((
-                        r.get::<_, i64>(0)? as u64,
-                        r.get::<_, i64>(1)? as u64,
-                        r.get::<_, i64>(2)? as u64,
-                        r.get::<_, i64>(3)? as u64,
-                        r.get::<_, i64>(4)? as u64,
-                        r.get::<_, i64>(5)? as u64,
-                        r.get::<_, f64>(6)?,
-                        r.get::<_, i64>(7)?,
+            let totals = {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {USAGE_COLUMNS} FROM traces {where_clause}"
                     ))
-                })
-                .map_err(map_sql_err)?;
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query(rusqlite::params_from_iter(vals.clone()))
+                    .map_err(map_sql_err)?;
+                decode_first(rows, |r| usage_group(r, 0, String::new()))?
+                    .ok_or_else(|| map_sql_err(rusqlite::Error::QueryReturnedNoRows))?
+            };
 
             let mut groups = Vec::new();
             if let Some(ref gb) = q.group_by {
@@ -3127,73 +3089,20 @@ impl BorrilStore for SqliteStore {
                 };
                 if let Some(group_col) = col {
                     let gsql = format!(
-                        "SELECT {group_col} AS grp,
-                                COUNT(*),
-                                COALESCE(SUM(tokens_in), 0),
-                                COALESCE(SUM(tokens_cached), 0),
-                                COALESCE(SUM(tokens_cache_write), 0),
-                                COALESCE(SUM(tokens_out), 0),
-                                COALESCE(SUM(tokens_reasoning), 0),
-                                COALESCE(AVG(latency_ms), 0.0),
-                                COALESCE(SUM(cost_microdollars), 0)
+                        "SELECT {group_col} AS grp, {USAGE_COLUMNS}
                          FROM traces {where_clause}
                          GROUP BY grp
                          ORDER BY SUM(cost_microdollars) DESC, COUNT(*) DESC"
                     );
                     let mut stmt = conn.prepare(&gsql).map_err(map_sql_err)?;
                     let rows = stmt
-                        .query_map(rusqlite::params_from_iter(vals), |r| {
-                            let key: String = r.get(0)?;
-                            let c = r.get::<_, i64>(1)? as u64;
-                            let gi = r.get::<_, i64>(2)? as u64;
-                            let gc = r.get::<_, i64>(3)? as u64;
-                            let gw = r.get::<_, i64>(4)? as u64;
-                            let go = r.get::<_, i64>(5)? as u64;
-                            let gr = r.get::<_, i64>(6)? as u64;
-                            let gl = r.get::<_, f64>(7)?;
-                            let gcost = r.get::<_, i64>(8)?;
-                            Ok(MetricsGroup {
-                                key,
-                                total_calls: c,
-                                tokens_in: gi,
-                                tokens_cached: gc,
-                                tokens_cache_write: gw,
-                                tokens_out: go,
-                                tokens_reasoning: gr,
-                                cache_hit_rate: if gi == 0 {
-                                    0.0
-                                } else {
-                                    (gc as f64 / gi as f64).clamp(0.0, 1.0)
-                                },
-                                avg_latency_ms: gl,
-                                cost_microdollars: gcost,
-                                total_cost_usd: gcost as f64 / 1_000_000.0,
-                            })
-                        })
+                        .query(rusqlite::params_from_iter(vals))
                         .map_err(map_sql_err)?;
-                    for row in rows {
-                        groups.push(row.map_err(map_sql_err)?);
-                    }
+                    groups = decode_rows(rows, |r| usage_group(r, 1, r.text(0)?))?;
                 }
             }
 
-            Ok(MetricsSummary {
-                total_calls: calls,
-                tokens_in: tin,
-                tokens_cached: tcached,
-                tokens_cache_write: tcwrite,
-                tokens_out: tout,
-                tokens_reasoning: treason,
-                cache_hit_rate: if tin == 0 {
-                    0.0
-                } else {
-                    (tcached as f64 / tin as f64).clamp(0.0, 1.0)
-                },
-                avg_latency_ms: avg_lat,
-                cost_microdollars: cost_micro,
-                total_cost_usd: cost_micro as f64 / 1_000_000.0,
-                groups,
-            })
+            Ok(summary_of(totals, groups))
         })
         .await
     }

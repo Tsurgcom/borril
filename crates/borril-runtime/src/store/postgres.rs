@@ -25,15 +25,14 @@ pub(super) use super::shared::{
     artifact_summary_from_row, cap_from_sql, cap_to_sql, event_turn_id, frame_from_row,
     interrupted_tool_outcome, model_override_text, next_interval_fire, parse_model_override,
     parse_permission_mode, permission_mode_text, resolve_mailbox_turn_id, schedule_from_row,
-    split_canonical, subagent_from_row, trace_from_row, vault_from_row,
+    split_canonical, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
 };
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
-    InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, MetricsGroup, MetricsQuery,
-    MetricsSummary, ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule,
-    SpendBucket, StoreError, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord,
-    VaultEntry,
+    InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, MetricsQuery, MetricsSummary,
+    ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule, SpendBucket, StoreError,
+    SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
 };
 
 const EVENT_LOG_LOCK: i32 = 0x426f_7201;
@@ -1008,45 +1007,6 @@ const USAGE_COLUMNS: &str = "COUNT(*),
      COALESCE(AVG(latency_ms), 0)::float8,
      COALESCE(SUM(cost_microdollars), 0)::bigint";
 
-fn usage_group(row: &Row, offset: usize, key: String) -> MetricsGroup {
-    let tokens_in = u64_of(row.get(offset + 1));
-    let tokens_cached = u64_of(row.get(offset + 2));
-    let cost: i64 = row.get(offset + 7);
-    MetricsGroup {
-        key,
-        total_calls: u64_of(row.get(offset)),
-        tokens_in,
-        tokens_cached,
-        tokens_cache_write: u64_of(row.get(offset + 3)),
-        tokens_out: u64_of(row.get(offset + 4)),
-        tokens_reasoning: u64_of(row.get(offset + 5)),
-        cache_hit_rate: if tokens_in == 0 {
-            0.0
-        } else {
-            (tokens_cached as f64 / tokens_in as f64).clamp(0.0, 1.0)
-        },
-        avg_latency_ms: row.get(offset + 6),
-        cost_microdollars: cost,
-        total_cost_usd: cost as f64 / 1_000_000.0,
-    }
-}
-
-fn summary_of(group: MetricsGroup, groups: Vec<MetricsGroup>) -> MetricsSummary {
-    MetricsSummary {
-        total_calls: group.total_calls,
-        tokens_in: group.tokens_in,
-        tokens_cached: group.tokens_cached,
-        tokens_cache_write: group.tokens_cache_write,
-        tokens_out: group.tokens_out,
-        tokens_reasoning: group.tokens_reasoning,
-        cache_hit_rate: group.cache_hit_rate,
-        avg_latency_ms: group.avg_latency_ms,
-        cost_microdollars: group.cost_microdollars,
-        total_cost_usd: group.total_cost_usd,
-        groups,
-    }
-}
-
 async fn query_instance_metrics<C: GenericClient>(
     client: &C,
     id_str: &str,
@@ -1063,7 +1023,7 @@ async fn query_instance_metrics<C: GenericClient>(
         )
         .await
         .map_err(map_pg_err)?;
-    Ok(summary_of(usage_group(&row, 0, String::new()), Vec::new()))
+    Ok(summary_of(usage_group(&row, 0, String::new())?, Vec::new()))
 }
 
 const INSPECTION_COLUMNS: &str = "instance_id, template_id, lifecycle, fence, history_version,
@@ -2257,9 +2217,9 @@ impl BorrilStore for PostgresStore {
             groups = rows
                 .iter()
                 .map(|row| usage_group(row, 1, row.get(0)))
-                .collect();
+                .collect::<Result<_, _>>()?;
         }
-        Ok(summary_of(usage_group(&totals, 0, String::new()), groups))
+        Ok(summary_of(usage_group(&totals, 0, String::new())?, groups))
     }
 
     async fn inspect_instance(
