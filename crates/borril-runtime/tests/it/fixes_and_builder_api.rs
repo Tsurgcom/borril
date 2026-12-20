@@ -2665,6 +2665,33 @@ fn failed_turn(result: Result<TurnResult, RuntimeError>) -> TurnResult {
 }
 
 #[tokio::test]
+async fn a_bus_message_to_an_unregistered_agent_is_refused_before_it_is_queued() {
+    let store = Arc::new(borril_runtime::SqliteStore::open_in_memory().unwrap());
+    let rt = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(Arc::new(ScriptedProvider::new("mock", Vec::new())))
+        .agent(AgentDef::new("notes").model("mock/m1"))
+        .build()
+        .await
+        .unwrap();
+    let ghost = InstanceId::new("ghost", "x");
+    let refused = rt
+        .send_bus_message(
+            &InstanceId::new("notes", "u"),
+            &ghost,
+            "chat",
+            json!({"message": "ping"}),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(RuntimeError::UnknownTemplate(ref t)) if t == "ghost"),
+        "{refused:?}"
+    );
+    assert_eq!(store.pending_mailbox_count(&ghost).await.unwrap(), 0);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_runtime_without_maintenance_never_fires_a_due_schedule() {
     let store = Arc::new(borril_runtime::SqliteStore::open_in_memory().unwrap());
     let seeding = BorrilRuntime::builder()

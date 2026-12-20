@@ -924,6 +924,7 @@ impl RuntimeInner {
             if self.is_shutting_down() {
                 return Err(RuntimeError::Draining);
             }
+            self.template_entry(&target.template_id).await?;
             let turn_id = format!("bus_{}", Uuid::new_v4().simple());
             let env = Envelope {
                 turn_id: turn_id.clone(),

@@ -5425,7 +5425,7 @@ async fn handle_bus_send(state: &DaemonState, params: Value) -> Result<Value, Rp
         .runtime
         .send_bus_message(&from, &target, p.port_id, p.payload)
         .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
+        .map_err(runtime_rpc_error)?;
     Ok(json!({ "turn_id": turn_id }))
 }
 
