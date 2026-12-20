@@ -421,6 +421,10 @@ pub struct Provenance {
     /// brief or a resume.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub delegated: bool,
+    /// Whether the host started the root turn a delegated message serves, so a person can be
+    /// asked to approve the subagent's calls.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub attended: bool,
     /// The client that sent the message, such as an attached terminal, when it named itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,

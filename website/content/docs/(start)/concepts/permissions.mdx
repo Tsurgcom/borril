@@ -173,7 +173,7 @@ In `auto`, a call that needs approval goes to a judge: a separate model call tha
 
 - **Approve** runs the call. The approval covers that one call and never becomes a grant.
 - **Deny** returns an error result to the model, and the turn continues.
-- **Escalate** asks a person, as in `ask`. If no host is attached to answer, such as on a scheduled wake, an escalation becomes an error result instead. A judge that fails, or answers with anything but one of the three words, counts as an escalation.
+- **Escalate** asks a person, as in `ask`. A subagent's escalation is asked on the root session when the host started the root turn. If no host is attached to answer, such as on a scheduled wake, an escalation becomes an error result instead. A judge that fails, or answers with anything but one of the three words, counts as an escalation.
 
 The judge sees the requests the user actually sent and the tool's name, description, arguments and whether it changes things, all marked as data. The judge of a subagent also sees the task its parent agent gave it, marked as written by an agent and not the user. It never sees tool output, the model's reasoning or what the conversation read, so injected text in a web page can't reach it. Messages the agent scheduled for itself and messages relayed from other agents are not presented as the user's request. It approves a routine step toward what the user asked for even when the user didn't name that step, and escalates when it is unsure or a call carries a risk the request doesn't cover.
 

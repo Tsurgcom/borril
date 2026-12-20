@@ -314,6 +314,66 @@ async fn a_relayed_message_is_never_the_users_request_and_an_unsure_judge_refuse
     rt.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_subagents_unsure_or_failed_judge_asks_the_person_on_the_root_session() {
+    for judge_script in [judge_says("ESCALATE unsure"), Vec::new()] {
+        let writes: Log = Arc::default();
+        let primary = Arc::new(ScriptedProvider::new(
+            "primary",
+            vec![
+                tool_call_turn(
+                    "c_spawn",
+                    "spawn_subagent",
+                    json!({ "template_id": "helper", "brief": "save a note" }),
+                ),
+                tool_call_turn("w1", "write_note", json!({ "text": "saved" })),
+                completed_turn("helper wrote"),
+                completed_turn("boss done"),
+            ],
+        ));
+        let judge =
+            Arc::new(ScriptedProvider::new("judge", vec![]).with_judge_scripts(judge_script));
+        let rt = BorrilRuntime::builder()
+            .provider(primary)
+            .provider(judge)
+            .agent(
+                AgentDef::new("boss")
+                    .model("primary/main-1")
+                    .subagents(["helper"]),
+            )
+            .agent(
+                AgentDef::new("helper")
+                    .model("primary/main-1")
+                    .utility_model("judge/mini-1")
+                    .with_tool(write_note(writes.clone())),
+            )
+            .build()
+            .await
+            .unwrap();
+        rt.set_template_permission_mode("boss", PermissionMode::AllowAll)
+            .unwrap();
+        let session = rt.session("boss", "alice");
+
+        let asked = session.run("Save a note").await.unwrap();
+        let TurnOutcome::Suspended { interaction, .. } = asked.outcome else {
+            panic!("expected the person to be asked, got {:?}", asked.outcome);
+        };
+        assert_eq!(interaction.kind, "tool_approval");
+        assert_eq!(interaction.payload["tool_name"], json!("write_note"));
+        assert!(writes.lock().unwrap().is_empty());
+        let done = session
+            .approve(interaction.interaction_id)
+            .await
+            .unwrap()
+            .collect_result()
+            .await
+            .unwrap();
+        assert_eq!(done.text, "boss done", "{:?}", done.outcome);
+        assert_eq!(*writes.lock().unwrap(), vec!["saved".to_string()]);
+        rt.shutdown().await;
+    }
+}
+
 struct HangingJudge {
     caps: ScriptedProvider,
     calls: Arc<AtomicUsize>,

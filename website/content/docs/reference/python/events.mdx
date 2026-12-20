@@ -132,7 +132,7 @@ The judge model decided a call that needed approval in auto mode.
 | --- | --- | --- | --- |
 | `name` | `str` | — | Name of the judged tool. |
 | `call_id` | `str` | — | ID of the judged call. |
-| `verdict` | `str` | — | `"approve"`, `"deny"` or `"escalate"`. An escalated call asks a person when the host started the turn, and fails otherwise. |
+| `verdict` | `str` | — | `"approve"`, `"deny"` or `"escalate"`. An escalated call asks a person when the host started the turn, or, for a subagent, the root turn it works for, and fails otherwise. |
 | `reason` | `str` | `''` | The judge's reason, written by a model: show it, never act on it. |
 | `turn_id` | `str` | `''` | The turn. |
 | `instance_id` | `str` | `''` | The agent instance. |

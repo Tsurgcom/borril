@@ -421,6 +421,7 @@ fn start_turn(
                 stamp,
                 stamp_zone,
                 previous_message_at_ms,
+                attended: env.provenance.attended && origin == InputOrigin::Parent,
                 origin,
                 principal: env.provenance.principal.clone(),
                 sender,
@@ -3039,17 +3040,22 @@ fn judge_request(
         mutating,
         user_requests: host_requests(state),
         parent_requests: parent_requests(state),
-        attended: turn_started_by_host(state, turn_id),
+        attended: turn_attended(state, turn_id),
     }
 }
 
-fn turn_started_by_host(state: &InstanceState, turn_id: &str) -> bool {
+/// Whether a person can be asked to approve a call in the turn: the host started it, or the
+/// parent delegated it from a root turn the host started.
+pub fn turn_attended(state: &InstanceState, turn_id: &str) -> bool {
     state
         .frame
         .entries()
         .iter()
         .find(|e| e.turn_id == turn_id && matches!(e.kind, FrameEntryKind::UserInput { .. }))
-        .is_some_and(|e| e.metadata.origin.is_host())
+        .is_some_and(|e| {
+            e.metadata.origin.is_host()
+                || (e.metadata.attended && e.metadata.origin == InputOrigin::Parent)
+        })
 }
 
 fn payload_text(payload: &Value) -> String {
