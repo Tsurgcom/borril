@@ -31,6 +31,8 @@ pub const ONE_OFF_SCHEDULE_RETRIES: u64 = 3;
 /// Delay before the first retry of a failed one-off schedule. Each later retry waits twice as long.
 pub const ONE_OFF_SCHEDULE_RETRY_DELAY: Duration = Duration::from_secs(60);
 
+const CAPPED_FIRING_MIN_DELAY: Duration = Duration::from_secs(60);
+const CAPPED_FIRING_MAX_DELAY: Duration = Duration::from_secs(60 * 60);
 const MAX_AGENT_MESSAGE_CHARS: usize = 4_000;
 const SCHEDULED_TURN_PREFIX: &str = "turn_sched_";
 
@@ -319,18 +321,13 @@ async fn deliver_firing(inner: &std::sync::Arc<RuntimeInner>, firing: DueSchedul
             ..Default::default()
         },
     });
-    if let Err(error) = inner
-        .check_daily_spend(&firing.instance_id, now_epoch_ms())
-        .await
-    {
-        tracing::warn!(%error, schedule_id = %firing.schedule_id, "schedule firing skipped");
-        if matches!(error, RuntimeError::DailySpendLimitReached { .. })
-            && let Err(error) = inner
-                .store
-                .ack_schedule_dispatch(&firing.schedule_id, &firing.dispatch_id)
-                .await
-        {
-            tracing::warn!(%error, schedule_id = %firing.schedule_id, "skipped firing not acknowledged");
+    let now_ms = now_epoch_ms();
+    if let Err(error) = inner.check_daily_spend(&firing.instance_id, now_ms).await {
+        if let RuntimeError::DailySpendLimitReached { resets_in_ms, .. } = &error {
+            tracing::warn!(%error, schedule_id = %firing.schedule_id, "schedule firing held back by the daily spend cap");
+            defer_capped_firing(inner, &firing, now_ms, *resets_in_ms).await;
+        } else {
+            tracing::warn!(%error, schedule_id = %firing.schedule_id, "schedule firing not delivered");
         }
         return false;
     }
@@ -377,6 +374,40 @@ async fn deliver_firing(inner: &std::sync::Arc<RuntimeInner>, firing: DueSchedul
     }
     let _ = inner.wake_instance(&firing.instance_id).await;
     true
+}
+
+async fn defer_capped_firing(
+    inner: &std::sync::Arc<RuntimeInner>,
+    firing: &DueSchedule,
+    now_ms: u64,
+    resets_in_ms: u64,
+) {
+    let retry_at_ms = now_ms.saturating_add(resets_in_ms.clamp(
+        duration_ms(CAPPED_FIRING_MIN_DELAY),
+        duration_ms(CAPPED_FIRING_MAX_DELAY),
+    ));
+    match inner
+        .store
+        .defer_schedule_firing(&firing.schedule_id, &firing.dispatch_id, retry_at_ms)
+        .await
+    {
+        Ok(true) => {
+            tracing::info!(schedule_id = %firing.schedule_id, retry_at_ms, "one-off schedule firing deferred until the daily spend cap allows it");
+            return;
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%error, schedule_id = %firing.schedule_id, "capped firing not deferred");
+            return;
+        }
+    }
+    if let Err(error) = inner
+        .store
+        .ack_schedule_dispatch(&firing.schedule_id, &firing.dispatch_id)
+        .await
+    {
+        tracing::warn!(%error, schedule_id = %firing.schedule_id, "skipped firing not acknowledged");
+    }
 }
 
 /// Returns the tool specs of the built-in scheduling tools an agent gets with `TimeSettings::scheduling` set.

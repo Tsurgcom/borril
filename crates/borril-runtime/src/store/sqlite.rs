@@ -4851,6 +4851,31 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
+    async fn defer_schedule_firing(
+        &self,
+        schedule_id: &str,
+        dispatch_id: &str,
+        next_fire_at_ms: u64,
+    ) -> Result<bool, StoreError> {
+        let schedule_id = schedule_id.to_string();
+        let dispatch_id = dispatch_id.to_string();
+        let next = next_fire_at_ms.min(i64::MAX as u64) as i64;
+        self.run_blocking(move |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE schedules
+                     SET next_fire_at_ms = ?3, fire_count = fire_count - 1, dispatch_pending = 0
+                     WHERE schedule_id = ?1 AND last_dispatch_id = ?2 AND kind = 'once'
+                       AND cancelled_at_ms IS NULL AND next_fire_at_ms IS NULL
+                       AND dispatch_pending = 1 AND fire_count > 0",
+                    params![schedule_id, dispatch_id, next],
+                )
+                .map_err(map_sql_err)?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
     async fn create_subagent(
         &self,
         record: &SubagentRecord,

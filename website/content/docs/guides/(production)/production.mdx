@@ -125,7 +125,7 @@ config file /etc/borril/borril.toml: unknown key 'production.limits.max_step_per
 
 The daily cap counts everything one user spent in the last 24 hours. The user is the session key, such as `user-42`, across every agent the database holds, and the count includes subagents, scheduled turns and proactive wakes. The window rolls, so a user's allowance comes back gradually instead of all at once at midnight. Spend keeps counting after a subagent is discarded or a session is deleted; only deleting the user's data clears it.
 
-When a user is over the cap, Borril refuses their new turns. A turn already running finishes under its own per-turn cap. In Python the refusal is a `BorrilDailyLimitError` with a message you can show:
+When a user is over the cap, Borril refuses their new turns. A turn already running finishes under its own per-turn cap. A one-off schedule that comes due meanwhile waits and fires once the cap allows it; a repeating one skips that firing. In Python the refusal is a `BorrilDailyLimitError` with a message you can show:
 
 ```python
 from borril import BorrilDailyLimitError

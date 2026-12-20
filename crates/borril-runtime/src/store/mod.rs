@@ -1523,6 +1523,22 @@ pub trait BorrilStore: Send + Sync {
         max_fire_count: u64,
     ) -> Result<bool, StoreError>;
 
+    /// Puts back a one-off schedule's pending firing `dispatch_id` that delivered nothing, to
+    /// fire again at `next_fire_at_ms` as the same firing, without counting it.
+    ///
+    /// Returns `false`, changing nothing, unless the schedule is an active one-off whose
+    /// pending firing is `dispatch_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be written.
+    async fn defer_schedule_firing(
+        &self,
+        schedule_id: &str,
+        dispatch_id: &str,
+        next_fire_at_ms: u64,
+    ) -> Result<bool, StoreError>;
+
     /// Records a new subagent and creates its instance from `seed`, or returns the existing record.
     ///
     /// Returns the stored record and whether this call created it. Creation writes the

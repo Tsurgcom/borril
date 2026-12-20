@@ -154,6 +154,7 @@ Give `at` or `delay` for the first firing, and `every` to repeat. With only `eve
 When a schedule fires, its message arrives in the session like any other, wakes it from hibernation if needed, and starts an ordinary turn with the same persistence and recovery. Each firing is recorded before it is sent, so a restart never fires it twice.
 
 - A one-off schedule whose turn fails fires again up to three times, after one, two and four minutes.
+- A one-off schedule that comes due while the user is over the [daily spend cap](/docs/guides/production) waits: it stays listed with a later `next_fire_at` and fires once the cap allows it, checking again at least every hour. A repeating schedule skips that firing and fires at its next interval.
 - A repeating schedule that comes due while its previous turn is still queued, running or waiting for an approval skips that firing instead of piling up copies.
 - Firings missed while the daemon was down are not replayed one by one. A schedule that came due during the downtime fires once soon after the restart, and a repeating schedule then continues on its original interval boundaries.
 

@@ -849,6 +849,16 @@ impl BorrilStore for FaultyStore {
             .rearm_failed_schedule(schedule_id, dispatch_id, next_fire_at_ms, max_fire_count)
             .await
     }
+    async fn defer_schedule_firing(
+        &self,
+        schedule_id: &str,
+        dispatch_id: &str,
+        next_fire_at_ms: u64,
+    ) -> Result<bool, StoreError> {
+        self.inner
+            .defer_schedule_firing(schedule_id, dispatch_id, next_fire_at_ms)
+            .await
+    }
     async fn create_subagent(
         &self,
         record: &borril_runtime::store::SubagentRecord,

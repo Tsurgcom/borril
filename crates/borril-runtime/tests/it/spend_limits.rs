@@ -560,6 +560,58 @@ async fn deleting_a_session_keeps_its_spend_until_the_user_is_erased() {
     rt.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_one_off_schedule_held_back_by_the_daily_cap_fires_once_the_cap_allows() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            priced_answer("one", 2_000_000),
+            priced_answer("reminded", 10),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .limit(LimitName::DailySpend, Limit::At(1_500_000))
+        .unwrap()
+        .provider(provider.clone())
+        .agent(AgentDef::new("assistant").model("mock/demo-1"))
+        .build()
+        .await
+        .unwrap();
+    rt.register_pricing("demo-1", pricing());
+    let session = rt.session("assistant", "alice");
+    session.run("hi").await.unwrap();
+
+    let due = borril_runtime::time::now_epoch_ms();
+    let created = session
+        .schedule_once(borril_runtime::ScheduleAt::EpochMs(due), "Remind me.")
+        .await
+        .unwrap();
+    assert_eq!(rt.sweep_schedules_at(due).await, 0);
+    let held = session.schedules().await.unwrap();
+    assert_eq!(held.len(), 1, "the capped one-off is kept");
+    assert_eq!(held[0].schedule_id, created.schedule_id);
+    assert_eq!(held[0].fire_count, 0, "a held-back firing is not counted");
+    let retry_at = held[0].next_fire_at_ms.unwrap();
+    assert!(retry_at >= due + 60_000, "{retry_at}");
+    assert!(
+        retry_at <= borril_runtime::time::now_epoch_ms() + 3_600_000,
+        "{retry_at}"
+    );
+
+    rt.set_daily_spend_cap("alice", Some(Limit::Unlimited))
+        .await
+        .unwrap();
+    assert_eq!(rt.sweep_schedules_at(retry_at).await, 1);
+    for _ in 0..100 {
+        if provider.seen_requests().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(provider.seen_requests().len(), 2);
+    rt.shutdown().await;
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct NoArgs {}
 

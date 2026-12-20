@@ -247,7 +247,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Schedules are durable and wake hibernated sessions, but they fire only while a daemon serves the database. A short-lived script that exits stops them; run the daemon as a service (see operations.md).
+Schedules are durable and wake hibernated sessions, but they fire only while a daemon serves the database. A short-lived script that exits stops them; run the daemon as a service (see operations.md). A one-off schedule that comes due while the user is over the daily spend cap waits (rechecked at least hourly) and fires once the cap allows; a repeating one skips that firing.
 
 ## Skills, plugins, commands
 
