@@ -4996,6 +4996,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                         session.reset_continuation("runaway_repetition").await;
                         *session_slot.lock().await = Some(session);
                         interrupted.record(&usage, "RunawayRepetition");
+                        report_interrupted_usage(&internal_tx, request_id, usage).await;
                         telemetry.emit(GenAiSpan {
                             provider_name: Some(provider_id.clone()),
                             request_model: Some(model_name.clone()),
@@ -5298,6 +5299,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                         *session_slot.lock().await = Some(session);
                     }
                     interrupted.record(&usage, "ProviderError");
+                    report_interrupted_usage(&internal_tx, request_id, usage).await;
                     let _ = internal_tx
                         .send(KernelEvent::ModelFailed {
                             request_id,
@@ -5317,6 +5319,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             session.reset_continuation("premature_eof").await;
             *session_slot.lock().await = Some(session);
             interrupted.record(&usage, "PrematureEof");
+            report_interrupted_usage(&internal_tx, request_id, usage).await;
             telemetry.emit(GenAiSpan {
                 provider_name: Some(provider_id.clone()),
                 request_model: Some(model_name.clone()),
@@ -5496,6 +5499,18 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             })
             .await;
     })
+}
+
+async fn report_interrupted_usage(
+    internal_tx: &mpsc::Sender<KernelEvent>,
+    request_id: u64,
+    usage: TokenUsage,
+) {
+    if usage != TokenUsage::default() {
+        let _ = internal_tx
+            .send(KernelEvent::ModelUsageInterrupted { request_id, usage })
+            .await;
+    }
 }
 
 struct InterruptedCallTrace {

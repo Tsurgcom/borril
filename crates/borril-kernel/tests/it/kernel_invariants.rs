@@ -2530,6 +2530,78 @@ fn invariant_15_on_yield_continue_flushes_persists_then_calls_the_model_again() 
 }
 
 #[test]
+fn invariant_15b_an_interrupted_model_call_counts_toward_the_turn_usage_once() {
+    let mut s = new_instance(100, false);
+    let e = step(&mut s, pop(sample_envelope("t1", "ask")));
+    let rid = first_call_model_id(&e);
+    let partial = TokenUsage {
+        input_tokens: 50,
+        output_tokens: 4,
+        ..TokenUsage::default()
+    };
+    let interrupted = |request_id| KernelEvent::ModelUsageInterrupted {
+        request_id,
+        usage: partial,
+    };
+    assert!(step(&mut s, interrupted(rid + 1)).is_empty());
+    assert_eq!(s.active_turn.as_ref().unwrap().usage, TokenUsage::default());
+    assert!(step(&mut s, interrupted(rid)).is_empty());
+    let effects = step(
+        &mut s,
+        KernelEvent::ModelFailed {
+            request_id: rid,
+            error: ModelError::TransientNetwork {
+                detail: "stream closed".into(),
+            },
+            now_ms: 1_000,
+        },
+    );
+    assert!(step(&mut s, interrupted(rid)).is_empty());
+    let generation = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::ScheduleBackoff { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("a network failure schedules a retry");
+    let effects = step(
+        &mut s,
+        KernelEvent::BackoffElapsed {
+            turn_id: "t1".into(),
+            generation,
+        },
+    );
+    let retry = first_call_model_id(&effects);
+    let mut response = text_response("done");
+    response.usage = TokenUsage {
+        input_tokens: 60,
+        output_tokens: 9,
+        ..TokenUsage::default()
+    };
+    let effects = step(
+        &mut s,
+        KernelEvent::ModelCompleted {
+            request_id: retry,
+            response,
+            now_ms: 2_000,
+        },
+    );
+    let usage = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::CommitTurn {
+                outcome: TurnOutcome::Completed { usage, .. },
+                ..
+            } => Some(*usage),
+            _ => None,
+        })
+        .or_else(|| s.active_turn.as_ref().map(|t| t.usage))
+        .expect("turn usage");
+    assert_eq!(usage.input_tokens, 110);
+    assert_eq!(usage.output_tokens, 13);
+}
+
+#[test]
 fn regression_h1_tree_budget_resets_per_root_turn() {
     let mut s = new_instance(4, false);
     for t in 0..8 {

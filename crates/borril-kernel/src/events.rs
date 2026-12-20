@@ -283,6 +283,12 @@ pub enum KernelEvent {
         error: ModelError,
         now_ms: u64,
     },
+    /// The model call `request_id` stopped mid-stream after the provider reported `usage`,
+    /// which counts toward the turn's usage total. Sent before the call's `ModelFailed`.
+    ModelUsageInterrupted {
+        request_id: u64,
+        usage: TokenUsage,
+    },
     /// The model call `request_id` could not be reserved under `spend_limit`, the limit its
     /// `CallModel` effect carried, so it was not sent.
     ModelCallUnaffordable {
