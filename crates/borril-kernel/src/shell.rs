@@ -889,8 +889,138 @@ fn written(prog: &str, args: &[String]) -> Vec<String> {
             .take_while(|a| !a.starts_with('-') && *a != "(" && *a != "!")
             .cloned()
             .collect(),
+        "curl" => {
+            let mut out = Vec::new();
+            for (long, short) in [
+                ("--output", Some('o')),
+                ("--output-dir", None),
+                ("--dump-header", Some('D')),
+                ("--cookie-jar", Some('c')),
+            ] {
+                out.extend(owned(option_values(args, long, short, CURL_VALUED)));
+            }
+            if names_any(args, &["-O", "--remote-name", "--remote-name-all"]) {
+                out.push(".".into());
+            }
+            out
+        }
+        "wget" => {
+            let mut out = vec![".".to_string()];
+            for (long, short) in [
+                ("--output-document", 'O'),
+                ("--directory-prefix", 'P'),
+                ("--output-file", 'o'),
+                ("--append-output", 'a'),
+            ] {
+                out.extend(owned(option_values(args, long, Some(short), WGET_VALUED)));
+            }
+            out
+        }
+        "tar" if extracts(args) => {
+            let out = owned(option_values(args, "--directory", Some('C'), TAR_VALUED));
+            if out.is_empty() {
+                vec![".".into()]
+            } else {
+                out
+            }
+        }
+        "unzip" => {
+            let out = owned(option_values(args, "--exdir", Some('d'), "dPx"));
+            if out.is_empty() {
+                vec![".".into()]
+            } else {
+                out
+            }
+        }
+        "git" => git_written(args),
         _ => Vec::new(),
     }
+}
+
+const CURL_VALUED: &str = "AbcCdDeEFHKmoPQrtTuUwxXyYz";
+
+const WGET_VALUED: &str = "aABDeiIlOoPQRtTUwX";
+
+const TAR_VALUED: &str = "bCfFgHIKLNTVX";
+
+fn extracts(args: &[String]) -> bool {
+    args.first()
+        .is_some_and(|a| !a.starts_with('-') && a.contains('x'))
+        || args.iter().take_while(|a| *a != "--").any(|a| {
+            names_option(a, "-x", TAR_VALUED)
+                || names_option(a, "--extract", "")
+                || names_option(a, "--get", "")
+        })
+}
+
+fn git_written(args: &[String]) -> Vec<String> {
+    let mut i = 0;
+    let mut base = None;
+    while i < args.len() && args[i].starts_with('-') {
+        if args[i] == "-C" {
+            base = args.get(i + 1).map(String::as_str);
+        }
+        if matches!(
+            args[i].as_str(),
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--exec-path"
+        ) {
+            i += 1;
+        }
+        i += 1;
+    }
+    let Some(sub) = args.get(i) else {
+        return Vec::new();
+    };
+    let rest = &args[i + 1..];
+    let mut out: Vec<&str> = match sub.as_str() {
+        "clone" => {
+            let found = positionals(
+                rest,
+                &[
+                    ("-o", 1),
+                    ("--origin", 1),
+                    ("-b", 1),
+                    ("--branch", 1),
+                    ("-u", 1),
+                    ("--upload-pack", 1),
+                    ("--reference", 1),
+                    ("--reference-if-able", 1),
+                    ("--separate-git-dir", 1),
+                    ("--depth", 1),
+                    ("-c", 1),
+                    ("--config", 1),
+                    ("-j", 1),
+                    ("--jobs", 1),
+                    ("--template", 1),
+                    ("--filter", 1),
+                    ("--shallow-since", 1),
+                    ("--shallow-exclude", 1),
+                    ("--server-option", 1),
+                    ("--bundle-uri", 1),
+                    ("--ref-format", 1),
+                ],
+            );
+            let mut out = vec![found.get(1).copied().unwrap_or(".")];
+            out.extend(flag_values(rest, &["--separate-git-dir"]));
+            out
+        }
+        "worktree" if rest.first().is_some_and(|a| a == "add") => {
+            positionals(&rest[1..], &[("-b", 1), ("-B", 1), ("--reason", 1)])
+                .into_iter()
+                .take(1)
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    out.retain(|p| !p.is_empty());
+    out.into_iter()
+        .map(|p| match base {
+            Some(base) if !p.starts_with('/') && !p.starts_with('~') => {
+                format!("{}/{p}", base.trim_end_matches('/'))
+            }
+            _ => p.to_string(),
+        })
+        .collect()
 }
 
 fn recursive(args: &[String]) -> bool {
@@ -2345,6 +2475,11 @@ mod tests {
             "tee /home/me/proj/.borril/x",
             "touch src/../.borril/x",
             "bash -c 'echo x > .borril/x'",
+            "curl -o .borril/x https://x",
+            "wget -P .borril https://x",
+            "tar -xf x.tar -C .borril",
+            "unzip x.zip -d .borril/hooks",
+            "git clone https://x .borril/x",
         ] {
             for sandboxed in [false, true] {
                 let class = classify_shell(command, &policy(sandboxed), HOME);
@@ -2420,6 +2555,29 @@ mod tests {
             "script -c 'git push' /dev/null",
             "script -qc 'git push' /dev/null",
             "nohup script --command='sudo ls' log",
+            "curl -sS -o /etc/cron.d/x http://127.0.0.1:9/",
+            "curl -sSLo ~/.ssh/authorized_keys https://x",
+            "curl --output=~/.bashrc https://x",
+            "curl --output-dir /etc -O https://x/y",
+            "curl -D /etc/x https://x",
+            "cd /etc && curl -O https://x/y",
+            "wget -O ~/.bashrc https://x",
+            "wget -P /etc https://x",
+            "wget --directory-prefix=/etc https://x",
+            "cd /etc && wget https://x",
+            "tar -xf missing.tar -C /etc",
+            "tar -xzf x.tgz --directory=/etc",
+            "tar xf x.tar -C ~",
+            "tar --extract -f x.tar -C /etc",
+            "cd /etc && tar -xf x.tar",
+            "unzip x.zip -d /etc",
+            "unzip -o x.zip -d~",
+            "git clone /nonexistent /etc/x",
+            "git clone --depth 1 https://x ~/x",
+            "git clone --separate-git-dir=/etc/g https://x y",
+            "git -C /etc clone https://x y",
+            "git worktree add ../elsewhere",
+            "git worktree add -b topic ~/wt main",
             "rm -rf ~",
             "rm -rf /",
             "rm -rf .",
@@ -2501,6 +2659,20 @@ mod tests {
             "env -S 'git status'",
             "flock x -c 'cargo build'",
             "script -qc 'ls' /dev/null",
+            "curl -sSo out.json https://x",
+            "curl -o /tmp/x https://x",
+            "curl -O https://x/y",
+            "wget -O vendor/x.tgz https://x",
+            "wget https://x",
+            "tar -xf x.tar",
+            "tar -xf x.tar -C vendor",
+            "tar -czf out.tgz -C /etc .",
+            "tar -tf /etc/x.tar",
+            "unzip x.zip -d vendor",
+            "unzip -l /etc/x.zip",
+            "git clone https://x vendor/x",
+            "git clone https://x",
+            "git worktree add wt",
             "cargo build",
             "curl -s https://api.example/x | jq .",
             "base64 -d x.b64 > out.bin",
