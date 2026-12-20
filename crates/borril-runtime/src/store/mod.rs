@@ -833,17 +833,9 @@ pub struct InstanceListQuery {
     /// Only the instance with this exact key, under any template the other filters allow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// Only instances whose key the scope admits.
+    /// Only instances whose session key the scope admits: a subagent's is its root's key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<KeyScope>,
-}
-
-impl InstanceListQuery {
-    /// Returns whether the `key` and `scope` filters admit an instance with this key.
-    pub fn admits_key(&self, key: &str) -> bool {
-        self.key.as_deref().is_none_or(|k| k == key)
-            && self.scope.as_ref().is_none_or(|scope| scope.admits(key))
-    }
 }
 
 /// The keys a scoped connection may reach.

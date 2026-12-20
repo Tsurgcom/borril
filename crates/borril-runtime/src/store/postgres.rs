@@ -2362,6 +2362,10 @@ impl BorrilStore for PostgresStore {
         } else {
             query.limit.min(500)
         } as i64;
+        const SCOPE_KEY: &str = "COALESCE(
+            (SELECT substr(s.root_id, strpos(s.root_id, ':') + 1) FROM subagents s
+             WHERE s.instance_id = instances.instance_id),
+            substr(instances.instance_id, length(instances.template_id) + 2))";
         let client = self.pool.get().await?;
         let rows = client
             .query(
@@ -2371,10 +2375,8 @@ impl BorrilStore for PostgresStore {
                        AND ($2::text IS NULL OR lifecycle = $2::text)
                        AND ($5::text IS NULL
                             OR substr(instance_id, length(template_id) + 2) = $5::text)
-                       AND ($6::text[] IS NULL
-                            OR substr(instance_id, length(template_id) + 2) = ANY($6::text[]))
-                       AND ($7::text IS NULL
-                            OR starts_with(substr(instance_id, length(template_id) + 2), $7::text))
+                       AND ($6::text[] IS NULL OR {SCOPE_KEY} = ANY($6::text[]))
+                       AND ($7::text IS NULL OR starts_with({SCOPE_KEY}, $7::text))
                      ORDER BY last_active_at_ms DESC LIMIT $3 OFFSET $4"
                 ),
                 &[

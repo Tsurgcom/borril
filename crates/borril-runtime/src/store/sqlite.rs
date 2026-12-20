@@ -3366,6 +3366,10 @@ impl BorrilStore for SqliteStore {
                 sql.push_str(&format!(" AND lifecycle = ?{}", vals.len()));
             }
             const KEY: &str = "substr(instance_id, length(template_id) + 2)";
+            const SCOPE_KEY: &str = "COALESCE(
+                (SELECT substr(s.root_id, instr(s.root_id, ':') + 1) FROM subagents s
+                 WHERE s.instance_id = instances.instance_id),
+                substr(instances.instance_id, length(instances.template_id) + 2))";
             if let Some(ref key) = q.key {
                 vals.push(SqlVal::Text(key.clone()));
                 sql.push_str(&format!(" AND {KEY} = ?{}", vals.len()));
@@ -3380,13 +3384,13 @@ impl BorrilStore for SqliteStore {
                     if marks.is_empty() {
                         sql.push_str(" AND 0");
                     } else {
-                        sql.push_str(&format!(" AND {KEY} IN ({})", marks.join(", ")));
+                        sql.push_str(&format!(" AND {SCOPE_KEY} IN ({})", marks.join(", ")));
                     }
                 }
                 Some(KeyScope::KeyPrefix(ref prefix)) => {
                     vals.push(SqlVal::Text(prefix.clone()));
                     let n = vals.len();
-                    sql.push_str(&format!(" AND substr({KEY}, 1, length(?{n})) = ?{n}"));
+                    sql.push_str(&format!(" AND substr({SCOPE_KEY}, 1, length(?{n})) = ?{n}"));
                 }
                 None => {}
             }

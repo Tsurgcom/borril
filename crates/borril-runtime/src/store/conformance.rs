@@ -1079,6 +1079,37 @@ async fn instances_are_listed_per_template_with_subagents_of_other_templates<
             .unwrap()
             .is_empty()
     );
+    for (scope, expected) in [
+        (
+            KeyScope::KeyPrefix("ad".into()),
+            vec![
+                "assistant:ada",
+                "assistant:sub_self",
+                "assistant_x:ada",
+                "helper:sub_helper",
+            ],
+        ),
+        (KeyScope::KeyPrefix("sub".into()), vec![]),
+        (
+            KeyScope::Keys(vec!["bob:work".into()]),
+            vec!["assistant:bob:work"],
+        ),
+        (KeyScope::Keys(vec!["sub_helper".into()]), vec![]),
+    ] {
+        let listed: BTreeSet<String> = store
+            .list_instances(&InstanceListQuery {
+                limit: 10,
+                scope: Some(scope.clone()),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.instance_id)
+            .collect();
+        let expected: BTreeSet<String> = expected.into_iter().map(String::from).collect();
+        assert_eq!(listed, expected, "{scope:?}");
+    }
 
     let store: std::sync::Arc<dyn BorrilStore> = std::sync::Arc::new(store);
     let rt = crate::BorrilRuntime::builder()

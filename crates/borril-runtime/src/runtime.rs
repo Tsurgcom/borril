@@ -4217,7 +4217,7 @@ impl BorrilRuntime {
                             .template_id
                             .as_ref()
                             .is_some_and(|filter| filter != tpl)
-                            || !query.admits_key(key)
+                            || query.key.as_deref().is_some_and(|k| k != key)
                         {
                             return None;
                         }
@@ -4232,6 +4232,11 @@ impl BorrilRuntime {
             };
             let mut rows = Vec::with_capacity(resident_entries.len());
             for (id, live_turn) in resident_entries {
+                if let Some(scope) = &query.scope
+                    && !scope.admits(&self.session_key(&id).await?)
+                {
+                    continue;
+                }
                 if let Some(mut info) = self.inner.store.inspect_instance(&id).await? {
                     if query
                         .lifecycle
