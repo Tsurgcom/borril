@@ -953,6 +953,50 @@ async fn schedules_rearm_and_count_uses_per_period<B: ConformanceBackend>(
             .unwrap()
     );
 
+    store
+        .create_schedule(
+            &schedule(&id, "capped", ScheduleKind::Once, 100),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let held = store.take_due_schedules(100, 10).await.unwrap();
+    assert_eq!(held[0].dispatch_id, "sched:sch_capped:1");
+    assert!(
+        !store
+            .defer_schedule_firing("sch_capped", "sched:sch_capped:2", 300)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .defer_schedule_firing("sch_capped", "sched:sch_capped:1", 300)
+            .await
+            .unwrap()
+    );
+    let deferred = store.get_schedule("sch_capped").await.unwrap().unwrap();
+    assert_eq!(
+        (deferred.next_fire_at_ms, deferred.fire_count),
+        (Some(300), 0),
+        "a deferred firing is put back uncounted"
+    );
+    assert!(store.take_due_schedules(299, 10).await.unwrap().is_empty());
+    let again = store.take_due_schedules(300, 10).await.unwrap();
+    assert_eq!(again[0].dispatch_id, "sched:sch_capped:1");
+    dispatch(&store, &again[0]).await;
+    assert!(
+        !store
+            .defer_schedule_firing("sch_capped", "sched:sch_capped:1", 400)
+            .await
+            .unwrap(),
+        "a firing already in the mailbox is not deferred"
+    );
+    store
+        .ack_schedule_dispatch("sch_capped", "sched:sch_capped:1")
+        .await
+        .unwrap();
+
     let mut armed = schedule(&id, "proactive", ScheduleKind::Every, 500);
     armed.message = json!({});
     store.arm_schedule(&armed).await.unwrap();
@@ -984,6 +1028,31 @@ async fn schedules_rearm_and_count_uses_per_period<B: ConformanceBackend>(
             .unwrap()
             .next_fire_at_ms,
         Some(700)
+    );
+    assert!(
+        !store
+            .bring_schedule_forward("sch_proactive", 800)
+            .await
+            .unwrap()
+    );
+    assert!(
+        store
+            .bring_schedule_forward("sch_proactive", 650)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .get_schedule("sch_proactive")
+            .await
+            .unwrap()
+            .unwrap()
+            .next_fire_at_ms,
+        Some(650)
+    );
+    assert!(
+        !store.bring_schedule_forward("sch_retry", 10).await.unwrap(),
+        "a schedule that will not fire again is not brought forward"
     );
     assert!(store.get_schedule("sch_missing").await.unwrap().is_none());
     assert!(

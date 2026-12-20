@@ -3569,7 +3569,10 @@ impl BorrilStore for PostgresStore {
                  SET next_fire_at_ms = $3, fire_count = fire_count - 1, dispatch_pending = 0
                  WHERE schedule_id = $1 AND last_dispatch_id = $2 AND kind = 'once'
                    AND cancelled_at_ms IS NULL AND next_fire_at_ms IS NULL
-                   AND dispatch_pending = 1 AND fire_count > 0",
+                   AND dispatch_pending = 1 AND fire_count > 0
+                   AND NOT EXISTS (SELECT 1 FROM mailbox
+                                   WHERE mailbox.instance_id = schedules.instance_id
+                                     AND mailbox.idempotency_key = $2)",
                 &[&schedule_id, &dispatch_id, &next],
             )
             .await
