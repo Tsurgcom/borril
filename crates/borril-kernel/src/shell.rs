@@ -1037,7 +1037,20 @@ const PRINTERS: &[&str] = &[
     "od", "hexdump", "xxd", "base64", "sort", "uniq", "cut", "jq", "column", "comm", "less",
     "more", "bat", "batcat", "sed", "awk", "gawk", "mawk", "nawk", "cp", "source", ".", "view",
     "vim", "vi", "nano", "paste", "fold", "fmt", "pr", "rev", "iconv", "zcat", "gzip", "gunzip",
-    "bzcat", "xzcat", "tr", "openssl", "gpg", "scp", "rsync", "curl", "wget",
+    "bzcat", "xzcat", "tr", "openssl", "gpg", "scp", "rsync", "curl", "wget", "install", "mv",
+    "ln",
+];
+
+const DIGESTERS: &[&str] = &[
+    "sha1sum",
+    "sha224sum",
+    "sha256sum",
+    "sha384sum",
+    "sha512sum",
+    "md5sum",
+    "b2sum",
+    "cksum",
+    "sum",
 ];
 
 fn valued_flags(prog: &str) -> &'static [(&'static str, usize)] {
@@ -1138,7 +1151,9 @@ fn valued_flags(prog: &str) -> &'static [(&'static str, usize)] {
             ("-x", 1),
             ("-X", 1),
         ],
-        "cp" | "scp" | "rsync" => &[("-t", 1), ("-S", 1), ("-e", 1)],
+        "cp" | "scp" | "rsync" | "mv" | "ln" => &[("-t", 1), ("-S", 1), ("-e", 1)],
+        "install" => &[("-t", 1), ("-S", 1), ("-m", 1), ("-o", 1), ("-g", 1)],
+        "b2sum" | "cksum" => &[("-l", 1), ("--length", 1), ("-a", 1), ("--algorithm", 1)],
         "curl" => &[
             ("-o", 1),
             ("-H", 1),
@@ -1190,7 +1205,7 @@ fn file_operands(prog: &str, args: &[String]) -> Vec<String> {
                 all.into_iter().skip(1).collect()
             }
         }
-        "cp" | "scp" | "rsync" => {
+        "cp" | "scp" | "rsync" | "install" | "mv" | "ln" => {
             if has_flag(args, &["-t", "--target-directory"]) {
                 all
             } else {
@@ -1243,6 +1258,30 @@ fn file_operands(prog: &str, args: &[String]) -> Vec<String> {
     out.into_iter().map(str::to_string).collect()
 }
 
+fn option_reads<'a>(prog: &str, args: &'a [String]) -> Vec<&'a str> {
+    match prog {
+        "date" => option_values(args, "--file", Some('f'), "dfIr"),
+        "du" | "wc" => option_values(args, "--files0-from", None, ""),
+        "sort" => option_values(args, "--files0-from", None, "kStTo"),
+        "find" => flag_values(args, &["-files0-from"]),
+        "file" => option_values(args, "--files-from", Some('f'), "efFmP"),
+        "tree" if args.iter().any(|a| names_option(a, "--fromfile", "")) => positionals(args, &[]),
+        "diff" => {
+            let mut out = option_values(args, "--from-file", None, DIFF_VALUED);
+            out.extend(option_values(args, "--to-file", None, DIFF_VALUED));
+            out
+        }
+        "jq" => args
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| matches!(a.as_str(), "--rawfile" | "--slurpfile"))
+            .filter_map(|(i, _)| args.get(i + 2).map(String::as_str))
+            .collect(),
+        "dd" => args.iter().filter_map(|a| a.strip_prefix("if=")).collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn reads_of(
     cx: &Cx<'_>,
     words: &[String],
@@ -1263,11 +1302,16 @@ fn reads_of(
     };
     let prog = program(first);
     let args = &words[1..];
-    if PRINTERS.contains(&prog) {
+    if PRINTERS.contains(&prog) || DIGESTERS.contains(&prog) {
         for raw in file_operands(prog, args) {
             if let Some(path) = cx.resolve(&raw, cwd) {
                 out.push(path);
             }
+        }
+    }
+    for raw in option_reads(prog, args) {
+        if let Some(path) = cx.resolve(raw, cwd) {
+            out.push(path);
         }
     }
     if prog == "git" {
@@ -1275,6 +1319,13 @@ fn reads_of(
             .iter()
             .position(|a| !a.starts_with('-'))
             .unwrap_or(args.len());
+        if args.get(at).is_some_and(|sub| sub == "blame") {
+            for raw in option_values(&args[at + 1..], "--contents", None, "") {
+                if let Some(path) = cx.resolve(raw, cwd) {
+                    out.push(path);
+                }
+            }
+        }
         if matches!(args.get(at).map(String::as_str), Some("show" | "cat-file")) {
             for spec in &args[at + 1..] {
                 if let Some((_, path)) = spec.split_once(':')
@@ -1490,7 +1541,10 @@ fn read_only_ok(prog: &str, args: &[String], sandboxed: bool) -> bool {
         "printf" => reject(&["-v"], ""),
         "date" => reject(&["-s", "--set"], "dfIr"),
         "tree" => rejects(args, &["-o", "-R"], ""),
-        "sort" => reject(&["-o", "--output", "--compress-program"], "kStT"),
+        "sort" => reject(
+            &["-o", "--output", "--compress-program", "--files0-from"],
+            "kStT",
+        ),
         "uniq" => positionals(args, valued_flags(prog)).len() <= 1,
         "base64" | "xxd" => positionals(args, valued_flags(prog)).len() <= 1,
         "find" => rejects(
@@ -1507,6 +1561,9 @@ fn read_only_ok(prog: &str, args: &[String], sandboxed: bool) -> bool {
                 && !args
                     .iter()
                     .any(|a| a.starts_with("--pre") || a == "--search-zip" || a == "-z")
+        }
+        _ if DIGESTERS.contains(&prog) => {
+            NAME_LISTERS.contains(&prog) && reject(&["-c", "--check"], "al")
         }
         _ => printer || NAME_LISTERS.contains(&prog),
     }
@@ -2374,5 +2431,58 @@ mod tests {
                 .all(|r| !r.ends_with(".env"))
         );
         assert!(reads("rm .env").is_empty());
+    }
+
+    #[test]
+    fn options_that_read_a_named_file_name_it() {
+        let secret = "/home/me/proj/secrets/prod.conf";
+        for command in [
+            "date -f secrets/prod.conf",
+            "date --file=secrets/prod.conf",
+            "date -uf secrets/prod.conf",
+            "du --files0-from=secrets/prod.conf",
+            "wc --files0-from secrets/prod.conf",
+            "wc --files0=secrets/prod.conf",
+            "sort --files0-from=secrets/prod.conf",
+            "find -files0-from secrets/prod.conf",
+            "tree --fromfile secrets/prod.conf",
+            "git blame --contents secrets/prod.conf README",
+            "git blame --contents=secrets/prod.conf README",
+            "diff --from-file=secrets/prod.conf README",
+            "diff --to-file secrets/prod.conf README",
+            "jq -Rn --rawfile a secrets/prod.conf '$a'",
+            "jq -n --slurpfile a secrets/prod.conf '$a'",
+            "file -f secrets/prod.conf",
+            "file --files-from=secrets/prod.conf",
+            "dd if=secrets/prod.conf status=none",
+            "install -m 644 secrets/prod.conf out.txt",
+            "mv secrets/prod.conf out.txt",
+            "sha256sum secrets/prod.conf",
+            "sha1sum secrets/prod.conf",
+            "sha512sum secrets/prod.conf",
+            "md5sum secrets/prod.conf",
+            "b2sum -l 256 secrets/prod.conf",
+            "cksum secrets/prod.conf",
+            "sum secrets/prod.conf",
+        ] {
+            let found = class(command, false);
+            assert!(
+                found.reads.iter().any(|r| r == secret),
+                "{command}: {found:?}"
+            );
+        }
+        for command in [
+            "sort --files0-from=list",
+            "sort --files0=list",
+            "sha256sum -c sums.txt",
+            "sha256sum --check sums.txt",
+            "md5sum -bc sums.txt",
+            "b2sum -l 256 -c sums.txt",
+        ] {
+            assert!(!class(command, true).safe, "{command}");
+        }
+        for command in ["sha256sum README", "b2sum -l 256 README", "cksum README"] {
+            assert!(class(command, false).safe, "{command}");
+        }
     }
 }

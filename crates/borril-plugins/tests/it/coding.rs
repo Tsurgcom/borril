@@ -540,6 +540,46 @@ async fn bash_refuses_a_symlink_to_a_secret_outside_the_project() {
 }
 
 #[tokio::test]
+async fn bash_refuses_to_hash_or_feed_a_secret_file_to_an_option() {
+    let dir = TempDir::new();
+    dir.put("secrets/prod.conf", "correct-horse-battery-4242\n");
+    dir.put("README", "hi\n");
+    let commands = [
+        "sha256sum secrets/prod.conf",
+        "cksum secrets/prod.conf",
+        "date -f secrets/prod.conf",
+        "du --files0-from=secrets/prod.conf",
+        "tree --fromfile secrets/prod.conf",
+        "diff --from-file=secrets/prod.conf README",
+        "dd if=secrets/prod.conf status=none",
+    ];
+    let run = run(
+        CodingPlugin::new(dir.proj()).secret_path("secrets/**"),
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            commands
+                .iter()
+                .enumerate()
+                .map(|(i, command)| {
+                    (
+                        ["c0", "c1", "c2", "c3", "c4", "c5", "c6"][i],
+                        "bash",
+                        json!({ "command": command }),
+                    )
+                })
+                .collect(),
+        ],
+    )
+    .await;
+    for id in ["c0", "c1", "c2", "c3", "c4", "c5", "c6"] {
+        let refused = err(&run.requests, id);
+        assert!(refused.contains("holds secrets"), "{id}: {refused}");
+        assert!(!refused.contains("correct-horse"), "{id}: {refused}");
+    }
+}
+
+#[tokio::test]
 async fn an_approved_bash_read_through_a_symlink_records_the_secret() {
     const KEY: &str = "sk-test/0123456789+abcdef";
     let dir = TempDir::new();
