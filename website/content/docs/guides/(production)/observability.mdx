@@ -53,9 +53,9 @@ Each span carries the attributes that apply to it:
 | `gen_ai.conversation.id` | the session |
 | `borril.turn_id` | the turn |
 | `borril.cost_usd` | cost of the call, in dollars |
-| `error.type` | the error, on failed spans |
+| `error.type` | the error, on failed spans: for a model call its class, such as `rate_limit`, `invalid_request`, `auth` or `context_overflow` |
 
-The service name is `borril`; set `OTEL_SERVICE_NAME` to change it. Spans don't contain message text or tool arguments.
+The service name is `borril`; set `OTEL_SERVICE_NAME` to change it. Spans don't contain message text or tool arguments. A failed span's status message carries the error text, with recognised credentials masked as in stored messages.
 
 To send spans straight to a collector instead, set `OTEL_EXPORTER_OTLP_ENDPOINT` in the daemon's environment. `borrild` posts each batch as OTLP JSON over HTTP and appends `/v1/traces` when the URL lacks it. If your collector needs headers, set `OTEL_EXPORTER_OTLP_HEADERS` as `key=value,key=value`. With both the endpoint and a file set, every batch goes to both.
 

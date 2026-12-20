@@ -596,3 +596,50 @@ async fn a_spilled_artifact_keeps_its_sources_trust_when_read_back() {
     );
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_provider_error_body_is_masked_in_spans_the_store_and_the_client_error() {
+    const TOKEN: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+    let otel = std::env::temp_dir().join(format!(
+        "borril-provider-error-{}.jsonl",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let telemetry = borril_runtime::TelemetryExporter::new(borril_runtime::TelemetryConfig {
+        otlp_endpoint: None,
+        otlp_headers: Vec::new(),
+        jsonl_path: Some(otel.clone()),
+        service_name: "borril-provider-error".into(),
+    });
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![vec![ProviderEvent::Error(
+            borril_providers::ProviderError::InvalidRequest {
+                detail: format!("HTTP 400: the gateway echoed key {TOKEN}"),
+            },
+        )]],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider)
+        .telemetry(telemetry)
+        .agent(AgentDef::new("reader").model("mock/m1"))
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("reader", "alice");
+    let failed = session.run("hello").await;
+    let client_text = format!("{failed:?}");
+    assert!(failed.is_err(), "{client_text}");
+    assert!(!client_text.contains(TOKEN), "{client_text}");
+    assert!(client_text.contains("***"), "{client_text}");
+    let export = serde_json::to_string(&session.export().await.unwrap()).unwrap();
+    assert!(!export.contains(TOKEN), "{export}");
+    rt.shutdown().await;
+
+    let spans = std::fs::read_to_string(&otel).unwrap();
+    let _ = std::fs::remove_file(&otel);
+    assert!(!spans.contains(TOKEN), "{spans}");
+    assert!(
+        spans.contains(r#""stringValue":"invalid_request""#),
+        "error.type is the error class: {spans}"
+    );
+}

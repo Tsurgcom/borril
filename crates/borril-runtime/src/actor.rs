@@ -4792,12 +4792,13 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     if cancel.is_cancelled() {
                         return;
                     }
-                    let err_msg = e.to_string();
+                    let e = masked_provider_error(&hygiene, max_error_bytes, e);
                     telemetry.emit(GenAiSpan {
                         provider_name: Some(provider_id.clone()),
                         request_model: Some(model_name.clone()),
                         is_error: true,
-                        error_message: Some(err_msg),
+                        error_type: Some(provider_error_type(&e).into()),
+                        error_message: Some(e.to_string()),
                         ..GenAiSpan::for_turn(
                             &root_turn_id,
                             format!("chat {model_name}"),
@@ -4893,12 +4894,13 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     *session_slot.lock().await = Some(session);
                     return;
                 }
-                let err_msg = e.to_string();
+                let e = masked_provider_error(&hygiene, max_error_bytes, e);
                 telemetry.emit(GenAiSpan {
                     provider_name: Some(provider_id.clone()),
                     request_model: Some(model_name.clone()),
                     is_error: true,
-                    error_message: Some(err_msg),
+                    error_type: Some(provider_error_type(&e).into()),
+                    error_message: Some(e.to_string()),
                     ..GenAiSpan::for_turn(
                         &root_turn_id,
                         format!("chat {model_name}"),
@@ -5251,12 +5253,13 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                 }
                 ProviderEvent::Error(err) => {
                     drop(stream);
-                    let err_msg = err.to_string();
+                    let err = masked_provider_error(&hygiene, max_error_bytes, err);
                     telemetry.emit(GenAiSpan {
                         provider_name: Some(provider_id.clone()),
                         request_model: Some(model_name.clone()),
                         is_error: true,
-                        error_message: Some(err_msg),
+                        error_type: Some(provider_error_type(&err).into()),
+                        error_message: Some(err.to_string()),
                         ..GenAiSpan::for_turn(
                             &root_turn_id,
                             format!("chat {model_name}"),
@@ -6136,6 +6139,50 @@ fn stop_reason_label(sr: StopReason) -> String {
 fn signal_prefix_leader(gate: &mut Option<PrefixGateRole>) {
     if let Some(PrefixGateRole::Leader(leader)) = gate.as_mut() {
         leader.signal_warmed();
+    }
+}
+
+fn masked_provider_error(
+    hygiene: &OutputHygiene,
+    max_bytes: usize,
+    err: ProviderError,
+) -> ProviderError {
+    let mask = |detail: String| hygiene.sanitize_error(&detail, max_bytes);
+    match err {
+        ProviderError::TransientRateLimit { retry_after_ms } => {
+            ProviderError::TransientRateLimit { retry_after_ms }
+        }
+        ProviderError::TransientNetwork { detail } => ProviderError::TransientNetwork {
+            detail: mask(detail),
+        },
+        ProviderError::ContextOverflow {
+            limit_tokens,
+            detail,
+        } => ProviderError::ContextOverflow {
+            limit_tokens,
+            detail: mask(detail),
+        },
+        ProviderError::ContentFiltered { detail } => ProviderError::ContentFiltered {
+            detail: mask(detail),
+        },
+        ProviderError::InvalidRequest { detail } => ProviderError::InvalidRequest {
+            detail: mask(detail),
+        },
+        ProviderError::AuthFatal { detail } => ProviderError::AuthFatal {
+            detail: mask(detail),
+        },
+    }
+}
+
+fn provider_error_type(err: &ProviderError) -> &'static str {
+    match err {
+        ProviderError::TransientRateLimit { .. } => "rate_limit",
+        ProviderError::TransientNetwork { .. } if err.is_overloaded() => "overloaded",
+        ProviderError::TransientNetwork { .. } => "transient_network",
+        ProviderError::ContextOverflow { .. } => "context_overflow",
+        ProviderError::ContentFiltered { .. } => "content_filtered",
+        ProviderError::InvalidRequest { .. } => "invalid_request",
+        ProviderError::AuthFatal { .. } => "auth",
     }
 }
 
