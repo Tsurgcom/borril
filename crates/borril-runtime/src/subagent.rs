@@ -1641,7 +1641,26 @@ impl ChildLoop {
         let zone = stored_zone
             .or(root_template_zone)
             .or_else(|| self.template.time.timezone.clone());
-        crate::prompts::epoch_facts(&self.session_context, zone.as_deref(), now_ms).await
+        let mut facts =
+            crate::prompts::epoch_facts(&self.session_context, zone.as_deref(), now_ms).await;
+        let notebook_cfg = self
+            .rt
+            .templates
+            .read()
+            .await
+            .get(&self.template.id)
+            .and_then(|entry| entry.notebook.clone());
+        if let Some(cfg) = notebook_cfg
+            && let Ok(pinned) = self.rt.store.notebook_pinned(&self.instance_id).await
+        {
+            facts
+                .environment
+                .extend(crate::notebook::render_pinned_epoch_lines(
+                    &pinned,
+                    cfg.max_pinned_bytes,
+                ));
+        }
+        facts
     }
 
     fn new(rt: Arc<RuntimeInner>, run: ChildRun, progress: Progress) -> Self {

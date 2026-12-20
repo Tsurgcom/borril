@@ -4,9 +4,10 @@ use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
     InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, MetricsQuery, MetricsSummary,
-    ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule, SpendBucket, SqliteOptions,
-    SqliteSynchronous, StoreError, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery,
-    TraceRecord, UpgradePolicy, VaultEntry,
+    NotebookDoc, NotebookEntry, NotebookUsage, ProactiveEventRecord, QueuedMailboxItem,
+    RetentionPolicy, Schedule, SpendBucket, SqliteOptions, SqliteSynchronous, StoreError,
+    SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, UpgradePolicy,
+    VaultEntry,
 };
 use async_trait::async_trait;
 use borril_kernel::{
@@ -26,10 +27,11 @@ use std::sync::{Arc, Mutex};
 use super::shared::TRACE_MODEL_CALL;
 use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
-    INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS,
-    SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_COLUMNS, artifact_from_row,
-    artifact_summary_from_row, cap_from_sql, cap_to_sql, event_turn_id, frame_from_row,
-    interrupted_tool_outcome, model_override_text, next_interval_fire, parse_model_override,
+    INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS,
+    NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow,
+    TRACE_COLUMNS, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql,
+    event_turn_id, frame_from_row, interrupted_tool_outcome, model_override_text,
+    next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_model_override,
     parse_permission_mode, permission_mode_text, resolve_mailbox_turn_id, schedule_from_row,
     split_canonical, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
 };
@@ -938,6 +940,26 @@ fn migrate(conn: &mut Connection, injected_step: Option<&str>) -> Result<(), Sto
              GROUP BY 1, 2
              ON CONFLICT (key, at_ms) DO NOTHING",
             params![since as i64],
+        )
+        .map_err(map_sql_err)?;
+    }
+
+    if current_version < 22 {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS notebook_files (
+                 instance_id   TEXT NOT NULL,
+                 path          TEXT NOT NULL,
+                 content       TEXT NOT NULL,
+                 byte_len      INTEGER NOT NULL,
+                 rev           TEXT NOT NULL,
+                 pinned        INTEGER NOT NULL DEFAULT 0,
+                 last_writer   TEXT NOT NULL DEFAULT 'model',
+                 created_at_ms INTEGER NOT NULL,
+                 updated_at_ms INTEGER NOT NULL,
+                 PRIMARY KEY (instance_id, path)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS idx_notebook_pinned
+                 ON notebook_files (instance_id) WHERE pinned = 1;",
         )
         .map_err(map_sql_err)?;
     }
@@ -4991,6 +5013,160 @@ impl BorrilStore for SqliteStore {
 
             tx.commit().map_err(map_sql_err)?;
             Ok(stats)
+        })
+        .await
+    }
+
+    async fn notebook_get(
+        &self,
+        instance_id: &InstanceId,
+        path: &str,
+    ) -> Result<Option<NotebookDoc>, StoreError> {
+        let id_str = instance_id.canonical();
+        let path = path.to_string();
+        self.run_blocking(move |conn| {
+            conn.query_row(
+                &format!(
+                    "SELECT {NOTEBOOK_DOC_COLUMNS} FROM notebook_files
+                     WHERE instance_id = ?1 AND path = ?2"
+                ),
+                params![id_str, path],
+                |r| Ok(notebook_doc_from_row(r)),
+            )
+            .optional()
+            .map_err(map_sql_err)?
+            .transpose()
+        })
+        .await
+    }
+
+    async fn notebook_put(&self, doc: &NotebookDoc) -> Result<(), StoreError> {
+        let doc = doc.clone();
+        self.run_blocking(move |conn| {
+            conn.execute(
+                "INSERT INTO notebook_files
+                 (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT (instance_id, path) DO UPDATE SET
+                     content       = excluded.content,
+                     byte_len      = excluded.byte_len,
+                     rev           = excluded.rev,
+                     pinned        = excluded.pinned,
+                     last_writer   = excluded.last_writer,
+                     updated_at_ms = excluded.updated_at_ms",
+                params![
+                    doc.instance_id,
+                    doc.path,
+                    doc.content,
+                    doc.byte_len as i64,
+                    doc.rev,
+                    i64::from(doc.pinned),
+                    doc.last_writer.as_str(),
+                    doc.created_at_ms as i64,
+                    doc.updated_at_ms as i64,
+                ],
+            )
+            .map_err(map_sql_err)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn notebook_delete(
+        &self,
+        instance_id: &InstanceId,
+        path: &str,
+    ) -> Result<bool, StoreError> {
+        let id_str = instance_id.canonical();
+        let path = path.to_string();
+        self.run_blocking(move |conn| {
+            let removed = conn
+                .execute(
+                    "DELETE FROM notebook_files WHERE instance_id = ?1 AND path = ?2",
+                    params![id_str, path],
+                )
+                .map_err(map_sql_err)?;
+            Ok(removed > 0)
+        })
+        .await
+    }
+
+    async fn notebook_list(
+        &self,
+        instance_id: &InstanceId,
+        prefix: Option<&str>,
+    ) -> Result<Vec<NotebookEntry>, StoreError> {
+        let id_str = instance_id.canonical();
+        let prefix = prefix.map(|p| p.trim_matches('/').to_string());
+        self.run_blocking(move |conn| match prefix.as_deref() {
+            None | Some("") => {
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {NOTEBOOK_ENTRY_COLUMNS} FROM notebook_files
+                         WHERE instance_id = ?1 ORDER BY path ASC"
+                    ))
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(params![id_str], |r| Ok(notebook_entry_from_row(r)))
+                    .map_err(map_sql_err)?;
+                rows.map(|row| row.map_err(map_sql_err)?).collect()
+            }
+            Some(clean) => {
+                let slash = format!("{clean}/");
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT {NOTEBOOK_ENTRY_COLUMNS} FROM notebook_files
+                         WHERE instance_id = ?1
+                           AND (path = ?2 OR substr(path, 1, length(?3)) = ?3)
+                         ORDER BY path ASC"
+                    ))
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map(params![id_str, clean, slash], |r| {
+                        Ok(notebook_entry_from_row(r))
+                    })
+                    .map_err(map_sql_err)?;
+                rows.map(|row| row.map_err(map_sql_err)?).collect()
+            }
+        })
+        .await
+    }
+
+    async fn notebook_pinned(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<NotebookDoc>, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {NOTEBOOK_DOC_COLUMNS} FROM notebook_files
+                     WHERE instance_id = ?1 AND pinned = 1 ORDER BY path ASC"
+                ))
+                .map_err(map_sql_err)?;
+            let rows = stmt
+                .query_map(params![id_str], |r| Ok(notebook_doc_from_row(r)))
+                .map_err(map_sql_err)?;
+            rows.map(|row| row.map_err(map_sql_err)?).collect()
+        })
+        .await
+    }
+
+    async fn notebook_usage(&self, instance_id: &InstanceId) -> Result<NotebookUsage, StoreError> {
+        let id_str = instance_id.canonical();
+        self.run_blocking(move |conn| {
+            let (count, bytes): (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(byte_len), 0) FROM notebook_files
+                     WHERE instance_id = ?1",
+                    params![id_str],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(map_sql_err)?;
+            Ok(NotebookUsage {
+                file_count: count.max(0) as u64,
+                total_bytes: bytes.max(0) as u64,
+            })
         })
         .await
     }

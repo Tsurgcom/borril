@@ -116,6 +116,7 @@ One micro-dollar is a millionth of a US dollar: `500_000` is $0.50. Daily spend 
 | `auto_recall_limit(n)` | How many entries to recall. 5 by default, at least 1. |
 | `background_review(bool)` | After each turn, saves durable facts to memory. In `allow_all` every fact is saved. In `auto` the judge approves each, and without a judge model nothing is saved. In `ask` and `plan` nothing is saved. |
 | `core_profile_schema(CoreProfileSchema)` | The slots of the session's core profile, which tools update with `ToolOutput::with_profile_patch`. |
+| `notebook(NotebookConfig)`, `with_notebook()` | Enables the per-session store-backed UTF-8 text notebook (`read`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list`). Off by default. Pinned documents are frozen into each epoch's Layer 2 context. |
 
 ## Ports
 

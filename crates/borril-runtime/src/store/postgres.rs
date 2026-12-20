@@ -20,10 +20,11 @@ use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 use self::conn::{Pool, map_pg_err};
 use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
-    INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS,
-    SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_COLUMNS, artifact_from_row,
-    artifact_summary_from_row, cap_from_sql, cap_to_sql, event_turn_id, frame_from_row,
-    interrupted_tool_outcome, model_override_text, next_interval_fire, parse_model_override,
+    INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS,
+    NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow,
+    TRACE_COLUMNS, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql,
+    event_turn_id, frame_from_row, interrupted_tool_outcome, model_override_text,
+    next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_model_override,
     parse_permission_mode, permission_mode_text, resolve_mailbox_turn_id, schedule_from_row,
     split_canonical, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
 };
@@ -31,8 +32,9 @@ use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
     InstanceExport, InstanceInspection, InstanceListQuery, KeyScope, MetricsQuery, MetricsSummary,
-    ProactiveEventRecord, QueuedMailboxItem, RetentionPolicy, Schedule, SpendBucket, StoreError,
-    SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
+    NotebookDoc, NotebookEntry, NotebookUsage, ProactiveEventRecord, QueuedMailboxItem,
+    RetentionPolicy, Schedule, SpendBucket, StoreError, SubagentRecord, SubagentSeed,
+    SubagentStatus, TraceQuery, TraceRecord, VaultEntry,
 };
 
 const EVENT_LOG_LOCK: i32 = 0x426f_7201;
@@ -3789,6 +3791,152 @@ impl BorrilStore for PostgresStore {
         }
         tx.commit().await.map_err(map_pg_err)?;
         Ok(stats)
+    }
+
+    async fn notebook_get(
+        &self,
+        instance_id: &InstanceId,
+        path: &str,
+    ) -> Result<Option<NotebookDoc>, StoreError> {
+        let id_str = instance_id.canonical();
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                &format!(
+                    "SELECT {NOTEBOOK_DOC_COLUMNS} FROM notebook_files
+                     WHERE instance_id = $1 AND path = $2"
+                ),
+                &[&id_str, &path],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        row.as_ref().map(notebook_doc_from_row).transpose()
+    }
+
+    async fn notebook_put(&self, doc: &NotebookDoc) -> Result<(), StoreError> {
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "INSERT INTO notebook_files
+                 (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                 ON CONFLICT (instance_id, path) DO UPDATE SET
+                     content       = EXCLUDED.content,
+                     byte_len      = EXCLUDED.byte_len,
+                     rev           = EXCLUDED.rev,
+                     pinned        = EXCLUDED.pinned,
+                     last_writer   = EXCLUDED.last_writer,
+                     updated_at_ms = EXCLUDED.updated_at_ms",
+                &[
+                    &doc.instance_id,
+                    &doc.path,
+                    &doc.content,
+                    &(doc.byte_len as i64),
+                    &doc.rev,
+                    &doc.pinned,
+                    &doc.last_writer.as_str(),
+                    &(doc.created_at_ms as i64),
+                    &(doc.updated_at_ms as i64),
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(())
+    }
+
+    async fn notebook_delete(
+        &self,
+        instance_id: &InstanceId,
+        path: &str,
+    ) -> Result<bool, StoreError> {
+        let id_str = instance_id.canonical();
+        let client = self.pool.get().await?;
+        let removed = client
+            .execute(
+                "DELETE FROM notebook_files WHERE instance_id = $1 AND path = $2",
+                &[&id_str, &path],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(removed > 0)
+    }
+
+    async fn notebook_list(
+        &self,
+        instance_id: &InstanceId,
+        prefix: Option<&str>,
+    ) -> Result<Vec<NotebookEntry>, StoreError> {
+        let id_str = instance_id.canonical();
+        let client = self.pool.get().await?;
+        let clean = prefix.map(|p| p.trim_matches('/'));
+        let rows = match clean {
+            None | Some("") => client
+                .query(
+                    &format!(
+                        "SELECT {NOTEBOOK_ENTRY_COLUMNS} FROM notebook_files
+                         WHERE instance_id = $1 ORDER BY path ASC"
+                    ),
+                    &[&id_str],
+                )
+                .await
+                .map_err(map_pg_err)?,
+            Some(clean) => {
+                let slash = format!("{clean}/");
+                client
+                    .query(
+                        &format!(
+                            "SELECT {NOTEBOOK_ENTRY_COLUMNS} FROM notebook_files
+                             WHERE instance_id = $1
+                               AND (path = $2 OR starts_with(path, $3))
+                             ORDER BY path ASC"
+                        ),
+                        &[&id_str, &clean, &slash],
+                    )
+                    .await
+                    .map_err(map_pg_err)?
+            }
+        };
+        rows.iter().map(notebook_entry_from_row).collect()
+    }
+
+    async fn notebook_pinned(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<NotebookDoc>, StoreError> {
+        let id_str = instance_id.canonical();
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT {NOTEBOOK_DOC_COLUMNS} FROM notebook_files
+                     WHERE instance_id = $1 AND pinned ORDER BY path ASC"
+                ),
+                &[&id_str],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        rows.iter().map(notebook_doc_from_row).collect()
+    }
+
+    async fn notebook_usage(&self, instance_id: &InstanceId) -> Result<NotebookUsage, StoreError> {
+        let id_str = instance_id.canonical();
+        let row = self
+            .pool
+            .get()
+            .await?
+            .query_one(
+                "SELECT COUNT(*)::bigint, COALESCE(SUM(byte_len), 0)::bigint
+                 FROM notebook_files WHERE instance_id = $1",
+                &[&id_str],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        let count: i64 = row.get(0);
+        let bytes: i64 = row.get(1);
+        Ok(NotebookUsage {
+            file_count: count.max(0) as u64,
+            total_bytes: bytes.max(0) as u64,
+        })
     }
 }
 

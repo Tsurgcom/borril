@@ -26,6 +26,10 @@ pub const SCHEMA_STEPS: &[(i32, &str)] = &[
         21,
         "a spend ledger per user, so the daily spend cap keeps counting model calls of discarded subagents and deleted sessions; it starts with the last 24 hours of traces",
     ),
+    (
+        22,
+        "per-instance notebook documents, so agents can persist, edit, search, and pin UTF-8 text documents inside the store",
+    ),
 ];
 
 /// The schema version this build reads and writes.

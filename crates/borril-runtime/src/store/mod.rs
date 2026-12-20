@@ -78,6 +78,68 @@ impl SqliteSynchronous {
     }
 }
 
+/// Who last wrote a notebook document.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotebookWriter {
+    /// Written by the host or the user.
+    User,
+    /// Written by the model through a notebook tool.
+    #[default]
+    Model,
+}
+
+impl NotebookWriter {
+    /// Returns the canonical wire and database representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Model => "model",
+        }
+    }
+
+    /// Decodes a stored writer value, defaulting unknown values to [`Self::Model`].
+    pub fn from_str_lossy(raw: &str) -> Self {
+        match raw {
+            "user" => Self::User,
+            _ => Self::Model,
+        }
+    }
+}
+
+/// A durable UTF-8 text document stored in an instance's notebook.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotebookDoc {
+    pub instance_id: String,
+    pub path: String,
+    pub content: String,
+    pub byte_len: u64,
+    pub rev: String,
+    pub pinned: bool,
+    pub last_writer: NotebookWriter,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Metadata for a notebook document without its content.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotebookEntry {
+    pub path: String,
+    pub byte_len: u64,
+    pub rev: String,
+    pub pinned: bool,
+    pub last_writer: NotebookWriter,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+/// Aggregate file count and total bytes used by an instance's notebook.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotebookUsage {
+    pub file_count: u64,
+    pub total_bytes: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SqliteOptions {
     pub synchronous: SqliteSynchronous,
@@ -1607,4 +1669,63 @@ pub trait BorrilStore: Send + Sync {
         subagent_id: &str,
         now_ms: u64,
     ) -> Result<Vec<String>, StoreError>;
+
+    /// Reads one notebook document for `instance_id`, or `None` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn notebook_get(
+        &self,
+        instance_id: &InstanceId,
+        path: &str,
+    ) -> Result<Option<NotebookDoc>, StoreError>;
+
+    /// Creates or replaces a notebook document for its instance, preserving `created_at_ms`
+    /// when updating an existing path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot write.
+    async fn notebook_put(&self, doc: &NotebookDoc) -> Result<(), StoreError>;
+
+    /// Deletes one notebook document for `instance_id`, returning whether a row was removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot write.
+    async fn notebook_delete(
+        &self,
+        instance_id: &InstanceId,
+        path: &str,
+    ) -> Result<bool, StoreError>;
+
+    /// Lists notebook document metadata for `instance_id` in path order, optionally filtered
+    /// by a directory or path `prefix`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn notebook_list(
+        &self,
+        instance_id: &InstanceId,
+        prefix: Option<&str>,
+    ) -> Result<Vec<NotebookEntry>, StoreError>;
+
+    /// Returns every pinned notebook document for `instance_id` in path order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn notebook_pinned(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<NotebookDoc>, StoreError>;
+
+    /// Returns the total document count and byte size of `instance_id`'s notebook.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot be read.
+    async fn notebook_usage(&self, instance_id: &InstanceId) -> Result<NotebookUsage, StoreError>;
 }

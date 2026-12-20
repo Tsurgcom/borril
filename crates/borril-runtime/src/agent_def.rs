@@ -114,6 +114,7 @@ pub struct AgentDef {
     plugins: Vec<String>,
     commands: crate::CommandSet,
     prompt: PromptSettings,
+    notebook: Option<crate::NotebookConfig>,
 }
 
 impl AgentDef {
@@ -148,7 +149,23 @@ impl AgentDef {
             plugins: Vec::new(),
             commands: crate::CommandSet::default(),
             prompt: PromptSettings::default(),
+            notebook: None,
         }
+    }
+
+    /// Enables the store-backed session notebook with custom limits.
+    pub fn notebook(mut self, config: crate::NotebookConfig) -> Self {
+        self.notebook = Some(config);
+        self
+    }
+
+    /// Enables the store-backed session notebook with [`NotebookConfig::default`](crate::NotebookConfig::default).
+    pub fn with_notebook(self) -> Self {
+        self.notebook(crate::NotebookConfig::default())
+    }
+
+    pub(crate) fn take_notebook(&mut self) -> Option<crate::NotebookConfig> {
+        self.notebook.take()
     }
 
     /// Adds a slash command, overriding any built-in, skill or plugin command of that name.

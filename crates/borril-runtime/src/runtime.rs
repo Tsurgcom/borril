@@ -121,6 +121,7 @@ pub(crate) struct TemplateEntry {
     pub(crate) session_context: Vec<crate::prompts::SessionContextSource>,
     pub(crate) judge_guidance: Vec<String>,
     pub(crate) secret_sources: Vec<crate::prompts::SecretSource>,
+    pub(crate) notebook: Option<crate::NotebookConfig>,
     plugins: Vec<Arc<LoadedPlugin>>,
     pub(crate) commands: crate::commands::CommandRegistry,
     pub(crate) generation: u64,
@@ -2054,6 +2055,18 @@ impl BorrilRuntime {
             .map(|e| e.generation)
     }
 
+    pub(crate) async fn template_notebook(
+        &self,
+        template_id: &str,
+    ) -> Option<crate::NotebookConfig> {
+        self.inner
+            .templates
+            .read()
+            .await
+            .get(template_id)
+            .and_then(|e| e.notebook.clone())
+    }
+
     /// Waits until a template is registered and returns the generation of its registration.
     ///
     /// Returns at once when it is already registered. Wrap the call in a timeout or a
@@ -2222,10 +2235,22 @@ impl BorrilRuntime {
     /// name is invalid, or a command loads a skill the template does not have.
     pub async fn register_template_with_commands(
         &self,
+        template: TemplateSpec,
+        plugins: &[String],
+        skill_resources: crate::skills::SkillResources,
+        commands: crate::CommandSet,
+    ) -> Result<(), RuntimeError> {
+        self.register_template_full(template, plugins, skill_resources, commands, None)
+            .await
+    }
+
+    pub(crate) async fn register_template_full(
+        &self,
         mut template: TemplateSpec,
         plugins: &[String],
         mut skill_resources: crate::skills::SkillResources,
         commands: crate::CommandSet,
+        notebook: Option<crate::NotebookConfig>,
     ) -> Result<(), RuntimeError> {
         borril_kernel::validate_agent_name(&template.id).map_err(RuntimeError::Validation)?;
         let provider_id = &template.model_policy.primary.provider;
@@ -2266,7 +2291,7 @@ impl BorrilRuntime {
             }
             loaded
         };
-        let expansion = expand_plugins(&mut template, &mut skill_resources, &loaded)?;
+        let mut expansion = expand_plugins(&mut template, &mut skill_resources, &loaded)?;
         if template.model_policy.utility.is_none() {
             template.model_policy.utility =
                 self.suggested_utility_model(&template.model_policy.primary);
@@ -2407,6 +2432,30 @@ impl BorrilRuntime {
             );
         }
 
+        if let Some(ref cfg) = notebook {
+            for (spec, attributes, handler) in
+                crate::notebook::notebook_tools(self, self.inner.store.clone(), cfg.clone())
+            {
+                if template.tools.iter().any(|t| t.name == spec.name) {
+                    return Err(RuntimeError::Validation(format!(
+                        "template '{}' has notebook enabled and conflicts with tool '{}'",
+                        template.id, spec.name
+                    )));
+                }
+                expansion.meta.insert(spec.name.clone(), attributes);
+                builtins.insert(spec.name.clone(), handler);
+                template.tools.push(spec);
+            }
+            template
+                .prompt
+                .app_instructions
+                .push(borril_kernel::InstructionBlock {
+                    kind: borril_kernel::InstructionSource::Plugin,
+                    source: "notebook".into(),
+                    text: crate::notebook::notebook_instructions(),
+                });
+        }
+
         let id = template.id.clone();
         let commands = crate::commands::CommandRegistry::build(&template, &loaded, &commands)?;
         let entry = Arc::new(TemplateEntry {
@@ -2418,6 +2467,7 @@ impl BorrilRuntime {
             session_context: expansion.session_context,
             judge_guidance: expansion.judge_guidance,
             secret_sources: expansion.secret_sources,
+            notebook,
             plugins: loaded,
             commands,
             generation: self

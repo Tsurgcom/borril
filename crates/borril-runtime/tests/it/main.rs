@@ -13,6 +13,7 @@ mod instance_events;
 mod mcp_http;
 mod mcp_stdio;
 mod model_switch;
+mod notebook;
 mod permission_modes;
 mod permission_rules;
 #[cfg(feature = "postgres")]

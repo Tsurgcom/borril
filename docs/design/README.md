@@ -62,6 +62,7 @@ Actors, schedules, proactive wakes, plugins, memory, busy messages, commands and
 - [The model never owns the truth](runtime.md#the-model-never-owns-the-truth)
 - [Messages that arrive while the agent is busy](runtime.md#messages-that-arrive-while-the-agent-is-busy)
 - [Slash commands are a per-template registry, recognised only where the host says so](runtime.md#slash-commands-are-a-per-template-registry-recognised-only-where-the-host-says-so)
+- [Sessions get an opt-in store-backed notebook](runtime.md#sessions-get-an-opt-in-store-backed-notebook)
 
 ## [Permissions](permissions.md)
 

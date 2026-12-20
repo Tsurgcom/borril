@@ -4147,7 +4147,20 @@ async fn epoch_facts_at(state: &InstanceState, handles: &ActorHandles, now_ms: u
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let name = stored.or_else(|| state.template.time.timezone.clone());
-    crate::prompts::epoch_facts(&handles.template.session_context, name.as_deref(), now_ms).await
+    let mut facts =
+        crate::prompts::epoch_facts(&handles.template.session_context, name.as_deref(), now_ms)
+            .await;
+    if let Some(ref cfg) = handles.template.notebook
+        && let Ok(pinned) = handles.store.notebook_pinned(&state.id).await
+    {
+        facts
+            .environment
+            .extend(crate::notebook::render_pinned_epoch_lines(
+                &pinned,
+                cfg.max_pinned_bytes,
+            ));
+    }
+    facts
 }
 
 async fn epoch_facts_if_needed(

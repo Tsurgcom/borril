@@ -1713,6 +1713,45 @@ impl BorrilStore for LaggingStore {
     async fn renew_event_log_id(&self) -> Result<String, borril_runtime::store::StoreError> {
         self.inner.renew_event_log_id().await
     }
+    async fn notebook_get(
+        &self,
+        instance_id: &InstanceId,
+        path: &str,
+    ) -> Result<Option<borril_runtime::store::NotebookDoc>, StoreError> {
+        self.inner.notebook_get(instance_id, path).await
+    }
+    async fn notebook_put(
+        &self,
+        doc: &borril_runtime::store::NotebookDoc,
+    ) -> Result<(), StoreError> {
+        self.inner.notebook_put(doc).await
+    }
+    async fn notebook_delete(
+        &self,
+        instance_id: &InstanceId,
+        path: &str,
+    ) -> Result<bool, StoreError> {
+        self.inner.notebook_delete(instance_id, path).await
+    }
+    async fn notebook_list(
+        &self,
+        instance_id: &InstanceId,
+        prefix: Option<&str>,
+    ) -> Result<Vec<borril_runtime::store::NotebookEntry>, StoreError> {
+        self.inner.notebook_list(instance_id, prefix).await
+    }
+    async fn notebook_pinned(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<Vec<borril_runtime::store::NotebookDoc>, StoreError> {
+        self.inner.notebook_pinned(instance_id).await
+    }
+    async fn notebook_usage(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<borril_runtime::store::NotebookUsage, StoreError> {
+        self.inner.notebook_usage(instance_id).await
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

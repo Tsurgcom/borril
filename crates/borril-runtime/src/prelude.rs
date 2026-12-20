@@ -5,11 +5,15 @@ pub use crate::events::{AgentEvent, GapChannel, MessageSource, ToolProgress};
 pub use crate::fn_tool::{FnTool, tool_fn};
 pub use crate::hooks::HookHandler;
 pub use crate::models::{Confirmation, ConfirmationRequired};
+pub use crate::notebook::NotebookConfig;
 pub use crate::plugin::{Plugin, PluginRegistrar};
 pub use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError};
 pub use crate::session::{Session, TurnInput, TurnResult, TurnStream};
 pub use crate::store::sqlite::SqliteStore;
-pub use crate::store::{GcStats, RetentionPolicy, SqliteOptions, SqliteSynchronous};
+pub use crate::store::{
+    GcStats, NotebookDoc, NotebookEntry, NotebookUsage, NotebookWriter, RetentionPolicy,
+    SqliteOptions, SqliteSynchronous,
+};
 pub use crate::tools::OutputHygiene;
 pub use crate::typed_tool::{
     NoticeSink, Permission, ProgressSink, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,

@@ -494,7 +494,7 @@ async fn a_second_owner_is_refused_and_errors_hide_the_password() {
         .unwrap()
         .to_string();
     assert!(!error.contains(secret), "{error}");
-    assert_eq!(schema.open().await.schema_version().await.unwrap(), 21);
+    assert_eq!(schema.open().await.schema_version().await.unwrap(), 22);
 }
 
 #[tokio::test]

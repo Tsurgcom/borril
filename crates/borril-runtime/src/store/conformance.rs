@@ -97,6 +97,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         head_moves_are_atomic_fenced_hidden_and_survive_a_restart,
         pending_steers_are_fenced_survive_a_restart_and_clear_with_their_entry,
         spend_counts_a_users_roots_and_subagents_and_caps_survive_a_restart,
+        notebook_documents_persist_list_pin_and_erase_with_instance,
     );
     assert!(failed.is_empty(), "store conformance failed: {failed:?}");
 }
@@ -3694,4 +3695,131 @@ async fn head_moves_are_atomic_fenced_hidden_and_survive_a_restart<B: Conformanc
             .await,
         Err(StoreError::FenceLost { .. })
     ));
+}
+
+async fn notebook_documents_persist_list_pin_and_erase_with_instance<B: ConformanceBackend>(
+    backend: &B,
+    store: B::Store,
+    location: &B::Location,
+) {
+    let a = InstanceId::new("assistant", "ada");
+    let b = InstanceId::new("assistant", "bob");
+    let doc_a1 = NotebookDoc {
+        instance_id: a.canonical(),
+        path: "heartbeat.md".into(),
+        content: "# Heartbeat\n- check inbox\n".into(),
+        byte_len: 26,
+        rev: "11111111".into(),
+        pinned: true,
+        last_writer: NotebookWriter::User,
+        created_at_ms: 100,
+        updated_at_ms: 100,
+    };
+    let doc_a2 = NotebookDoc {
+        instance_id: a.canonical(),
+        path: "notes/plan.md".into(),
+        content: "step 1\n".into(),
+        byte_len: 7,
+        rev: "22222222".into(),
+        pinned: false,
+        last_writer: NotebookWriter::Model,
+        created_at_ms: 110,
+        updated_at_ms: 110,
+    };
+    let doc_a3 = NotebookDoc {
+        instance_id: a.canonical(),
+        path: "notes_extra/other.md".into(),
+        content: "other\n".into(),
+        byte_len: 6,
+        rev: "33333333".into(),
+        pinned: false,
+        last_writer: NotebookWriter::Model,
+        created_at_ms: 120,
+        updated_at_ms: 120,
+    };
+    let doc_b = NotebookDoc {
+        instance_id: b.canonical(),
+        path: "heartbeat.md".into(),
+        content: "bob\n".into(),
+        byte_len: 4,
+        rev: "44444444".into(),
+        pinned: true,
+        last_writer: NotebookWriter::User,
+        created_at_ms: 130,
+        updated_at_ms: 130,
+    };
+
+    for doc in [&doc_a1, &doc_a2, &doc_a3, &doc_b] {
+        store.notebook_put(doc).await.unwrap();
+    }
+
+    let updated = NotebookDoc {
+        content: "# Heartbeat\n- check calendar\n".into(),
+        byte_len: 29,
+        rev: "55555555".into(),
+        last_writer: NotebookWriter::Model,
+        created_at_ms: 999,
+        updated_at_ms: 200,
+        ..doc_a1.clone()
+    };
+    store.notebook_put(&updated).await.unwrap();
+
+    let store = restart(backend, store, location).await;
+    let got = store
+        .notebook_get(&a, "heartbeat.md")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got.content, "# Heartbeat\n- check calendar\n");
+    assert_eq!(got.created_at_ms, 100);
+    assert_eq!(got.updated_at_ms, 200);
+    assert_eq!(got.last_writer, NotebookWriter::Model);
+    assert!(got.pinned);
+
+    let under_notes: Vec<String> = store
+        .notebook_list(&a, Some("notes"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.path)
+        .collect();
+    assert_eq!(under_notes, vec!["notes/plan.md"]);
+
+    let pinned: Vec<String> = store
+        .notebook_pinned(&a)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.path)
+        .collect();
+    assert_eq!(pinned, vec!["heartbeat.md"]);
+
+    let usage = store.notebook_usage(&a).await.unwrap();
+    assert_eq!(usage.file_count, 3);
+    assert_eq!(usage.total_bytes, 29 + 7 + 6);
+
+    assert!(
+        store
+            .notebook_delete(&a, "notes_extra/other.md")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .notebook_delete(&a, "notes_extra/other.md")
+            .await
+            .unwrap()
+    );
+
+    let deletion = store.delete_instance(&a, "boot-a", 300).await.unwrap();
+    assert!(deletion.existed);
+    assert!(store.notebook_list(&a, None).await.unwrap().is_empty());
+    assert_eq!(store.notebook_usage(&a).await.unwrap().file_count, 0);
+    assert!(
+        store
+            .notebook_get(&b, "heartbeat.md")
+            .await
+            .unwrap()
+            .is_some()
+    );
 }

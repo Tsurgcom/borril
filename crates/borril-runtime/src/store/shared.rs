@@ -8,13 +8,14 @@ use serde_json::Value;
 
 use crate::store::{
     ArtifactRecord, ArtifactSummary, DurableEventRecord, ExportedInstanceState, ExportedMessage,
-    InstanceExport, MetricsGroup, MetricsSummary, Schedule, ScheduleCreator, ScheduleKind,
-    StoreError, SubagentRecord, SubagentStatus, TraceRecord, VaultEntry,
+    InstanceExport, MetricsGroup, MetricsSummary, NotebookDoc, NotebookEntry, NotebookWriter,
+    Schedule, ScheduleCreator, ScheduleKind, StoreError, SubagentRecord, SubagentStatus,
+    TraceRecord, VaultEntry,
 };
 
 pub(crate) use crate::events::host_event_turn_id as event_turn_id;
 
-pub(crate) const SCHEMA_VERSION: i32 = 21;
+pub(crate) const SCHEMA_VERSION: i32 = 22;
 
 pub(crate) const TRACE_MODEL_CALL: &str = "model_call";
 pub(crate) const TRACE_SUBAGENT_MODEL_CALL: &str = "subagent_model_call";
@@ -29,16 +30,23 @@ pub(crate) const MODEL_CALL_EVENTS: &str = "('model_call', 'subagent_model_call'
 
 pub(crate) const LAST_MODEL_CALL_EVENTS: &str = "('model_call', 'proactive_check')";
 
-pub(crate) const INSTANCE_DATA_TABLES: [&str; 8] = [
+pub(crate) const INSTANCE_DATA_TABLES: [&str; 9] = [
     "pending_steers",
     "frame_entries",
     "mailbox",
     "durable_events",
     "artifacts",
+    "notebook_files",
     "traces",
     "schedules",
     "instances",
 ];
+
+pub(crate) const NOTEBOOK_DOC_COLUMNS: &str =
+    "instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms";
+
+pub(crate) const NOTEBOOK_ENTRY_COLUMNS: &str =
+    "path, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms";
 
 pub(crate) const SCHEDULE_COLUMNS: &str =
     "schedule_id, instance_id, kind, next_fire_at_ms, interval_ms, port_id,
@@ -93,6 +101,32 @@ pub(crate) trait StoredRow {
     fn json<T: serde::de::DeserializeOwned>(&self, idx: usize) -> Result<T, StoreError> {
         Ok(serde_json::from_str(&self.text(idx)?)?)
     }
+}
+
+pub(crate) fn notebook_doc_from_row(row: &impl StoredRow) -> Result<NotebookDoc, StoreError> {
+    Ok(NotebookDoc {
+        instance_id: row.text(0)?,
+        path: row.text(1)?,
+        content: row.text(2)?,
+        byte_len: row.uint(3)?,
+        rev: row.text(4)?,
+        pinned: row.flag(5)?,
+        last_writer: NotebookWriter::from_str_lossy(&row.text(6)?),
+        created_at_ms: row.uint(7)?,
+        updated_at_ms: row.uint(8)?,
+    })
+}
+
+pub(crate) fn notebook_entry_from_row(row: &impl StoredRow) -> Result<NotebookEntry, StoreError> {
+    Ok(NotebookEntry {
+        path: row.text(0)?,
+        byte_len: row.uint(1)?,
+        rev: row.text(2)?,
+        pinned: row.flag(3)?,
+        last_writer: NotebookWriter::from_str_lossy(&row.text(4)?),
+        created_at_ms: row.uint(5)?,
+        updated_at_ms: row.uint(6)?,
+    })
 }
 
 pub(crate) fn frame_from_row(row: &impl StoredRow) -> Result<FrameEntry, StoreError> {

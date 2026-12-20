@@ -284,6 +284,7 @@ pub(super) fn delete_instance(
         deletion.messages += delete("DELETE FROM pending_steers WHERE instance_id = ?1", id)?;
         deletion.events += delete("DELETE FROM durable_events WHERE instance_id = ?1", id)?;
         deletion.artifacts += delete("DELETE FROM artifacts WHERE instance_id = ?1", id)?;
+        rows += delete("DELETE FROM notebook_files WHERE instance_id = ?1", id)?;
         deletion.traces += delete("DELETE FROM traces WHERE instance_id = ?1", id)?;
         deletion.schedules += delete("DELETE FROM schedules WHERE instance_id = ?1", id)?;
         deletion.vault_entries += delete(

@@ -3,7 +3,10 @@ use crate::agent_def::DEFAULT_PORT_ID;
 use crate::events::AgentEvent;
 use crate::runtime::{BorrilRuntime, RuntimeError};
 use crate::schedules::{NewSchedule, ScheduleAt};
-use crate::store::{InstanceDeletion, InstanceExport, Schedule, SubagentRecord};
+use crate::store::{
+    InstanceDeletion, InstanceExport, NotebookDoc, NotebookEntry, NotebookUsage, Schedule,
+    SubagentRecord,
+};
 use crate::subagent::SubagentResult;
 use borril_kernel::{
     CancelScope, ContentPart, DenialSource, HostEvent, InstanceId, ResumeDecision, TokenUsage,
@@ -1322,5 +1325,114 @@ impl Session {
         self.runtime
             .check_proactive_with(&self.instance_id, context, force)
             .await
+    }
+
+    /// Reads one document from this session's notebook, or `None` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] if `path` is invalid, or [`RuntimeError::Store`]
+    /// if the store cannot be read.
+    pub async fn notebook_get(&self, path: &str) -> Result<Option<NotebookDoc>, RuntimeError> {
+        let normalized = crate::notebook::normalize_path(path)
+            .map_err(|e| RuntimeError::Validation(e.to_string()))?;
+        Ok(self
+            .runtime
+            .store()
+            .notebook_get(&self.instance_id, &normalized)
+            .await?)
+    }
+
+    /// Creates or replaces a document in this session's notebook as the user/host.
+    ///
+    /// When `pinned` is `true`, the document is included in the Layer 2 epoch baseline of the
+    /// next context epoch (the first turn or after compaction).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] if `path` is invalid or the write exceeds the
+    /// agent's [`NotebookConfig`](crate::NotebookConfig) limits, or [`RuntimeError::Store`] if
+    /// the store cannot be written.
+    pub async fn notebook_put(
+        &self,
+        path: &str,
+        content: &str,
+        pinned: bool,
+    ) -> Result<NotebookDoc, RuntimeError> {
+        let cfg = self
+            .runtime
+            .template_notebook(&self.instance_id.template_id)
+            .await;
+        crate::notebook::put_host_doc(
+            self.runtime.store().as_ref(),
+            &self.instance_id,
+            cfg.as_ref(),
+            path,
+            content,
+            pinned,
+        )
+        .await
+    }
+
+    /// Deletes one document from this session's notebook, returning whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] if `path` is invalid, or [`RuntimeError::Store`]
+    /// if the store cannot be written.
+    pub async fn notebook_delete(&self, path: &str) -> Result<bool, RuntimeError> {
+        let normalized = crate::notebook::normalize_path(path)
+            .map_err(|e| RuntimeError::Validation(e.to_string()))?;
+        Ok(self
+            .runtime
+            .store()
+            .notebook_delete(&self.instance_id, &normalized)
+            .await?)
+    }
+
+    /// Lists notebook document metadata for this session in path order, optionally filtered by
+    /// a directory or path prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] if `prefix` is invalid, or [`RuntimeError::Store`]
+    /// if the store cannot be read.
+    pub async fn notebook_list(
+        &self,
+        prefix: Option<&str>,
+    ) -> Result<Vec<NotebookEntry>, RuntimeError> {
+        let normalized = crate::notebook::normalize_prefix(prefix)
+            .map_err(|e| RuntimeError::Validation(e.to_string()))?;
+        Ok(self
+            .runtime
+            .store()
+            .notebook_list(&self.instance_id, normalized.as_deref())
+            .await?)
+    }
+
+    /// Returns every pinned notebook document for this session in path order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store cannot be read.
+    pub async fn notebook_pinned(&self) -> Result<Vec<NotebookDoc>, RuntimeError> {
+        Ok(self
+            .runtime
+            .store()
+            .notebook_pinned(&self.instance_id)
+            .await?)
+    }
+
+    /// Returns the total document count and byte size of this session's notebook.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Store`] if the store cannot be read.
+    pub async fn notebook_usage(&self) -> Result<NotebookUsage, RuntimeError> {
+        Ok(self
+            .runtime
+            .store()
+            .notebook_usage(&self.instance_id)
+            .await?)
     }
 }

@@ -17,6 +17,7 @@ pub mod hooks;
 mod judge;
 pub mod mcp;
 pub mod models;
+pub mod notebook;
 pub mod paths;
 pub mod permissions;
 pub mod plan;
@@ -39,6 +40,7 @@ pub mod store;
 pub mod stream;
 pub mod subagent;
 pub mod telemetry;
+pub mod text_edit;
 pub mod time;
 pub mod tools;
 pub mod typed_tool;
@@ -92,6 +94,7 @@ pub use models::{
     AllowedModel, Confirmation, ConfirmationRequired, KEEP_OPTION, ModelStatus, ModelSwitch,
     SWITCH_OPTION,
 };
+pub use notebook::NotebookConfig;
 pub use permissions::TemplatePermissions;
 pub use plan::{MAX_PLAN_BYTES, PLAN_APPROVAL_KIND, PROPOSE_PLAN_TOOL};
 pub use plugin::{Plugin, PluginInfo, PluginRegistrar};
@@ -124,9 +127,10 @@ pub use store::{
     DurableEventRecord, EnqueueResult, ExportedInstanceState, ExportedMessage, ExportedSubagent,
     GcStats, HydratedInstance, InstanceDeletion, InstanceExport, InstanceInspection,
     InstanceListQuery, KeyScope, LiveToolCall, LiveTurnStatus, MetricsGroup, MetricsQuery,
-    MetricsSummary, ProactiveEventRecord, RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind,
-    SqliteOptions, SqliteSynchronous, StoreError, SubagentRecord, SubagentSeed, SubagentStatus,
-    TraceQuery, TraceRecord, TurnSpend, UpgradePolicy, VaultEntry,
+    MetricsSummary, NotebookDoc, NotebookEntry, NotebookUsage, NotebookWriter,
+    ProactiveEventRecord, RetentionPolicy, Schedule, ScheduleCreator, ScheduleKind, SqliteOptions,
+    SqliteSynchronous, StoreError, SubagentRecord, SubagentSeed, SubagentStatus, TraceQuery,
+    TraceRecord, TurnSpend, UpgradePolicy, VaultEntry,
 };
 pub use stream::{FenceScrubber, RunawayStreamWatch};
 pub use subagent::{

@@ -266,6 +266,7 @@ A suspension is stored, so the answer may come from another process or after a r
 | `add_permission_rule(scope, rule)`, `permission_rules()` | Permission rules. |
 | `subagents()`, `resume_subagent`, `answer_subagent`, `stop_subagent`, `discard_subagent` | This session's subagents. |
 | `check_proactive()`, `check_proactive_with(context, force)` | Runs a proactive check now. |
+| `notebook_get(path)`, `notebook_put(path, content, pinned)`, `notebook_delete(path)`, `notebook_list(prefix)`, `notebook_pinned()`, `notebook_usage()` | Read, write, delete, list and measure documents in this session's notebook. |
 | `delete()`, `export()` | Erase or export everything stored for this session and its subagents. |
 
 ## TurnInput

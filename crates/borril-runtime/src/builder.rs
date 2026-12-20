@@ -463,8 +463,9 @@ impl RuntimeBuilder {
             let skill_resources = agent.take_file_skill_resources();
             let plugins = agent.take_plugins();
             let commands = agent.take_commands();
+            let notebook = agent.take_notebook();
             let tpl = agent.into_template_spec(&specs, default_provider.as_deref())?;
-            rt.register_template_with_commands(tpl, &plugins, skill_resources, commands)
+            rt.register_template_full(tpl, &plugins, skill_resources, commands, notebook)
                 .await?;
         }
 
@@ -522,8 +523,9 @@ impl BorrilRuntime {
         let skill_resources = agent.take_file_skill_resources();
         let plugins = agent.take_plugins();
         let commands = agent.take_commands();
+        let notebook = agent.take_notebook();
         let tpl = agent.into_template_spec(&specs, default_provider.as_deref())?;
-        self.register_template_with_commands(tpl, &plugins, skill_resources, commands)
+        self.register_template_full(tpl, &plugins, skill_resources, commands, notebook)
             .await
     }
 }
