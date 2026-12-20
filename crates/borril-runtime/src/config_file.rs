@@ -651,27 +651,63 @@ fn parse_catalog(val: &Value) -> Result<CatalogDocument, String> {
         serde_json::from_value(val.clone()).map_err(|e| format!("catalog: {e}"))?;
     let back = serde_json::to_value(&doc).map_err(|e| format!("catalog: {e}"))?;
     let mut unknown = Vec::new();
-    unknown_keys(val, &back, "catalog", &mut unknown);
-    match unknown.first() {
-        Some(key) => Err(format!("unknown key '{key}'")),
-        None => Ok(doc),
+    unknown_keys(val, &back, "catalog", "", &mut unknown);
+    for candidate in unknown {
+        let mut without = val.clone();
+        if let Some(Value::Object(parent)) = without.pointer_mut(&candidate.parent) {
+            parent.remove(&candidate.key);
+        }
+        let ignored = serde_json::from_value::<CatalogDocument>(without)
+            .ok()
+            .and_then(|d| serde_json::to_value(&d).ok())
+            .is_some_and(|v| v == back);
+        if ignored {
+            return Err(format!("unknown key '{}'", candidate.path));
+        }
     }
+    Ok(doc)
 }
 
-fn unknown_keys(given: &Value, known: &Value, prefix: &str, out: &mut Vec<String>) {
+struct UnknownKey {
+    path: String,
+    parent: String,
+    key: String,
+}
+
+fn unknown_keys(
+    given: &Value,
+    known: &Value,
+    prefix: &str,
+    pointer: &str,
+    out: &mut Vec<UnknownKey>,
+) {
     match (given, known) {
         (Value::Object(g), Value::Object(k)) => {
             for (key, gv) in g {
                 let path = format!("{prefix}.{key}");
                 match k.get(key) {
-                    Some(kv) => unknown_keys(gv, kv, &path, out),
-                    None => out.push(path),
+                    Some(kv) => {
+                        let child =
+                            format!("{pointer}/{}", key.replace('~', "~0").replace('/', "~1"));
+                        unknown_keys(gv, kv, &path, &child, out);
+                    }
+                    None => out.push(UnknownKey {
+                        path,
+                        parent: pointer.to_string(),
+                        key: key.clone(),
+                    }),
                 }
             }
         }
         (Value::Array(g), Value::Array(k)) => {
             for (i, (gv, kv)) in g.iter().zip(k).enumerate() {
-                unknown_keys(gv, kv, &format!("{prefix}[{i}]"), out);
+                unknown_keys(
+                    gv,
+                    kv,
+                    &format!("{prefix}[{i}]"),
+                    &format!("{pointer}/{i}"),
+                    out,
+                );
             }
         }
         _ => {}
@@ -742,6 +778,32 @@ required = false
         ] {
             assert!(parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn config_file_catalog_accepts_the_long_pricing_names() {
+        let cfg = parse(
+            r#"
+[catalog.providers.local]
+api = "openai_chat"
+base_url = "http://127.0.0.1:9/v1"
+
+[catalog.providers.local.models.m1]
+pricing = { input_per_mtok_usd = 1.0, output_per_mtok_usd = 2.0, cached_read_per_mtok_usd = 0.1, cache_write_per_mtok_usd = 1.25, reasoning_per_mtok_usd = 3.0 }
+
+[catalog.providers.local.models.m2]
+pricing = { input = 4.0, output = 5.0 }
+"#,
+        )
+        .unwrap();
+        let catalog = serde_json::to_value(cfg.catalog.unwrap()).unwrap();
+        let models = &catalog["providers"]["local"]["models"];
+        assert_eq!(models["m1"]["pricing"]["input"], 1.0);
+        assert_eq!(models["m1"]["pricing"]["output"], 2.0);
+        assert_eq!(models["m1"]["pricing"]["cache_read"], 0.1);
+        assert_eq!(models["m1"]["pricing"]["cache_write"], 1.25);
+        assert_eq!(models["m1"]["pricing"]["reasoning"], 3.0);
+        assert_eq!(models["m2"]["pricing"]["input"], 4.0);
     }
 
     #[test]
@@ -897,6 +959,10 @@ rules = ["bash(cargo test*)"]
             (
                 "[catalog.providers.x]\nbase_ulr = \"http://x\"",
                 "catalog.providers.x.base_ulr",
+            ),
+            (
+                "[catalog.providers.x.models.m1]\npricing = { inptu_per_mtok_usd = 1.0 }",
+                "catalog.providers.x.models.m1.pricing.inptu_per_mtok_usd",
             ),
             (
                 "[production]\nmax_steps_per_turn = 5",

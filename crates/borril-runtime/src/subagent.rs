@@ -502,6 +502,7 @@ struct ChildDriver {
     cancel: CancellationToken,
     root_events: Option<EventBus>,
     caller_mode: PermissionMode,
+    caller: InstanceId,
 }
 
 struct ChildRun {
@@ -548,6 +549,16 @@ fn input_for(
     }
 }
 
+fn refuse_nested_warm_fork(parent_ctx: &ActorContext) -> Result<(), RuntimeError> {
+    if parent_ctx.instance_id == parent_ctx.root_instance_id {
+        return Ok(());
+    }
+    Err(RuntimeError::Validation(
+        "warm_fork is only available to the top-level agent; a subagent's own subagents start from their brief"
+            .into(),
+    ))
+}
+
 impl RuntimeInner {
     pub(crate) fn is_subagent_live(&self, instance_id: &InstanceId) -> bool {
         self.active_subagents
@@ -580,6 +591,13 @@ impl RuntimeInner {
         &self,
         instance_id: &InstanceId,
     ) -> Result<PermissionMode, RuntimeError> {
+        Ok(self.permitted_mode(self.stored_session_mode(instance_id).await?))
+    }
+
+    async fn stored_session_mode(
+        &self,
+        instance_id: &InstanceId,
+    ) -> Result<PermissionMode, RuntimeError> {
         let key = instance_id.canonical();
         let template_mode = self.template_permissions(&instance_id.template_id).mode;
         if let Some(entry) = self.residents.read().await.get(&key) {
@@ -605,6 +623,67 @@ impl RuntimeInner {
         })
     }
 
+    async fn ancestry_mode(&self, caller: &InstanceId) -> Result<PermissionMode, RuntimeError> {
+        let mut id = caller.clone();
+        let mut mode = self.session_mode(&id).await?;
+        for _ in 0..u8::MAX {
+            let key = id.canonical();
+            let live = self.residents.read().await.contains_key(&key) || self.is_subagent_live(&id);
+            if live {
+                break;
+            }
+            let Some(record) = self.store.subagent(&id.key).await? else {
+                break;
+            };
+            if record.instance_id() != id {
+                break;
+            }
+            let Some(parent) = crate::store::shared::split_canonical(&record.parent_id) else {
+                break;
+            };
+            id = parent;
+            mode = mode.stricter(self.session_mode(&id).await?);
+        }
+        Ok(mode)
+    }
+
+    async fn live_caller_mode(&self, caller: &InstanceId) -> Option<PermissionMode> {
+        let residents = self.residents.read().await;
+        let mut modes: Vec<(String, Option<PermissionMode>)> = Vec::new();
+        let mut key = caller.canonical();
+        {
+            let active = self
+                .active_subagents
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for _ in 0..u8::MAX {
+                if let Some(entry) = residents.get(&key) {
+                    let own = *entry
+                        .permission_mode
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(id) = crate::store::shared::split_canonical(&key) {
+                        modes.push((id.template_id, own));
+                    }
+                    break;
+                }
+                let Some(entry) = active.get(&key) else {
+                    break;
+                };
+                modes.push((entry.template.id.clone(), Some(entry.mode)));
+                modes.push((entry.template.id.clone(), None));
+                key = entry.parent_canonical.clone();
+            }
+        }
+        drop(residents);
+        modes
+            .into_iter()
+            .map(|(template_id, mode)| {
+                mode.unwrap_or_else(|| self.template_permissions(&template_id).mode)
+            })
+            .reduce(PermissionMode::stricter)
+    }
+
     async fn resident_events(&self, instance_id: &InstanceId) -> Option<EventBus> {
         self.residents
             .read()
@@ -617,6 +696,7 @@ impl RuntimeInner {
         self: &Arc<Self>,
         caller: &Caller<'_>,
         template: &TemplateSpec,
+        record_parent: &str,
     ) -> Result<ChildDriver, RuntimeError> {
         Ok(match caller {
             Caller::Parent(ctx) => ChildDriver {
@@ -626,17 +706,26 @@ impl RuntimeInner {
                 tree_budget: ctx.tree_budget.clone(),
                 cancel: ctx.cancel.child_token(),
                 root_events: self.resident_events(&ctx.root_instance_id).await,
-                caller_mode: self.session_mode(&ctx.instance_id).await?,
+                caller_mode: self.ancestry_mode(&ctx.instance_id).await?,
+                caller: ctx.instance_id.clone(),
             },
-            Caller::Host(parent) => ChildDriver {
-                sender: SenderRef::Host,
-                root_instance_id: parent.clone(),
-                root_turn_id: format!("turn_{}", Uuid::new_v4().simple()),
-                tree_budget: fresh_turn_tree_budget(template),
-                cancel: CancellationToken::new(),
-                root_events: self.resident_events(parent).await,
-                caller_mode: self.session_mode(parent).await?,
-            },
+            Caller::Host(parent) => {
+                let direct = crate::store::shared::split_canonical(record_parent)
+                    .unwrap_or_else(|| (*parent).clone());
+                ChildDriver {
+                    sender: SenderRef::Host,
+                    root_instance_id: parent.clone(),
+                    root_turn_id: format!("turn_{}", Uuid::new_v4().simple()),
+                    tree_budget: fresh_turn_tree_budget(template),
+                    cancel: CancellationToken::new(),
+                    root_events: self.resident_events(parent).await,
+                    caller_mode: self
+                        .ancestry_mode(&direct)
+                        .await?
+                        .stricter(self.session_mode(parent).await?),
+                    caller: direct,
+                }
+            }
         })
     }
 
@@ -748,10 +837,11 @@ impl RuntimeInner {
         let (task, warm_fork) = match req.mode {
             SpawnMode::CleanRoom { brief } => (brief, None),
             SpawnMode::WarmFork { brief } => {
+                refuse_nested_warm_fork(parent_ctx)?;
                 let snap = match shared_warm_fork {
                     Some(s) => s,
                     None => {
-                        self.snapshot_parent_for_warm_fork(&parent_ctx.root_instance_id)
+                        self.snapshot_parent_for_warm_fork(&parent_ctx.instance_id)
                             .await?
                     }
                 };
@@ -786,7 +876,7 @@ impl RuntimeInner {
             updated_at_ms: now_ms,
         };
         let driver = self
-            .driver_for(&Caller::Parent(parent_ctx), &entry.spec)
+            .driver_for(&Caller::Parent(parent_ctx), &entry.spec, &record.parent_id)
             .await?;
         let tools = entry.resolve_handlers(&self.tools).await;
         let (child_template, _) = effective_template(&entry, &tools, &record);
@@ -845,7 +935,9 @@ impl RuntimeInner {
             }));
         };
         let entry = self.template_entry(&record.template_id).await?;
-        let driver = self.driver_for(caller, &entry.spec).await?;
+        let driver = self
+            .driver_for(caller, &entry.spec, &record.parent_id)
+            .await?;
         let run = self
             .child_run(record, input, entry, driver, prefix_gate)
             .await?;
@@ -989,9 +1081,12 @@ impl RuntimeInner {
         let needs_warm_fork = reqs
             .iter()
             .any(|r| matches!(r.mode, SpawnMode::WarmFork { .. }));
+        if needs_warm_fork {
+            refuse_nested_warm_fork(parent_ctx)?;
+        }
         let shared_warm_fork = if needs_warm_fork {
             Some(
-                self.snapshot_parent_for_warm_fork(&parent_ctx.root_instance_id)
+                self.snapshot_parent_for_warm_fork(&parent_ctx.instance_id)
                     .await?,
             )
         } else {
@@ -1075,6 +1170,7 @@ impl RuntimeInner {
         decision: ResumeDecision,
         answerer: borril_kernel::Answerer,
     ) -> Result<SubagentResult, RuntimeError> {
+        crate::runtime::validate_answer(interaction_id, &decision, &answerer)?;
         let owner = parent.canonical();
         let record = match self.store.subagent(subagent_id).await? {
             Some(record) if record.parent_id == owner || record.root_id == owner => record,
@@ -1105,7 +1201,9 @@ impl RuntimeInner {
         }
         let caller = Caller::Host(parent.clone());
         let entry = self.template_entry(&record.template_id).await?;
-        let driver = self.driver_for(&caller, &entry.spec).await?;
+        let driver = self
+            .driver_for(&caller, &entry.spec, &record.parent_id)
+            .await?;
         let input = ChildInput::Answer {
             interaction_id: interaction_id.to_string(),
             decision,
@@ -1509,15 +1607,37 @@ struct ChildLoop {
 
 impl ChildLoop {
     async fn epoch_facts(&self, now_ms: u64) -> borril_kernel::EpochFacts {
-        let root_zone = match self.rt.residents.read().await.get(&self.record.root_id) {
-            Some(root) => root
-                .timezone
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
+        let resident_zone = self
+            .rt
+            .residents
+            .read()
+            .await
+            .get(&self.record.root_id)
+            .map(|root| {
+                root.timezone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            });
+        let root = crate::store::shared::split_canonical(&self.record.root_id);
+        let stored_zone = match (resident_zone, &root) {
+            (Some(zone), _) => zone,
+            (None, Some(root)) => self.rt.store.instance_timezone(root).await.ok().flatten(),
+            (None, None) => None,
+        };
+        let root_template_zone = match &root {
+            Some(root) => self
+                .rt
+                .templates
+                .read()
+                .await
+                .get(&root.template_id)
+                .and_then(|entry| entry.spec.time.timezone.clone()),
             None => None,
         };
-        let zone = root_zone.or_else(|| self.template.time.timezone.clone());
+        let zone = stored_zone
+            .or(root_template_zone)
+            .or_else(|| self.template.time.timezone.clone());
         crate::prompts::epoch_facts(&self.session_context, zone.as_deref(), now_ms).await
     }
 
@@ -1916,6 +2036,8 @@ impl ChildLoop {
             interaction.interaction_id.clone(),
         );
         self.rt
+            .release_answer(&self.driver.root_instance_id, &interaction.interaction_id);
+        self.rt
             .proxied_interactions
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -2062,7 +2184,33 @@ impl ChildLoop {
         Some((provider, model))
     }
 
-    async fn refresh_permissions(&self, state: &mut InstanceState, policies: &ToolPolicies) {
+    async fn refresh_mode(&mut self) {
+        let Some(caller) = self.rt.live_caller_mode(&self.driver.caller).await else {
+            return;
+        };
+        let current = self
+            .rt
+            .template_permissions(&self.template.id)
+            .mode
+            .stricter(caller);
+        let mode = self.mode.stricter(current);
+        if mode == self.mode {
+            return;
+        }
+        self.mode = mode;
+        if let Some(entry) = self
+            .rt
+            .active_subagents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&self.instance_id.canonical())
+        {
+            entry.mode = entry.mode.stricter(mode);
+        }
+    }
+
+    async fn refresh_permissions(&mut self, state: &mut InstanceState, policies: &ToolPolicies) {
+        self.refresh_mode().await;
         let judge_available = self.judge(state).await.is_some();
         let inputs = self
             .rt
@@ -2073,7 +2221,7 @@ impl ChildLoop {
             judge_available,
             self.hooks.snapshot().await.is_some(),
             inputs.rules,
-            inputs.session_grants,
+            Default::default(),
             inputs.secrets,
         );
         state.set_permissions(permissions);
@@ -2249,6 +2397,8 @@ impl ChildLoop {
                         Err(error) => return Flow::Done(self.store_failure(error)),
                     }
                     self.holding_lease = false;
+                    self.rt
+                        .release_answer(&self.instance_id, &interaction.interaction_id);
                     run_after_suspend_hook(
                         &self.hooks,
                         self.config.hook_timeout,

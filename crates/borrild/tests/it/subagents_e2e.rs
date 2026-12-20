@@ -210,6 +210,24 @@ async fn subagent_wire_methods_list_resume_stop_and_discard() {
         .unwrap();
     assert_eq!(stopped["stopped"], false);
 
+    let granted = client
+        .call(
+            "subagent.answer",
+            with(json!({
+                "subagent_id": subagent_id,
+                "interaction_id": "int_any",
+                "decision": { "kind": "approve", "for_session": true },
+            })),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(granted.code, -32602, "{}", granted.message);
+    assert!(
+        granted.message.contains("for the session"),
+        "{}",
+        granted.message
+    );
+
     let stranger = json!({ "template_id": "boss", "key": "bob", "subagent_id": subagent_id });
     assert!(
         client

@@ -164,7 +164,7 @@ println!("{} traces, {} events pruned", stats.traces_deleted, stats.durable_even
 | --- | --- |
 | `created_before_ms` | only rows older than this time; `None` prunes regardless of age |
 | `instance_id` | only this session's rows, as `agent:key`; `None` for all |
-| `prune_artifacts` | artifacts |
+| `prune_artifacts` | artifacts, except those the session's live context or compaction summary still names, such as bookmarked or spilled tool results the model can read back |
 | `prune_traces` | traces of model and tool calls |
 | `prune_durable_events` | durable events kept for watchers |
 | `prune_done_mailbox` | finished messages |

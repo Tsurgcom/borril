@@ -188,6 +188,26 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
     }
     assert_eq!(host.recall("boss:alice", "marmalade").await, 1);
 
+    let bad_entries = [
+        json!({ "namespace": "boss:alice" }),
+        json!({ "namespace": "vault:boss" }),
+        json!({ "confidence": 5.0 }),
+        json!({ "confidence": -1.0 }),
+        json!({ "id": "" }),
+        json!({ "content": " " }),
+    ];
+    for overrides in bad_entries {
+        let mut entry = vault_entry("boss:alice", "alice hides from erasure");
+        for (field, value) in overrides.as_object().unwrap() {
+            entry[field] = value.clone();
+        }
+        let err = host
+            .call("vault.insert", entry)
+            .await
+            .expect_err("a malformed vault entry is refused");
+        assert_eq!(err.code, -32002, "{overrides}: {err:?}");
+    }
+
     let alice = json!({ "template_id": "boss", "key": "alice" });
     let exported = host.call("instance.export", alice.clone()).await.unwrap();
     assert_eq!(exported["instance_id"], "boss:alice");
@@ -247,6 +267,35 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
         "a client of the daemon's own socket can't delete: {}",
         refused.message
     );
+    for (method, params) in [
+        (
+            "command.invoke",
+            json!({ "instance_id": "notes:bob", "name": "delete", "args": { "confirm": true } }),
+        ),
+        (
+            "command.invoke",
+            json!({ "instance_id": "notes:bob", "name": "fork" }),
+        ),
+        (
+            "instance.dispatch",
+            json!({ "instance_id": "notes:bob", "payload": "/fork", "parse_commands": true }),
+        ),
+    ] {
+        let refused = client.call(method, params.clone()).await.unwrap_err();
+        assert!(
+            refused.message.contains("attach socket"),
+            "{method} {params}: {}",
+            refused.message
+        );
+    }
+    let exported = client
+        .call(
+            "command.invoke",
+            json!({ "instance_id": "notes:bob", "name": "export" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(exported["name"], "export");
     let gone = host.call("instance.export", alice.clone()).await.unwrap();
     assert!(gone["export"].is_null());
     let listed = host.call("subagent.list", alice.clone()).await.unwrap();

@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 use super::shared::TRACE_MODEL_CALL;
+use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS,
     SCHEMA_VERSION, SUBAGENT_COLUMNS, SubagentRow, cap_from_sql, cap_to_sql, event_turn_id,
@@ -1217,6 +1218,17 @@ fn insert_vault_entry(conn: &Connection, entry: &VaultEntry) -> Result<(), Store
 }
 
 fn insert_artifact(conn: &Connection, art: &ArtifactRecord) -> Result<(), StoreError> {
+    let owner: Option<String> = conn
+        .query_row(
+            "SELECT instance_id FROM artifacts WHERE artifact_id = ?1",
+            params![art.artifact_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    if owner.is_some_and(|owner| owner != art.instance_id) {
+        return Err(artifact_owned_elsewhere(&art.artifact_id));
+    }
     conn.execute(
         "INSERT OR REPLACE INTO artifacts
          (artifact_id, instance_id, turn_id, bookmark_key, content_type, byte_len, sha256, content, created_at_ms, trusted)
@@ -3354,6 +3366,10 @@ impl BorrilStore for SqliteStore {
                 sql.push_str(&format!(" AND lifecycle = ?{}", vals.len()));
             }
             const KEY: &str = "substr(instance_id, length(template_id) + 2)";
+            const SCOPE_KEY: &str = "COALESCE(
+                (SELECT substr(s.root_id, instr(s.root_id, ':') + 1) FROM subagents s
+                 WHERE s.instance_id = instances.instance_id),
+                substr(instances.instance_id, length(instances.template_id) + 2))";
             if let Some(ref key) = q.key {
                 vals.push(SqlVal::Text(key.clone()));
                 sql.push_str(&format!(" AND {KEY} = ?{}", vals.len()));
@@ -3368,13 +3384,13 @@ impl BorrilStore for SqliteStore {
                     if marks.is_empty() {
                         sql.push_str(" AND 0");
                     } else {
-                        sql.push_str(&format!(" AND {KEY} IN ({})", marks.join(", ")));
+                        sql.push_str(&format!(" AND {SCOPE_KEY} IN ({})", marks.join(", ")));
                     }
                 }
                 Some(KeyScope::KeyPrefix(ref prefix)) => {
                     vals.push(SqlVal::Text(prefix.clone()));
                     let n = vals.len();
-                    sql.push_str(&format!(" AND substr({KEY}, 1, length(?{n})) = ?{n}"));
+                    sql.push_str(&format!(" AND substr({SCOPE_KEY}, 1, length(?{n})) = ?{n}"));
                 }
                 None => {}
             }
@@ -3505,7 +3521,24 @@ impl BorrilStore for SqliteStore {
                 )
                 .optional()
                 .map_err(map_sql_err)?
-                .ok_or_else(|| StoreError::Db(format!("source instance '{src_id}' not found")))?;
+                .ok_or_else(|| StoreError::InstanceNotFound {
+                    instance_id: src_id.clone(),
+                })?;
+
+            let target_exists = tx
+                .query_row(
+                    "SELECT 1 FROM instances WHERE instance_id = ?1",
+                    params![dst_id],
+                    |_| Ok(()),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .is_some();
+            if target_exists {
+                return Err(StoreError::InstanceExists {
+                    instance_id: dst_id,
+                });
+            }
 
             let (
                 lifecycle,
@@ -5034,7 +5067,18 @@ impl BorrilStore for SqliteStore {
             };
 
             if p.prune_artifacts {
-                let (sql, vals) = build_delete("artifacts", None);
+                let (sql, vals) = build_delete(
+                    "artifacts",
+                    Some(
+                        "NOT EXISTS (SELECT 1 FROM instances i
+                                     WHERE i.instance_id = artifacts.instance_id
+                                       AND (instr(COALESCE(i.compaction_summary, ''), artifacts.artifact_id) > 0
+                                            OR EXISTS (SELECT 1 FROM frame_entries f
+                                                       WHERE f.instance_id = i.instance_id
+                                                         AND f.seq > i.checkpoint_seq
+                                                         AND instr(f.kind_json, artifacts.artifact_id) > 0)))",
+                    ),
+                );
                 stats.artifacts_deleted = tx
                     .execute(&sql, rusqlite::params_from_iter(vals))
                     .map_err(map_sql_err)? as u64;

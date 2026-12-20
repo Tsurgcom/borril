@@ -1755,6 +1755,7 @@ Answers the approval a waiting subagent of a session asks for and waits for its 
 
 **Raises:**
 
+- `ValueError`: `decision` grants the tool for the session, which a subagent's approval can't do.
 - `BorrilRpcError`: The session has no such subagent, it isn't waiting for `interaction_id`, or a turn of the session still waits on it.
 
 ### BorrilClient.subagent_discard()
@@ -2218,7 +2219,7 @@ Stores or replaces a memory entry in a session's vault.
 | `category` | `str` | `'episodic'` | Memory category, such as `"episodic"`. |
 | `confidence` | `float` | `1.0` | Confidence from 0 to 1. |
 | `created_at_ms` | `int` | `0` | Creation time in epoch milliseconds. |
-| `namespace` | `str \| None` | `None` | Vault namespace; defaults to `vault:<instance_id>`, or `instance_id` itself when it already starts with `vault:`. |
+| `namespace` | `str \| None` | `None` | Vault namespace, of the form `vault:<template_id>:<key>`; defaults to `vault:<instance_id>`, or `instance_id` itself when it already starts with `vault:`. |
 
 **Returns:** The daemon's reply, with `ok` and the entry's `id`.
 

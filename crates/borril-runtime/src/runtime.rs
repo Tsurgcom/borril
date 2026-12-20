@@ -151,7 +151,7 @@ pub enum RuntimeError {
     UnknownTemplate(String),
     #[error("provider '{0}' is not registered")]
     UnknownProvider(String),
-    #[error("registration validation failed: {0}")]
+    #[error("{0}")]
     Validation(String),
     #[error("template '{parent}' does not allow spawning subagent '{child}'")]
     SubagentNotAllowed { parent: String, child: String },
@@ -292,6 +292,21 @@ fn value_contains_nul(value: &serde_json::Value) -> bool {
     }
 }
 
+pub(crate) fn validate_answer(
+    interaction_id: &str,
+    decision: &ResumeDecision,
+    answerer: &borril_kernel::Answerer,
+) -> Result<(), RuntimeError> {
+    if serde_json::to_value((interaction_id, decision, answerer))
+        .is_ok_and(|v| value_contains_nul(&v))
+    {
+        return Err(RuntimeError::Validation(
+            "the answer contains a NUL character".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_plan_exit_mode(mode: Option<PermissionMode>) -> Result<(), RuntimeError> {
     if mode == Some(PermissionMode::Plan) {
         return Err(RuntimeError::Validation(
@@ -424,7 +439,7 @@ impl RuntimeInner {
         Ok(())
     }
 
-    fn release_answer(&self, instance: &InstanceId, interaction_id: &str) {
+    pub(crate) fn release_answer(&self, instance: &InstanceId, interaction_id: &str) {
         let mut answers = self.answers.lock().unwrap_or_else(|e| e.into_inner());
         let key = instance.canonical();
         if answers
@@ -909,6 +924,7 @@ impl RuntimeInner {
             if self.is_shutting_down() {
                 return Err(RuntimeError::Draining);
             }
+            self.template_entry(&target.template_id).await?;
             let turn_id = format!("bus_{}", Uuid::new_v4().simple());
             let env = Envelope {
                 turn_id: turn_id.clone(),
@@ -2942,6 +2958,25 @@ impl BorrilRuntime {
         Ok((turn_id, agent_events))
     }
 
+    pub(crate) async fn resume_agent_events_for_session(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: impl Into<String>,
+        answerer: borril_kernel::Answerer,
+    ) -> Result<(String, AgentEventSubscription), RuntimeError> {
+        let (turn_id, _, agent_events, _) = self
+            .resume_events_inner(
+                instance_id,
+                interaction_id.into(),
+                ResumeDecision::Approve,
+                None,
+                answerer,
+                true,
+            )
+            .await?;
+        Ok((turn_id, agent_events))
+    }
+
     async fn resume_events_inner(
         &self,
         instance_id: &InstanceId,
@@ -2951,13 +2986,7 @@ impl BorrilRuntime {
         answerer: borril_kernel::Answerer,
         for_session: bool,
     ) -> Result<(String, EventSubscription, AgentEventSubscription, bool), RuntimeError> {
-        if serde_json::to_value((&interaction_id, &decision, &answerer))
-            .is_ok_and(|v| value_contains_nul(&v))
-        {
-            return Err(RuntimeError::Validation(
-                "the answer contains a NUL character".into(),
-            ));
-        }
+        validate_answer(&interaction_id, &decision, &answerer)?;
         let (turn_id, session_grant) = match self
             .answer_interaction(
                 instance_id,
@@ -4188,7 +4217,7 @@ impl BorrilRuntime {
                             .template_id
                             .as_ref()
                             .is_some_and(|filter| filter != tpl)
-                            || !query.admits_key(key)
+                            || query.key.as_deref().is_some_and(|k| k != key)
                         {
                             return None;
                         }
@@ -4203,6 +4232,11 @@ impl BorrilRuntime {
             };
             let mut rows = Vec::with_capacity(resident_entries.len());
             for (id, live_turn) in resident_entries {
+                if let Some(scope) = &query.scope
+                    && !scope.admits(&self.session_key(&id).await?)
+                {
+                    continue;
+                }
                 if let Some(mut info) = self.inner.store.inspect_instance(&id).await? {
                     if query
                         .lifecycle
@@ -4346,6 +4380,13 @@ impl BorrilRuntime {
     }
 
     pub async fn fork(&self, source: &InstanceId, target: &InstanceId) -> Result<(), RuntimeError> {
+        if source == target {
+            return Err(RuntimeError::Validation(format!(
+                "cannot fork instance '{}' onto itself",
+                source.canonical()
+            )));
+        }
+        self.inner.template_entry(&target.template_id).await?;
         let _src_lock = self.inner.acquire_instance_lock(source).await;
         let allow_idle_active = {
             let map = self.inner.residents.read().await;
@@ -4369,11 +4410,17 @@ impl BorrilRuntime {
         };
         self.inner.reject_if_deleting(source)?;
         self.inner.reject_if_deleting(target)?;
-        Ok(self
-            .inner
+        self.inner
             .store
             .fork_instance(source, target, allow_idle_active, now_epoch_ms())
-            .await?)
+            .await
+            .map_err(|e| match e {
+                StoreError::InstanceNotFound { instance_id } => RuntimeError::NotFound(instance_id),
+                StoreError::InstanceExists { instance_id } => RuntimeError::Validation(format!(
+                    "target instance '{instance_id}' already exists"
+                )),
+                other => RuntimeError::Store(other),
+            })
     }
 
     pub async fn events_since(
@@ -4394,17 +4441,35 @@ impl BorrilRuntime {
             .namespace
             .strip_prefix("vault:")
             .and_then(|id| id.split_once(':'))
-            .map(|(template_id, key)| InstanceId::new(template_id, key));
-        match owner {
-            Some(owner) => {
-                self.inner
-                    .admitted(&owner, || async {
-                        Ok(self.inner.store.vault_insert(entry).await?)
-                    })
-                    .await
-            }
-            None => Ok(self.inner.store.vault_insert(entry).await?),
+            .map(|(template_id, key)| InstanceId::new(template_id, key))
+            .filter(|owner| owner.validate().is_ok())
+            .ok_or_else(|| {
+                RuntimeError::Validation(format!(
+                    "vault namespace '{}' must be 'vault:AGENT:KEY'",
+                    entry.namespace
+                ))
+            })?;
+        if entry.id.trim().is_empty() {
+            return Err(RuntimeError::Validation(
+                "a vault entry needs a non-empty id".into(),
+            ));
         }
+        if entry.content.trim().is_empty() {
+            return Err(RuntimeError::Validation(
+                "a vault entry needs non-empty content".into(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&entry.confidence) {
+            return Err(RuntimeError::Validation(format!(
+                "vault confidence {} must be between 0 and 1",
+                entry.confidence
+            )));
+        }
+        self.inner
+            .admitted(&owner, || async {
+                Ok(self.inner.store.vault_insert(entry).await?)
+            })
+            .await
     }
 
     pub async fn vault_recall(

@@ -241,7 +241,7 @@ Each returns the `TurnStream` of the resumed turn.
 | --- | --- |
 | `approve(interaction_id)` | Lets the waiting call run. |
 | `reject(interaction_id, reason)` | Refuses it. The model reads the reason. |
-| `approve_for_session(interaction_id, tool)` | Approves and lets this tool run without asking for the rest of the session. |
+| `approve_for_session(interaction_id)` | Approves and lets the pending call's tool run without asking for the rest of the session, once this answer wins. |
 | `approve_with_rule(interaction_id, RuleScope, PermissionRule)` | Approves and adds a rule. `suggested_rule(&interaction)` proposes one. |
 | `answer(interaction_id, Vec<DialogAnswer>)` | Answers a question the model asked with `ask_user`. |
 | `approve_plan(interaction_id, Option<PermissionMode>)` | Approves a plan from plan mode and leaves plan mode. |

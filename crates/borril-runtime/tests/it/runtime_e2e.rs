@@ -3008,6 +3008,100 @@ async fn e2e_eve_auto_recall_outside_history_and_hermes_background_review() {
 }
 
 #[tokio::test]
+async fn a_background_review_slower_than_the_idle_window_still_saves_its_memory() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let primary = Arc::new(
+        ScriptedProvider::new(
+            "primary",
+            vec![
+                vec![
+                    ProviderEvent::TextDelta("Noted.".into()),
+                    ProviderEvent::Completed {
+                        stop_reason: StopReason::EndTurn,
+                        usage: TokenUsage::default(),
+                    },
+                ],
+                vec![
+                    ProviderEvent::TextDelta(
+                        r#"{"memories": [{"category": "preference", "content": "likes marmalade"}]}"#
+                            .into(),
+                    ),
+                    ProviderEvent::Completed {
+                        stop_reason: StopReason::EndTurn,
+                        usage: TokenUsage::default(),
+                    },
+                ],
+            ],
+        )
+        .with_token_delay(Duration::from_millis(300)),
+    );
+    let judge = Arc::new(
+        ScriptedProvider::new("judge", vec![]).with_judge_scripts(vec![vec![
+            ProviderEvent::TextDelta("APPROVE the user shared a preference".into()),
+            ProviderEvent::Completed {
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        ]]),
+    );
+    let rt = BorrilRuntime::new(store.clone(), OutputHygiene::default());
+    rt.register_provider(primary.clone()).await;
+    rt.register_provider(judge).await;
+
+    let mut tpl = build_template();
+    tpl.tools.clear();
+    tpl.allowed_subagents.clear();
+    tpl.model_policy = ModelPolicy {
+        primary: ModelRef {
+            provider: "primary".into(),
+            model: "mock-primary".into(),
+            reasoning_effort: None,
+        },
+        utility: Some(ModelRef {
+            provider: "judge".into(),
+            model: "mock-judge".into(),
+            reasoning_effort: None,
+        }),
+        fallback: None,
+        switchable: Vec::new(),
+    };
+    tpl.budget_policy.idle_evict_ms = 100;
+    tpl.background_review = true;
+    rt.register_template(tpl).await.unwrap();
+
+    let id = InstanceId::new("tutor", "slow-review");
+    let (_, mut rx) = rt
+        .dispatch(
+            &id,
+            "ask",
+            json!({"message": "I like marmalade."}),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let (_, outcome) = wait_for_turn_finished(&mut rx).await;
+    assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+
+    let vault_ns = format!("vault:{}", id.canonical());
+    let mut recalled = Vec::new();
+    for _ in 0..200 {
+        recalled = store.vault_recall(&vault_ns, "marmalade", 5).await.unwrap();
+        if !recalled.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        recalled.len(),
+        1,
+        "the review outlives the idle window instead of being cancelled by hibernation"
+    );
+    assert_eq!(primary.seen_requests().len(), 2);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn e2e_otel_genai_spans_emitted_to_jsonl_for_chat_tool_recall_and_compact() {
     let tmp_path = std::env::temp_dir().join(format!(
         "borril-runtime-otel-e2e-{}.jsonl",

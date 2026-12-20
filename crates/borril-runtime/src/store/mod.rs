@@ -7,8 +7,8 @@ pub mod sqlite;
 pub mod upgrade;
 
 pub(crate) use shared::{
-    TRACE_JUDGE_CALL, TRACE_MODEL_CALL, TRACE_PROACTIVE_CHECK, TRACE_REVIEW_CALL,
-    TRACE_SUBAGENT_MODEL_CALL, TRACE_WEB_SEARCH_CALL,
+    TRACE_COMPACTION_CALL, TRACE_JUDGE_CALL, TRACE_MODEL_CALL, TRACE_PROACTIVE_CHECK,
+    TRACE_REVIEW_CALL, TRACE_SUBAGENT_MODEL_CALL, TRACE_WEB_SEARCH_CALL,
 };
 
 use async_trait::async_trait;
@@ -41,6 +41,10 @@ pub enum StoreError {
     ScheduleLimit { instance_id: String, limit: usize },
     #[error("instance '{instance_id}' has {pending} messages waiting to run")]
     MailboxBusy { instance_id: String, pending: u64 },
+    #[error("instance '{instance_id}' has nothing stored")]
+    InstanceNotFound { instance_id: String },
+    #[error("instance '{instance_id}' already exists")]
+    InstanceExists { instance_id: String },
     #[error("{0}")]
     InvalidId(String),
     #[error("transient database busy/locked: {0}")]
@@ -114,7 +118,8 @@ pub struct RetentionPolicy {
     pub created_before_ms: Option<u64>,
     /// Prunes only this instance's rows; `None` prunes every instance.
     pub instance_id: Option<String>,
-    /// Prunes stored artifacts.
+    /// Prunes stored artifacts, keeping those the instance's live context or compaction summary
+    /// still names.
     pub prune_artifacts: bool,
     /// Prunes model call traces.
     pub prune_traces: bool,
@@ -832,17 +837,9 @@ pub struct InstanceListQuery {
     /// Only the instance with this exact key, under any template the other filters allow.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// Only instances whose key the scope admits.
+    /// Only instances whose session key the scope admits: a subagent's is its root's key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<KeyScope>,
-}
-
-impl InstanceListQuery {
-    /// Returns whether the `key` and `scope` filters admit an instance with this key.
-    pub fn admits_key(&self, key: &str) -> bool {
-        self.key.as_deref().is_none_or(|k| k == key)
-            && self.scope.as_ref().is_none_or(|scope| scope.admits(key))
-    }
 }
 
 /// The keys a scoped connection may reach.

@@ -135,6 +135,10 @@ pub enum HostEvent {
         turn_id: String,
         call_id: String,
         tool_name: String,
+        /// The validated arguments, credentials masked by the runtime before it emits the
+        /// event; null in events stored before they were recorded.
+        #[serde(default)]
+        args: Value,
     },
     ToolFinished {
         turn_id: String,

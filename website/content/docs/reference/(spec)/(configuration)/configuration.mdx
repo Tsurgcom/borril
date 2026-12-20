@@ -57,7 +57,7 @@ A profile table accepts only `limits`, `permissions` and `mcp`.
 
 ## Catalog
 
-`[catalog]` takes the same keys as a [catalog file](/docs/reference/model-catalog#file-format): `version`, `model_defaults` and `providers`. It is checked strictly: any key the catalog format doesn't define is an error.
+`[catalog]` takes the same keys as a [catalog file](/docs/reference/model-catalog#file-format): `version`, `model_defaults` and `providers`, including the long pricing names such as `input_per_mtok_usd`. It is checked strictly: any key the catalog format doesn't define is an error.
 
 ```toml
 [catalog.providers.local]

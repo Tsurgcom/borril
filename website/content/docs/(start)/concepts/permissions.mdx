@@ -296,7 +296,7 @@ Rules are held in memory and never written to the store. Developer rules live in
 
 When a person answers an approval with "always allow", Borril adds a conversation rule built from the call: the first two words of a command followed by ` *`, such as `bash(git status *)`, the exact path, the URL's host or the exact value, or the bare tool name when the tool declares no subject. The space keeps the rule to the approved program and subcommand: approving `ps` adds `bash(ps *)`, which allows `ps aux` but not `psql`. `Session.suggest_rule` (Python) and `Session::suggested_rule` (Rust) return that rule so you can show it before adding it. Borril suggests no rule for a compound command, for a command that matches the shell floor, or for a command that runs other code, such as an interpreter, `env`, `sudo`, `xargs`, `find` or `sed`, because a prefix rule on any of them would allow arbitrary code. Those calls are approved once, and so is a call whose path, value or host contains `*`, `?` or `[`, which a rule would read as a wildcard.
 
-Rust also has `Session::approve_for_session`, which approves the call and grants the tool by name for the rest of the session. A grant runs the tool without asking in every mode except `plan`.
+Rust also has `Session::approve_for_session`, which approves the call and grants its tool for the rest of the session once that answer wins. A grant runs the tool without asking in every mode except `plan`.
 
 ## Checks that always apply
 

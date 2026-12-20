@@ -32,7 +32,7 @@ models_files = []
 # [catalog.providers.local.models.my-model]
 # context_window = 32768
 # max_output_tokens = 4096
-# pricing = { input = 0.10, output = 0.40 }   # dollars per million tokens
+# pricing = { input = 0.10, output = 0.40 }   # dollars per million tokens; input_per_mtok_usd etc. also work
 
 # Limits take a number or "unlimited". Dollar amounts take a number of dollars, such as 2.5.
 # The wrap-up settings take no "unlimited": wrap_up_warning_at is a fraction from 0 to 1,
@@ -116,8 +116,7 @@ rules = []
 # Unix socket to listen on (--socket).
 # socket = "/run/borril/borril.sock"
 
-# UIDs allowed to connect to the socket (--allow-uid, repeatable). Empty allows only the
-# daemon's own UID.
+# UIDs allowed to connect to the socket besides the daemon's own (--allow-uid, repeatable).
 # allowed_uids = [1000]
 
 # Directory of sandbox workspaces (--sandbox-root). Production needs it, or sandbox = false.

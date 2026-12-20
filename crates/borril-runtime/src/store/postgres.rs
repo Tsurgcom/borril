@@ -18,6 +18,7 @@ use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 
 use self::conn::{Pool, map_pg_err};
+use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, SCHEDULE_COLUMNS,
     SCHEMA_VERSION, SUBAGENT_COLUMNS, SubagentRow, cap_from_sql, cap_to_sql, event_turn_id,
@@ -657,6 +658,16 @@ async fn insert_vault_entry<C: GenericClient>(
 }
 
 async fn insert_artifact(tx: &Transaction<'_>, art: &ArtifactRecord) -> Result<(), StoreError> {
+    let owner = tx
+        .query_opt(
+            "SELECT instance_id FROM artifacts WHERE artifact_id = $1 FOR UPDATE",
+            &[&art.artifact_id],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    if owner.is_some_and(|row| row.get::<_, String>(0) != art.instance_id) {
+        return Err(artifact_owned_elsewhere(&art.artifact_id));
+    }
     if art.bookmark_key.is_some() {
         tx.execute(
             "DELETE FROM artifacts
@@ -2351,6 +2362,10 @@ impl BorrilStore for PostgresStore {
         } else {
             query.limit.min(500)
         } as i64;
+        const SCOPE_KEY: &str = "COALESCE(
+            (SELECT substr(s.root_id, strpos(s.root_id, ':') + 1) FROM subagents s
+             WHERE s.instance_id = instances.instance_id),
+            substr(instances.instance_id, length(instances.template_id) + 2))";
         let client = self.pool.get().await?;
         let rows = client
             .query(
@@ -2360,10 +2375,8 @@ impl BorrilStore for PostgresStore {
                        AND ($2::text IS NULL OR lifecycle = $2::text)
                        AND ($5::text IS NULL
                             OR substr(instance_id, length(template_id) + 2) = $5::text)
-                       AND ($6::text[] IS NULL
-                            OR substr(instance_id, length(template_id) + 2) = ANY($6::text[]))
-                       AND ($7::text IS NULL
-                            OR starts_with(substr(instance_id, length(template_id) + 2), $7::text))
+                       AND ($6::text[] IS NULL OR {SCOPE_KEY} = ANY($6::text[]))
+                       AND ($7::text IS NULL OR starts_with({SCOPE_KEY}, $7::text))
                      ORDER BY last_active_at_ms DESC LIMIT $3 OFFSET $4"
                 ),
                 &[
@@ -2447,7 +2460,19 @@ impl BorrilStore for PostgresStore {
             )
             .await
             .map_err(map_pg_err)?
-            .ok_or_else(|| StoreError::Db(format!("source instance '{src_id}' not found")))?;
+            .ok_or_else(|| StoreError::InstanceNotFound {
+                instance_id: src_id.clone(),
+            })?;
+        let target_exists = tx
+            .query_opt("SELECT 1 FROM instances WHERE instance_id = $1", &[&dst_id])
+            .await
+            .map_err(map_pg_err)?
+            .is_some();
+        if target_exists {
+            return Err(StoreError::InstanceExists {
+                instance_id: dst_id,
+            });
+        }
         let lifecycle: &str = row.get(0);
         if lifecycle == "deleting" {
             return Err(StoreError::Db(format!(
@@ -3776,7 +3801,16 @@ impl BorrilStore for PostgresStore {
             ..
         } = &mut stats;
         if policy.prune_artifacts {
-            let (sql, vals) = build_delete("artifacts", "TRUE");
+            let (sql, vals) = build_delete(
+                "artifacts",
+                "NOT EXISTS (SELECT 1 FROM instances i
+                             WHERE i.instance_id = artifacts.instance_id
+                               AND (strpos(COALESCE(i.compaction_summary, ''), artifacts.artifact_id) > 0
+                                    OR EXISTS (SELECT 1 FROM frame_entries f
+                                               WHERE f.instance_id = i.instance_id
+                                                 AND f.seq > i.checkpoint_seq
+                                                 AND strpos(f.kind_json, artifacts.artifact_id) > 0)))",
+            );
             jobs.push((artifacts_deleted, sql, vals));
         }
         if policy.prune_traces {

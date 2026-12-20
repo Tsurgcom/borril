@@ -1227,7 +1227,7 @@ class BorrilClient:
             await self.register_template(template)
         for template_id, params in simple_templates:
             await self._send_upsert_template(template_id, params)
-        if include_hooks and self._hooks:
+        if include_hooks:
             await self.register_hooks()
 
     def _require_protocol(self, feature: str, required: str) -> None:
@@ -3536,9 +3536,13 @@ class BorrilClient:
             How the run ended.
 
         Raises:
+            ValueError: `decision` grants the tool for the session, which a
+                subagent's approval can't do.
             BorrilRpcError: The session has no such subagent, it isn't waiting for
                 `interaction_id`, or a turn of the session still waits on it.
         """
+        if decision.for_session:
+            raise ValueError("a subagent's approval can't grant a tool for the session")
         res = await self._rpc(
             "subagent.answer",
             {
@@ -4324,7 +4328,8 @@ class BorrilClient:
             category: Memory category, such as `"episodic"`.
             confidence: Confidence from 0 to 1.
             created_at_ms: Creation time in epoch milliseconds.
-            namespace: Vault namespace; defaults to `vault:<instance_id>`,
+            namespace: Vault namespace, of the form
+                `vault:<template_id>:<key>`; defaults to `vault:<instance_id>`,
                 or `instance_id` itself when it already starts with `vault:`.
 
         Returns:

@@ -1,9 +1,22 @@
 use crate::profile::{LimitName, Profile};
-use crate::runtime::{BorrilRuntime, RuntimeError};
+use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
 use borril_kernel::{ModelRef, PermissionMode, TemplateSpec};
 
 fn refused(message: String) -> RuntimeError {
     RuntimeError::Validation(format!("production profile: {message}"))
+}
+
+impl RuntimeInner {
+    pub(crate) fn permitted_mode(&self, mode: PermissionMode) -> PermissionMode {
+        let config = self.config_snapshot();
+        if mode == PermissionMode::AllowAll
+            && config.limits.profile() == Profile::Production
+            && !config.allow_all_confirmed
+        {
+            return PermissionMode::Ask;
+        }
+        mode
+    }
 }
 
 impl BorrilRuntime {

@@ -1022,6 +1022,7 @@ async fn subscription_catches_new_outbox_records_without_a_turn_pump() {
             turn_id: turn.into(),
             call_id: "marker".into(),
             tool_name: "marker".into(),
+            args: serde_json::Value::Null,
         },
         stream_seq: 5,
         event_seq: 2,

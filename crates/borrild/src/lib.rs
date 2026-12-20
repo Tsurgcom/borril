@@ -424,6 +424,31 @@ pub(crate) fn reserved_plugin_error(name: &str) -> Option<String> {
     })
 }
 
+const ACCEPT_RETRY_PAUSE: Duration = Duration::from_millis(100);
+
+#[derive(Default)]
+pub(crate) struct AcceptBackoff {
+    failing: bool,
+}
+
+impl AcceptBackoff {
+    pub(crate) fn failed(&mut self) -> bool {
+        !std::mem::replace(&mut self.failing, true)
+    }
+
+    pub(crate) fn succeeded(&mut self) {
+        self.failing = false;
+    }
+
+    pub(crate) async fn pause(&self, shutdown: &CancellationToken) {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {}
+            () = tokio::time::sleep(ACCEPT_RETRY_PAUSE) => {}
+        }
+    }
+}
+
 fn start_sandbox_sweeper(sandbox: SandboxPlugin, every: Duration, stop: CancellationToken) {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(every.max(Duration::from_millis(10)));
@@ -438,14 +463,15 @@ fn start_sandbox_sweeper(sandbox: SandboxPlugin, every: Duration, stop: Cancella
             match tokio::task::spawn_blocking(move || sweeper.sweep_expired_workspaces()).await {
                 Ok(Ok(report)) => {
                     for (dir, error) in report.failed {
-                        eprintln!(
-                            "borrild could not remove the expired workspace {}: {error}",
-                            dir.display()
+                        tracing::warn!(
+                            workspace = %dir.display(),
+                            error = %error,
+                            "could not remove an expired workspace"
                         );
                     }
                 }
-                Ok(Err(error)) => eprintln!("borrild workspace sweep failed: {error}"),
-                Err(error) => eprintln!("borrild workspace sweep failed: {error}"),
+                Ok(Err(error)) => tracing::warn!(error = %error, "workspace sweep failed"),
+                Err(error) => tracing::warn!(error = %error, "workspace sweep failed"),
             }
         }
     });
@@ -560,6 +586,7 @@ pub async fn run_daemon_with_config(
 
     let conn_shutdown = CancellationToken::new();
     let conn_sem = Arc::new(Semaphore::new(max_conns));
+    let mut backoff = AcceptBackoff::default();
 
     loop {
         tokio::select! {
@@ -570,13 +597,17 @@ pub async fn run_daemon_with_config(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _addr)) => {
+                        backoff.succeeded();
                         if let Err(err) = sys::verify_peer_uid(&stream, &allowed_uids) {
-                            eprintln!("borrild rejected unauthorized UDS peer: {err}");
+                            tracing::warn!(error = %err, "rejected an unauthorized UDS peer");
                             drop(stream);
                             continue;
                         }
                         let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
-                            eprintln!("borrild rejected connection: max_connections ({max_conns}) reached");
+                            tracing::warn!(
+                                max_connections = max_conns,
+                                "rejected a connection: max_connections reached"
+                            );
                             drop(stream);
                             continue;
                         };
@@ -589,7 +620,10 @@ pub async fn run_daemon_with_config(
                         });
                     }
                     Err(e) => {
-                        eprintln!("borrild accept error: {e}");
+                        if backoff.failed() {
+                            tracing::error!(error = %e, "accept failed; retrying until it succeeds");
+                        }
+                        backoff.pause(&shutdown).await;
                     }
                 }
             }

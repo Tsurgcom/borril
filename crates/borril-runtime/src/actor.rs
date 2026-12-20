@@ -740,8 +740,10 @@ async fn refresh_permissions(
         .as_ref()
         .map(|rt| rt.permission_scope(&state.id, policies))
         .unwrap_or_default();
+    let mode = own.unwrap_or(template.mode);
+    let mode = rt.as_ref().map_or(mode, |rt| rt.permitted_mode(mode));
     let permissions = crate::permissions::permission_settings(
-        own.unwrap_or(template.mode),
+        mode,
         policies,
         judge_available,
         handles.hooks.snapshot().await.is_some(),
@@ -1115,6 +1117,7 @@ enum CompactionTaskOutcome {
 }
 
 pub(crate) const IDLE_COMPACTION_MISSED_MARGIN_MS: u64 = 10_000;
+const REVIEW_EVICTION_HOLD_MS: u64 = 300_000;
 
 fn idle_compaction_deadline(last_model_call_ms: u64, ttl_secs: u32) -> (u64, u64) {
     let ttl_ms = u64::from(ttl_secs) * 1_000;
@@ -1148,6 +1151,7 @@ struct ActorExecutionState {
     active_yield_cancel: Option<CancellationToken>,
     active_recall_cancel: Option<CancellationToken>,
     active_review_cancel: Option<CancellationToken>,
+    active_review_done: Option<(CancellationToken, u64)>,
     active_proactive_cancel: Option<CancellationToken>,
     active_judge_cancel: Option<CancellationToken>,
     last_model_call_ms: Option<u64>,
@@ -1182,6 +1186,7 @@ impl ActorExecutionState {
             active_yield_cancel: None,
             active_recall_cancel: None,
             active_review_cancel: None,
+            active_review_done: None,
             active_proactive_cancel: None,
             active_judge_cancel: None,
             last_model_call_ms: None,
@@ -1209,9 +1214,18 @@ impl ActorExecutionState {
         if let Some(c) = self.active_review_cancel.take() {
             c.cancel();
         }
+        self.active_review_done = None;
         if let Some(c) = self.active_proactive_cancel.take() {
             c.cancel();
         }
+    }
+
+    fn review_holds_eviction(&self, now_ms: u64) -> bool {
+        self.active_review_done
+            .as_ref()
+            .is_some_and(|(done, started_ms)| {
+                !done.is_cancelled() && now_ms.saturating_sub(*started_ms) < REVIEW_EVICTION_HOLD_MS
+            })
     }
 
     fn cancel_judge(&mut self) {
@@ -2523,6 +2537,7 @@ impl<'a> ActorDriver<'a> {
                     Ok(()) => {
                         match self.handles.runtime.upgrade() {
                             Some(rt) => {
+                                rt.release_answer(&state.id, &interaction_id);
                                 let _inst_lock = rt.acquire_instance_lock(&state.id).await;
                                 self.cleanup.remove_now().await;
                             }
@@ -2712,12 +2727,15 @@ impl<'a> ActorDriver<'a> {
                             self.exec.cancel_background_review();
                             let review_cancel = CancellationToken::new();
                             self.exec.active_review_cancel = Some(review_cancel.clone());
+                            let review_done = CancellationToken::new();
+                            self.exec.active_review_done = Some((review_done.clone(), now));
                             spawn_background_review(
                                 state,
                                 self.handles,
                                 turn_id.clone(),
                                 turn_port_id,
                                 review_cancel,
+                                review_done,
                             )
                             .await;
                         }
@@ -3257,7 +3275,10 @@ impl<'a> ActorDriver<'a> {
                     tokio::spawn(fut);
                 }
             }
-            Effect::EmitHostEvent(ev) => {
+            Effect::EmitHostEvent(mut ev) => {
+                if let HostEvent::ToolStarted { args, .. } = &mut ev {
+                    *args = self.handles.hygiene.mask_value(std::mem::take(args));
+                }
                 let started = match &ev {
                     HostEvent::TurnStarted { turn_id, .. } => Some(turn_id.clone()),
                     _ => None,
@@ -3832,7 +3853,11 @@ async fn run_instance_actor_inner(
                             if state.idle_since_ms.is_none() {
                                 state.mark_idle(now_epoch_ms());
                             }
-                            Some(ActorInternalEvent::Kernel(KernelEvent::IdleTimerFired { now_ms: now_epoch_ms() }))
+                            if driver.exec.review_holds_eviction(now_epoch_ms()) {
+                                None
+                            } else {
+                                Some(ActorInternalEvent::Kernel(KernelEvent::IdleTimerFired { now_ms: now_epoch_ms() }))
+                            }
                         }
                     }
                 } else if state.active_turn.is_none() && state.lifecycle == LifecycleState::Suspended {
@@ -4791,12 +4816,13 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     if cancel.is_cancelled() {
                         return;
                     }
-                    let err_msg = e.to_string();
+                    let e = masked_provider_error(&hygiene, max_error_bytes, e);
                     telemetry.emit(GenAiSpan {
                         provider_name: Some(provider_id.clone()),
                         request_model: Some(model_name.clone()),
                         is_error: true,
-                        error_message: Some(err_msg),
+                        error_type: Some(provider_error_type(&e).into()),
+                        error_message: Some(e.to_string()),
                         ..GenAiSpan::for_turn(
                             &root_turn_id,
                             format!("chat {model_name}"),
@@ -4892,12 +4918,13 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     *session_slot.lock().await = Some(session);
                     return;
                 }
-                let err_msg = e.to_string();
+                let e = masked_provider_error(&hygiene, max_error_bytes, e);
                 telemetry.emit(GenAiSpan {
                     provider_name: Some(provider_id.clone()),
                     request_model: Some(model_name.clone()),
                     is_error: true,
-                    error_message: Some(err_msg),
+                    error_type: Some(provider_error_type(&e).into()),
+                    error_message: Some(e.to_string()),
                     ..GenAiSpan::for_turn(
                         &root_turn_id,
                         format!("chat {model_name}"),
@@ -4922,6 +4949,18 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             }
         };
 
+        let interrupted = InterruptedCallTrace {
+            store: store.clone(),
+            pricing: pricing.clone(),
+            instance_id: instance_id.canonical(),
+            turn_id: turn_id.clone(),
+            root_turn_id: root_turn_id.clone(),
+            step_index,
+            depth,
+            provider_id: provider_id.clone(),
+            model_name: model_name.clone(),
+            started,
+        };
         let mut scrubber = FenceScrubber::from_tags(&scrub_tags);
         let mut runaway = RunawayStreamWatch::default();
         let mut output_latched = false;
@@ -4939,6 +4978,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                 biased;
                 () = cancel.cancelled() => {
                     drop(stream);
+                    interrupted.record(&usage, "Cancelled");
                     session.reset_continuation("cancelled").await;
                     *session_slot.lock().await = Some(session);
                     return;
@@ -4955,6 +4995,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                         drop(stream);
                         session.reset_continuation("runaway_repetition").await;
                         *session_slot.lock().await = Some(session);
+                        interrupted.record(&usage, "RunawayRepetition");
                         telemetry.emit(GenAiSpan {
                             provider_name: Some(provider_id.clone()),
                             request_model: Some(model_name.clone()),
@@ -5236,12 +5277,13 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                 }
                 ProviderEvent::Error(err) => {
                     drop(stream);
-                    let err_msg = err.to_string();
+                    let err = masked_provider_error(&hygiene, max_error_bytes, err);
                     telemetry.emit(GenAiSpan {
                         provider_name: Some(provider_id.clone()),
                         request_model: Some(model_name.clone()),
                         is_error: true,
-                        error_message: Some(err_msg),
+                        error_type: Some(provider_error_type(&err).into()),
+                        error_message: Some(err.to_string()),
                         ..GenAiSpan::for_turn(
                             &root_turn_id,
                             format!("chat {model_name}"),
@@ -5255,6 +5297,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     if !matches!(err, ProviderError::AuthFatal { .. }) {
                         *session_slot.lock().await = Some(session);
                     }
+                    interrupted.record(&usage, "ProviderError");
                     let _ = internal_tx
                         .send(KernelEvent::ModelFailed {
                             request_id,
@@ -5273,6 +5316,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             let detail = "model stream closed before Completed event".to_string();
             session.reset_continuation("premature_eof").await;
             *session_slot.lock().await = Some(session);
+            interrupted.record(&usage, "PrematureEof");
             telemetry.emit(GenAiSpan {
                 provider_name: Some(provider_id.clone()),
                 request_model: Some(model_name.clone()),
@@ -5452,6 +5496,65 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             })
             .await;
     })
+}
+
+struct InterruptedCallTrace {
+    store: Arc<dyn BorrilStore>,
+    pricing: Arc<PricingRegistry>,
+    instance_id: String,
+    turn_id: String,
+    root_turn_id: String,
+    step_index: u32,
+    depth: u8,
+    provider_id: String,
+    model_name: String,
+    started: Instant,
+}
+
+impl InterruptedCallTrace {
+    fn record(&self, usage: &TokenUsage, outcome: &str) {
+        if *usage == TokenUsage::default() {
+            return;
+        }
+        let cost = self
+            .pricing
+            .calculate(&self.provider_id, &self.model_name, usage);
+        let record = TraceRecord {
+            step_index: self.step_index,
+            latency_ms: self.started.elapsed().as_millis() as u64,
+            payload: serde_json::json!({
+                "stop_reason": outcome,
+                "tool_calls": 0,
+                "depth": self.depth,
+                "cost_usd": cost.total_usd,
+                "cache_savings_usd": cost.cache_savings_usd,
+                "pricing_known": cost.pricing_known,
+            }),
+            ..TraceRecord::new(
+                self.instance_id.clone(),
+                self.turn_id.clone(),
+                self.root_turn_id.clone(),
+                if self.depth > 0 {
+                    TRACE_SUBAGENT_MODEL_CALL
+                } else {
+                    TRACE_MODEL_CALL
+                },
+                now_epoch_ms(),
+            )
+            .with_model_usage(
+                self.provider_id.clone(),
+                self.model_name.clone(),
+                usage,
+                cost.cost_microdollars,
+            )
+        };
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            if let Err(error) = store.append_turn_trace(&record).await {
+                tracing::warn!(%error, "interrupted model call trace not recorded; daily spend will undercount it");
+            }
+        });
+    }
 }
 
 fn session_capabilities_max_output(provider: &dyn ModelProvider, model: &str) -> u32 {
@@ -5788,7 +5891,9 @@ async fn spawn_background_review(
     turn_id: String,
     port_id: String,
     cancel: CancellationToken,
+    done: CancellationToken,
 ) {
+    let finished = done.drop_guard();
     let review = borril_kernel::background_memory_review(state);
     if review == borril_kernel::BackgroundMemoryReview::Drop {
         return;
@@ -5833,6 +5938,7 @@ async fn spawn_background_review(
     let runtime = handles.runtime.upgrade();
 
     let fut = async move {
+        let _finished = finished;
         if cancel.is_cancelled() {
             return;
         }
@@ -6060,6 +6166,50 @@ fn stop_reason_label(sr: StopReason) -> String {
 fn signal_prefix_leader(gate: &mut Option<PrefixGateRole>) {
     if let Some(PrefixGateRole::Leader(leader)) = gate.as_mut() {
         leader.signal_warmed();
+    }
+}
+
+fn masked_provider_error(
+    hygiene: &OutputHygiene,
+    max_bytes: usize,
+    err: ProviderError,
+) -> ProviderError {
+    let mask = |detail: String| hygiene.sanitize_error(&detail, max_bytes);
+    match err {
+        ProviderError::TransientRateLimit { retry_after_ms } => {
+            ProviderError::TransientRateLimit { retry_after_ms }
+        }
+        ProviderError::TransientNetwork { detail } => ProviderError::TransientNetwork {
+            detail: mask(detail),
+        },
+        ProviderError::ContextOverflow {
+            limit_tokens,
+            detail,
+        } => ProviderError::ContextOverflow {
+            limit_tokens,
+            detail: mask(detail),
+        },
+        ProviderError::ContentFiltered { detail } => ProviderError::ContentFiltered {
+            detail: mask(detail),
+        },
+        ProviderError::InvalidRequest { detail } => ProviderError::InvalidRequest {
+            detail: mask(detail),
+        },
+        ProviderError::AuthFatal { detail } => ProviderError::AuthFatal {
+            detail: mask(detail),
+        },
+    }
+}
+
+fn provider_error_type(err: &ProviderError) -> &'static str {
+    match err {
+        ProviderError::TransientRateLimit { .. } => "rate_limit",
+        ProviderError::TransientNetwork { .. } if err.is_overloaded() => "overloaded",
+        ProviderError::TransientNetwork { .. } => "transient_network",
+        ProviderError::ContextOverflow { .. } => "context_overflow",
+        ProviderError::ContentFiltered { .. } => "content_filtered",
+        ProviderError::InvalidRequest { .. } => "invalid_request",
+        ProviderError::AuthFatal { .. } => "auth",
     }
 }
 

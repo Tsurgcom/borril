@@ -127,7 +127,9 @@ impl BorrilRuntime {
     }
 
     /// Returns the permission mode the session's next call is decided in: its own mode if the
-    /// host set one, else its template's.
+    /// host set one, else its template's. Under the production profile without
+    /// [`set_allow_all_confirmed`](Self::set_allow_all_confirmed), a stored
+    /// [`PermissionMode::AllowAll`] is reported and enforced as [`PermissionMode::Ask`].
     ///
     /// # Errors
     ///
@@ -141,7 +143,8 @@ impl BorrilRuntime {
             .inspect_instance(instance_id)
             .await?
             .and_then(|inspection| inspection.permission_mode);
-        Ok(own.unwrap_or_else(|| self.template_permission_mode(&instance_id.template_id)))
+        let mode = own.unwrap_or_else(|| self.template_permission_mode(&instance_id.template_id));
+        Ok(self.inner().permitted_mode(mode))
     }
 }
 

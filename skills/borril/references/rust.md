@@ -118,7 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Tools
 
-- The args type derives `Deserialize` and `JsonSchema`. Its `///` comment is the tool description; each field's `///` is the parameter description. `Option<T>` fields are optional. `borril_runtime::args_schema::<Args>()` shows what the model sees.
+- The args type derives `Deserialize` and `JsonSchema`. Its `///` comment is the tool description; each field's `///` is the parameter description. `Option<T>` fields are optional. `borril_runtime::args_schema::<Args>()` shows what the model sees. Args must be a struct with named fields: an enum or newtype `Args` is refused at registration because providers need an object schema, so put the enum in a field.
 - Return `Result<T, ToolError>` where `T: Serialize` (JSON), `String` (text) or `ToolOutput` (`ToolOutput::text(..).with_details(json!(..))`; details go to people, never the model).
 - `ToolError::model(msg)` (or `?` on `String`, `&str`, `io::Error`, `serde_json::Error`): the model reads it and can retry. `ToolError::fatal(msg)`: ends the turn. Arguments that don't deserialize go back to the model without calling the function.
 - `ToolCx`: `cx.session.key` (scope data by user), `cx.cancel` (cancellation token), `cx.progress.send_text(..)`, `cx.notices.send(..)`, `cx.approved`, `cx.plan_mode`.
@@ -167,7 +167,7 @@ if let TurnOutcome::Suspended { interaction, .. } = &result.outcome {
 }
 ```
 
-Answer with `approve`, `reject(id, reason)`, `approve_for_session(id, tool)` (Rust only), `approve_with_rule(..)` + `suggested_rule(..)`, `answer(id, Vec<DialogAnswer>)` for `ask_user` (use `borril_runtime::interaction_dialog(&interaction)`), or `approve_plan(id, Some(PermissionMode::Ask))`. Each returns a `TurnStream`. A suspended session hibernates; nothing waits in memory.
+Answer with `approve`, `reject(id, reason)`, `approve_for_session(id)` (grants the pending call's tool once the answer wins), `approve_with_rule(..)` + `suggested_rule(..)`, `answer(id, Vec<DialogAnswer>)` for `ask_user` (use `borril_runtime::interaction_dialog(&interaction)`), or `approve_plan(id, Some(PermissionMode::Ask))`. Each returns a `TurnStream`. A suspended session hibernates; nothing waits in memory.
 
 ## Storage
 

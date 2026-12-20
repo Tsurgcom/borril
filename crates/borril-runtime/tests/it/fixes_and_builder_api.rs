@@ -2501,7 +2501,7 @@ async fn embedder_builder_typed_tool_validation_progress_approval_and_rich_event
     );
 
     let mut s1_resumed = session
-        .approve_for_session(approval_id.unwrap(), "calc")
+        .approve_for_session(approval_id.unwrap())
         .await
         .unwrap();
     let mut saw_progress = false;
@@ -2662,6 +2662,33 @@ fn failed_turn(result: Result<TurnResult, RuntimeError>) -> TurnResult {
         Err(RuntimeError::TurnFailed(result)) => *result,
         other => panic!("expected a failed turn, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_bus_message_to_an_unregistered_agent_is_refused_before_it_is_queued() {
+    let store = Arc::new(borril_runtime::SqliteStore::open_in_memory().unwrap());
+    let rt = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(Arc::new(ScriptedProvider::new("mock", Vec::new())))
+        .agent(AgentDef::new("notes").model("mock/m1"))
+        .build()
+        .await
+        .unwrap();
+    let ghost = InstanceId::new("ghost", "x");
+    let refused = rt
+        .send_bus_message(
+            &InstanceId::new("notes", "u"),
+            &ghost,
+            "chat",
+            json!({"message": "ping"}),
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(RuntimeError::UnknownTemplate(ref t)) if t == "ghost"),
+        "{refused:?}"
+    );
+    assert_eq!(store.pending_mailbox_count(&ghost).await.unwrap(), 0);
+    rt.shutdown().await;
 }
 
 #[tokio::test]

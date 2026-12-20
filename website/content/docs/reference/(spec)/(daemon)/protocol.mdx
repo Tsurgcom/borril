@@ -442,14 +442,16 @@ Strict. Registers an agent from the runtime's full template structure: `id`, `ve
 | --- | --- | --- | --- |
 | `hooks` | list | `[]` | Hooks to receive: `before_provider_request`, `before_tool`, `after_tool`, `on_yield`, `before_compact`, `after_compact`. |
 | `timeout_ms` | number | `15000` | Time the host has to answer. |
-| `hook_timeouts_ms` | object | `{}` | Per-hook timeouts. |
+| `hook_timeouts_ms` | object | `{}` | Per-hook timeouts, keyed by hook name. An unknown name fails with `-32602`. |
 | `on_error` | object | `{}` | Per hook, `"deny"` (fail closed) or `"allow"` when the host fails or times out. |
 
 Result: `{"ok": true, "hooks", "timeout_ms"}`. See [`host.invoke_hook`](#hostinvoke_hook).
 
+A host's hooks outlive its connection, so a call that comes while it is away fails as `on_error` says. A host that connects again under the same `host_id` keeps them until it calls `registry.register_hooks` again; `hooks: []` drops them. The Python SDK sends its current list, empty included, every time it connects. `active_hooks` in `daemon.stats` counts these kept hooks too.
+
 ### registry.list
 
-Param `include`: a list of sections to return, out of `providers`, `skills`, `tools`, `mounts`, `templates`, `plugins`, `hooks` and `catalog`. Unset, all of them. The result has one key per section.
+Param `include`: a list of sections to return, out of `providers`, `skills`, `tools`, `mounts`, `templates`, `plugins`, `pricing`, `hooks` and `catalog`. Unset, all of them except `catalog`, which is large and returned only when named. An unknown section name is refused with `-32602`. The result has one key per section.
 
 ## Turns
 
@@ -478,7 +480,7 @@ Params `instance_id` and `content` (string), and `stream_id` and `deliver` as fo
 
 ### instance.cancel
 
-Params `instance_id`, `scope`: `"turn"` (default) cancels the turn, `"tree"` also cancels its subagents, and from `0.16` an optional `turn_id`: cancel only that turn if it is running, suspended or queued, removing a queued one before it starts. Result: `{"cancelled", "turn_id"}`, with `turn_id` `null` when nothing was cancelled. Below `0.16`: `{"status": "cancelling" | "idle"}`.
+Params `instance_id`, `scope`: `"turn"` (default) cancels the turn, `"tree"` also cancels its subagents (any other value is refused with `-32602`), and from `0.16` an optional `turn_id`: cancel only that turn if it is running, suspended or queued, removing a queued one before it starts. Result: `{"cancelled", "turn_id"}`, with `turn_id` `null` when nothing was cancelled. Below `0.16`: `{"status": "cancelling" | "idle"}`.
 
 ### instance.resume
 
@@ -508,7 +510,7 @@ Replaces the message of an earlier turn and runs from there. Params: `instance_i
 
 ### instance.prewarm
 
-Param `instance_id`. Loads the session into memory. Result: `{"status": "ready"}`.
+Param `instance_id`. Loads the session into memory, creating it if nothing is stored yet. Result: `{"status": "ready"}`. Fails with `-32002` when the agent is not registered.
 
 ## Events and state
 
@@ -560,11 +562,11 @@ Param `instance_id`. Result: `{"found", "instance", "active_subagents"}`.
 
 ### instance.list
 
-Params `template_id`, `key` (an exact session key), `lifecycle`, `resident_only` (default `false`), `limit` (default `100`, at most 1000) and `offset` (default `0`), all optional. Result: `{"instances": […]}`.
+Params `template_id`, `key` (an exact session key), `lifecycle` (`active`, `suspended`, `hibernated` or `deleting`), `resident_only` (default `false`), `limit` (default `100`, at most 1000) and `offset` (default `0`), all optional. Result: `{"instances": […]}`. A parameter of the wrong type or an unknown lifecycle is refused with `-32602`.
 
 ### instance.fork
 
-Params `source_instance_id` and `target_instance_id`. Result: `{"ok": true}`.
+Params `source_instance_id` and `target_instance_id`. Result: `{"ok": true}`. Fails with `-32002` when the source has nothing stored, the target already exists or is the source, or the target's agent is not registered.
 
 ### instance.export
 
@@ -576,7 +578,7 @@ All optional: `instance_id`, `root_turn_id`, `turn_id`, `event_type`, `since_ms`
 
 ### metrics.summary
 
-All optional: `instance_id`, `template_id`, `root_turn_id`, `since_ms`, `until_ms`, `group_by`. Result: `{"total_calls", "tokens_in", "tokens_cached", "tokens_cache_write", "tokens_out", "tokens_reasoning", "cache_hit_rate", "avg_latency_ms", "cost_microdollars", "total_cost_usd", "groups"}`. `groups` appears with `group_by`.
+All optional: `instance_id`, `template_id`, `root_turn_id`, `since_ms`, `until_ms`, `group_by`. Result: `{"total_calls", "tokens_in", "tokens_cached", "tokens_cache_write", "tokens_out", "tokens_reasoning", "cache_hit_rate", "avg_latency_ms", "cost_microdollars", "total_cost_usd", "groups"}`. `groups` appears with `group_by`. The totals cover every paid model call: turns, subagents, proactive checks, the permission judge, web searches, compaction and background memory review, the same calls `user.daily_spend` counts.
 
 ### artifact.get
 
@@ -590,11 +592,11 @@ Params `instance_id`, `turn_id` and `limit` (default `100`). Result: `{"artifact
 
 ### bus.send
 
-Params `from_instance_id`, `target_instance_id`, `port_id` and `payload`. Starts a turn in the target. Result: `{"turn_id"}`.
+Params `from_instance_id`, `target_instance_id`, `port_id` and `payload`. Starts a turn in the target. Result: `{"turn_id"}`. Refusals use the same codes as `instance.dispatch`: `-32002` for an unregistered agent and `-32007` when the target's user reached their daily spend cap.
 
 ### vault.insert
 
-Params are one entry: `id`, `namespace`, `category`, `content`, `source_turn_id`, `confidence`, `citation_count`, `last_cited_at_ms` (or `null`) and `created_at_ms`, all required. Result: `{"ok": true, "id"}`.
+Params are one entry: `id`, `namespace`, `category`, `content`, `source_turn_id`, `confidence`, `citation_count`, `last_cited_at_ms` (or `null`) and `created_at_ms`, all required. `namespace` is `vault:` followed by the session's `template_id:key`, the namespace `vault.recall` searches and erasure deletes. Result: `{"ok": true, "id"}`. Fails with `-32002` when the namespace has another form, `id` or `content` is empty, or `confidence` is outside 0 to 1.
 
 ### vault.recall
 
@@ -717,6 +719,8 @@ Params `template_id` or `instance_id`. Result: `{"commands": […]}`.
 
 Params `instance_id`, `name` and `args`, and `stream_id` and `deliver` as for `instance.dispatch`. Result: `{"name", "kind", "result", "switch_to", "is_error"}`.
 
+The built-in `/delete` and `/fork` follow the rule of [`instance.delete`](#instancedelete): a client runs them only on the attach socket, and a client of the daemon's own socket gets `-32013`. The same holds for `instance.dispatch` with `parse_commands: true`.
+
 ## Users and data
 
 ### instance.delete
@@ -751,7 +755,7 @@ Params `template_id`, `key`, `subagent_id` and `message`. Result: the subagent's
 
 ### subagent.answer
 
-Params `template_id`, `key`, `subagent_id`, `interaction_id` and `decision` (as in `instance.resume`). Result as `subagent.resume`.
+Params `template_id`, `key`, `subagent_id`, `interaction_id` and `decision` (as in `instance.resume`). A decision with `for_session: true` fails with `-32602`: a subagent's approval can't grant a tool for the session. Result as `subagent.resume`.
 
 ### subagent.stop
 
@@ -783,7 +787,7 @@ These follow `instance.dispatch`, `instance.resume`, `instance.edit` and `instan
 | `stream.reset` | `turn_id`, `stream_gen`, `reason`. Discard text of earlier generations. | 0.1 |
 | `stream.flush_barrier` | `turn_id`, `stream_gen` | 0.1 |
 | `stream.gap` | `turn_id`, `kind`, `skipped`. Deltas were dropped. From 0.16, `kind: "events"` (with an empty `turn_id`) means the stored events after a subscription's `after_seq` were erased or pruned while it replayed them; the subscription ends, so resync from history. | 0.1 |
-| `tool.started` | `turn_id`, `call_id`, `tool_name` | 0.1 |
+| `tool.started` | `turn_id`, `call_id`, `tool_name`, and from `0.17` `args`, the validated arguments with credentials masked | 0.1 |
 | `tool.args_delta` | `turn_id`, `call_id`, `tool_name`, `index`, `stream_gen`, `args_delta` | 0.8 |
 | `tool.progress` | `turn_id`, `call_id`, `tool_name`, `message`, `data` | 0.8 |
 | `tool.finished` | `turn_id`, `call_id`, `tool_name`, `status` (`ok` or `error`), `is_error`, `details` | 0.1 |
@@ -893,12 +897,12 @@ Calls a hook registered with `registry.register_hooks`. Params: `{"hook": NAME, 
 | --- | --- | --- |
 | `before_provider_request` | `instance_id`, `turn_id`, `step_index`, `provider`, `model` | `{"extra_body", "extra_headers", "reasoning_effort", "max_output_tokens"}`, each optional. |
 | `before_tool` | `instance_id`, `turn_id`, `call_id`, `tool_name`, `args`, `approved` | `{"action": "allow"}`, `{"action": "edit_args", "args"}`, `{"action": "deny", "reason"}` or `{"action": "suspend", "interaction"}`. |
-| `after_tool` | the `before_tool` fields without `approved`, plus `outcome` in the `host.invoke_tool` reply format | A replacement outcome in the same format. |
+| `after_tool` | the `before_tool` fields without `approved`, plus `outcome` in the `host.invoke_tool` reply format, `details` included | A replacement outcome in the same format. An `ok` outcome without `details` keeps the tool's own. |
 | `on_yield` | `instance_id`, `turn_id`, `output`, `yield_count` | `{"action": "finish"}` or `{"action": "continue", "message"}`. |
 | `before_compact` | `instance_id`, `turn_id`, `reason`, `entries_count`, `new_checkpoint_seq`, `previous_summary` | `{"action": "proceed"}`, `{"action": "decline"}` or `{"action": "custom_summary", "summary"}`. |
 | `after_compact` | `instance_id`, `turn_id`, `reason`, `new_checkpoint_seq`, `summary_chars` | Ignored. |
 
-When the host fails or doesn't answer in time, `on_error` decides: `deny` refuses the tool call, `allow` lets it run. A malformed `before_tool` reply counts as a failure.
+When the host fails or doesn't answer within the hook's timeout, `on_error` decides. For `before_tool`, `deny` refuses the tool call and `allow` lets it run; a malformed reply counts as a failure. For `after_tool`, `deny` replaces the outcome with an error and `allow` keeps the tool's own outcome. The other hooks go on as if the host had no hook.
 
 ### host.cancel and host.cancel_tool
 

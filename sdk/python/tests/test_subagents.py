@@ -71,6 +71,25 @@ class TestCancelScope(unittest.IsolatedAsyncioTestCase):
             inspect.signature(TurnStream.cancel).parameters["scope"].default, "tree"
         )
 
+    async def test_a_subagent_answer_refuses_a_session_grant(self) -> None:
+        agent = Agent(model="scripted/x", name="lead", socket="/run/borril.sock")
+        sent: list[str] = []
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_: Any) -> Any:
+            sent.append(method)
+            return {}
+
+        agent.client._rpc = fake_rpc  # type: ignore[method-assign]
+        with self.assertRaises(ValueError):
+            await agent.client.subagent_answer(
+                "lead",
+                "alice",
+                "sub_1",
+                "int_1",
+                ResumeDecision.approve_for_session(),
+            )
+        self.assertEqual(sent, [])
+
 
 class TestSubagents(unittest.IsolatedAsyncioTestCase):
     async def test_tools_see_the_session_key_inside_subagents(self) -> None:

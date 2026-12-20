@@ -2399,6 +2399,7 @@ fn decide_tool_calls(
             turn_id: turn_id.clone(),
             call_id: call.call_id.clone(),
             tool_name: resolved.name.clone(),
+            args: resolved.args.clone(),
         }));
         to_execute.push(resolved.into_executable(&call, plan_mode));
         slots.push(ToolCallSlot::Running(call));
@@ -3405,6 +3406,7 @@ fn resume_suspended(
             turn_id: snapshot.turn_id.clone(),
             call_id: exec_call.call_id.clone(),
             tool_name: exec_call.tool_name.clone(),
+            args: exec_call.args.clone(),
         }));
         effects.push(Effect::ExecuteToolBatch {
             batch_id,

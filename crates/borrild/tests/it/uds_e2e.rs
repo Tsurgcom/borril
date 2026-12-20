@@ -374,6 +374,162 @@ async fn uds_e2e_registration_streaming_host_tool_heartbeat_and_verifier_gate() 
     assert_eq!(inspected["instance"]["lifecycle"], "hibernated");
     assert_eq!(inspected["instance"]["resident"], false);
 
+    let refusals = [
+        (
+            "instance.fork",
+            json!({
+                "source_instance_id": "tutor:learner1:calc",
+                "target_instance_id": "tutor:learner1:calc_branch"
+            }),
+            "already exists",
+        ),
+        (
+            "instance.fork",
+            json!({
+                "source_instance_id": "tutor:learner1:calc",
+                "target_instance_id": "tutor:learner1:calc"
+            }),
+            "onto itself",
+        ),
+        (
+            "instance.fork",
+            json!({
+                "source_instance_id": "tutor:learner1:calc",
+                "target_instance_id": "zz:learner1"
+            }),
+            "not registered",
+        ),
+        (
+            "instance.fork",
+            json!({
+                "source_instance_id": "tutor:nobody",
+                "target_instance_id": "tutor:nobody_branch"
+            }),
+            "nothing stored",
+        ),
+        (
+            "instance.prewarm",
+            json!({ "instance_id": "zz:ghost" }),
+            "not registered",
+        ),
+        (
+            "bus.send",
+            json!({
+                "from_instance_id": "tutor:learner1:calc",
+                "target_instance_id": "zz:u2",
+                "port_id": "solve",
+                "payload": "hi"
+            }),
+            "not registered",
+        ),
+    ];
+    for (i, (method, params, needle)) in refusals.into_iter().enumerate() {
+        let err = send_rpc(
+            &mut writer,
+            &mut reader,
+            100 + i as u64,
+            method,
+            params,
+            &mut notes,
+        )
+        .await
+        .expect_err(method);
+        assert_eq!(err.code, -32002, "{method}: {err:?}");
+        assert!(err.message.contains(needle), "{method}: {err:?}");
+        assert!(!err.message.contains("database"), "{method}: {err:?}");
+    }
+    let malformed = [
+        (
+            "instance.cancel",
+            json!({ "instance_id": "tutor:learner1:calc", "scope": "trees" }),
+        ),
+        ("instance.list", json!({ "lifecycle": "bogus" })),
+        ("instance.list", json!({ "limit": "ten" })),
+        ("instance.list", json!({ "key": 5 })),
+    ];
+    for (i, (method, params)) in malformed.into_iter().enumerate() {
+        let err = send_rpc(
+            &mut writer,
+            &mut reader,
+            110 + i as u64,
+            method,
+            params,
+            &mut notes,
+        )
+        .await
+        .expect_err(method);
+        assert_eq!(err.code, -32602, "{method}: {err:?}");
+    }
+    send_rpc(
+        &mut writer,
+        &mut reader,
+        117,
+        "instance.cancel",
+        json!({ "instance_id": "tutor:learner1:calc", "scope": "Tree" }),
+        &mut notes,
+    )
+    .await
+    .expect("Tree stays an alias of tree");
+    let hibernated = send_rpc(
+        &mut writer,
+        &mut reader,
+        118,
+        "instance.list",
+        json!({ "lifecycle": "hibernated" }),
+        &mut notes,
+    )
+    .await
+    .expect("list hibernated");
+    assert!(
+        hibernated["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["instance_id"] == "tutor:learner1:calc_branch"),
+        "{hibernated}"
+    );
+
+    let unregistered = send_rpc(
+        &mut writer,
+        &mut reader,
+        119,
+        "instance.inspect",
+        json!({ "instance_id": "zz:learner1" }),
+        &mut notes,
+    )
+    .await
+    .expect("inspect");
+    assert_eq!(unregistered["found"], false);
+
+    send_rpc(
+        &mut writer,
+        &mut reader,
+        120,
+        "user.set_daily_spend_cap",
+        json!({ "key": "capped", "cap_microdollars": 0 }),
+        &mut notes,
+    )
+    .await
+    .expect("set_daily_spend_cap");
+    let capped = send_rpc(
+        &mut writer,
+        &mut reader,
+        121,
+        "bus.send",
+        json!({
+            "from_instance_id": "tutor:learner1:calc",
+            "target_instance_id": "tutor:capped",
+            "port_id": "solve",
+            "payload": "hi"
+        }),
+        &mut notes,
+    )
+    .await
+    .expect_err("bus.send to a capped user");
+    assert_eq!(capped.code, -32007, "{capped:?}");
+    assert_eq!(capped.data.as_ref().unwrap()["key"], "capped");
+    assert!(capped.data.as_ref().unwrap()["resets_in_ms"].is_u64());
+
     shutdown.cancel();
     daemon_handle.await.unwrap();
     assert!(
@@ -843,6 +999,31 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
     .unwrap();
     assert!(!reg["pricing"].as_array().unwrap().is_empty());
     assert_eq!(reg["tools"].as_array().unwrap().len(), 1);
+    assert!(reg.get("catalog").is_none(), "catalog is opt-in");
+    for (id, include) in [(40, json!(["bogus"])), (41, json!("providers"))] {
+        let err = send_rpc(
+            &mut o_writer,
+            &mut o_reader,
+            id,
+            "registry.list",
+            json!({ "include": include }),
+            &mut o_notes,
+        )
+        .await
+        .expect_err("a bad include is refused");
+        assert_eq!(err.code, -32602, "{err:?}");
+    }
+    let unknown = send_rpc(
+        &mut o_writer,
+        &mut o_reader,
+        42,
+        "nope",
+        json!({}),
+        &mut o_notes,
+    )
+    .await
+    .expect_err("an unknown method");
+    assert_eq!(unknown.code, -32601, "{unknown:?}");
 
     let inst_list = send_rpc(
         &mut o_writer,

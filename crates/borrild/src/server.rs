@@ -30,9 +30,9 @@ use borril_runtime::skills::{
     Resources, SkillResources, add_resource_hint, skill_resources_from_text,
 };
 use borril_runtime::{
-    AgentEvent, BorrilRuntime, Command, CommandKind, CommandSet, Confirmation, EventSubscription,
-    InstanceListQuery, KeyScope, MetricsQuery, NewSchedule, Origin, ParsedInput, Permission,
-    PermissionMode, Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord,
+    AgentEvent, BorrilRuntime, Command, CommandKind, CommandSet, CommandSource, Confirmation,
+    EventSubscription, InstanceListQuery, KeyScope, MetricsQuery, NewSchedule, Origin, ParsedInput,
+    Permission, PermissionMode, Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord,
     ProactiveOutcome, PromptSettings, RuntimeError, SequencedAgentEvent, SequencedHostEvent,
     StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone,
     is_proactive_turn, is_scheduled_turn, scheduling_tool_specs, subagent_tool_specs,
@@ -777,8 +777,9 @@ async fn write_frame_safe<W: AsyncWrite + Unpin>(
                 write_frame(writer, fallback).await.map_err(|_| ())
             }
             WireFrame::Request { .. } => {
-                eprintln!(
-                    "borrild warning: outbound callback request ({len} bytes) exceeded max frame size"
+                tracing::warn!(
+                    bytes = len,
+                    "outbound callback request exceeded the max frame size"
                 );
                 Ok(())
             }
@@ -1308,14 +1309,14 @@ async fn handle_request(
         Err(refused) => return (Err(refused), None),
     };
 
+    let Some(spec) = crate::methods::method_spec(method) else {
+        return (Err(RpcError::method_not_found(method)), None);
+    };
     if let Err(refused) = role_allows(session, method, &params) {
         return (Err(refused), None);
     }
 
     let conn_id = session.conn_id;
-    let Some(spec) = crate::methods::method_spec(method) else {
-        return (Err(RpcError::method_not_found(method)), None);
-    };
     if let Err(refused) = consistent_session_params(&params) {
         return (Err(refused), None);
     }
@@ -1406,7 +1407,7 @@ async fn handle_request(
         Method::InstanceExport => (handle_instance_export(state, session, params).await, None),
         Method::InstanceCompact => (handle_instance_compact(state, params).await, None),
         Method::CommandList => (handle_command_list(state, params).await, None),
-        Method::CommandInvoke => (handle_command_invoke(state, params).await, None),
+        Method::CommandInvoke => (handle_command_invoke(state, session, params).await, None),
         Method::InstanceUndo => (handle_instance_undo(state, params).await, None),
         Method::InstanceRedo => (handle_instance_redo(state, params).await, None),
         Method::InstanceCheckpoints => (handle_instance_checkpoints(state, params).await, None),
@@ -2415,6 +2416,8 @@ fn default_hook_timeout_ms() -> u64 {
     15_000
 }
 
+const WIRE_HOOK_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
+
 async fn handle_register_hooks(
     state: &DaemonState,
     conn_id: u64,
@@ -2438,6 +2441,13 @@ async fn handle_register_hooks(
             )));
         }
     }
+    for name in p.hook_timeouts_ms.keys() {
+        if !VALID_HOOK_NAMES.contains(&name.as_str()) {
+            return Err(RpcError::invalid_params(format!(
+                "unknown hook '{name}' in hook_timeouts_ms"
+            )));
+        }
+    }
 
     let mut hooks = p.hooks;
     hooks.sort();
@@ -2452,6 +2462,10 @@ async fn handle_register_hooks(
         state.hub.set_owner_hooks(&owner, Some(reg)).await;
         state.install_hook_router().await;
     }
+    let longest = Duration::from_millis(state.hub.longest_hook_timeout_ms().await);
+    state.runtime.set_hook_timeout(
+        borril_runtime::DEFAULT_HOOK_TIMEOUT.max(longest.saturating_add(WIRE_HOOK_TIMEOUT_MARGIN)),
+    );
 
     Ok(json!({
         "ok": true,
@@ -3177,14 +3191,37 @@ async fn resolve_template_tools(
     Ok(tools)
 }
 
-#[derive(Deserialize, Default)]
+const REGISTRY_SECTIONS: [&str; 9] = [
+    "providers",
+    "skills",
+    "tools",
+    "mounts",
+    "templates",
+    "plugins",
+    "pricing",
+    "hooks",
+    "catalog",
+];
+
+#[derive(Deserialize)]
 struct RegistryListParams {
     #[serde(default)]
     include: Option<Vec<String>>,
 }
 
 async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let p: RegistryListParams = serde_json::from_value(params).unwrap_or_default();
+    let p: RegistryListParams = optional_params(params)?;
+    if let Some(unknown) = p
+        .include
+        .iter()
+        .flatten()
+        .find(|s| !REGISTRY_SECTIONS.contains(&s.as_str()))
+    {
+        return Err(RpcError::invalid_params(format!(
+            "unknown registry.list section '{unknown}'; expected one of {}",
+            REGISTRY_SECTIONS.join(", ")
+        )));
+    }
     let want = |section: &str| match &p.include {
         None => true,
         Some(list) => list.iter().any(|s| s == section),
@@ -3384,7 +3421,7 @@ async fn handle_prewarm(state: &DaemonState, params: Value) -> Result<Value, Rpc
         .runtime
         .prewarm(&id)
         .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
+        .map_err(runtime_rpc_error)?;
     Ok(json!({ "status": "ready" }))
 }
 
@@ -3593,10 +3630,61 @@ struct CommandInvokeParams {
     _stream_id: Option<String>,
 }
 
-async fn handle_command_invoke(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+fn refuse_client_off_attach(
+    session: &ConnSession,
+    what: &str,
+    verb: &str,
+    method: &str,
+) -> Result<(), RpcError> {
+    if session.role() != PeerRole::Client || session.ceiling == PeerRole::Client {
+        return Ok(());
+    }
+    let message = format!(
+        "{what} is not permitted on a 'client' connection; a client {verb} only through the \
+         attach socket of the process that holds the database"
+    );
+    Err(if session.speaks("0.16") {
+        RpcError::with_code(
+            ROLE_FORBIDDEN_CODE,
+            message,
+            json!({ "method": method, "role": "client" }),
+        )
+    } else {
+        RpcError::validation(message)
+    })
+}
+
+async fn command_allowed(
+    state: &DaemonState,
+    session: &ConnSession,
+    id: &InstanceId,
+    name: &str,
+    method: &str,
+) -> Result<(), RpcError> {
+    let Ok(commands) = state.runtime.commands(&id.template_id).await else {
+        return Ok(());
+    };
+    let builtin = commands
+        .iter()
+        .any(|c| c.name == name && c.source == CommandSource::Builtin);
+    match name {
+        "delete" if builtin => {
+            refuse_client_off_attach(session, "command '/delete'", "deletes", method)
+        }
+        "fork" if builtin => refuse_client_off_attach(session, "command '/fork'", "forks", method),
+        _ => Ok(()),
+    }
+}
+
+async fn handle_command_invoke(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: CommandInvokeParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    command_allowed(state, session, &id, &p.name, "command.invoke").await?;
     let outcome = state
         .runtime
         .invoke_command(&id, &p.name, p.args.unwrap_or_else(|| json!({})))
@@ -3634,6 +3722,11 @@ async fn handle_dispatch(
         };
         match state.runtime.parse_input(&id.template_id, &text).await {
             Ok(ParsedInput::Command { name, args }) => {
+                if let Err(e) =
+                    command_allowed(state, session, &id, &name, "instance.dispatch").await
+                {
+                    return (Err(e), None);
+                }
                 return (
                     match state.runtime.invoke_command(&id, &name, args).await {
                         Ok(outcome) => Ok(json!({ "turn_id": null, "command": outcome })),
@@ -3960,6 +4053,14 @@ async fn handle_subagent_answer(
 ) -> Result<Value, RpcError> {
     let p: SubagentAnswerParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    if matches!(
+        p.decision,
+        WireResumeDecision::Approve { for_session: true }
+    ) {
+        return Err(RpcError::invalid_params(
+            "a subagent's approval can't grant a tool for the session",
+        ));
+    }
     let id = schedule_instance(&p.template_id, &p.key)?;
     let result = state
         .runtime
@@ -4279,21 +4380,12 @@ async fn handle_instance_delete(
     session: &ConnSession,
     params: Value,
 ) -> Result<Value, RpcError> {
-    if session.role() == PeerRole::Client && session.ceiling != PeerRole::Client {
-        let message = "method 'instance.delete' is not permitted on a 'client' connection; a \
-                       client deletes only through the attach socket of the process that holds \
-                       the database"
-            .to_string();
-        return Err(if session.speaks("0.16") {
-            RpcError::with_code(
-                ROLE_FORBIDDEN_CODE,
-                message,
-                json!({ "method": "instance.delete", "role": "client" }),
-            )
-        } else {
-            RpcError::validation(message)
-        });
-    }
+    refuse_client_off_attach(
+        session,
+        "method 'instance.delete'",
+        "deletes",
+        "instance.delete",
+    )?;
     let id = InstanceKeyParams::parse(params)?;
     let deletion = state
         .runtime
@@ -4612,14 +4704,19 @@ async fn handle_instance_edit(
 #[derive(Deserialize)]
 struct CancelParams {
     instance_id: String,
-    #[serde(default = "default_cancel_scope")]
-    scope: String,
+    #[serde(default)]
+    scope: WireCancelScope,
     #[serde(default)]
     turn_id: Option<String>,
 }
 
-fn default_cancel_scope() -> String {
-    "turn".into()
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum WireCancelScope {
+    #[default]
+    Turn,
+    #[serde(alias = "Tree")]
+    Tree,
 }
 
 async fn handle_cancel(
@@ -4630,9 +4727,9 @@ async fn handle_cancel(
     let p: CancelParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
-    let scope = match p.scope.as_str() {
-        "tree" | "Tree" => CancelScope::Tree,
-        _ => CancelScope::Turn,
+    let scope = match p.scope {
+        WireCancelScope::Tree => CancelScope::Tree,
+        WireCancelScope::Turn => CancelScope::Turn,
     };
     if session.speaks("0.16") {
         let cancelled = match &p.turn_id {
@@ -5002,7 +5099,7 @@ async fn handle_fork(state: &DaemonState, params: Value) -> Result<Value, RpcErr
         .runtime
         .fork(&src, &dst)
         .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
+        .map_err(runtime_rpc_error)?;
     Ok(json!({ "ok": true }))
 }
 
@@ -5164,12 +5261,12 @@ async fn handle_inspect(state: &DaemonState, params: Value) -> Result<Value, Rpc
     }))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct InstanceListParams {
     #[serde(default)]
     template_id: Option<String>,
     #[serde(default)]
-    lifecycle: Option<String>,
+    lifecycle: Option<WireLifecycle>,
     #[serde(default)]
     resident_only: bool,
     #[serde(default = "default_events_limit")]
@@ -5180,19 +5277,44 @@ struct InstanceListParams {
     key: Option<String>,
 }
 
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum WireLifecycle {
+    Active,
+    Suspended,
+    Hibernated,
+    Deleting,
+}
+
+impl WireLifecycle {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Suspended => "suspended",
+            Self::Hibernated => "hibernated",
+            Self::Deleting => "deleting",
+        }
+    }
+}
+
+fn optional_params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    let params = if params.is_null() { json!({}) } else { params };
+    serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))
+}
+
 async fn handle_instance_list(
     state: &DaemonState,
     session: &ConnSession,
     params: Value,
 ) -> Result<Value, RpcError> {
-    let p: InstanceListParams = serde_json::from_value(params).unwrap_or_default();
+    let p: InstanceListParams = optional_params(params)?;
     let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
     let rows = state
         .runtime
         .list_instances(
             &InstanceListQuery {
                 template_id: p.template_id,
-                lifecycle: p.lifecycle,
+                lifecycle: p.lifecycle.map(|l| l.as_str().to_string()),
                 limit,
                 offset: p.offset,
                 key: p.key,
@@ -5425,7 +5547,7 @@ async fn handle_bus_send(state: &DaemonState, params: Value) -> Result<Value, Rp
         .runtime
         .send_bus_message(&from, &target, p.port_id, p.payload)
         .await
-        .map_err(|e| RpcError::internal(e.to_string()))?;
+        .map_err(runtime_rpc_error)?;
     Ok(json!({ "turn_id": turn_id }))
 }
 
@@ -6902,6 +7024,7 @@ fn format_host_event_fields(
             turn_id,
             call_id,
             tool_name,
+            args,
         } => (
             Notification::ToolStarted.name(),
             json!({
@@ -6909,6 +7032,7 @@ fn format_host_event_fields(
                 "turn_id": turn_id,
                 "call_id": call_id,
                 "tool_name": tool_name,
+                "args": args,
                 "event_seq": event_seq,
                 "stream_seq": stream_seq,
             }),
@@ -7067,7 +7191,7 @@ pub(crate) fn spawn_proactive_forwarder(state: &Arc<DaemonState>) {
             let head = match state.runtime.event_log_head().await {
                 Ok(head) => head,
                 Err(error) => {
-                    eprintln!("borrild warning: proactive events not read: {error}");
+                    tracing::warn!(error = %error, "proactive events not read");
                     continue;
                 }
             };
@@ -7204,7 +7328,7 @@ async fn deliver_template_events(
         None => match state.runtime.proactive_boot_cursor().await {
             Ok(boot) => boot,
             Err(error) => {
-                eprintln!("borrild warning: proactive events not read: {error}");
+                tracing::warn!(error = %error, "proactive events not read");
                 return;
             }
         },
@@ -7222,7 +7346,7 @@ async fn deliver_template_events(
         ) {
             (Ok(head), Ok(event_log)) => (head, event_log),
             (Err(error), _) | (_, Err(error)) => {
-                eprintln!("borrild warning: proactive events not read: {error}");
+                tracing::warn!(error = %error, "proactive events not read");
                 break;
             }
         };
@@ -7237,7 +7361,7 @@ async fn deliver_template_events(
             {
                 Ok(page) => page,
                 Err(error) => {
-                    eprintln!("borrild warning: proactive events not read: {error}");
+                    tracing::warn!(error = %error, "proactive events not read");
                     break 'pass;
                 }
             };
@@ -7365,7 +7489,11 @@ async fn forward_live_proactive_event(
         .resolve_template_peer(&instance_id.template_id)
         .await
     else {
-        eprintln!("borrild warning: no host is connected to receive {method} for {canonical}");
+        tracing::warn!(
+            method = %method,
+            instance_id = %canonical,
+            "no host is connected to receive the notification"
+        );
         return;
     };
     let _ = tokio::time::timeout(

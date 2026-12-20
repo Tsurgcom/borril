@@ -75,6 +75,14 @@ impl OwnerHookRegistration {
             .max(100)
     }
 
+    pub fn longest_timeout_ms(&self) -> u64 {
+        self.enabled_hooks
+            .iter()
+            .map(|name| self.timeout_ms_for(name))
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn error_policy_for(&self, hook_name: &str) -> HookErrorPolicy {
         if let Some(p) = self.on_error.get(hook_name) {
             return *p;
@@ -407,14 +415,20 @@ impl PeerRpcHub {
         }
     }
 
+    pub async fn longest_hook_timeout_ms(&self) -> u64 {
+        self.hooks
+            .read()
+            .await
+            .values()
+            .map(OwnerHookRegistration::longest_timeout_ms)
+            .max()
+            .unwrap_or(0)
+    }
+
     pub async fn active_hook_names(&self) -> Vec<String> {
         let hooks = self.hooks.read().await;
         let mut set: HashSet<String> = HashSet::new();
-        for reg in hooks
-            .iter()
-            .filter(|(key, _)| matches!(key, HookOwnerKey::Conn(_)))
-            .map(|(_, reg)| reg)
-        {
+        for reg in hooks.values() {
             for h in &reg.enabled_hooks {
                 set.insert(h.clone());
             }
@@ -1211,6 +1225,7 @@ fn outcome_to_wire(outcome: &ToolExecutionOutcome) -> Value {
             content,
             raw_byte_len,
             profile_patch,
+            details,
             attachments,
             ..
         } => {
@@ -1218,6 +1233,9 @@ fn outcome_to_wire(outcome: &ToolExecutionOutcome) -> Value {
             obj.insert("kind".into(), json!("ok"));
             obj.insert("content".into(), content.clone());
             obj.insert("raw_byte_len".into(), json!(raw_byte_len));
+            if let Some(details) = details {
+                obj.insert("details".into(), details.clone());
+            }
             if let Some(patch) = profile_patch {
                 obj.insert(
                     "profile_patch".into(),
@@ -1613,6 +1631,12 @@ impl HookHandler for RemoteHostHooks {
             HookInvocationOutcome::Ok(val) if !val.is_null() => {
                 parse_tool_reply_opt(val).unwrap_or(outcome)
             }
+            HookInvocationOutcome::Failed {
+                reason,
+                policy: HookErrorPolicy::Deny,
+            } => ToolExecutionOutcome::Error {
+                message: format!("after_tool hook failed (fail-closed): {reason}"),
+            },
             _ => outcome,
         }
     }
@@ -1755,7 +1779,7 @@ mod tests {
         );
 
         hub.detach_peer(2).await;
-        assert!(hub.active_hook_names().await.is_empty());
+        assert_eq!(hub.active_hook_names().await, vec!["after_tool"]);
         let (_, hooks) = hub
             .resolve_hook_owner("t:x")
             .await
@@ -1781,8 +1805,9 @@ mod tests {
             .await;
 
         hub.detach_peer(1).await;
-        assert!(hub.active_hook_names().await.is_empty());
-        let hooks = RemoteHostHooks::new(Arc::new(hub));
+        assert_eq!(hub.active_hook_names().await, vec!["before_tool"]);
+        let hub = Arc::new(hub);
+        let hooks = RemoteHostHooks::new(hub.clone());
         let decision = hooks
             .before_tool(BeforeToolInput {
                 instance_id: "t:x".into(),
@@ -1796,6 +1821,73 @@ mod tests {
         assert!(
             matches!(decision, BeforeToolDecision::Deny { .. }),
             "{decision:?}"
+        );
+
+        hub.register_connection(peer(2)).await;
+        hub.promote_host_peer(2, "solo".into(), false)
+            .await
+            .unwrap();
+        hub.record_template_owner("t".into(), 2, &HashSet::from([2]), &[], owner(2, "solo"))
+            .await;
+        hub.set_owner_hooks(&owner(2, "solo"), None).await;
+        assert!(hub.active_hook_names().await.is_empty());
+        assert!(hub.resolve_hook_owner("t:x").await.is_none());
+        let decision = hooks
+            .before_tool(BeforeToolInput {
+                instance_id: "t:x".into(),
+                turn_id: "turn".into(),
+                call_id: "c".into(),
+                tool_name: "web_search".into(),
+                args: json!({}),
+                approved: false,
+            })
+            .await;
+        assert_eq!(decision, BeforeToolDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn an_after_tool_hook_honours_deny_and_its_timeout_counts_toward_the_longest() {
+        let hub = PeerRpcHub::new();
+        hub.register_connection(peer(1)).await;
+        hub.promote_host_peer(1, "solo".into(), false)
+            .await
+            .unwrap();
+        assert_eq!(hub.longest_hook_timeout_ms().await, 0);
+        let reg = OwnerHookRegistration::new(
+            ["after_tool".to_string(), "before_tool".to_string()],
+            1_000,
+            HashMap::from([("after_tool".to_string(), 30_000)]),
+            HashMap::from([("after_tool".to_string(), HookErrorPolicy::Deny)]),
+        );
+        hub.set_owner_hooks(&owner(1, "solo"), Some(reg)).await;
+        hub.record_template_owner("t".into(), 1, &HashSet::from([1]), &[], owner(1, "solo"))
+            .await;
+        assert_eq!(hub.longest_hook_timeout_ms().await, 30_000);
+
+        hub.detach_peer(1).await;
+        let hooks = RemoteHostHooks::new(Arc::new(hub));
+        let outcome = hooks
+            .after_tool(
+                AfterToolInput {
+                    instance_id: "t:x".into(),
+                    turn_id: "turn".into(),
+                    call_id: "c".into(),
+                    tool_name: "web_search".into(),
+                    args: json!({}),
+                },
+                ToolExecutionOutcome::Ok {
+                    content: json!("secret"),
+                    raw_byte_len: 8,
+                    profile_patch: None,
+                    trust: TrustLevel::Trusted,
+                    details: None,
+                    attachments: Vec::new(),
+                },
+            )
+            .await;
+        assert!(
+            matches!(&outcome, ToolExecutionOutcome::Error { message } if message.contains("fail-closed")),
+            "{outcome:?}"
         );
     }
 
@@ -1915,5 +2007,18 @@ mod tests {
         }
         let wire = outcome_to_wire(&outcome);
         assert_eq!(wire["attachments"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn an_outcome_keeps_its_details_through_the_wire_and_back() {
+        let outcome = parse_tool_reply_opt(json!({
+            "kind": "ok",
+            "content": {"ok": "1"},
+            "details": {"type": "diff", "path": "a", "diff": "+1"}
+        }))
+        .unwrap();
+        let wire = outcome_to_wire(&outcome);
+        assert_eq!(wire["details"]["type"], "diff");
+        assert_eq!(parse_tool_reply_opt(wire).unwrap(), outcome);
     }
 }

@@ -160,6 +160,8 @@ pub struct GenAiSpan {
     #[serde(default)]
     pub is_error: bool,
     #[serde(default)]
+    pub error_type: Option<String>,
+    #[serde(default)]
     pub error_message: Option<String>,
     #[serde(default)]
     pub start_time_unix_nano: u64,
@@ -281,7 +283,11 @@ fn span_to_otlp_json(span: &GenAiSpan) -> Value {
         attributes.push(otlp_double_attr("borril.cost_usd", cost_usd));
     }
     if span.is_error {
-        let err_type = span.error_message.as_deref().unwrap_or("error");
+        let err_type = span
+            .error_type
+            .as_deref()
+            .or(span.error_message.as_deref())
+            .unwrap_or("error");
         attributes.push(otlp_string_attr("error.type", err_type));
     }
 
@@ -619,6 +625,7 @@ mod tests {
             turn_id: Some("turn-abc".into()),
             cost_usd: Some(0.00425),
             is_error: false,
+            error_type: None,
             error_message: None,
             start_time_unix_nano: 1_700_000_000_000_000_000,
             end_time_unix_nano: 1_700_000_001_500_000_000,
@@ -645,6 +652,7 @@ mod tests {
             turn_id: Some("turn-abc".into()),
             cost_usd: None,
             is_error: true,
+            error_type: None,
             error_message: Some("permission denied".into()),
             start_time_unix_nano: 1_700_000_002_000_000_000,
             end_time_unix_nano: 1_700_000_002_250_000_000,
