@@ -480,7 +480,7 @@ Params `instance_id` and `content` (string), and `stream_id` and `deliver` as fo
 
 ### instance.cancel
 
-Params `instance_id`, `scope`: `"turn"` (default) cancels the turn, `"tree"` also cancels its subagents, and from `0.16` an optional `turn_id`: cancel only that turn if it is running, suspended or queued, removing a queued one before it starts. Result: `{"cancelled", "turn_id"}`, with `turn_id` `null` when nothing was cancelled. Below `0.16`: `{"status": "cancelling" | "idle"}`.
+Params `instance_id`, `scope`: `"turn"` (default) cancels the turn, `"tree"` also cancels its subagents (any other value is refused with `-32602`), and from `0.16` an optional `turn_id`: cancel only that turn if it is running, suspended or queued, removing a queued one before it starts. Result: `{"cancelled", "turn_id"}`, with `turn_id` `null` when nothing was cancelled. Below `0.16`: `{"status": "cancelling" | "idle"}`.
 
 ### instance.resume
 
@@ -562,7 +562,7 @@ Param `instance_id`. Result: `{"found", "instance", "active_subagents"}`.
 
 ### instance.list
 
-Params `template_id`, `key` (an exact session key), `lifecycle`, `resident_only` (default `false`), `limit` (default `100`, at most 1000) and `offset` (default `0`), all optional. Result: `{"instances": […]}`.
+Params `template_id`, `key` (an exact session key), `lifecycle` (`active`, `suspended`, `hibernated` or `deleting`), `resident_only` (default `false`), `limit` (default `100`, at most 1000) and `offset` (default `0`), all optional. Result: `{"instances": […]}`. A parameter of the wrong type or an unknown lifecycle is refused with `-32602`.
 
 ### instance.fork
 

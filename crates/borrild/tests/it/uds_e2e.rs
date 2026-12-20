@@ -438,6 +438,57 @@ async fn uds_e2e_registration_streaming_host_tool_heartbeat_and_verifier_gate() 
         assert!(err.message.contains(needle), "{method}: {err:?}");
         assert!(!err.message.contains("database"), "{method}: {err:?}");
     }
+    let malformed = [
+        (
+            "instance.cancel",
+            json!({ "instance_id": "tutor:learner1:calc", "scope": "trees" }),
+        ),
+        ("instance.list", json!({ "lifecycle": "bogus" })),
+        ("instance.list", json!({ "limit": "ten" })),
+        ("instance.list", json!({ "key": 5 })),
+    ];
+    for (i, (method, params)) in malformed.into_iter().enumerate() {
+        let err = send_rpc(
+            &mut writer,
+            &mut reader,
+            110 + i as u64,
+            method,
+            params,
+            &mut notes,
+        )
+        .await
+        .expect_err(method);
+        assert_eq!(err.code, -32602, "{method}: {err:?}");
+    }
+    send_rpc(
+        &mut writer,
+        &mut reader,
+        117,
+        "instance.cancel",
+        json!({ "instance_id": "tutor:learner1:calc", "scope": "Tree" }),
+        &mut notes,
+    )
+    .await
+    .expect("Tree stays an alias of tree");
+    let hibernated = send_rpc(
+        &mut writer,
+        &mut reader,
+        118,
+        "instance.list",
+        json!({ "lifecycle": "hibernated" }),
+        &mut notes,
+    )
+    .await
+    .expect("list hibernated");
+    assert!(
+        hibernated["instances"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["instance_id"] == "tutor:learner1:calc_branch"),
+        "{hibernated}"
+    );
+
     let unregistered = send_rpc(
         &mut writer,
         &mut reader,

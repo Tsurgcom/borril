@@ -4680,14 +4680,19 @@ async fn handle_instance_edit(
 #[derive(Deserialize)]
 struct CancelParams {
     instance_id: String,
-    #[serde(default = "default_cancel_scope")]
-    scope: String,
+    #[serde(default)]
+    scope: WireCancelScope,
     #[serde(default)]
     turn_id: Option<String>,
 }
 
-fn default_cancel_scope() -> String {
-    "turn".into()
+#[derive(Deserialize, Default, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum WireCancelScope {
+    #[default]
+    Turn,
+    #[serde(alias = "Tree")]
+    Tree,
 }
 
 async fn handle_cancel(
@@ -4698,9 +4703,9 @@ async fn handle_cancel(
     let p: CancelParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
-    let scope = match p.scope.as_str() {
-        "tree" | "Tree" => CancelScope::Tree,
-        _ => CancelScope::Turn,
+    let scope = match p.scope {
+        WireCancelScope::Tree => CancelScope::Tree,
+        WireCancelScope::Turn => CancelScope::Turn,
     };
     if session.speaks("0.16") {
         let cancelled = match &p.turn_id {
@@ -5232,12 +5237,12 @@ async fn handle_inspect(state: &DaemonState, params: Value) -> Result<Value, Rpc
     }))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize)]
 struct InstanceListParams {
     #[serde(default)]
     template_id: Option<String>,
     #[serde(default)]
-    lifecycle: Option<String>,
+    lifecycle: Option<WireLifecycle>,
     #[serde(default)]
     resident_only: bool,
     #[serde(default = "default_events_limit")]
@@ -5248,19 +5253,44 @@ struct InstanceListParams {
     key: Option<String>,
 }
 
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum WireLifecycle {
+    Active,
+    Suspended,
+    Hibernated,
+    Deleting,
+}
+
+impl WireLifecycle {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Suspended => "suspended",
+            Self::Hibernated => "hibernated",
+            Self::Deleting => "deleting",
+        }
+    }
+}
+
+fn optional_params<T: serde::de::DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    let params = if params.is_null() { json!({}) } else { params };
+    serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))
+}
+
 async fn handle_instance_list(
     state: &DaemonState,
     session: &ConnSession,
     params: Value,
 ) -> Result<Value, RpcError> {
-    let p: InstanceListParams = serde_json::from_value(params).unwrap_or_default();
+    let p: InstanceListParams = optional_params(params)?;
     let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
     let rows = state
         .runtime
         .list_instances(
             &InstanceListQuery {
                 template_id: p.template_id,
-                lifecycle: p.lifecycle,
+                lifecycle: p.lifecycle.map(|l| l.as_str().to_string()),
                 limit,
                 offset: p.offset,
                 key: p.key,
