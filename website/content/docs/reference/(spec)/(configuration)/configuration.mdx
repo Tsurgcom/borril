@@ -51,6 +51,7 @@ Relative paths in the file (`models_file`, `models_files`, and the `[daemon]` ke
 | `mcp` | table | — | MCP servers for both profiles. |
 | `daemon` | table | — | Settings of `borrild`. |
 | `agent` | table | — | Settings of the `borril agent` coding agent. |
+| `credentials` | table | — | Where the `borril` CLI keeps provider keys: `store = "keychain"` or `"file"`. `borril connect` and the CLI read and check it. `borrild` ignores the table, including invalid values. See [borril connect](/docs/cli/connect). |
 | `ui` | table | — | Terminal appearance settings read by the `borril` CLI (`theme`). Other keys inside `[ui]` are rejected by the CLI; interactive sessions, `borril doctor` and `borril connect` validate it, while non-interactive one-turn runs validate only an explicit `--theme`. |
 
 A profile table accepts only `limits`, `permissions` and `mcp`.
