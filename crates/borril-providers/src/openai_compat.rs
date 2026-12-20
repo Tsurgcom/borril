@@ -897,6 +897,7 @@ struct OpenAiCompatStreamHandler {
     usage: TokenUsage,
     stop_reason: StopReason,
     saw_tool_calls: bool,
+    saw_refusal: bool,
     tools: BTreeMap<usize, OpenAiToolAccumulator>,
     id_to_index: HashMap<String, usize>,
     last_tool_index: Option<usize>,
@@ -912,6 +913,7 @@ impl Default for OpenAiCompatStreamHandler {
             usage: TokenUsage::default(),
             stop_reason: StopReason::EndTurn,
             saw_tool_calls: false,
+            saw_refusal: false,
             tools: BTreeMap::new(),
             id_to_index: HashMap::new(),
             last_tool_index: None,
@@ -1069,6 +1071,8 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
             self.flush_pending_tools(out);
             let final_stop = if self.stop_reason == StopReason::EndTurn && self.saw_tool_calls {
                 StopReason::ToolUse
+            } else if self.stop_reason == StopReason::EndTurn && self.saw_refusal {
+                StopReason::ContentFilter
             } else {
                 self.stop_reason
             };
@@ -1159,6 +1163,14 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
                 out.push(ProviderEvent::TextDelta(text.to_string()));
             }
 
+            if let Some(refusal) = delta.get("refusal").and_then(Value::as_str)
+                && !refusal.is_empty()
+            {
+                self.saw_refusal = true;
+                self.flush_reasoning_block(out);
+                out.push(ProviderEvent::TextDelta(refusal.to_string()));
+            }
+
             if let Some(tc_arr) = delta.get("tool_calls").and_then(Value::as_array) {
                 self.flush_reasoning_block(out);
                 for tc in tc_arr {
@@ -1228,6 +1240,8 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
                 "stop" => {
                     if self.saw_tool_calls {
                         StopReason::ToolUse
+                    } else if self.saw_refusal {
+                        StopReason::ContentFilter
                     } else {
                         StopReason::EndTurn
                     }

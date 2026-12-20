@@ -2696,3 +2696,35 @@ async fn responses_chain_resends_assistant_replies_the_chained_response_did_not_
     assert!(input(4).contains("PARTIAL ESSAY"));
     assert!(input(4).contains("continue"));
 }
+
+#[tokio::test]
+async fn compat_refusal_streams_its_text_and_stops_as_content_filter() {
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"refusal\":\"\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"I'm sorry, I can't help with that.\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (base_url, _seen, server) = spawn_mock_http_server(vec![MockResponse::sse_200(sse)]).await;
+    let mut cfg = OpenAiCompatConfig::openai("sk-test");
+    cfg.base_url = base_url;
+    let provider = OpenAiCompatProvider::new(cfg);
+    let evs = collect_stream(&provider, "gpt-5.5").await;
+    server.await.unwrap();
+
+    let text: String = evs
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::TextDelta(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(text, "I'm sorry, I can't help with that.");
+    assert!(matches!(
+        evs.last(),
+        Some(ProviderEvent::Completed {
+            stop_reason: StopReason::ContentFilter,
+            ..
+        })
+    ));
+}
