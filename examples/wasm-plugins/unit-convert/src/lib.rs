@@ -109,16 +109,29 @@ fn convert(args: ConvertArgs) -> Result<Converted, String> {
             args.from, args.to
         ));
     }
+    if !args.value.is_finite() {
+        return Err(format!("{} is not a finite number", args.value));
+    }
     let value = if from_category == "temperature" {
         from_kelvin(to_kelvin(args.value, &args.from), &args.to)
     } else {
         args.value * from_factor / to_factor
     };
+    if !value.is_finite() {
+        return Err(format!(
+            "{} {} in {} is too large to represent",
+            args.value, args.from, args.to
+        ));
+    }
     Ok(Converted {
-        value: (value * 1e9).round() / 1e9,
+        value: significant(value),
         unit: args.to,
         category: from_category,
     })
+}
+
+fn significant(value: f64) -> f64 {
+    format!("{value:.11e}").parse().unwrap_or(value)
 }
 
 fn list_units(_: ListUnitsArgs) -> Result<BTreeMap<&'static str, Vec<&'static str>>, String> {
@@ -141,3 +154,32 @@ pub fn plugin() -> PluginDef {
 }
 
 borril_plugin_guest::export!(plugin);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn value(amount: f64, from: &str, to: &str) -> Result<f64, String> {
+        convert(ConvertArgs {
+            value: amount,
+            from: from.into(),
+            to: to.into(),
+        })
+        .map(|converted| converted.value)
+    }
+
+    #[test]
+    fn keeps_relative_precision_for_small_and_large_results() {
+        assert_eq!(value(0.4, "mg", "t"), Ok(4e-10));
+        assert_eq!(value(1.0, "B", "GiB"), Ok(9.31322574615e-10));
+        assert_eq!(value(1e300, "km", "m"), Ok(1e303));
+        assert_eq!(value(212.0, "F", "C"), Ok(100.0));
+        assert_eq!(value(5.0, "km", "m"), Ok(5000.0));
+    }
+
+    #[test]
+    fn refuses_results_that_are_not_finite() {
+        assert!(value(1e308, "km", "mm").is_err());
+        assert!(value(f64::NAN, "km", "m").is_err());
+    }
+}

@@ -97,8 +97,7 @@ pub(crate) fn to_markdown(html: &str, base: Option<&reqwest::Url>) -> Page {
         }
         let self_closing = raw.ends_with('/');
         if !closing && RAW_TEXT.contains(&name.as_str()) {
-            let lower = rest.to_ascii_lowercase();
-            let end = lower.find(&format!("</{name}")).unwrap_or(rest.len());
+            let end = closing_tag(rest, &name);
             if name == "textarea" && skip.is_empty() {
                 text(
                     &rest[..end],
@@ -359,9 +358,52 @@ fn tidy(text: &str) -> String {
     out.trim().to_string()
 }
 
+fn closing_tag(rest: &str, name: &str) -> usize {
+    let bytes = rest.as_bytes();
+    let mut from = 0;
+    while let Some(offset) = rest[from..].find("</") {
+        let start = from + offset;
+        let after = start + 2;
+        if bytes
+            .get(after..after + name.len())
+            .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name.as_bytes()))
+        {
+            return start;
+        }
+        from = after;
+    }
+    rest.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn converts_many_raw_text_elements_in_linear_time() {
+        let mut html = String::from("<html><body><p>hi</p>");
+        for _ in 0..50_000 {
+            html.push_str("<script></script><STYLE>x</Style>");
+        }
+        html.push_str("<p>bye</p></body></html>");
+        let started = std::time::Instant::now();
+        let page = to_markdown(&html, None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(page.text.starts_with("hi"), "{}", page.text);
+        assert!(page.text.ends_with("bye"), "{}", page.text);
+        assert!(!page.text.contains('x'), "{}", page.text);
+    }
+
+    #[test]
+    fn finds_closing_tags_case_insensitively() {
+        assert_eq!(closing_tag("a</b</SCRIPT>", "script"), 4);
+        assert_eq!(closing_tag("a</scrip", "script"), 8);
+        assert_eq!(closing_tag("é</Style>", "style"), 2);
+    }
 
     #[test]
     fn converts_structure_links_and_entities() {

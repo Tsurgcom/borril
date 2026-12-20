@@ -1017,6 +1017,7 @@ impl Plugin for CodingPlugin {
                 let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
                     let p = guarded(&p, &cx, "grep", subject.clone());
+                    let known = cx.known_secret_values().to_vec();
                     let result = spawn_blocking_tool(move || {
                         let access = |file: &Path| grep_access(&p, &cx, &secrets, &subject, file);
                         search::grep(
@@ -1031,6 +1032,7 @@ impl Plugin for CodingPlugin {
                                 context: args.context.unwrap_or(0),
                                 max_results: args.max_results,
                                 access: &access,
+                                known: &known,
                             },
                         )
                     })

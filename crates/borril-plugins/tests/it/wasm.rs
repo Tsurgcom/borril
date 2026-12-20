@@ -306,6 +306,34 @@ fn memory_is_capped_per_call() {
 }
 
 #[test]
+fn modules_get_one_bounded_table() {
+    let one = plugin_wat_with(1, ECHO_MANIFEST, "1", "", "(table 1000 funcref)");
+    let plugin = WasmPlugin::from_bytes(&one).expect("one table loads");
+    assert_eq!(
+        plugin.call_blocking("echo", &json!({})).unwrap()["calls"],
+        1
+    );
+
+    let two = plugin_wat_with(
+        1,
+        ECHO_MANIFEST,
+        "1",
+        "",
+        "(table 10 funcref) (table 10 funcref)",
+    );
+    assert!(WasmPlugin::from_bytes(&two).is_err());
+
+    let many = (0..100)
+        .map(|_| "(table 100000 funcref)")
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(WasmPlugin::from_bytes(&plugin_wat_with(1, ECHO_MANIFEST, "1", "", &many)).is_err());
+
+    let oversized = plugin_wat_with(1, ECHO_MANIFEST, "1", "", "(table 100001 funcref)");
+    assert!(WasmPlugin::from_bytes(&oversized).is_err());
+}
+
+#[test]
 fn limits_from_outside_are_bounded() {
     assert!(WasmLimits::default().validate().is_ok());
     let bad = [
@@ -722,6 +750,27 @@ fn large_results_are_refused() {
         .call_blocking("echo", &json!({"tag": "x".repeat(200)}))
         .unwrap_err();
     assert!(err.contains("more than the 100 byte limit"), "{err}");
+}
+
+#[test]
+fn only_regular_module_files_are_read() {
+    let started = Instant::now();
+    let err = WasmPlugin::from_file("/dev/zero").unwrap_err();
+    assert!(err.to_string().contains("not a regular file"), "{err}");
+
+    let dir = std::env::temp_dir().join(format!("borril-wasm-fifo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fifo = dir.join("module.wasm");
+    let _ = std::fs::remove_file(&fifo);
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    if made.is_ok_and(|status| status.success()) {
+        let err = WasmPlugin::from_file(&fifo).unwrap_err();
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    assert!(WasmPlugin::from_file(FIXTURE).is_ok());
 }
 
 #[test]

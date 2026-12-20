@@ -31,6 +31,11 @@ const TIMEOUT_GRACE: Duration = Duration::from_millis(250);
 /// The defaults are five seconds, recursion depth 200, 64 KiB of code, 32 KiB of output and
 /// four calls running at once.
 ///
+/// The time limit is checked between interpreter steps, so one long built-in operation can
+/// overrun it; such a call keeps its concurrency slot until the interpreter returns. There is
+/// no memory limit: the interpreter allocates from the host process, so cap the process's
+/// memory where calls are untrusted.
+///
 /// # Examples
 ///
 /// ```
@@ -52,7 +57,8 @@ pub struct PythonLimits {
     pub max_code_bytes: usize,
     /// Largest printed output or final expression result returned, in bytes.
     pub max_output_bytes: usize,
-    /// Most calls of one plugin that may execute at once; further calls wait.
+    /// Most calls of one plugin that may execute at once; further calls wait. A call that timed
+    /// out or was cancelled holds its slot until its interpreter stops.
     pub max_concurrency: usize,
 }
 
@@ -237,32 +243,46 @@ impl Python {
                 self.limits.max_code_bytes
             )));
         }
-        let permit = tokio::select! {
-            permit = self.semaphore.clone().acquire_owned() => permit
-                .map_err(|_| ToolError::fatal("python concurrency limit is closed"))?,
-            () = cx.cancel.cancelled() => {
-                return Err(ToolError::model("python execution was cancelled"));
-            }
-        };
         let limits = self.limits.clone();
         let code = args.code;
-        let task = tokio::task::spawn_blocking(move || execute(&code, &limits));
-        let deadline = self.limits.timeout.saturating_add(TIMEOUT_GRACE);
-        let outcome = tokio::select! {
-            joined = task => joined
-                .map_err(|e| ToolError::fatal(format!("python task failed: {e}")))?,
-            () = cx.cancel.cancelled() => {
-                return Err(ToolError::model("python execution was cancelled"));
-            }
-            () = tokio::time::sleep(deadline) => {
-                return Err(ToolError::model(format!(
-                    "python execution exceeded its {:.1} second time limit",
-                    self.limits.timeout.as_secs_f64()
-                )));
-            }
-        };
+        run_bounded(
+            &self.semaphore,
+            self.limits.timeout,
+            cx.cancel.cancelled(),
+            move || execute(&code, &limits),
+        )
+        .await
+    }
+}
+
+async fn run_bounded(
+    semaphore: &Arc<Semaphore>,
+    timeout: Duration,
+    cancelled: impl Future<Output = ()>,
+    work: impl FnOnce() -> Result<Value, ToolError> + Send + 'static,
+) -> Result<Value, ToolError> {
+    tokio::pin!(cancelled);
+    let permit = tokio::select! {
+        permit = semaphore.clone().acquire_owned() => permit
+            .map_err(|_| ToolError::fatal("python concurrency limit is closed"))?,
+        () = &mut cancelled => {
+            return Err(ToolError::model("python execution was cancelled"));
+        }
+    };
+    let task = tokio::task::spawn_blocking(move || {
+        let outcome = work();
         drop(permit);
         outcome
+    });
+    let deadline = timeout.saturating_add(TIMEOUT_GRACE);
+    tokio::select! {
+        joined = task => joined
+            .map_err(|e| ToolError::fatal(format!("python task failed: {e}")))?,
+        () = &mut cancelled => Err(ToolError::model("python execution was cancelled")),
+        () = tokio::time::sleep(deadline) => Err(ToolError::model(format!(
+            "python execution exceeded its {:.1} second time limit",
+            timeout.as_secs_f64()
+        ))),
     }
 }
 
@@ -372,5 +392,50 @@ impl PrintWriterCallback for OutputCollector {
     fn stderr_push(&mut self, end: char) -> Result<(), MontyException> {
         let mut buffer = [0u8; 4];
         self.append(end.encode_utf8(&mut buffer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    async fn assert_slot_held_until_work_ends(cancelled: impl Future<Output = ()>, message: &str) {
+        let semaphore = Arc::new(Semaphore::new(1));
+        let finished = Arc::new(AtomicBool::new(false));
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let done = finished.clone();
+        let err = run_bounded(
+            &semaphore,
+            Duration::from_millis(100),
+            cancelled,
+            move || {
+                let _ = wait.recv();
+                done.store(true, Ordering::SeqCst);
+                Ok(Value::Null)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+        assert_eq!(semaphore.available_permits(), 0);
+        assert!(!finished.load(Ordering::SeqCst));
+        release.send(()).unwrap();
+        let _permit = semaphore.acquire().await.unwrap();
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_call_keeps_its_slot_until_the_interpreter_returns() {
+        assert_slot_held_until_work_ends(std::future::pending(), "time limit").await;
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_keeps_its_slot_until_the_interpreter_returns() {
+        assert_slot_held_until_work_ends(
+            tokio::time::sleep(Duration::from_millis(20)),
+            "cancelled",
+        )
+        .await;
     }
 }

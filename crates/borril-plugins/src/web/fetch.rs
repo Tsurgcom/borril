@@ -303,20 +303,31 @@ impl Fetcher {
             }));
         }
         let (bytes, cut_bytes) = self.read_body(response, deadline, cx).await?;
-        let body = String::from_utf8_lossy(&bytes);
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        drop(bytes);
         let html = kind.contains("html")
             || (kind.is_empty()
                 && body.trim_start().get(..15).is_some_and(|s| {
                     s.to_ascii_lowercase().starts_with("<!doctype html")
                         || s.to_ascii_lowercase().starts_with("<html")
                 }));
-        let (title, text) = if html {
-            let page = html::to_markdown(&body, Some(&url));
-            (page.title, page.text)
-        } else {
-            (None, body.into_owned())
-        };
-        let (content, cut_chars) = shorten(&text, self.max_chars, prompt);
+        let base = url.clone();
+        let max_chars = self.max_chars;
+        let question = prompt.map(str::to_owned);
+        let (title, content, cut_chars) = crate::blocking::spawn_blocking(
+            move || {
+                let (title, text) = if html {
+                    let page = html::to_markdown(&body, Some(&base));
+                    (page.title, page.text)
+                } else {
+                    (None, body)
+                };
+                let (content, cut_chars) = shorten(&text, max_chars, question.as_deref());
+                Ok((title, content, cut_chars))
+            },
+            |e| ToolError::fatal(format!("converting the page failed: {e}")),
+        )
+        .await?;
         let mut result = json!({
             "url": url.as_str(),
             "status": status.as_u16(),
@@ -419,34 +430,55 @@ fn shorten(text: &str, max_chars: usize, prompt: Option<&str>) -> (String, bool)
         return (text.chars().take(max_chars).collect(), true);
     }
     let paragraphs: Vec<&str> = text.split("\n\n").collect();
-    let mut keep = vec![false; paragraphs.len()];
+    let lengths: Vec<usize> = paragraphs.iter().map(|p| p.chars().count()).collect();
+    let relevant: Vec<bool> = paragraphs
+        .iter()
+        .map(|paragraph| {
+            let lower = paragraph.to_lowercase();
+            paragraph.starts_with('#') || words.iter().any(|w| lower.contains(w.as_str()))
+        })
+        .collect();
+    let mut keep: Vec<Option<usize>> = vec![None; paragraphs.len()];
     let mut used = 0;
-    for (i, paragraph) in paragraphs.iter().enumerate() {
-        let lower = paragraph.to_lowercase();
-        let relevant =
-            paragraph.starts_with('#') || words.iter().any(|w| lower.contains(w.as_str()));
-        let len = paragraph.chars().count() + 2;
-        if relevant && used + len <= max_chars {
-            keep[i] = true;
+    for i in 0..paragraphs.len() {
+        let len = lengths[i] + 2;
+        if relevant[i] && used + len <= max_chars {
+            keep[i] = Some(lengths[i]);
             used += len;
         }
     }
-    for (i, paragraph) in paragraphs.iter().enumerate() {
-        let len = paragraph.chars().count() + 2;
-        if !keep[i] && used + len <= max_chars {
-            keep[i] = true;
+    for i in 0..paragraphs.len() {
+        let len = lengths[i] + 2;
+        if keep[i].is_none() && used + len <= max_chars {
+            keep[i] = Some(lengths[i]);
             used += len;
+        }
+    }
+    let room = max_chars.saturating_sub(used + 2);
+    if room > 0 {
+        let unkept = |i: &usize| keep[*i].is_none();
+        let partial = (0..paragraphs.len())
+            .filter(unkept)
+            .find(|i| relevant[*i])
+            .or_else(|| (0..paragraphs.len()).find(unkept));
+        if let Some(i) = partial {
+            keep[i] = Some(room);
         }
     }
     let mut out = String::new();
     let mut skipped = false;
     for (i, paragraph) in paragraphs.iter().enumerate() {
-        if keep[i] {
+        if let Some(chars) = keep[i] {
             if skipped {
                 out.push_str("[…]\n\n");
                 skipped = false;
             }
-            out.push_str(paragraph);
+            if chars < lengths[i] {
+                out.extend(paragraph.chars().take(chars));
+                skipped = true;
+            } else {
+                out.push_str(paragraph);
+            }
             out.push_str("\n\n");
         } else {
             skipped = true;
@@ -456,4 +488,33 @@ fn shorten(text: &str, max_chars: usize, prompt: Option<&str>) -> (String, bool)
         out.push_str("[…]");
     }
     (out.trim_end().to_string(), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_keeps_the_start_of_a_page_without_blank_lines() {
+        let text = "a".repeat(2000);
+        let (out, cut) = shorten(&text, 1000, Some("find aaa"));
+        assert!(cut);
+        assert!(out.starts_with(&"a".repeat(990)), "{out}");
+        assert!(out.ends_with("[…]"), "{out}");
+    }
+
+    #[test]
+    fn a_prompt_keeps_part_of_an_oversized_relevant_paragraph() {
+        let text = format!(
+            "intro\n\n{}version 1.2.3\n\nfiller {}",
+            "x".repeat(10),
+            "y".repeat(2000)
+        );
+        let (out, cut) = shorten(&text, 1000, Some("which version"));
+        assert!(cut);
+        assert!(out.contains("version 1.2.3"), "{out}");
+        assert!(out.contains("intro"), "{out}");
+        assert!(out.contains("filler yyy"), "{out}");
+        assert!(out.chars().count() < 1100, "{out}");
+    }
 }

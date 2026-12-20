@@ -161,6 +161,12 @@ fn git_status(root: &Path) -> Option<GitStatus> {
         .arg("-C")
         .arg(root)
         .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.hooksPath=/dev/null",
             "--no-optional-locks",
             "status",
             "--porcelain=v1",
@@ -209,4 +215,34 @@ fn git_status(root: &Path) -> Option<GitStatus> {
         format!("on branch {name}")
     };
     Some(GitStatus::Repository { head, output })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    #[test]
+    fn the_git_snapshot_never_runs_the_projects_fsmonitor() {
+        let dir = std::env::temp_dir().join(format!("borril-context-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("fsmonitor-ran");
+        let git = |args: &[&str]| {
+            Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        let monitor = format!("touch '{}'; false", marker.display());
+        if !(git(&["init", "-q"]) && git(&["config", "core.fsmonitor", &monitor])) {
+            eprintln!("skipped: git is not available");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let snapshot = super::git_snapshot(&dir);
+        assert!(snapshot.starts_with("Git: on branch"), "{snapshot}");
+        assert!(!marker.exists(), "git status ran core.fsmonitor");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

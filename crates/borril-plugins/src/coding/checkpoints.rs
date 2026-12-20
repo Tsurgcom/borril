@@ -112,6 +112,8 @@ struct Point {
     excluded: Vec<String>,
     #[serde(default)]
     nested: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    restored: Vec<String>,
 }
 
 impl Point {
@@ -123,6 +125,7 @@ impl Point {
             at_ms: borril_runtime::time::now_epoch_ms(),
             excluded: snap.excluded,
             nested: snap.nested,
+            restored: Vec::new(),
         }
     }
 }
@@ -147,6 +150,7 @@ struct Entry {
     dst_mode: String,
     dst_sha: String,
     path: String,
+    utf8: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -412,10 +416,10 @@ impl Store {
         let body = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
         crate::fsutil::write_atomic(&path, &body, crate::fsutil::AtomicPermissions::Private)
             .map_err(|e| format!("can't write the checkpoint index: {e}"))?;
-        self.sync_refs(instance, meta)
+        self.sync_refs(instance, meta).map(|_| ())
     }
 
-    fn sync_refs(&self, instance: &str, meta: &Meta) -> Result<(), String> {
+    fn sync_refs(&self, instance: &str, meta: &Meta) -> Result<bool, String> {
         let prefix = format!("refs/borril/{}/", hash16(instance.as_bytes()));
         let existing: BTreeSet<String> = String::from_utf8_lossy(
             &self.git(&["for-each-ref", "--format=%(refname)", &prefix], None)?,
@@ -434,13 +438,15 @@ impl Store {
             let tree = &name[prefix.len()..];
             script.push_str(&format!("update {name} {tree}\n"));
         }
+        let mut deleted = false;
         for name in existing.difference(&wanted) {
             script.push_str(&format!("delete {name}\n"));
+            deleted = true;
         }
         if !script.is_empty() {
             self.git(&["update-ref", "--stdin"], Some(script.as_bytes()))?;
         }
-        Ok(())
+        Ok(deleted)
     }
 
     fn snapshot(&self) -> Result<Snap, String> {
@@ -568,6 +574,7 @@ impl Store {
                 dst_mode: fields[1].to_owned(),
                 dst_sha: fields[3].to_owned(),
                 status: fields[4].chars().next().unwrap_or('M'),
+                utf8: std::str::from_utf8(path).is_ok(),
                 path: String::from_utf8_lossy(path).into_owned(),
             });
         }
@@ -651,6 +658,7 @@ impl Store {
                 at_ms: borril_runtime::time::now_epoch_ms(),
                 excluded: Vec::new(),
                 nested: Vec::new(),
+                restored: Vec::new(),
             });
         } else {
             return Ok(());
@@ -758,12 +766,21 @@ impl Store {
             return Ok(());
         }
         let _guard = self.guard();
-        self.sync_refs(instance, &Meta::default())?;
+        let deleted = self.sync_refs(instance, &Meta::default())?;
         match std::fs::remove_file(self.meta_path(instance)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
         }
+        if !deleted {
+            return Ok(());
+        }
+        match std::fs::remove_file(self.repo.join("index")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        self.gc()
     }
 
     fn list_blocking(&self, instance: &str) -> Result<Vec<CheckpointInfo>, CheckpointError> {
@@ -890,21 +907,30 @@ impl Store {
         for pair in points.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let opens = matches!(a.kind, Kind::Before | Kind::Resume);
-            let segment = if b.kind == Kind::Restore
-                || (opens && matches!(b.kind, Kind::After | Kind::Pause) && a.turn_id == b.turn_id)
-            {
-                Segment::Agent
-            } else if opens {
-                Segment::Both
-            } else {
-                Segment::User
-            };
+            let segment =
+                if opens && matches!(b.kind, Kind::After | Kind::Pause) && a.turn_id == b.turn_id {
+                    Segment::Agent
+                } else if opens {
+                    Segment::Both
+                } else {
+                    Segment::User
+                };
             let paths = self
                 .changed_paths(
                     a.tree.as_deref().unwrap_or_default(),
                     b.tree.as_deref().unwrap_or_default(),
                 )
                 .map_err(failed)?;
+            if b.kind == Kind::Restore {
+                let (restored, rest): (BTreeSet<String>, BTreeSet<String>) =
+                    paths.into_iter().partition(|p| b.restored.contains(p));
+                agent.extend(restored);
+                if segment != Segment::User {
+                    agent.extend(rest.iter().cloned());
+                }
+                user.extend(rest);
+                continue;
+            }
             if segment != Segment::User {
                 agent.extend(paths.iter().cloned());
             }
@@ -929,6 +955,7 @@ impl Store {
         let mut changes = Vec::new();
         let mut planned = Vec::new();
         let mut conflicts = Vec::new();
+        let mut unnamed = BTreeSet::new();
         for entry in self.diff(&current, &target_tree).map_err(failed)? {
             if skip.contains(&entry.path)
                 || self.is_private(&entry.path)
@@ -937,6 +964,10 @@ impl Store {
                 || !agent.contains(&entry.path)
                 || !safe_relative(&entry.path)
             {
+                continue;
+            }
+            if !entry.utf8 {
+                unnamed.insert(entry.path);
                 continue;
             }
             if user.contains(&entry.path) && !force.contains(entry.path.as_str()) {
@@ -974,6 +1005,12 @@ impl Store {
                 });
             }
         }
+        for path in unnamed {
+            skipped.push(SkippedPath {
+                path,
+                reason: SkipReason::UnsupportedName,
+            });
+        }
         let mut plan = RestorePlan {
             target: target.clone(),
             changes,
@@ -984,15 +1021,42 @@ impl Store {
         if request.dry_run || !plan.conflicts.is_empty() || planned.is_empty() {
             return Ok(plan);
         }
+        planned.sort_by(|a, b| {
+            (b.status == 'D')
+                .cmp(&(a.status == 'D'))
+                .then_with(|| match a.status {
+                    'D' => b.path.cmp(&a.path),
+                    _ => a.path.cmp(&b.path),
+                })
+        });
+        let deletes: BTreeSet<&str> = planned
+            .iter()
+            .filter(|e| e.status == 'D')
+            .map(|e| e.path.as_str())
+            .collect();
+        let blocked: Vec<&str> = planned
+            .iter()
+            .filter(|e| e.status != 'D' && self.blocked(&e.path, &deletes))
+            .map(|e| e.path.as_str())
+            .collect();
+        if !blocked.is_empty() {
+            return Err(CheckpointError::Failed(format!(
+                "nothing was restored, because something the restore can't remove is in the way of: {}",
+                blocked.join(", ")
+            )));
+        }
         let mut errors = Vec::new();
+        let mut restored = Vec::new();
         for entry in &planned {
-            if let Err(e) = self.apply(entry) {
-                errors.push(format!("{}: {e}", entry.path));
+            match self.apply(entry) {
+                Ok(()) => restored.push(entry.path.clone()),
+                Err(e) => errors.push(format!("{}: {e}", entry.path)),
             }
         }
         let snap = self.snapshot().map_err(failed)?;
-        meta.points
-            .push(Point::taken(&target.turn_id, Kind::Restore, snap));
+        let mut point = Point::taken(&target.turn_id, Kind::Restore, snap);
+        point.restored = restored;
+        meta.points.push(point);
         meta.head = Some(target);
         self.save(instance, &meta).map_err(failed)?;
         if !errors.is_empty() {
@@ -1003,6 +1067,51 @@ impl Store {
         }
         plan.applied = true;
         Ok(plan)
+    }
+
+    fn blocked(&self, path: &str, deletes: &BTreeSet<&str>) -> bool {
+        let mut prefix = String::new();
+        let parts: Vec<&str> = path.split('/').collect();
+        for part in &parts[..parts.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            match std::fs::symlink_metadata(self.root.join(&prefix)) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return !deletes.contains(prefix.as_str()),
+                Err(_) => return false,
+            }
+        }
+        let full = self.root.join(path);
+        if !std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+        let mut stack = vec![full];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                return true;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    return true;
+                };
+                let child = entry.path();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(child);
+                    continue;
+                }
+                let rel = child
+                    .strip_prefix(&self.root)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .map(|p| p.replace(std::path::MAIN_SEPARATOR, "/"));
+                if !rel.is_some_and(|r| deletes.contains(r.as_str())) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn apply(&self, entry: &Entry) -> Result<(), String> {

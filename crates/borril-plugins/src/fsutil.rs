@@ -67,8 +67,10 @@ pub fn open_lock(path: &Path) -> io::Result<(File, bool)> {
 /// Replaces `path` with `bytes` atomically by writing a temporary file in the same directory,
 /// syncing it, and renaming it over `path`.
 ///
-/// The temporary file is created exclusively with a mode of 0600 until its final
-/// permissions are set. It is removed when the write fails.
+/// The temporary file is created exclusively with a mode of 0600 when `permissions` is
+/// [`AtomicPermissions::Private`] or `path` already exists, and keeps it until the target's
+/// permissions are copied over. A new file under [`AtomicPermissions::Preserve`] gets the
+/// process default. The temporary file is removed when the write fails.
 ///
 /// # Errors
 ///
@@ -83,11 +85,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8], permissions: AtomicPermissions) -
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    let existing = std::fs::metadata(path).ok();
     for attempt in 0..1000 {
         let temp = dir.join(format!(".{file_name}.tmp.{}.{attempt}", std::process::id()));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        if permissions == AtomicPermissions::Private {
+        if permissions == AtomicPermissions::Private || existing.is_some() {
             options.mode(0o600);
         }
         let mut file = match options.open(&temp) {
@@ -99,7 +102,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], permissions: AtomicPermissions) -
             file.write_all(bytes)?;
             file.sync_all()?;
             if permissions == AtomicPermissions::Preserve
-                && let Ok(meta) = std::fs::metadata(path)
+                && let Some(meta) = &existing
             {
                 std::fs::set_permissions(&temp, meta.permissions())?;
             }
@@ -118,4 +121,49 @@ pub fn write_atomic(path: &Path, bytes: &[u8], permissions: AtomicPermissions) -
             path.display()
         ),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn replacing_an_owner_only_file_never_exposes_a_readable_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("borril-atomic-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("secret.env");
+        std::fs::write(&target, "old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        let watcher = {
+            let dir = dir.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                let mut modes = Vec::new();
+                while !done.load(Ordering::Relaxed) {
+                    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+                        if entry.file_name().to_string_lossy().contains(".tmp.")
+                            && let Ok(meta) = entry.metadata()
+                        {
+                            modes.push(meta.permissions().mode() & 0o777);
+                        }
+                    }
+                }
+                modes
+            })
+        };
+        let bytes = vec![b'x'; 32 << 20];
+        for _ in 0..4 {
+            write_atomic(&target, &bytes, AtomicPermissions::Preserve).unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        let modes = watcher.join().unwrap();
+        assert!(modes.iter().all(|mode| *mode == 0o600), "{modes:?}");
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

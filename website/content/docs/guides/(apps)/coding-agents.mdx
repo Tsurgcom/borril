@@ -166,7 +166,7 @@ if not plan["conflicts"]:
     await session.restore_files()
 ```
 
-`restore_files()` with no target makes the files match the conversation's head, which after an undo is the state before the undone turn. A restore touches only files the agent changed. A file that also changed outside the agent since is a conflict, and nothing is restored until you list each conflict in `force=[...]`. A file the agent didn't create is never deleted. Show the dry run to the person before you apply it.
+`restore_files()` with no target makes the files match the conversation's head, which after an undo is the state before the undone turn. A restore touches only files the agent changed. A file that also changed outside the agent since is a conflict, and nothing is restored until you list each conflict in `force=[...]`. A file the agent didn't create is never deleted, so if one sits in a directory that has to become a file again, the restore fails and changes nothing. Show the dry run to the person before you apply it.
 
 `session.checkpoints()` lists the turns that can be restored, with the files each changed. To restore before you edit an earlier message, pass `to={"turn_id": ..., "side": "before"}` first, because an edit starts its new turn at once. In Rust, `Session::checkpoints` and `Session::restore_files(RestoreRequest { .. })` do the same.
 

@@ -36,6 +36,7 @@ const OLDEST_ABI_VERSION: i32 = 1;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const FUEL_SLICE: u64 = 2_000_000;
 const MAX_TABLE_ELEMENTS: usize = 100_000;
+const MAX_TABLES: usize = 1;
 const PANIC_FUEL: u64 = 1_000_000;
 const MAX_LOG_LINE_BYTES: usize = 1024;
 const MAX_LOG_LINES_PER_CALL: u32 = 100;
@@ -52,8 +53,9 @@ const MAX_CONCURRENT_CALLS: usize = 256;
 /// Each call runs in a fresh instance, so the limits are per call, and they cover the
 /// module's start function, which runs at the beginning of every call. At most
 /// `max_concurrent_calls` calls of one loaded plugin run at once, which bounds its memory to
-/// `max_concurrent_calls * memory_bytes` no matter how many agents use it. Between calls it
-/// holds only its compiled code.
+/// `max_concurrent_calls * memory_bytes` no matter how many agents use it, plus one table of
+/// at most 100,000 entries per call; a module with more than one table is refused. Between
+/// calls it holds only its compiled code.
 ///
 /// # Examples
 ///
@@ -295,6 +297,56 @@ impl std::fmt::Debug for WasmPlugin {
     }
 }
 
+/// Reads a WebAssembly module file, refusing anything but a regular file of at most
+/// [`MAX_MODULE_BYTES`].
+///
+/// The size is enforced while reading, so a file that grows after it was opened is still
+/// refused. Reading blocks, so call it from a blocking context in async code.
+///
+/// # Errors
+///
+/// Returns [`WasmPluginError::Io`] when the file cannot be opened or read, and
+/// [`WasmPluginError::Invalid`] when it is not a regular file or is too large.
+pub fn read_module_file(path: impl AsRef<Path>) -> Result<Vec<u8>, WasmPluginError> {
+    use std::io::Read;
+    let path = path.as_ref();
+    let io_err = |source| WasmPluginError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let too_large = || {
+        WasmPluginError::Invalid(format!(
+            "{} is more than the {MAX_MODULE_BYTES} byte limit",
+            path.display()
+        ))
+    };
+    let metadata = std::fs::metadata(path).map_err(io_err)?;
+    if !metadata.is_file() {
+        return Err(WasmPluginError::Invalid(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if metadata.len() > MAX_MODULE_BYTES {
+        return Err(too_large());
+    }
+    let file = std::fs::File::open(path).map_err(io_err)?;
+    if !file.metadata().map_err(io_err)?.is_file() {
+        return Err(WasmPluginError::Invalid(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_MODULE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_err)?;
+    if bytes.len() as u64 > MAX_MODULE_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
 impl WasmPlugin {
     /// Loads a plugin from a `.wasm` file.
     ///
@@ -303,22 +355,11 @@ impl WasmPlugin {
     ///
     /// # Errors
     ///
-    /// Returns [`WasmPluginError::Io`] when the file cannot be read, and the errors of
+    /// The errors of [`read_module_file`] while reading the file, and the errors of
     /// [`from_bytes`](Self::from_bytes) otherwise.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, WasmPluginError> {
         let path = path.as_ref();
-        let io_err = |source| WasmPluginError::Io {
-            path: path.to_path_buf(),
-            source,
-        };
-        let size = std::fs::metadata(path).map_err(io_err)?.len();
-        if size > MAX_MODULE_BYTES {
-            return Err(WasmPluginError::Invalid(format!(
-                "{} is {size} bytes, more than the {MAX_MODULE_BYTES} byte limit",
-                path.display()
-            )));
-        }
-        Self::from_bytes(&std::fs::read(path).map_err(io_err)?)
+        Self::from_bytes(&read_module_file(path)?)
     }
 
     /// Loads a plugin from the bytes of a WebAssembly module, under the default limits.
@@ -775,6 +816,7 @@ impl Call {
                 limits: StoreLimitsBuilder::new()
                     .memory_size(limits.memory_bytes)
                     .table_elements(MAX_TABLE_ELEMENTS)
+                    .tables(MAX_TABLES)
                     .build(),
                 memory_exceeded: false,
                 log: LogSink {

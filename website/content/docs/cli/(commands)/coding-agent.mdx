@@ -79,7 +79,7 @@ The agent has these tools:
 
 It also gets the tools of the MCP servers in your config file and a tool to load skills when you have any (see [Extensions](/docs/cli/extensions)). Its default context budget is 200,000 tokens (24,000 reserve, 28,000 recent verbatim tail) with two-stage recoverable compaction so long sessions stay fast without losing earlier tool output.
 
-A `bash` command stops after two minutes unless the model asks for a longer timeout, up to ten minutes. Long-running jobs, such as a dev server, run in the background and the model reads their output with `bash_output`.
+A `bash` command stops after two minutes unless the model asks for a longer timeout, up to ten minutes. Long-running jobs, such as a dev server, run in the background and the model reads their output with `bash_output`. The output of the last 16 finished background commands is kept; older ones are dropped once the model has been told they finished.
 
 You can switch the model during a conversation with `/model`, to any model whose provider has credentials. The starting model is `--model`, else `model` in the `[agent]` table, else `BORRIL_MODEL`, else `anthropic/claude-sonnet-5-5`.
 
@@ -148,6 +148,9 @@ When the agent has a plan, it calls `propose_plan` and the terminal shows the pl
 
 - The whole file system is read-only, except the project and the paths in `writable_paths`.
 - `/tmp` is a private, empty directory.
+- For a command no person approved, the project's `.git` directory and `.borril` folder are read-only, because git and the agent run what they hold as you, outside the sandbox. Git commands that change the repository, such as `git commit`, then fail unless you approved the command. When the project has no `.borril` folder yet, the sandbox mounts an empty, throwaway one there, so an empty `.borril` folder appears in the project.
+- A command no person approved doesn't see your runtime folder (`/run/user/UID`, `$XDG_RUNTIME_DIR`), so it can't reach the agent's attach socket, your SSH and GPG agents, the session bus or your desktop's sockets.
+- Commands have no access to your terminal.
 - Secret files (see below) are hidden: files read as empty and folders as empty folders.
 - The network is on, because builds fetch dependencies. Set `sandbox_network = false` to cut it.
 
@@ -224,7 +227,7 @@ command = "cargo fmt"
 | `secret_reads` | string | `"mask"` | | `mask`, `deny` or `ask`, as described under [Secret files](#secret-files). |
 | `sandbox` | boolean | `true` | `--no-sandbox` | Run `bash` in bubblewrap. |
 | `sandbox_network` | boolean | `true` | | Let sandboxed commands use the network. |
-| `writable_paths` | list of strings | `[]` | | More paths sandboxed commands may write, such as a build cache. Give absolute paths; a leading `~/` expands to your home folder. |
+| `writable_paths` | list of strings | `[]` | | More paths sandboxed commands may write, such as a build cache. Give absolute paths; a leading `~/` expands to your home folder, and any other relative path is an error. A path that doesn't exist yet is left out, and the banner names it. |
 | `hooks` | list of tables | `[]` | | Your own hooks. See [Hooks](/docs/cli/extensions#hooks). |
 
 An unknown key, a wrong type or an unknown value stops the agent with a message that names the key, because an ignored typo in `mode` or `secret_paths` would change what runs without asking:

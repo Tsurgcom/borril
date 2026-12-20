@@ -1217,7 +1217,7 @@ Undo, redo and edit move only the conversation. Call this afterwards, once the u
 | `dry_run` | `bool` | `False` | Only report what would change, and change nothing. |
 | `force` | `Optional[list[str]]` | `None` | Project-relative paths to restore despite a conflict. |
 
-**Returns:** The plan: `target`, `changes` (each with `path` and `kind`, one of `modify`, `create` or `delete`), `conflicts` (paths changed outside the agent), `skipped` (paths left as they are, each with `path` and `reason`: `nested_repository` or `too_large`) and `applied` (whether files were changed).
+**Returns:** The plan: `target`, `changes` (each with `path` and `kind`, one of `modify`, `create` or `delete`), `conflicts` (paths changed outside the agent), `skipped` (paths left as they are, each with `path` and `reason`: `nested_repository`, `too_large` or `unsupported_name` for a name that is not valid UTF-8) and `applied` (whether files were changed).
 
 **Raises:**
 

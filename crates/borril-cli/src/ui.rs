@@ -1003,6 +1003,7 @@ pub fn skipped_lines(plan: &RestorePlan) -> Vec<String> {
                     "a nested git repository; its files are not checkpointed"
                 }
                 SkipReason::TooLarge => "too large to checkpoint",
+                SkipReason::UnsupportedName => "its name is not valid UTF-8",
             };
             format!("  ⚠ not restored: {} ({why})", clean_line(&s.path))
         })

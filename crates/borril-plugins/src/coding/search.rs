@@ -1,4 +1,4 @@
-use super::files::{MAX_ENTRIES, looks_binary};
+use super::files::{MAX_ENTRIES, looks_binary, masked_lines};
 use super::paths::Project;
 use borril_runtime::ToolError;
 use globset::{GlobBuilder, GlobMatcher};
@@ -57,6 +57,10 @@ fn relative<'a>(base: &Path, path: &'a Path) -> &'a Path {
     path.strip_prefix(base).unwrap_or(path)
 }
 
+fn glob_matches(glob: &GlobMatcher, base: &Path, path: &Path) -> bool {
+    glob.is_match(relative(base, path)) || path.file_name().is_some_and(|n| glob.is_match(n))
+}
+
 pub(crate) const PROTECTED_NOTE: &str = "These files hold secrets. Where reading them is \
      allowed, read and grep show each secret value as ***; otherwise reading them is refused or \
      needs a person's approval. bash refuses commands that print them unless a person approved \
@@ -95,7 +99,7 @@ pub(crate) fn glob(
         {
             continue;
         }
-        if !glob.is_match(relative(base, entry.path())) {
+        if !glob_matches(&glob, base, entry.path()) {
             continue;
         }
         if found.len() >= MAX_ENTRIES {
@@ -126,7 +130,7 @@ pub(crate) fn glob(
                 .filter_map(Result::ok)
                 .any(|e| {
                     e.file_type().is_some_and(|t| t.is_file() || t.is_symlink())
-                        && glob.is_match(relative(base, e.path()))
+                        && glob_matches(&glob, base, e.path())
                 });
             if has_ignored {
                 result["ignored_hint"] = json!(
@@ -170,6 +174,7 @@ pub(crate) struct GrepQuery<'a> {
     pub(crate) context: usize,
     pub(crate) max_results: Option<usize>,
     pub(crate) access: &'a (dyn Fn(&Path) -> Access + Sync),
+    pub(crate) known: &'a [String],
 }
 
 pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, ToolError> {
@@ -194,10 +199,9 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
             .filter_map(Result::ok)
             .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
             .filter(|e| {
-                filter.as_ref().is_none_or(|g| {
-                    g.is_match(relative(&base, e.path()))
-                        || e.path().file_name().is_some_and(|n| g.is_match(n))
-                })
+                filter
+                    .as_ref()
+                    .is_none_or(|g| glob_matches(g, &base, e.path()))
             })
             .map(ignore::DirEntry::into_path)
             .collect();
@@ -206,6 +210,7 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
     };
     let searched_files = files.len();
     let mut results: Vec<String> = Vec::new();
+    let mut paths: Vec<String> = Vec::new();
     let mut truncated = false;
     let mut matched_files = 0usize;
     let mut skipped = 0usize;
@@ -228,15 +233,7 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
-        let config = borril_kernel::config_file(&file.to_string_lossy());
-        let text = if access == Access::Masked {
-            std::borrow::Cow::Owned(borril_kernel::mask_secret_file(&text))
-        } else if config {
-            std::borrow::Cow::Owned(borril_kernel::mask_config_file(&text))
-        } else {
-            text
-        };
-        let lines: Vec<&str> = text.lines().collect();
+        let lines = masked_lines(&file, access == Access::Masked, query.known, &text);
         let hits: Vec<usize> = lines
             .iter()
             .enumerate()
@@ -256,6 +253,7 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
             OutputMode::FilesWithMatches => results.push(shown),
             OutputMode::Count => results.push(format!("{shown}:{}", hits.len())),
             OutputMode::Content => {
+                paths.push(shown.clone());
                 let mut printed_to = 0usize;
                 for &hit in &hits {
                     let from = hit.saturating_sub(context).max(printed_to);
@@ -281,7 +279,7 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
                             let kept: String = line.chars().take(MAX_MATCH_LINE_CHARS).collect();
                             format!("{kept}…")
                         } else {
-                            (*line).to_string()
+                            line.clone()
                         };
                         results.push(format!("{shown}{sep}{}{sep}{line}", i + 1));
                     }
@@ -301,6 +299,9 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
         "files_matched": matched_files,
         "truncated": truncated,
     });
+    if query.mode == OutputMode::Content && !paths.is_empty() {
+        out["paths"] = json!(paths);
+    }
     if skipped > 0 {
         out["skipped_protected_files"] = json!(skipped);
     }
@@ -322,10 +323,9 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
                 .filter_map(Result::ok)
                 .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
                 .any(|e| {
-                    filter.as_ref().is_none_or(|g| {
-                        g.is_match(relative(&base, e.path()))
-                            || e.path().file_name().is_some_and(|n| g.is_match(n))
-                    })
+                    filter
+                        .as_ref()
+                        .is_none_or(|g| glob_matches(g, &base, e.path()))
                 });
             if has_ignored {
                 out["ignored_hint"] = json!(

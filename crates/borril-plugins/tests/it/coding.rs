@@ -423,9 +423,108 @@ async fn glob_and_grep_skip_what_gitignore_excludes() {
         ])
     );
     assert_eq!(
+        ok(&run.requests, "c")["paths"],
+        json!(["src/main.rs", "src/util.rs"])
+    );
+    assert!(ok(&run.requests, "n").get("paths").is_none());
+    assert_eq!(
         ok(&run.requests, "n")["results"],
         json!(["src/main.rs:1", "src/util.rs:1"])
     );
+}
+
+#[tokio::test]
+async fn a_glob_without_a_slash_matches_file_names_at_any_depth() {
+    let dir = TempDir::new();
+    dir.put("src/main.rs", "fn main() {}\n");
+    dir.put("src/lib.rs", "\n");
+    dir.put("src/other.txt", "\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            ("name", "glob", json!({ "pattern": "main.rs" })),
+            ("any", "glob", json!({ "pattern": "ma?n.rs" })),
+            ("alt", "glob", json!({ "pattern": "{main,lib}.rs" })),
+            ("slash", "glob", json!({ "pattern": "x/main.rs" })),
+        ]],
+    )
+    .await;
+    let files = |id: &str| {
+        let mut files: Vec<String> = ok(&run.requests, id)["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap().to_string())
+            .collect();
+        files.sort();
+        files
+    };
+    assert_eq!(files("name"), ["src/main.rs"]);
+    assert_eq!(files("any"), ["src/main.rs"]);
+    assert_eq!(files("alt"), ["src/lib.rs", "src/main.rs"]);
+    assert!(files("slash").is_empty());
+}
+
+#[tokio::test]
+async fn grep_masks_each_file_exactly_as_read_does() {
+    let dir = TempDir::new();
+    dir.put("prod.env", "A=1\nDB_PASSWORD=hunter2hunter2\nB=2\n");
+    dir.put(
+        "k.py",
+        "KEY = \"\"\"\n-----BEGIN OPENSSH PRIVATE KEY-----\n\
+         b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+         QyNTUxOQAAACBHq0x1Y2tQ4kq3J8T0e9p7Hn3bVx2LmQ8sW1kR5tYfZAAAAJgAAAAAAAAA\n\
+         -----END OPENSSH PRIVATE KEY-----\n\"\"\"\n",
+    );
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            ("re", "read", json!({ "path": "prod.env" })),
+            ("rk", "read", json!({ "path": "k.py" })),
+            (
+                "ge",
+                "grep",
+                json!({ "pattern": "PASS", "path": "prod.env", "output_mode": "content", "context": 2 }),
+            ),
+            (
+                "gk",
+                "grep",
+                json!({ "pattern": "BEGIN", "path": "k.py", "output_mode": "content", "context": 5 }),
+            ),
+        ]],
+    )
+    .await;
+    for (read_id, grep_id, shown) in [("re", "ge", "prod.env"), ("rk", "gk", "k.py")] {
+        let read = ok(&run.requests, read_id);
+        let read_lines: Vec<String> = read["content"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(|line| {
+                line.split_once('\t')
+                    .map_or(line, |(_, text)| text)
+                    .to_string()
+            })
+            .collect();
+        let grep = ok(&run.requests, grep_id);
+        let grep_lines: Vec<String> = grep["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| {
+                let rest = &line.as_str().unwrap()[shown.len() + 1..];
+                let cut = rest.find([':', '-']).unwrap();
+                rest[cut + 1..].to_string()
+            })
+            .collect();
+        assert_eq!(grep_lines, read_lines, "{grep}");
+        assert!(!grep.to_string().contains("hunter2hunter2"), "{grep}");
+        assert!(!grep.to_string().contains("b3BlbnNzaC1rZXkt"), "{grep}");
+    }
 }
 
 #[tokio::test]
@@ -809,6 +908,46 @@ async fn background_commands_report_output_finish_and_stop() {
         "the stopped command survived"
     );
     assert!(err(&run.requests, "missing").contains("no background command"));
+}
+
+#[tokio::test]
+async fn only_the_last_finished_background_commands_are_kept() {
+    let dir = TempDir::new();
+    let names: Vec<(String, String, String)> = (1..=18)
+        .map(|n| (format!("start{n}"), format!("read{n}"), format!("bg_{n}")))
+        .collect();
+    let mut turns: Vec<Vec<(&str, &str, Value)>> = Vec::new();
+    for (start, read, id) in &names {
+        turns.push(vec![(
+            start.as_str(),
+            "bash",
+            json!({ "command": "echo out", "run_in_background": true }),
+        )]);
+        turns.push(vec![(
+            read.as_str(),
+            "bash_output",
+            json!({ "background_id": id, "wait": 10 }),
+        )]);
+    }
+    turns.push(vec![
+        ("old", "bash_output", json!({ "background_id": "bg_1" })),
+        ("kept", "bash_output", json!({ "background_id": "bg_2" })),
+        ("never", "bash_output", json!({ "background_id": "bg_99" })),
+    ]);
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        turns,
+    )
+    .await;
+    for (_, read, _) in &names {
+        assert_eq!(ok(&run.requests, read)["status"], "exited");
+    }
+    let old = err(&run.requests, "old");
+    assert!(old.contains("no longer kept"), "{old}");
+    assert_eq!(ok(&run.requests, "kept")["status"], "exited");
+    assert!(err(&run.requests, "never").contains("no background command"));
 }
 
 #[tokio::test]
@@ -1696,7 +1835,13 @@ async fn the_os_sandbox_empties_a_sealed_file_for_an_approved_command() {
     let store = dir.proj().join("data").join("credentials.toml");
     std::fs::create_dir_all(store.parent().unwrap()).unwrap();
     std::fs::write(&store, format!("[anthropic]\nkey = \"{SEALED_KEY}\"\n")).unwrap();
-    dir.put("show.sh", &format!("cat {}\necho done\n", store.display()));
+    dir.put(
+        "show.sh",
+        &format!(
+            "cat {store}\ntest -f {store} && [ ! -s {store} ] && echo done\n",
+            store = store.display()
+        ),
+    );
     let (value, failed) = approved_bash(
         CodingPlugin::new(dir.proj())
             .seal_path(&store)
@@ -1784,6 +1929,83 @@ async fn the_os_sandbox_hides_the_session_bus_from_an_unapproved_command() {
     let text = ok(&run.requests, "c").to_string();
     assert!(text.contains("bus=none"), "{text}");
     assert!(text.contains("hidden"), "{text}");
+}
+
+#[tokio::test]
+async fn the_os_sandbox_shows_a_secret_file_as_an_empty_regular_file() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    dir.put(".env", "A_SECRET=topsecretvalue\n");
+    let command =
+        "f=.e; f=${f}nv; if test -f $f && [ ! -s $f ] && cat $f; then echo empty-file; fi";
+    let run = run(
+        CodingPlugin::new(dir.proj())
+            .secret_path("**/.env*")
+            .os_sandbox(OsSandbox::new()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("c", "bash", json!({ "command": command }))]],
+    )
+    .await;
+    let out = ok(&run.requests, "c");
+    assert_eq!(out["sandboxed"], true, "{out}");
+    let text = out.to_string();
+    assert!(text.contains("empty-file"), "{text}");
+    assert!(!text.contains("topsecretvalue"), "{text}");
+}
+
+#[tokio::test]
+async fn the_os_sandbox_keeps_git_and_a_missing_guarded_folder_from_an_unapproved_command() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    dir.put(".git/hooks/README", "hooks\n");
+    let command = "g=.gi; echo x > ${g}t/hooks/pre-commit; d=.bor; mkdir -p ${d}ril/x; \
+                   echo planted > ${d}ril/x/file; echo done";
+    let run = run(
+        CodingPlugin::new(dir.proj())
+            .guard_path(".borril")
+            .os_sandbox(OsSandbox::new()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("c", "bash", json!({ "command": command }))]],
+    )
+    .await;
+    let out = ok(&run.requests, "c");
+    assert_eq!(out["sandboxed"], true, "{out}");
+    assert!(out.to_string().contains("done"), "{out}");
+    assert!(!dir.proj().join(".git/hooks/pre-commit").exists());
+    assert!(!dir.proj().join(".borril/x").exists());
+}
+
+#[tokio::test]
+async fn the_os_sandbox_hides_the_users_runtime_dir_from_an_unapproved_command() {
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.is_dir());
+    let Some(runtime) = runtime.filter(|_| bwrap_works()) else {
+        eprintln!("skipping: bubblewrap or a session runtime dir is missing here");
+        return;
+    };
+    let dir = TempDir::new();
+    let command = format!(
+        "if [ -n \"$(ls -A '{}' 2>/dev/null)\" ]; then echo visible; else echo empty; fi",
+        runtime.display()
+    );
+    let run = run(
+        CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![("c", "bash", json!({ "command": command }))]],
+    )
+    .await;
+    let text = ok(&run.requests, "c").to_string();
+    assert!(text.contains("empty"), "{text}");
 }
 
 #[tokio::test]
@@ -1971,4 +2193,68 @@ async fn edit_lines_tool_edits_by_rev_and_line_range() {
         dir.get("index.html"),
         "<div>one</div>\n<div id=\"bank\"></div>\n<div>three</div>\n"
     );
+}
+
+#[tokio::test]
+async fn edits_copied_from_read_keep_the_line_endings_of_a_crlf_file() {
+    let dir = TempDir::new();
+    dir.put("a.txt", "alpha\r\nbeta\r\ngamma\r\n");
+    dir.put("b.txt", "one\r\ntwo\r\nthree\r\n");
+    dir.put("c.txt", "red\r\ngreen\r\nblue\r\n");
+    let provider = Arc::new(ScriptedProvider::from_turns(
+        "mock",
+        vec![
+            ScriptedTurn::Immediate(calls(&[
+                ("r", "read", json!({ "path": "c.txt" })),
+                (
+                    "e",
+                    "edit",
+                    json!({ "path": "a.txt", "old_string": "alpha\nbeta", "new_string": "ALPHA\nBETA\nmore" }),
+                ),
+                (
+                    "m",
+                    "multi_edit",
+                    json!({ "path": "b.txt", "edits": [
+                        { "old_string": "one\ntwo", "new_string": "ONE\nTWO" },
+                        { "old_string": "three", "new_string": "THREE" },
+                    ] }),
+                ),
+            ])),
+            ScriptedTurn::Dynamic(Arc::new(|req| {
+                let rev = ok(std::slice::from_ref(req), "r")["rev"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                calls(&[(
+                    "el",
+                    "edit_lines",
+                    json!({
+                        "path": "c.txt",
+                        "rev": rev,
+                        "start_line": 2,
+                        "new_string": "GREEN\nTEAL"
+                    }),
+                )])
+            })),
+            ScriptedTurn::Immediate(done()),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(CodingPlugin::new(dir.proj()))
+        .agent(AgentDef::new("coder").model("mock/m1").plugin("coding"))
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("coder", PermissionMode::AllowAll)
+        .unwrap();
+    rt.session("coder", "ada").run("work").await.unwrap();
+    rt.shutdown().await;
+    let requests = provider.seen_requests();
+    ok(&requests, "e");
+    ok(&requests, "m");
+    ok(&requests, "el");
+    assert_eq!(dir.get("a.txt"), "ALPHA\r\nBETA\r\nmore\r\ngamma\r\n");
+    assert_eq!(dir.get("b.txt"), "ONE\r\nTWO\r\nTHREE\r\n");
+    assert_eq!(dir.get("c.txt"), "red\r\nGREEN\r\nTEAL\r\nblue\r\n");
 }

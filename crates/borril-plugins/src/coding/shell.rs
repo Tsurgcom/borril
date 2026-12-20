@@ -17,6 +17,8 @@ use tokio::sync::{OnceCell, watch};
 
 const JOB_BUFFER_BYTES: usize = 1 << 20;
 const MAX_JOBS: usize = 16;
+const KEPT_FINISHED_JOBS: usize = 16;
+const REMEMBERED_EVICTIONS: usize = 256;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
@@ -52,9 +54,30 @@ impl OsSandbox {
     }
 
     /// Mounts another host path writable, such as a build cache under the home directory.
+    ///
+    /// A path that isn't absolute or doesn't exist when a command starts is left out of
+    /// that command's sandbox.
     pub fn writable_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.writable.push(path.into());
         self
+    }
+
+    /// Returns the configured writable paths that are absolute but don't exist, which
+    /// commands can't write until they do.
+    pub fn missing_writable_paths(&self) -> Vec<PathBuf> {
+        self.writable
+            .iter()
+            .filter(|path| path.is_absolute() && !path.exists())
+            .cloned()
+            .collect()
+    }
+
+    fn mounted_writable(&self) -> Vec<PathBuf> {
+        self.writable
+            .iter()
+            .filter(|path| path.is_absolute() && path.exists())
+            .cloned()
+            .collect()
     }
 
     /// Checks that bubblewrap is installed and can create a sandbox here, and returns the
@@ -124,6 +147,97 @@ fn scrubbed(name: &OsStr, value: &OsStr) -> bool {
 
 fn hides_bus(approved_by_person: bool) -> bool {
     !approved_by_person || super::sealed::HIDE_SESSION_BUS_FROM_APPROVED
+}
+
+fn runtime_dirs(env: &[(OsString, OsString)], root: &Path) -> Vec<PathBuf> {
+    let configured = env
+        .iter()
+        .find(|(name, _)| name == "XDG_RUNTIME_DIR")
+        .map(|(_, value)| PathBuf::from(value))
+        .filter(|path| path.is_absolute());
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in std::iter::once(PathBuf::from("/run/user")).chain(configured) {
+        if path.is_dir()
+            && !root.starts_with(&path)
+            && !out.iter().any(|hidden| path.starts_with(hidden))
+        {
+            out.push(path);
+        }
+    }
+    out
+}
+
+struct EmptyFile {
+    dir: PathBuf,
+}
+
+impl EmptyFile {
+    fn new() -> Self {
+        Self {
+            dir: std::env::temp_dir().join(format!("borril-empty-{}", uuid::Uuid::new_v4())),
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let file = self.dir.join("empty");
+        let empty = |path: &Path| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() == 0)
+        };
+        if empty(&file) {
+            return file;
+        }
+        let made = std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&self.dir)
+            .is_ok()
+            && std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)
+                .is_ok();
+        if made || empty(&file) {
+            file
+        } else {
+            PathBuf::from("/dev/null")
+        }
+    }
+}
+
+impl Drop for EmptyFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.dir.join("empty"));
+        let _ = std::fs::remove_dir(&self.dir);
+    }
+}
+
+fn git_dirs(root: &Path) -> Vec<PathBuf> {
+    let Some(dot_git) = root
+        .ancestors()
+        .map(|dir| dir.join(".git"))
+        .find(|path| std::fs::symlink_metadata(path).is_ok())
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![dot_git.clone()];
+    let Ok(text) = std::fs::read_to_string(&dot_git) else {
+        return out;
+    };
+    let Some(target) = text.lines().next().and_then(|l| l.strip_prefix("gitdir:")) else {
+        return out;
+    };
+    let gitdir = dot_git.parent().unwrap_or(root).join(target.trim());
+    if !gitdir.is_dir() {
+        return out;
+    }
+    if let Ok(common) = std::fs::read_to_string(gitdir.join("commondir")) {
+        let common = gitdir.join(common.trim());
+        if common.is_dir() {
+            out.push(common);
+        }
+    }
+    out.push(gitdir);
+    out
 }
 
 const SANDBOX_TMP_DIRS: &[(&str, &str)] = &[
@@ -360,8 +474,10 @@ pub(crate) struct Shell {
     pub(crate) max_output: usize,
     pub(crate) sandbox: Option<OsSandbox>,
     jobs: Mutex<HashMap<String, Vec<Arc<Job>>>>,
+    evicted: Mutex<HashMap<String, VecDeque<String>>>,
     counter: AtomicU64,
     probed: OnceCell<Result<PathBuf, String>>,
+    empty: EmptyFile,
 }
 
 impl Drop for Shell {
@@ -412,8 +528,10 @@ impl Shell {
             max_output,
             sandbox,
             jobs: Mutex::new(HashMap::new()),
+            evicted: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
             probed: OnceCell::new_with(probed),
+            empty: EmptyFile::new(),
         }
     }
 
@@ -426,7 +544,13 @@ impl Shell {
         self.probed.get_or_init(|| sandbox.check()).await.clone()
     }
 
-    fn sandbox_args(&self, sandbox: &OsSandbox, command: &str, cx: &SandboxCall) -> Vec<OsString> {
+    fn sandbox_args(
+        &self,
+        sandbox: &OsSandbox,
+        command: &str,
+        cx: &SandboxCall,
+        env: &[(OsString, OsString)],
+    ) -> Vec<OsString> {
         let mut args: Vec<OsString> = [
             "--ro-bind",
             "/",
@@ -449,6 +573,7 @@ impl Shell {
             "/tmp/borril-sandbox/state",
             "--dir",
             "/tmp/borril-sandbox/runtime",
+            "--new-session",
             "--die-with-parent",
             "--unshare-pid",
             "--unshare-ipc",
@@ -459,19 +584,28 @@ impl Shell {
         if !sandbox.network || cx.plan_mode {
             args.push("--unshare-net".into());
         }
+        let emptied = if hides_bus(cx.approved_by_person) {
+            runtime_dirs(env, &self.root)
+        } else {
+            Vec::new()
+        };
+        for dir in &emptied {
+            args.extend(["--tmpfs".into(), dir.into()]);
+        }
+        let inside_emptied = |path: &Path| emptied.iter().any(|dir| path.starts_with(dir));
+        let writable = sandbox.mounted_writable();
         if cx.plan_mode {
             args.extend(["--ro-bind".into(), (&self.root).into(), (&self.root).into()]);
         } else {
-            for path in std::iter::once(&self.root).chain(&sandbox.writable) {
+            for path in std::iter::once(&self.root).chain(&writable) {
                 args.extend(["--bind".into(), path.into(), path.into()]);
             }
         }
         for path in self.protected.iter().filter(|p| p.exists()) {
             args.extend(["--ro-bind".into(), path.into(), path.into()]);
         }
-        let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
         let bus = if hides_bus(cx.approved_by_person) {
-            super::sealed::session_bus_paths(&env)
+            super::sealed::session_bus_paths(env)
         } else {
             Vec::new()
         };
@@ -484,17 +618,29 @@ impl Shell {
                 (path, dir)
             }));
         for (path, dir) in hidden {
+            if inside_emptied(&path) {
+                continue;
+            }
             if dir {
                 args.extend(["--tmpfs".into(), path.into()]);
             } else {
-                args.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
+                args.extend(["--ro-bind".into(), self.empty.path().into(), path.into()]);
             }
         }
         if cx.approved_by_person {
             return args;
         }
-        for path in self.guarded.iter().filter(|p| p.exists()) {
-            args.extend(["--ro-bind".into(), path.into(), path.into()]);
+        for path in git_dirs(&self.root) {
+            args.extend(["--ro-bind".into(), (&path).into(), path.into()]);
+        }
+        for path in &self.guarded {
+            if path.exists() {
+                args.extend(["--ro-bind".into(), path.into(), path.into()]);
+            } else if std::fs::symlink_metadata(path).is_err()
+                && path_is_writable(path, &self.root, &writable, cx.plan_mode)
+            {
+                args.extend(["--tmpfs".into(), path.into()]);
+            }
         }
         let shown: Vec<String> = if cx.approved {
             self.reads(command)
@@ -502,13 +648,13 @@ impl Shell {
             Vec::new()
         };
         for (path, dir) in self.secrets.masks(&self.root) {
-            if shown.iter().any(|read| Path::new(read) == path) {
+            if inside_emptied(&path) || shown.iter().any(|read| Path::new(read) == path) {
                 continue;
             }
             if dir {
                 args.extend(["--tmpfs".into(), path.into()]);
             } else {
-                args.extend(["--ro-bind".into(), "/dev/null".into(), path.into()]);
+                args.extend(["--ro-bind".into(), self.empty.path().into(), path.into()]);
             }
         }
         args
@@ -568,12 +714,12 @@ impl Shell {
         let sandboxed = sandbox.is_some();
         let writable: Vec<PathBuf> = sandbox
             .as_ref()
-            .map(|(s, _)| s.writable.clone())
+            .map(|(s, _)| s.mounted_writable())
             .unwrap_or_default();
         let mut cmd = match sandbox {
             Some((sandbox, bwrap)) => {
                 let mut cmd = tokio::process::Command::new(bwrap);
-                let mut args = self.sandbox_args(sandbox, command, call);
+                let mut args = self.sandbox_args(sandbox, command, call, &env);
                 args.extend(["--chdir".into(), self.root.clone().into(), "--".into()]);
                 cmd.args(args).args(["bash", "-c", command]);
                 cmd
@@ -761,12 +907,20 @@ impl Shell {
             waiters: AtomicUsize::new(0),
             started: Instant::now(),
         });
-        self.jobs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(owner)
-            .or_default()
-            .push(job.clone());
+        let evicted = {
+            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let owned = jobs.entry(owner.clone()).or_default();
+            owned.push(job.clone());
+            evict_finished(owned)
+        };
+        if !evicted.is_empty() {
+            let mut gone = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+            let ids = gone.entry(owner).or_default();
+            ids.extend(evicted);
+            while ids.len() > REMEMBERED_EVICTIONS {
+                ids.pop_front();
+            }
+        }
         let reading = job.clone();
         let reader_task = tokio::task::spawn_blocking(move || {
             let mut buf = [0u8; 8192];
@@ -823,16 +977,30 @@ impl Shell {
     }
 
     fn job(&self, owner: &str, id: &str) -> Result<Arc<Job>, ToolError> {
-        self.jobs
+        let found = self
+            .jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(owner)
-            .and_then(|jobs| jobs.iter().find(|j| j.id == id).cloned())
-            .ok_or_else(|| {
-                ToolError::model(format!(
-                    "no background command '{id}'; bash returns the id when it starts one"
-                ))
-            })
+            .and_then(|jobs| jobs.iter().find(|j| j.id == id).cloned());
+        if let Some(job) = found {
+            return Ok(job);
+        }
+        let evicted = self
+            .evicted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(owner)
+            .is_some_and(|ids| ids.iter().any(|gone| gone == id));
+        if evicted {
+            return Err(ToolError::model(format!(
+                "background command '{id}' finished and was reported, and its output is no \
+                 longer kept: only the last {KEPT_FINISHED_JOBS} finished commands are"
+            )));
+        }
+        Err(ToolError::model(format!(
+            "no background command '{id}'; bash returns the id when it starts one"
+        )))
     }
 
     pub(crate) async fn output(
@@ -887,6 +1055,10 @@ impl Shell {
     }
 
     pub(crate) fn stop_all(&self, owner: &str) {
+        self.evicted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(owner);
         let removed = self
             .jobs
             .lock()
@@ -923,6 +1095,27 @@ fn plan_mode_ask(command: &str, cx: &ToolCx) -> ToolError {
         }),
         on_steer: OnSteerPolicy::Keep,
     })
+}
+
+fn evict_finished(jobs: &mut Vec<Arc<Job>>) -> Vec<String> {
+    let finished = jobs
+        .iter()
+        .filter(|job| job.state() != JobState::Running)
+        .count();
+    let mut excess = finished.saturating_sub(KEPT_FINISHED_JOBS);
+    let mut evicted = Vec::new();
+    jobs.retain(|job| {
+        let evictable = job.state() != JobState::Running
+            && *job.reported.lock().unwrap_or_else(|e| e.into_inner())
+            && job.waiters.load(Ordering::SeqCst) == 0;
+        if excess == 0 || !evictable {
+            return true;
+        }
+        excess -= 1;
+        evicted.push(job.id.clone());
+        false
+    });
+    evicted
 }
 
 fn announce(job: &Job, notices: &NoticeSink) {
@@ -1039,6 +1232,7 @@ mod tests {
                     approved,
                     approved_by_person,
                 },
+                &[],
             )
         };
         let key = key.into_os_string();
@@ -1058,6 +1252,159 @@ mod tests {
                 .windows(3)
                 .any(|w| w[0] == "--ro-bind" && w[1] == "/")
         );
+        let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_call_no_person_approved_cannot_reach_the_users_runtime_dir_or_terminal() {
+        let (shell, _) = shell_with_secret();
+        let runtime = shell.root.parent().unwrap().join("runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let env = [(
+            OsString::from("XDG_RUNTIME_DIR"),
+            runtime.clone().into_os_string(),
+        )];
+        let args_for = |approved_by_person| {
+            shell.sandbox_args(
+                &OsSandbox::new(),
+                "make test",
+                &SandboxCall {
+                    plan_mode: false,
+                    approved: true,
+                    approved_by_person,
+                },
+                &env,
+            )
+        };
+        let runtime = runtime.into_os_string();
+        let root = shell.root.clone().into_os_string();
+        let unasked = args_for(false);
+        let hidden = unasked
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == runtime);
+        let bound = unasked
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[1] == root);
+        assert!(hidden.is_some() && hidden < bound, "{unasked:?}");
+        let inside = std::path::Path::new(&runtime).join("bus").into_os_string();
+        assert!(!unasked.contains(&inside), "{unasked:?}");
+        if std::path::Path::new("/run/user").is_dir() {
+            assert!(
+                unasked
+                    .windows(2)
+                    .any(|w| w[0] == "--tmpfs" && w[1] == "/run/user"),
+                "{unasked:?}"
+            );
+        }
+        let by_person = args_for(true);
+        assert!(!by_person.contains(&runtime), "{by_person:?}");
+        for args in [unasked, by_person] {
+            assert!(args.contains(&OsString::from("--new-session")), "{args:?}");
+        }
+        let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
+    }
+
+    #[test]
+    fn writable_paths_that_are_missing_or_relative_are_left_out() {
+        let (shell, _) = shell_with_secret();
+        let present = shell.root.parent().unwrap().join("cache");
+        std::fs::create_dir_all(&present).unwrap();
+        let missing = shell.root.parent().unwrap().join("no-such-cache");
+        let sandbox = OsSandbox::new()
+            .writable_path(&missing)
+            .writable_path("relcache")
+            .writable_path(&present);
+        let args = shell.sandbox_args(
+            &sandbox,
+            "echo hi",
+            &SandboxCall {
+                plan_mode: false,
+                approved: false,
+                approved_by_person: false,
+            },
+            &[],
+        );
+        let bound = |path: &std::path::Path| {
+            args.windows(2)
+                .any(|w| w[0] == "--bind" && w[1].as_os_str() == path.as_os_str())
+        };
+        assert!(bound(present.as_path()), "{args:?}");
+        assert!(!bound(missing.as_path()), "{args:?}");
+        assert!(!bound(std::path::Path::new("relcache")), "{args:?}");
+        assert_eq!(sandbox.missing_writable_paths(), [missing]);
+        let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
+    }
+
+    #[test]
+    fn a_secret_file_is_covered_by_an_empty_regular_file() {
+        let (shell, key) = shell_with_secret();
+        let args = shell.sandbox_args(
+            &OsSandbox::new(),
+            "make test",
+            &SandboxCall {
+                plan_mode: false,
+                approved: false,
+                approved_by_person: false,
+            },
+            &[],
+        );
+        let cover = args
+            .windows(3)
+            .find(|w| w[0] == "--ro-bind" && w[2].as_os_str() == key.as_os_str())
+            .map(|w| std::path::PathBuf::from(&w[1]))
+            .expect("the secret file is covered");
+        let meta = std::fs::metadata(&cover).unwrap();
+        assert!(meta.is_file() && meta.len() == 0, "{cover:?}");
+        drop(shell);
+        assert!(!cover.exists(), "{cover:?} outlived the shell");
+        let _ = std::fs::remove_dir_all(key.parent().unwrap());
+    }
+
+    #[test]
+    fn a_call_no_person_approved_cannot_change_git_or_create_a_guarded_folder() {
+        let (mut shell, _) = shell_with_secret();
+        let guarded = shell.root.join(".borril");
+        shell.guarded.push(guarded.clone());
+        let git = shell.root.join(".git");
+        std::fs::create_dir_all(git.join("hooks")).unwrap();
+        let args_for = |approved_by_person| {
+            shell.sandbox_args(
+                &OsSandbox::new(),
+                "make test",
+                &SandboxCall {
+                    plan_mode: false,
+                    approved: true,
+                    approved_by_person,
+                },
+                &[],
+            )
+        };
+        let has = |args: &[OsString], flag: &str, path: &std::path::Path| {
+            args.windows(2)
+                .any(|w| w[0] == flag && w[1].as_os_str() == path.as_os_str())
+        };
+        let unasked = args_for(false);
+        assert!(has(&unasked, "--ro-bind", &git), "{unasked:?}");
+        assert!(has(&unasked, "--tmpfs", &guarded), "{unasked:?}");
+        let by_person = args_for(true);
+        assert!(!has(&by_person, "--ro-bind", &git), "{by_person:?}");
+        assert!(!has(&by_person, "--tmpfs", &guarded), "{by_person:?}");
+
+        std::fs::remove_dir_all(&git).unwrap();
+        let linked = shell
+            .root
+            .parent()
+            .unwrap()
+            .join("main.git")
+            .join("worktrees")
+            .join("w");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::fs::write(linked.join("commondir"), "../..\n").unwrap();
+        std::fs::write(&git, format!("gitdir: {}\n", linked.display())).unwrap();
+        let unasked = args_for(false);
+        for path in [git.clone(), linked.join("../.."), linked.clone()] {
+            assert!(has(&unasked, "--ro-bind", &path), "{path:?} in {unasked:?}");
+        }
         let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
     }
 
@@ -1272,6 +1619,7 @@ mod tests {
                 approved: false,
                 approved_by_person: false,
             },
+            &[],
         );
         for &(_, dir) in super::SANDBOX_TMP_DIRS {
             assert!(

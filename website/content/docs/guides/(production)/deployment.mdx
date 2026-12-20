@@ -140,7 +140,7 @@ WantedBy=multi-user.target
 
 systemd creates `/var/lib/borril`, `/var/lib/borril/sandbox` and `/run/borril` owned by `borril` with mode `0700`, which is what the socket check needs. `ExecStartPost` waits up to ten seconds for the health check, so units ordered after `borrild.service` start only once the socket answers.
 
-The shipped unit also turns on systemd's sandboxing: `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet` and more. It leaves `RestrictNamespaces` and `PrivateUsers` off, because the bubblewrap sandbox that runs agent commands needs unprivileged user namespaces, and `MemoryDenyWriteExecute` off, because the WebAssembly plugin runtime compiles code at run time.
+The shipped unit also turns on systemd's sandboxing: `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet` and more. It leaves `RestrictNamespaces` and `PrivateUsers` off, because the bubblewrap sandbox that runs agent commands needs unprivileged user namespaces. It leaves `ProtectKernelTunables`, `ProtectKernelLogs` and `ProtectHostname` off, because they cover files under `/proc` and the kernel then refuses the fresh `/proc` bubblewrap mounts (`bwrap: Can't mount proc on /proc: Operation not permitted`), and `RestrictSUIDSGID` off, because its system call filter stops bubblewrap from binding the root (`bwrap: Can't open source /: Function not implemented`). If you add any of them, every sandboxed command fails with one of these errors. It leaves `MemoryDenyWriteExecute` off, because the WebAssembly plugin runtime compiles code at run time.
 
 Your application must run as the `borril` user. Read the logs with `journalctl -u borrild`.
 

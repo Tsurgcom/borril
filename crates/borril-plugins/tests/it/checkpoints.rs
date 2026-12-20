@@ -322,6 +322,177 @@ async fn user_edits_since_the_agent_block_a_restore_unless_forced_per_file() {
 }
 
 #[tokio::test]
+async fn user_edits_before_an_earlier_restore_still_block_a_later_one() {
+    let dir = TempDir::new();
+    dir.put("a.txt", "a0\n");
+    dir.put("b.txt", "b0\n");
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![
+            vec![("a", "write", json!({ "path": "a.txt", "content": "a1\n" }))],
+            vec![("b", "write", json!({ "path": "b.txt", "content": "b1\n" }))],
+        ],
+    )
+    .await;
+    agent.turn().await;
+    agent.turn().await;
+    dir.put("a.txt", "a-user\n");
+
+    agent.session.undo(1).await.unwrap();
+    let first = agent.restore(&[]).await;
+    assert!(first.applied, "{first:?}");
+    assert_eq!(first.changes, [change("b.txt", FileChangeKind::Modify)]);
+    assert_eq!(dir.get("b.txt").unwrap(), "b0\n");
+
+    agent.session.undo(1).await.unwrap();
+    let second = agent.restore(&[]).await;
+    assert_eq!(second.conflicts, ["a.txt"]);
+    assert!(!second.applied);
+    assert_eq!(dir.get("a.txt").unwrap(), "a-user\n");
+    agent.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restore_swaps_files_and_directories_of_the_same_name_in_one_call() {
+    let dir = TempDir::new();
+    dir.put("d", "old\n");
+    dir.put("e/f", "inner\n");
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![vec![(
+            "b",
+            "bash",
+            json!({ "command": "rm d && mkdir d && echo x > d/f && rm -r e && echo flat > e" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    assert_eq!(dir.get("d/f").unwrap(), "x\n");
+    assert_eq!(dir.get("e").unwrap(), "flat\n");
+
+    agent.session.undo(1).await.unwrap();
+    let plan = agent.restore(&[]).await;
+    assert!(plan.applied, "{plan:?}");
+    assert_eq!(dir.get("d").unwrap(), "old\n");
+    assert_eq!(dir.get("e/f").unwrap(), "inner\n");
+
+    agent.session.redo().await.unwrap();
+    let plan = agent.restore(&[]).await;
+    assert!(plan.applied, "{plan:?}");
+    assert_eq!(dir.get("d/f").unwrap(), "x\n");
+    assert_eq!(dir.get("e").unwrap(), "flat\n");
+    agent.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn deleting_a_conversation_removes_its_snapshots_from_the_object_store() {
+    let dir = TempDir::new();
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![vec![(
+            "w",
+            "write",
+            json!({ "path": "notes.txt", "content": "PRIVATEDIARY entry\n" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    let repo = std::fs::read_dir(dir.store())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let objects = || {
+        let out = Command::new("git")
+            .args(["cat-file", "--batch-all-objects", "--batch"])
+            .env("GIT_DIR", &repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(objects().contains("PRIVATEDIARY"));
+    std::fs::remove_file(dir.proj().join("notes.txt")).unwrap();
+    agent.session.delete().await.unwrap();
+    assert!(!objects().contains("PRIVATEDIARY"), "the snapshot survived");
+    agent.rt.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_file_name_that_is_not_utf8_is_reported_and_never_renamed() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = TempDir::new();
+    let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    std::fs::write(dir.proj().join(name), "old\n").unwrap();
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![vec![(
+            "b",
+            "bash",
+            json!({ "command": "printf 'new\\n' > \"$(printf 'caf\\351.txt')\"" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    assert_eq!(
+        std::fs::read_to_string(dir.proj().join(name)).unwrap(),
+        "new\n"
+    );
+    agent.session.undo(1).await.unwrap();
+    let plan = agent.restore(&[]).await;
+    assert!(plan.changes.is_empty(), "{plan:?}");
+    assert!(!plan.applied);
+    let unsupported: Vec<&str> = plan
+        .skipped
+        .iter()
+        .filter(|s| s.reason == SkipReason::UnsupportedName)
+        .map(|s| s.path.as_str())
+        .collect();
+    assert_eq!(unsupported, ["caf\u{FFFD}.txt"]);
+    let entries: Vec<_> = std::fs::read_dir(dir.proj())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, [name.to_os_string()]);
+    agent.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restore_blocked_by_a_directory_it_cannot_remove_changes_nothing() {
+    let dir = TempDir::new();
+    dir.put(".gitignore", "*.log\n");
+    dir.put("d", "old\n");
+    dir.put("a.txt", "a0\n");
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![vec![(
+            "b",
+            "bash",
+            json!({ "command": "echo a1 > a.txt && rm d && mkdir d && echo x > d/f && echo log > d/run.log" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    agent.session.undo(1).await.unwrap();
+    let error = agent
+        .session
+        .restore_files(RestoreRequest::default())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("nothing was restored"),
+        "{error}"
+    );
+    assert_eq!(dir.get("a.txt").unwrap(), "a1\n");
+    assert_eq!(dir.get("d/f").unwrap(), "x\n");
+    assert_eq!(dir.get("d/run.log").unwrap(), "log\n");
+    agent.rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn files_the_agent_did_not_create_survive_and_ignored_ones_are_left_alone() {
     let dir = TempDir::new();
     dir.put(".gitignore", "build/\n");

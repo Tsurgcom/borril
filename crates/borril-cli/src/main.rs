@@ -901,9 +901,24 @@ async fn sandbox_notice(config: &borril_agent::AgentConfig) -> String {
                  (turned off by --no-sandbox or [agent] sandbox = false)"
             .into(),
         Some(sandbox) => match sandbox.check().await {
-            Ok(_) => format!(
-                "bash is sandboxed by bubblewrap: commands can write only the project ({network})"
-            ),
+            Ok(_) => {
+                let missing: Vec<String> = sandbox
+                    .missing_writable_paths()
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect();
+                let mut notice = format!(
+                    "bash is sandboxed by bubblewrap: commands can write only the project \
+                     ({network})"
+                );
+                if !missing.is_empty() {
+                    notice.push_str(&format!(
+                        "; these writable_paths don't exist, so commands can't write them: {}",
+                        missing.join(", ")
+                    ));
+                }
+                notice
+            }
             Err(why) => format!(
                 "⚠ bash is NOT sandboxed: commands can read and write whatever you can ({why})"
             ),
