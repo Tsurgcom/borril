@@ -70,6 +70,11 @@ impl<'a> LineMasking<'a> {
     }
 }
 
+pub(crate) fn masked_lines(path: &Path, secret: bool, known: &[String], text: &str) -> Vec<String> {
+    let mut masking = LineMasking::new(path, secret, known);
+    text.lines().map(|line| masking.line(line)).collect()
+}
+
 fn file_rev(project: &Project, path: &Path, secret: bool, known: &[String], text: &str) -> String {
     let mut masking = LineMasking::new(path, secret, known);
     for line in text.split_inclusive('\n') {

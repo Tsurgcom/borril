@@ -406,6 +406,62 @@ async fn glob_and_grep_skip_what_gitignore_excludes() {
 }
 
 #[tokio::test]
+async fn grep_masks_each_file_exactly_as_read_does() {
+    let dir = TempDir::new();
+    dir.put("prod.env", "A=1\nDB_PASSWORD=hunter2hunter2\nB=2\n");
+    dir.put(
+        "k.py",
+        "KEY = \"\"\"\n-----BEGIN OPENSSH PRIVATE KEY-----\n\
+         b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\n\
+         QyNTUxOQAAACBHq0x1Y2tQ4kq3J8T0e9p7Hn3bVx2LmQ8sW1kR5tYfZAAAAJgAAAAAAAAA\n\
+         -----END OPENSSH PRIVATE KEY-----\n\"\"\"\n",
+    );
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![
+            ("re", "read", json!({ "path": "prod.env" })),
+            ("rk", "read", json!({ "path": "k.py" })),
+            (
+                "ge",
+                "grep",
+                json!({ "pattern": "PASS", "path": "prod.env", "output_mode": "content", "context": 2 }),
+            ),
+            (
+                "gk",
+                "grep",
+                json!({ "pattern": "BEGIN", "path": "k.py", "output_mode": "content", "context": 5 }),
+            ),
+        ]],
+    )
+    .await;
+    for (read_id, grep_id, shown) in [("re", "ge", "prod.env"), ("rk", "gk", "k.py")] {
+        let read = ok(&run.requests, read_id);
+        let read_lines: Vec<String> = read["content"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .map(|line| line.split_once('\t').unwrap().1.to_string())
+            .collect();
+        let grep = ok(&run.requests, grep_id);
+        let grep_lines: Vec<String> = grep["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|line| {
+                let rest = &line.as_str().unwrap()[shown.len() + 1..];
+                let cut = rest.find([':', '-']).unwrap();
+                rest[cut + 1..].to_string()
+            })
+            .collect();
+        assert_eq!(grep_lines, read_lines, "{grep}");
+        assert!(!grep.to_string().contains("hunter2hunter2"), "{grep}");
+        assert!(!grep.to_string().contains("b3BlbnNzaC1rZXkt"), "{grep}");
+    }
+}
+
+#[tokio::test]
 async fn grep_marks_truncated_only_when_another_result_exists() {
     let dir = TempDir::new();
     dir.put("a.txt", "needle one\nother\nneedle two\n");

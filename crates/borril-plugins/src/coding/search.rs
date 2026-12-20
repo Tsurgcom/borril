@@ -1,4 +1,4 @@
-use super::files::{MAX_ENTRIES, looks_binary};
+use super::files::{MAX_ENTRIES, looks_binary, masked_lines};
 use super::paths::Project;
 use borril_runtime::ToolError;
 use globset::{GlobBuilder, GlobMatcher};
@@ -170,6 +170,7 @@ pub(crate) struct GrepQuery<'a> {
     pub(crate) context: usize,
     pub(crate) max_results: Option<usize>,
     pub(crate) access: &'a (dyn Fn(&Path) -> Access + Sync),
+    pub(crate) known: &'a [String],
 }
 
 pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, ToolError> {
@@ -228,15 +229,7 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
-        let config = borril_kernel::config_file(&file.to_string_lossy());
-        let text = if access == Access::Masked {
-            std::borrow::Cow::Owned(borril_kernel::mask_secret_file(&text))
-        } else if config {
-            std::borrow::Cow::Owned(borril_kernel::mask_config_file(&text))
-        } else {
-            text
-        };
-        let lines: Vec<&str> = text.lines().collect();
+        let lines = masked_lines(&file, access == Access::Masked, query.known, &text);
         let hits: Vec<usize> = lines
             .iter()
             .enumerate()
@@ -281,7 +274,7 @@ pub(crate) fn grep(project: &Project, query: &GrepQuery<'_>) -> Result<Value, To
                             let kept: String = line.chars().take(MAX_MATCH_LINE_CHARS).collect();
                             format!("{kept}…")
                         } else {
-                            (*line).to_string()
+                            line.clone()
                         };
                         results.push(format!("{shown}{sep}{}{sep}{line}", i + 1));
                     }
