@@ -84,7 +84,7 @@ import asyncio
 from borril import Agent, BorrilSuspendedError, BorrilTurnError
 
 agent = Agent(
-    name="support",                       # required with db/socket/client; never rename
+    name="support",                       # required with db/socket/client; never rename; [A-Za-z0-9_-] only
     model="anthropic/claude-sonnet-5-5",
     db="support.db",                      # default ":memory:"
     instructions="You are the support assistant of a small online shop.",
@@ -116,7 +116,7 @@ asyncio.run(main())
 - Session methods: `run`, `stream`, `resume`, `answer`, `approve_plan`, `approve_always`, `approve_for_session`, `steer`, `cancel`, `undo`, `redo`, `edit`, `history`, `inspect`, `schedule`, `schedules`, `cancel_schedule`, `set_permission_mode`, `add_permission_rule`, `permission_rules`, `switch_model`, `set_reasoning_effort`, `compact`, `fork`, `delete`, `export`. Streaming variants: `resume_stream`, `submit_stream`, `edit_stream`.
 - Connection options on `Agent`: `rpc_timeout` (30 s), `reconnect_timeout` (30 s), `stream_idle_timeout` (120 s). A daemon that goes away for longer raises `BorrilConnectionLost`.
 - Subagents: `Agent(subagents=[researcher])`, with other `Agent`s or their template ids, lets the model delegate to them; `session.subagents()`, `resume_subagent`, `answer_subagent` and `stop_subagent` manage them. Guide: https://borril.com/docs/guides/subagents.
-- Several agents in one process: start the first, pass `client=first.client` to the others.
+- Several agents in one process: start the first, pass `client=first.client` to the others. Tools on one client are keyed by name: `start()` raises `ValueError` when another agent there already has a different tool with the same name, so name such tools apart.
 - Per-user spend: `await agent.daily_spend(key)`, `await agent.set_daily_spend_cap(key, 25.0)`; over the cap, turns raise `BorrilDailyLimitError`. Erasure: `await agent.delete_user(key)`.
 
 ## Streaming
@@ -284,7 +284,7 @@ agent = Agent(
 
 ## Connect to a shared daemon
 
-In production run one `borrild` as a service and point the app at its socket. `db`, `sandbox` and `profile` then belong to the daemon's command line (`sandbox`, `profile`, `daemon_args` or `coding_secret_paths` together with `socket=` or `client=` raise `ValueError`), and API keys must be in the daemon's environment.
+In production run one `borrild` as a service and point the app at its socket. `db`, `sandbox` and `profile` then belong to the daemon's command line (`db`, `borrild_bin`, `otel_file`, `sandbox`, `profile`, `daemon_args` or `coding_secret_paths` together with `socket=` or `client=` raise `ValueError`), and API keys must be in the daemon's environment.
 
 ```python
 import os

@@ -43,9 +43,9 @@ Most applications use `Agent`, which starts or shares a client and registers its
 | `takeover` | `bool` | `False` | Replace another active host connection instead of failing the handshake. |
 | `ordered_requests` | `bool` | `False` | Handle daemon requests one at a time, in order. |
 | `opt_out_notifications` | `Optional[list[str]]` | `None` | Notification names sent to the daemon in the handshake as ones this client does not want. |
-| `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
+| `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply before raising `TimeoutError`. |
 | `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before the client checks whether its turn is still running or queued. |
-| `stream_queue_size` | `int` | `512` | Size of each subscriber's event queue. Values below 16 are raised to 16. |
+| `stream_queue_size` | `int` | `512` | Number of queued events past which a slow subscriber skips text and argument deltas and tool progress, reported by a `Gap`. Other events are always queued. Values below 16 are raised to 16. |
 | `auto_reconnect` | `bool` | `False` | Reconnect after a lost socket. A host, or a client with subscribers or callbacks, reconnects at once; any other client reconnects on its next request. A host registers its definitions again on the new connection. When the connection cannot be restored, requests raise `BorrilConnectionLost`. |
 | `max_reconnect_attempts` | `Optional[int]` | `None` | Most connection attempts per reconnect, or `None` to keep trying until `reconnect_timeout`. Values below 1 are raised to 1. |
 | `reconnect_timeout` | `float` | `30.0` | Seconds one reconnect keeps trying, long enough by default for a service manager to restart the daemon. |
@@ -392,7 +392,7 @@ The client is not connected until `await connect()` or `async with`. With `socke
 | `auto_reconnect` | `bool` | `True` | Reconnect after a lost socket. A host, or a client with subscribers or callbacks, reconnects at once; any other client reconnects on its next request. A host registers its definitions again on the new connection. When the connection cannot be restored, requests raise `BorrilConnectionLost`. |
 | `max_reconnect_attempts` | `Optional[int]` | `None` | Most connection attempts per reconnect, or `None` to keep trying until `reconnect_timeout`. |
 | `reconnect_timeout` | `float` | `30.0` | Seconds one reconnect keeps trying, long enough by default for a service manager to restart the daemon. After it, the request raises `BorrilConnectionLost`. |
-| `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply. |
+| `rpc_timeout` | `float` | `30.0` | Seconds to wait for each daemon reply before raising `TimeoutError`. |
 | `stream_idle_timeout` | `Optional[float]` | `120.0` | Seconds a turn stream may stay silent before checking whether its turn is still running or queued. |
 | `ordered_requests` | `bool` | `False` | Handle daemon requests one at a time, in order. |
 | `trusted_daemon_uid` | `Optional[int]` | `None` | The uid the socket and the daemon process must belong to, for a daemon that runs as another user and lets this one connect with `--allow-uid`. `None` trusts only the current effective uid. |
@@ -1912,7 +1912,7 @@ Most hosts want `Agent.on_reply` instead, which delivers the replies of turns th
 
 **Raises:**
 
-- `BorrilRpcError`: The cursor cannot be served (`CURSOR_EXPIRED_CODE` or `CURSOR_INVALID_CODE`).
+- `BorrilRpcError`: The cursor cannot be served (`CURSOR_EXPIRED_CODE` or `CURSOR_INVALID_CODE`), also when the client resubscribes after a reconnect, for example because the session was deleted meanwhile. The client's other subscriptions carry on.
 - `TimeoutError`: The subscription was idle for `idle_timeout`.
 - `ConnectionError`: The connection closed and could not be restored.
 

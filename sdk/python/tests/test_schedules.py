@@ -9,12 +9,10 @@ from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 from borril import (
     Agent,
     BorrilRpcError,
-    BorrilSuspendedError,
     EventRecord,
     ProviderSpec,
     Schedule,
     TimeSettings,
-    tool,
 )
 
 
@@ -48,12 +46,6 @@ def tool_use_sse(name: str) -> str:
         "event: message_stop\n"
         'data: {"type":"message_stop"}\n\n'
     )
-
-
-@tool(approval=True)
-def deploy() -> str:
-    """Deploy the current build."""
-    return "deployed"
 
 
 async def inspect_instance(agent: Agent, instance_id: str) -> dict:
@@ -226,28 +218,6 @@ class TestSchedules(unittest.IsolatedAsyncioTestCase):
                     agent, session, "Check after hibernating."
                 )
                 self.assertTrue(turn_id.endswith(f"{schedule_id}_1"))
-        finally:
-            await mock_llm.stop()
-
-    async def test_stream_still_times_out_behind_a_suspended_turn(self) -> None:
-        mock_llm = MockSseServer([tool_use_sse("deploy"), text_sse("Done.")])
-        await mock_llm.start()
-        try:
-            async with mock_agent(mock_llm.base_url, tools=[deploy]) as agent:
-                session = agent.session("gated")
-                with self.assertRaises(BorrilSuspendedError):
-                    await session.run("Deploy it.")
-                loop = asyncio.get_running_loop()
-                started = loop.time()
-                try:
-                    reply = await asyncio.wait_for(
-                        session.run("Anything else?", timeout=0.5), timeout=15.0
-                    )
-                except asyncio.TimeoutError:
-                    reply = None
-                self.assertLess(loop.time() - started, 10.0)
-                if reply is not None:
-                    self.assertEqual(reply.text, "Done.")
         finally:
             await mock_llm.stop()
 

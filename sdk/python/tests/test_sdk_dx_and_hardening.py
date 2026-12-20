@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Literal, Optional
+from unittest import mock
 
 from test_borril_uds_e2e import (
     BORRILD_BIN,
@@ -17,6 +18,7 @@ from test_borril_uds_e2e import (
     spawn_borrild,
 )
 
+import borril.client as client_module
 from borril import (
     Agent,
     BorrilClient,
@@ -42,7 +44,7 @@ from borril import (
     parse_wire_event,
     tool,
 )
-from borril.wire import WireError, read_frame
+from borril.wire import WireError, encode_frame, read_frame
 
 
 class Units(str, Enum):
@@ -609,6 +611,82 @@ class TestWireFrames(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(WireError):
                 await read_frame(reader)
 
+    def test_values_json_cannot_carry_raise_wire_error(self) -> None:
+        for value in (float("nan"), float("inf"), float("-inf"), "file-\udcff.txt"):
+            with self.assertRaises(WireError):
+                encode_frame({"v": value})
+        frame = encode_frame({"v": "café"})
+        self.assertEqual(json.loads(frame[4:].decode("utf-8")), {"v": "café"})
+
+    async def test_tool_result_json_cannot_carry_fails_the_call_at_once(
+        self,
+    ) -> None:
+        client = BorrilClient()
+        client._writer = object()  # type: ignore[assignment]
+        sent: list[dict] = []
+
+        @tool
+        def weird(kind: str) -> object:
+            """Return a value JSON cannot carry.
+
+            Args:
+                kind: Which value.
+            """
+            return {"v": float("nan")} if kind == "nan" else "file-\udcff.txt"
+
+        client.tool(weird)
+
+        async def fake_write_frame(_writer, _lock, payload: dict) -> None:
+            encode_frame(payload)
+            sent.append(payload)
+
+        with mock.patch.object(client_module, "write_frame", fake_write_frame):
+            for rpc_id, kind in enumerate(("nan", "surrogate")):
+                await client._handle_invoke_tool(
+                    rpc_id,
+                    {
+                        "call_id": f"c{rpc_id}",
+                        "tool_name": "weird",
+                        "args": {"kind": kind},
+                    },
+                )
+        self.assertEqual([frame["id"] for frame in sent], [0, 1])
+        for frame in sent:
+            self.assertEqual(frame["result"]["kind"], "error")
+            self.assertIn("cannot be sent as JSON", frame["result"]["message"])
+
+    async def test_message_json_cannot_carry_fails_the_request_at_once(
+        self,
+    ) -> None:
+        client = BorrilClient(rpc_timeout=30.0)
+        client._writer = object()  # type: ignore[assignment]
+
+        async def fake_write_frame(_writer, _lock, payload: dict) -> None:
+            encode_frame(payload)
+
+        with mock.patch.object(client_module, "write_frame", fake_write_frame):
+            with self.assertRaises(WireError):
+                await asyncio.wait_for(
+                    client.dispatch("a:u", "chat", {"message": "name: \udcff"}), 1.0
+                )
+        self.assertEqual(client._pending, {})
+
+    def test_non_finite_float_defaults_are_left_out_of_the_schema(self) -> None:
+        @tool
+        def search(q: str, max_km: float = float("inf"), limit: float = 2.5) -> str:
+            """Search.
+
+            Args:
+                q: Query.
+                max_km: Furthest distance.
+                limit: Result limit.
+            """
+            return q
+
+        props = search.params_schema["properties"]
+        self.assertNotIn("default", props["max_km"])
+        self.assertEqual(props["limit"]["default"], 2.5)
+
 
 class TestAgentNames(unittest.TestCase):
     def test_durable_agents_need_a_name_and_in_memory_ones_default_to_agent(
@@ -624,8 +702,25 @@ class TestAgentNames(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "name="):
             Agent(model="m/x", client=shared)
         self.assertEqual(
-            Agent(model="m/x", name="Help Desk", db="app.db").template_id, "Help_Desk"
+            Agent(model="m/x", name="Help-Desk_2", db="app.db").template_id,
+            "Help-Desk_2",
         )
+        for name in ("客服", "é", "support/bot", "support bot", "a:b", ""):
+            with self.assertRaisesRegex(ValueError, "invalid agent name"):
+                Agent(model="m/x", name=name, db="app.db")
+
+    def test_a_shared_daemon_refuses_options_of_a_private_one(self) -> None:
+        shared = BorrilClient.local()
+        for where in ({"socket": "/tmp/none.sock"}, {"client": shared}):
+            for option in (
+                {"db": "app.db"},
+                {"borrild_bin": "/nonexistent"},
+                {"otel_file": "spans.jsonl"},
+            ):
+                with self.subTest(where=list(where), option=option):
+                    with self.assertRaisesRegex(ValueError, "configure the daemon"):
+                        Agent(model="m/x", name="s", **where, **option)  # type: ignore[arg-type]
+            Agent(model="m/x", name="s", db=":memory:", **where)  # type: ignore[arg-type]
 
 
 class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
@@ -703,6 +798,98 @@ class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
         failed = results["broken"]
         self.assertTrue(failed.is_error)
         self.assertIn("disk on fire", json.dumps(failed.content))
+
+    async def test_a_tool_that_exits_fails_the_call_and_the_host_keeps_running(
+        self,
+    ) -> None:
+        offline = ProviderSpec.scripted(
+            "anthropic",
+            [[("convert", {"args": "--n x"})], "Bad input.", "Still here."],
+        )
+
+        @tool
+        def convert(args: str) -> str:
+            """Run the converter with these arguments."""
+            raise SystemExit(2)
+
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            tools=[convert],
+            provider=offline,
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            session = agent.session("alice")
+            results = [
+                ev
+                async for ev in session.stream("Convert.")
+                if isinstance(ev, ToolResult)
+            ]
+            self.assertEqual(len(results), 1)
+            self.assertTrue(results[0].is_error)
+            self.assertIn("exited with status 2", json.dumps(results[0].content))
+            again = await session.run("Are you there?")
+            self.assertEqual(again.text, "Still here.")
+
+    async def test_an_acting_as_stream_keeps_its_principal_to_itself(self) -> None:
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            provider=ProviderSpec.scripted("anthropic", ["1", "2", "3"]),
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            client = agent.client
+            await agent.run("first", session="u")
+            async for _ in client.acting_as("alice").subscribe_stream(
+                "agent:u", after_seq=0
+            ):
+                self.assertIsNone(client_module._PRINCIPAL.get())
+                break
+            turn = await client.dispatch("agent:u", "chat", {"message": "plain"})
+            await client.wait_turn("agent:u", turn)
+            principals = {
+                entry["kind"]["UserInput"]["payload"]["message"]: entry["metadata"].get(
+                    "principal"
+                )
+                for entry in (await agent.session("u").history()).entries
+                if "UserInput" in entry["kind"]
+            }
+            self.assertEqual(principals, {"first": None, "plain": None})
+
+    async def test_agents_sharing_a_client_refuse_a_clashing_tool_name(
+        self,
+    ) -> None:
+        @tool(name="lookup")
+        def lookup_orders(q: str) -> str:
+            """Look up an order."""
+            return "orders: " + q
+
+        @tool(name="lookup")
+        def lookup_hr(q: str) -> str:
+            """Look up an employee record."""
+            return "hr: " + q
+
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            name="support",
+            tools=[lookup_orders],
+            provider=ProviderSpec.scripted("anthropic", ["ok"]),
+            borrild_bin=BORRILD_BIN,
+        ) as support:
+            hr = Agent(
+                model="anthropic/claude-sonnet-5-5",
+                name="hr",
+                tools=[lookup_hr],
+                client=support.client,
+            )
+            with self.assertRaisesRegex(ValueError, "'lookup'"):
+                await hr.start()
+            self.assertIs(support.client._tools["lookup"].fn, lookup_orders.fn)
+            same = Agent(
+                model="anthropic/claude-sonnet-5-5",
+                name="orders",
+                tools=[lookup_orders],
+                client=support.client,
+            )
+            await same.start()
 
     async def test_an_empty_scripted_provider_connects_and_answers_nothing(
         self,

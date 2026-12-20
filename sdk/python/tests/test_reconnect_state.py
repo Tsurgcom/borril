@@ -7,6 +7,7 @@ from unittest import mock
 
 import borril.client as client_module
 from borril import BorrilClient, ModelPricing, Plugin, tool
+from borril.agent import TurnStream
 from borril.client import _SubscriberSlot, _WatchSlot
 from borril.types import BorrilEvent, BorrilRpcError
 
@@ -99,6 +100,108 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[1][1]["after_seq"], 7)
         self.assertEqual(slot_a.subscription_id, "sub-1")
         self.assertEqual(slot_b.subscription_id, "sub-2")
+
+    async def test_resubscribe_ends_only_the_slot_whose_cursor_expired(
+        self,
+    ) -> None:
+        client = BorrilClient()
+        gone = _SubscriberSlot(queue=asyncio.Queue(), after_seq=1)
+        kept = _SubscriberSlot(queue=asyncio.Queue(), after_seq=2)
+        client._subscribe_slot("a:gone", gone)
+        client._subscribe_slot("a:kept", kept)
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            if params["instance_id"] == "a:gone":
+                raise client_module.rpc_error(-32016, "cursor expired")
+            return {"subscription_id": "sub-kept"}
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        await client._resubscribe()
+
+        self.assertNotIn("a:gone", client._subscribers)
+        self.assertNotIn(gone.stream_id, client._streams)
+        closed = gone.queue.get_nowait()
+        assert isinstance(closed, client_module._StreamClosed)
+        self.assertIsInstance(closed.error, BorrilRpcError)
+        assert isinstance(closed.error, BorrilRpcError)
+        self.assertEqual(closed.error.code, -32016)
+        self.assertEqual(kept.subscription_id, "sub-kept")
+
+    async def test_resubscribe_fails_on_other_errors(self) -> None:
+        client = BorrilClient()
+        client._subscribe_slot("a:u", _SubscriberSlot(queue=asyncio.Queue()))
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            raise BorrilRpcError(-32603, "internal")
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        with self.assertRaises(BorrilRpcError):
+            await client._resubscribe()
+        self.assertIn("a:u", client._subscribers)
+
+    async def test_full_queue_keeps_durable_events_and_reports_skipped_deltas(
+        self,
+    ) -> None:
+        client = BorrilClient()
+        slot = _SubscriberSlot(queue=asyncio.Queue(), limit=16)
+        client._subscribe_slot("a:u", slot)
+        for seq in range(1, 31):
+            client._enqueue_subscriber_event(
+                slot,
+                BorrilEvent(
+                    type="tool.finished",
+                    instance_id="a:u",
+                    turn_id="t1",
+                    data={"event_seq": seq},
+                ),
+            )
+        for _ in range(3):
+            client._enqueue_subscriber_event(
+                slot,
+                BorrilEvent(
+                    type="stream.delta", instance_id="a:u", turn_id="t1", data={}
+                ),
+            )
+        while slot.queue.qsize() > 1:
+            slot.queue.get_nowait()
+        client._enqueue_subscriber_event(
+            slot,
+            BorrilEvent(
+                type="turn.completed",
+                instance_id="a:u",
+                turn_id="t1",
+                data={"event_seq": 31},
+            ),
+        )
+        client._fail_pending_and_close_subscribers(ConnectionError("closed"))
+        types = []
+        while not slot.queue.empty():
+            item = slot.queue.get_nowait()
+            types.append(item.type if isinstance(item, BorrilEvent) else "closed")
+        self.assertEqual(
+            types, ["tool.finished", "stream.gap", "turn.completed", "closed"]
+        )
+
+    async def test_full_queue_never_drops_durable_events(self) -> None:
+        client = BorrilClient()
+        slot = _SubscriberSlot(queue=asyncio.Queue(), limit=16)
+        client._subscribe_slot("a:u", slot)
+        for seq in range(1, 31):
+            client._enqueue_subscriber_event(
+                slot,
+                BorrilEvent(
+                    type="tool.finished",
+                    instance_id="a:u",
+                    turn_id="t1",
+                    data={"event_seq": seq},
+                ),
+            )
+        seqs = []
+        while not slot.queue.empty():
+            item = slot.queue.get_nowait()
+            assert isinstance(item, BorrilEvent)
+            seqs.append(item.event_seq)
+        self.assertEqual(seqs, list(range(1, 31)))
 
     async def test_new_event_log_resets_cursors(self) -> None:
         client = BorrilClient()
@@ -271,3 +374,137 @@ class TestRegistrationCache(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(BorrilRpcError):
             await client.register_plugin(Plugin("lookups", tools=[_lookup]))
         self.assertNotIn("lookups", client._plugins)
+
+
+class TestTurnStreamCancelsOnlyItsTurn(unittest.IsolatedAsyncioTestCase):
+    def _client(self, calls: list[tuple[str, dict[str, Any]]]) -> BorrilClient:
+        client = BorrilClient()
+        client._writer = object()  # type: ignore[assignment]
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            calls.append((method, dict(params)))
+            if method == "instance.dispatch":
+                return {"turn_id": "t-queued"}
+            return {"cancelled": True}
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        return client
+
+    async def test_closing_a_queued_stream_cancels_its_own_turn(self) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+        stream = TurnStream(
+            self._client(calls), "a:u", port_id="chat", payload={"message": "hi"}
+        )
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(stream.__anext__(), 0.05)
+        await stream.aclose()
+        await asyncio.sleep(0)
+        cancels = [params for name, params in calls if name == "instance.cancel"]
+        self.assertEqual(
+            cancels, [{"instance_id": "a:u", "scope": "tree", "turn_id": "t-queued"}]
+        )
+
+    async def test_aclose_after_start_cancels_its_own_turn(self) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+        stream = TurnStream(
+            self._client(calls), "a:u", port_id="chat", payload={"message": "hi"}
+        )
+        await stream._ensure_started()
+        await stream.aclose()
+        cancels = [params for name, params in calls if name == "instance.cancel"]
+        self.assertEqual(
+            cancels, [{"instance_id": "a:u", "scope": "tree", "turn_id": "t-queued"}]
+        )
+
+
+class TestClientBoundToAnotherLoop(unittest.TestCase):
+    def test_request_from_another_loop_fails_at_once(self) -> None:
+        client = BorrilClient(rpc_timeout=30.0)
+        client._writer = object()  # type: ignore[assignment]
+        other = asyncio.new_event_loop()
+        reader_task = other.create_task(asyncio.sleep(3600))
+        client._reader_task = reader_task
+
+        async def request() -> None:
+            await asyncio.wait_for(
+                client._rpc("instance.inspect", {"instance_id": "a:u"}), 1.0
+            )
+
+        try:
+            with self.assertRaises(RuntimeError) as raised:
+                asyncio.run(request())
+            self.assertIn("another event loop", str(raised.exception))
+            self.assertEqual(client._pending, {})
+        finally:
+            reader_task.cancel()
+            try:
+                other.run_until_complete(reader_task)
+            except asyncio.CancelledError:
+                pass
+            other.close()
+
+
+class TestTimeoutsAreBuiltinTimeoutError(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_stream_raises_builtin_timeout_error(self) -> None:
+        client = BorrilClient()
+        queue: asyncio.Queue[Any] = asyncio.Queue()
+        with self.assertRaises(TimeoutError) as raised:
+            await client._queue_get(queue, 0.01)
+        self.assertIs(type(raised.exception), TimeoutError)
+        self.assertIn("0.01", str(raised.exception))
+
+    async def test_rpc_without_reply_raises_builtin_timeout_error(self) -> None:
+        client = BorrilClient(rpc_timeout=0.01)
+        client._writer = object()  # type: ignore[assignment]
+
+        async def fake_write_frame(*_args: Any) -> None:
+            return None
+
+        with mock.patch.object(client_module, "write_frame", fake_write_frame):
+            with self.assertRaises(TimeoutError) as raised:
+                await client._rpc("instance.inspect", {"instance_id": "a:u"})
+        self.assertIs(type(raised.exception), TimeoutError)
+        self.assertIn("instance.inspect", str(raised.exception))
+        self.assertEqual(client._pending, {})
+
+
+class TestIdleStreamCheck(unittest.IsolatedAsyncioTestCase):
+    def _suspended_client(self, queued: int) -> BorrilClient:
+        client = BorrilClient()
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            if method == "instance.inspect":
+                return {
+                    "found": True,
+                    "instance": {
+                        "instance_id": "a:u",
+                        "lifecycle": "suspended",
+                        "latest_event_seq": 3,
+                        "suspended_interaction": {"interaction_id": "i1"},
+                        "mailbox_queued": queued,
+                    },
+                }
+            return {
+                "events": [
+                    {"type": "turn.suspended", "event_seq": 3, "turn_id": "t-held"}
+                ],
+                "latest_seq": 3,
+            }
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        return client
+
+    async def test_a_turn_queued_behind_a_suspension_is_in_progress(self) -> None:
+        client = self._suspended_client(queued=1)
+        self.assertTrue(await client._turn_in_progress("a:u", "t-queued"))
+
+    async def test_the_suspended_turn_itself_is_not_in_progress(self) -> None:
+        client = self._suspended_client(queued=1)
+        self.assertFalse(await client._turn_in_progress("a:u", "t-held"))
+        self.assertFalse(await client._turn_in_progress("a:u"))
+
+    async def test_nothing_queued_behind_a_suspension_is_not_in_progress(
+        self,
+    ) -> None:
+        client = self._suspended_client(queued=0)
+        self.assertFalse(await client._turn_in_progress("a:u", "t-queued"))

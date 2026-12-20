@@ -100,7 +100,7 @@ agent = Agent(
 )
 ```
 
-Don't pass `db`, `sandbox` or `profile` with `socket=`; they are the daemon's.
+`db`, `borrild_bin`, `otel_file`, `sandbox`, `profile`, `daemon_args` and `coding_secret_paths` are the daemon's: passing any of them with `socket=` or `client=` raises `ValueError`.
 
 ## Production profile
 

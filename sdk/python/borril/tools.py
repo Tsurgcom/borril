@@ -3,7 +3,9 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import inspect
+import math
 import re
+import sys
 import types
 from enum import Enum
 from typing import (
@@ -121,6 +123,124 @@ def _type_hints(obj: Any) -> dict[str, Any]:
         return {}
 
 
+_DataclassHints = dict[type, dict[str, Any]]
+
+
+def _is_borril_frame(frame: types.FrameType) -> bool:
+    module = str(frame.f_globals.get("__name__", ""))
+    return module == "borril" or module.startswith("borril.")
+
+
+def _local_names(fn: Callable[..., Any]) -> dict[str, Any]:
+    names: dict[str, Any] = {}
+    frame = inspect.currentframe()
+    try:
+        while frame is not None and _is_borril_frame(frame):
+            frame = frame.f_back
+        if frame is not None and frame.f_code.co_flags & inspect.CO_NEWLOCALS:
+            names.update(frame.f_locals)
+    finally:
+        del frame
+    target = inspect.unwrap(fn)
+    code = getattr(target, "__code__", None)
+    closure = getattr(target, "__closure__", None)
+    if code is not None and closure:
+        for var, cell in zip(code.co_freevars, closure):
+            try:
+                names[var] = cell.cell_contents
+            except ValueError:
+                continue
+    return names
+
+
+def _resolve_annotation(
+    ann: Any, globalns: dict[str, Any], localns: dict[str, Any], what: str
+) -> Any:
+    if not isinstance(ann, str):
+        return ann
+    try:
+        return eval(ann, globalns, localns)
+    except Exception as exc:
+        raise TypeError(
+            f"cannot resolve the annotation {ann!r} of {what}: {exc}; "
+            "define the type where the module can see it"
+        ) from None
+
+
+def _visible_params(fn: Callable[..., Any]) -> list[inspect.Parameter]:
+    return [
+        p
+        for p in _user_params(fn)
+        if p.kind
+        not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    ]
+
+
+def _param_hints(fn: Callable[..., Any], localns: dict[str, Any]) -> dict[str, Any]:
+    params = _visible_params(fn)
+    try:
+        hints = get_type_hints(fn, localns=localns, include_extras=True)
+    except Exception:
+        globalns = getattr(inspect.unwrap(fn), "__globals__", {})
+        label = getattr(fn, "__qualname__", repr(fn))
+        hints = {
+            p.name: _resolve_annotation(
+                p.annotation, globalns, localns, f"parameter '{p.name}' of {label}"
+            )
+            for p in params
+        }
+    return {p.name: hints.get(p.name, p.annotation) for p in params}
+
+
+def _dataclass_field_hints(cls: type, localns: dict[str, Any]) -> dict[str, Any]:
+    try:
+        return get_type_hints(cls, localns=localns, include_extras=True)
+    except Exception:
+        module = sys.modules.get(cls.__module__)
+        globalns = dict(vars(module)) if module is not None else {}
+        return {
+            f.name: _resolve_annotation(
+                f.type, globalns, localns, f"field '{f.name}' of {cls.__qualname__}"
+            )
+            for f in dataclasses.fields(cls)
+        }
+
+
+def _collect_dataclass_hints(
+    ann: Any, localns: dict[str, Any], out: _DataclassHints
+) -> None:
+    if isinstance(ann, type) and dataclasses.is_dataclass(ann):
+        if ann in out:
+            return
+        out[ann] = {}
+        hints = _dataclass_field_hints(ann, localns)
+        out[ann] = hints
+        for field_ann in hints.values():
+            _collect_dataclass_hints(field_ann, localns, out)
+        return
+    for arg in get_args(ann):
+        _collect_dataclass_hints(arg, localns, out)
+
+
+def _signature_types(
+    fn: Callable[..., Any],
+) -> tuple[dict[str, Any], _DataclassHints]:
+    localns = _local_names(fn)
+    hints = _param_hints(fn, localns)
+    dataclass_hints: _DataclassHints = {}
+    for ann in hints.values():
+        _collect_dataclass_hints(ann, localns, dataclass_hints)
+    return hints, dataclass_hints
+
+
+def _field_hints(
+    cls: type, dataclass_hints: Optional[_DataclassHints]
+) -> dict[str, Any]:
+    if dataclass_hints is not None and cls in dataclass_hints:
+        return dataclass_hints[cls]
+    return _type_hints(cls)
+
+
 def _unwrap_optional(ann: Any) -> tuple[Any, bool]:
     origin = get_origin(ann)
     if origin in (Union, getattr(types, "UnionType", Union)):
@@ -130,6 +250,21 @@ def _unwrap_optional(ann: Any) -> tuple[Any, bool]:
             if len(non_none) == 1:
                 return non_none[0], True
     return ann, False
+
+
+def _union_allows_none(ann: Any) -> bool:
+    return get_origin(ann) in (Union, getattr(types, "UnionType", Union)) and type(
+        None
+    ) in get_args(ann)
+
+
+def _is_fixed_tuple(ann: Any) -> bool:
+    args = get_args(ann)
+    return (
+        get_origin(ann) is tuple
+        and bool(args)
+        and not (len(args) == 2 and args[1] is Ellipsis)
+    )
 
 
 def python_type_to_json_schema(ann: Any) -> dict[str, Any]:
@@ -146,12 +281,16 @@ def python_type_to_json_schema(ann: Any) -> dict[str, Any]:
     Returns:
         A JSON Schema dictionary.
     """
+    return _schema(ann, None)
+
+
+def _schema(ann: Any, dataclass_hints: Optional[_DataclassHints]) -> dict[str, Any]:
     if ann is inspect.Parameter.empty or ann is Any:
         return {}
 
     if get_origin(ann) is Annotated:
         inner, description = _strip_annotated(ann)
-        inner_schema = python_type_to_json_schema(inner)
+        inner_schema = _schema(inner, dataclass_hints)
         return (
             {**inner_schema, "description": description}
             if description
@@ -160,7 +299,7 @@ def python_type_to_json_schema(ann: Any) -> dict[str, Any]:
 
     inner, _is_opt = _unwrap_optional(ann)
     if inner is not ann:
-        return python_type_to_json_schema(inner)
+        return _schema(inner, dataclass_hints)
 
     if ann is type(None):
         return {"type": "null"}
@@ -184,18 +323,20 @@ def python_type_to_json_schema(ann: Any) -> dict[str, Any]:
         return schema
 
     if origin in (Union, getattr(types, "UnionType", Union)):
-        variants = [python_type_to_json_schema(a) for a in get_args(ann)]
+        variants = [_schema(a, dataclass_hints) for a in get_args(ann)]
         variants = [v for v in variants if v]
         return {"anyOf": variants} if variants else {}
 
     if origin in (list, tuple, set, frozenset):
         args = get_args(ann)
-        if origin is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):
+        if _is_fixed_tuple(ann):
             return {
                 "type": "array",
-                "prefixItems": [python_type_to_json_schema(a) for a in args],
+                "prefixItems": [_schema(a, dataclass_hints) for a in args],
+                "minItems": len(args),
+                "maxItems": len(args),
             }
-        item_schema = python_type_to_json_schema(args[0]) if args else {}
+        item_schema = _schema(args[0], dataclass_hints) if args else {}
         return (
             {"type": "array", "items": item_schema}
             if item_schema
@@ -205,7 +346,7 @@ def python_type_to_json_schema(ann: Any) -> dict[str, Any]:
     if origin is dict or ann is dict:
         args = get_args(ann)
         if len(args) == 2:
-            val_schema = python_type_to_json_schema(args[1])
+            val_schema = _schema(args[1], dataclass_hints)
             if val_schema:
                 return {"type": "object", "additionalProperties": val_schema}
         return {"type": "object"}
@@ -232,12 +373,12 @@ def python_type_to_json_schema(ann: Any) -> dict[str, Any]:
         return _pydantic_schema(ann)
 
     if dataclasses.is_dataclass(ann) and isinstance(ann, type):
-        hints = _type_hints(ann)
+        hints = _field_hints(ann, dataclass_hints)
         props: dict[str, Any] = {}
         req: list[str] = []
         for f in dataclasses.fields(ann):
             f_ann = hints.get(f.name, f.type)
-            props[f.name] = python_type_to_json_schema(f_ann)
+            props[f.name] = _schema(f_ann, dataclass_hints)
             has_default = (
                 f.default is not dataclasses.MISSING
                 or f.default_factory is not dataclasses.MISSING
@@ -266,20 +407,31 @@ def infer_tool_params_schema(fn: Callable[..., Any]) -> dict[str, Any]:
 
     Returns:
         A JSON Schema object describing the function's keyword arguments.
+
+    Raises:
+        TypeError: The annotation of a parameter the model sees, or of a
+            field of a dataclass it takes, names a type that cannot be found.
     """
-    hints = _type_hints(fn)
+    return _infer_schema(fn, *_signature_types(fn))
+
+
+def _infer_schema(
+    fn: Callable[..., Any],
+    hints: dict[str, Any],
+    dataclass_hints: _DataclassHints,
+) -> dict[str, Any]:
     _, param_docs = _parse_docstring(inspect.getdoc(fn))
     properties: dict[str, Any] = {}
     required: list[str] = []
-    for p in _user_params(fn):
-        if p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
-            continue
+    for p in _visible_params(fn):
         ann = hints.get(p.name, p.annotation)
-        prop_schema = dict(python_type_to_json_schema(ann))
+        prop_schema = dict(_schema(ann, dataclass_hints))
         description = _annotation_description(ann) or param_docs.get(p.name)
         if description:
             prop_schema["description"] = description
-        if isinstance(p.default, (str, int, float, bool)):
+        if isinstance(p.default, (str, int, bool)) or (
+            isinstance(p.default, float) and math.isfinite(p.default)
+        ):
             prop_schema.setdefault("default", p.default)
         properties[p.name] = prop_schema
         if p.default is inspect.Parameter.empty:
@@ -301,20 +453,29 @@ def _user_params(fn: Callable[..., Any]) -> list[inspect.Parameter]:
     return params[1:] if _takes_ctx(fn) else params
 
 
-def _validate_value(name: str, value: Any, ann: Any) -> Any:
+def _validate_value(
+    name: str,
+    value: Any,
+    ann: Any,
+    dataclass_hints: Optional[_DataclassHints] = None,
+) -> Any:
     if ann is inspect.Parameter.empty or ann is Any:
         return value
 
     if get_origin(ann) is Annotated:
-        return _validate_value(name, value, _strip_annotated(ann)[0])
+        return _validate_value(name, value, _strip_annotated(ann)[0], dataclass_hints)
 
     inner, is_opt = _unwrap_optional(ann)
     if value is None:
-        if is_opt or ann is type(None):
+        if is_opt or ann is type(None) or _union_allows_none(ann):
             return None
         raise ToolArgumentError(f"argument '{name}' cannot be null")
+    if ann is type(None):
+        raise ToolArgumentError(
+            f"argument '{name}' must be null, got {type(value).__name__}"
+        )
     if inner is not ann:
-        return _validate_value(name, value, inner)
+        return _validate_value(name, value, inner, dataclass_hints)
 
     origin = get_origin(ann)
     if origin is Literal:
@@ -329,7 +490,7 @@ def _validate_value(name: str, value: Any, ann: Any) -> Any:
         errors: list[str] = []
         for variant in get_args(ann):
             try:
-                return _validate_value(name, value, variant)
+                return _validate_value(name, value, variant, dataclass_hints)
             except ToolArgumentError as exc:
                 errors.append(str(exc))
         raise ToolArgumentError(
@@ -370,10 +531,18 @@ def _validate_value(name: str, value: Any, ann: Any) -> Any:
                 f"argument '{name}' must be a list, got {type(value).__name__}"
             )
         args = get_args(ann)
-        elem_ann = args[0] if args else Any
+        if _is_fixed_tuple(ann):
+            if len(value) != len(args):
+                raise ToolArgumentError(
+                    f"argument '{name}' must have exactly {len(args)} items, "
+                    f"got {len(value)}"
+                )
+            elem_anns = list(args)
+        else:
+            elem_anns = [args[0] if args else Any] * len(value)
         converted = [
-            _validate_value(f"{name}[{idx}]", item, elem_ann)
-            for idx, item in enumerate(value)
+            _validate_value(f"{name}[{idx}]", item, elem_ann, dataclass_hints)
+            for idx, (item, elem_ann) in enumerate(zip(value, elem_anns))
         ]
         if origin is tuple:
             return tuple(converted)
@@ -392,7 +561,8 @@ def _validate_value(name: str, value: Any, ann: Any) -> Any:
         if len(args) == 2:
             val_ann = args[1]
             return {
-                k: _validate_value(f"{name}.{k}", v, val_ann) for k, v in value.items()
+                k: _validate_value(f"{name}.{k}", v, val_ann, dataclass_hints)
+                for k, v in value.items()
             }
         return value
 
@@ -419,7 +589,7 @@ def _validate_value(name: str, value: Any, ann: Any) -> Any:
             raise ToolArgumentError(
                 f"argument '{name}' must be an object for {ann.__name__}"
             )
-        hints = _type_hints(ann)
+        hints = _field_hints(ann, dataclass_hints)
         kwargs: dict[str, Any] = {}
         valid_fields = {f.name: f for f in dataclasses.fields(ann)}
         for k in value:
@@ -428,7 +598,10 @@ def _validate_value(name: str, value: Any, ann: Any) -> Any:
         for fname, f in valid_fields.items():
             if fname in value:
                 kwargs[fname] = _validate_value(
-                    f"{name}.{fname}", value[fname], hints.get(fname, f.type)
+                    f"{name}.{fname}",
+                    value[fname],
+                    hints.get(fname, f.type),
+                    dataclass_hints,
                 )
             elif (
                 f.default is dataclasses.MISSING
@@ -509,6 +682,8 @@ class Tool:
 
     Raises:
         ValueError: `permission` is not a known permission.
+        TypeError: The annotation of a parameter the model sees, or of a
+            field of a dataclass it takes, names a type that cannot be found.
     """
 
     def __init__(
@@ -529,8 +704,11 @@ class Tool:
         self.name = name or fn.__name__
         summary, _ = _parse_docstring(inspect.getdoc(fn))
         self.description = (description or summary or self.name).strip()
+        self._hints, self._dataclass_hints = _signature_types(fn)
         self.params_schema = (
-            params_schema if params_schema is not None else infer_tool_params_schema(fn)
+            params_schema
+            if params_schema is not None
+            else _infer_schema(fn, self._hints, self._dataclass_hints)
         )
         self.concurrency: Any = (
             concurrency.value if isinstance(concurrency, Concurrency) else concurrency
@@ -544,14 +722,8 @@ class Tool:
         self.__doc__ = fn.__doc__
         self.__wrapped__ = fn
 
-        self._hints = _type_hints(fn)
         self._takes_ctx = _takes_ctx(fn)
-        self._params = {
-            p.name: p
-            for p in _user_params(fn)
-            if p.kind
-            not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-        }
+        self._params = {p.name: p for p in _visible_params(fn)}
         self._accepts_var_kwargs = any(
             p.kind is inspect.Parameter.VAR_KEYWORD for p in _user_params(fn)
         )
@@ -623,7 +795,9 @@ class Tool:
         for pname, p in self._params.items():
             if pname in args:
                 ann = self._hints.get(pname, p.annotation)
-                validated[pname] = _validate_value(pname, args[pname], ann)
+                validated[pname] = _validate_value(
+                    pname, args[pname], ann, self._dataclass_hints
+                )
             elif p.default is inspect.Parameter.empty:
                 raise ToolArgumentError(
                     f"tool '{self.name}' missing required argument '{pname}'"

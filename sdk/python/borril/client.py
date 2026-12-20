@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import inspect
 import json
 import logging
@@ -13,7 +14,6 @@ import struct
 import unicodedata
 import uuid
 from collections import deque
-from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -82,6 +82,8 @@ from .types import (
     rpc_error,
 )
 from .wire import (
+    CURSOR_EXPIRED_CODE,
+    CURSOR_INVALID_CODE,
     MAX_PRINCIPAL_CHARS,
     MIN_PROTOCOL_VERSION,
     PROTOCOL_VERSION,
@@ -157,6 +159,7 @@ class _SubscriberSlot:
     until_terminal: bool = False
     after_seq: int = 0
     subscription_id: Optional[str] = None
+    limit: int = 0
     dropped_ephemeral: int = 0
     stream_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
@@ -339,6 +342,12 @@ def _find_borrild_bin(explicit: Optional[str | Path] = None) -> Path:
     )
 
 
+def _callback_failure(exc: BaseException) -> str:
+    if isinstance(exc, SystemExit):
+        return f"exited with status {exc.code}"
+    return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
 def _normalize_tool(tool_or_fn: Tool | Callable[..., Any]) -> Tool:
     return tool_or_fn if isinstance(tool_or_fn, Tool) else Tool(tool_or_fn)
 
@@ -388,7 +397,9 @@ class ToolGroup:
         return decorator(fn) if fn is not None else decorator
 
 
-_PRINCIPAL: ContextVar[Optional[str]] = ContextVar("borril_principal", default=None)
+_PRINCIPAL: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "borril_principal", default=None
+)
 
 
 class _ActingAs:
@@ -412,15 +423,27 @@ class _ActingAs:
         if inspect.isasyncgenfunction(target):
 
             async def stream(*args: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
-                token = _PRINCIPAL.set(principal)
+                context = contextvars.copy_context()
+                context.run(_PRINCIPAL.set, principal)
+                items = target(*args, **kwargs)
                 try:
-                    async for item in target(*args, **kwargs):
+                    while True:
+                        try:
+                            item = await context.run(
+                                asyncio.ensure_future, _next_item(items)
+                            )
+                        except StopAsyncIteration:
+                            return
                         yield item
                 finally:
-                    _PRINCIPAL.reset(token)
+                    await context.run(asyncio.ensure_future, items.aclose())
 
             return stream
         return target
+
+
+async def _next_item(items: AsyncGenerator[Any, None]) -> Any:
+    return await items.__anext__()
 
 
 class _Unsent(Exception):
@@ -492,10 +515,13 @@ class BorrilClient:
             ordered_requests: Handle daemon requests one at a time, in order.
             opt_out_notifications: Notification names sent to the daemon in
                 the handshake as ones this client does not want.
-            rpc_timeout: Seconds to wait for each daemon reply.
+            rpc_timeout: Seconds to wait for each daemon reply before raising
+                `TimeoutError`.
             stream_idle_timeout: Seconds a turn stream may stay silent before
                 the client checks whether its turn is still running or queued.
-            stream_queue_size: Size of each subscriber's event queue. Values
+            stream_queue_size: Number of queued events past which a slow
+                subscriber skips text and argument deltas and tool progress,
+                reported by a `Gap`. Other events are always queued. Values
                 below 16 are raised to 16.
             auto_reconnect: Reconnect after a lost socket. A host, or a client
                 with subscribers or callbacks, reconnects at once; any other
@@ -584,6 +610,7 @@ class BorrilClient:
         self._pricing: dict[str, ModelPricing] = {}
         self._skills: dict[str, Skill] = {}
         self._tools: dict[str, Tool] = {}
+        self._tool_owners: dict[str, object] = {}
         self._plugins: dict[str, Plugin] = {}
         self._plugin_contents: dict[str, tuple[Any, ...]] = {}
         self._plugins_sent: set[str] = set()
@@ -721,7 +748,8 @@ class BorrilClient:
             reconnect_timeout: Seconds one reconnect keeps trying, long
                 enough by default for a service manager to restart the
                 daemon. After it, the request raises `BorrilConnectionLost`.
-            rpc_timeout: Seconds to wait for each daemon reply.
+            rpc_timeout: Seconds to wait for each daemon reply before raising
+                `TimeoutError`.
             stream_idle_timeout: Seconds a turn stream may stay silent before
                 checking whether its turn is still running or queued.
             ordered_requests: Handle daemon requests one at a time, in order.
@@ -1417,14 +1445,22 @@ class BorrilClient:
     async def _resubscribe(self) -> None:
         for inst_id, slots in list(self._subscribers.items()):
             for slot in list(slots):
-                reply = await self.subscribe(
-                    inst_id,
-                    after_seq=slot.after_seq,
-                    turn_id=slot.turn_id,
-                    subscribe_deltas=slot.subscribe_deltas,
-                    until_terminal=slot.until_terminal,
-                    stream_id=slot.stream_id,
-                )
+                try:
+                    reply = await self.subscribe(
+                        inst_id,
+                        after_seq=slot.after_seq,
+                        turn_id=slot.turn_id,
+                        subscribe_deltas=slot.subscribe_deltas,
+                        until_terminal=slot.until_terminal,
+                        stream_id=slot.stream_id,
+                    )
+                except BorrilRpcError as exc:
+                    if exc.code not in (CURSOR_EXPIRED_CODE, CURSOR_INVALID_CODE):
+                        raise
+                    self._unsubscribe_slot(inst_id, slot)
+                    slot.subscription_id = None
+                    slot.queue.put_nowait(_StreamClosed(error=exc))
+                    continue
                 sub_id = reply.get("subscription_id")
                 if slot not in self._subscribers.get(inst_id, []):
                     if (
@@ -2891,12 +2927,14 @@ class BorrilClient:
 
         Raises:
             BorrilRpcError: The daemon refused the cursor, as `subscribe`
-                describes.
+                describes, also when resubscribing after a reconnect, for
+                example because the session was deleted meanwhile.
             TimeoutError: The subscription was idle for `idle_timeout`.
             ConnectionError: The connection closed and could not be restored.
         """
         slot = _SubscriberSlot(
-            queue=asyncio.Queue(maxsize=self.stream_queue_size),
+            queue=asyncio.Queue(),
+            limit=self.stream_queue_size,
             turn_id=turn_id,
             subscribe_deltas=subscribe_deltas,
             until_terminal=until_terminal,
@@ -2959,7 +2997,9 @@ class BorrilClient:
         close_message: str,
     ) -> AsyncGenerator[BorrilEvent, None]:
         while True:
-            item = await self._next_stream_item(slot.queue, instance_id, idle_timeout)
+            item = await self._next_stream_item(
+                slot.queue, instance_id, idle_timeout, slot.turn_id
+            )
             if isinstance(item, _StreamClosed):
                 if item.error is not None:
                     raise item.error
@@ -2977,7 +3017,10 @@ class BorrilClient:
     ) -> BorrilEvent | _StreamClosed:
         if timeout is None:
             return await queue.get()
-        return await asyncio.wait_for(queue.get(), timeout=timeout)
+        try:
+            return await asyncio.wait_for(queue.get(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError(f"no event within {timeout:g} seconds") from exc
 
     async def dispatch_stream(
         self,
@@ -3022,7 +3065,8 @@ class BorrilClient:
         """
 
         slot = _SubscriberSlot(
-            queue=asyncio.Queue(maxsize=self.stream_queue_size),
+            queue=asyncio.Queue(),
+            limit=self.stream_queue_size,
             subscribe_deltas=subscribe_deltas,
             until_terminal=True,
         )
@@ -3248,7 +3292,8 @@ class BorrilClient:
         """
 
         slot = _SubscriberSlot(
-            queue=asyncio.Queue(maxsize=self.stream_queue_size),
+            queue=asyncio.Queue(),
+            limit=self.stream_queue_size,
             subscribe_deltas=subscribe_deltas,
             until_terminal=True,
         )
@@ -3351,7 +3396,9 @@ class BorrilClient:
         res = await self._rpc("instance.inspect", {"instance_id": instance_id})
         return InstanceInspection.from_wire(res)
 
-    async def _turn_in_progress(self, instance_id: str) -> bool:
+    async def _turn_in_progress(
+        self, instance_id: str, turn_id: Optional[str] = None
+    ) -> bool:
         try:
             res = await self.inspect(instance_id)
         except BorrilRpcError:
@@ -3360,8 +3407,19 @@ class BorrilClient:
             return False
         inst = res.instance
         if inst.lifecycle == "suspended" or inst.suspended_interaction:
-            return False
-        if inst.active_turn:
+            if not turn_id:
+                return False
+            try:
+                page = await self.events_since(
+                    instance_id,
+                    after_seq=max(inst.latest_event_seq - 1, 0),
+                    limit=4,
+                )
+            except BorrilRpcError:
+                return False
+            if not page.events or page.events[-1].turn_id == turn_id:
+                return False
+        elif inst.active_turn:
             return True
         return (
             int(inst.raw.get("mailbox_queued") or 0) > 0
@@ -3373,12 +3431,13 @@ class BorrilClient:
         queue: asyncio.Queue[BorrilEvent | _StreamClosed],
         instance_id: str,
         idle_timeout: Optional[float],
+        turn_id: Optional[str] = None,
     ) -> BorrilEvent | _StreamClosed:
         while True:
             try:
                 return await self._queue_get(queue, idle_timeout)
-            except asyncio.TimeoutError:
-                if not await self._turn_in_progress(instance_id):
+            except TimeoutError:
+                if not await self._turn_in_progress(instance_id, turn_id):
                     raise
 
     async def schedule_create(
@@ -4272,6 +4331,16 @@ class BorrilClient:
         except Exception:
             kind = "reply" if isinstance(event, Reply) else "proactive"
             _logger.exception("%s callback failed for %s", kind, event.instance_id)
+        except KeyboardInterrupt:
+            raise
+        except BaseException as exc:
+            kind = "reply" if isinstance(event, Reply) else "proactive"
+            _logger.error(
+                "%s callback %s for %s",
+                kind,
+                _callback_failure(exc),
+                event.instance_id,
+            )
 
     async def bus_send(
         self,
@@ -4437,46 +4506,30 @@ class BorrilClient:
         seq = ev.event_seq
         if seq is not None and seq > slot.after_seq:
             slot.after_seq = seq
-        is_ephemeral = ev.type in _EPHEMERAL_EVENT_TYPES
-
-        if slot.dropped_ephemeral > 0 and not q.full():
-            gap = BorrilEvent(
-                type="stream.gap",
-                instance_id=ev.instance_id,
-                turn_id=ev.turn_id,
-                data={
-                    "instance_id": ev.instance_id,
-                    "turn_id": ev.turn_id,
-                    "kind": "client_queue_full",
-                    "skipped": slot.dropped_ephemeral,
-                    "durable": False,
-                },
+        if (
+            ev.type in _EPHEMERAL_EVENT_TYPES
+            and slot.limit > 0
+            and q.qsize() >= slot.limit
+        ):
+            slot.dropped_ephemeral += 1
+            return
+        if slot.dropped_ephemeral > 0:
+            q.put_nowait(
+                BorrilEvent(
+                    type="stream.gap",
+                    instance_id=ev.instance_id,
+                    turn_id=ev.turn_id,
+                    data={
+                        "instance_id": ev.instance_id,
+                        "turn_id": ev.turn_id,
+                        "kind": "client_queue_full",
+                        "skipped": slot.dropped_ephemeral,
+                        "durable": False,
+                    },
+                )
             )
-            try:
-                q.put_nowait(gap)
-                slot.dropped_ephemeral = 0
-            except asyncio.QueueFull:
-                pass
-
-        try:
-            q.put_nowait(ev)
-        except asyncio.QueueFull:
-            if is_ephemeral:
-                slot.dropped_ephemeral += 1
-            else:
-                try:
-                    evicted = q.get_nowait()
-                    if (
-                        isinstance(evicted, BorrilEvent)
-                        and evicted.type in _EPHEMERAL_EVENT_TYPES
-                    ):
-                        slot.dropped_ephemeral += 1
-                except asyncio.QueueEmpty:
-                    pass
-                try:
-                    q.put_nowait(ev)
-                except asyncio.QueueFull:
-                    pass
+            slot.dropped_ephemeral = 0
+        q.put_nowait(ev)
 
     def _fail_pending(self, exc: BaseException) -> None:
         for fut in list(self._pending.values()):
@@ -4489,16 +4542,7 @@ class BorrilClient:
         sentinel = _StreamClosed(error=exc)
         for slots in list(self._subscribers.values()):
             for slot in slots:
-                q = slot.queue
-                if q.full():
-                    try:
-                        q.get_nowait()
-                    except asyncio.QueueEmpty:
-                        pass
-                try:
-                    q.put_nowait(sentinel)
-                except asyncio.QueueFull:
-                    pass
+                slot.queue.put_nowait(sentinel)
         self._subscribers.clear()
         self._streams.clear()
         for watches in self._watches.values():
@@ -4514,6 +4558,17 @@ class BorrilClient:
         timeout: Optional[float] = None,
         wait: bool = False,
     ) -> Any:
+        reader_task = self._reader_task
+        if (
+            reader_task is not None
+            and not reader_task.done()
+            and reader_task.get_loop() is not asyncio.get_running_loop()
+        ):
+            raise RuntimeError(
+                "this BorrilClient is connected on another event loop, such as "
+                "the one Agent.ask() and `with agent:` run; use an agent either "
+                "from synchronous code or from one event loop"
+            )
         if self._lost and not self._reconnecting:
             await self._restore_connection()
         try:
@@ -4575,7 +4630,12 @@ class BorrilClient:
                 ) from exc
             if effective_timeout is None:
                 return await fut
-            return await asyncio.wait_for(fut, timeout=effective_timeout)
+            try:
+                return await asyncio.wait_for(fut, timeout=effective_timeout)
+            except asyncio.TimeoutError as exc:
+                raise TimeoutError(
+                    f"{method} got no reply within {effective_timeout:g} seconds"
+                ) from exc
         finally:
             self._pending.pop(rpc_id, None)
 
@@ -4866,6 +4926,14 @@ class BorrilClient:
         except Exception as exc:
             if not replied and not self._closing:
                 await self._reply_ok(rpc_id, {"kind": "error", "message": str(exc)})
+        except BaseException as exc:
+            if not replied and not self._closing:
+                await self._reply_ok(
+                    rpc_id,
+                    {"kind": "error", "message": f"tool {_callback_failure(exc)}"},
+                )
+            if isinstance(exc, KeyboardInterrupt):
+                raise
         finally:
             self._active_tools.pop(call_id, None)
 
@@ -4917,6 +4985,18 @@ class BorrilClient:
                     rpc_id,
                     {"verdict": "fail", "diagnostics": str(exc), "retryable": False},
                 )
+        except BaseException as exc:
+            if not self._closing:
+                await self._reply_ok(
+                    rpc_id,
+                    {
+                        "verdict": "fail",
+                        "diagnostics": f"gate {_callback_failure(exc)}",
+                        "retryable": False,
+                    },
+                )
+            if isinstance(exc, KeyboardInterrupt):
+                raise
 
     async def _handle_invoke_hook(self, rpc_id: Any, params: dict[str, Any]) -> None:
         hook_name = str(params.get("hook", ""))
@@ -4951,3 +5031,12 @@ class BorrilClient:
                     RPC_SERVER_ERROR,
                     f"hook '{hook_name}' failed: {exc}",
                 )
+        except BaseException as exc:
+            if not self._closing:
+                await self._reply_err(
+                    rpc_id,
+                    RPC_SERVER_ERROR,
+                    f"hook '{hook_name}' {_callback_failure(exc)}",
+                )
+            if isinstance(exc, KeyboardInterrupt):
+                raise

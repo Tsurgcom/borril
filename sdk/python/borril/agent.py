@@ -56,6 +56,7 @@ from .tools import Tool
 from .types import (
     PROPOSE_PLAN_TOOL,
     BorrilEvent,
+    BorrilRpcError,
     BorrilSuspendedError,
     BorrilTurnError,
     CancelResult,
@@ -178,7 +179,8 @@ class TurnStream:
         self._started = True
         self._loop = asyncio.get_running_loop()
         slot = _SubscriberSlot(
-            queue=asyncio.Queue(maxsize=self._client.stream_queue_size),
+            queue=asyncio.Queue(),
+            limit=self._client.stream_queue_size,
             subscribe_deltas=self._subscribe_deltas,
             until_terminal=True,
         )
@@ -283,9 +285,15 @@ class TurnStream:
         if self._cancelled or self._terminal_seen:
             return
         self._cancelled = True
-        if self._client._writer is not None and not self._client._closing:
+        if (
+            self.turn_id is not None
+            and self._client._writer is not None
+            and not self._client._closing
+        ):
             try:
-                await self._client.cancel(self._instance_id, scope=scope)
+                await self._client.cancel(
+                    self._instance_id, scope=scope, turn_id=self.turn_id
+                )
             except Exception:
                 pass
 
@@ -326,10 +334,13 @@ class TurnStream:
                         loop.create_task(client._teardown_slot(self._instance_id, slot))
                     except RuntimeError:
                         pass
-                try:
-                    loop.create_task(client.cancel(self._instance_id))
-                except RuntimeError:
-                    pass
+                if self.turn_id is not None:
+                    try:
+                        loop.create_task(
+                            client.cancel(self._instance_id, turn_id=self.turn_id)
+                        )
+                    except RuntimeError:
+                        pass
 
     async def __anext__(self) -> AgentEvent:
         if self._closed or self._terminal_seen:
@@ -377,10 +388,14 @@ class TurnStream:
             self._closed = True
             if not self._terminal_seen and not self._cancelled:
                 self._cancelled = True
-                if self._client._writer is not None and not self._client._closing:
+                if (
+                    self.turn_id is not None
+                    and self._client._writer is not None
+                    and not self._client._closing
+                ):
                     try:
                         asyncio.get_running_loop().create_task(
-                            self._client.cancel(self._instance_id)
+                            self._client.cancel(self._instance_id, turn_id=self.turn_id)
                         )
                     except RuntimeError:
                         pass
@@ -545,6 +560,10 @@ class Session:
         """Adds `rule` and approves the pending call, so matching calls run
         without asking from now on.
 
+        When the daemon refuses the approval, for example because it was
+        already answered or is unknown, a rule this call added is removed
+        again before the error is raised.
+
         Args:
             interaction_id: The approval to answer.
             rule: The rule to add, usually from `suggest_rule`.
@@ -557,10 +576,15 @@ class Session:
         Raises:
             BorrilRpcError: The rule doesn't parse or the approval is unknown.
         """
-        await self.add_permission_rule(rule, scope=scope)
-        return await self.resume(
-            interaction_id, ResumeDecision.approve(), timeout=timeout
-        )
+        added = await self.add_permission_rule(rule, scope=scope)
+        try:
+            return await self.resume(
+                interaction_id, ResumeDecision.approve(), timeout=timeout
+            )
+        except BorrilRpcError:
+            if added:
+                await self.remove_permission_rule(rule, scope=scope)
+            raise
 
     async def approve_for_session(
         self,
@@ -1740,8 +1764,8 @@ class Agent:
                 keep conversations across restarts. Required with a database
                 file, `socket` or `client`, where conversations outlive the
                 process or other agents share the daemon. Defaults to `"agent"`
-                for an agent that starts its own in-memory daemon. Must not
-                contain `:`, which separates an agent from a key.
+                for an agent that starts its own in-memory daemon. Only ASCII
+                letters, digits, `_` and `-`.
             provider: Convenience for one extra `ProviderSpec` to register
                 when the agent starts, alongside `providers`. Its `id` must
                 match the prefix of any `provider/model` used here.
@@ -1825,7 +1849,10 @@ class Agent:
                 on `PATH` or uses `BORRILD_BIN`.
             otel_file: File the private daemon writes OpenTelemetry spans to.
             client: An existing `BorrilClient` to use instead of starting a
-                daemon, for sharing one connection between agents.
+                daemon, for sharing one connection between agents. Tools on
+                one client are keyed by name, so `start` refuses a tool whose
+                name another agent on the client already uses for a
+                different function.
             rpc_timeout: Seconds to wait for an ordinary daemon reply.
             reconnect_timeout: Seconds to keep reconnecting to `socket` after
                 the daemon goes away, such as during a service restart, before
@@ -1928,11 +1955,13 @@ class Agent:
             ValueError: `base_prompt` or `environment` is not a known mode or a
                 `CustomPrompt`; a skill or plugin path holds no valid skill or
                 plugin; two different skills share a name; a plugin is listed
-                twice; `name` contains `:`; `name` is missing with a database file, `socket` or
-                `client`; `profile` names no profile; `coding_secret_paths`
-                holds an empty pattern; or `sandbox`, `daemon_args`,
-                `coding_secret_paths` or `profile` is given with `socket` or
-                `client`, whose daemon was configured by whoever started it.
+                twice; `name` holds a character other than an ASCII letter,
+                digit, `_` or `-`; `name` is missing with a database file,
+                `socket` or `client`; `profile` names no profile; `coding_secret_paths`
+                holds an empty pattern; or a database file, `borrild_bin`,
+                `otel_file`, `sandbox`, `daemon_args`, `coding_secret_paths`
+                or `profile` is given with `socket` or `client`, whose daemon
+                was configured by whoever started it.
             TypeError: `sandbox` is not a `Sandbox`, `daemon_args` or
                 `coding_secret_paths` is not a sequence of strings, or another
                 option has the wrong type.
@@ -1949,10 +1978,14 @@ class Agent:
             or daemon_args
             or coding_secret_paths
             or profile is not None
+            or str(db) != ":memory:"
+            or borrild_bin is not None
+            or otel_file is not None
         ):
             raise ValueError(
-                "sandbox, daemon_args, coding_secret_paths and profile configure the "
-                "daemon the agent starts; "
+                "db, borrild_bin, otel_file, sandbox, daemon_args, "
+                "coding_secret_paths and profile configure the daemon the agent "
+                "starts; "
                 "with socket or client, pass them to whoever starts that daemon"
             )
         self.model = model
@@ -1981,13 +2014,13 @@ class Agent:
                 "its sessions are stored under the name, so a stable name keeps "
                 "them across restarts and apart from other agents"
             )
-        if name is not None and ":" in name:
+        if name is not None and not re.fullmatch(r"[A-Za-z0-9_-]+", name):
             raise ValueError(
-                f"invalid agent name {name!r}: must not contain ':', which "
-                "separates an agent from a key"
+                f"invalid agent name {name!r}: use only ASCII letters, digits, "
+                "'_' and '-'; sessions are stored under the name as it is"
             )
         self._named = name is not None
-        self.template_id = _slugify(name) if name else "agent"
+        self.template_id = name or "agent"
         self.port_id = port_id
         self.stream_mode = stream_mode
         self.output_schema = output_schema
@@ -2076,7 +2109,9 @@ class Agent:
 
         Raises:
             ValueError: A skill or plugin path no longer holds a valid skill
-                or plugin, or two different skills share a name.
+                or plugin, two different skills share a name, or the shared
+                `client` already has a different tool under one of this
+                agent's tool names.
             OSError: A skill or plugin file cannot be read.
             BorrilRpcError: The daemon rejected a tool, skill, plugin or the
                 template.
@@ -2092,6 +2127,20 @@ class Agent:
         host_plugins = [p for p in self.plugins if isinstance(p, Plugin)]
         wasm_plugins = [p for p in self.plugins if isinstance(p, WasmPlugin)]
         mcp_servers = [p for p in self.plugins if isinstance(p, McpServer)]
+        own_tools = [*host_tools, *(t for p in host_plugins for t in p.tools)]
+        owners = self.client._tool_owners
+        for t in own_tools:
+            held = self.client._tools.get(t.name)
+            owner = owners.get(t.name)
+            if held is not None and held.fn is not t.fn and owner is not self:
+                raise ValueError(
+                    f"the client already has a different tool named "
+                    f"{t.name!r}, from another agent sharing it; agents on "
+                    "one client share tools by name, so give the tools "
+                    "different names"
+                )
+        for t in own_tools:
+            owners.setdefault(t.name, self)
         if self._owns_client:
             for prov in self._providers:
                 self.client.add_provider(prov)
@@ -2601,7 +2650,9 @@ class Agent:
 
         This is the short form for scripts: it starts the agent if needed and
         runs its own event loop, so call it outside `asyncio` (inside async
-        code use `await agent.run(...)` or `agent.stream(...)`).
+        code use `await agent.run(...)` or `agent.stream(...)`). An agent
+        started this way stays on that loop: using it afterwards from async
+        code raises `RuntimeError`.
 
         Args:
             message: Text, or a JSON payload dict for a custom input port.

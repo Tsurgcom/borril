@@ -9,6 +9,13 @@ import threading
 import uuid
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, TextIO
 
+from .dialogs import (
+    REJECT_OPTION,
+    Dialog,
+    DialogAnswer,
+    DialogQuestion,
+    is_tool_approval,
+)
 from .events import Cost, Suspended, TurnReply, Usage
 from .terminal import (
     _BOLD,
@@ -27,6 +34,7 @@ from .types import (
     ReasoningEffort,
     ResumeDecision,
 )
+from .wire import ALREADY_ANSWERED_CODE, INTERACTION_NOT_PENDING_CODE
 
 if TYPE_CHECKING:
     from .agent import Agent, Session, TurnStream
@@ -360,9 +368,12 @@ class Repl:
     async def send(self, message: Any) -> Optional[TurnReply]:
         """Sends a message in the current session and streams the turn.
 
-        If the turn suspends for approval, prompts on the terminal for a
-        decision and resumes the turn until it finishes, fails or the user
-        rejects it.
+        If the turn suspends for a tool approval, prompts on the terminal for
+        a decision; for a question or a plan approval, shows its options and
+        sends the chosen answer. Resumes the turn until it finishes, fails or
+        the user rejects it. When the daemon refuses an answer, prints why and
+        asks again, unless the interaction was already answered or is no
+        longer pending.
 
         Args:
             message: Message content passed to `Session.stream`, such as text
@@ -370,22 +381,28 @@ class Repl:
 
         Returns:
             The completed turn's reply, or `None` when the turn failed,
-            was interrupted, or was rejected at an approval prompt. Failed
-            and interrupted turns still count toward the REPL's usage totals.
+            was interrupted, was rejected at an approval prompt, or its
+            interaction was already answered elsewhere. Failed and
+            interrupted turns still count toward the REPL's usage totals.
 
         Raises:
-            Exception: Any error from streaming or resuming the turn that is
-                not a turn failure, cancellation or suspension, such as a
-                `BorrilRpcError`.
+            Exception: Any error from streaming the turn, or from resuming it
+                other than a refused answer, that is not a turn failure,
+                cancellation or suspension, such as a `BorrilRpcError`.
         """
         session = self.session
         outcome = await self._turn(lambda: session.stream(message))
         while isinstance(outcome, Suspended):
             suspended = outcome
             decision = self._decide(suspended)
-            outcome = await self._turn(
-                lambda: session.resume_stream(suspended.interaction_id, decision)
-            )
+            try:
+                outcome = await self._turn(
+                    lambda: session.resume_stream(suspended.interaction_id, decision)
+                )
+            except BorrilRpcError as err:
+                self._say(strip_controls(err.message), _YELLOW)
+                if err.code in (ALREADY_ANSWERED_CODE, INTERACTION_NOT_PENDING_CODE):
+                    return None
         return outcome
 
     async def _turn(
@@ -426,6 +443,9 @@ class Repl:
         self.total_cost = _add_cost(self.total_cost, cost)
 
     def _decide(self, suspended: Suspended) -> ResumeDecision:
+        dialog = suspended.dialog
+        if dialog is not None and not is_tool_approval(suspended.kind):
+            return self._answer_dialog(dialog)
         while True:
             answer = self._read(self._prompt("approve? [y]es / [n]o / [e]dit args: "))
             if answer is None:
@@ -447,6 +467,48 @@ class Repl:
                     self._say(f"invalid JSON: {err}", _YELLOW)
                     continue
             self._say("answer y, n or e", _DIM)
+
+    def _answer_dialog(self, dialog: Dialog) -> ResumeDecision:
+        if dialog.body:
+            self._say(strip_controls(dialog.body), _DIM)
+        answers: list[DialogAnswer] = []
+        for question in dialog.questions:
+            answer = self._answer_question(question)
+            if answer is None:
+                self._say("declined", _YELLOW)
+                return ResumeDecision.reject("declined by user")
+            answers.append(answer)
+        return ResumeDecision.answer(answers)
+
+    def _answer_question(self, question: DialogQuestion) -> Optional[DialogAnswer]:
+        self._say(f"  {strip_controls(question.text)}")
+        for n, option in enumerate(question.options, 1):
+            line = f"    {n}. {strip_controls(option.label)}"
+            if option.description:
+                line += f" - {strip_controls(option.description)}"
+            self._say(line)
+        hint = f"choose 1-{len(question.options)}" if question.options else ""
+        if question.multi_select and question.options:
+            hint += ", several separated by commas"
+        if question.allow_free_text:
+            hint += ", or type an answer" if hint else "type an answer"
+        hint += "; empty to decline: "
+        while True:
+            raw = self._read(self._prompt(hint))
+            if raw is None or not raw.strip():
+                return None
+            picks = [p.strip() for p in raw.split(",")]
+            if all(p.isdigit() and 1 <= int(p) <= len(question.options) for p in picks):
+                if len(picks) == 1 or question.multi_select:
+                    chosen = [question.options[int(p) - 1].id for p in picks]
+                    text = None
+                    if question.allow_free_text and REJECT_OPTION in chosen:
+                        reason = self._read(self._prompt("reason (optional): "))
+                        text = (reason or "").strip() or None
+                    return DialogAnswer(question.id, tuple(chosen), text)
+            elif question.allow_free_text:
+                return DialogAnswer(question.id, text=raw.strip())
+            self._say("choose one of the numbers shown", _DIM)
 
 
 def _model_name(model: Any) -> str:

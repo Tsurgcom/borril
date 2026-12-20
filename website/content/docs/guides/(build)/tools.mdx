@@ -123,7 +123,7 @@ def export_invoice(order_id: str, fmt: Literal["pdf", "csv"] = "pdf") -> str:
 }
 ```
 
-Annotations map to JSON Schema: `str`, `int`, `float`, `bool`, `list[T]`, `tuple`, `set`, `dict[str, T]`, `Optional[T]`, unions, `Literal[...]`, `Enum` subclasses, dataclasses and Pydantic models. Before your function runs, the SDK checks the model's arguments against the signature and builds enums, dataclasses, Pydantic models, tuples and sets for you. Pass `params_schema=` to supply your own schema instead.
+Annotations map to JSON Schema: `str`, `int`, `float`, `bool`, `list[T]`, `tuple`, `set`, `dict[str, T]`, `Optional[T]`, unions, `Literal[...]`, `Enum` subclasses, dataclasses and Pydantic models. Before your function runs, the SDK checks the model's arguments against the signature and builds enums, dataclasses, Pydantic models, tuples and sets for you. Types are resolved once, when the tool is made, so types local to a factory function work, and the `ctx` annotation can be a `TYPE_CHECKING`-only import. An annotation that names a type the SDK cannot find raises `TypeError` there and then. Pass `params_schema=` to supply your own schema instead.
 
 Plain functions in `tools=[...]` are wrapped with `tool` for you. Use the decorator when you want to set options.
 
@@ -221,7 +221,7 @@ When a call fails, the model should read why and try again. Each SDK gives you t
 <Tabs items={['Python', 'Rust']}>
 <Tab value="Python">
 
-Raise an exception. Its message, `str(exc)`, becomes the tool's error result, and the model reads it. Write messages that say what to change, because the model will act on them.
+Raise an exception. Its message, `str(exc)`, becomes the tool's error result, and the model reads it. Write messages that say what to change, because the model will act on them. A tool that calls `sys.exit()`, as `argparse` does on bad arguments, fails the same way with "tool exited with status 2", and your application keeps running.
 
 ```python
 from borril import ToolArgumentError, tool
