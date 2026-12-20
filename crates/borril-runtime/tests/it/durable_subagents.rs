@@ -1998,3 +1998,45 @@ async fn a_subagent_takes_the_time_zone_of_its_root_agents_template() {
     );
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn an_answer_to_a_waiting_subagent_with_a_nul_character_is_refused() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let writes = Arc::new(AtomicUsize::new(0));
+    let router = Router::new(approval_script);
+
+    let first = approval_runtime(store.clone(), router.clone(), writes.clone()).await;
+    let interaction = suspended(
+        &first
+            .session("boss", "alice")
+            .run("go")
+            .await
+            .unwrap()
+            .outcome,
+    );
+    first.shutdown().await;
+
+    let second = approval_runtime(store.clone(), router.clone(), writes.clone()).await;
+    let session = second.session("boss", "alice");
+    let record = session.subagents().await.unwrap().remove(0);
+    assert_eq!(record.status, SubagentStatus::Waiting);
+    let refused = session
+        .answer_subagent(
+            &record.subagent_id,
+            &interaction.interaction_id,
+            ResumeDecision::Edit {
+                new_args: json!({ "target": "p\0rod" }),
+            },
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(RuntimeError::Validation(ref message)) if message.contains("NUL")),
+        "{refused:?}"
+    );
+    assert_eq!(
+        session.subagents().await.unwrap()[0].status,
+        SubagentStatus::Waiting
+    );
+    assert_eq!(writes.load(Ordering::SeqCst), 0);
+    second.shutdown().await;
+}

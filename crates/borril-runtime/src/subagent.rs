@@ -1163,6 +1163,7 @@ impl RuntimeInner {
         decision: ResumeDecision,
         answerer: borril_kernel::Answerer,
     ) -> Result<SubagentResult, RuntimeError> {
+        crate::runtime::validate_answer(interaction_id, &decision, &answerer)?;
         let owner = parent.canonical();
         let record = match self.store.subagent(subagent_id).await? {
             Some(record) if record.parent_id == owner || record.root_id == owner => record,

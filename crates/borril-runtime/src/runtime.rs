@@ -292,6 +292,21 @@ fn value_contains_nul(value: &serde_json::Value) -> bool {
     }
 }
 
+pub(crate) fn validate_answer(
+    interaction_id: &str,
+    decision: &ResumeDecision,
+    answerer: &borril_kernel::Answerer,
+) -> Result<(), RuntimeError> {
+    if serde_json::to_value((interaction_id, decision, answerer))
+        .is_ok_and(|v| value_contains_nul(&v))
+    {
+        return Err(RuntimeError::Validation(
+            "the answer contains a NUL character".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_plan_exit_mode(mode: Option<PermissionMode>) -> Result<(), RuntimeError> {
     if mode == Some(PermissionMode::Plan) {
         return Err(RuntimeError::Validation(
@@ -2970,13 +2985,7 @@ impl BorrilRuntime {
         answerer: borril_kernel::Answerer,
         for_session: bool,
     ) -> Result<(String, EventSubscription, AgentEventSubscription, bool), RuntimeError> {
-        if serde_json::to_value((&interaction_id, &decision, &answerer))
-            .is_ok_and(|v| value_contains_nul(&v))
-        {
-            return Err(RuntimeError::Validation(
-                "the answer contains a NUL character".into(),
-            ));
-        }
+        validate_answer(&interaction_id, &decision, &answerer)?;
         let (turn_id, session_grant) = match self
             .answer_interaction(
                 instance_id,
