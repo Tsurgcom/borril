@@ -4,6 +4,7 @@ import importlib.util
 import math
 import os
 import re
+import sys
 from datetime import timedelta
 from pathlib import Path
 from typing import (
@@ -148,7 +149,13 @@ class Plugin:
                 raise ValueError(f"{module_file}: cannot be imported")
             module = importlib.util.module_from_spec(spec)
             source = module_file.read_bytes()
-            exec(compile(source, str(module_file), "exec"), module.__dict__)
+            sys.modules[module_name] = module
+            try:
+                exec(compile(source, str(module_file), "exec"), module.__dict__)
+            except BaseException:
+                if sys.modules.get(module_name) is module:
+                    del sys.modules[module_name]
+                raise
             defined = getattr(module, "plugin", None)
             if isinstance(defined, Plugin):
                 defined._path = str(root)

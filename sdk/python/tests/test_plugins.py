@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import runpy
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -21,6 +23,7 @@ from borril import (
     Plugin,
     ProviderSpec,
     Skill,
+    ToolArgumentError,
     WasmPlugin,
     tool,
 )
@@ -276,6 +279,59 @@ class TestPluginDefinitions(unittest.TestCase):
             loaded = Plugin.from_path(explicit)
             self.assertEqual(loaded.name, "custom-name")
             self.assertEqual(loaded.instructions, "")
+
+    def test_dataclass_arguments_keep_their_types_however_the_file_is_loaded(
+        self,
+    ) -> None:
+        source = textwrap.dedent(
+            '''
+            """Typed notes."""
+
+            from __future__ import annotations
+
+            from dataclasses import dataclass
+            from enum import Enum
+
+            from borril import tool
+
+
+            class Priority(Enum):
+                LOW = "low"
+                HIGH = "high"
+
+
+            @dataclass
+            class Note:
+                text: str
+                priority: Priority
+
+
+            @tool
+            def add_note(note: Note) -> str:
+                """Add a note."""
+                return note.text
+            '''
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "typed_notes"
+            root.mkdir()
+            (root / "plugin.py").write_text(source)
+            self.addCleanup(sys.modules.pop, "borril_plugin_typed_notes", None)
+            (from_plugin,) = Plugin.from_path(root).tools
+            agent_file = Path(tmp) / "notes_agent.py"
+            agent_file.write_text(source)
+            from_runpy = runpy.run_path(str(agent_file), run_name="__borril_repl__")[
+                "add_note"
+            ]
+            for loaded in (from_plugin, from_runpy):
+                note = loaded.validate_and_coerce(
+                    {"note": {"text": "x", "priority": "high"}}
+                )["note"]
+                self.assertEqual(note.priority.name, "HIGH")
+                with self.assertRaisesRegex(ToolArgumentError, "note.text"):
+                    loaded.validate_and_coerce(
+                        {"note": {"text": 1, "priority": "high"}}
+                    )
 
 
 class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
