@@ -254,7 +254,10 @@ pub(crate) fn collect_output(
         };
         (head_end, tail_start)
     } else {
-        (head.len(), 0)
+        (
+            head.len() - head.iter().rev().take_while(|b| token_byte(b)).count(),
+            tail.iter().take_while(|b| token_byte(b)).count(),
+        )
     };
     let (head, tail) = (&head[..head_end], &tail[tail_start..]);
     let text = format!(

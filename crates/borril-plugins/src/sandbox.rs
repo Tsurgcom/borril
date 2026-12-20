@@ -1198,10 +1198,23 @@ mod tests {
     fn long_output_keeps_head_and_tail() {
         let short = collect_output(&b"hello"[..], 256);
         assert_eq!(short, "hello");
-        let data: Vec<u8> = (0..10_000).map(|i| b'a' + (i % 26) as u8).collect();
+        let data: Vec<u8> = (0..10_000)
+            .map(|i| {
+                if i % 10 == 9 {
+                    b' '
+                } else {
+                    b'a' + (i % 26) as u8
+                }
+            })
+            .collect();
         let out = collect_output(&data[..], 1000);
         assert!(out.starts_with("abcde"));
-        assert!(out.contains("[output truncated: 9000 of 10000 bytes omitted]"));
-        assert!(out.ends_with(std::str::from_utf8(&data[9500..]).unwrap()));
+        assert!(out.contains("[output truncated: 9009 of 10000 bytes omitted]"));
+        assert!(out.ends_with(std::str::from_utf8(&data[9309..]).unwrap()));
+        let token = "ghp_Y2sAg5BANBJxTVJpeRATrFToJSYIaUzHytjI";
+        let split = format!("{} {token} {}", "x ".repeat(140), "y ".repeat(5000));
+        let out = collect_output(split.as_bytes(), 1000);
+        assert!(!out.contains("ghp_"), "{out}");
+        assert!(!out.contains(&token[10..]), "{out}");
     }
 }
