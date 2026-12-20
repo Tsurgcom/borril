@@ -251,6 +251,12 @@ def _unwrap_optional(ann: Any) -> tuple[Any, bool]:
     return ann, False
 
 
+def _union_allows_none(ann: Any) -> bool:
+    return get_origin(ann) in (Union, getattr(types, "UnionType", Union)) and type(
+        None
+    ) in get_args(ann)
+
+
 def _is_fixed_tuple(ann: Any) -> bool:
     args = get_args(ann)
     return (
@@ -458,9 +464,13 @@ def _validate_value(
 
     inner, is_opt = _unwrap_optional(ann)
     if value is None:
-        if is_opt or ann is type(None):
+        if is_opt or ann is type(None) or _union_allows_none(ann):
             return None
         raise ToolArgumentError(f"argument '{name}' cannot be null")
+    if ann is type(None):
+        raise ToolArgumentError(
+            f"argument '{name}' must be null, got {type(value).__name__}"
+        )
     if inner is not ann:
         return _validate_value(name, value, inner, dataclass_hints)
 

@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Optional
+from typing import TYPE_CHECKING, Annotated, Optional, Union
 
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer, spawn_borrild
 
@@ -284,6 +284,28 @@ class TestToolDescriptions(unittest.TestCase):
             place.validate_and_coerce({"point": [1, 2], "path": []})
         with self.assertRaisesRegex(ToolArgumentError, r"path\[1\]"):
             place.validate_and_coerce({"point": [1, "a"], "path": [1, "x"]})
+
+    def test_null_is_accepted_wherever_a_union_includes_none(self) -> None:
+        @dataclass
+        class Query:
+            key: int | str | None
+
+        @tool
+        def find(
+            y: Union[int, str, None], query: Query, tags: dict[str, int | str | None]
+        ) -> str:
+            """Find."""
+            return ""
+
+        self.assertIn({"type": "null"}, find.params_schema["properties"]["y"]["anyOf"])
+        found = find.validate_and_coerce(
+            {"y": None, "query": {"key": None}, "tags": {"a": None, "b": 1}}
+        )
+        self.assertIsNone(found["y"])
+        self.assertIsNone(found["query"].key)
+        self.assertEqual(found["tags"], {"a": None, "b": 1})
+        with self.assertRaisesRegex(ToolArgumentError, "did not match"):
+            find.validate_and_coerce({"y": 1.5, "query": {"key": 1}, "tags": {}})
 
     def test_an_unresolvable_annotation_fails_when_the_tool_is_made(self) -> None:
         with self.assertRaisesRegex(TypeError, "'Missing' of parameter 'item'"):
