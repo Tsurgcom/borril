@@ -251,6 +251,15 @@ def _unwrap_optional(ann: Any) -> tuple[Any, bool]:
     return ann, False
 
 
+def _is_fixed_tuple(ann: Any) -> bool:
+    args = get_args(ann)
+    return (
+        get_origin(ann) is tuple
+        and bool(args)
+        and not (len(args) == 2 and args[1] is Ellipsis)
+    )
+
+
 def python_type_to_json_schema(ann: Any) -> dict[str, Any]:
     """Converts a Python type annotation into a JSON Schema fragment.
 
@@ -313,10 +322,12 @@ def _schema(ann: Any, dataclass_hints: Optional[_DataclassHints]) -> dict[str, A
 
     if origin in (list, tuple, set, frozenset):
         args = get_args(ann)
-        if origin is tuple and args and not (len(args) == 2 and args[1] is Ellipsis):
+        if _is_fixed_tuple(ann):
             return {
                 "type": "array",
                 "prefixItems": [_schema(a, dataclass_hints) for a in args],
+                "minItems": len(args),
+                "maxItems": len(args),
             }
         item_schema = _schema(args[0], dataclass_hints) if args else {}
         return (
@@ -507,10 +518,18 @@ def _validate_value(
                 f"argument '{name}' must be a list, got {type(value).__name__}"
             )
         args = get_args(ann)
-        elem_ann = args[0] if args else Any
+        if _is_fixed_tuple(ann):
+            if len(value) != len(args):
+                raise ToolArgumentError(
+                    f"argument '{name}' must have exactly {len(args)} items, "
+                    f"got {len(value)}"
+                )
+            elem_anns = list(args)
+        else:
+            elem_anns = [args[0] if args else Any] * len(value)
         converted = [
             _validate_value(f"{name}[{idx}]", item, elem_ann, dataclass_hints)
-            for idx, item in enumerate(value)
+            for idx, (item, elem_ann) in enumerate(zip(value, elem_anns))
         ]
         if origin is tuple:
             return tuple(converted)

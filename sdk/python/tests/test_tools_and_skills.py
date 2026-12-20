@@ -261,6 +261,30 @@ class TestToolDescriptions(unittest.TestCase):
         with self.assertRaisesRegex(ToolArgumentError, "box.label"):
             pack.validate_and_coerce({"box": {"label": 1, "size": "large"}})
 
+    def test_tuple_items_are_checked_by_position_and_count(self) -> None:
+        @tool
+        def place(point: tuple[int, str], path: tuple[int, ...]) -> str:
+            """Place a labelled point."""
+            return ""
+
+        point_schema = place.params_schema["properties"]["point"]
+        self.assertEqual(
+            point_schema["prefixItems"], [{"type": "integer"}, {"type": "string"}]
+        )
+        self.assertEqual((point_schema["minItems"], point_schema["maxItems"]), (2, 2))
+        self.assertEqual(
+            place.validate_and_coerce({"point": [1, "a"], "path": [1, 2, 3]}),
+            {"point": (1, "a"), "path": (1, 2, 3)},
+        )
+        with self.assertRaisesRegex(ToolArgumentError, "exactly 2 items, got 1"):
+            place.validate_and_coerce({"point": [1], "path": []})
+        with self.assertRaisesRegex(ToolArgumentError, "exactly 2 items, got 3"):
+            place.validate_and_coerce({"point": [1, "a", "b"], "path": []})
+        with self.assertRaisesRegex(ToolArgumentError, r"point\[1\]"):
+            place.validate_and_coerce({"point": [1, 2], "path": []})
+        with self.assertRaisesRegex(ToolArgumentError, r"path\[1\]"):
+            place.validate_and_coerce({"point": [1, "a"], "path": [1, "x"]})
+
     def test_an_unresolvable_annotation_fails_when_the_tool_is_made(self) -> None:
         with self.assertRaisesRegex(TypeError, "'Missing' of parameter 'item'"):
 
