@@ -148,6 +148,7 @@ struct OneTurn {
     usage: bool,
     reply: Option<Reply>,
     display: Display,
+    project_root: Option<PathBuf>,
 }
 
 /// Reads `--answer QUESTION=OPTION[,OPTION]` and `--answer-text QUESTION=TEXT` into one
@@ -220,6 +221,7 @@ impl OneTurn {
             usage: turn.usage,
             reply,
             display: display.into(),
+            project_root: None,
         })
     }
 }
@@ -969,6 +971,7 @@ async fn agent_command(args: CodingArgs) -> Result<ExitCode, ExitCode> {
         )),
         owner_only,
         trust,
+        project_root: Some(coding.root.clone()),
     };
     Ok(exit_code(
         interactive_until_exit(
@@ -1053,6 +1056,7 @@ struct Banner {
     mode_name: Option<(borril_runtime::PermissionMode, String)>,
     owner_only: Vec<&'static str>,
     trust: Option<ui::TrustPrompt>,
+    project_root: Option<PathBuf>,
 }
 
 fn untrusted_hooks(coding: &Coding) -> bool {
@@ -1328,6 +1332,7 @@ async fn interactive(
         notices: banner.notices,
         mode_name: banner.mode_name,
         trust: banner.trust,
+        project_root: banner.project_root,
     };
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt()).ok();
@@ -1479,7 +1484,11 @@ fn read_message(message: Option<String>) -> Result<String, String> {
     Ok(message)
 }
 
-fn suspended_report(report: &mut Value, interaction: &borril_kernel::PendingInteraction) -> u8 {
+fn suspended_report(
+    report: &mut Value,
+    interaction: &borril_kernel::PendingInteraction,
+    root: Option<&Path>,
+) -> u8 {
     report["status"] = json!("suspended");
     report["interaction_id"] = json!(interaction.interaction_id);
     report["kind"] = json!(interaction.kind);
@@ -1515,7 +1524,7 @@ fn suspended_report(report: &mut Value, interaction: &borril_kernel::PendingInte
             );
         }
         _ => {
-            for line in borril_cli::ui::approval_lines(interaction)
+            for line in borril_cli::ui::approval_lines(interaction, root)
                 .into_iter()
                 .skip(1)
             {
@@ -1585,6 +1594,8 @@ async fn turn(
     key: &str,
     opts: OneTurn,
 ) -> Result<(u8, Value), String> {
+    let root = opts.project_root.clone();
+    let root = root.as_deref();
     let session = runtime.session(&ready.template_id, key);
     let mut report = json!({
         "user": key,
@@ -1622,7 +1633,7 @@ async fn turn(
         }
         (None, Some(pending)) => {
             write_start_line(runtime, ready, key, output).await;
-            let code = suspended_report(&mut report, &pending);
+            let code = suspended_report(&mut report, &pending, root);
             return Ok((code, report));
         }
         (None, None) => {
@@ -1751,7 +1762,7 @@ async fn turn(
             report["usage"] = serde_json::to_value(usage).unwrap_or_default();
             EXIT_COMPLETED
         }
-        Some(Err(interaction)) => suspended_report(&mut report, &interaction),
+        Some(Err(interaction)) => suspended_report(&mut report, &interaction, root),
         Some(Ok(TurnOutcome::Failed {
             code,
             detail,
@@ -1818,7 +1829,7 @@ async fn turn(
             EXIT_FAILED
         }
         Some(Ok(TurnOutcome::Suspended { interaction, .. })) => {
-            suspended_report(&mut report, &interaction)
+            suspended_report(&mut report, &interaction, root)
         }
         None => {
             report["status"] = json!("failed");
@@ -1855,8 +1866,11 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
     }
 }
 
-async fn run_target(target: Target, who: Who, opts: OneTurn) -> ExitCode {
+async fn run_target(target: Target, who: Who, mut opts: OneTurn) -> ExitCode {
     let output = opts.output;
+    if let Target::Coding(coding) = &target {
+        opts.project_root = Some(coding.root.clone());
+    }
     if !who.writable {
         return turn_error(output, &who.refusal());
     }

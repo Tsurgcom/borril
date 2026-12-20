@@ -1131,7 +1131,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         term.send("/exit\r")
         self.assertEqual(term.wait(), 0)
 
-    async def test_an_edit_approval_shows_its_diff_and_the_result_keeps_it(
+    async def test_a_host_edit_approval_shows_its_arguments_and_the_result_its_diff(
         self,
     ) -> None:
         self.mock._responses[:] = [
@@ -1155,8 +1155,8 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await term.expect("approve?")
         text = term.text()
         self.assertIn("⏺ edit_file notes.txt", text)
-        self.assertIn("    - old line", text)
-        self.assertIn("    + new line", text)
+        self.assertIn('"old_string": "old line"', text)
+        self.assertIn('"new_string": "new line"', text)
         self.assertEqual(text.count("? Approve tool 'edit_file'?"), 1)
         self.assertNotIn("Run edit_file?", text)
         self.assertEqual(text.count("1. Approve · Run this call once."), 1)

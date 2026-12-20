@@ -177,6 +177,11 @@ approve? y / n [reason] / a / e · 1-3 or ↑↓/Enter › y
 Refunded A-1001.
 ```
 
+An approval hides nothing:
+
+- For the coding agent's `write`, `edit`, `multi_edit` and `edit_lines`, the terminal shows the target path in full, resolved against the project, and marks a target outside the project. In `borril agent` it reads the current file to show the lines the call removes, with their numbers. It also says when `replace_all` replaces every match and when a `write` replaces an existing file, and lists every other argument. Any other tool shows its full arguments.
+- Escape and other control characters show as symbols such as `␛`, and invisible formatting characters as their code points, such as `<U+202E>`.
+
 | Answer | Effect |
 | --- | --- |
 | `y`, `yes`, `1`, or `approve` | Run this call once. |

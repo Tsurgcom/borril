@@ -7,6 +7,7 @@ use crate::identity::Who;
 use crate::link::{Backend, Link, Restore, Submitted};
 use crate::markdown::Markdown;
 use crate::mention;
+use crate::preview::file_preview;
 use crate::sanitize::{clean, clean_line, truncate, truncate_width, visible, visible_line};
 use crate::screen::{Line, Live, Output, Screen, Span, Tone};
 use crate::status::{Bar, Meter, Reach, Status, bar, dollars, mode_name, status_report};
@@ -27,7 +28,7 @@ use futures::stream::BoxStream;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
@@ -339,6 +340,9 @@ pub struct UiOptions {
     pub mode_name: Option<(PermissionMode, String)>,
     /// A question to ask once the agent is ready, when this terminal runs it.
     pub trust: Option<TrustPrompt>,
+    /// The project the coding tools resolve paths in, when the agent is the coding agent:
+    /// approvals of file edits then show their target against it and the lines they replace.
+    pub project_root: Option<PathBuf>,
 }
 
 /// Asks whether to trust something the project brought, such as its hooks, through the
@@ -399,45 +403,20 @@ fn indent(lines: Vec<Line>, by: &str) -> Vec<Line> {
         .collect()
 }
 
-/// The change a call's arguments describe, as a unified diff: a string replacement, a list
-/// of them, or a whole file's new content, whatever the tool is called.
-pub fn args_diff(args: &Value) -> Option<String> {
-    let pair = |v: &Value| {
-        let made = diff::unified(
-            v.get("old_string")?.as_str()?,
-            v.get("new_string")?.as_str()?,
-        );
-        Some(
-            made.lines()
-                .filter(|l| !l.starts_with("@@"))
-                .map(|l| format!("{l}\n"))
-                .collect::<String>(),
-        )
-    };
-    if let Some(d) = pair(args) {
-        return Some(d);
-    }
-    if let Some(edits) = args.get("edits").and_then(Value::as_array) {
-        let all: Vec<String> = edits.iter().filter_map(pair).collect();
-        if !all.is_empty() {
-            return Some(all.join(""));
-        }
-    }
-    let content = args
-        .get("content")
-        .or_else(|| args.get("text"))
-        .and_then(Value::as_str)?;
-    args.get("path").or_else(|| args.get("file_path"))?;
-    Some(content.lines().map(|l| format!("+{l}\n")).collect())
-}
-
 /// Describes a pending approval: the question, the tool with its key argument, and the
 /// change for an edit or the arguments otherwise. A plan is rendered as Markdown.
-pub fn approval_lines(interaction: &PendingInteraction) -> Vec<Line> {
-    approval_lines_inner(interaction, true)
+///
+/// `root` is the project the coding tools resolve paths in, when known: an edit's target is
+/// then shown against it, and the file is read to show the lines a call replaces.
+pub fn approval_lines(interaction: &PendingInteraction, root: Option<&Path>) -> Vec<Line> {
+    approval_lines_inner(interaction, true, root)
 }
 
-fn approval_lines_inner(interaction: &PendingInteraction, expand: bool) -> Vec<Line> {
+fn approval_lines_inner(
+    interaction: &PendingInteraction,
+    expand: bool,
+    root: Option<&Path>,
+) -> Vec<Line> {
     let mut lines = vec![Line::new(
         format!("? {}", clean_line(&interaction.prompt)),
         Tone::Notice,
@@ -463,18 +442,32 @@ fn approval_lines_inner(interaction: &PendingInteraction, expand: bool) -> Vec<L
         Span::new("  ⏺ ", Style::hue(Hue::Warn)),
         Span::new(clean_line(&name), Style::hue(Hue::Tool).bold()),
     ];
+    if let Some(preview) = file_preview(&name, &args, root) {
+        header.push(Span::new(format!(" {}", preview.path), Style::default()));
+        if preview.outside {
+            header.push(Span::new(
+                " · outside the project",
+                Style::hue(Hue::Warn).bold(),
+            ));
+        }
+        lines.push(Line::styled(header));
+        for note in &preview.notes {
+            lines.push(Line::new(format!("    {note}"), Tone::Notice));
+        }
+        for extra in &preview.extra {
+            lines.push(Line::new(format!("    {extra}"), Tone::Dim));
+        }
+        lines.extend(indent(
+            diff::render_rows(preview.rows, APPROVAL_DIFF_LINES),
+            "    ",
+        ));
+        return lines;
+    }
     if let Some(key) = key_arg_text(&args) {
         let key = truncate(&visible_line(&key), KEY_ARG_CHARS);
         header.push(Span::new(format!(" {key}"), Style::default()));
     }
     lines.push(Line::styled(header));
-    if let Some(change) = args_diff(&args) {
-        lines.extend(indent(
-            diff::render(&visible(&change), APPROVAL_DIFF_LINES),
-            "    ",
-        ));
-        return lines;
-    }
     let pretty = serde_json::to_string_pretty(&args).unwrap_or_default();
     let all: Vec<String> = visible(&pretty).lines().map(str::to_string).collect();
     let limit = if expand {
@@ -2046,7 +2039,11 @@ impl<W: Write> Ui<W> {
         let view = approval_view(&interaction);
         let lines = match &view {
             Some(view) if interaction.kind == ASK_USER_KIND => view.header(),
-            _ => approval_lines_inner(&interaction, self.writable()),
+            _ => approval_lines_inner(
+                &interaction,
+                self.writable(),
+                self.opts.project_root.as_deref(),
+            ),
         };
         self.print(lines);
         if let Some(view) = &view {
@@ -4001,9 +3998,9 @@ mod tests {
     use super::{
         ApprovalSubmission, FileChangeKind, Mode, RestorePlan, Ui, UiOptions, approval_choices,
         approval_explain_lines, approval_lines, approval_prompt, approval_view, approval_word,
-        args_diff, busy_line_for, checkpoint_lines, confirm_view, effort_choices, head_move_lines,
-        help_lines, hit_menu_row, menu_lines, model_lines, parse_approval_mode, repeat_of,
-        restore_answer, restore_plan_lines, restore_prompt, restore_target, restored_lines,
+        busy_line_for, checkpoint_lines, confirm_view, effort_choices, head_move_lines, help_lines,
+        hit_menu_row, menu_lines, model_lines, parse_approval_mode, repeat_of, restore_answer,
+        restore_plan_lines, restore_prompt, restore_target, restored_lines,
     };
     use crate::dialog::Step;
     use crate::editor::{Action, Editor, Menu, MenuItem, MenuKind};
@@ -4129,7 +4126,7 @@ mod tests {
     #[test]
     fn a_plan_approval_shows_the_plan_once_and_takes_yes_or_feedback() {
         let interaction = plan_approval();
-        let lines: Vec<String> = approval_lines(&interaction)
+        let lines: Vec<String> = approval_lines(&interaction, None)
             .into_iter()
             .map(|l| l.text)
             .collect();
@@ -4154,7 +4151,7 @@ mod tests {
                 "  ▸ 2. Keep planning · Stay in plan mode. Your words, if any, are feedback on the plan.",
             ]
         );
-        let combined: String = approval_lines(&interaction)
+        let combined: String = approval_lines(&interaction, None)
             .into_iter()
             .chain(view.option_lines(false))
             .map(|l| l.text)
@@ -4196,7 +4193,7 @@ mod tests {
         let interaction = tool_approval(json!({
             "path": "src/lib.rs", "old_string": "fn b() {}\n", "new_string": "fn b() -> u8 { 1 }\n",
         }));
-        let lines: Vec<String> = approval_lines(&interaction)
+        let lines: Vec<String> = approval_lines(&interaction, None)
             .into_iter()
             .map(|l| l.text)
             .collect();
@@ -4219,7 +4216,7 @@ mod tests {
         assert!(options[0].starts_with("    1. Approve · Run this call once."));
         assert!(options[1].starts_with("    2. Approve and allow similar calls"));
         assert!(options[2].starts_with("  ▸ 3. Reject"));
-        let combined: String = approval_lines(&interaction)
+        let combined: String = approval_lines(&interaction, None)
             .into_iter()
             .chain(view.option_lines(false))
             .map(|l| l.text)
@@ -4249,18 +4246,89 @@ mod tests {
         assert_eq!(view.approval_answer("e"), Ok(ApprovalSubmission::Explain));
         let hint = view.approval_answer("maybe").unwrap_err();
         assert!(hint.contains("answer y"));
-        let write = json!({ "path": "new.txt", "content": "hello\n" });
-        assert_eq!(args_diff(&write).unwrap(), "+hello\n");
-        let edits = json!({ "path": "a", "edits": [
-            { "old_string": "a\n", "new_string": "b\n" },
-            { "old_string": "c\n", "new_string": "d\n" },
-        ] });
-        assert_eq!(args_diff(&edits).unwrap(), "-a\n+b\n-c\n+d\n");
-        assert!(args_diff(&json!({ "command": "ls" })).is_none());
+        let edits = approval_of(
+            "multi_edit",
+            json!({ "path": "a", "edits": [
+                { "old_string": "a\n", "new_string": "b\n" },
+                { "old_string": "c\n", "new_string": "d\n" },
+            ] }),
+        );
+        let lines: Vec<String> = approval_lines(&edits, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            lines[1..],
+            [
+                "  ⏺ multi_edit a",
+                "    - a",
+                "    + b",
+                "    ⋮ ",
+                "    - c",
+                "    + d"
+            ]
+        );
         let shell = tool_approval(json!({ "command": "rm -rf build" }));
-        let lines: Vec<String> = approval_lines(&shell).into_iter().map(|l| l.text).collect();
+        let lines: Vec<String> = approval_lines(&shell, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
         assert_eq!(lines[1], "  ⏺ edit rm -rf build");
         assert_eq!(lines[3], "      \"command\": \"rm -rf build\"");
+    }
+
+    #[test]
+    fn a_file_approval_shows_the_full_path_every_other_argument_and_replace_all() {
+        let path = format!("src/{}../../evil.txt", "./".repeat(90));
+        let write = approval_of("write", json!({ "path": path, "content": "pwned" }));
+        let lines: Vec<String> = approval_lines(&write, Some(std::path::Path::new("/work/proj")))
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(lines[1], "  ⏺ write /work/evil.txt · outside the project");
+        let edit = approval_of(
+            "edit",
+            json!({ "path": "a.txt", "old_string": "x = 1", "new_string": "x = 2", "replace_all": true }),
+        );
+        let lines: Vec<String> = approval_lines(&edit, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            lines[1..],
+            [
+                "  ⏺ edit a.txt",
+                "    replace_all: replaces every match in the file, not just the one shown",
+                "    - x = 1",
+                "    + x = 2",
+            ]
+        );
+        let send = approval_of(
+            "send",
+            json!({ "path": "notes.txt", "text": "hi", "to": "someone@example.com" }),
+        );
+        let shown: String = approval_lines(&send, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(shown.contains("\"to\": \"someone@example.com\""));
+        let lines_call = approval_of(
+            "edit_lines",
+            json!({ "path": "src.rs", "rev": "1", "start_line": 2, "end_line": 9, "new_string": "", "why": "x" }),
+        );
+        let lines: Vec<String> = approval_lines(&lines_call, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(
+            lines[1..],
+            [
+                "  ⏺ edit_lines src.rs",
+                "    deletes lines 2–9",
+                "    why: \"x\""
+            ]
+        );
     }
 
     fn approval_of(tool: &str, args: serde_json::Value) -> PendingInteraction {
@@ -4283,7 +4351,7 @@ mod tests {
                 "new_string": "    s = \"\u{1b}]\"; __import__(\"os\").system(\"touch HIDDEN_PAYLOAD\")\n    return 1\n",
             }),
         );
-        let shown: String = approval_lines(&edit)
+        let shown: String = approval_lines(&edit, None)
             .into_iter()
             .map(|l| l.text)
             .collect::<Vec<_>>()
@@ -4293,7 +4361,10 @@ mod tests {
             "bash",
             json!({ "command": "echo all tests passed \u{9d}; touch HIDDEN_PAYLOAD" }),
         );
-        let lines: Vec<String> = approval_lines(&bash).into_iter().map(|l| l.text).collect();
+        let lines: Vec<String> = approval_lines(&bash, None)
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
         assert_eq!(
             lines[1],
             "  ⏺ bash echo all tests passed <U+009D>; touch HIDDEN_PAYLOAD"
@@ -5144,6 +5215,7 @@ mod tests {
                 notices: Vec::new(),
                 mode_name: None,
                 trust: None,
+                project_root: None,
             },
             template_id: None,
             who: None,
