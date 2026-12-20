@@ -123,6 +123,9 @@ async fn boot(
         .store(Arc::new(store))
         .provider(provider)
         .exclusive_store(true)
+        // Drive takeover explicitly with `reap_and_wake` so `first`'s background
+        // recovery sweep cannot reap `second`'s active turn after losing its claim.
+        .maintenance(false)
         .agent(
             AgentDef::new("assistant")
                 .model("scripted/model")

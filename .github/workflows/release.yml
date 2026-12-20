@@ -88,6 +88,13 @@ jobs:
         with:
           clean: false
 
+      - name: Use a separate Docker login for this build
+        run: |
+          config="$(mktemp -d "$RUNNER_TEMP/image-docker.XXXXXXXX")"
+          mkdir -p "$HOME/.docker/buildx"
+          ln -s "$HOME/.docker/buildx" "$config/buildx"
+          echo "DOCKER_CONFIG=$config" >> "$GITHUB_ENV"
+
       - name: Log in to GHCR
         uses: docker/login-action@v4
         with:
