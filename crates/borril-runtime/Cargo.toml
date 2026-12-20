@@ -13,8 +13,8 @@ postgres = ["dep:tokio-postgres", "dep:tokio-rustls", "dep:rustls", "dep:webpki-
 
 [dependencies]
 async-trait.workspace = true
-borril-kernel = { path = "../borril-kernel", version = "1.1.0" }
-borril-providers = { path = "../borril-providers", version = "1.1.0" }
+borril-kernel = { path = "../borril-kernel", version = "1.1.1" }
+borril-providers = { path = "../borril-providers", version = "1.1.1" }
 cap-std = "4.0"
 futures.workspace = true
 reqwest.workspace = true

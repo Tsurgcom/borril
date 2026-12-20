@@ -19,7 +19,7 @@ Installs borril and borrild for Linux on amd64 or arm64.
 
   --channel stable|main  stable is the newest release; main is the newest build of master
                          (env BORRIL_CHANNEL, default stable)
-  --version TAG          install exactly this release, such as v1.1 or v1.1.85f1279
+  --version TAG          install exactly this release, such as v1.1, v1.1.1 or v1.1.85f1279
                          (env BORRIL_VERSION; overrides --channel)
   --repo OWNER/NAME      the GitHub repository (env BORRIL_REPO, default Tsurgcom/borril)
   --prefix DIR           where the binaries go (env BORRIL_PREFIX, default ~/.local/bin)
@@ -252,8 +252,8 @@ main() {
 	esac
 	if [ -n "$version" ]; then
 		case $version in v*) ;; *) version=v$version ;; esac
-		printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9a-f]{7})?$' ||
-			die "--version must look like v1.1 or v1.1.85f1279, not '$version'"
+		printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+(\.([0-9]+|[0-9a-f]{7}))?$' ||
+			die "--version must match a release or pre-release tag (v1.1, v1.1.1 or v1.1.85f1279), got '$version'"
 	fi
 	printf '%s\n' "$repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' ||
 		die "--repo must be OWNER/NAME, not '$repo'"

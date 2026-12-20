@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "borril"
-version = "1.1.0"
+version = "1.1.1"
 description = "Thin async Python SDK for the Borril embeddable AI agent core (stdio & local UDS)"
 requires-python = ">=3.10"
 license = "MIT"

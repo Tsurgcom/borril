@@ -174,7 +174,7 @@ docker run -d --name borrild \
   -e ANTHROPIC_API_KEY \
   -v borril-data:/var/lib/borril \
   -v borril-run:/run/borril \
-  ghcr.io/tsurgcom/borrild:1.1
+  ghcr.io/tsurgcom/borrild:1.1.1
 ```
 
 Your application container mounts the same `borril-run` volume and runs as UID 65532, so the daemon accepts it.
@@ -247,7 +247,7 @@ The `borrild` service runs with a read-only root filesystem, a `tmpfs` on `/tmp`
         condition: service_healthy
 ```
 
-Set `BORRILD_IMAGE=ghcr.io/tsurgcom/borrild:1.1` in `.env` to use the published image instead of building one. See [Use Postgres](/docs/guides/postgres) for what changes with a Postgres database.
+Set `BORRILD_IMAGE=ghcr.io/tsurgcom/borrild:1.1.1` in `.env` to use the published image instead of building one. See [Use Postgres](/docs/guides/postgres) for what changes with a Postgres database.
 
 ## Connect your application
 

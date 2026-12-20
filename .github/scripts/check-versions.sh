@@ -323,7 +323,7 @@ check_error_code - CURSOR_EXPIRED_CODE
 docs_dirs=(website/content skills)
 protocol_version="$(rust_wire_string "$wire_rust" PROTOCOL_VERSION)"
 min_protocol_version="$(rust_wire_string "$wire_rust" MIN_PROTOCOL_VERSION)"
-release_series="${cargo_version%.*}"
+image_tag="${cargo_version%.0}"
 
 check_docs_samples() {
 	local pattern="$1" expected="$2" what="$3" line
@@ -337,7 +337,7 @@ check_docs_samples "daemon supports '[0-9.]+'\.\.='[0-9.]+'" \
 check_docs_samples "borril [0-9]+\.[0-9]+\.[0-9]+ \(protocol [0-9.]+\)" \
 	"borril $cargo_version (protocol $protocol_version)" "a borril version line"
 check_docs_samples "borrild [0-9]+\.[0-9]+\.[0-9]+" "borrild $cargo_version" "a borrild version"
-check_docs_samples "ghcr\.io/tsurgcom/borrild:[0-9.]+" "ghcr.io/tsurgcom/borrild:$release_series" "an image tag"
+check_docs_samples "ghcr\.io/tsurgcom/borrild:[0-9.]+" "ghcr.io/tsurgcom/borrild:$image_tag" "an image tag"
 
 check_prerelease_tag_pattern() {
 	local release_script=.github/scripts/github-release.sh installer=scripts/install.sh
@@ -351,7 +351,7 @@ check_prerelease_tag_pattern() {
 	count="${BASH_REMATCH[2]}"
 	hex="$(printf '[0-9a-f]%.0s' $(seq "$count"))"
 	awk_pattern="/^$head\\.$hex\$/"
-	grep_pattern="'^$head(\\.[0-9a-f]{$count})?\$'"
+	grep_pattern="'^$head(\\.([0-9]+|[0-9a-f]{$count}))?\$'"
 	grep -qF -- "$awk_pattern" "$installer" ||
 		fail "$installer does not pick main pre-releases with $awk_pattern, the tag pattern in $release_script"
 	grep -qF -- "$grep_pattern" "$installer" ||

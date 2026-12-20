@@ -6,7 +6,7 @@ Docs: https://borril.com/docs/guides/deployment, https://borril.com/docs/guides/
 
 ## Install
 
-`curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh -s -- --version v1.1` installs `borril` and `borrild`. Without `--version` it takes the newest release (`--channel main` takes the newest build of `master`); `--prefix` defaults to `~/.local/bin`. `uninstall.sh`, published beside it in each release, removes them.
+`curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh -s -- --version v1.1.1` installs `borril` and `borrild`. Without `--version` it takes the newest release (`--channel main` takes the newest build of `master`); `--prefix` defaults to `~/.local/bin`. `uninstall.sh`, published beside it in each release, removes them.
 
 ## Minimal command
 
@@ -80,7 +80,7 @@ docker run -d --name borrild \
   -e ANTHROPIC_API_KEY \
   -v borril-data:/var/lib/borril \
   -v borril-run:/run/borril \
-  ghcr.io/tsurgcom/borrild:1.1
+  ghcr.io/tsurgcom/borrild:1.1.1
 ```
 
 The app container mounts the same `borril-run` volume, runs as `65532:65532` and sets `BORRIL_SOCKET=/run/borril/borril.sock`. The repository's `deploy/compose` runs Postgres + borrild + an app (`docker compose -p borril-deploy up -d --build`; `--profile test` adds a mock model server).

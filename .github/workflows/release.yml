@@ -23,7 +23,7 @@ jobs:
     runs-on: [self-hosted, linux, x64, sheath, borril]
     outputs:
       version: ${{ steps.version.outputs.version }}
-      minor: ${{ steps.version.outputs.minor }}
+      image_tag: ${{ steps.version.outputs.image_tag }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - name: Checkout repository
@@ -31,19 +31,15 @@ jobs:
         with:
           clean: false
 
-      - name: Require matching versions with patch 0
+      - name: Check versions and derive release tags
         id: version
         run: |
           version="$(.github/scripts/check-versions.sh)"
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.0$ ]]; then
-            echo "::error::release versions are X.Y.0 and tagged vX.Y; Cargo.toml and sdk/python/pyproject.toml say $version"
-            exit 1
-          fi
-          minor="${version%.0}"
+          image_tag="${version%.0}"
           {
             echo "version=$version"
-            echo "minor=$minor"
-            echo "tag=v$minor"
+            echo "image_tag=$image_tag"
+            echo "tag=v$image_tag"
           } >> "$GITHUB_OUTPUT"
 
       - name: Refuse a tag or release that already exists
@@ -129,7 +125,7 @@ jobs:
         uses: ./.github/actions/image-manifest
         with:
           image: ${{ env.IMAGE }}
-          tags: ${{ needs.gate.outputs.minor }} latest
+          tags: ${{ needs.gate.outputs.image_tag }} latest
           immutable: "true"
 
   website:
