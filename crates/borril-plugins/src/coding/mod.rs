@@ -19,7 +19,7 @@ use borril_kernel::{
 };
 use borril_runtime::{Permission, Plugin, PluginRegistrar, ToolCx, ToolError, ToolOutput, tool_fn};
 use files::Replacement;
-use paths::Project;
+use paths::{Project, Refusal};
 use schemars::JsonSchema;
 use search::{GrepQuery, OutputMode};
 use serde::Deserialize;
@@ -697,7 +697,8 @@ fn guarded(project: &Project, cx: &ToolCx, tool: &'static str, subject: RuleSubj
             &json!({ "path": real.display().to_string() }),
             Some(&subject),
         ) {
-            RuleVerdict::Deny(rule) => Some(rule.to_string()),
+            RuleVerdict::Deny(rule) => Some(Refusal::Deny(rule.to_string())),
+            RuleVerdict::Ask if !cx.approved_by_person => Some(Refusal::Ask),
             _ => None,
         }
     }));
@@ -1080,9 +1081,20 @@ impl Plugin for CodingPlugin {
                 let subject = subject.clone();
                 async move {
                     let reads = s.reads(&args.command);
-                    let (shown, found) = spawn_blocking_tool(move || {
+                    let linked = guarded(&p, &cx, "read", subject.clone());
+                    let (refused, shown, found) = spawn_blocking_tool(move || {
                         let reads: Vec<String> =
                             reads.iter().flat_map(|path| expand_glob(path)).collect();
+                        let refused = reads.iter().find_map(|path| {
+                            let named = linked.expand(path);
+                            let real = crate::filetools::real_path(&named);
+                            if real == named {
+                                return None;
+                            }
+                            let guard = linked.guard.as_ref()?;
+                            let refusal = guard(&real)?;
+                            Some(linked.link_refusal(&named, &real, refusal))
+                        });
                         let shown = reads
                             .iter()
                             .find(|path| names_secret(&p, &rules, &subject, path))
@@ -1092,9 +1104,12 @@ impl Plugin for CodingPlugin {
                             .filter_map(|path| secret_file(&p, &rules, &subject, path))
                             .flatten()
                             .collect::<Vec<_>>();
-                        Ok((shown, found))
+                        Ok((refused, shown, found))
                     })
                     .await?;
+                    if let Some(refused) = refused {
+                        return Err(ToolError::model(refused));
+                    }
                     if let Some(shown) = shown
                         && !cx.approved_by_person
                     {

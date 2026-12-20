@@ -956,6 +956,61 @@ async fn a_path_deny_rule_cannot_be_sidestepped_through_a_link() {
 }
 
 #[tokio::test]
+async fn a_path_ask_rule_cannot_be_sidestepped_through_a_link() {
+    let dir = TempDir::new();
+    dir.put("private/x.txt", "PRIVATE = 1\n");
+    std::os::unix::fs::symlink(dir.proj().join("private"), dir.proj().join("alias")).unwrap();
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &["read(private/**)=ask", "edit(private/**)=ask"],
+        vec![vec![
+            ("r", "read", json!({ "path": "alias/x.txt" })),
+            (
+                "e",
+                "edit",
+                json!({ "path": "alias/x.txt", "old_string": "= 1", "new_string": "= 2" }),
+            ),
+        ]],
+    )
+    .await;
+    for id in ["r", "e"] {
+        let refused = err(&run.requests, id);
+        assert!(
+            refused.contains("symbolic link") && refused.contains("private/x.txt"),
+            "{id}: {refused}"
+        );
+        assert!(!refused.contains("PRIVATE"), "{id}: {refused}");
+    }
+    assert_eq!(dir.get("private/x.txt"), "PRIVATE = 1\n");
+}
+
+#[tokio::test]
+async fn bash_reads_through_a_link_meet_the_rules_on_the_target() {
+    let dir = TempDir::new();
+    dir.put("private/x.txt", "PRIVATE\n");
+    std::os::unix::fs::symlink(dir.proj().join("private"), dir.proj().join("alias")).unwrap();
+    for (rule, expected) in [
+        ("read(private/**)=deny", "read(private/**)=deny"),
+        ("read(private/**)=ask", "asks"),
+    ] {
+        let run = run(
+            CodingPlugin::new(dir.proj()),
+            PermissionMode::AllowAll,
+            &[rule],
+            vec![vec![("c", "bash", json!({ "command": "cat alias/x.txt" }))]],
+        )
+        .await;
+        let refused = err(&run.requests, "c");
+        assert!(
+            refused.contains("symbolic link") && refused.contains(expected),
+            "{rule}: {refused}"
+        );
+        assert!(!refused.contains("PRIVATE"), "{rule}: {refused}");
+    }
+}
+
+#[tokio::test]
 async fn a_linked_root_and_links_inside_the_project_work() {
     let dir = TempDir::new();
     dir.put("real_modules/pkg/index.js", "module.exports = 1;\n");

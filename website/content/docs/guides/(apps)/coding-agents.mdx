@@ -130,6 +130,7 @@ On top of the rules:
 
 - Writes outside the project root ask for approval. `CodingPlugin::ask_outside_root(true)` makes reads outside it ask too.
 - A path inside the root that leads through a symbolic link to outside it is refused.
+- A path that leads through a symbolic link inside the project, whether a file tool names it or a `bash` command reads it, also meets the rules on its real target. A deny rule there refuses the call. An ask rule there refuses it too, unless a person approved the call, and the model is told to name the real path so the person is asked.
 - The file tools never write inside a `.git` directory, because git runs the hooks kept there.
 - `CodingPlugin::protect_path(path)` refuses every write under a path, whatever the rules say.
 - File contents and command output are untrusted. The model sees them marked as data, and the judge never sees them.

@@ -3,7 +3,12 @@ use borril_runtime::ToolError;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-pub(crate) type Guard = Arc<dyn Fn(&Path) -> Option<String> + Send + Sync>;
+pub(crate) type Guard = Arc<dyn Fn(&Path) -> Option<Refusal> + Send + Sync>;
+
+pub(crate) enum Refusal {
+    Deny(String),
+    Ask,
+}
 
 #[derive(Clone)]
 pub(crate) struct Project {
@@ -78,15 +83,28 @@ impl Project {
                 real.display()
             )));
         }
-        if let Some(denied) = self.guard.as_ref().and_then(|guard| guard(&real)) {
-            return Err(ToolError::model(format!(
-                "Not run: {} leads through a symbolic link to {}, and the permission rule \
-                 {denied} denies that path.",
-                self.show(&named),
-                self.show(&real)
-            )));
+        if let Some(refusal) = self.guard.as_ref().and_then(|guard| guard(&real)) {
+            return Err(ToolError::model(self.link_refusal(&named, &real, refusal)));
         }
         Ok(Resolved { real })
+    }
+
+    pub(crate) fn link_refusal(&self, named: &Path, real: &Path, refusal: Refusal) -> String {
+        match refusal {
+            Refusal::Deny(rule) => format!(
+                "Not run: {} leads through a symbolic link to {}, and the permission rule \
+                 {rule} denies that path.",
+                self.show(named),
+                self.show(real)
+            ),
+            Refusal::Ask => format!(
+                "Not run: {} leads through a symbolic link to {}, and a permission rule asks \
+                 before that path is used. Name {} instead, so a person is asked.",
+                self.show(named),
+                self.show(real),
+                self.show(real)
+            ),
+        }
     }
 
     pub(crate) fn resolve_for_write(&self, raw: &str) -> Result<Resolved, ToolError> {
@@ -161,7 +179,7 @@ mod tests {
             guard: Some(Arc::new(|real: &Path| {
                 real.to_string_lossy()
                     .contains("/secrets")
-                    .then(|| "read(secrets/**)=deny".to_string())
+                    .then(|| Refusal::Deny("read(secrets/**)=deny".to_string()))
             })),
             rev_key: [0; 32],
         };
