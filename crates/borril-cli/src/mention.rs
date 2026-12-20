@@ -109,24 +109,112 @@ pub fn image_type(path: &Path) -> Option<&'static str> {
     IMAGES.iter().find(|(e, _)| *e == ext).map(|(_, t)| *t)
 }
 
-/// The `@` token the cursor is in: where it starts, in characters, and what follows the `@`.
+fn opens_quote(text: &[char], start: usize, at: usize) -> bool {
+    matches!(text[at], '\'' | '"') && (at == start || (at == start + 1 && text[start] == '@'))
+}
+
+fn spans(text: &[char], open_quote_runs_on: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        if text[at].is_whitespace() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < text.len() && !text[at].is_whitespace() {
+            if opens_quote(text, start, at) {
+                let quote = text[at];
+                at = match text[at + 1..].iter().position(|c| *c == quote) {
+                    Some(len) => at + len + 2,
+                    None if open_quote_runs_on => text.len(),
+                    None => at + 1,
+                };
+            } else if text[at] == '\\' {
+                at = (at + 2).min(text.len());
+            } else {
+                at += 1;
+            }
+        }
+        out.push((start, at));
+    }
+    out
+}
+
+fn unquote(text: &[char]) -> String {
+    let mut out = String::new();
+    let mut at = 0;
+    while at < text.len() {
+        if opens_quote(text, 0, at) {
+            let quote = text[at];
+            match text[at + 1..].iter().position(|c| *c == quote) {
+                Some(len) => {
+                    out.extend(&text[at + 1..at + 1 + len]);
+                    at += len + 2;
+                }
+                None => {
+                    out.extend(&text[at + 1..]);
+                    at = text.len();
+                }
+            }
+        } else if text[at] == '\\' && at + 1 < text.len() {
+            out.push(text[at + 1]);
+            at += 2;
+        } else {
+            out.push(text[at]);
+            at += 1;
+        }
+    }
+    out
+}
+
+/// Splits a line into words at whitespace, keeping a word that starts with a quote, or with
+/// `@` and a quote, whole up to its closing quote, and taking a character after `\` as it is,
+/// so `@"my notes.txt"`, `'/tmp/my pic.png'` and `my\ notes.txt` are one word each.
+fn words(line: &str) -> Vec<String> {
+    let text: Vec<char> = line.chars().collect();
+    spans(&text, false)
+        .into_iter()
+        .map(|(start, end)| {
+            let word = &text[start..end];
+            match word.split_first() {
+                Some(('@', rest)) => format!("@{}", unquote(rest)),
+                _ => unquote(word),
+            }
+        })
+        .collect()
+}
+
+/// Writes `path` as an `@` mention that [`collect`] reads back as one path: quoted when it
+/// holds whitespace, a quote or a backslash.
+pub fn mention_of(path: &str) -> String {
+    if !path.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\')) {
+        format!("@{path}")
+    } else if !path.contains('"') {
+        format!("@\"{path}\"")
+    } else {
+        let mut out = String::from("@");
+        for c in path.chars() {
+            if c.is_whitespace() || matches!(c, '"' | '\'' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    }
+}
+
+/// The `@` token the cursor ends: where it starts, in characters, and the path it names so
+/// far, with its quotes and escapes taken off.
 pub fn token_at(text: &[char], cursor: usize) -> Option<(usize, String)> {
     let cursor = cursor.min(text.len());
-    let start = text[..cursor]
-        .iter()
-        .rposition(|c| c.is_whitespace())
-        .map_or(0, |i| i + 1);
-    if text.get(start) != Some(&'@') {
+    let (start, _) = spans(text, true)
+        .into_iter()
+        .find(|(start, end)| *start < cursor && *end == cursor)?;
+    if text[start] != '@' {
         return None;
     }
-    let end = text[start..]
-        .iter()
-        .position(|c| c.is_whitespace())
-        .map_or(text.len(), |i| start + i);
-    if end != cursor && cursor < end {
-        return None;
-    }
-    Some((start, text[start + 1..cursor].iter().collect()))
+    Some((start, unquote(&text[start + 1..cursor])))
 }
 
 fn score(query: &str, path: &str) -> Option<i64> {
@@ -218,11 +306,12 @@ fn resolve(token: &str, cwd: &Path) -> PathBuf {
 }
 
 fn candidates(line: &str) -> Vec<(String, bool)> {
-    line.split_whitespace()
+    words(line)
+        .iter()
         .filter_map(|word| {
             let (word, mentioned) = match word.strip_prefix('@') {
                 Some(rest) => (rest, true),
-                None => (word, false),
+                None => (word.as_str(), false),
             };
             let word = word.trim_matches(|c| c == '\'' || c == '"');
             (!word.is_empty()).then(|| (word.to_string(), mentioned))
@@ -245,6 +334,11 @@ pub fn collect(line: &str, cwd: &Path, secrets: &SecretFiles) -> Mentions {
             .map(|w| (w, resolve(w, cwd)))
             .find(|(_, p)| p.is_file());
         let Some((shown, path)) = path else {
+            if mentioned && trimmed.contains(['/', '.']) {
+                found
+                    .problems
+                    .push(format!("{trimmed} names no file and was not attached"));
+            }
             continue;
         };
         let image = image_type(&path);
@@ -370,7 +464,10 @@ mod tests {
         );
         assert_eq!(
             found.problems,
-            ["blob.bin is not text or a supported image"]
+            [
+                "blob.bin is not text or a supported image",
+                "missing.rs names no file and was not attached",
+            ]
         );
         assert_eq!(
             mentioned_path(&file_part("src/a.rs", "x")),
@@ -390,6 +487,44 @@ mod tests {
                 },
             ]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_with_spaces_are_read_quoted_or_escaped() {
+        let dir =
+            std::env::temp_dir().join(format!("borril-mention-spaces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("my notes.txt"), "hello").unwrap();
+        std::fs::write(dir.join("my pic.png"), [0x89, b'P', b'N', b'G']).unwrap();
+        let pic = dir.join("my pic.png").to_string_lossy().into_owned();
+        let secrets = SecretFiles::default();
+        for line in [
+            "read @\"my notes.txt\" now".to_string(),
+            "read @'my notes.txt', now".to_string(),
+            "read @my\\ notes.txt now".to_string(),
+            format!("read {} now", mention_of("my notes.txt")),
+        ] {
+            let found = collect(&line, &dir, &secrets);
+            assert_eq!(found.names, ["my notes.txt"], "{line}");
+            assert!(found.problems.is_empty(), "{line}");
+        }
+        for line in [format!("'{pic}'"), pic.replace(' ', "\\ ")] {
+            let found = collect(&line, &dir, &secrets);
+            assert_eq!(found.names, [pic.as_str()], "{line}");
+        }
+        let found = collect("don't @my\\ nope.txt", &dir, &secrets);
+        assert!(found.attachments.is_empty());
+        assert_eq!(
+            found.problems,
+            ["my nope.txt names no file and was not attached"]
+        );
+        assert_eq!(mention_of("src/a.rs"), "@src/a.rs");
+        assert_eq!(mention_of("a \"b\".txt"), "@a\\ \\\"b\\\".txt");
+        let typing: Vec<char> = "see @\"my no".chars().collect();
+        assert_eq!(token_at(&typing, typing.len()), Some((4, "my no".into())));
+        let escaped: Vec<char> = "see @my\\ no".chars().collect();
+        assert_eq!(token_at(&escaped, escaped.len()), Some((4, "my no".into())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -729,11 +729,8 @@ impl Editor {
                 let Some((start, _)) = mention::token_at(&self.buffer, self.cursor) else {
                     return;
                 };
-                let end = self.buffer[start..]
-                    .iter()
-                    .position(|c| c.is_whitespace())
-                    .map_or(self.buffer.len(), |i| start + i);
-                let insert: Vec<char> = format!("@{name} ").chars().collect();
+                let end = self.cursor.min(self.buffer.len());
+                let insert: Vec<char> = format!("{} ", mention::mention_of(name)).chars().collect();
                 let len = insert.len();
                 self.record_undo(false);
                 self.buffer.splice(start..end, insert);
@@ -2040,6 +2037,12 @@ mod tests {
         assert_eq!(e.menu().unwrap().kind, MenuKind::File);
         assert!(e.accept_menu_row(0));
         assert_eq!(e.text(), "look at @README.md ");
+
+        e.set_text("look at @\"my no");
+        e.set_files(vec!["my notes.txt".into()]);
+        assert_eq!(e.menu().unwrap().kind, MenuKind::File);
+        assert!(e.accept_menu_row(0));
+        assert_eq!(e.text(), "look at @\"my notes.txt\" ");
 
         let mut options = std::collections::HashMap::new();
         options.insert("pick:0".to_string(), vec![item("one"), item("two")]);
