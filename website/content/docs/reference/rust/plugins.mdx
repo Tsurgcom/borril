@@ -325,7 +325,7 @@ A `ModelProvider` that plays back scripts like `ScriptedProvider` and also check
 
 | Field | Asserts |
 | --- | --- |
-| `outcome_kind` | `completed`, `suspended`, `gate_failed` or `failed` (`VALID_OUTCOME_KINDS`). A run that ends `BudgetExhausted` records `budget_exhausted`, which `outcome_kind` does not accept. |
+| `outcome_kind` | `completed`, `budget_exhausted`, `suspended`, `gate_failed` or `failed` (`VALID_OUTCOME_KINDS`). A run that ends `BudgetExhausted` records `budget_exhausted`. |
 | `failure_code` | The failure code of a failed turn. |
 | `response_contains`, `response_not_contains` | Substrings of the answer. |
 | `tools_used`, `tools_not_used` | Tool names called or not. |
