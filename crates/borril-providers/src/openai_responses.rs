@@ -308,7 +308,7 @@ impl ProviderSession for OpenAiResponsesSession {
         let body = self.build_body(&request, &overrides, prev_id.as_deref(), last_seq, &fc_ids);
         let used_previous_id = body.get("previous_response_id").is_some();
 
-        let response_timeout = Some(self.config.transport.idle_stream_timeout);
+        let response_timeout = Some(self.config.transport.response_header_timeout);
         let mut resp = send_post_json(
             &self.client,
             &url,

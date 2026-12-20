@@ -353,7 +353,7 @@ impl ProviderSession for OpenAiCompatSession {
             &headers,
             &body,
             &cancel,
-            Some(self.config.transport.idle_stream_timeout),
+            Some(self.config.transport.response_header_timeout),
         )
         .await?;
 

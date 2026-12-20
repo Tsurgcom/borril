@@ -18,10 +18,12 @@ pub const MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_IDLE_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HttpTransportConfig {
     pub connect_timeout: Duration,
+    pub response_header_timeout: Duration,
     pub idle_stream_timeout: Duration,
     pub pool_idle_timeout: Duration,
     pub tcp_keepalive: Duration,
@@ -31,6 +33,7 @@ impl Default for HttpTransportConfig {
     fn default() -> Self {
         Self {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            response_header_timeout: DEFAULT_RESPONSE_HEADER_TIMEOUT,
             idle_stream_timeout: DEFAULT_IDLE_STREAM_TIMEOUT,
             pool_idle_timeout: Duration::from_secs(90),
             tcp_keepalive: Duration::from_secs(30),
