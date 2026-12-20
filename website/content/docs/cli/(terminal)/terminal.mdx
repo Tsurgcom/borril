@@ -33,7 +33,7 @@ The default theme uses your terminal's own sixteen ANSI colours. Choose a named 
 | `>>` at the start | Queue the rest of the line for after the turn. |
 | Shift+Enter, Ctrl+J | Add a line. |
 | `\` at the end of the line | Enter adds a line instead of sending. |
-| Ctrl+G | Edit the message in `$VISUAL`, else `$EDITOR`, else `vi`. |
+| Ctrl+G | Edit the message in `$VISUAL`, else `$EDITOR`, else `vi`. Ctrl+C while the editor runs goes to the editor and leaves the session running. |
 
 [Turns](/docs/concepts/turns) explains how steering and queued messages differ.
 
@@ -100,7 +100,7 @@ Keys
 | `/exit`, `/quit` | Leave. |
 | `/status` | Print a labeled report of the model, permission mode, context, cache timers, tokens and costs. |
 | `/model [model [effort]]` | Open the model selector with no argument (a plain list in plain output), including `default` to go back to the agent's own model; `/model default` takes no effort, and `/model NAME [effort]` switches this conversation to `provider/model`. |
-| `/connect` | Pick a provider and type its API key, which is not shown. Borril stores the key, registers the provider for this session and, if the current model has no credentials, switches to one of the provider's models. It never takes the key as an argument and refuses in a terminal attached to another process or in a read-only view. See [borril connect](/docs/cli/connect). |
+| `/connect` | Pick a provider and type its API key, which is not shown. Esc or Ctrl+C at any of its prompts cancels it and returns to the session. Borril stores the key, registers the provider for this session and, if the current model has no credentials, switches to one of the provider's models. It never takes the key as an argument and refuses in a terminal attached to another process or in a read-only view. See [borril connect](/docs/cli/connect). |
 | `/effort [LEVEL]` | Open the effort selector with no argument, or switch the reasoning effort of the current model directly. In plain output or a terminal too short for the menu, `/effort` lists the current effort and available choices instead. |
 | `/approvals [ask\|auto\|allow-all]` | Choose the approval mode. With no argument it opens a three-choice selector in safety order that marks and highlights the current mode when it is one of the three; in plan mode no choice is marked (use `/plan` or `/approvals ask` to leave it). A valid mode changes it directly and leaves plan mode, and an invalid mode leaves it unchanged and lists the choices. A coding agent this terminal started with `--mode accept-edits` also offers `accept-edits`, after `ask`; `/approvals ask` then makes edits ask again. |
 | `/reasoning` | Show or hide the model's reasoning. |

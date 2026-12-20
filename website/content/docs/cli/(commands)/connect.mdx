@@ -9,7 +9,7 @@ description: Store, list and remove model provider API keys for the borril comma
 borril connect anthropic
 ```
 
-The key is read from standard input as one line. In a terminal it is not echoed; pressing Esc or Ctrl-C at the key prompt cancels quietly and exits with status 0. It is never taken as an argument, so it does not end up in your shell history or the process list. You can also pipe it:
+The key is read from standard input as one line. In a terminal it is not echoed; pressing Esc or Ctrl-C at the key prompt, or at any other prompt it shows, cancels quietly and exits with status 0. It is never taken as an argument, so it does not end up in your shell history or the process list. You can also pipe it:
 
 ```sh
 pass show anthropic | borril connect anthropic

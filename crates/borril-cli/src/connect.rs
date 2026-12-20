@@ -123,16 +123,56 @@ fn read_plain_line() -> std::io::Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_string())
 }
 
-/// Prints `prompt` to stderr and reads an echoed line from stdin.
+/// Prints `prompt` to stderr and reads an echoed line from stdin. On a terminal the keys are
+/// read raw, so Ctrl-C cancels the prompt instead of interrupting the process.
 ///
 /// # Errors
 ///
-/// Returns an error when stdin closes first.
+/// Returns an error when stdin closes first, or `Interrupted` when the person pressed
+/// Ctrl-C, Ctrl-D or Esc at a terminal.
 pub fn read_line(prompt: &str) -> std::io::Result<String> {
     let mut err = std::io::stderr();
     write!(err, "{prompt}")?;
     err.flush()?;
-    read_plain_line()
+    if !std::io::stdin().is_terminal() {
+        return read_plain_line();
+    }
+    crossterm::terminal::enable_raw_mode()?;
+    let result = read_echoed();
+    let _ = crossterm::terminal::disable_raw_mode();
+    writeln!(err)?;
+    result
+}
+
+fn read_echoed() -> std::io::Result<String> {
+    use crossterm::event::{Event, KeyEventKind, read};
+    let mut err = std::io::stderr();
+    let mut text = String::new();
+    loop {
+        let before = text.chars().count();
+        let done = match read()? {
+            Event::Key(key) if key.kind != KeyEventKind::Release => masked_key(&mut text, key),
+            Event::Paste(pasted) => {
+                text.push_str(pasted.trim_end_matches(['\r', '\n']));
+                None
+            }
+            _ => None,
+        };
+        write!(err, "{}", echo_change(&text, before))?;
+        err.flush()?;
+        if let Some(done) = done {
+            return done.map(|()| text);
+        }
+    }
+}
+
+fn echo_change(text: &str, before: usize) -> String {
+    let after = text.chars().count();
+    if after < before {
+        "\u{8} \u{8}".repeat(before - after)
+    } else {
+        clean_line(&text.chars().skip(before).collect::<String>())
+    }
 }
 
 /// A provider that now has credentials. Its `Debug` output never shows the key.
@@ -215,10 +255,7 @@ pub fn setup_interactive(
     }
     let mut err = std::io::stderr();
     let _ = writeln!(err, "Set up a model provider");
-    let _ = writeln!(
-        err,
-        "Enter accepts the default; Esc cancels at the key prompt."
-    );
+    let _ = writeln!(err, "Enter accepts the default; Esc or Ctrl-C cancels.");
     for (i, info) in providers.iter().enumerate() {
         let state = if loaded.given.key(&info.id).is_some() {
             "  [key stored]"
@@ -651,6 +688,14 @@ mod tests {
             classify_secret_input(Ok("sk-test".into())).unwrap(),
             Some("sk-test".into())
         );
+    }
+
+    #[test]
+    fn the_echoed_prompt_shows_typing_and_erases_what_is_removed() {
+        assert_eq!(echo_change("ab", 1), "b");
+        assert_eq!(echo_change("a", 2), "\u{8} \u{8}");
+        assert_eq!(echo_change("", 3), "\u{8} \u{8}".repeat(3));
+        assert_eq!(echo_change("x\u{1b}[2J", 1), clean_line("\u{1b}[2J"));
     }
 
     #[test]

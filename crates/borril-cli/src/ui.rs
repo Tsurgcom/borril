@@ -30,7 +30,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -350,6 +350,44 @@ pub struct UiOptions {
     pub accept_edits: Option<AcceptEdits>,
     /// The files an `@` mention masks or refuses as secret.
     pub secrets: mention::SecretFiles,
+    /// Marks when the terminal is handed to `/connect` or an external editor.
+    pub hand_off: HandOff,
+}
+
+const HAND_OFF_GRACE_MS: u64 = 1_000;
+
+/// Says when the interface has handed the terminal to a prompt or an external editor, so a
+/// Ctrl-C typed there cancels that instead of ending the session.
+#[derive(Clone, Debug, Default)]
+pub struct HandOff {
+    active: Arc<AtomicBool>,
+    ended_ms: Arc<AtomicU64>,
+}
+
+impl HandOff {
+    /// Creates a marker with nothing handed off.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn begin(&self) {
+        self.active.store(true, Ordering::SeqCst);
+    }
+
+    fn end(&self) {
+        self.ended_ms
+            .store(borril_runtime::time::now_epoch_ms(), Ordering::SeqCst);
+        self.active.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether an interrupt arriving now belongs to what holds the terminal, or to one that
+    /// just gave it back, rather than to the session.
+    pub fn owns_interrupt(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+            || borril_runtime::time::now_epoch_ms()
+                .saturating_sub(self.ended_ms.load(Ordering::SeqCst))
+                < HAND_OFF_GRACE_MS
+    }
 }
 
 /// Turns the `accept-edits` rules of the coding agent this terminal runs on or off.
@@ -3933,7 +3971,9 @@ pub async fn run<W: Write>(
                         disable_mouse(output, &mut mouse_captured)?;
                         drop(keys);
                         let _ = ui.screen.finish();
+                        ui.opts.hand_off.begin();
                         let edited = external_edit(&ui.editor.text(), output, &title).await;
+                        ui.opts.hand_off.end();
                         let (cols, rows) = crate::terminal::terminal_size_or((
                             ui.screen.cols(),
                             ui.screen.rows(),
@@ -4071,6 +4111,7 @@ pub async fn run<W: Write>(
                 _ => borril_providers::ModelCatalog::builtin_shared(),
             };
             let suggested = ui.current_provider();
+            ui.opts.hand_off.begin();
             let outcome = tokio::task::spawn_blocking(move || {
                 let creds = crate::credentials::Credentials::from_env(|n| std::env::var(n).ok())?;
                 crate::connect::setup_interactive(&catalog, &creds, suggested.as_deref())
@@ -4078,6 +4119,7 @@ pub async fn run<W: Write>(
             .await
             .map_err(|e| e.to_string())
             .and_then(|r| r);
+            ui.opts.hand_off.end();
             let resumed = crate::terminal::resume(output);
             let (cols, rows) =
                 crate::terminal::terminal_size_or((ui.screen.cols(), ui.screen.rows()));
@@ -5360,6 +5402,7 @@ mod tests {
                 project_root: None,
                 accept_edits: None,
                 secrets: crate::mention::SecretFiles::default(),
+                hand_off: super::HandOff::new(),
             },
             template_id: None,
             who: None,

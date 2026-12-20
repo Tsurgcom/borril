@@ -1383,6 +1383,7 @@ async fn interactive(
         Some(theme) => theme,
         None => resolve_cli_theme(display.theme.as_deref())?,
     };
+    let hand_off = ui::HandOff::new();
     let opts = UiOptions {
         reasoning: display.reasoning,
         tools: display.tools,
@@ -1395,8 +1396,9 @@ async fn interactive(
         project_root: banner.project_root,
         accept_edits: banner.accept_edits,
         secrets: banner.secrets,
+        hand_off: hand_off.clone(),
     };
-    let signalled = stop_signals();
+    let signalled = stop_signals(Some(hand_off));
     let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;
     let title = guard.title_state();
     let result = tokio::select! {
@@ -1407,7 +1409,9 @@ async fn interactive(
     result.map_err(|e| format!("terminal error: {e}"))
 }
 
-fn stop_signals() -> impl std::future::Future<Output = u8> + Send + 'static {
+fn stop_signals(
+    hand_off: Option<ui::HandOff>,
+) -> impl std::future::Future<Output = u8> + Send + 'static {
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt()).ok();
     let mut quit = signal(SignalKind::quit()).ok();
@@ -1415,10 +1419,22 @@ fn stop_signals() -> impl std::future::Future<Output = u8> + Send + 'static {
     let mut hangup = signal(SignalKind::hangup()).ok();
     async move {
         tokio::select! {
-            _ = wait_signal(&mut interrupt) => EXIT_INTERRUPTED,
+            _ = wait_interrupt(&mut interrupt, hand_off.as_ref()) => EXIT_INTERRUPTED,
             _ = wait_signal(&mut quit) => 131,
             _ = wait_signal(&mut terminate) => 143,
             _ = wait_signal(&mut hangup) => 129,
+        }
+    }
+}
+
+async fn wait_interrupt(
+    signal: &mut Option<tokio::signal::unix::Signal>,
+    hand_off: Option<&ui::HandOff>,
+) {
+    loop {
+        wait_signal(signal).await;
+        if !hand_off.is_some_and(ui::HandOff::owns_interrupt) {
+            return;
         }
     }
 }
@@ -1721,7 +1737,7 @@ async fn turn(
     let mut reasoning_open = false;
     let mut cost = 0.0;
     let mut outcome = None;
-    let mut watcher = tokio::spawn(stop_signals());
+    let mut watcher = tokio::spawn(stop_signals(None));
     loop {
         let event = tokio::select! {
             event = stream.next() => event,
