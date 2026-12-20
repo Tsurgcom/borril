@@ -234,6 +234,20 @@ fn words(name: &str) -> Vec<String> {
     out
 }
 
+fn name_words(name: &str) -> Vec<String> {
+    words(name)
+        .into_iter()
+        .map(|word| {
+            let stem = word.trim_end_matches(|c: char| c.is_ascii_digit());
+            if stem.is_empty() {
+                word
+            } else {
+                stem.to_string()
+            }
+        })
+        .collect()
+}
+
 fn qualified_key_word(word: &str) -> bool {
     ["KEY", "KEYS", "TOKENS"].iter().any(|suffix| {
         word.strip_suffix(suffix)
@@ -258,9 +272,10 @@ fn package_like(name: &str) -> bool {
 /// Names are split into words, so `MAX_TOKENS`, `TOKENIZERS_PARALLELISM`, `AUTHOR` and
 /// `PASSTHROUGH` are not credentials, and a name ending in `PATH`, `FILE`, `DIR` or `SOCK`
 /// points at one rather than holding it. `PWD` counts only as the last word of a compound
-/// name, such as `MYSQL_PWD`, so `PWD` and `OLDPWD` are not credentials.
+/// name, such as `MYSQL_PWD`, so `PWD` and `OLDPWD` are not credentials. Digits that end a
+/// word are ignored, so `PASSWORD1`, `TOKEN2` and `API_KEY2` are credentials.
 pub fn secret_name(name: &str) -> bool {
-    let words = words(name);
+    let words = name_words(name);
     if words
         .last()
         .is_some_and(|last| POINTER_WORDS.contains(&last.as_str()))
@@ -484,7 +499,7 @@ pub fn secret_span(name: Option<&str>, value: &str) -> Option<Range<usize>> {
         let lead = value.len() - value.trim_start().len();
         return Some(lead..lead + value.trim().len());
     }
-    if name.is_some_and(|n| words(n).iter().any(|w| w == "DSN")) {
+    if name.is_some_and(|n| name_words(n).iter().any(|w| w == "DSN")) {
         let lead = value.len() - value.trim_start().len();
         return Some(lead..lead + value.trim().len());
     }
@@ -548,9 +563,10 @@ fn looks_identifier(value: &str) -> bool {
 }
 
 fn quoted_end(line: &str, from: usize, quote: char) -> usize {
-    line[from..]
-        .find(quote)
-        .map_or(line.trim_end().len().max(from), |at| from + at)
+    quoted_end_at(line, from - quote.len_utf8(), quote)
+        .map_or(line.trim_end().len().max(from), |end| {
+            end - quote.len_utf8()
+        })
 }
 
 fn unquoted_end(line: &str, from: usize) -> usize {
@@ -2002,5 +2018,52 @@ mod tests {
             assert!(!secret_name(name), "{name}");
             assert!(!is_secret(Some(name), "value123"), "{name}");
         }
+    }
+
+    #[test]
+    fn numbered_credential_names_are_masked() {
+        for name in [
+            "PASSWORD1",
+            "TOKEN2",
+            "SECRET2",
+            "API_KEY2",
+            "DB_PASSWORD2",
+            "DB_PASSWORD_2",
+            "GITHUB_TOKEN_V2",
+            "STRIPE_SECRET2",
+            "apiKey2",
+        ] {
+            assert!(secret_name(name), "{name}");
+        }
+        for name in [
+            "MAX_TOKENS2",
+            "OAUTH2_CLIENT_ID",
+            "AUTH0_DOMAIN",
+            "SHA256",
+            "PWD2",
+            "PASSWORD_FILE2",
+        ] {
+            assert!(!secret_name(name), "{name}");
+        }
+        assert_eq!(
+            mask_text("TOKEN2=plainvalue12345\nDB_PASSWORD2=plainvalue12345\nPORT2=8080\n"),
+            "TOKEN2=***\nDB_PASSWORD2=***\nPORT2=8080\n"
+        );
+        assert_eq!(
+            mask_secret_file("TOKEN2 = spaced-value-123\n"),
+            "TOKEN2 = ***\n"
+        );
+        assert_eq!(
+            mask_value(Some("SENTRY_DSN2"), "https://abc123@o1.ingest.sentry.io/1"),
+            "***"
+        );
+    }
+
+    #[test]
+    fn escaped_quotes_do_not_end_a_masked_value() {
+        let line = r#"SECRET_KEY="part1\"part2xyz""#;
+        assert_eq!(mask_text(line), r#"SECRET_KEY="***""#);
+        assert_eq!(mask_secret_file(line), r#"SECRET_KEY="***""#);
+        assert_eq!(mask_text(r#"SECRET_KEY='a\'"#), r#"SECRET_KEY='***'"#);
     }
 }
