@@ -1272,6 +1272,9 @@ where
             if let Some(mt) = info.option_u64("max_tokens") {
                 cfg.max_tokens = mt as u32;
             }
+            if let Some(extra_body) = info.options.get("extra_body").and_then(Value::as_object) {
+                cfg.extra_body = extra_body.clone();
+            }
             cfg.extra_headers = extra_headers;
             Ok(Arc::new(AnthropicMessagesProvider::with_catalog(
                 cfg,

@@ -38,7 +38,7 @@ Pass it to `Agent(provider=...)`, `Agent(providers=...)`, or `BorrilClient.regis
 | `api_key_env` | `Optional[str]` | `None` | Name of an environment variable the daemon reads the API key from. The variable must be in the daemon's allowed provider env allowlist; `None` uses `api_key` instead. |
 | `max_tokens` | `Optional[int]` | `None` | Maximum output tokens requested per model call, or `None` for the adapter's or model catalog's default. |
 | `extra_headers` | `list[tuple[str, str]]` | `[]` | Extra HTTP headers, as `(name, value)` pairs, added to every request. |
-| `extra_body` | `dict[str, Any]` | `{}` | Extra JSON fields merged into every request body by adapters that support them. |
+| `extra_body` | `dict[str, Any]` | `{}` | Extra JSON fields merged into every request body, for every kind except `scripted`. |
 | `pricing` | `dict[str, ModelPricing]` | `{}` | Map of model name or prefix pattern to `ModelPricing`, registered when the provider is registered. Patterns match case-insensitively against `provider:model` or `model`. |
 | `replies` | `list[dict[str, Any]]` | `[]` | Raw scripted replies when `kind="scripted"`: each entry is `{"text": "..."}` or `{"tool_calls": [{"name": ..., "args": {...}}]}`. Prefer `ProviderSpec.scripted` to build these. |
 

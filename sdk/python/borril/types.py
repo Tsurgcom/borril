@@ -1191,8 +1191,8 @@ class ProviderSpec:
             for the adapter's or model catalog's default.
         extra_headers: Extra HTTP headers, as `(name, value)` pairs, added to
             every request.
-        extra_body: Extra JSON fields merged into every request body by
-            adapters that support them.
+        extra_body: Extra JSON fields merged into every request body, for
+            every kind except `scripted`.
         pricing: Map of model name or prefix pattern to `ModelPricing`,
             registered when the provider is registered. Patterns match
             case-insensitively against `provider:model` or `model`.

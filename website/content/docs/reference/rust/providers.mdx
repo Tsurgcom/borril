@@ -197,6 +197,7 @@ Each adapter takes a config struct with public fields and has `new(config)`, `wi
 | `api_version` | the catalog's `api_version` option, `2026-10-21` |
 | `max_tokens` | `64_000` |
 | `extra_headers` | none |
+| `extra_body` | empty; fields merged into every request body, except `model`, `messages` and `stream` |
 | `transport` | `HttpTransportConfig::default()` |
 | `strict_tools` | `None` |
 | `eager_input_streaming` | `false` |

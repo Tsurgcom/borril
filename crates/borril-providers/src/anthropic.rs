@@ -2,13 +2,13 @@ use crate::catalog::{
     DEFAULT_ANTHROPIC_API_VERSION, DEFAULT_ANTHROPIC_BASE_URL, ModelCatalog, ModelInfo,
 };
 use crate::http_common::{
-    AnthropicUsageFields, HttpTransportConfig, PreparedImage, RedactedHeaders, RedactedSecret,
-    SseDialectHandler, StreamControl, build_auth_header_value, build_http_client_or_default,
-    build_sse_headers, classify_stream_error, decode_base64, drive_sse_stream, endpoint_url,
-    env_non_empty, format_value_text, is_system_notice, prepare_image_block,
-    prepare_strict_json_schema, render_compaction_summary, render_fragment_text,
-    render_layer1_system, render_layer2_epoch, required_env_non_empty, send_post_json_checked,
-    strip_data_url_base64, truncated_tool_args,
+    AnthropicUsageFields, HttpTransportConfig, PreparedImage, RedactedBodyKeys, RedactedHeaders,
+    RedactedSecret, SseDialectHandler, StreamControl, build_auth_header_value,
+    build_http_client_or_default, build_sse_headers, classify_stream_error, decode_base64,
+    drive_sse_stream, endpoint_url, env_non_empty, format_value_text, is_system_notice,
+    prepare_image_block, prepare_strict_json_schema, render_compaction_summary,
+    render_fragment_text, render_layer1_system, render_layer2_epoch, required_env_non_empty,
+    send_post_json_checked, strip_data_url_base64, truncated_tool_args,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -21,7 +21,7 @@ use borril_kernel::{
     ReasoningEffort, StopReason, TokenUsage,
 };
 use reqwest::header::{ACCEPT, HeaderMap, HeaderName, HeaderValue};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fmt;
 use tokio_util::sync::CancellationToken;
@@ -42,6 +42,7 @@ pub struct AnthropicConfig {
     pub transport: HttpTransportConfig,
     pub strict_tools: Option<bool>,
     pub eager_input_streaming: bool,
+    pub extra_body: Map<String, Value>,
 }
 
 impl fmt::Debug for AnthropicConfig {
@@ -56,6 +57,7 @@ impl fmt::Debug for AnthropicConfig {
             .field("transport", &self.transport)
             .field("strict_tools", &self.strict_tools)
             .field("eager_input_streaming", &self.eager_input_streaming)
+            .field("extra_body_keys", &RedactedBodyKeys(&self.extra_body))
             .finish()
     }
 }
@@ -94,6 +96,7 @@ impl AnthropicConfig {
             transport: HttpTransportConfig::default(),
             strict_tools: None,
             eager_input_streaming: false,
+            extra_body: Map::new(),
         }
     }
 
@@ -253,6 +256,11 @@ impl AnthropicSession {
             self.config.eager_input_streaming,
         );
         if let Some(map) = body.as_object_mut() {
+            for (k, v) in &self.config.extra_body {
+                if !matches!(k.as_str(), "model" | "messages" | "stream") {
+                    map.insert(k.clone(), v.clone());
+                }
+            }
             for (k, v) in &overrides.extra_body {
                 map.insert(k.clone(), v.clone());
             }

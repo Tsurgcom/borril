@@ -1733,6 +1733,13 @@ async fn provider_request_overrides_inject_body_headers_and_effort_across_all_ad
 
     let mut ant_cfg = AnthropicConfig::new("sk-ant-test");
     ant_cfg.base_url = base_url.clone();
+    ant_cfg
+        .extra_body
+        .insert("service_tier".into(), json!("standard_only"));
+    ant_cfg
+        .extra_body
+        .insert("metadata".into(), json!({ "user_id": "u-123" }));
+    ant_cfg.extra_body.insert("model".into(), json!("other"));
     let mut ant_sess = AnthropicMessagesProvider::new(ant_cfg)
         .open_session(SessionConfig {
             model: "claude-opus-5-5".into(),
@@ -1802,6 +1809,8 @@ async fn provider_request_overrides_inject_body_headers_and_effort_across_all_ad
         );
         assert_eq!(req.body["metadata"]["hook"], "before_provider");
     }
+    assert_eq!(captured[0].body["service_tier"], "standard_only");
+    assert_eq!(captured[0].body["model"], "claude-opus-5-5");
     assert_eq!(captured[0].body["thinking"]["type"], "adaptive");
     assert_eq!(captured[0].body["output_config"]["effort"], "high");
     assert_eq!(captured[1].body["reasoning"]["effort"], "high");
