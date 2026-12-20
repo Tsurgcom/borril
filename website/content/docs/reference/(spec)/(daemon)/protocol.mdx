@@ -412,7 +412,7 @@ Strict. Registers an agent, or replaces it, from a flat description. This is wha
 | `reasoning_effort` | string | — | `none`, `low`, `medium`, `high`, `max` or `adaptive`. |
 | `port_id` | string | `"chat"` | The input port. |
 | `stream_mode` | string | `"LiveText"` | `LiveText`, `BufferedGated` or `LiveWithRollback`. |
-| `output_schema` | object | — | JSON Schema the final answer must match. |
+| `output_schema` | object | — | JSON Schema the model is asked to answer with. Borril adds it to the prompt and requests strict structured output where the provider supports it. It does not validate the answer. |
 | `max_steps_per_turn`, `max_turn_model_calls`, `wrap_up_warning_permille`, `wrap_up_steps` | limit | unset | A number, `"unlimited"` or `null` for the runtime's value. |
 | `max_turn_spend_microdollars`, `wrap_up_allowance_microdollars` | limit | unset | Micro-dollars, `"unlimited"` or `null`. |
 | `wrap_up_notice_amounts` | boolean | — | See the limit of the same name. |
