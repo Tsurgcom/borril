@@ -384,6 +384,42 @@ async fn a_restore_swaps_files_and_directories_of_the_same_name_in_one_call() {
     agent.rt.shutdown().await;
 }
 
+#[tokio::test]
+async fn deleting_a_conversation_removes_its_snapshots_from_the_object_store() {
+    let dir = TempDir::new();
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![vec![(
+            "w",
+            "write",
+            json!({ "path": "notes.txt", "content": "PRIVATEDIARY entry\n" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    let repo = std::fs::read_dir(dir.store())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let objects = || {
+        let out = Command::new("git")
+            .args(["cat-file", "--batch-all-objects", "--batch"])
+            .env("GIT_DIR", &repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    assert!(objects().contains("PRIVATEDIARY"));
+    std::fs::remove_file(dir.proj().join("notes.txt")).unwrap();
+    agent.session.delete().await.unwrap();
+    assert!(!objects().contains("PRIVATEDIARY"), "the snapshot survived");
+    agent.rt.shutdown().await;
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn a_file_name_that_is_not_utf8_is_reported_and_never_renamed() {

@@ -416,10 +416,10 @@ impl Store {
         let body = serde_json::to_vec(meta).map_err(|e| e.to_string())?;
         crate::fsutil::write_atomic(&path, &body, crate::fsutil::AtomicPermissions::Private)
             .map_err(|e| format!("can't write the checkpoint index: {e}"))?;
-        self.sync_refs(instance, meta)
+        self.sync_refs(instance, meta).map(|_| ())
     }
 
-    fn sync_refs(&self, instance: &str, meta: &Meta) -> Result<(), String> {
+    fn sync_refs(&self, instance: &str, meta: &Meta) -> Result<bool, String> {
         let prefix = format!("refs/borril/{}/", hash16(instance.as_bytes()));
         let existing: BTreeSet<String> = String::from_utf8_lossy(
             &self.git(&["for-each-ref", "--format=%(refname)", &prefix], None)?,
@@ -438,13 +438,15 @@ impl Store {
             let tree = &name[prefix.len()..];
             script.push_str(&format!("update {name} {tree}\n"));
         }
+        let mut deleted = false;
         for name in existing.difference(&wanted) {
             script.push_str(&format!("delete {name}\n"));
+            deleted = true;
         }
         if !script.is_empty() {
             self.git(&["update-ref", "--stdin"], Some(script.as_bytes()))?;
         }
-        Ok(())
+        Ok(deleted)
     }
 
     fn snapshot(&self) -> Result<Snap, String> {
@@ -764,12 +766,21 @@ impl Store {
             return Ok(());
         }
         let _guard = self.guard();
-        self.sync_refs(instance, &Meta::default())?;
+        let deleted = self.sync_refs(instance, &Meta::default())?;
         match std::fs::remove_file(self.meta_path(instance)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
         }
+        if !deleted {
+            return Ok(());
+        }
+        match std::fs::remove_file(self.repo.join("index")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
+        self.gc()
     }
 
     fn list_blocking(&self, instance: &str) -> Result<Vec<CheckpointInfo>, CheckpointError> {
