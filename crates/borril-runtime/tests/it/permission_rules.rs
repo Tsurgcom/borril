@@ -216,7 +216,7 @@ async fn always_allow_adds_the_suggested_rule_and_later_calls_follow_it() {
     let first = session.run("test").await.unwrap();
     let pending = suspended(&first.outcome).expect("the first call asks");
     let suggested = session.suggested_rule(&pending).await.unwrap();
-    assert_eq!(suggested.to_string(), "shell(cargo test*)=allow");
+    assert_eq!(suggested.to_string(), "shell(cargo test *)=allow");
     let resumed = session
         .approve_with_rule(&pending.interaction_id, RuleScope::Conversation, suggested)
         .await

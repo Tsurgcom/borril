@@ -138,7 +138,12 @@ impl PermissionRule {
         };
         match subject {
             Subject::Bare => false,
-            Subject::Text(text) => glob_match(pattern, text, false),
+            Subject::Text(text) => {
+                glob_match(pattern, text, false)
+                    || pattern
+                        .strip_suffix(" *")
+                        .is_some_and(|head| glob_match(head, text, false))
+            }
             Subject::Path(path) => path.matches(pattern, home, self.action != RuleAction::Allow),
         }
     }
@@ -424,11 +429,12 @@ pub fn outside_root_asks(subject: Option<&RuleSubject>, args: &Value, home: Opti
 }
 
 /// Suggests the rule an "always allow" answer would add for a call: the command's first two
-/// words for a shell command, the exact path or value otherwise, or the bare tool name for a
-/// tool without a subject.
+/// words followed by ` *` for a shell command, the exact path or value otherwise, or the bare
+/// tool name for a tool without a subject.
 ///
 /// Returns `None` for a command the parser can't vouch for or that has several parts, since
-/// no single prefix would describe it.
+/// no single prefix would describe it, and for a path, value or host containing `*`, `?` or
+/// `[`, which a pattern would read as a wildcard.
 pub fn suggest_rule(
     tool_name: &str,
     args: &Value,
@@ -457,12 +463,19 @@ pub fn suggest_rule(
                 return None;
             }
             let words: Vec<&str> = parts[0].split(' ').take(2).collect();
-            if words.iter().any(|w| w.contains(['*', '?'])) {
+            if words.iter().any(|w| w.contains(['*', '?', '['])) {
                 return None;
             }
-            format!("{}*", words.join(" "))
+            return Some(PermissionRule::with_pattern(
+                tool_name,
+                format!("{} *", words.join(" ")),
+                RuleAction::Allow,
+            ));
         }
     };
+    if pattern.contains(['*', '?', '[']) {
+        return None;
+    }
     Some(PermissionRule::with_pattern(
         tool_name,
         pattern,
@@ -1075,11 +1088,11 @@ mod tests {
         };
         assert_eq!(
             suggest("git status --short").as_deref(),
-            Some("bash(git status*)=allow")
+            Some("bash(git status *)=allow")
         );
         assert_eq!(
             suggest("cargo test -p x").as_deref(),
-            Some("bash(cargo test*)=allow")
+            Some("bash(cargo test *)=allow")
         );
         for command in [
             "python -c 'import os'",
@@ -1304,7 +1317,7 @@ mod tests {
             suggest_rule("bash", &args, Some(&bash()), None)
                 .unwrap()
                 .to_string(),
-            "bash(git status*)=allow"
+            "bash(git status *)=allow"
         );
         assert!(
             suggest_rule("bash", &json!({ "command": "a && b" }), Some(&bash()), None).is_none()
@@ -1328,6 +1341,61 @@ mod tests {
                 .unwrap()
                 .to_string(),
             "note=allow"
+        );
+    }
+
+    #[test]
+    fn suggested_command_rules_stop_at_a_word_boundary() {
+        for (approved, allowed, refused) in [
+            ("ps", ["ps", "ps aux"], "psql -c 'DROP TABLE users'"),
+            (
+                "go version",
+                ["go version", "go version -m x"],
+                "gofmt -w x",
+            ),
+            ("docker rm x", ["docker rm", "docker rm y"], "docker rmi y"),
+        ] {
+            let rule = suggest_rule("bash", &json!({ "command": approved }), Some(&bash()), None)
+                .unwrap()
+                .to_string();
+            for command in allowed {
+                assert_eq!(
+                    on_bash(&[rule.as_str()], command),
+                    RuleVerdict::Allow,
+                    "{rule} {command}"
+                );
+            }
+            assert_eq!(
+                on_bash(&[rule.as_str()], refused),
+                RuleVerdict::None,
+                "{rule} {refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn glob_characters_in_an_argument_get_no_suggestion() {
+        for path in ["**", "src/*.rs", "a?.rs", "[ab].rs"] {
+            assert_eq!(
+                suggest_rule("edit", &json!({ "path": path }), Some(&edit()), None),
+                None,
+                "{path}"
+            );
+        }
+        let value = RuleSubject::Value { arg: "id".into() };
+        assert_eq!(
+            suggest_rule("lookup", &json!({ "id": "*" }), Some(&value), None),
+            None
+        );
+        let url = RuleSubject::Url { arg: "url".into() };
+        assert_eq!(
+            suggest_rule(
+                "web_fetch",
+                &json!({ "url": "https://*.example.com/x" }),
+                Some(&url),
+                None
+            ),
+            None
         );
     }
 }

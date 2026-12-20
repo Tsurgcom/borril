@@ -3815,7 +3815,7 @@ class BorrilClient:
             args: The call's arguments.
 
         Returns:
-            A rule such as `bash(git status*)=allow`, or `None` for a shell
+            A rule such as `bash(git status *)=allow`, or `None` for a shell
             command with several parts or one no prefix rule describes safely.
         """
         res = await self._rpc(

@@ -522,7 +522,7 @@ class Session:
             suspended: The suspension asking for approval.
 
         Returns:
-            A rule such as `bash(git status*)=allow`, or `None` when the
+            A rule such as `bash(git status *)=allow`, or `None` when the
             suspension names no tool or the daemon cannot describe the call
             safely.
         """

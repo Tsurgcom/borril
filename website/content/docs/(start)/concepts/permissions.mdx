@@ -228,7 +228,7 @@ The tool name may use `*`. The pattern matches the argument the tool declares as
 | Kind | Matched against | Example |
 | --- | --- | --- |
 | Path | The path, resolved against the tool's root, with `~` as the home directory. `*` stays within one path segment and `**` crosses them. | `edit(src/**)` |
-| Command | Each part of a shell command, as text. End the pattern with `*` to match a prefix. | `bash(cargo test*)` |
+| Command | Each part of a shell command, as text. End the pattern with `*` to match a prefix. A pattern ending in ` *` also matches the words before it alone, so `bash(ls *)` allows `ls` and `ls -la` but not `lsof`. | `bash(cargo test*)` |
 | URL | The URL's host, lowercased and without the port. | `web_fetch(docs.rs)` |
 | Value | Any other argument, as text. | `lookup(EU-*)` |
 
@@ -294,7 +294,7 @@ Rules are held in memory and never written to the store. Developer rules live in
 
 ### Always allow
 
-When a person answers an approval with "always allow", Borril adds a conversation rule built from the call: the first two words of a command followed by `*`, the exact path, the URL's host or the exact value, or the bare tool name when the tool declares no subject. `Session.suggest_rule` (Python) and `Session::suggested_rule` (Rust) return that rule so you can show it before adding it. Borril suggests no rule for a compound command, for a command that matches the shell floor, or for a command that runs other code, such as an interpreter, `env`, `sudo`, `xargs`, `find` or `sed`, because a prefix rule on any of them would allow arbitrary code. Those calls are approved once.
+When a person answers an approval with "always allow", Borril adds a conversation rule built from the call: the first two words of a command followed by ` *`, such as `bash(git status *)`, the exact path, the URL's host or the exact value, or the bare tool name when the tool declares no subject. The space keeps the rule to the approved program and subcommand: approving `ps` adds `bash(ps *)`, which allows `ps aux` but not `psql`. `Session.suggest_rule` (Python) and `Session::suggested_rule` (Rust) return that rule so you can show it before adding it. Borril suggests no rule for a compound command, for a command that matches the shell floor, or for a command that runs other code, such as an interpreter, `env`, `sudo`, `xargs`, `find` or `sed`, because a prefix rule on any of them would allow arbitrary code. Those calls are approved once, and so is a call whose path, value or host contains `*`, `?` or `[`, which a rule would read as a wildcard.
 
 Rust also has `Session::approve_for_session`, which approves the call and grants the tool by name for the rest of the session. A grant runs the tool without asking in every mode except `plan`.
 
