@@ -11,11 +11,20 @@ pub(crate) fn after_newline(bytes: &[u8], from: usize) -> usize {
         .map_or(from, |at| from + at + 1)
 }
 
+fn token_byte(b: &u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+' | b'/' | b'=' | b'.')
+}
+
 pub(crate) fn tail(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
-    let mut start = after_newline(text.as_bytes(), text.len() - max);
+    let cut = text.len() - max;
+    let bytes = text.as_bytes();
+    let mut start = after_newline(bytes, cut);
+    if start == cut {
+        start += bytes[cut..].iter().take_while(|b| token_byte(b)).count();
+    }
     while !text.is_char_boundary(start) {
         start += 1;
     }
@@ -173,26 +182,25 @@ pub(crate) fn collect_output(
         head.extend_from_slice(&tail);
         return (clean_terminal_noise(&String::from_utf8_lossy(&head)), total);
     }
-    if !align_lines {
-        return (
-            format!(
-                "{}\n[output truncated: {} of {total} bytes omitted]\n{}",
-                clean_terminal_noise(&String::from_utf8_lossy(&head)),
-                total - head.len() - tail.len(),
-                clean_terminal_noise(&String::from_utf8_lossy(&tail))
-            ),
-            total,
-        );
-    }
-    let partial = |len: usize| if len > MAX_PARTIAL_LINE { 0 } else { len };
-    let head_end = head
-        .iter()
-        .rposition(|b| *b == b'\n')
-        .map_or(head.len() - partial(head.len()), |at| at + 1);
-    let tail_start = tail
-        .iter()
-        .position(|b| *b == b'\n')
-        .map_or(partial(tail.len()), |at| at + 1);
+    let (head_end, tail_start) = if align_lines {
+        let head_end = match head.iter().rposition(|b| *b == b'\n') {
+            Some(at) => at + 1,
+            None if head.len() > MAX_PARTIAL_LINE => {
+                head.len() - head.iter().rev().take_while(|b| token_byte(b)).count()
+            }
+            None => 0,
+        };
+        let tail_start = match tail.iter().position(|b| *b == b'\n') {
+            Some(at) => at + 1,
+            None if tail.len() > MAX_PARTIAL_LINE => {
+                tail.iter().take_while(|b| token_byte(b)).count()
+            }
+            None => tail.len(),
+        };
+        (head_end, tail_start)
+    } else {
+        (head.len(), 0)
+    };
     let (head, tail) = (&head[..head_end], &tail[tail_start..]);
     let text = format!(
         "{}\n[output truncated: {} of {total} bytes omitted]\n{}",
@@ -252,6 +260,34 @@ mod tests {
             assert!(!masked.contains(line.as_str()), "{line} in {masked}");
         }
         assert!(masked.contains("log 0219 request served"), "{masked}");
+    }
+
+    #[test]
+    fn a_cut_inside_a_long_line_never_leaves_part_of_a_token() {
+        let token = "ghp_Y2sAg5BANBJxTVJpeRATrFToJSYIaUzHytjI";
+        let input = format!(
+            "{} {token} {} {token} {}",
+            "x".repeat(4770),
+            "y".repeat(20_000),
+            "z".repeat(11_200 - 21)
+        );
+        let (text, total) = collect_output(input.as_bytes(), 16_000, true, |_| {});
+        assert_eq!(total, input.len());
+        assert!(text.starts_with("xxxx"), "{}", &text[..40]);
+        assert!(!text.contains("ghp_"), "{text}");
+        assert!(!text.contains(&token[token.len() - 10..]), "{text}");
+        let (head, rest) = text.split_once("\n[output truncated: ").unwrap();
+        let omitted: usize = rest.split(' ').next().unwrap().parse().unwrap();
+        let tail = rest.split_once("omitted]\n").unwrap().1;
+        assert_eq!(omitted, total - head.len() - tail.len());
+        assert!(tail.starts_with(" zzz"), "{}", &tail[..40]);
+        let solid = "A".repeat(30_000);
+        let (text, _) = collect_output(solid.as_bytes(), 16_000, true, |_| {});
+        assert!(!text.contains('A'), "{text}");
+        let cut = tail(&format!("{} {token} done", "w".repeat(100)), 30);
+        assert!(!cut.contains("ghp_"), "{cut}");
+        assert!(!cut.contains(&token[20..]), "{cut}");
+        assert!(cut.ends_with(" done"), "{cut}");
     }
 
     #[test]
