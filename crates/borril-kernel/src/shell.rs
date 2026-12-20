@@ -1242,6 +1242,69 @@ fn floor_of(cx: &Cx<'_>, command: &str, depth: usize) -> Option<String> {
     None
 }
 
+pub(crate) fn command_views(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    views_of(command, 0, &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn views_of(command: &str, depth: usize, out: &mut Vec<String>) {
+    let strict = parse(command);
+    let loose = if strict.vouched {
+        Vec::new()
+    } else {
+        parse(&loosened(command)).parts
+    };
+    for part in strict.parts.iter().chain(&loose) {
+        let (at, _) = unwrapped(&part.words);
+        for words in [&part.words[..], &part.words[at..]] {
+            let Some(first) = words.first() else {
+                continue;
+            };
+            out.push(words.join(" "));
+            let prog = program(first);
+            if prog != first.as_str() {
+                out.push(
+                    std::iter::once(prog)
+                        .chain(words[1..].iter().map(String::as_str))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                );
+            }
+        }
+        if depth >= MAX_DEPTH {
+            continue;
+        }
+        for inner in carried(&part.words) {
+            views_of(inner, depth + 1, out);
+        }
+        let words = &part.words[at..];
+        let Some(first) = words.first() else {
+            continue;
+        };
+        let prog = program(first);
+        let args = &words[1..];
+        if SHELLS.contains(&prog)
+            && let Some(i) = args
+                .iter()
+                .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
+            && let Some(inner) = args.get(i + 1)
+        {
+            views_of(inner, depth + 1, out);
+        }
+        if prog == "eval" {
+            views_of(&args.join(" "), depth + 1, out);
+        }
+        if matches!(prog, "find" | "fd" | "fdfind")
+            && let Some(tail) = exec_tail(args)
+        {
+            views_of(&tail.join(" "), depth + 1, out);
+        }
+    }
+}
+
 const PRINTERS: &[&str] = &[
     "cat", "head", "tail", "nl", "tac", "grep", "egrep", "fgrep", "rg", "diff", "cmp", "strings",
     "od", "hexdump", "xxd", "base64", "sort", "uniq", "cut", "jq", "column", "comm", "less",

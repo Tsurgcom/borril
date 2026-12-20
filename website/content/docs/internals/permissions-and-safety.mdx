@@ -47,7 +47,7 @@ A rule is `TOOL`, `TOOL(PATTERN)`, or either followed by `=allow`, `=ask` or `=d
 
 Conversation rules, which the host adds and "always allow" answers create, are tried before developer rules. Within each, the first match decides, except that any matching deny wins.
 
-A shell command is split at `&&`, `||`, `;`, `|`, `&` and newlines, and every part must match. A command the splitter cannot vouch for, because it contains command substitution, a subshell, an unusual redirect, an unclosed quote or a leading assignment, is never allowed by a pattern. Answering "always" suggests a rule built from the call, but never for a compound command, a floor command, or a command that runs other code, such as an interpreter, `env`, `sudo`, `xargs`, `find` or `sed`. A prefix rule on any of those would allow arbitrary code.
+A shell command is split at `&&`, `||`, `;`, `|`, `&` and newlines, and every part must match. A command the splitter cannot vouch for, because it contains command substitution, a subshell, an unusual redirect, an unclosed quote or a leading assignment, is never allowed by a pattern. Deny rules also match the commands inside substitutions, subshells and braces, behind wrappers, inside `sh -c`, `eval` and `find -exec`, and an absolute program path by its file name. These extra matches can only deny, never allow. Answering "always" suggests a rule built from the call, but never for a compound command, a floor command, or a command that runs other code, such as an interpreter, `env`, `sudo`, `xargs`, `find` or `sed`. A prefix rule on any of those would allow arbitrary code.
 
 ## The judge
 

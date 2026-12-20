@@ -1,4 +1,4 @@
-use crate::shell::{INTERPRETERS, expand_home, normalize, shell_floor};
+use crate::shell::{INTERPRETERS, command_views, expand_home, normalize, shell_floor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -313,6 +313,9 @@ pub enum RuleVerdict {
 /// when only some are, it asks. A command the parser can't vouch for, such as one with
 /// `$(…)`, backticks, redirections, variable expansions or leading assignments, is never
 /// allowed by a pattern: deny rules still apply to its parts, and an allow on a part asks.
+/// Deny rules also apply to the commands inside substitutions, subshells and braces, behind
+/// wrappers such as `env`, `timeout` or `xargs`, inside `sh -c`, `eval` and `find -exec`,
+/// and to an absolute program path by its file name.
 pub fn evaluate_rules(
     rules: &[ScopedRule],
     tool_name: &str,
@@ -369,6 +372,14 @@ pub fn evaluate_rules(
                 match first(&Subject::Text(part)) {
                     Some((RuleAction::Deny, rule)) => return RuleVerdict::Deny(rule.clone()),
                     found => actions.push(found.map(|(action, _)| action)),
+                }
+            }
+            for view in command_views(command) {
+                if let Some(scoped) = rules.iter().find(|scoped| {
+                    scoped.rule.action == RuleAction::Deny
+                        && scoped.rule.matches(tool_name, &Subject::Text(&view), home)
+                }) {
+                    return RuleVerdict::Deny(scoped.rule.clone());
                 }
             }
             if !vouched {
@@ -1126,6 +1137,53 @@ mod tests {
         assert_eq!(
             on_bash(&["bash=deny", "bash(ls*)"], "ls"),
             RuleVerdict::Deny("bash=deny".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn deny_rules_reach_commands_inside_substitutions_groups_and_wrappers() {
+        let deny = "bash(rm *)=deny";
+        for command in [
+            "rm -f README",
+            "(rm -f README)",
+            "echo $(rm -f README)",
+            "{ rm -f README; }",
+            "echo `rm -f README`",
+            "cat <(rm -f README)",
+            "command rm -f README",
+            "env rm -f README",
+            "env FOO=1 nice rm -f README",
+            "timeout 5 rm -f README",
+            "xargs rm -f <<< README",
+            "/bin/rm -f README",
+            "sh -c 'rm -f README'",
+            "bash -lc 'ls && rm -f README'",
+            "eval rm -f README",
+            "env -S 'rm -f README'",
+            "find . -name README -exec rm {} +",
+        ] {
+            for list in [&[deny][..], &["bash", deny][..]] {
+                assert_eq!(
+                    on_bash(list, command),
+                    RuleVerdict::Deny(deny.parse().unwrap()),
+                    "{command}"
+                );
+            }
+        }
+        for command in [
+            "ls",
+            "git commit -m 'see (rm -f README)'",
+            "echo rm -f README",
+        ] {
+            assert_eq!(
+                on_bash(&["bash", deny], command),
+                RuleVerdict::Allow,
+                "{command}"
+            );
+        }
+        assert_eq!(
+            on_bash(&["bash(env *)", deny], "env rm -f README"),
+            RuleVerdict::Deny(deny.parse().unwrap())
         );
     }
 
