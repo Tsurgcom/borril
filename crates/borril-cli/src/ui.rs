@@ -652,6 +652,7 @@ fn before_answer(before: &DialogView, after: &DialogView) -> Option<DialogAnswer
 
 enum Job {
     Submit(Link, String),
+    Prompt(Link, String, Vec<ContentPart>),
     Send(Link, String, Vec<ContentPart>),
     AfterTurn(Link, String),
     AfterTurnRead(Link, String),
@@ -715,6 +716,10 @@ fn repeat_of(line: &str) -> Option<(String, Value)> {
 async fn run_job(job: Job) -> Done {
     let result: Result<Done, String> = match job {
         Job::Submit(link, text) => submitted(link.submit(&text).await, repeat_of(&text)),
+        Job::Prompt(link, text, attachments) => submitted(
+            link.submit_with_attachments(&text, attachments).await,
+            repeat_of(&text),
+        ),
         Job::Send(link, text, attachments) => link.send(&text, attachments).await.map(Done::Turn),
         Job::AfterTurn(link, text) => {
             wait_until_settled(&link).await;
@@ -2907,6 +2912,16 @@ impl<W: Write> Ui<W> {
                     }
                     self.activity = format!("running /{name}");
                     self.queue_job(Job::AfterTurn(session, line));
+                    return;
+                }
+                Some(CommandKind::Prompt | CommandKind::Skill) => {
+                    let cwd = std::env::current_dir().unwrap_or_default();
+                    let mentions = mention::collect(&rest, &cwd, &self.opts.secrets);
+                    for problem in &mentions.problems {
+                        self.say(format!("⚠ {problem}"), Tone::Notice);
+                    }
+                    self.activity = format!("running /{name}");
+                    self.queue_job(Job::Prompt(session, line, mentions.attachments));
                     return;
                 }
                 Some(_) => {
@@ -5343,7 +5358,7 @@ mod tests {
                 trust: None,
                 project_root: None,
                 accept_edits: None,
-                secrets: mention::SecretFiles::default(),
+                secrets: crate::mention::SecretFiles::default(),
             },
             template_id: None,
             who: None,
@@ -6221,6 +6236,61 @@ mod tests {
             vec!["/TODO fix this".to_string()]
         );
         let _ = std::fs::remove_file(&history);
+    }
+
+    #[tokio::test]
+    async fn a_prompt_command_sends_the_files_its_arguments_mention() {
+        let runtime = borril_runtime::BorrilRuntime::builder()
+            .provider(Arc::new(borril_providers::ScriptedProvider::new(
+                "mock",
+                Vec::new(),
+            )))
+            .agent(borril_runtime::AgentDef::new("chat").model("mock/demo"))
+            .build()
+            .await
+            .unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("borril-ui-prompt-mention-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, "remember this").unwrap();
+        let (mut ui, _writer, mut jobs_rx) = test_ui_with_jobs(Output::Plain, 24);
+        ui.backend = Some(crate::link::Backend::Local(runtime.clone()));
+        ui.session = Some(crate::link::Backend::Local(runtime).session("chat", "ada".into()));
+        ui.template_id = Some("chat".into());
+        ui.who = Some(crate::identity::Who {
+            user: "ada".into(),
+            source: "test".into(),
+            writable: true,
+            foreign: false,
+        });
+        ui.set_commands(vec![CommandInfo {
+            name: "review".into(),
+            description: "Review".into(),
+            kind: CommandKind::Prompt,
+            source: CommandSource::Host,
+            plugin: None,
+            args_schema: json!({ "type": "object", "properties": {} }),
+            arg_hint: None,
+        }]);
+        let line = format!("/review @{}", notes.display());
+        ui.on_action(Action::Submit(line.clone())).await;
+        match jobs_rx.try_recv().unwrap() {
+            super::Job::Prompt(_, text, attachments) => {
+                assert_eq!(text, line);
+                assert_eq!(
+                    attachments,
+                    [borril_kernel::ContentPart::Text {
+                        text: crate::mention::file_part(
+                            &notes.display().to_string(),
+                            "remember this"
+                        )
+                    }]
+                );
+            }
+            _ => panic!("expected a prompt command with its attachments"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

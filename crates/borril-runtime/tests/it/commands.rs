@@ -228,6 +228,33 @@ async fn template_commands_fill_in_the_rest_of_the_line_as_the_message() {
 }
 
 #[tokio::test]
+async fn a_prompt_command_sends_its_attachments_and_a_command_refuses_them() {
+    let (rt, provider) = runtime(memory(), vec![text("seen")]).await;
+    let session = rt.session("assistant", "attached");
+    let note = borril_kernel::ContentPart::Text {
+        text: "ATTACHED-NOTE-MARKER".into(),
+    };
+    let SessionInput::Turn(turn) = session
+        .submit_with_attachments("/review this", vec![note.clone()])
+        .await
+        .unwrap()
+    else {
+        panic!("/review is a prompt command");
+    };
+    assert_eq!(turn.collect_result().await.unwrap().text, "seen");
+    let first = request(&provider, 0);
+    assert!(first.contains("Review this for bugs."), "{first}");
+    assert!(first.contains("ATTACHED-NOTE-MARKER"), "{first}");
+    assert!(
+        session
+            .submit_with_attachments("/echo hi", vec![note])
+            .await
+            .is_err()
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn template_positional_words_past_nine_expand() {
     let (rt, _) = runtime(memory(), vec![]).await;
     let line = "/positions one \"two words\" three four five six seven eight nine ten eleven \"twelve words\"";
