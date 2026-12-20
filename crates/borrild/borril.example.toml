@@ -193,7 +193,7 @@ rules = []
 # secret_reads = "mask"                # mask, deny or ask
 # sandbox = false
 # sandbox_network = false
-# writable_paths = ["~/.cache/cargo"]
+# writable_paths = ["~/.cargo/registry"]   # absolute or ~/; missing paths are left out
 
 # Where `borril connect` keeps model provider API keys. The `borril` CLI reads this table
 # itself; it never takes keys from the environment.

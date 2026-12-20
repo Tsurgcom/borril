@@ -52,9 +52,30 @@ impl OsSandbox {
     }
 
     /// Mounts another host path writable, such as a build cache under the home directory.
+    ///
+    /// A path that isn't absolute or doesn't exist when a command starts is left out of
+    /// that command's sandbox.
     pub fn writable_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.writable.push(path.into());
         self
+    }
+
+    /// Returns the configured writable paths that are absolute but don't exist, which
+    /// commands can't write until they do.
+    pub fn missing_writable_paths(&self) -> Vec<PathBuf> {
+        self.writable
+            .iter()
+            .filter(|path| path.is_absolute() && !path.exists())
+            .cloned()
+            .collect()
+    }
+
+    fn mounted_writable(&self) -> Vec<PathBuf> {
+        self.writable
+            .iter()
+            .filter(|path| path.is_absolute() && path.exists())
+            .cloned()
+            .collect()
     }
 
     /// Checks that bubblewrap is installed and can create a sandbox here, and returns the
@@ -564,10 +585,11 @@ impl Shell {
                 args.extend(["--tmpfs".into(), dir.into()]);
             }
         }
+        let writable = sandbox.mounted_writable();
         if cx.plan_mode {
             args.extend(["--ro-bind".into(), (&self.root).into(), (&self.root).into()]);
         } else {
-            for path in std::iter::once(&self.root).chain(&sandbox.writable) {
+            for path in std::iter::once(&self.root).chain(&writable) {
                 args.extend(["--bind".into(), path.into(), path.into()]);
             }
         }
@@ -604,7 +626,7 @@ impl Shell {
             if path.exists() {
                 args.extend(["--ro-bind".into(), path.into(), path.into()]);
             } else if std::fs::symlink_metadata(path).is_err()
-                && path_is_writable(path, &self.root, &sandbox.writable, cx.plan_mode)
+                && path_is_writable(path, &self.root, &writable, cx.plan_mode)
             {
                 args.extend(["--tmpfs".into(), path.into()]);
             }
@@ -681,7 +703,7 @@ impl Shell {
         let sandboxed = sandbox.is_some();
         let writable: Vec<PathBuf> = sandbox
             .as_ref()
-            .map(|(s, _)| s.writable.clone())
+            .map(|(s, _)| s.mounted_writable())
             .unwrap_or_default();
         let mut cmd = match sandbox {
             Some((sandbox, bwrap)) => {
@@ -1219,6 +1241,37 @@ mod tests {
         for args in [unasked, by_person] {
             assert!(args.contains(&OsString::from("--new-session")), "{args:?}");
         }
+        let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
+    }
+
+    #[test]
+    fn writable_paths_that_are_missing_or_relative_are_left_out() {
+        let (shell, _) = shell_with_secret();
+        let present = shell.root.parent().unwrap().join("cache");
+        std::fs::create_dir_all(&present).unwrap();
+        let missing = shell.root.parent().unwrap().join("no-such-cache");
+        let sandbox = OsSandbox::new()
+            .writable_path(&missing)
+            .writable_path("relcache")
+            .writable_path(&present);
+        let args = shell.sandbox_args(
+            &sandbox,
+            "echo hi",
+            &SandboxCall {
+                plan_mode: false,
+                approved: false,
+                approved_by_person: false,
+            },
+            &[],
+        );
+        let bound = |path: &std::path::Path| {
+            args.windows(2)
+                .any(|w| w[0] == "--bind" && w[1].as_os_str() == path.as_os_str())
+        };
+        assert!(bound(present.as_path()), "{args:?}");
+        assert!(!bound(missing.as_path()), "{args:?}");
+        assert!(!bound(std::path::Path::new("relcache")), "{args:?}");
+        assert_eq!(sandbox.missing_writable_paths(), [missing]);
         let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
     }
 

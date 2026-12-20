@@ -318,13 +318,17 @@ impl AgentConfig {
                 }
                 "writable_paths" => {
                     let home = home_dir();
-                    config.writable_paths = list(key, value)?
-                        .into_iter()
-                        .map(|raw| {
-                            expand_home(&raw, home.as_deref())
-                                .unwrap_or_else(|| PathBuf::from(&raw))
-                        })
-                        .collect();
+                    let mut paths = Vec::new();
+                    for raw in list(key, value)? {
+                        if !(raw.starts_with('/') || raw.starts_with("~/")) {
+                            return Err(format!(
+                                "agent.writable_paths must hold absolute paths or paths that \
+                                 start with ~/, got {raw:?}"
+                            ));
+                        }
+                        paths.extend(expand_home(&raw, home.as_deref()));
+                    }
+                    config.writable_paths = paths;
                 }
                 "hooks" => config.hooks = hooks::parse_hooks(value)?,
                 other => {
@@ -501,18 +505,23 @@ mod tests {
     #[test]
     fn writable_paths_expand_home_like_secret_paths() {
         let home = home_dir();
-        let expanded = home.as_ref().map_or_else(
-            || PathBuf::from("~/.cache/pip"),
-            |home| home.join(".cache/pip"),
-        );
+        let expanded: Vec<PathBuf> = home
+            .iter()
+            .map(|home| home.join(".cache/pip"))
+            .chain([PathBuf::from("/opt/cache")])
+            .collect();
         let config = AgentConfig::from_table(&table(json!({
-            "writable_paths": ["~/.cache/pip", "relative/cache"],
+            "writable_paths": ["~/.cache/pip", "/opt/cache"],
         })))
         .unwrap();
-        assert_eq!(
-            config.writable_paths,
-            [expanded, PathBuf::from("relative/cache")]
-        );
+        assert_eq!(config.writable_paths, expanded);
+        for relative in ["relative/cache", "~other/cache", "./cache"] {
+            let error = AgentConfig::from_table(&table(json!({
+                "writable_paths": [relative],
+            })))
+            .unwrap_err();
+            assert!(error.contains("agent.writable_paths"), "{error}");
+        }
         assert_eq!(expand_home("~/.cache/pip", None), None);
         assert_eq!(
             expand_home("~/.cache/pip", Some(Path::new("/home/u"))),

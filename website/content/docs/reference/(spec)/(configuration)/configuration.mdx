@@ -204,7 +204,7 @@ A server has exactly one of `command` and `url`. `headers` applies only to a `ur
 | `secret_reads` | string | `"mask"` | What reading a secret file does: `mask` shows `.env` files with each credential masked as `***` and refuses other secret files, `deny` refuses, `ask` asks a person first. |
 | `sandbox` | boolean | `true` | Whether `bash` runs in bubblewrap with only the project and `writable_paths` writable. |
 | `sandbox_network` | boolean | `true` | Whether sandboxed commands may use the network. |
-| `writable_paths` | list of strings | `[]` | More paths sandboxed commands may write, such as a build cache. |
+| `writable_paths` | list of strings | `[]` | More paths sandboxed commands may write, such as a build cache: absolute, or starting with `~/`. A path that doesn't exist is left out. |
 | `hooks` | list of tables | `[]` | Your own hooks, which run without asking. |
 
 The default `secret_paths` are `**/.env*`, `**/*.pem`, `**/*.key`, `~/.ssh/**`, `~/.aws/**`, `~/.gnupg/**`, `~/.netrc`, `~/.docker/config.json` and `~/.config/gh/hosts.yml`.
