@@ -4328,7 +4328,8 @@ class BorrilClient:
             category: Memory category, such as `"episodic"`.
             confidence: Confidence from 0 to 1.
             created_at_ms: Creation time in epoch milliseconds.
-            namespace: Vault namespace; defaults to `vault:<instance_id>`,
+            namespace: Vault namespace, of the form
+                `vault:<template_id>:<key>`; defaults to `vault:<instance_id>`,
                 or `instance_id` itself when it already starts with `vault:`.
 
         Returns:

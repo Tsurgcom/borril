@@ -188,6 +188,27 @@ async fn instances_are_deleted_and_exported_over_the_wire_and_observers_cannot_d
     }
     assert_eq!(host.recall("boss:alice", "marmalade").await, 1);
 
+    let bad_entries = [
+        json!({ "namespace": "boss:alice" }),
+        json!({ "namespace": "vault:boss" }),
+        json!({ "namespace": "vault:ghost:alice" }),
+        json!({ "confidence": 5.0 }),
+        json!({ "confidence": -1.0 }),
+        json!({ "id": "" }),
+        json!({ "content": " " }),
+    ];
+    for overrides in bad_entries {
+        let mut entry = vault_entry("boss:alice", "alice hides from erasure");
+        for (field, value) in overrides.as_object().unwrap() {
+            entry[field] = value.clone();
+        }
+        let err = host
+            .call("vault.insert", entry)
+            .await
+            .expect_err("a malformed vault entry is refused");
+        assert_eq!(err.code, -32002, "{overrides}: {err:?}");
+    }
+
     let alice = json!({ "template_id": "boss", "key": "alice" });
     let exported = host.call("instance.export", alice.clone()).await.unwrap();
     assert_eq!(exported["instance_id"], "boss:alice");

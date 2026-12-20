@@ -596,7 +596,7 @@ Params `from_instance_id`, `target_instance_id`, `port_id` and `payload`. Starts
 
 ### vault.insert
 
-Params are one entry: `id`, `namespace`, `category`, `content`, `source_turn_id`, `confidence`, `citation_count`, `last_cited_at_ms` (or `null`) and `created_at_ms`, all required. Result: `{"ok": true, "id"}`.
+Params are one entry: `id`, `namespace`, `category`, `content`, `source_turn_id`, `confidence`, `citation_count`, `last_cited_at_ms` (or `null`) and `created_at_ms`, all required. `namespace` is `vault:` followed by the session's `template_id:key`, the namespace `vault.recall` searches and erasure deletes. Result: `{"ok": true, "id"}`. Fails with `-32002` when the namespace has another form or names an unregistered agent, `id` or `content` is empty, or `confidence` is outside 0 to 1.
 
 ### vault.recall
 

@@ -4441,17 +4441,36 @@ impl BorrilRuntime {
             .namespace
             .strip_prefix("vault:")
             .and_then(|id| id.split_once(':'))
-            .map(|(template_id, key)| InstanceId::new(template_id, key));
-        match owner {
-            Some(owner) => {
-                self.inner
-                    .admitted(&owner, || async {
-                        Ok(self.inner.store.vault_insert(entry).await?)
-                    })
-                    .await
-            }
-            None => Ok(self.inner.store.vault_insert(entry).await?),
+            .map(|(template_id, key)| InstanceId::new(template_id, key))
+            .filter(|owner| owner.validate().is_ok())
+            .ok_or_else(|| {
+                RuntimeError::Validation(format!(
+                    "vault namespace '{}' must be 'vault:AGENT:KEY'",
+                    entry.namespace
+                ))
+            })?;
+        if entry.id.trim().is_empty() {
+            return Err(RuntimeError::Validation(
+                "a vault entry needs a non-empty id".into(),
+            ));
         }
+        if entry.content.trim().is_empty() {
+            return Err(RuntimeError::Validation(
+                "a vault entry needs non-empty content".into(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&entry.confidence) {
+            return Err(RuntimeError::Validation(format!(
+                "vault confidence {} must be between 0 and 1",
+                entry.confidence
+            )));
+        }
+        self.inner.template_entry(&owner.template_id).await?;
+        self.inner
+            .admitted(&owner, || async {
+                Ok(self.inner.store.vault_insert(entry).await?)
+            })
+            .await
     }
 
     pub async fn vault_recall(
