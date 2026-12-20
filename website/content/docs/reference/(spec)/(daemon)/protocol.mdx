@@ -552,7 +552,7 @@ On 0.15 a record is `{"instance_id", "event_seq", "turn_id", "event", "created_a
 
 ### instance.history
 
-Params `instance_id`, `after_seq` (default `0`), `limit` (default `100`, at most 1000). Result: `{"entries": […], "latest_seq"}`. On client and observer connections, the text of user messages is redacted.
+Params `instance_id`, `after_seq` (default `0`), `limit` (default `100`, at most 1000). Result: `{"entries": […], "latest_seq"}`. On client and observer connections, credentials in user messages, steers and text attachments are masked, as in tool output. The rest of the text is returned as written.
 
 ### instance.inspect
 
