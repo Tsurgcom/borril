@@ -1080,6 +1080,12 @@ mod tests {
             ("MAX_TOKENS", "4096"),
             ("TOKENIZERS_PARALLELISM", "false"),
             ("GITHUB_TOKEN", ""),
+            ("JDBC_URL", "jdbc:mysql://h/db?user=u&password=Jd8cPw9xQ2zL"),
+            (
+                "SLACK_WEBHOOK_URL",
+                "https://hooks.slack.com/services/T000/B000/q8ZkT3vLw9RbN2xYp4HcJ7mA",
+            ),
+            ("API_URL", "https://example.com/search?q=token&page=2"),
         ]);
         let names = |env: Vec<(OsString, OsString)>| -> Vec<String> {
             env.into_iter()
@@ -1092,7 +1098,8 @@ mod tests {
                 "PATH",
                 "MAX_TOKENS",
                 "TOKENIZERS_PARALLELISM",
-                "GITHUB_TOKEN"
+                "GITHUB_TOKEN",
+                "API_URL"
             ]
         );
         assert_eq!(names(child_env(env.clone(), true)).len(), env.len());

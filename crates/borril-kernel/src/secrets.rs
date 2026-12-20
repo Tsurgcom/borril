@@ -365,7 +365,7 @@ fn url_password(value: &str) -> Option<Range<usize>> {
     if scheme.is_empty()
         || !scheme
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+            .all(|c| c.is_ascii_alphanumeric() || "+-.:".contains(c))
     {
         return None;
     }
@@ -399,6 +399,91 @@ fn url_passwords(line: &str) -> Vec<Range<usize>> {
         at += found + 3;
     }
     ranges
+}
+
+const QUERY_SECRETS: &[&str] = &[
+    "password",
+    "passwd",
+    "pwd",
+    "pass",
+    "secret",
+    "client_secret",
+    "token",
+    "access_token",
+    "refresh_token",
+    "api_key",
+    "apikey",
+    "sig",
+    "x-amz-signature",
+    "x-amz-security-token",
+];
+
+fn webhook_token(host: &str, path: &str) -> Option<usize> {
+    let segments: Vec<&str> = path.split('/').collect();
+    if host == "hooks.slack.com" && segments.len() >= 4 {
+        return Some(segments.len() - 1);
+    }
+    let discord = ["discord.com", "discordapp.com"]
+        .iter()
+        .any(|base| host == *base || host.ends_with(&format!(".{base}")));
+    if discord && segments.first() == Some(&"api") {
+        let hook = segments.iter().position(|s| *s == "webhooks")?;
+        if hook + 2 < segments.len() {
+            return Some(hook + 2);
+        }
+    }
+    None
+}
+
+fn url_secrets(text: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(found) = text[at..].find("://") {
+        let start = at + found + 3;
+        at = start;
+        let end = text[start..]
+            .find(|c: char| c.is_whitespace() || "\"'`<>".contains(c))
+            .map_or(text.len(), |len| start + len);
+        let url = &text[start..end];
+        let host_end = url.find(['/', '?', '#']).unwrap_or(url.len());
+        let host = url[..host_end]
+            .rsplit('@')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let path_end = url.find(['?', '#']).unwrap_or(url.len());
+        if host_end < path_end && url[host_end..].starts_with('/') {
+            let path = &url[host_end + 1..path_end];
+            if let Some(index) = webhook_token(&host, path) {
+                let mut from = start + host_end + 1;
+                for segment in path.split('/').take(index) {
+                    from += segment.len() + 1;
+                }
+                let segment = path.split('/').nth(index).unwrap_or("");
+                if random_body(segment, false) {
+                    out.push(from..from + segment.len());
+                }
+            }
+        }
+        if url[path_end..].starts_with('?') {
+            let query_end = url[path_end..]
+                .find('#')
+                .map_or(url.len(), |len| path_end + len);
+            let mut from = start + path_end + 1;
+            for pair in url[path_end + 1..query_end].split(['&', ';']) {
+                if let Some((name, value)) = pair.split_once('=') {
+                    let value = value.trim_end_matches([')', ',', '.']);
+                    let name = name.to_ascii_lowercase();
+                    if QUERY_SECRETS.contains(&name.as_str()) && value != MASK && !template(value) {
+                        let value_start = from + name.len() + 1;
+                        out.push(value_start..value_start + value.len());
+                    }
+                }
+                from += pair.len() + 1;
+            }
+        }
+    }
+    out
 }
 
 fn template(value: &str) -> bool {
@@ -539,7 +624,9 @@ fn tokens(text: &str) -> Vec<Range<usize>> {
 ///
 /// A value is a credential when it has the shape of a known token, such as an OpenAI,
 /// Anthropic, GitHub, GitLab, Slack, AWS, Google, Hugging Face, npm, Stripe live or test key,
-/// or a JWT, whatever its name; when it is a URL, only its password is; and otherwise when
+/// or a JWT, whatever its name; when it is a URL, including a `jdbc:` URL, only its
+/// password, the value of a query parameter such as `password`, `token` or `sig`, or the
+/// token of a Slack or Discord webhook is; and otherwise when
 /// [`secret_name`] says its name holds one. In a `;`-separated connection string, the value of
 /// a `Password`, `Pwd`, `AccountKey`, `SharedAccessKey` or `SharedAccessSignature` entry, in
 /// any case, is a credential. Empty values, booleans, short numbers,
@@ -568,7 +655,9 @@ pub fn secret_span(name: Option<&str>, value: &str) -> Option<Range<usize>> {
         let lead = value.len() - value.trim_start().len();
         return Some(lead..lead + value.trim().len());
     }
-    connection_pairs(value).into_iter().min_by_key(|r| r.start)
+    let mut found = url_secrets(value);
+    found.extend(connection_pairs(value));
+    found.into_iter().min_by_key(|r| r.start)
 }
 
 /// Returns whether `value`, held by a variable or key called `name` if there is one, is a
@@ -1042,6 +1131,7 @@ fn config_entries(line: &str, config: &mut ConfigTracker, ranges: &mut Vec<Range
 fn mask_body(line: &str, mode: MaskMode, config: &mut ConfigTracker) -> String {
     let mut ranges = tokens(line);
     ranges.extend(url_passwords(line));
+    ranges.extend(url_secrets(line));
     ranges.extend(connection_pairs(line));
     assignments(line, &mut ranges);
     match mode {
@@ -1462,6 +1552,7 @@ pub fn secret_file_values(name: &str, text: &str) -> Vec<(Option<String>, String
             let mut ranges = config_ranges;
             ranges.extend(tokens(line));
             ranges.extend(url_passwords(line));
+            ranges.extend(url_secrets(line));
             ranges.extend(connection_pairs(line));
             ranges.sort_by_key(|r| (r.start, std::cmp::Reverse(r.end)));
             let mut merged: Vec<Range<usize>> = Vec::new();
@@ -2251,6 +2342,50 @@ mod tests {
             "AKIAABCDEFGHIJKLMNOP",
         ] {
             assert_eq!(mask_text(text), text, "{text}");
+        }
+    }
+
+    #[test]
+    fn query_string_passwords_and_webhook_tokens_are_masked() {
+        let out = "JDBC=jdbc:mysql://h/db?user=u&password=Jd8cPw9xQ2zL\n\
+                   DSN=mysql://h/db?password=qpw123\n\
+                   SLACK=https://hooks.slack.com/services/T000/B000/q8ZkT3vLw9RbN2xYp4HcJ7mA\n\
+                   DISCORD=https://discord.com/api/webhooks/123456789/abcdefABCDEF0123456789abcdef\n\
+                   see https://example.com/cb?code=1&access_token=AbC123xyz#top\n";
+        let masked = "JDBC=jdbc:mysql://h/db?user=u&password=***\n\
+                      DSN=***\n\
+                      SLACK=https://hooks.slack.com/services/T000/B000/***\n\
+                      DISCORD=https://discord.com/api/webhooks/123456789/***\n\
+                      see https://example.com/cb?code=1&access_token=***#top\n";
+        assert_eq!(mask_text(out), masked);
+        assert_eq!(mask_text(masked), masked);
+        for (name, value) in [
+            ("JDBC_URL", "jdbc:mysql://h/db?user=u&password=Jd8cPw9xQ2zL"),
+            (
+                "SLACK_WEBHOOK_URL",
+                "https://hooks.slack.com/services/T000/B000/q8ZkT3vLw9RbN2xYp4HcJ7mA",
+            ),
+            ("JDBC_URL", "jdbc:postgresql://app:s3cret@db/app"),
+        ] {
+            assert!(is_secret(Some(name), value), "{name}={value}");
+        }
+        for (name, value) in [
+            ("API_URL", "https://example.com/search?q=token&page=2"),
+            ("CALLBACK", "https://example.com/cb?token={token}"),
+            ("CALLBACK", "https://example.com/cb?password=<pw>"),
+            (
+                "SLACK_WEBHOOK_URL",
+                "https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXXXXXX",
+            ),
+            ("DB_URL", "jdbc:postgresql://db/app"),
+        ] {
+            assert!(!is_secret(Some(name), value), "{name}={value}");
+        }
+        for line in [
+            "key=value&token=abc123",
+            "curl 'https://api.example.com/items?key=abc&page=2'",
+        ] {
+            assert_eq!(mask_text(line), line, "{line}");
         }
     }
 
