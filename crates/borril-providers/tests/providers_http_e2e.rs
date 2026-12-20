@@ -2411,3 +2411,79 @@ fn anthropic_sends_only_pdf_as_base64_documents_and_text_documents_as_text() {
         );
     }
 }
+
+#[test]
+fn anthropic_drops_whitespace_only_assistant_text_and_keeps_roles_alternating() {
+    let mut req = sample_projected_request();
+    req.layer3_messages = vec![
+        ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: vec![ProjectedBlock::Text { text: "hi".into() }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 2,
+            role: ProjectedRole::Assistant,
+            blocks: vec![
+                ProjectedBlock::Text {
+                    text: "\n\n".into(),
+                },
+                ProjectedBlock::ToolUse {
+                    call_id: "call_ws".into(),
+                    tool_name: "lookup".into(),
+                    args: json!({}),
+                },
+            ],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 3,
+            role: ProjectedRole::Tool,
+            blocks: vec![ProjectedBlock::ToolResult {
+                call_id: "call_ws".into(),
+                tool_name: "lookup".into(),
+                content: json!("done"),
+                is_error: false,
+                denial_source: None,
+                attachments: vec![],
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 4,
+            role: ProjectedRole::Assistant,
+            blocks: vec![ProjectedBlock::Text {
+                text: "  \n".into(),
+            }],
+            repair_id: None,
+        },
+        ProjectedMessage {
+            seq: 5,
+            role: ProjectedRole::User,
+            blocks: vec![ProjectedBlock::Text {
+                text: "again".into(),
+            }],
+            repair_id: None,
+        },
+    ];
+
+    let ant = build_anthropic_request_body("claude-sonnet-4-5", 4096, CacheRetention::None, &req);
+    let messages = ant["messages"].as_array().unwrap();
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["user", "assistant", "user"]);
+    for message in messages {
+        for block in message["content"].as_array().unwrap() {
+            if block["type"] == "text" {
+                assert!(
+                    !block["text"].as_str().unwrap().trim().is_empty(),
+                    "{block}"
+                );
+            }
+        }
+    }
+    assert_eq!(messages[1]["content"][0]["type"], "tool_use");
+}

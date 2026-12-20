@@ -703,7 +703,7 @@ fn build_anthropic_messages(req: &ProjectedRequest, supports_mid_convo_system: b
         for block in &msg.blocks {
             match block {
                 ProjectedBlock::Text { text } => {
-                    if text.is_empty() {
+                    if text.trim().is_empty() {
                         continue;
                     }
                     let wire = json!({ "type": "text", "text": text });
