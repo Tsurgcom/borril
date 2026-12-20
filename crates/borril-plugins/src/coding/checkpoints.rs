@@ -997,6 +997,30 @@ impl Store {
         if request.dry_run || !plan.conflicts.is_empty() || planned.is_empty() {
             return Ok(plan);
         }
+        planned.sort_by(|a, b| {
+            (b.status == 'D')
+                .cmp(&(a.status == 'D'))
+                .then_with(|| match a.status {
+                    'D' => b.path.cmp(&a.path),
+                    _ => a.path.cmp(&b.path),
+                })
+        });
+        let deletes: BTreeSet<&str> = planned
+            .iter()
+            .filter(|e| e.status == 'D')
+            .map(|e| e.path.as_str())
+            .collect();
+        let blocked: Vec<&str> = planned
+            .iter()
+            .filter(|e| e.status != 'D' && self.blocked(&e.path, &deletes))
+            .map(|e| e.path.as_str())
+            .collect();
+        if !blocked.is_empty() {
+            return Err(CheckpointError::Failed(format!(
+                "nothing was restored, because something the restore can't remove is in the way of: {}",
+                blocked.join(", ")
+            )));
+        }
         let mut errors = Vec::new();
         let mut restored = Vec::new();
         for entry in &planned {
@@ -1019,6 +1043,51 @@ impl Store {
         }
         plan.applied = true;
         Ok(plan)
+    }
+
+    fn blocked(&self, path: &str, deletes: &BTreeSet<&str>) -> bool {
+        let mut prefix = String::new();
+        let parts: Vec<&str> = path.split('/').collect();
+        for part in &parts[..parts.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            match std::fs::symlink_metadata(self.root.join(&prefix)) {
+                Ok(m) if m.is_dir() => {}
+                Ok(_) => return !deletes.contains(prefix.as_str()),
+                Err(_) => return false,
+            }
+        }
+        let full = self.root.join(path);
+        if !std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+        let mut stack = vec![full];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                return true;
+            };
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    return true;
+                };
+                let child = entry.path();
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(child);
+                    continue;
+                }
+                let rel = child
+                    .strip_prefix(&self.root)
+                    .ok()
+                    .and_then(|p| p.to_str())
+                    .map(|p| p.replace(std::path::MAIN_SEPARATOR, "/"));
+                if !rel.is_some_and(|r| deletes.contains(r.as_str())) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn apply(&self, entry: &Entry) -> Result<(), String> {

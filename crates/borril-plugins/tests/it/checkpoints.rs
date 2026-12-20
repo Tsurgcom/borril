@@ -353,6 +353,70 @@ async fn user_edits_before_an_earlier_restore_still_block_a_later_one() {
 }
 
 #[tokio::test]
+async fn a_restore_swaps_files_and_directories_of_the_same_name_in_one_call() {
+    let dir = TempDir::new();
+    dir.put("d", "old\n");
+    dir.put("e/f", "inner\n");
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![vec![(
+            "b",
+            "bash",
+            json!({ "command": "rm d && mkdir d && echo x > d/f && rm -r e && echo flat > e" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    assert_eq!(dir.get("d/f").unwrap(), "x\n");
+    assert_eq!(dir.get("e").unwrap(), "flat\n");
+
+    agent.session.undo(1).await.unwrap();
+    let plan = agent.restore(&[]).await;
+    assert!(plan.applied, "{plan:?}");
+    assert_eq!(dir.get("d").unwrap(), "old\n");
+    assert_eq!(dir.get("e/f").unwrap(), "inner\n");
+
+    agent.session.redo().await.unwrap();
+    let plan = agent.restore(&[]).await;
+    assert!(plan.applied, "{plan:?}");
+    assert_eq!(dir.get("d/f").unwrap(), "x\n");
+    assert_eq!(dir.get("e").unwrap(), "flat\n");
+    agent.rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restore_blocked_by_a_directory_it_cannot_remove_changes_nothing() {
+    let dir = TempDir::new();
+    dir.put(".gitignore", "*.log\n");
+    dir.put("d", "old\n");
+    dir.put("a.txt", "a0\n");
+    let agent = Agent::new(
+        plugin(&dir),
+        vec![vec![(
+            "b",
+            "bash",
+            json!({ "command": "echo a1 > a.txt && rm d && mkdir d && echo x > d/f && echo log > d/run.log" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    agent.session.undo(1).await.unwrap();
+    let error = agent
+        .session
+        .restore_files(RestoreRequest::default())
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("nothing was restored"),
+        "{error}"
+    );
+    assert_eq!(dir.get("a.txt").unwrap(), "a1\n");
+    assert_eq!(dir.get("d/f").unwrap(), "x\n");
+    assert_eq!(dir.get("d/run.log").unwrap(), "log\n");
+    agent.rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn files_the_agent_did_not_create_survive_and_ignored_ones_are_left_alone() {
     let dir = TempDir::new();
     dir.put(".gitignore", "build/\n");
