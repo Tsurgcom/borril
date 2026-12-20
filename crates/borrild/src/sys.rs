@@ -14,6 +14,62 @@ unsafe extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     #[cfg(target_os = "linux")]
     fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+    #[cfg(target_os = "linux")]
+    fn setrlimit(resource: i32, limit: *const ResourceLimit) -> i32;
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct ResourceLimit {
+    current: u64,
+    maximum: u64,
+}
+
+/// Lets this process allocate at most `bytes` more data memory than it holds now.
+///
+/// Sets `RLIMIT_DATA`, soft and hard, to the process's current data size from
+/// `/proc/self/status` plus `bytes`, so a later allocation past it fails. Other systems have
+/// no such limit and this does nothing there.
+///
+/// # Errors
+///
+/// Returns an error when the current size can't be read or the limit can't be set.
+#[cfg(target_os = "linux")]
+pub fn limit_data_memory(bytes: u64) -> io::Result<()> {
+    const RLIMIT_DATA: i32 = 2;
+    let status = std::fs::read_to_string("/proc/self/status")?;
+    let current_kib = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmData:"))
+        .and_then(|rest| {
+            rest.trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse::<u64>()
+                .ok()
+        })
+        .ok_or_else(|| io::Error::other("no VmData line in /proc/self/status"))?;
+    let total = current_kib.saturating_mul(1024).saturating_add(bytes);
+    let limit = ResourceLimit {
+        current: total,
+        maximum: total,
+    };
+    if unsafe { setrlimit(RLIMIT_DATA, &limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Lets this process allocate at most `bytes` more data memory than it holds now.
+///
+/// Other systems than Linux have no such limit and this does nothing there.
+///
+/// # Errors
+///
+/// Never fails on this system.
+#[cfg(not(target_os = "linux"))]
+pub fn limit_data_memory(_bytes: u64) -> io::Result<()> {
+    Ok(())
 }
 
 pub fn current_euid() -> u32 {
