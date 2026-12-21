@@ -43,7 +43,7 @@ examples/     Wasm plugin example (a workspace member)
 
 ## Checking a change
 
-Compute is limited. Build incrementally: check only the crate or test target you changed, never run builds in parallel or in the background, and in a fresh worktree skip builds unless the change requires one. Do not run workspace-wide builds, `cargo clippy` or the full test suite for an ordinary edit. `cargo fmt --all` and the ruff commands are cheap; run them anytime.
+Memory is limited. Limit build concurrency (for example `CARGO_BUILD_JOBS=2` or `cargo ... -j 2`) and avoid running multiple heavy `cargo` builds at once so RAM stays bounded. Build incrementally when only one crate or test target changed. `cargo fmt --all` and the ruff commands are cheap; run them anytime.
 
 | You changed | Run |
 | --- | --- |
@@ -109,7 +109,7 @@ uvx --from shellcheck-py==0.12.0.1 shellcheck .github/scripts/*.sh
 - **The main checkout.** Never run `git switch` in a checkout another agent may be using. Do not overwrite or stash another agent's uncommitted changes. If a pull conflicts with local work, ask before stashing; then pull and pop.
 - **Committing.** Commit only when the user asks, or when finishing work they asked you to commit. Check `git branch --show-current` first and stage explicit paths only. Subjects are imperative, in sentence case, with no prefix.
 - **Finishing a worktree branch.** Rebase onto the base branch, run the relevant checks, fast-forward the base branch from the main checkout with `git merge --ff-only <prefix>/<topic>`, then remove the worktree and branch. Merge only branches you created.
-- **Parallel agents.** When several agents work at once on changes the user asked to land as pull requests, they run no local cargo builds or tests (`cargo fmt` and ruff are fine). Each pushes its branch, opens the pull request against the base branch and watches CI (`gh pr checks <n> --watch`, `gh run view <id> --log-failed`), fixing and pushing until it passes.
+- **Parallel agents.** When several agents work at once, limit build concurrency (for example `CARGO_BUILD_JOBS=1` or `-j 1` per agent, or serialize `cargo` runs) so RAM stays bounded.
 - **Off limits unless the user asks.** Pushing, force-pushing, tags, pull requests, merging other agents' branches, `reset --hard`, `clean`, `stash` and `--no-verify`.
 
 ### Commits or branches you didn't make
