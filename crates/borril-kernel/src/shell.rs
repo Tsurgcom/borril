@@ -10,6 +10,8 @@ pub(crate) const INTERPRETERS: &[&str] = &[
     "nodejs",
     "deno",
     "bun",
+    "tsx",
+    "ts-node",
     "ruby",
     "irb",
     "perl",
@@ -17,6 +19,9 @@ pub(crate) const INTERPRETERS: &[&str] = &[
     "lua",
     "luajit",
     "tclsh",
+    "wish",
+    "guile",
+    "racket",
     "Rscript",
     "julia",
     "osascript",
@@ -32,6 +37,27 @@ pub(crate) const INTERPRETERS: &[&str] = &[
     "tcsh",
     "busybox",
 ];
+
+const VERSIONED_INTERPRETERS: &[&str] = &[
+    "python", "pypy", "node", "nodejs", "ruby", "perl", "php", "lua", "luajit", "tclsh", "wish",
+    "guile", "racket", "pwsh", "bash", "zsh", "ksh", "mksh", "fish",
+];
+
+fn is_versioned_interpreter(prog: &str) -> bool {
+    VERSIONED_INTERPRETERS.iter().any(|base| {
+        let Some(rest) = prog.strip_prefix(base) else {
+            return false;
+        };
+        let digits = rest.strip_suffix('t').unwrap_or(rest);
+        !digits.is_empty()
+            && digits.as_bytes()[0].is_ascii_digit()
+            && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    })
+}
+
+pub(crate) fn is_interpreter_or_shell(prog: &str) -> bool {
+    INTERPRETERS.contains(&prog) || SHELLS.contains(&prog) || is_versioned_interpreter(prog)
+}
 
 pub(crate) fn expand_home(raw: &str, home: Option<&str>) -> String {
     match home {
@@ -601,8 +627,9 @@ impl Cx<'_> {
     }
 }
 
-const SHELLS: &[&str] = &[
-    "bash", "sh", "zsh", "dash", "ksh", "fish", "csh", "tcsh", "ash", "busybox",
+pub(crate) const SHELLS: &[&str] = &[
+    "bash", "rbash", "sh", "zsh", "dash", "ksh", "mksh", "pdksh", "oksh", "fish", "csh", "tcsh",
+    "ash", "yash", "posh", "nu", "nushell", "xonsh", "elvish", "busybox",
 ];
 
 const DOWNLOADERS: &[&str] = &[
@@ -618,7 +645,7 @@ const DOWNLOADERS: &[&str] = &[
 ];
 
 fn runner(prog: &str) -> bool {
-    INTERPRETERS.contains(&prog) || matches!(prog, "eval" | "source" | ".")
+    is_interpreter_or_shell(prog) || matches!(prog, "eval" | "source" | ".")
 }
 
 fn decoder(prog: &str, args: &[String]) -> bool {

@@ -3948,7 +3948,13 @@ class BorrilClient:
         ]
 
     async def suggest_rule(
-        self, template_id: str, key: str, tool_name: str, args: Any
+        self,
+        template_id: str,
+        key: str,
+        tool_name: str,
+        args: Any,
+        *,
+        interaction_id: Optional[str] = None,
     ) -> Optional[str]:
         """Suggests the rule an "always allow" answer to an approval would add.
 
@@ -3957,20 +3963,23 @@ class BorrilClient:
             key: Key of the session.
             tool_name: The tool the approval is for.
             args: The call's arguments.
+            interaction_id: The pending approval's interaction ID, when known,
+                so proxied subagent approvals resolve against the subagent's
+                template.
 
         Returns:
             A rule such as `bash(git status *)=allow`, or `None` for a shell
             command with several parts or one no prefix rule describes safely.
         """
-        res = await self._rpc(
-            "instance.suggest_rule",
-            {
-                "template_id": template_id,
-                "key": key,
-                "tool_name": tool_name,
-                "args": args,
-            },
-        )
+        params: dict[str, Any] = {
+            "template_id": template_id,
+            "key": key,
+            "tool_name": tool_name,
+            "args": args,
+        }
+        if interaction_id is not None:
+            params["interaction_id"] = interaction_id
+        res = await self._rpc("instance.suggest_rule", params)
         rule = res.get("rule")
         return None if rule is None else str(rule)
 

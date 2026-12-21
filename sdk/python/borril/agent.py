@@ -551,7 +551,11 @@ class Session:
         if not isinstance(tool_name, str):
             return None
         return await self._agent.client.suggest_rule(
-            self.template_id, self.key, tool_name, payload.get("args")
+            self.template_id,
+            self.key,
+            tool_name,
+            payload.get("args"),
+            interaction_id=suspended.interaction_id,
         )
 
     async def approve_always(

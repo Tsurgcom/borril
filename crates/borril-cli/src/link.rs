@@ -488,6 +488,7 @@ impl Link {
                         json!({
                             "template_id": self.id.template_id,
                             "key": self.id.key,
+                            "interaction_id": interaction.interaction_id,
                             "tool_name": interaction.payload.get("tool_name").cloned().unwrap_or(Value::Null),
                             "args": interaction.payload.get("args").cloned().unwrap_or(Value::Null),
                         }),

@@ -322,23 +322,82 @@ impl RuntimeInner {
         out
     }
 
+    pub(crate) async fn interaction_template(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+    ) -> String {
+        if !interaction_id.is_empty() {
+            let key = (instance_id.canonical(), interaction_id.to_string());
+            if let Some(template_id) = self
+                .proxied_interactions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .map(|entry| entry.template_id.clone())
+            {
+                return template_id;
+            }
+            let own_match = self
+                .store
+                .inspect_instance(instance_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|info| info.suspended_interaction)
+                .is_some_and(|pending| pending.interaction_id == interaction_id);
+            if own_match {
+                return instance_id.template_id.clone();
+            }
+            if let Ok(tree) = self.store.subagent_tree(instance_id).await {
+                for sub_id in tree {
+                    if sub_id == *instance_id {
+                        continue;
+                    }
+                    if let Ok(Some(record)) = self.store.subagent(&sub_id.key).await
+                        && record.status == crate::store::SubagentStatus::Waiting
+                        && matches!(
+                            &record.outcome,
+                            Some(borril_kernel::TurnOutcome::Suspended { interaction, .. })
+                                if interaction.interaction_id == interaction_id
+                        )
+                    {
+                        return record.template_id;
+                    }
+                }
+            }
+        }
+        instance_id.template_id.clone()
+    }
+
     pub(crate) async fn rule_subject_for(
         &self,
         template_id: &str,
         tool_name: &str,
-    ) -> Option<RuleSubject> {
-        if let Some(entry) = self.templates.read().await.get(template_id)
-            && let Some(meta) = entry.plugin_tool_meta.get(tool_name)
-            && meta.rule_subject.is_some()
-        {
-            return meta.rule_subject.clone();
+    ) -> Option<Option<RuleSubject>> {
+        let entry = self.templates.read().await.get(template_id).cloned()?;
+        if let Some(meta) = entry.plugin_tool_meta.get(tool_name) {
+            let subject = match &meta.rule_subject {
+                Some(subject) => Some(subject.clone()),
+                None => self
+                    .tools
+                    .read()
+                    .await
+                    .meta
+                    .get(tool_name)
+                    .and_then(|m| m.rule_subject.clone()),
+            };
+            return Some(subject);
         }
-        self.tools
+        entry.spec.tool(tool_name)?;
+        let subject = self
+            .tools
             .read()
             .await
             .meta
             .get(tool_name)
-            .and_then(|meta| meta.rule_subject.clone())
+            .and_then(|m| m.rule_subject.clone());
+        Some(subject)
     }
 }
 
@@ -484,9 +543,9 @@ impl BorrilRuntime {
     /// first two words for a shell tool, such as `bash(git status*)`, the exact path or value
     /// for other tools that declare a rule subject, or the bare tool name.
     ///
-    /// Returns `None` when the interaction is not a tool approval, or for a shell command
-    /// with several parts or one the rule parser can't vouch for, which no prefix rule
-    /// describes safely.
+    /// Returns `None` when the interaction is not a tool approval, when the tool is not known
+    /// to the template that made the call, or for a shell command with several parts or one
+    /// the rule parser can't vouch for, which no prefix rule describes safely.
     pub async fn suggested_rule(
         &self,
         instance_id: &InstanceId,
@@ -498,10 +557,14 @@ impl BorrilRuntime {
             .get("args")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
+        let template_id = self
+            .inner()
+            .interaction_template(instance_id, &interaction.interaction_id)
+            .await;
         let subject = self
             .inner()
-            .rule_subject_for(&instance_id.template_id, tool_name)
-            .await;
+            .rule_subject_for(&template_id, tool_name)
+            .await?;
         borril_kernel::suggest_rule(tool_name, &args, subject.as_ref(), home_dir().as_deref())
     }
 }
