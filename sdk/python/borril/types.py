@@ -6,7 +6,16 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Optional, Sequence, TypedDict
+from typing import (
+    Any,
+    Awaitable,
+    Callable,
+    Mapping,
+    Optional,
+    Sequence,
+    TypedDict,
+    Union,
+)
 
 from .dialogs import (
     CONFIRMATION_REQUIRED_CODE,
@@ -1474,6 +1483,152 @@ class CoreProfileSchema:
 
 
 @dataclass(frozen=True)
+class NotebookConfig:
+    """Limits and options for an agent's per-session store-backed notebook.
+
+    Attributes:
+        max_file_bytes: Maximum UTF-8 byte length of one notebook document.
+        max_total_bytes: Maximum combined bytes across all documents of one session.
+        max_files: Maximum number of documents in one session's notebook.
+        max_pinned_bytes: Maximum combined bytes of pinned documents frozen into
+            each epoch's Layer 2 session context.
+        route_uploads_over_bytes: When set, inbound UTF-8 text uploads of at
+            least this many bytes are saved under `%/uploads/...` and replaced
+            with a compact pointer. `None` disables upload routing.
+        expand_macros: When `True`, `%name` tokens in incoming user messages
+            expand matching notebook documents with provenance tracking.
+        send_file: When `True`, exposes the `send_file` tool so the model can
+            deliver files as durable turn artifacts.
+    """
+
+    max_file_bytes: Optional[int] = None
+    max_total_bytes: Optional[int] = None
+    max_files: Optional[int] = None
+    max_pinned_bytes: Optional[int] = None
+    route_uploads_over_bytes: Optional[int] = None
+    expand_macros: Optional[bool] = None
+    send_file: Optional[bool] = None
+
+    def to_wire(self) -> dict[str, Any]:
+        """Returns this notebook config as the wire dictionary sent to the daemon."""
+        out: dict[str, Any] = {}
+        if self.max_file_bytes is not None:
+            out["max_file_bytes"] = self.max_file_bytes
+        if self.max_total_bytes is not None:
+            out["max_total_bytes"] = self.max_total_bytes
+        if self.max_files is not None:
+            out["max_files"] = self.max_files
+        if self.max_pinned_bytes is not None:
+            out["max_pinned_bytes"] = self.max_pinned_bytes
+        if self.route_uploads_over_bytes is not None:
+            out["route_uploads_over_bytes"] = self.route_uploads_over_bytes
+        if self.expand_macros is not None:
+            out["expand_macros"] = self.expand_macros
+        if self.send_file is not None:
+            out["send_file"] = self.send_file
+        return out
+
+
+@dataclass(frozen=True)
+class NotebookDoc:
+    """One UTF-8 text document stored in a session's notebook.
+
+    Attributes:
+        instance_id: Canonical instance id that owns the document.
+        path: Normalized relative path inside the notebook.
+        content: Full UTF-8 document text.
+        byte_len: UTF-8 byte length of `content`.
+        rev: 8-character lowercase hex revision token.
+        pinned: Whether this document is pinned into Layer 2 epoch baselines.
+        last_writer: Provenance of the latest write: `"user"` or `"model"`.
+        created_at_ms: Creation time in epoch milliseconds.
+        updated_at_ms: Last modification time in epoch milliseconds.
+    """
+
+    instance_id: str
+    path: str
+    content: str
+    byte_len: int
+    rev: str
+    pinned: bool
+    last_writer: str
+    created_at_ms: int
+    updated_at_ms: int
+
+    @classmethod
+    def from_wire(cls, raw: Mapping[str, Any]) -> "NotebookDoc":
+        """Builds a `NotebookDoc` from the daemon's wire dictionary."""
+        return cls(
+            instance_id=str(raw["instance_id"]),
+            path=str(raw["path"]),
+            content=str(raw["content"]),
+            byte_len=int(raw["byte_len"]),
+            rev=str(raw["rev"]),
+            pinned=bool(raw["pinned"]),
+            last_writer=str(raw["last_writer"]),
+            created_at_ms=int(raw["created_at_ms"]),
+            updated_at_ms=int(raw["updated_at_ms"]),
+        )
+
+
+@dataclass(frozen=True)
+class NotebookEntry:
+    """Metadata for one notebook document without its body text.
+
+    Attributes:
+        path: Normalized relative path inside the notebook.
+        byte_len: UTF-8 byte length of the document.
+        rev: 8-character lowercase hex revision token.
+        pinned: Whether this document is pinned into Layer 2 epoch baselines.
+        last_writer: Provenance of the latest write: `"user"` or `"model"`.
+        created_at_ms: Creation time in epoch milliseconds.
+        updated_at_ms: Last modification time in epoch milliseconds.
+    """
+
+    path: str
+    byte_len: int
+    rev: str
+    pinned: bool
+    last_writer: str
+    created_at_ms: int
+    updated_at_ms: int
+
+    @classmethod
+    def from_wire(cls, raw: Mapping[str, Any]) -> "NotebookEntry":
+        """Builds a `NotebookEntry` from the daemon's wire dictionary."""
+        return cls(
+            path=str(raw["path"]),
+            byte_len=int(raw["byte_len"]),
+            rev=str(raw["rev"]),
+            pinned=bool(raw["pinned"]),
+            last_writer=str(raw["last_writer"]),
+            created_at_ms=int(raw["created_at_ms"]),
+            updated_at_ms=int(raw["updated_at_ms"]),
+        )
+
+
+@dataclass(frozen=True)
+class NotebookUsage:
+    """Aggregate document count and byte usage for one session's notebook.
+
+    Attributes:
+        file_count: Number of documents stored in the session's notebook.
+        total_bytes: Combined UTF-8 bytes across all documents.
+    """
+
+    file_count: int
+    total_bytes: int
+
+    @classmethod
+    def from_wire(cls, raw: Mapping[str, Any]) -> "NotebookUsage":
+        """Builds a `NotebookUsage` from the daemon's wire dictionary."""
+        return cls(
+            file_count=int(raw.get("file_count", 0)),
+            total_bytes=int(raw.get("total_bytes", 0)),
+        )
+
+
+@dataclass(frozen=True)
 class Template:
     """A low-level agent template description sent to the daemon.
 
@@ -1547,6 +1702,7 @@ class Template:
     project_instructions: Optional[dict[str, str]] = None
     environment: PromptChoice = "default"
     surface: Optional[str] = None
+    notebook: Optional[Union[bool, NotebookConfig]] = None
 
     def to_wire(self, resolved_tools: Optional[list[str]] = None) -> dict[str, Any]:
         """Returns this template as the wire dictionary sent to the daemon.
@@ -1590,6 +1746,12 @@ class Template:
             wire["time"] = self.time.to_wire()
         if self.plugins:
             wire["plugins"] = list(self.plugins)
+        if self.notebook is not None:
+            wire["notebook"] = (
+                self.notebook.to_wire()
+                if isinstance(self.notebook, NotebookConfig)
+                else bool(self.notebook)
+            )
         if self.manage_subagents:
             wire["manage_subagents"] = True
         wire.update(

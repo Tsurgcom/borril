@@ -3811,10 +3811,114 @@ async fn notebook_documents_persist_list_pin_and_erase_with_instance<B: Conforma
             .unwrap()
     );
 
+    let cas_dup = NotebookDoc {
+        instance_id: a.canonical(),
+        path: "heartbeat.md".into(),
+        content: "conflict".into(),
+        byte_len: 8,
+        rev: "99999999".into(),
+        pinned: false,
+        last_writer: NotebookWriter::User,
+        created_at_ms: 235,
+        updated_at_ms: 235,
+    };
+    assert!(!store.notebook_put_if_rev(&cas_dup, Some("")).await.unwrap());
+    let cas_new = NotebookDoc {
+        path: "cas_only.md".into(),
+        ..cas_dup
+    };
+    assert!(store.notebook_put_if_rev(&cas_new, Some("")).await.unwrap());
+    assert!(
+        !store
+            .notebook_put_if_rev(&cas_new, Some("00000000"))
+            .await
+            .unwrap()
+    );
+    let cas_updated = NotebookDoc {
+        content: "updated".into(),
+        byte_len: 7,
+        rev: "aaaaaaaa".into(),
+        updated_at_ms: 236,
+        ..cas_new
+    };
+    assert!(
+        store
+            .notebook_put_if_rev(&cas_updated, Some("99999999"))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        store
+            .notebook_get(&a, "cas_only.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .rev,
+        "aaaaaaaa"
+    );
+    assert!(store.notebook_delete(&a, "cas_only.md").await.unwrap());
+
+    let hydrated = store
+        .claim_and_hydrate(&a, "boot-a", 60_000, 240)
+        .await
+        .unwrap();
+    let forked = InstanceId::new("assistant", "ada-fork");
+    store.fork_instance(&a, &forked, true, 250).await.unwrap();
+    let forked_hb = store
+        .notebook_get(&forked, "heartbeat.md")
+        .await
+        .unwrap()
+        .expect("fork must copy notebook_files");
+    assert_eq!(forked_hb.content, "# Heartbeat\n- check calendar\n");
+    assert!(forked_hb.pinned);
+    assert_eq!(forked_hb.last_writer, NotebookWriter::Model);
+    assert_eq!(store.notebook_list(&forked, None).await.unwrap().len(), 2);
+
+    let file_sent = HostEvent::FileSent {
+        turn_id: "t-send".into(),
+        call_id: "c-send".into(),
+        artifact_id: "art-1".into(),
+        path: "%/heartbeat.md".into(),
+        filename: "heartbeat.md".into(),
+        media_type: "text/markdown; charset=utf-8".into(),
+        encoding: "utf-8".into(),
+        byte_len: 10,
+        sha256: "deadbeef".into(),
+        caption: Some("cap".into()),
+    };
+    assert!(matches!(
+        store
+            .append_durable_event_fenced(&a, hydrated.fence + 99, &file_sent, 261)
+            .await,
+        Err(StoreError::FenceLost { .. })
+    ));
+    let seq = store
+        .append_durable_event_fenced(&a, hydrated.fence, &file_sent, 262)
+        .await
+        .unwrap();
+    let replayed = store
+        .events_since(&a, seq.saturating_sub(1), 10)
+        .await
+        .unwrap();
+    assert!(
+        replayed
+            .iter()
+            .any(|r| r.event_seq == seq && r.event == file_sent),
+        "{replayed:?}"
+    );
+
     let deletion = store.delete_instance(&a, "boot-a", 300).await.unwrap();
     assert!(deletion.existed);
     assert!(store.notebook_list(&a, None).await.unwrap().is_empty());
     assert_eq!(store.notebook_usage(&a).await.unwrap().file_count, 0);
+    assert!(
+        store
+            .notebook_get(&forked, "heartbeat.md")
+            .await
+            .unwrap()
+            .is_some(),
+        "deleting source must leave forked notebook intact"
+    );
     assert!(
         store
             .notebook_get(&b, "heartbeat.md")

@@ -1029,6 +1029,16 @@ pub trait BorrilStore: Send + Sync {
         now_ms: u64,
     ) -> Result<(), StoreError>;
 
+    /// Appends one durable host event to `instance_id`'s event log, fenced by `expected_fence`,
+    /// returning its assigned `event_seq`.
+    async fn append_durable_event_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        event: &HostEvent,
+        now_ms: u64,
+    ) -> Result<u64, StoreError>;
+
     #[allow(clippy::too_many_arguments)]
     async fn commit_turn_fenced(
         &self,
@@ -1688,6 +1698,24 @@ pub trait BorrilStore: Send + Sync {
     ///
     /// Returns [`StoreError`] when the store cannot write.
     async fn notebook_put(&self, doc: &NotebookDoc) -> Result<(), StoreError>;
+
+    /// Atomically creates or updates a notebook document only when its current revision matches
+    /// `expected_rev`.
+    ///
+    /// - `None` writes unconditionally (identical to [`notebook_put`](Self::notebook_put)).
+    /// - `Some("")` succeeds only if the path does not yet exist (create-only).
+    /// - `Some(rev)` succeeds only if the path currently exists with revision `rev`.
+    ///
+    /// Returns `Ok(true)` when the write was applied, or `Ok(false)` on a revision conflict.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] when the store cannot write.
+    async fn notebook_put_if_rev(
+        &self,
+        doc: &NotebookDoc,
+        expected_rev: Option<&str>,
+    ) -> Result<bool, StoreError>;
 
     /// Deletes one notebook document for `instance_id`, returning whether a row was removed.
     ///

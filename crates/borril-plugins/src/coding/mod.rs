@@ -13,11 +13,16 @@ pub use checkpoints::Checkpoints;
 pub use shell::OsSandbox;
 
 use crate::blocking::spawn_blocking_tool;
+use async_trait::async_trait;
 use borril_kernel::{
     InstanceId, PermissionRule, RuleAction, RuleScope, RuleSubject, RuleVerdict, ScopedRule,
     TrustLevel,
 };
-use borril_runtime::{Permission, Plugin, PluginRegistrar, ToolCx, ToolError, ToolOutput, tool_fn};
+use borril_runtime::text_edit::{LineRange, TextReplacement};
+use borril_runtime::{
+    FileRoot, FileRootContent, NotebookGrep, NotebookGrepMode, Permission, Plugin, PluginRegistrar,
+    ToolCx, ToolError, ToolOutput, is_notebook_path, tool_fn,
+};
 use files::{LineReplacement, Replacement};
 use paths::{Project, Refusal};
 use schemars::JsonSchema;
@@ -31,20 +36,268 @@ use std::time::Duration;
 
 const CALL_MARGIN: Duration = Duration::from_secs(5);
 const SNAPSHOT_LIMIT: Duration = Duration::from_secs(600);
+const MAX_TRANSFER_BYTES: u64 = 16 * 1024 * 1024;
+const COVERED_NOTEBOOK_TOOLS: &[&str] = &[
+    "read",
+    "write",
+    "edit",
+    "edit_lines",
+    "multi_edit",
+    "multi_edit_lines",
+    "glob",
+    "grep",
+    "list",
+];
+
+fn check_transfer_rule(
+    cx: &ToolCx,
+    tool: &str,
+    subject: &RuleSubject,
+    raw: &str,
+    real: &Path,
+) -> Result<(), ToolError> {
+    for candidate in [raw.to_string(), real.display().to_string()] {
+        match cx.rule_verdict(tool, &json!({ "path": candidate }), Some(subject)) {
+            RuleVerdict::Deny(rule) => {
+                return Err(ToolError::model(format!(
+                    "Not run: permission rule {rule} denies {tool} on {raw}."
+                )));
+            }
+            RuleVerdict::Ask if !cx.approved_by_person => {
+                return Err(ToolError::model(format!(
+                    "Not run: a permission rule asks before {tool} on {raw}."
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+struct CodingFileRoot {
+    project: Arc<Project>,
+    secrets: Arc<Vec<ScopedRule>>,
+    checkpoints: Option<Arc<checkpoints::Store>>,
+    ask_outside: bool,
+}
+
+#[async_trait]
+impl FileRoot for CodingFileRoot {
+    fn label(&self) -> &str {
+        "the project directory"
+    }
+
+    fn covered_notebook_tools(&self) -> &'static [&'static str] {
+        COVERED_NOTEBOOK_TOOLS
+    }
+
+    fn write_permission(&self) -> Permission {
+        Permission::AskIfMutating
+    }
+
+    fn same_path(&self, _cx: &ToolCx, a: &str, b: &str) -> Result<bool, ToolError> {
+        Ok(self.project.resolve_real(a) == self.project.resolve_real(b))
+    }
+
+    async fn read_text(
+        &self,
+        cx: &ToolCx,
+        raw: &str,
+        max_bytes: usize,
+        for_move: bool,
+    ) -> Result<String, ToolError> {
+        let read_subject = path_subject(&self.project.root, "path", false, self.ask_outside);
+        let write_subject = path_subject(&self.project.root, "path", true, self.ask_outside);
+        let p = guarded(
+            &self.project,
+            cx,
+            if for_move { "write" } else { "read" },
+            if for_move {
+                write_subject.clone()
+            } else {
+                read_subject.clone()
+            },
+        );
+        let secrets = self.secrets.clone();
+        let cx = cx.clone();
+        let raw = raw.to_string();
+        spawn_blocking_tool(move || {
+            let resolved = if for_move {
+                p.resolve_for_write(&raw)?
+            } else {
+                p.resolve(&raw)?
+            };
+            check_transfer_rule(&cx, "read", &read_subject, &raw, &resolved.real)?;
+            if for_move {
+                check_transfer_rule(&cx, "write", &write_subject, &raw, &resolved.real)?;
+            }
+            if is_secret(&secrets, &read_subject, &resolved.real) {
+                return Err(ToolError::model(format!(
+                    "Not copied: {} holds secrets and cannot be copied or moved by this tool.",
+                    p.show(&resolved.real)
+                )));
+            }
+            let meta = std::fs::metadata(&resolved.real)
+                .map_err(|e| ToolError::model(format!("{}: {e}", p.show(&resolved.real))))?;
+            if !meta.is_file() {
+                return Err(ToolError::model(format!(
+                    "{} is not a regular file",
+                    p.show(&resolved.real)
+                )));
+            }
+            let limit = (max_bytes as u64).min(MAX_TRANSFER_BYTES);
+            if meta.len() > limit {
+                return Err(ToolError::model(format!(
+                    "{} is {} bytes, over the {} byte transfer limit",
+                    p.show(&resolved.real),
+                    meta.len(),
+                    limit
+                )));
+            }
+            let bytes = std::fs::read(&resolved.real)
+                .map_err(|e| ToolError::model(format!("{}: {e}", p.show(&resolved.real))))?;
+            if files::looks_binary(&bytes) {
+                return Err(ToolError::model(format!(
+                    "{} is a binary file and cannot be copied as UTF-8 text",
+                    p.show(&resolved.real)
+                )));
+            }
+            String::from_utf8(bytes).map_err(|_| {
+                ToolError::model(format!(
+                    "{} is not valid UTF-8 text",
+                    p.show(&resolved.real)
+                ))
+            })
+        })
+        .await
+    }
+
+    async fn read_for_send(
+        &self,
+        cx: &ToolCx,
+        raw: &str,
+        max_bytes: usize,
+    ) -> Result<FileRootContent, ToolError> {
+        let read_subject = path_subject(&self.project.root, "path", false, self.ask_outside);
+        let p = guarded(&self.project, cx, "read", read_subject.clone());
+        let secrets = self.secrets.clone();
+        let cx = cx.clone();
+        let raw = raw.to_string();
+        spawn_blocking_tool(move || {
+            let resolved = p.resolve(&raw)?;
+            check_transfer_rule(&cx, "read", &read_subject, &raw, &resolved.real)?;
+            if is_secret(&secrets, &read_subject, &resolved.real) {
+                return Err(ToolError::model(format!(
+                    "Not sent: {} holds secrets and cannot be sent by this tool.",
+                    p.show(&resolved.real)
+                )));
+            }
+            let meta = std::fs::metadata(&resolved.real)
+                .map_err(|e| ToolError::model(format!("{}: {e}", p.show(&resolved.real))))?;
+            if !meta.is_file() {
+                return Err(ToolError::model(format!(
+                    "{} is not a regular file",
+                    p.show(&resolved.real)
+                )));
+            }
+            let limit = (max_bytes as u64).min(MAX_TRANSFER_BYTES);
+            if meta.len() > limit {
+                return Err(ToolError::model(format!(
+                    "{} is {} bytes, over the {} byte send_file limit",
+                    p.show(&resolved.real),
+                    meta.len(),
+                    limit
+                )));
+            }
+            let bytes = std::fs::read(&resolved.real)
+                .map_err(|e| ToolError::model(format!("{}: {e}", p.show(&resolved.real))))?;
+            if !files::looks_binary(&bytes)
+                && let Ok(text) = String::from_utf8(bytes.clone())
+            {
+                return Ok(FileRootContent::Text(text));
+            }
+            Ok(FileRootContent::Binary(bytes))
+        })
+        .await
+    }
+
+    async fn write_text(
+        &self,
+        cx: &ToolCx,
+        raw: &str,
+        content: &str,
+    ) -> Result<ToolOutput, ToolError> {
+        let read_subject = path_subject(&self.project.root, "path", false, self.ask_outside);
+        let write_subject = path_subject(&self.project.root, "path", true, self.ask_outside);
+        let real = self.project.resolve_real(raw);
+        check_transfer_rule(cx, "write", &write_subject, raw, &real)?;
+        checkpoints::before_change(&self.checkpoints, &cx.session, &cx.session_turn_id).await;
+        let p = guarded(&self.project, cx, "write", write_subject);
+        let secrets = self.secrets.clone();
+        let known = cx.known_secret_values().to_vec();
+        let raw = raw.to_string();
+        let content = content.to_string();
+        spawn_blocking_tool(move || {
+            let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
+            files::write(&p, &raw, &content, &secret, &known)
+        })
+        .await
+    }
+
+    async fn remove_file(&self, cx: &ToolCx, raw: &str) -> Result<(), ToolError> {
+        let read_subject = path_subject(&self.project.root, "path", false, self.ask_outside);
+        let write_subject = path_subject(&self.project.root, "path", true, self.ask_outside);
+        let p = guarded(&self.project, cx, "write", write_subject.clone());
+        checkpoints::before_change(&self.checkpoints, &cx.session, &cx.session_turn_id).await;
+        let secrets = self.secrets.clone();
+        let cx = cx.clone();
+        let raw = raw.to_string();
+        spawn_blocking_tool(move || {
+            let resolved = p.resolve_for_write(&raw)?;
+            check_transfer_rule(&cx, "write", &write_subject, &raw, &resolved.real)?;
+            if is_secret(&secrets, &read_subject, &resolved.real) {
+                return Err(ToolError::model(format!(
+                    "Not removed: {} holds secrets and cannot be moved by this tool.",
+                    p.show(&resolved.real)
+                )));
+            }
+            let meta = std::fs::metadata(&resolved.real)
+                .map_err(|e| ToolError::model(format!("{}: {e}", p.show(&resolved.real))))?;
+            if !meta.is_file() {
+                return Err(ToolError::model(format!(
+                    "{} is not a regular file",
+                    p.show(&resolved.real)
+                )));
+            }
+            std::fs::remove_file(&resolved.real)
+                .map_err(|e| ToolError::model(format!("{}: {e}", p.show(&resolved.real))))
+        })
+        .await
+    }
+}
 
 /// Read a text file as numbered lines (`line<TAB>text`) with a short file revision (`rev`).
-/// Reads up to 2000 lines or 16 KiB per call (`next_offset` marks more lines). Use `grep` to
-/// locate regions first and pass `offset`/`limit` on large files. Masked secrets show as `***`.
+/// Reads up to 2000 lines or 16 KiB per call (`next_offset` marks more lines). Use `outline: true`
+/// to list symbols/headings with line numbers on unfamiliar files, or `ranges` to fetch multiple
+/// disjoint line ranges in one call. Masked secrets show as `***`.
 #[derive(Deserialize, JsonSchema)]
 struct ReadArgs {
     /// File path (relative to project root or absolute; `~` is home).
     path: String,
-    /// 1-based start line (default 1).
+    /// 1-based start line (default 1). Mutually exclusive with `ranges` and `outline`.
     #[serde(default)]
     offset: Option<usize>,
-    /// Maximum lines to return (default 2000).
+    /// Maximum lines to return (default 2000). Mutually exclusive with `ranges` and `outline`.
     #[serde(default)]
     limit: Option<usize>,
+    /// Disjoint 1-based inclusive line ranges to read in one call. Mutually exclusive with
+    /// `offset`, `limit`, and `outline`.
+    #[serde(default)]
+    ranges: Option<Vec<LineRange>>,
+    /// Return only structural symbols/headings with their line numbers instead of full text.
+    /// Mutually exclusive with `offset`, `limit`, and `ranges`.
+    #[serde(default)]
+    outline: bool,
 }
 
 /// Inspect a local PNG, JPEG, GIF, or WebP image file (up to 5 MiB) visually. Useful for
@@ -55,14 +308,18 @@ struct ViewImageArgs {
     path: String,
 }
 
-/// Create or replace a whole file. Missing parent directories are created. Prefer `edit` for
-/// partial changes.
+/// Create, replace, or append to a file. Missing parent directories are created. Set
+/// `append: true` to append text to the end of a file (creating it if missing) without reading
+/// it first. Prefer `edit` or `edit_lines` for partial replacements.
 #[derive(Deserialize, JsonSchema)]
 struct WriteArgs {
     /// File path (relative to project root or absolute).
     path: String,
-    /// Full new file content.
+    /// UTF-8 content to write (or append when `append` is true).
     content: String,
+    /// Append `content` to the end of the file instead of overwriting (default false).
+    #[serde(default)]
+    append: bool,
 }
 
 /// Replace exact text in a project file. Copy `old_string` verbatim (without `line<TAB>`
@@ -819,12 +1076,33 @@ impl Plugin for CodingPlugin {
                 let secrets = s.clone();
                 let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
+                    if is_notebook_path(&args.path)
+                        && let Some(nb) = cx.notebook()
+                    {
+                        return nb
+                            .read_with(
+                                &args.path,
+                                args.offset,
+                                args.limit,
+                                args.ranges.as_deref(),
+                                args.outline,
+                            )
+                            .await;
+                    }
                     let p = guarded(&p, &cx, "read", subject.clone());
                     let known = cx.known_secret_values().to_vec();
                     let (result, found) = spawn_blocking_tool(move || {
                         let secret = |real: &Path| is_secret(&secrets, &subject, real);
-                        let result =
-                            files::read(&p, &args.path, args.offset, args.limit, &secret, &known)?;
+                        let result = files::read_with(
+                            &p,
+                            &args.path,
+                            args.offset,
+                            args.limit,
+                            args.ranges.as_deref(),
+                            args.outline,
+                            &secret,
+                            &known,
+                        )?;
                         let found = secret_file(&p, &secrets, &subject, &args.path);
                         Ok((result, found))
                     })
@@ -872,12 +1150,17 @@ impl Plugin for CodingPlugin {
             let read_subject = rs.clone();
             let subject = path_subject(&p.root, "path", true, ask_outside);
             async move {
+                if is_notebook_path(&args.path)
+                    && let Some(nb) = cx.notebook()
+                {
+                    return nb.write_with(&args.path, &args.content, args.append).await;
+                }
                 checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
                 let p = guarded(&p, &cx, "write", subject);
                 let known = cx.known_secret_values().to_vec();
                 let result = spawn_blocking_tool(move || {
                     let secret = |real: &Path| is_secret(&secrets, &read_subject, real);
-                    files::write(&p, &args.path, &args.content, &secret, &known)
+                    files::write_with(&p, &args.path, &args.content, args.append, &secret, &known)
                 })
                 .await?;
                 Ok::<_, ToolError>(result)
@@ -902,6 +1185,16 @@ impl Plugin for CodingPlugin {
             let read_subject = rs.clone();
             let subject = path_subject(&p.root, "path", true, ask_outside);
             async move {
+                if is_notebook_path(&args.path)
+                    && let Some(nb) = cx.notebook()
+                {
+                    let rep = TextReplacement {
+                        old_string: args.old_string,
+                        new_string: args.new_string,
+                        replace_all: args.replace_all,
+                    };
+                    return nb.edit(&args.path, &rep).await;
+                }
                 checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
                 let p = guarded(&p, &cx, "edit", subject);
                 let replacement = Replacement {
@@ -937,6 +1230,19 @@ impl Plugin for CodingPlugin {
             let read_subject = rs.clone();
             let subject = path_subject(&p.root, "path", true, ask_outside);
             async move {
+                if is_notebook_path(&args.path)
+                    && let Some(nb) = cx.notebook()
+                {
+                    return nb
+                        .edit_lines(
+                            &args.path,
+                            &args.rev,
+                            args.start_line,
+                            args.end_line,
+                            &args.new_string,
+                        )
+                        .await;
+                }
                 checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
                 let p = guarded(&p, &cx, "edit_lines", subject);
                 let known = cx.known_secret_values().to_vec();
@@ -978,6 +1284,13 @@ impl Plugin for CodingPlugin {
                 let read_subject = rs.clone();
                 let subject = path_subject(&p.root, "path", true, ask_outside);
                 async move {
+                    if is_notebook_path(&args.path)
+                        && let Some(nb) = cx.notebook()
+                    {
+                        return nb
+                            .multi_edit_lines(&args.path, &args.rev, &args.edits)
+                            .await;
+                    }
                     checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
                     let p = guarded(&p, &cx, "multi_edit_lines", subject);
                     let known = cx.known_secret_values().to_vec();
@@ -1016,6 +1329,20 @@ impl Plugin for CodingPlugin {
             let read_subject = rs.clone();
             let subject = path_subject(&p.root, "path", true, ask_outside);
             async move {
+                if is_notebook_path(&args.path)
+                    && let Some(nb) = cx.notebook()
+                {
+                    let edits: Vec<TextReplacement> = args
+                        .edits
+                        .into_iter()
+                        .map(|e| TextReplacement {
+                            old_string: e.old_string,
+                            new_string: e.new_string,
+                            replace_all: e.replace_all,
+                        })
+                        .collect();
+                    return nb.multi_edit(&args.path, &edits).await;
+                }
                 checkpoints::before_change(&cp, &cx.session, &cx.session_turn_id).await;
                 let p = guarded(&p, &cx, "multi_edit", subject);
                 let known = cx.known_secret_values().to_vec();
@@ -1043,6 +1370,12 @@ impl Plugin for CodingPlugin {
                 let secrets = s.clone();
                 let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
+                    if (args.path.as_deref().is_some_and(is_notebook_path)
+                        || is_notebook_path(&args.pattern))
+                        && let Some(nb) = cx.notebook()
+                    {
+                        return nb.glob(&args.pattern, args.path.as_deref()).await;
+                    }
                     let p = guarded(&p, &cx, "glob", subject.clone());
                     let result = spawn_blocking_tool(move || {
                         let protected =
@@ -1056,7 +1389,7 @@ impl Plugin for CodingPlugin {
                         )
                     })
                     .await?;
-                    Ok::<_, ToolError>(result)
+                    Ok::<_, ToolError>(ToolOutput::json(result))
                 }
             })
             .read_only()
@@ -1071,6 +1404,26 @@ impl Plugin for CodingPlugin {
                 let secrets = s.clone();
                 let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
+                    if args.path.as_deref().is_some_and(is_notebook_path)
+                        && let Some(nb) = cx.notebook()
+                    {
+                        let mode = match args.output_mode {
+                            OutputMode::FilesWithMatches => NotebookGrepMode::FilesWithMatches,
+                            OutputMode::Content => NotebookGrepMode::Content,
+                            OutputMode::Count => NotebookGrepMode::Count,
+                        };
+                        return nb
+                            .grep(NotebookGrep {
+                                pattern: &args.pattern,
+                                path: args.path.as_deref(),
+                                glob: args.glob.as_deref(),
+                                mode,
+                                case_insensitive: args.case_insensitive,
+                                context: args.context,
+                                max_results: args.max_results,
+                            })
+                            .await;
+                    }
                     let p = guarded(&p, &cx, "grep", subject.clone());
                     let known = cx.known_secret_values().to_vec();
                     let result = spawn_blocking_tool(move || {
@@ -1092,7 +1445,7 @@ impl Plugin for CodingPlugin {
                         )
                     })
                     .await?;
-                    Ok::<_, ToolError>(result)
+                    Ok::<_, ToolError>(ToolOutput::json(result))
                 }
             })
             .read_only()
@@ -1108,6 +1461,13 @@ impl Plugin for CodingPlugin {
                 let secrets = s.clone();
                 let subject = path_subject(&p.root, "path", false, ask_outside);
                 async move {
+                    if args.path.as_deref().is_some_and(is_notebook_path)
+                        && let Some(nb) = cx.notebook()
+                    {
+                        return nb
+                            .list(args.path.as_deref(), args.depth.unwrap_or(1).clamp(1, 5))
+                            .await;
+                    }
                     let p = guarded(&p, &cx, "list", subject.clone());
                     let depth = args.depth.unwrap_or(1).clamp(1, 5);
                     let path = args.path.unwrap_or_else(|| ".".into());
@@ -1117,7 +1477,7 @@ impl Plugin for CodingPlugin {
                         files::list(&p, &path, depth, args.include_ignored, &protected)
                     })
                     .await?;
-                    Ok::<_, ToolError>(result)
+                    Ok::<_, ToolError>(ToolOutput::json(result))
                 }
             })
             .read_only()
@@ -1254,6 +1614,12 @@ impl Plugin for CodingPlugin {
                 .flatten()
                 .collect()
         });
+        plugin.file_root(Arc::new(CodingFileRoot {
+            project: project.clone(),
+            secrets: secrets.clone(),
+            checkpoints: store.clone(),
+            ask_outside,
+        }));
         plugin.judge_guidance(judge_guidance(&root, store.is_some()));
         plugin.instructions(self.instructions(&project));
         plugin.environment(context::environment(&root));

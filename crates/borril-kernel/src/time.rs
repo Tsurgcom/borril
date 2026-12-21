@@ -97,6 +97,12 @@ pub struct ProactiveSettings {
     /// The most wakes that may start a turn per local day.
     #[serde(default = "default_max_per_day")]
     pub max_per_day: u32,
+    /// Optional notebook document path (such as `"heartbeat.md"` or `"%/heartbeat.md"`) that
+    /// gates proactive wakes. When set and no event context is supplied, a proactive check skips
+    /// without hydrating the actor or calling the model whenever this document is absent or
+    /// whitespace-only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heartbeat_doc: Option<String>,
 }
 
 fn default_max_per_day() -> u32 {
@@ -104,6 +110,15 @@ fn default_max_per_day() -> u32 {
 }
 
 impl ProactiveSettings {
+    /// Returns default standing instructions for a notebook-backed heartbeat check on `path`.
+    pub fn default_heartbeat_instructions(path: &str) -> String {
+        let display = path.trim().strip_prefix("%/").unwrap_or(path.trim());
+        format!(
+            "Check your notebook heartbeat document `%/{display}` for any item that needs \
+             action right now. If nothing needs action, decline quietly."
+        )
+    }
+
     /// Creates proactive settings checked every `every`, with no active hours and the default
     /// daily cap.
     pub fn new(every: Duration, instructions: impl Into<String>) -> Self {
@@ -121,7 +136,32 @@ impl ProactiveSettings {
             instructions: instructions.into(),
             active_hours: None,
             max_per_day: DEFAULT_PROACTIVE_MAX_PER_DAY,
+            heartbeat_doc: None,
         }
+    }
+
+    /// Creates proactive settings backed by a notebook heartbeat document at `path`, checked
+    /// every `every`. Checks skip at zero cost when the document is absent or whitespace-only.
+    pub fn from_notebook(every: Duration, path: impl Into<String>) -> Self {
+        let path = path.into();
+        let instructions = Self::default_heartbeat_instructions(&path);
+        Self::new(every, instructions).heartbeat_doc(path)
+    }
+
+    /// Creates on-demand proactive settings backed by a notebook heartbeat document at `path`.
+    /// Checks skip at zero cost when the document is absent or whitespace-only and no event
+    /// context is provided.
+    pub fn from_notebook_on_demand(path: impl Into<String>) -> Self {
+        let path = path.into();
+        let instructions = Self::default_heartbeat_instructions(&path);
+        Self::on_demand(instructions).heartbeat_doc(path)
+    }
+
+    /// Gates proactive checks on the notebook document at `path`: when the document is absent or
+    /// whitespace-only (and no event context is given), the check skips with zero model calls.
+    pub fn heartbeat_doc(mut self, path: impl Into<String>) -> Self {
+        self.heartbeat_doc = Some(path.into());
+        self
     }
 
     /// Restricts wakes to the local hours between `start` and `end`.
@@ -153,6 +193,11 @@ impl ProactiveSettings {
         }
         if self.max_per_day == 0 {
             return Err("time.proactive.max_per_day must be at least 1".into());
+        }
+        if let Some(doc) = &self.heartbeat_doc
+            && doc.trim().is_empty()
+        {
+            return Err("time.proactive.heartbeat_doc must not be empty".into());
         }
         if let Some(hours) = &self.active_hours
             && hours.start == hours.end

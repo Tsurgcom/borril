@@ -198,6 +198,17 @@ rules = []
 # sandbox = false
 # sandbox_network = false
 # writable_paths = ["~/.cargo/registry"]   # absolute or ~/; missing paths are left out
+# notebook = false                     # true, false, or a [agent.notebook] table
+#
+# [agent.notebook]
+# enabled = true
+# max_files = 100
+# max_file_bytes = 262144
+# max_total_bytes = 2097152
+# max_pinned_bytes = 16384
+# route_uploads_over_bytes = 32768     # set false to disable inbound upload routing
+# expand_macros = true                 # expand %name macros in user messages
+# send_file = true                     # expose the outbound send_file tool
 
 # Where `borril connect` keeps model provider API keys. The `borril` CLI reads this table
 # itself; it never takes keys from the environment.

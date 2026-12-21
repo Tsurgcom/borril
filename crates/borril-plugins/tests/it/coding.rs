@@ -187,7 +187,7 @@ async fn read_write_and_list_work_in_the_project() {
     )
     .await;
     let read = ok(&run.requests, "r");
-    assert_eq!(read["content"], "     2\ttwo\n");
+    assert_eq!(read["content"], "2\ttwo\n");
     assert_eq!(read["total_lines"], 3);
     assert_eq!(read["next_offset"], 3);
     assert!(err(&run.requests, "b").contains("binary"));
@@ -1204,7 +1204,7 @@ async fn a_linked_root_and_links_inside_the_project_work() {
     .await;
     assert_eq!(
         ok(&run.requests, "inside")["content"],
-        "     1\tmodule.exports = 1;\n"
+        "1\tmodule.exports = 1;\n"
     );
     assert_eq!(dir.get("real_modules/pkg/new.js"), "x");
     let root = std::fs::canonicalize(dir.proj()).unwrap();

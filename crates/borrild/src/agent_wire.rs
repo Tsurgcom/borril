@@ -86,6 +86,29 @@ pub fn wire_agent_event(event: AgentEvent) -> Option<AgentEvent> {
             },
             steer,
         }),
+        AgentEvent::FileSent {
+            turn_id,
+            call_id,
+            artifact_id,
+            path,
+            filename,
+            media_type,
+            encoding,
+            byte_len,
+            sha256,
+            caption,
+        } => Some(AgentEvent::FileSent {
+            turn_id,
+            call_id,
+            artifact_id,
+            path: strip_controls(&path, false),
+            filename: clean_label(&filename),
+            media_type: clean_label(&media_type),
+            encoding: clean_label(&encoding),
+            byte_len,
+            sha256,
+            caption: caption.map(|c| strip_controls(&c, true)),
+        }),
         event @ (AgentEvent::TurnStarted { .. }
         | AgentEvent::MessageStart { .. }
         | AgentEvent::MessageDelta { .. }
@@ -184,6 +207,7 @@ pub(crate) fn has_agent_notification(event: &AgentEvent) -> bool {
             | AgentEvent::CompactionStarted { .. }
             | AgentEvent::Compaction { .. }
             | AgentEvent::CompactionFailed { .. }
+            | AgentEvent::FileSent { .. }
     )
 }
 
@@ -313,6 +337,34 @@ pub(crate) fn format_agent_event(
             }),
             AgentDelivery::Reliable,
         ),
+        AgentEvent::FileSent {
+            turn_id,
+            call_id,
+            artifact_id,
+            path,
+            filename,
+            media_type,
+            encoding,
+            byte_len,
+            sha256,
+            caption,
+        } => {
+            let mut body = json!({
+                "turn_id": turn_id,
+                "call_id": call_id,
+                "artifact_id": artifact_id,
+                "path": path,
+                "filename": filename,
+                "media_type": media_type,
+                "encoding": encoding,
+                "byte_len": byte_len,
+                "sha256": sha256,
+            });
+            if let Some(caption) = caption {
+                body["caption"] = json!(caption);
+            }
+            (Notification::FileSent.name(), body, AgentDelivery::Reliable)
+        }
         AgentEvent::TurnStarted { .. }
         | AgentEvent::MessageStart { .. }
         | AgentEvent::MessageDelta { .. }
@@ -733,6 +785,21 @@ mod tests {
                         principal: Some("alice".into()),
                     },
                     steer: false,
+                },
+            ),
+            (
+                "file_sent",
+                AgentEvent::FileSent {
+                    turn_id: t(),
+                    call_id: "c1".into(),
+                    artifact_id: "art_1".into(),
+                    path: "%/report.md".into(),
+                    filename: "report.md".into(),
+                    media_type: "text/markdown; charset=utf-8".into(),
+                    encoding: "utf-8".into(),
+                    byte_len: 42,
+                    sha256: "abc123".into(),
+                    caption: Some("Summary report".into()),
                 },
             ),
         ]

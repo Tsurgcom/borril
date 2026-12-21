@@ -128,6 +128,7 @@ pub struct PluginRegistrar {
     secret_sources: Vec<crate::prompts::SecretSource>,
     hooks: Vec<Arc<dyn HookHandler>>,
     checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
+    file_root: Option<Arc<dyn crate::FileRoot>>,
     commands: Vec<crate::Command>,
     errors: Vec<String>,
 }
@@ -345,6 +346,14 @@ impl PluginRegistrar {
         self
     }
 
+    /// Declares the file root this plugin manages (such as a project directory or sandbox
+    /// workspace) so agents that also enable `notebook` can route `%/` paths and transfer files
+    /// across roots with `copy` and `move`. A template can enable only one plugin that does.
+    pub fn file_root(&mut self, root: Arc<dyn crate::FileRoot>) -> &mut Self {
+        self.file_root = Some(root);
+        self
+    }
+
     /// Adds a slash command to every agent that enables the plugin.
     ///
     /// It overrides a built-in of the same name, and the host can override or disable it.
@@ -385,6 +394,7 @@ pub(crate) struct LoadedPlugin {
     pub(crate) skill_resources: SkillResources,
     pub(crate) hooks: Option<Arc<dyn HookHandler>>,
     pub(crate) checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
+    pub(crate) file_root: Option<Arc<dyn crate::FileRoot>>,
     pub(crate) commands: Vec<crate::Command>,
     pub(crate) project_instructions: Vec<crate::ProjectInstructions>,
     pub(crate) environment: Vec<String>,
@@ -511,6 +521,7 @@ pub(crate) fn load_plugin(
         skill_resources: registrar.skill_resources,
         hooks,
         checkpoints: registrar.checkpoints,
+        file_root: registrar.file_root,
         commands: registrar.commands,
         project_instructions: registrar.project_instructions,
         environment: registrar.environment,
@@ -528,6 +539,7 @@ pub(crate) struct PluginExpansion {
     pub(crate) meta: BTreeMap<String, PluginToolMeta>,
     pub(crate) hooks: Option<Arc<dyn HookHandler>>,
     pub(crate) checkpoints: Option<Arc<dyn crate::FileCheckpoints>>,
+    pub(crate) file_root: Option<Arc<dyn crate::FileRoot>>,
     pub(crate) session_context: Vec<crate::prompts::SessionContextSource>,
     pub(crate) judge_guidance: Vec<String>,
     pub(crate) secret_sources: Vec<crate::prompts::SecretSource>,
@@ -543,12 +555,14 @@ pub(crate) fn expand_plugins(
         meta: BTreeMap::new(),
         hooks: None,
         checkpoints: None,
+        file_root: None,
         session_context: Vec::new(),
         judge_guidance: Vec::new(),
         secret_sources: Vec::new(),
     };
     let mut hooks = Vec::new();
     let mut checkpoints_owner: Option<&str> = None;
+    let mut file_root_owner: Option<&str> = None;
     let mut owners: BTreeMap<String, String> = BTreeMap::new();
     for plugin in plugins {
         let pname = &plugin.info.name;
@@ -645,6 +659,16 @@ pub(crate) fn expand_plugins(
             }
             checkpoints_owner = Some(pname);
             expansion.checkpoints = Some(c.clone());
+        }
+        if let Some(root) = &plugin.file_root {
+            if let Some(other) = file_root_owner {
+                return Err(RuntimeError::Validation(format!(
+                    "template '{}' enables plugins '{other}' and '{pname}', which both provide a file root",
+                    template.id
+                )));
+            }
+            file_root_owner = Some(pname);
+            expansion.file_root = Some(root.clone());
         }
     }
     expansion.hooks = match hooks.len() {

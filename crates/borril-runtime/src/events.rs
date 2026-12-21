@@ -338,6 +338,27 @@ pub enum AgentEvent {
         #[serde(default)]
         steer: bool,
     },
+    /// The model delivered a file to the host with `send_file`, stored as a durable turn
+    /// artifact. Fetch the bytes with [`BorrilRuntime::load_artifact`](crate::BorrilRuntime::load_artifact)
+    /// using `artifact_id`.
+    FileSent {
+        turn_id: String,
+        call_id: String,
+        artifact_id: String,
+        path: String,
+        filename: String,
+        media_type: String,
+        #[serde(default = "default_utf8_encoding")]
+        encoding: String,
+        byte_len: usize,
+        sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+    },
+}
+
+fn default_utf8_encoding() -> String {
+    "utf-8".into()
 }
 
 impl AgentEvent {
@@ -363,6 +384,7 @@ impl AgentEvent {
             | Self::ToolJudged { turn_id, .. }
             | Self::InteractionAnswered { turn_id, .. }
             | Self::UserMessage { turn_id, .. }
+            | Self::FileSent { turn_id, .. }
             | Self::TurnFinished { turn_id, .. } => Some(turn_id.as_str()),
             Self::Gap { .. }
             | Self::TurnsUndone { .. }
@@ -453,6 +475,29 @@ impl AgentEvent {
                 duration_ms: 0,
                 details: None,
             }),
+            HostEvent::FileSent {
+                turn_id,
+                call_id,
+                artifact_id,
+                path,
+                filename,
+                media_type,
+                encoding,
+                byte_len,
+                sha256,
+                caption,
+            } => Some(Self::FileSent {
+                turn_id: turn_id.clone(),
+                call_id: call_id.clone(),
+                artifact_id: artifact_id.clone(),
+                path: path.clone(),
+                filename: filename.clone(),
+                media_type: media_type.clone(),
+                encoding: encoding.clone(),
+                byte_len: *byte_len,
+                sha256: sha256.clone(),
+                caption: caption.clone(),
+            }),
             HostEvent::StreamFlushBarrier { .. }
             | HostEvent::InteractionAnswered { .. }
             | HostEvent::ToolStarted { .. }
@@ -484,6 +529,7 @@ pub fn host_event_turn_id(ev: &HostEvent) -> &str {
         | HostEvent::TurnFinished { turn_id, .. }
         | HostEvent::ToolJudged { turn_id, .. }
         | HostEvent::InteractionAnswered { turn_id, .. }
+        | HostEvent::FileSent { turn_id, .. }
         | HostEvent::ProactiveCheckFailed {
             check_id: turn_id, ..
         } => turn_id.as_str(),

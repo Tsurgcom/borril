@@ -543,6 +543,43 @@ class RawEvent:
     event_seq: int = 0
 
 
+@dataclass(frozen=True)
+class FileSent:
+    """A file delivered by the model via `send_file`, stored as a turn artifact.
+
+    Fetch the file's contents with `Session.get_artifact(event.artifact_id)` or
+    `BorrilClient.get_artifact(event.artifact_id)`.
+
+    Attributes:
+        artifact_id: Durable artifact id holding the delivered file content.
+        path: Source path the model sent, such as `"%/report.md"` or `"chart.png"`.
+        filename: Display filename for the recipient.
+        media_type: MIME media type of the delivered file.
+        encoding: How the artifact `content` string is encoded: `"utf-8"` for text or
+            `"base64"` for binary files.
+        byte_len: Raw byte length of the delivered file (before base64 encoding for binary files).
+        sha256: Lowercase hex SHA-256 digest of the delivered file bytes.
+        caption: Optional short caption describing the file.
+        call_id: Tool call id that delivered the file.
+        turn_id: The turn.
+        instance_id: The agent instance.
+        event_seq: Position in the instance's event log; 0 for a live event.
+    """
+
+    artifact_id: str
+    path: str
+    filename: str
+    media_type: str
+    byte_len: int
+    sha256: str
+    encoding: str = "utf-8"
+    caption: Optional[str] = None
+    call_id: str = ""
+    turn_id: str = ""
+    instance_id: str = ""
+    event_seq: int = 0
+
+
 AgentEvent = Union[
     TextDelta,
     ReasoningDelta,
@@ -557,6 +594,7 @@ AgentEvent = Union[
     Suspended,
     TurnCompleted,
     TurnFailed,
+    FileSent,
     Gap,
     RawEvent,
 ]
@@ -815,6 +853,23 @@ def parse_wire_event(
             cost=Cost.from_wire(data.get("cost")) if data.get("cost") else None,
             last_draft=data.get("last_draft"),
             diagnostics=diag,
+            turn_id=turn_id,
+            instance_id=instance_id,
+            event_seq=event_seq,
+        )
+
+    if event_type == "file.sent":
+        caption_raw = data.get("caption")
+        return FileSent(
+            artifact_id=str(data.get("artifact_id", "")),
+            path=str(data.get("path", "")),
+            filename=str(data.get("filename", "")),
+            media_type=str(data.get("media_type", "")),
+            encoding=str(data.get("encoding") or "utf-8"),
+            byte_len=int(data.get("byte_len", 0) or 0),
+            sha256=str(data.get("sha256", "")),
+            caption=str(caption_raw) if caption_raw is not None else None,
+            call_id=str(data.get("call_id", "")),
             turn_id=turn_id,
             instance_id=instance_id,
             event_seq=event_seq,

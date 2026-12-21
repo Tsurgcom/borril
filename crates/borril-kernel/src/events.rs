@@ -6,8 +6,8 @@ use crate::state::{PendingToolCall, SuspendedSnapshot};
 use crate::time::{EpochFacts, ZoneOffset};
 use crate::types::{
     CancelReason, CompactionReason, ConcurrencyClass, ContentPart, CoreProfile, Envelope,
-    HostNotice, InstanceId, PendingInteraction, ProfilePatch, ReasoningBlock, ResumeDecision,
-    SteerMessage, StopReason, TokenUsage, TrustLevel, TurnOutcome,
+    HostNotice, InstanceId, NotebookDiff, PendingInteraction, ProfilePatch, ReasoningBlock,
+    ResumeDecision, SteerMessage, StopReason, TokenUsage, TrustLevel, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -116,6 +116,10 @@ pub struct Answerer {
     pub idempotency_key: Option<String>,
 }
 
+fn default_utf8_encoding() -> String {
+    "utf-8".into()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HostEvent {
     TurnStarted {
@@ -205,6 +209,22 @@ pub enum HostEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         idempotency_key: Option<String>,
     },
+    /// The model delivered a file to the host with `send_file`, stored as a durable turn
+    /// artifact.
+    FileSent {
+        turn_id: String,
+        call_id: String,
+        artifact_id: String,
+        path: String,
+        filename: String,
+        media_type: String,
+        #[serde(default = "default_utf8_encoding")]
+        encoding: String,
+        byte_len: usize,
+        sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +245,12 @@ pub enum KernelEvent {
     /// The model reads it as a system notice, never as a user message, at its next call: in
     /// the running turn, or in the next turn when the instance is idle.
     NoticeArrived(HostNotice),
+    /// A host-side edit, pin, unpin, or delete of a pinned session notebook document.
+    ///
+    /// Dropped before an epoch freezes its Layer 2 session context (the upcoming epoch reads the
+    /// latest document directly). Mid-epoch, appended to Layer 3 when idle or queued until the
+    /// next safe frame boundary while a turn is active or suspended.
+    NotebookDiffArrived(NotebookDiff),
     /// Steers a previous owner accepted for `turn_id` and persisted but never wrote to history.
     SteersRecovered {
         turn_id: String,

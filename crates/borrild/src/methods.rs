@@ -128,6 +128,12 @@ pub enum Method {
     SubagentAnswer,
     SubagentStop,
     SubagentDiscard,
+    NotebookGet,
+    NotebookPut,
+    NotebookDelete,
+    NotebookList,
+    NotebookPinned,
+    NotebookUsage,
 }
 
 /// What a scoped connection's request is checked against.
@@ -494,6 +500,12 @@ pub const METHODS: &[MethodSpec] = &[
         host(Method::SubagentDiscard, "subagent.discard"),
         ScopeTarget::TemplateKey,
     ),
+    any(Method::NotebookGet, "notebook.get"),
+    client(Method::NotebookPut, "notebook.put"),
+    client(Method::NotebookDelete, "notebook.delete"),
+    any(Method::NotebookList, "notebook.list"),
+    any(Method::NotebookPinned, "notebook.pinned"),
+    any(Method::NotebookUsage, "notebook.usage"),
 ];
 
 pub fn method_spec(method: &str) -> Option<&'static MethodSpec> {
@@ -575,6 +587,7 @@ pub enum Notification {
     HostCancel,
     HostCancelTool,
     InteractionAnswered,
+    FileSent,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -635,6 +648,7 @@ pub const NOTIFICATIONS: &[NotificationSpec] = &[
     notify(Notification::HostCancel, "host.cancel"),
     notify(Notification::HostCancelTool, "host.cancel_tool"),
     notify(Notification::InteractionAnswered, "interaction.answered"),
+    notify(Notification::FileSent, "file.sent"),
 ];
 
 impl Notification {

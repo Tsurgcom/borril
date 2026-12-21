@@ -36,6 +36,10 @@ class Proactive:
             as `("08:00", "21:00")`. An end before the start wraps past
             midnight. `None` allows any time.
         max_per_day: Most wakes that may start a turn per local day.
+        heartbeat_doc: Optional notebook document path (such as `"heartbeat.md"`)
+            that gates proactive checks. When set and no event context is given,
+            a proactive check skips with `"empty_heartbeat"` and zero model calls
+            whenever this document is absent or whitespace-only.
 
     Examples:
         ```python
@@ -44,14 +48,16 @@ class Proactive:
             instructions="Remind the user of overdue tasks.",
             active_hours=("08:00", "21:00"),
         )
+        Proactive(every=timedelta(hours=1), heartbeat_doc="heartbeat.md")
         Proactive(instructions="Tell the user when a flight they booked is delayed.")
         ```
     """
 
-    instructions: str
+    instructions: str = ""
     every: Optional[Duration] = None
     active_hours: Optional[tuple[str, str]] = None
     max_per_day: int = 4
+    heartbeat_doc: Optional[str] = None
 
     def to_wire(self) -> dict[str, Any]:
         """Returns the `proactive` object of the template's `time` field.
@@ -60,10 +66,10 @@ class Proactive:
             The settings in the daemon's wire format.
 
         Raises:
-            TypeError: `instructions` is not a string, `every` is not a
-                timedelta or number, or `active_hours` is not a pair of
-                strings.
-            ValueError: `every` is not positive.
+            TypeError: `instructions` or `heartbeat_doc` is not a string,
+                `every` is not a timedelta or number, or `active_hours` is not
+                a pair of strings.
+            ValueError: `every` is not positive or `heartbeat_doc` is blank.
         """
         if not isinstance(self.instructions, str):
             raise TypeError("instructions must be a string")
@@ -80,6 +86,12 @@ class Proactive:
                 raise TypeError('active_hours must be a pair like ("08:00", "21:00")')
             start, end = self.active_hours
             wire["active_hours"] = {"start": start, "end": end}
+        if self.heartbeat_doc is not None:
+            if not isinstance(self.heartbeat_doc, str):
+                raise TypeError("heartbeat_doc must be a string")
+            if not self.heartbeat_doc.strip():
+                raise ValueError("heartbeat_doc must not be empty")
+            wire["heartbeat_doc"] = self.heartbeat_doc
         return wire
 
 

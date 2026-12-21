@@ -1650,15 +1650,29 @@ impl ChildLoop {
             .await
             .get(&self.template.id)
             .and_then(|entry| entry.notebook.clone());
-        if let Some(cfg) = notebook_cfg
-            && let Ok(pinned) = self.rt.store.notebook_pinned(&self.instance_id).await
-        {
-            facts
-                .environment
-                .extend(crate::notebook::render_pinned_epoch_lines(
-                    &pinned,
-                    cfg.max_pinned_bytes,
-                ));
+        if let Some(cfg) = notebook_cfg {
+            if let Ok(pinned) = self
+                .rt
+                .store
+                .notebook_pinned(&self.driver.root_instance_id)
+                .await
+            {
+                facts
+                    .environment
+                    .extend(crate::notebook::render_pinned_epoch_lines(
+                        &pinned,
+                        cfg.max_pinned_bytes,
+                    ));
+            }
+            if let Ok(entries) = self
+                .rt
+                .store
+                .notebook_list(&self.driver.root_instance_id, None)
+                .await
+                && let Some(line) = crate::notebook::render_unpinned_epoch_manifest(&entries)
+            {
+                facts.environment.push(line);
+            }
         }
         facts
     }
@@ -3094,7 +3108,19 @@ impl ChildLoop {
                     now_epoch_ms(),
                 )
                 .await;
-                let bookmark_manifest = render_bookmark_manifest(&bookmarks);
+                let notebook_manifest = self
+                    .rt
+                    .store
+                    .notebook_list(&self.driver.root_instance_id, None)
+                    .await
+                    .ok()
+                    .and_then(|entries| {
+                        crate::notebook::render_compaction_notebook_manifest(&entries)
+                    });
+                let bookmark_manifest = crate::notebook::combine_compaction_manifests(
+                    render_bookmark_manifest(&bookmarks),
+                    notebook_manifest,
+                );
                 let out = match run_compaction_pipeline(
                     CompactionPipeline {
                         conversation_provider,

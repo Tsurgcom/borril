@@ -1076,6 +1076,18 @@ impl BorrilStore for LaggingStore {
             .await
     }
 
+    async fn append_durable_event_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        event: &HostEvent,
+        now_ms: u64,
+    ) -> Result<u64, StoreError> {
+        self.inner
+            .append_durable_event_fenced(instance_id, expected_fence, event, now_ms)
+            .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn commit_turn_fenced(
         &self,
@@ -1725,6 +1737,13 @@ impl BorrilStore for LaggingStore {
         doc: &borril_runtime::store::NotebookDoc,
     ) -> Result<(), StoreError> {
         self.inner.notebook_put(doc).await
+    }
+    async fn notebook_put_if_rev(
+        &self,
+        doc: &borril_runtime::store::NotebookDoc,
+        expected_rev: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        self.inner.notebook_put_if_rev(doc, expected_rev).await
     }
     async fn notebook_delete(
         &self,

@@ -2449,6 +2449,33 @@ impl BorrilStore for SqliteStore {
         .await
     }
 
+    async fn append_durable_event_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        event: &HostEvent,
+        now_ms: u64,
+    ) -> Result<u64, StoreError> {
+        let id_str = instance_id.canonical();
+        let event = event.clone();
+        self.run_blocking(move |conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(map_sql_err)?;
+            let (mut next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence)?;
+            let assigned = next_event_seq;
+            insert_outbox_events(&tx, &id_str, &mut next_event_seq, &[event], now_ms)?;
+            tx.execute(
+                "UPDATE instances SET next_event_seq = ?2 WHERE instance_id = ?1",
+                params![id_str, next_event_seq as i64],
+            )
+            .map_err(map_sql_err)?;
+            tx.commit().map_err(map_sql_err)?;
+            Ok(assigned)
+        })
+        .await
+    }
+
     async fn commit_turn_fenced(
         &self,
         instance_id: &InstanceId,
@@ -3435,6 +3462,16 @@ impl BorrilStore for SqliteStore {
                 )
                 .map_err(map_sql_err)?;
             }
+
+            tx.execute(
+                "INSERT INTO notebook_files
+                 (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
+                 SELECT ?1, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms
+                 FROM notebook_files
+                 WHERE instance_id = ?2",
+                params![dst_id, src_id],
+            )
+            .map_err(map_sql_err)?;
 
             tx.commit().map_err(map_sql_err)?;
             Ok(())
@@ -5068,6 +5105,65 @@ impl BorrilStore for SqliteStore {
             )
             .map_err(map_sql_err)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn notebook_put_if_rev(
+        &self,
+        doc: &NotebookDoc,
+        expected_rev: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let Some(expected) = expected_rev else {
+            self.notebook_put(doc).await?;
+            return Ok(true);
+        };
+        let doc = doc.clone();
+        let expected = expected.to_string();
+        self.run_blocking(move |conn| {
+            let changed = if expected.is_empty() {
+                conn.execute(
+                    "INSERT OR IGNORE INTO notebook_files
+                     (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![
+                        doc.instance_id,
+                        doc.path,
+                        doc.content,
+                        doc.byte_len as i64,
+                        doc.rev,
+                        i64::from(doc.pinned),
+                        doc.last_writer.as_str(),
+                        doc.created_at_ms as i64,
+                        doc.updated_at_ms as i64,
+                    ],
+                )
+                .map_err(map_sql_err)?
+            } else {
+                conn.execute(
+                    "UPDATE notebook_files SET
+                         content       = ?3,
+                         byte_len      = ?4,
+                         rev           = ?5,
+                         pinned        = ?6,
+                         last_writer   = ?7,
+                         updated_at_ms = ?8
+                     WHERE instance_id = ?1 AND path = ?2 AND rev = ?9",
+                    params![
+                        doc.instance_id,
+                        doc.path,
+                        doc.content,
+                        doc.byte_len as i64,
+                        doc.rev,
+                        i64::from(doc.pinned),
+                        doc.last_writer.as_str(),
+                        doc.updated_at_ms as i64,
+                        expected,
+                    ],
+                )
+                .map_err(map_sql_err)?
+            };
+            Ok(changed > 0)
         })
         .await
     }

@@ -18,6 +18,19 @@
     "turn_id": "t1",
     "type": "compaction_started"
   },
+  "file_sent": {
+    "artifact_id": "art_1",
+    "byte_len": 42,
+    "call_id": "c1",
+    "caption": "Summary report",
+    "encoding": "utf-8",
+    "filename": "report.md",
+    "media_type": "text/markdown; charset=utf-8",
+    "path": "%/report.md",
+    "sha256": "abc123",
+    "turn_id": "t1",
+    "type": "file_sent"
+  },
   "gap": {
     "channel": "events",
     "missed": 3,

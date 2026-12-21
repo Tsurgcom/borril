@@ -1346,7 +1346,10 @@ impl Session {
     /// Creates or replaces a document in this session's notebook as the user/host.
     ///
     /// When `pinned` is `true`, the document is included in the Layer 2 epoch baseline of the
-    /// next context epoch (the first turn or after compaction).
+    /// next context epoch (the first turn or after compaction). If the session is already
+    /// mid-epoch and this call edits, pins, or unpins a pinned document, an append-only diff is
+    /// injected into Layer 3 so the model and proactive checks see the change without mutating
+    /// Layer 2 or invalidating the prompt cache.
     ///
     /// # Errors
     ///
@@ -1359,22 +1362,72 @@ impl Session {
         content: &str,
         pinned: bool,
     ) -> Result<NotebookDoc, RuntimeError> {
+        self.notebook_put_inner(path, content, pinned, None).await
+    }
+
+    /// Creates or replaces a document in this session's notebook only when its current revision
+    /// matches `expected_rev` (optimistic concurrency control).
+    ///
+    /// Pass `""` for create-only (fails if the document already exists), or the 8-character
+    /// revision token from a prior [`notebook_get`](Self::notebook_get) or
+    /// [`notebook_put`](Self::notebook_put) call. On conflict, returns
+    /// [`RuntimeError::Validation`] without writing or injecting a Layer 3 diff.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::Validation`] on a revision conflict, invalid `path`, or notebook
+    /// limit violation, or [`RuntimeError::Store`] if the store cannot be written.
+    pub async fn notebook_put_if_rev(
+        &self,
+        path: &str,
+        content: &str,
+        pinned: bool,
+        expected_rev: &str,
+    ) -> Result<NotebookDoc, RuntimeError> {
+        self.notebook_put_inner(path, content, pinned, Some(expected_rev))
+            .await
+    }
+
+    async fn notebook_put_inner(
+        &self,
+        path: &str,
+        content: &str,
+        pinned: bool,
+        expected_rev: Option<&str>,
+    ) -> Result<NotebookDoc, RuntimeError> {
         let cfg = self
             .runtime
             .template_notebook(&self.instance_id.template_id)
             .await;
-        crate::notebook::put_host_doc(
+        let (doc, prev) = crate::notebook::put_host_doc(
             self.runtime.store().as_ref(),
             &self.instance_id,
             cfg.as_ref(),
             path,
             content,
             pinned,
+            expected_rev,
         )
-        .await
+        .await?;
+        if cfg.as_ref().is_some_and(|c| c.max_pinned_bytes > 0)
+            && let Some(diff) = crate::notebook::pinned_host_diff(
+                &doc.path,
+                prev.as_ref(),
+                Some(&doc),
+                doc.updated_at_ms,
+            )
+        {
+            self.runtime
+                .deliver_notebook_diff(&self.instance_id, diff)
+                .await?;
+        }
+        Ok(doc)
     }
 
     /// Deletes one document from this session's notebook, returning whether it existed.
+    ///
+    /// If the deleted document was pinned and the session is mid-epoch, an append-only deletion
+    /// notice is injected into Layer 3 without mutating Layer 2.
     ///
     /// # Errors
     ///
@@ -1383,11 +1436,34 @@ impl Session {
     pub async fn notebook_delete(&self, path: &str) -> Result<bool, RuntimeError> {
         let normalized = crate::notebook::normalize_path(path)
             .map_err(|e| RuntimeError::Validation(e.to_string()))?;
-        Ok(self
+        let cfg = self
+            .runtime
+            .template_notebook(&self.instance_id.template_id)
+            .await;
+        let prev = self
+            .runtime
+            .store()
+            .notebook_get(&self.instance_id, &normalized)
+            .await?;
+        let deleted = self
             .runtime
             .store()
             .notebook_delete(&self.instance_id, &normalized)
-            .await?)
+            .await?;
+        if deleted
+            && cfg.as_ref().is_some_and(|c| c.max_pinned_bytes > 0)
+            && let Some(diff) = crate::notebook::pinned_host_diff(
+                &normalized,
+                prev.as_ref(),
+                None,
+                crate::time::now_epoch_ms(),
+            )
+        {
+            self.runtime
+                .deliver_notebook_diff(&self.instance_id, diff)
+                .await?;
+        }
+        Ok(deleted)
     }
 
     /// Lists notebook document metadata for this session in path order, optionally filtered by

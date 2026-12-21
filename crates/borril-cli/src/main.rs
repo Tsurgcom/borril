@@ -868,6 +868,9 @@ fn coding_config(
     if args.no_sandbox {
         config.sandbox = false;
     }
+    if args.notebook && config.notebook.is_none() {
+        config.notebook = Some(borril_runtime::NotebookConfig::default());
+    }
     Ok(config)
 }
 

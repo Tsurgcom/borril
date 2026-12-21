@@ -220,6 +220,9 @@ pub struct CodingArgs {
     /// Run bash without the bubblewrap sandbox
     #[arg(long)]
     pub no_sandbox: bool,
+    /// Enable the opt-in session notebook (`%/...`) for this coding agent
+    #[arg(long)]
+    pub notebook: bool,
     /// Database to keep the conversation in (default: the project's)
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     pub db: Option<String>,

@@ -230,6 +230,7 @@ pub enum FragmentKind {
     TurnAborted,
     GateFeedback,
     HostTruthDiff,
+    NotebookDiff,
     ProfileUpdate,
     VaultRecall,
     CompactionSummary,
@@ -723,6 +724,54 @@ impl HostNotice {
             text.truncate(cut);
         }
         Self { text, timestamp_ms }
+    }
+}
+
+/// Maximum UTF-8 byte length of one host-side pinned notebook diff injected into conversation
+/// history. Larger diffs are truncated on a line boundary with a note to read the document.
+pub const MAX_NOTEBOOK_DIFF_BYTES: usize = 8 * 1024;
+
+/// A host-side change to a pinned notebook document injected append-only into Layer 3 without
+/// mutating the epoch's frozen Layer 2 baseline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotebookDiff {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    pub diff: String,
+    pub timestamp_ms: u64,
+}
+
+impl NotebookDiff {
+    pub fn new(
+        path: impl Into<String>,
+        rev: Option<String>,
+        diff: impl Into<String>,
+        timestamp_ms: u64,
+    ) -> Self {
+        let path = path.into();
+        let mut diff = diff.into();
+        if diff.len() > MAX_NOTEBOOK_DIFF_BYTES {
+            let note = "\n… [diff truncated; use `read` for full content]";
+            let budget = MAX_NOTEBOOK_DIFF_BYTES.saturating_sub(note.len());
+            let mut cut = budget;
+            while cut > 0 && !diff.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if let Some(nl) = diff[..cut].rfind('\n')
+                && nl > 0
+            {
+                cut = nl;
+            }
+            diff.truncate(cut);
+            diff.push_str(note);
+        }
+        Self {
+            path,
+            rev,
+            diff,
+            timestamp_ms,
+        }
     }
 }
 

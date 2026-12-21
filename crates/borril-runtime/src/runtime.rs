@@ -342,6 +342,7 @@ pub(crate) struct RuntimeInner {
     config: Arc<StdMutex<RuntimeConfig>>,
     pub(crate) hygiene: Arc<OutputHygiene>,
     pub(crate) parked_notices: StdMutex<HashMap<String, Vec<borril_kernel::HostNotice>>>,
+    pub(crate) parked_notebook_diffs: StdMutex<HashMap<String, Vec<borril_kernel::NotebookDiff>>>,
     pub(crate) pricing: Arc<PricingRegistry>,
     pub(crate) telemetry: TelemetryExporter,
     pub(crate) hooks: Arc<RwLock<Option<Arc<dyn HookHandler>>>>,
@@ -365,6 +366,7 @@ pub(crate) struct RuntimeInner {
     pub(crate) proxied_interactions: ProxiedInteractionMap,
     pub(crate) session_approved_tools: Arc<StdMutex<HashMap<String, HashMap<String, String>>>>,
     pub(crate) template_permissions: StdMutex<HashMap<String, TemplatePermissions>>,
+    pub(crate) template_notebooks: StdMutex<HashMap<String, crate::NotebookConfig>>,
     pub(crate) conversation_rules: StdMutex<HashMap<String, Vec<PermissionRule>>>,
     pub(crate) config_rules: StdMutex<Vec<PermissionRule>>,
     pub(crate) secret_flow: StdMutex<HashMap<String, BTreeMap<String, String>>>,
@@ -383,6 +385,10 @@ impl RuntimeInner {
     pub(crate) async fn forget_instance_state(&self, instance_id: &InstanceId) {
         let key = instance_id.canonical();
         self.parked_notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        self.parked_notebook_diffs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key);
@@ -501,11 +507,48 @@ impl RuntimeInner {
             .unwrap_or_default()
     }
 
+    pub(crate) fn park_notebook_diffs(
+        &self,
+        instance: &InstanceId,
+        diffs: impl IntoIterator<Item = borril_kernel::NotebookDiff>,
+    ) {
+        let diffs: Vec<_> = diffs.into_iter().collect();
+        if diffs.is_empty() {
+            return;
+        }
+        self.parked_notebook_diffs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(instance.canonical())
+            .or_default()
+            .extend(diffs);
+    }
+
+    pub(crate) fn take_parked_notebook_diffs(
+        &self,
+        instance: &InstanceId,
+    ) -> Vec<borril_kernel::NotebookDiff> {
+        self.parked_notebook_diffs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&instance.canonical())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn config_snapshot(&self) -> RuntimeConfig {
         self.config
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    pub(crate) async fn emit_live_agent_event(&self, instance_id: &InstanceId, event: AgentEvent) {
+        let residents = self.residents.read().await;
+        if let Some(entry) = residents.get(&instance_id.canonical()) {
+            entry.events.emit_agent_event(event);
+        } else {
+            self.buses.emit_agent_event(instance_id, event);
+        }
     }
 
     pub(crate) async fn claim_instance_hydrated(
@@ -1424,6 +1467,7 @@ impl BorrilRuntime {
                     config: Arc::new(StdMutex::new(config)),
                     hygiene: Arc::new(hygiene),
                     parked_notices: StdMutex::new(HashMap::new()),
+                    parked_notebook_diffs: StdMutex::new(HashMap::new()),
                     pricing: Arc::new(pricing),
                     telemetry,
                     hooks: Arc::new(RwLock::new(None)),
@@ -1450,6 +1494,7 @@ impl BorrilRuntime {
                     proxied_interactions: Arc::new(StdMutex::new(HashMap::new())),
                     session_approved_tools: Arc::new(StdMutex::new(HashMap::new())),
                     template_permissions: StdMutex::new(HashMap::new()),
+                    template_notebooks: StdMutex::new(HashMap::new()),
                     conversation_rules: StdMutex::new(HashMap::new()),
                     config_rules: StdMutex::new(Vec::new()),
                     secret_flow: StdMutex::new(HashMap::new()),
@@ -1745,6 +1790,14 @@ impl BorrilRuntime {
         Arc::new(self.typed_adapter(tool))
     }
 
+    pub(crate) fn hygiene(&self) -> Arc<OutputHygiene> {
+        self.inner.hygiene.clone()
+    }
+
+    pub(crate) fn downgrade_inner(&self) -> std::sync::Weak<RuntimeInner> {
+        Arc::downgrade(&self.inner)
+    }
+
     /// Returns a callback that shows a tool call's progress to the instance's subscribers as
     /// [`AgentEvent::ToolCallProgress`].
     ///
@@ -1793,9 +1846,24 @@ impl BorrilRuntime {
         let inner = Arc::downgrade(&self.inner);
         let notify_inner = inner.clone();
         let secret_inner = inner.clone();
+        let nb_inner = inner.clone();
         let hygiene = self.inner.hygiene.clone();
         TypedToolAdapter::new(tool)
             .with_known_secrets_source(Arc::new(move || hygiene.known()))
+            .with_notebook_source(Arc::new(move |instance, session| {
+                let inner = nb_inner.upgrade()?;
+                let cfg = inner
+                    .template_notebooks
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&instance.template_id)
+                    .cloned()?;
+                Some(crate::notebook::NotebookHandle::new(
+                    inner.store.clone(),
+                    session.clone(),
+                    cfg,
+                ))
+            }))
             .with_secret_sink(Arc::new(move |session, source, values| {
                 if let Some(inner) = secret_inner.upgrade() {
                     inner.record_secrets(session, &source, values);
@@ -2244,6 +2312,25 @@ impl BorrilRuntime {
             .await
     }
 
+    /// Registers a template with plugins, slash commands, and an optional session notebook
+    /// configuration.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`register_template_with_commands`](Self::register_template_with_commands),
+    /// and [`RuntimeError::Validation`] if a notebook tool conflicts with another tool.
+    pub async fn register_template_with_notebook(
+        &self,
+        template: TemplateSpec,
+        plugins: &[String],
+        skill_resources: crate::skills::SkillResources,
+        commands: crate::CommandSet,
+        notebook: Option<crate::NotebookConfig>,
+    ) -> Result<(), RuntimeError> {
+        self.register_template_full(template, plugins, skill_resources, commands, notebook)
+            .await
+    }
+
     pub(crate) async fn register_template_full(
         &self,
         mut template: TemplateSpec,
@@ -2433,9 +2520,12 @@ impl BorrilRuntime {
         }
 
         if let Some(ref cfg) = notebook {
-            for (spec, attributes, handler) in
-                crate::notebook::notebook_tools(self, self.inner.store.clone(), cfg.clone())
-            {
+            for (spec, attributes, handler) in crate::notebook::notebook_tools(
+                self,
+                self.inner.store.clone(),
+                cfg.clone(),
+                expansion.file_root.clone(),
+            ) {
                 if template.tools.iter().any(|t| t.name == spec.name) {
                     return Err(RuntimeError::Validation(format!(
                         "template '{}' has notebook enabled and conflicts with tool '{}'",
@@ -2446,18 +2536,34 @@ impl BorrilRuntime {
                 builtins.insert(spec.name.clone(), handler);
                 template.tools.push(spec);
             }
+            let instructions = match expansion.file_root.as_deref() {
+                Some(root) => crate::notebook::paired_notebook_instructions(root, cfg.send_file),
+                None => crate::notebook::notebook_instructions(cfg.send_file),
+            };
             template
                 .prompt
                 .app_instructions
                 .push(borril_kernel::InstructionBlock {
                     kind: borril_kernel::InstructionSource::Plugin,
                     source: "notebook".into(),
-                    text: crate::notebook::notebook_instructions(),
+                    text: instructions,
                 });
         }
 
         let id = template.id.clone();
         let commands = crate::commands::CommandRegistry::build(&template, &loaded, &commands)?;
+        {
+            let mut nbs = self
+                .inner
+                .template_notebooks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(ref cfg) = notebook {
+                nbs.insert(id.clone(), cfg.clone());
+            } else {
+                nbs.remove(&id);
+            }
+        }
         let entry = Arc::new(TemplateEntry {
             spec: Arc::new(template),
             builtins,
@@ -2857,6 +2963,35 @@ impl BorrilRuntime {
             .inner
             .ensure_resident_with_agent_events(instance_id)
             .await?;
+        let notebook_cfg = self
+            .inner
+            .template_notebooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&instance_id.template_id)
+            .cloned();
+        let (payload, attachments) = if let Some(cfg) = notebook_cfg {
+            let attachments = if cfg.route_uploads_over_bytes.is_some() && !attachments.is_empty() {
+                crate::notebook::route_inbound_uploads(
+                    self.inner.store.as_ref(),
+                    instance_id,
+                    &cfg,
+                    attachments,
+                )
+                .await
+            } else {
+                attachments
+            };
+            let payload = if cfg.expand_macros {
+                crate::notebook::expand_user_macros(self.inner.store.as_ref(), instance_id, payload)
+                    .await
+            } else {
+                payload
+            };
+            (payload, attachments)
+        } else {
+            (payload, attachments)
+        };
         let env = Envelope {
             turn_id: format!("turn_{}", Uuid::new_v4().simple()),
             port_id,
@@ -3435,6 +3570,31 @@ impl BorrilRuntime {
             .await?;
         let _ = rx.await;
         Ok(())
+    }
+
+    pub(crate) async fn deliver_notebook_diff(
+        &self,
+        instance_id: &InstanceId,
+        diff: borril_kernel::NotebookDiff,
+    ) -> Result<(), RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        let reply: crate::actor::SteerReply = Arc::new(StdMutex::new(Some(tx)));
+        match self
+            .inner
+            .send_command_to_existing(instance_id, move |guard| ActorCommand::NotebookDiff {
+                diff: diff.clone(),
+                reply: reply.clone(),
+                _residency_guard: guard,
+            })
+            .await
+        {
+            Ok(_) => {
+                let _ = rx.await;
+                Ok(())
+            }
+            Err(RuntimeError::NotFound(_)) => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 
     /// Replaces the instance's older history with a summary now, instead of waiting for the
