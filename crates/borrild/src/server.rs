@@ -4300,6 +4300,8 @@ struct SuggestRuleParams {
     tool_name: String,
     #[serde(default)]
     args: Value,
+    #[serde(default)]
+    interaction_id: Option<String>,
 }
 
 async fn handle_suggest_rule(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
@@ -4307,7 +4309,7 @@ async fn handle_suggest_rule(state: &DaemonState, params: Value) -> Result<Value
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = schedule_instance(&p.template_id, &p.key)?;
     let interaction = borril_kernel::PendingInteraction {
-        interaction_id: String::new(),
+        interaction_id: p.interaction_id.unwrap_or_default(),
         kind: "tool_approval".into(),
         prompt: String::new(),
         payload: json!({ "tool_name": p.tool_name, "args": p.args }),

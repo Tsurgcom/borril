@@ -1697,6 +1697,151 @@ async fn a_session_grant_on_the_root_does_not_reach_its_subagents() {
     rt.shutdown().await;
 }
 
+#[derive(serde::Deserialize, JsonSchema)]
+struct StubBashArgs {
+    command: String,
+}
+
+struct StubCodingPlugin {
+    ran: Arc<StdMutex<Vec<String>>>,
+}
+
+impl Plugin for StubCodingPlugin {
+    fn name(&self) -> &str {
+        "stub_coding"
+    }
+
+    fn description(&self) -> &str {
+        "Test shell plugin with a command rule subject."
+    }
+
+    fn register(&self, plugin: &mut PluginRegistrar) {
+        let ran = self.ran.clone();
+        plugin.tool(
+            tool_fn("bash", move |args: StubBashArgs, _cx: ToolCx| {
+                let ran = ran.clone();
+                async move {
+                    ran.lock().unwrap().push(args.command.clone());
+                    Ok::<_, ToolError>(format!("ran {}", args.command))
+                }
+            })
+            .description("Run a shell command.")
+            .mutating()
+            .rule_subject(RuleSubject::Command {
+                arg: "command".into(),
+                shell: None,
+            }),
+        );
+    }
+}
+
+fn subagent_bash_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
+    let result = last_result(request).map(|(id, _)| id);
+    if request.layer1_persona == "HELPER" {
+        return match result.as_deref() {
+            None => call("c_touch1", "bash", json!({ "command": "touch made.txt" })),
+            Some("c_touch1") => call(
+                "c_touch2",
+                "bash",
+                json!({ "command": "touch made.txt extra.txt" }),
+            ),
+            Some("c_touch2") => call(
+                "c_inject",
+                "bash",
+                json!({ "command": "echo injected > other.txt" }),
+            ),
+            Some(_) => text("helper done"),
+        };
+    }
+    match result {
+        None => call(
+            "c_spawn",
+            "spawn_subagent",
+            json!({ "template_id": "helper", "brief": "run commands" }),
+        ),
+        Some(_) => text("lead done"),
+    }
+}
+
+#[tokio::test]
+async fn a_subagent_always_allow_suggestion_uses_the_subagents_rule_subject() {
+    let ran = Arc::new(StdMutex::new(Vec::new()));
+    let rt = BorrilRuntime::builder()
+        .provider(Router::new(subagent_bash_script))
+        .plugin(StubCodingPlugin { ran: ran.clone() })
+        .agent(
+            AgentDef::new("lead")
+                .model("mock/m1")
+                .instructions("LEAD")
+                .subagents(["helper"]),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER")
+                .plugin("stub_coding"),
+        )
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("lead", PermissionMode::Ask)
+        .unwrap();
+    rt.set_template_permission_mode("helper", PermissionMode::Ask)
+        .unwrap();
+    allow_spawns(&rt, &["lead"]);
+    let session = rt.session("lead", "alice");
+
+    let first = session.run("go").await.unwrap();
+    let pending = suspended(&first.outcome);
+    assert_eq!(pending.payload["tool_name"], "bash");
+    assert_eq!(pending.payload["args"]["command"], "touch made.txt");
+
+    let suggested = session
+        .suggested_rule(&pending)
+        .await
+        .expect("proxied bash call gets a narrowed suggestion");
+    assert_eq!(suggested.to_string(), "bash(touch made.txt *)=allow");
+
+    let next = session
+        .approve_with_rule(&pending.interaction_id, RuleScope::Conversation, suggested)
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    let second = suspended(&next.outcome);
+    assert_eq!(second.payload["tool_name"], "bash");
+    assert_eq!(
+        second.payload["args"]["command"],
+        "echo injected > other.txt"
+    );
+    assert!(session.suggested_rule(&second).await.is_none());
+    assert_eq!(
+        *ran.lock().unwrap(),
+        ["touch made.txt", "touch made.txt extra.txt"]
+    );
+
+    let unknown_on_lead = PendingInteraction {
+        interaction_id: "unmatched-interaction".into(),
+        kind: borril_kernel::TOOL_APPROVAL_KIND.into(),
+        prompt: String::new(),
+        payload: json!({ "tool_name": "bash", "args": { "command": "touch made.txt" } }),
+        on_steer: borril_kernel::OnSteerPolicy::Keep,
+    };
+    assert_eq!(session.suggested_rule(&unknown_on_lead).await, None);
+
+    let missing_tool = PendingInteraction {
+        interaction_id: "missing-tool".into(),
+        kind: borril_kernel::TOOL_APPROVAL_KIND.into(),
+        prompt: String::new(),
+        payload: json!({ "tool_name": "no_such_tool", "args": {} }),
+        on_steer: borril_kernel::OnSteerPolicy::Keep,
+    };
+    assert_eq!(session.suggested_rule(&missing_tool).await, None);
+
+    rt.shutdown().await;
+}
+
 struct Hold {
     entered: mpsc::UnboundedSender<()>,
     release: Arc<tokio::sync::Notify>,

@@ -1,4 +1,4 @@
-use crate::shell::{INTERPRETERS, command_views, expand_home, normalize, shell_floor};
+use crate::shell::{command_views, expand_home, is_interpreter_or_shell, normalize, shell_floor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -490,6 +490,8 @@ const WRAPPERS: &[&str] = &[
     "sudo",
     "doas",
     "su",
+    "pkexec",
+    "run0",
     "nohup",
     "timeout",
     "nice",
@@ -521,6 +523,37 @@ const WRAPPERS: &[&str] = &[
     "sg",
     "newgrp",
     "fakeroot",
+    "uvx",
+    "npx",
+    "bunx",
+    "pnpx",
+    "nix-shell",
+];
+
+const RUNNER_SUBCOMMANDS: &[(&str, &[&str])] = &[
+    ("uv", &["run", "tool"]),
+    ("npm", &["exec", "x", "explore"]),
+    ("pnpm", &["exec", "dlx"]),
+    ("yarn", &["dlx", "exec", "node"]),
+    ("bundle", &["exec"]),
+    ("bundler", &["exec"]),
+    ("poetry", &["run", "shell"]),
+    ("pipenv", &["run", "shell"]),
+    ("pdm", &["run"]),
+    ("hatch", &["run", "shell"]),
+    ("pipx", &["run"]),
+    ("conda", &["run"]),
+    ("mamba", &["run"]),
+    ("micromamba", &["run"]),
+    ("mise", &["exec", "x", "run", "r"]),
+    ("rtx", &["exec", "x", "run", "r"]),
+    ("docker", &["exec", "run", "compose"]),
+    ("podman", &["exec", "run", "compose"]),
+    ("nerdctl", &["exec", "run", "compose"]),
+    ("docker-compose", &["exec", "run"]),
+    ("kubectl", &["exec", "run", "debug"]),
+    ("oc", &["exec", "run", "debug"]),
+    ("nix", &["run", "shell", "develop", "eval"]),
 ];
 
 const CODE_IN_ARGS: &[&str] = &[
@@ -534,7 +567,7 @@ fn runs_other_code(command: &str) -> bool {
         return true;
     };
     let program = first.rsplit('/').next().unwrap_or(first);
-    if INTERPRETERS.contains(&program)
+    if is_interpreter_or_shell(program)
         || WRAPPERS.contains(&program)
         || CODE_IN_ARGS.contains(&program)
     {
@@ -542,6 +575,11 @@ fn runs_other_code(command: &str) -> bool {
     }
     if program == "git" {
         return words.get(1).is_none_or(|w| w.starts_with('-'));
+    }
+    if let Some((_, subcommands)) = RUNNER_SUBCOMMANDS.iter().find(|(name, _)| *name == program) {
+        return words
+            .get(1)
+            .is_none_or(|w| w.starts_with('-') || subcommands.contains(w));
     }
     false
 }
@@ -1103,16 +1141,48 @@ mod tests {
             suggest("cargo test -p x").as_deref(),
             Some("bash(cargo test *)=allow")
         );
+        assert_eq!(
+            suggest("cargo test --lib").as_deref(),
+            Some("bash(cargo test *)=allow")
+        );
+        assert_eq!(
+            suggest("git status").as_deref(),
+            Some("bash(git status *)=allow")
+        );
+        assert_eq!(suggest("uv sync").as_deref(), Some("bash(uv sync *)=allow"));
+        assert_eq!(
+            suggest("docker ps").as_deref(),
+            Some("bash(docker ps *)=allow")
+        );
+        assert_eq!(
+            suggest("kubectl get pods").as_deref(),
+            Some("bash(kubectl get *)=allow")
+        );
+        assert_eq!(
+            suggest("npm test").as_deref(),
+            Some("bash(npm test *)=allow")
+        );
         for command in [
             "python -c 'import os'",
             "python3 script.py",
+            "python3.12 -c 'print(1)'",
+            "python3.13t -c 'print(1)'",
             "/usr/bin/python3 -m http.server",
+            "/usr/bin/python3.12 script.py",
+            "perl5.38 -e '1'",
+            "ruby3.3 -e '1'",
+            "php8.3 -r '1'",
+            "lua5.4 -e '1'",
+            "node20 -e '1'",
             "node -e 1",
             "ruby -e 1",
             "perl -e 1",
             "bash -c ls",
             "sh run.sh",
             "zsh -c ls",
+            "ash -c 'echo hi'",
+            "mksh -c 'echo'",
+            "/bin/ash -c 'echo hi'",
             "env FOO=1 ls",
             "xargs rm",
             "sudo ls",
@@ -1133,6 +1203,43 @@ mod tests {
             "awk 1 file",
             "sed -e s/a/b/ file",
             "sed -n w/tmp/x file",
+            "uv run scripts/gen.py",
+            "uv tool run ruff",
+            "uv --offline run scripts/gen.py",
+            "uv",
+            "npx -y cowsay hi",
+            "bundle exec rake test",
+            "poetry run pytest",
+            "pipx run black .",
+            "npm exec eslint",
+            "npm x eslint",
+            "pnpm exec vite",
+            "pnpm dlx create-x",
+            "pnpx create-x",
+            "yarn dlx create-x",
+            "yarn exec vite",
+            "bunx foo",
+            "uvx ruff",
+            "pipenv run pytest",
+            "pdm run test",
+            "hatch run test",
+            "conda run python",
+            "mamba run python",
+            "micromamba run python",
+            "mise exec -- node x.js",
+            "mise x -- node x.js",
+            "docker exec web ls",
+            "docker run alpine ls",
+            "docker --context prod exec web ls",
+            "podman exec web ls",
+            "podman run alpine ls",
+            "kubectl exec pod -- ls",
+            "kubectl run pod --image=alpine",
+            "kubectl -n prod exec pod -- ls",
+            "nix run nixpkgs#hello",
+            "nix shell nixpkgs#hello",
+            "nix develop",
+            "nix-shell -p hello",
         ] {
             assert_eq!(suggest(command), None, "{command}");
         }

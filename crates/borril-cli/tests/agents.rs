@@ -856,9 +856,21 @@ async fn observer_links_run_model_export_and_checkpoint_reads() {
 async fn an_attached_always_answer_whose_resume_fails_leaves_no_rule() {
     use borril_cli::link::Backend;
     use borril_cli::ui::Decision;
+    use borril_runtime::prelude::{ToolError, tool_fn};
     let dir = temp_dir("borril_cli_always_rollback");
     let db = dir.join("coach.borril.db");
     let launched = seeded(&db).await;
+    launched
+        .runtime
+        .register_agent(
+            AgentDef::new("coach")
+                .model("mock/demo-1")
+                .with_tool(tool_fn("lookup", |_args: serde_json::Value, _| async {
+                    Ok::<_, ToolError>("ok".to_string())
+                })),
+        )
+        .await
+        .unwrap();
     let attach =
         borrild::serve_attach_in_process(launched.runtime.clone(), launched.config.clone());
     assert!(attach.is_some());
