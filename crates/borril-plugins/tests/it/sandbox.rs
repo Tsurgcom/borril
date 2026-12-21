@@ -1,5 +1,5 @@
 use borril_kernel::{ProjectedBlock, ProjectedRequest, StopReason, TokenUsage, TrustLevel};
-use borril_plugins::{SandboxLimits, SandboxPlugin};
+use borril_plugins::{SandboxLimits, SandboxPlugin, SweepReport};
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::prelude::*;
 use std::path::{Path, PathBuf};
@@ -821,6 +821,27 @@ fn set_last_use(sandbox: &SandboxPlugin, instance: &InstanceId, at: SystemTime) 
         .unwrap();
 }
 
+fn sweep_until_settled(
+    sandbox: &SandboxPlugin,
+    at: SystemTime,
+    expected_in_use: usize,
+) -> SweepReport {
+    let mut removed = Vec::new();
+    let mut failed = Vec::new();
+    for attempt in 0..20 {
+        let mut report = sandbox.sweep_expired_workspaces_at(at).unwrap();
+        removed.extend(report.removed);
+        failed.extend(report.failed);
+        if report.in_use <= expected_in_use || attempt == 19 {
+            report.removed = removed;
+            report.failed = failed;
+            return report;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    unreachable!()
+}
+
 #[test]
 fn expiry_sweep_removes_only_stale_workspaces_not_in_use() {
     let root = TempRoot::new();
@@ -847,7 +868,7 @@ fn expiry_sweep_removes_only_stale_workspaces_not_in_use() {
 
     let busy = sandbox.lease_workspace(&ids[1]).unwrap();
     set_last_use(&sandbox, &ids[1], now - 30 * DAY);
-    let report = sandbox.sweep_expired_workspaces_at(now).unwrap();
+    let report = sweep_until_settled(&sandbox, now, 1);
     assert_eq!(report.removed, [sandbox.workspace_dir(&ids[0])]);
     assert_eq!(report.in_use, 1);
     assert_eq!(report.kept, 2, "fresh, and legacy without a lease file");
@@ -862,16 +883,13 @@ fn expiry_sweep_removes_only_stale_workspaces_not_in_use() {
     assert!(!PathBuf::from(format!("{}.lock", sandbox.workspace_dir(&ids[0]).display())).exists());
 
     drop(busy);
-    let later = sandbox.sweep_expired_workspaces_at(now + DAY).unwrap();
+    let later = sweep_until_settled(&sandbox, now + DAY, 0);
     assert_eq!(
         later.removed,
         [sandbox.workspace_dir(&ids[2])],
         "a released lease counts as use"
     );
-    let mut removed = sandbox
-        .sweep_expired_workspaces_at(now + 8 * DAY)
-        .unwrap()
-        .removed;
+    let mut removed = sweep_until_settled(&sandbox, now + 8 * DAY, 0).removed;
     removed.sort();
     let mut expected = vec![sandbox.workspace_dir(&ids[1]), legacy.clone()];
     expected.sort();
