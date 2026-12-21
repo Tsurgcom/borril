@@ -207,7 +207,7 @@ class TestDoctor(unittest.TestCase):
         self.assertEqual(report["python"]["sdk_protocol_version"], "0.17")
         self.assertEqual(
             report["db"],
-            {"path": db, "source": "--db", "schema": {"exists": False, "build": 21}},
+            {"path": db, "source": "--db", "schema": {"exists": False, "build": 22}},
         )
         providers = {p["id"]: p for p in report["providers"]}
         self.assertTrue(providers["anthropic"]["registered"])

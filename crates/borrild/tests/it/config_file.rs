@@ -193,6 +193,7 @@ fn borrild_upgrade_checks_then_upgrades_after_a_backup_and_production_waits_for_
     assert!(stdout.contains("  v19: "), "{stdout}");
     assert!(stdout.contains("  v20: "), "{stdout}");
     assert!(stdout.contains("  v21: "), "{stdout}");
+    assert!(stdout.contains("  v22: "), "{stdout}");
     assert!(stdout.contains("nothing changed (--check)"), "{stdout}");
     assert!(!dir.join("app.db.v16.bak").exists());
 
@@ -215,7 +216,7 @@ fn borrild_upgrade_checks_then_upgrades_after_a_backup_and_production_waits_for_
     let (code, stdout, stderr) = borrild(&["upgrade", "--db", db_arg]);
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(stdout.contains("(verified)"), "{stdout}");
-    assert!(stdout.contains("upgraded from 16 to 21"), "{stdout}");
+    assert!(stdout.contains("upgraded from 16 to 22"), "{stdout}");
     assert!(dir.join("app.db.v16.bak").is_file());
 
     let (code, stdout, _) = borrild(&["upgrade", "--db", db_arg, "--check"]);
