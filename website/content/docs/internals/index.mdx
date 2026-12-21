@@ -8,7 +8,7 @@ These pages explain how the Rust workspace is built. For the application develop
 
 ## The crates
 
-The workspace keeps turn decisions, I/O and host integrations in separate layers:
+The workspace keeps turn decisions, I/O and host integrations in separate layers. A solid arrow points from a crate to the crates built on it; the dotted one is a connection over the wire:
 
 ```mermaid
 flowchart TB
@@ -20,7 +20,7 @@ flowchart TB
   PL --> D[borrild]
   A --> C[CLI]
   D --> C
-  PY[Python SDK] -- "length-prefixed JSON-RPC" --> D
+  PY[Python SDK] -. "length-prefixed JSON-RPC" .-> D
 ```
 
 - `borril-kernel` defines the state machine; `borril-providers` adapts model APIs.

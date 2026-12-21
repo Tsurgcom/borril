@@ -21,8 +21,8 @@ The runtime drives a loop around it:
 
 ```mermaid
 flowchart LR
-  K["Kernel: step"] -- effects --> R[Runtime]
-  R -- events --> K
+  K["Kernel<br>step(state, event)"] -->|"effects: store write,<br>model stream, tool call"| R["Runtime"]
+  R -->|"events: ToolCallsPersisted,<br>ModelCompleted, ToolCallFinished"| K
 ```
 
 Each effect the runtime performs produces another event:
@@ -82,30 +82,31 @@ Events that don't match the current phase, such as a `ModelCompleted` for an old
 ```mermaid
 stateDiagram-v2
   direction TB
-  [*] --> Preparing: MailboxPop
-  Preparing --> Pruning: over threshold
-  Pruning --> Compacting: not enough
-  Preparing --> CallingModel
-  Pruning --> CallingModel
-  Compacting --> CallingModel
+  [*] --> Preparing: message taken<br>from the mailbox
+  Preparing --> CallingModel: context fits
+  Preparing --> Pruning: context over<br>the threshold
+  Pruning --> CallingModel: enough room freed
+  Pruning --> Compacting: not enough freed
+  Compacting --> CallingModel: history summarized
   CallingModel --> BackoffWait: transient error
-  BackoffWait --> CallingModel
-  CallingModel --> CheckingPortGate: text only
-  CheckingPortGate --> CommittingTurn
-  CallingModel --> CommittingTurn: text only, no gate
-  CommittingTurn --> [*]: TurnCommitted
+  BackoffWait --> CallingModel: retry
+  CallingModel --> CommittingTurn: text reply
+  CallingModel --> CheckingPortGate: text reply,<br>port has a gate
+  CheckingPortGate --> CommittingTurn: passed
+  CommittingTurn --> [*]: turn committed
   CallingModel --> PersistingToolCalls: tool requests
-  PersistingToolCalls --> ReviewingToolCalls: ToolCallsPersisted
-  ReviewingToolCalls --> ExecutingTools: run
-  ReviewingToolCalls --> PersistingSuspension: ask or judge
-  PersistingSuspension --> ExecutingTools: HostResume or JudgeVerdictReady
-  ExecutingTools --> Preparing: ToolCallFinished
+  PersistingToolCalls --> ReviewingToolCalls: calls stored
+  ReviewingToolCalls --> ExecutingTools: allowed
+  ReviewingToolCalls --> PersistingSuspension: needs a person<br>or the judge
+  PersistingSuspension --> ExecutingTools: answered
+  ExecutingTools --> Preparing: results in,<br>next step
 ```
 
-- `Preparing`: above the context threshold, Stage 1 `Pruning` runs first when it can reclaim enough headroom; otherwise it escalates to Stage 2 `Compacting`.
-- `CheckingPortGate` is optional.
-- In `ReviewingToolCalls`, after the hooks return `ToolCallsReviewed`, `decide()` selects run, deny, ask or judge. Denied calls return errors.
+- `Preparing` pops the message with `MailboxPop`. Above the context threshold, Stage 1 `Pruning` runs first when it can reclaim enough headroom; otherwise it escalates to Stage 2 `Compacting`.
+- `CheckingPortGate` runs only when the agent's port has a verifier gate.
+- `PersistingToolCalls` ends with `ToolCallsPersisted`. In `ReviewingToolCalls`, after the hooks return `ToolCallsReviewed`, `decide()` selects run, deny, ask or judge. Denied calls return errors.
 - On `SuspensionPersisted`, the runtime handles `SuspendAndEvict`. `HostResume` or `JudgeVerdictReady` resolves the wait, and approved calls run.
+- Each `ToolCallFinished` feeds a result back. When the batch is done, the loop returns to `Preparing`, and `TurnCommitted` ends the turn.
 
 A step is one pass from `CallingModel` back to `Preparing`. The turn ends when the model answers without calling a tool, when it fails, or when it is cancelled.
 

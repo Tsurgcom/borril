@@ -31,9 +31,9 @@ WASM plugin uses plugin ABI version 3, but this Borril supports versions 1 to 2;
 - **Text** is UTF-8. Arguments, manifest and replies are JSON encoded as UTF-8.
 
 ```mermaid
-packet-beta
-  0-31: "Pointer (bits 63-32)"
-  32-63: "Byte length (bits 31-0)"
+block-beta
+  columns 2
+  ptr["Pointer<br>high 32 bits"] len["Byte length<br>low 32 bits"]
 ```
 
 ## Exports

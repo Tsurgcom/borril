@@ -21,9 +21,9 @@ Each message is one frame: a 4-byte unsigned big-endian length, then that many b
 Each frame holds exactly one JSON-RPC object. Batches (JSON arrays) are not supported.
 
 ```mermaid
-packet-beta
-  0-31: "Length N (u32, big-endian)"
-  32-95: "N bytes: UTF-8 JSON-RPC message"
+block-beta
+  columns 3
+  len["Length N<br>4 bytes, u32 big-endian"] body["JSON-RPC message<br>N bytes, UTF-8"]:2
 ```
 
 - The largest frame is 16 MiB (16,777,216 bytes). A longer length header closes the connection.

@@ -15,12 +15,12 @@ Each instance is a virtual actor. It exists in the store whether or not it is in
 
 ```mermaid
 flowchart LR
-  C[Command] --> R[BorrilRuntime]
-  R --> A1[Actor]
-  R --> A2[Actor]
-  A1 --> S[(BorrilStore)]
-  A2 --> S
-  W[Sweepers] --> S
+  C["dispatch, steer,<br>resume, cancel"] -->|by InstanceId| R[BorrilRuntime]
+  R --> A1["Actor<br>support:user-42"]
+  R --> A2["Actor<br>support:user-77"]
+  A1 -->|fenced writes| S[("BorrilStore")]
+  A2 -->|fenced writes| S
+  W["Sweepers: recovery,<br>schedules, compaction"] --> S
 ```
 
 - `BorrilRuntime` looks up the actor handle by `InstanceId` to dispatch, steer, resume and cancel.

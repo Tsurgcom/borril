@@ -31,8 +31,8 @@ The runtime carries out the effects and feeds each result back as the next event
 
 ```mermaid
 flowchart LR
-  K["Kernel (pure)"] -- effects --> R["Runtime (I/O)"]
-  R -- events --> K
+  K["Kernel<br>decides, no I/O"] -->|"effects: store calls,<br>run tools, call the model"| R["Runtime<br>does the I/O"]
+  R -->|"events: model finished,<br>tool returned"| K
 ```
 
 Two guarantees follow from this split:

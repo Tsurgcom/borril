@@ -28,12 +28,10 @@ Stdio and owner-only Unix sockets need no ports and no passwords. The host is th
 Each message is a JSON-RPC 2.0 object preceded by its length (`borrild/src/wire.rs`):
 
 ```mermaid
-packet-beta
-  0-31: "Length N (u32, big-endian)"
-  32-95: "N bytes: UTF-8 JSON-RPC message"
+block-beta
+  columns 3
+  len["Length N<br>4 bytes, u32 big-endian"] body["JSON-RPC message<br>N bytes, UTF-8"]:2
 ```
-
-The body is drawn at a fixed width; its real size is N bytes.
 
 - A frame is at most 16 MiB (`MAX_FRAME_BYTES`). A longer length is rejected before any memory is allocated for the body.
 - A zero length is an error.
