@@ -1,12 +1,4 @@
 #!/bin/sh
-# Install the borril and borrild binaries from a GitHub release.
-#
-#   curl -fsSL https://github.com/Tsurgcom/borril/releases/latest/download/install.sh | sh
-#   sh install.sh --channel main
-#   sh install.sh --help
-#
-# BORRIL_GITHUB_API overrides the GitHub API base URL, for testing against a fake server.
-
 set -eu
 
 DEFAULT_REPO=Tsurgcom/borril
@@ -23,13 +15,11 @@ Installs borril and borrild for Linux on amd64 or arm64.
   --version TAG          install exactly this release, such as v1.2.0, v1.1.1 or v1.1.85f1279
                          (env BORRIL_VERSION; overrides --channel)
   --repo OWNER/NAME      the GitHub repository (env BORRIL_REPO, default Tsurgcom/borril)
-  --prefix DIR           where the binaries go (env BORRIL_PREFIX, default ~/.local/bin)
+  --prefix DIR           where the commands go (env BORRIL_PREFIX, default ~/.local/bin)
   --python PATH          install the matching SDK into this virtual environment's Python
   --project DIR          pin the SDK to this release in a uv project and sync it
   -h, --help             show this help
 
-Public releases download anonymously. For a private repository the token comes from
-GITHUB_TOKEN, GH_TOKEN, `gh auth token`, or git's credential helper for github.com.
 The installed files are recorded in ${XDG_DATA_HOME:-~/.local/share}/borril/install-manifest
 for uninstall.sh.
 EOF
@@ -94,71 +84,16 @@ json_get() {
 	awk -F '\t' -v k="$2" '$1 == k { print $2; exit }' "$1"
 }
 
-http_get() {
-	url=$1
-	out=$2
-	accept=$3
-	if [ -n "$token" ]; then
-		code=$(printf 'header = "Authorization: Bearer %s"\n' "$token" |
-			curl -sSL --config - -H "Accept: $accept" -H "X-GitHub-Api-Version: 2022-11-28" \
-				-o "$out" -w '%{http_code}' "$url") || code=000
-	else
-		code=$(curl -sSL -H "Accept: $accept" -H "X-GitHub-Api-Version: 2022-11-28" \
-			-o "$out" -w '%{http_code}' "$url") || code=000
-	fi
-}
-
-find_token() {
-	if [ -n "${GITHUB_TOKEN:-}" ]; then
-		token=$GITHUB_TOKEN
-		token_source=GITHUB_TOKEN
-	elif [ -n "${GH_TOKEN:-}" ]; then
-		token=$GH_TOKEN
-		token_source=GH_TOKEN
-	fi
-	if [ -z "$token" ] && command -v gh >/dev/null 2>&1; then
-		token=$(gh auth token 2>/dev/null </dev/null) || token=
-		[ -n "$token" ] && token_source="gh auth token"
-	fi
-	if [ -z "$token" ] && command -v git >/dev/null 2>&1; then
-		token=$(printf 'protocol=https\nhost=github.com\n\n' |
-			GIT_TERMINAL_PROMPT=0 git -C / credential fill 2>/dev/null |
-			sed -n 's/^password=//p' | head -n 1) || token=
-		[ -n "$token" ] && token_source="git credential helper"
-	fi
-	tried_token=1
-	[ -n "$token" ]
-}
-
 fetch() {
-	http_get "$1" "$2" "$3"
+	code=$(curl -sSL -H "Accept: $3" -H "X-GitHub-Api-Version: 2022-11-28" \
+		-o "$2" -w '%{http_code}' "$1") || code=000
 	case $code in
 	2??) return 0 ;;
-	401 | 403 | 404)
-		if [ -z "$token" ] && [ "$tried_token" = 0 ]; then
-			if find_token; then
-				say "Anonymous access got HTTP $code; retrying with a token from $token_source."
-				http_get "$1" "$2" "$3"
-				case $code in 2??) return 0 ;; esac
-			fi
-		fi
-		;;
-	esac
-	return 1
-}
-
-fetch_or_die() {
-	fetch "$1" "$2" "$3" && return 0
-	case $code in
-	401 | 403 | 404)
-		if [ -n "$token" ]; then
-			die "$4: HTTP $code with a token from $token_source; check it can read $repo"
-		fi
-		die "$4: HTTP $code. For a private repository, log in with 'gh auth login', set GITHUB_TOKEN, or store github.com credentials in git"
-		;;
 	000) die "$4: could not connect to $api" ;;
-	*) die "$4: HTTP $code" ;;
+	404) [ "$1" != "$api/repos/$repo/releases/latest" ] ||
+		die "$repo has no stable release yet; install the newest master build with --channel main" ;;
 	esac
+	die "$4: HTTP $code"
 }
 
 sha256_of() {
@@ -181,26 +116,18 @@ asset_id() {
 download_asset() {
 	id=$(asset_id "$tmp/release.tsv" "$1")
 	[ -n "$id" ] || die "release $tag has no asset named $1"
-	fetch_or_die "$api/repos/$repo/releases/assets/$id" "$2" application/octet-stream "downloading $1"
+	fetch "$api/repos/$repo/releases/assets/$id" "$2" application/octet-stream "downloading $1"
 }
 
 resolve_release() {
 	if [ -n "$version" ]; then
-		fetch_or_die "$api/repos/$repo/releases/tags/$version" "$tmp/release.json" \
+		fetch "$api/repos/$repo/releases/tags/$version" "$tmp/release.json" \
 			application/vnd.github+json "release $version in $repo"
 	elif [ "$channel" = stable ]; then
-		if ! fetch "$api/repos/$repo/releases/latest" "$tmp/release.json" application/vnd.github+json; then
-			if [ "$code" = 404 ] && [ -n "$token" ]; then
-				die "$repo has no stable release yet; install the newest master build with --channel main"
-			fi
-			if [ "$code" = 404 ]; then
-				die "found no stable release of $repo. If it has none yet, use --channel main; if it is private, log in with 'gh auth login', set GITHUB_TOKEN, or store github.com credentials in git"
-			fi
-			fetch_or_die "$api/repos/$repo/releases/latest" "$tmp/release.json" \
-				application/vnd.github+json "latest stable release of $repo"
-		fi
+		fetch "$api/repos/$repo/releases/latest" "$tmp/release.json" \
+			application/vnd.github+json "latest stable release of $repo"
 	else
-		fetch_or_die "$api/repos/$repo/releases?per_page=100" "$tmp/releases.json" \
+		fetch "$api/repos/$repo/releases?per_page=100" "$tmp/releases.json" \
 			application/vnd.github+json "releases of $repo"
 		json_flatten <"$tmp/releases.json" >"$tmp/releases.tsv"
 		pick=$(awk -F '\t' '
@@ -220,7 +147,7 @@ resolve_release() {
 				if (best != "") print tagof[best]
 			}' "$tmp/releases.tsv")
 		[ -n "$pick" ] || die "$repo has no master pre-release"
-		fetch_or_die "$api/repos/$repo/releases/tags/$pick" "$tmp/release.json" \
+		fetch "$api/repos/$repo/releases/tags/$pick" "$tmp/release.json" \
 			application/vnd.github+json "release $pick in $repo"
 	fi
 	json_flatten <"$tmp/release.json" >"$tmp/release.tsv"
@@ -237,18 +164,23 @@ install_sdk() {
 			ref=$commit
 		fi
 	fi
-	source_spec="borril @ git+https://github.com/$repo.git@$ref#subdirectory=sdk/python"
+	wheel="borril-${tag#v}-py3-none-any.whl"
+	source_spec="borril @ https://github.com/$repo/archive/$ref.tar.gz#subdirectory=sdk/python"
+	if [ -n "$(asset_id "$tmp/release.tsv" "$wheel")" ]; then
+		source_spec="borril @ https://github.com/$repo/releases/download/$tag/$wheel"
+	else
+		wheel=
+	fi
 	if [ -n "$project" ]; then
 		need uv
 		[ -f "$project/pyproject.toml" ] || die "no pyproject.toml in $project"
 		uv add --project "$project" "$source_spec" ||
-			die "could not update the uv project. Check Git access with gh auth setup-git"
+			die "could not update the uv project"
 		return
 	fi
-	wheel="borril-${tag#v}-py3-none-any.whl"
-	if [ -z "$(asset_id "$tmp/release.tsv" "$wheel")" ]; then
+	if [ -z "$wheel" ]; then
 		check_venv
-		say "No release wheel for $tag. Installing the SDK from Git at $ref."
+		say "No release wheel for $tag. Installing the SDK from the source archive at $ref."
 		if command -v uv >/dev/null 2>&1; then
 			uv pip install --python "$python" --no-deps --reinstall-package borril "$source_spec"
 		else
@@ -339,9 +271,6 @@ main() {
 	need awk
 	need mktemp
 
-	token=
-	token_source=
-	tried_token=0
 	tmp=$(mktemp -d "${TMPDIR:-/tmp}/borril-install.XXXXXX")
 	trap 'rm -rf "$tmp"' EXIT
 	trap 'exit 1' INT TERM
@@ -381,7 +310,7 @@ main() {
 		printf '%s\n' "$dest" >>"$tmp/files"
 		say "  installed $dest"
 	done
-	[ -s "$tmp/files" ] || die "$archive contains no binaries"
+	[ -s "$tmp/files" ] || die "$archive contains no commands"
 
 	if [ -f "$record" ]; then
 		sed -n 's/^file //p' "$record" | while IFS= read -r old; do

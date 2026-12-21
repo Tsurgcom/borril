@@ -14,7 +14,7 @@ See what an upgrade would change, without changing anything:
 borrild upgrade --db /var/lib/borril/borril.db --check
 ```
 
-Use [borril upgrade](/docs/cli/upgrade) to replace the binaries and update the Python SDK. It migrates the local project databases managed by `borril agent` unless you pass `--skip-databases`. For a separate production database, follow the `borrild upgrade` steps below.
+Use [borril upgrade](/docs/cli/upgrade) to replace the CLI and daemon and update the Python SDK. It migrates the local project databases managed by `borril agent` unless you pass `--skip-databases`. For a separate production database, follow the `borrild upgrade` steps below.
 
 ## Upgrade rules
 
@@ -37,7 +37,7 @@ Use [borril upgrade](/docs/cli/upgrade) to replace the binaries and update the P
 
 <Steps>
 <Step>
-### Install the new binaries
+### Install the new CLI and daemon
 
 Install the new `borrild` (and `borril`, if you use it) next to the running one, or pull the new image. Don't restart the daemon yet.
 </Step>

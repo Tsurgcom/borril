@@ -105,7 +105,7 @@ Each problem is a `fail` or a `warn`, with the name of the check:
 | `session bus` | warn | the D-Bus session bus listens on an abstract socket, which the sandbox cannot hide with a mount: a sandboxed command with network access can still reach the OS keychain through it. Run the session bus on a path socket, or turn the sandbox's network off | Start the session bus on a path such as `$XDG_RUNTIME_DIR/bus`, or run sandboxed commands without network. |
 | `python` | warn | PATH cannot import the borril SDK, which agents in .py files need; install it or set BORRIL_PYTHON | [Install the SDK](/docs/installation#python-sdk) into that interpreter, or point `BORRIL_PYTHON` or `--python` at one that has it. |
 | `python` | warn | PATH: error; only .json agents will run | The interpreter doesn't exist or can't start. Set `BORRIL_PYTHON`. |
-| `protocol` | warn | the Python SDK speaks protocol X and borril Y; install matching versions | Install matching versions of the `borril` package and the binaries. |
+| `protocol` | warn | the Python SDK speaks protocol X and borril Y; install matching versions | Install matching versions of the `borril` package and the CLI and daemon. |
 | `config` | fail | the config file's error | Fix the config file doctor reports: `--config`, `BORRIL_CONFIG` or your user config. The message names the key. |
 | `runtime` | fail | the runtime's error | The runtime could not start. The message says why. |
 | `db` | fail with `--db`, warn otherwise | the directory for database PATH does not exist; create DIR | Create the directory, or choose another path. |

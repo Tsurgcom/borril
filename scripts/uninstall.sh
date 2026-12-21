@@ -1,5 +1,5 @@
 #!/bin/sh
-# Remove the Borril binaries that install.sh installed.
+# Remove the Borril commands that install.sh installed.
 #
 #   sh uninstall.sh
 #   sh uninstall.sh --purge
@@ -91,7 +91,7 @@ main() {
 		done
 		rm -f "$record"
 	else
-		say "No install record at $record; looking for Borril binaries in $prefix."
+		say "No install record at $record; looking for Borril commands in $prefix."
 		for name in borril borrild; do
 			file=$prefix/$name
 			if is_borril "$file" "$name"; then

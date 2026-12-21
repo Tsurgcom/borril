@@ -5,30 +5,18 @@ description: Install Borril, define a support agent for the shop and stream its 
 
 ## Installing Borril
 
-The `borril` Python package is the SDK you import. It talks to `borrild`, the daemon that runs the agent loop and stores conversations. Your program starts its own private `borrild`, so the binary only has to be on your `PATH`.
+The `borril` Python package is the SDK you import. It talks to `borrild`, the daemon that runs the agent loop and stores conversations. Your program starts its own private `borrild`, so keep `borrild` on your `PATH`.
 
 <Steps>
 <Step>
 
-Install `borril` and `borrild` into `~/.local/bin`:
-
-```bash
-gh auth login
-gh auth setup-git
-gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2
-```
-
-Check that `borrild` is on your `PATH` with `borrild --help`. If you keep it elsewhere, set `BORRILD_BIN` to its path.
-
-</Step>
-<Step>
-
-Create a project and install the Python package, which uses only the standard library:
+Create a project with Python 3.10 or later. On Linux, install the CLI and daemon in `~/.local/bin` and the matching SDK in your virtual environment.
 
 ```bash
 mkdir fern-support && cd fern-support
 python3 -m venv .venv && . .venv/bin/activate
-python -m pip install 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
+curl -fsSL https://borril.com/install.sh | sh -s -- --python .venv/bin/python
+borrild --version
 ```
 
 </Step>

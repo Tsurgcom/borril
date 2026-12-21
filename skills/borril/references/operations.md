@@ -6,7 +6,7 @@ Docs: https://borril.com/docs/guides/deployment, https://borril.com/docs/guides/
 
 ## Install
 
-`gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2` installs `borril` and `borrild`. Without `--version` it takes the newest release (`--channel main` takes the newest build of `master`); `--prefix` defaults to `~/.local/bin`. `uninstall.sh`, published beside it in each release, removes them.
+`curl -fsSL https://borril.com/install.sh | sh` installs `borril` and `borrild`. Without `--version` it takes the newest release (`--channel main` takes the newest build of `master`); `--prefix` defaults to `~/.local/bin`. `uninstall.sh`, published beside it in each release, removes them.
 
 ## Minimal command
 
@@ -127,7 +127,7 @@ Check everything: `BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile
 ## Upgrades and backups
 
 - Development opens an older SQLite file by copying it to `<db>.v<old>.bak`, verifying, then upgrading. Production refuses until you upgrade. No build opens a newer database; Borril never downgrades.
-- Procedure: install new binaries → `borrild upgrade --db PATH --check` (safe while running) → stop the daemon → `borrild upgrade --db PATH` (backup + one transaction + integrity checks; refuses to overwrite an existing `.bak`) → start → `borril doctor`. Postgres: `pg_dump` first, add `--db-password-file`.
+- Procedure: install the new CLI and daemon → `borrild upgrade --db PATH --check` (safe while running) → stop the daemon → `borrild upgrade --db PATH` (backup + one transaction + integrity checks; refuses to overwrite an existing `.bak`) → start → `borril doctor`. Postgres: `pg_dump` first, add `--db-password-file`.
 - Roll back: stop, restore the `.bak` (remove `-wal`/`-shm` files beside it) or the dump, start the old build.
 - Routine SQLite backups: `sqlite3 /var/lib/borril/borril.db "VACUUM INTO '/var/backups/borril/borril-$(date +%F).db'"`, never `cp` of a live WAL database. Also back up `--sandbox-root` if agents keep work there.
 - SDK/daemon protocol: a 1.0 daemon speaks `0.17` and accepts clients down to `0.15`; a 1.0 Python SDK needs `0.16`, so it refuses an older daemon. Upgrade the daemon first, then the SDK.

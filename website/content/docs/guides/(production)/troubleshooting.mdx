@@ -102,7 +102,7 @@ FileNotFoundError: Could not locate `borrild` binary; set BORRILD_BIN, add it to
 
 The Python SDK starts `borrild` itself unless you pass `socket=`. To fix it, do one of these:
 
-- Install the binaries (see [Installation](/docs/installation)) and make sure `borrild` is on the `PATH` of the process that runs your application, not only your shell's. A service manager often has a shorter `PATH`.
+- Install Borril (see [Installation](/docs/installation)) and make sure `borrild` is on the `PATH` of the process that runs your application, not only your shell's. A service manager often has a shorter `PATH`.
 - Set `BORRILD_BIN=/usr/local/bin/borrild`.
 - Pass `borrild_bin=` to `Agent`.
 
@@ -189,7 +189,7 @@ Production refuses an in-memory database and a temporary sandbox directory, beca
 ```
 
 - **Older:** you installed a newer Borril. Run `borrild upgrade`.
-- **Newer:** an older binary opened a database a newer one already upgraded. Install the newer binary, or restore the backup taken before the upgrade.
+- **Newer:** an older version opened a database a newer one already upgraded. Install the newer binary, or restore the backup taken before the upgrade.
 
 See [Upgrades and backups](/docs/guides/upgrades-and-backups).
 

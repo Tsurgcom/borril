@@ -72,7 +72,7 @@ ARG REVISION=unknown
 LABEL org.opencontainers.image.title="borrild" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}" \
-      org.opencontainers.image.licenses="LicenseRef-PolyForm-Shield-1.0.0"
+      org.opencontainers.image.licenses="MIT"
 COPY --from=build --chown=65532:65532 /out/ /
 COPY --from=build /cfg/ /
 USER 65532:65532

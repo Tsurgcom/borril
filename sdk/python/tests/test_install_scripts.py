@@ -41,7 +41,6 @@ TOOLS = [
     "head",
     "tr",
     "sha256sum",
-    "git",
     "env",
     "true",
 ]
@@ -68,7 +67,6 @@ class FakeGitHub:
     def __init__(self) -> None:
         self.releases: list[dict] = []
         self.blobs: dict[int, bytes] = {}
-        self.require_token = False
         self.requests: list[tuple[str, str | None]] = []
         self._next_id = 100
 
@@ -148,9 +146,6 @@ class FakeGitHub:
             def do_GET(self) -> None:
                 auth = self.headers.get("Authorization")
                 github.requests.append((self.path, auth))
-                if github.require_token and auth != f"Bearer {TOKEN}":
-                    self.send(404, b'{"message":"Not Found"}')
-                    return
                 base = f"/repos/{REPO}/releases"
                 path = self.path
                 if path.startswith("/blob/"):
@@ -191,7 +186,7 @@ class FakeGitHub:
 
 @unittest.skipUnless(
     all(shutil.which(t) for t in TOOLS),
-    "install script tests need curl, git and coreutils",
+    "install script tests need curl and coreutils",
 )
 class InstallScriptTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -232,8 +227,6 @@ class InstallScriptTests(unittest.TestCase):
             "TMPDIR": str(self.tmp),
             "BORRIL_REPO": REPO,
             "BORRIL_GITHUB_API": f"http://127.0.0.1:{self.server.server_port}",
-            "GIT_CONFIG_GLOBAL": str(self.tmp / "no-gitconfig"),
-            "GIT_CONFIG_NOSYSTEM": "1",
         }
         env.update(extra)
         return env
@@ -262,22 +255,6 @@ class InstallScriptTests(unittest.TestCase):
             [str(self.prefix / "borril"), "--version"], capture_output=True, text=True
         )
         return out.stdout.strip()
-
-    def credential_helper(self, password: str) -> dict[str, str]:
-        config = self.tmp / "gitconfig"
-        config.write_text(
-            "[credential]\n"
-            f'\thelper = "!f() {{ echo username=x-access-token; echo password={password}; }}; f"\n'
-        )
-        return {"GIT_CONFIG_GLOBAL": str(config)}
-
-    def assert_token_not_leaked(self, result: subprocess.CompletedProcess) -> None:
-        self.assertNotIn(TOKEN, result.stdout + result.stderr)
-        for path in self.tmp.rglob("*"):
-            if self.bin in path.parents or path.name == "gitconfig":
-                continue
-            if path.is_file() and not path.is_symlink():
-                self.assertNotIn(TOKEN.encode(), path.read_bytes(), path)
 
     def test_public_install_takes_the_newest_stable_release(self) -> None:
         result = self.install()
@@ -308,45 +285,13 @@ class InstallScriptTests(unittest.TestCase):
             (self.data / "install-manifest").read_text(),
         )
 
-    def test_private_repo_falls_back_to_the_git_credential_helper(self) -> None:
-        self.github.require_token = True
-        result = self.install(**self.credential_helper(TOKEN))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("git credential helper", result.stderr)
-        self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2")
-        self.assertIsNone(self.github.requests[0][1])
-        self.assertEqual(self.github.requests[-1][1], f"Bearer {TOKEN}")
-        self.assert_token_not_leaked(result)
-
-    def test_token_sources_are_tried_in_order(self) -> None:
-        self.github.require_token = True
-        gh = self.bin / "gh"
-        gh.write_text(f'#!/bin/sh\n[ "$1 $2" = "auth token" ] && echo {TOKEN}\n')
-        gh.chmod(0o755)
-        result = self.install(**self.credential_helper("wrong"))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("gh auth token", result.stderr)
-        self.assert_token_not_leaked(result)
-        result = self.install(GH_TOKEN=TOKEN, GITHUB_TOKEN="wrong")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("GITHUB_TOKEN", result.stderr)
-
-    def test_private_repo_without_credentials_explains_how_to_log_in(self) -> None:
-        self.github.require_token = True
-        result = self.install()
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("gh auth login", result.stderr)
-        self.assertFalse(self.prefix.exists())
-
     def test_no_stable_release_points_at_the_main_channel(self) -> None:
         self.github.releases = [r for r in self.github.releases if r["prerelease"]]
-        result = self.install()
+        result = self.install(GITHUB_TOKEN=TOKEN, GH_TOKEN=TOKEN)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--channel main", result.stderr)
-        self.github.require_token = True
-        result = self.install(GITHUB_TOKEN=TOKEN)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("no stable release yet", result.stderr)
+        self.assertEqual(len(self.github.requests), 1)
+        self.assertIsNone(self.github.requests[0][1])
 
     def test_checksum_mismatch_installs_nothing(self) -> None:
         self.github.add_release("v0.3", prerelease=False, corrupt=True)
@@ -396,7 +341,8 @@ class InstallScriptTests(unittest.TestCase):
             self.assertEqual(self.installed_version(), f"borril 0.2.0 {tag}")
             ref = tag if channel == "stable" else "b" * 40
             self.assertIn(
-                f"@{ref}#subdirectory=sdk/python", (self.home / "args").read_text()
+                f"/archive/{ref}.tar.gz#subdirectory=sdk/python",
+                (self.home / "args").read_text(),
             )
 
     def test_agent_upgrade_counts_changes_and_keeps_going_after_errors(self) -> None:
@@ -475,9 +421,8 @@ class InstallScriptTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("--version must look like", result.stderr)
 
-    def test_private_uv_project_pins_the_same_release_as_the_binaries(self) -> None:
-        self.github.require_token = True
-        self.github.add_release("v1.2.0", False, "1.2.0")
+    def test_uv_project_pins_the_matching_release_wheel(self) -> None:
+        self.github.add_release("v1.2.0", False, "1.2.0", wheel=b"wheel")
         project = self.tmp / "my app"
         project.mkdir()
         (project / "pyproject.toml").touch()
@@ -493,10 +438,11 @@ class InstallScriptTests(unittest.TestCase):
                 "add",
                 "--project",
                 str(project),
-                f"borril @ git+https://github.com/{REPO}.git@v1.2.0#subdirectory=sdk/python",
+                f"borril @ https://github.com/{REPO}/releases/download/v1.2.0/"
+                "borril-1.2.0-py3-none-any.whl",
             ],
         )
-        self.assert_token_not_leaked(result)
+        self.assertTrue(all(auth is None for _, auth in self.github.requests))
 
     def test_corrupt_sdk_preserves_installed_binaries(self) -> None:
         self.assertEqual(self.install().returncode, 0)

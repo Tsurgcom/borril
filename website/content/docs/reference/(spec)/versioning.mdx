@@ -3,7 +3,7 @@ title: Versioning
 description: How Borril numbers its releases, what stays stable within 1.x, and how SDKs, daemons and databases of different versions work together.
 ---
 
-Borril 1.0 is the first stable release. The binaries, Python package and Rust crates share one version number.
+Borril 1.0 is the first stable release. The CLI, daemon, Python package and Rust crates share one version number.
 
 ## Release numbers
 
@@ -30,10 +30,10 @@ Within 1.x, these stay compatible:
 
 Borril follows semantic versioning: a change that breaks the public API raises the major number. In Cargo, `borril-runtime = "1.0"` accepts every `1.y.z` release and never `2.0.0`.
 
-For a private installation, pin the Python SDK to a release tag and commit the resulting lockfile:
+In a uv project, pin the Python SDK to a release tag and commit the resulting lockfile:
 
 ```sh
-uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
+uv add https://github.com/Tsurgcom/borril/releases/download/v1.1.2/borril-1.1.2-py3-none-any.whl
 ```
 
 ## Wire protocol

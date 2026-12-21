@@ -1,81 +1,82 @@
 ---
 title: Installation
-description: Install the borril and borrild binaries, the Python SDK or the Rust crates, and check your setup with borril doctor.
+description: Install the Borril CLI and daemon on Linux, add the Python SDK or embed the runtime in Rust.
 ---
 
-Borril ships as two binaries, a Python package and a set of Rust crates. Install the parts for how you use it:
-
-| You use | You need |
-| --- | --- |
-| The Python SDK | The `borril` package and the `borrild` binary |
-| Rust | The `borril-runtime` crate. No binaries. |
-| The command line | The `borril` binary. It contains its own runtime. |
-
-## Requirements
-
-- Release binaries exist for Linux on amd64 and arm64.
-- The Python SDK needs Python 3.10 or later and uses only the standard library.
-- The Rust crates build wherever their dependencies build. Borril is tested on Linux.
-- The install script needs `curl`, `tar`, `awk` and `sha256sum` (or `shasum`).
-
-## Binaries
-
-Sign in with a GitHub account that can read `Tsurgcom/borril`, then run the installer. It checks both binaries against the release's `SHA256SUMS` and puts them in `~/.local/bin`:
+On Linux (x86-64 or ARM64), install the latest stable release. For Python, skip to [Python SDK](#python-sdk) to install everything together. Rust apps only need the [Rust crates](#rust-crates).
 
 ```bash
-gh auth login
-gh auth setup-git
-gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2
-```
-
-If `~/.local/bin` isn't on your `PATH`, the script prints the line to add. Check the result:
-
-```bash
+curl -fsSL https://borril.com/install.sh | sh
 borril --version
 ```
 
-### Installer options
+The installer checks the download against `SHA256SUMS` and puts the CLI (`borril`) and daemon (`borrild`) in `~/.local/bin`. If that directory is missing from your `PATH`, follow the printed instructions.
 
-Pass options after `sh -s --`. To install the Python SDK in the same step, add `--project .` for a uv project or `--python .venv/bin/python` for a virtual environment.
+<Accordions>
+<Accordion title="Installer options">
+
+The script needs `curl`, `tar`, `awk` and either `sha256sum` or `shasum`. Pass options after `sh -s --`.
+
+```bash
+curl -fsSL https://borril.com/install.sh | sh -s -- --version v1.1.2
+```
 
 | Option | Environment variable | Meaning |
 | --- | --- | --- |
 | `--version TAG` | `BORRIL_VERSION` | Install exactly this release, such as `v1.1.2`. |
 | `--channel stable\|main` | `BORRIL_CHANNEL` | `stable` (the default) is the newest release. `main` is the newest development build. |
-| `--prefix DIR` | `BORRIL_PREFIX` | Where the binaries go. Defaults to `~/.local/bin`. |
+| `--prefix DIR` | `BORRIL_PREFIX` | Where the commands go. Defaults to `~/.local/bin`. |
+| `--repo OWNER/NAME` | `BORRIL_REPO` | Download from another GitHub repository. |
+| `--project DIR` | — | Pin the matching SDK in a uv project and sync it. |
+| `--python PATH` | — | Install the SDK using a virtual environment's interpreter. |
+
+</Accordion>
+</Accordions>
 
 ## Python SDK
 
-Install the binaries first, then the package with one of these. Git uses the credentials from `gh auth setup-git`. Keep the `#subdirectory=sdk/python` fragment: the package is in that folder of the repository.
+Use Python 3.10 or later. To install the CLI, daemon and matching SDK together, run this from a [uv](https://docs.astral.sh/uv/) project with a `pyproject.toml`.
 
-```bash tab="pip"
-python -m venv .venv
-. .venv/bin/activate
-python -m pip install 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
-```
-
-```bash tab="uv"
-uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
+```bash
+curl -fsSL https://borril.com/install.sh | sh -s -- --project .
 uv run python -c 'from borril import Agent'
 ```
 
-```bash tab="Release wheel"
-gh release download v1.1.2 -R Tsurgcom/borril -p '*.whl' -p SHA256SUMS -D sdk-dist
-cd sdk-dist
-sha256sum --check --ignore-missing SHA256SUMS && python -m pip install --no-index ./borril-*.whl
+Commit `pyproject.toml` and `uv.lock` so teammates can run `uv sync --locked`. To update, run [`borril upgrade --project .`](/docs/cli/upgrade).
+
+<Accordions>
+<Accordion title="Use a standalone virtual environment">
+
+```bash
+python3 -m venv .venv
+curl -fsSL https://borril.com/install.sh | sh -s -- --python .venv/bin/python
 ```
 
-The release wheel installs without cloning the repository; run it in a virtual environment. In CI, give `gh` a `GH_TOKEN` with read access to this repository's contents.
+The installer uses `uv pip` when available and falls back to pip.
 
-### Pinning the SDK
+</Accordion>
+<Accordion title="Install only the SDK with uv or pip">
 
-- With uv, commit `pyproject.toml` and `uv.lock`. On another machine with Git access, run `uv sync --locked`.
-- With pip, put the quoted requirement in `requirements.txt` without the quotes.
-- To move to a newer release, use [`borril upgrade`](/docs/cli/upgrade).
+If you already have `borrild`, match its version. For example, choose one command for Borril v1.1.2.
+
+```bash tab="uv project"
+uv add https://github.com/Tsurgcom/borril/releases/download/v1.1.2/borril-1.1.2-py3-none-any.whl
+```
+
+```bash tab="uv environment"
+uv pip install https://github.com/Tsurgcom/borril/releases/download/v1.1.2/borril-1.1.2-py3-none-any.whl
+```
+
+```bash tab="pip"
+python -m pip install https://github.com/Tsurgcom/borril/releases/download/v1.1.2/borril-1.1.2-py3-none-any.whl
+```
+
+</Accordion>
+</Accordions>
 
 ### Finding `borrild`
 
-The SDK runs your agent through `borrild`. It looks for the binary in this order:
+The SDK runs your agent through `borrild`. It looks for the daemon in this order:
 
 1. The `borrild_bin=` argument of `Agent` or `BorrilClient.local`.
 2. The `BORRILD_BIN` environment variable.
@@ -163,13 +164,13 @@ The output ends with a `problems` list. Each line is marked `warn` or `fail` and
 Run `uninstall.sh`. It removes exactly the files the installer recorded, and keeps your data:
 
 ```bash
-gh release download -R Tsurgcom/borril -p uninstall.sh -O - | sh
+curl -fsSL https://raw.githubusercontent.com/Tsurgcom/borril/master/scripts/uninstall.sh | sh
 ```
 
 To delete Borril's data directories too (`$BORRIL_HOME`, `~/.local/share/borril` and `~/.config/borril`), add `--purge`. The script lists what it will delete and asks first, unless you also pass `--yes`:
 
 ```bash
-gh release download -R Tsurgcom/borril -p uninstall.sh -O - | sh -s -- --purge
+curl -fsSL https://raw.githubusercontent.com/Tsurgcom/borril/master/scripts/uninstall.sh | sh -s -- --purge
 ```
 
 <Callout type="warn">

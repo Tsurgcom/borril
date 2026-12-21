@@ -9,10 +9,7 @@ Contents: install · tools · agent and sessions · streaming · approvals and r
 ## Install
 
 ```sh
-gh auth login
-gh auth setup-git
-uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
-gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2
+curl -fsSL https://borril.com/install.sh | sh -s -- --project .
 export OPENAI_API_KEY=sk-...   # the SDK and borrild read the environment
 ```
 

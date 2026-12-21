@@ -487,13 +487,13 @@ pub struct UpgradeArgs {
     /// Pin a release tag instead of the latest stable release
     #[arg(long, value_name = "TAG")]
     pub version: Option<String>,
-    /// Destination for both binaries (default: directory of this executable)
+    /// Destination for the CLI and daemon (default: directory of this executable)
     #[arg(long, value_name = "DIR")]
     pub prefix: Option<PathBuf>,
     /// Install the matching SDK into this virtual environment (default: BORRIL_PYTHON or VIRTUAL_ENV)
     #[arg(long, value_name = "PATH", conflicts_with_all = ["project", "no_sdk"])]
     pub python: Option<PathBuf>,
-    /// Update the Git dependency and lockfile of a uv project
+    /// Update the SDK dependency and lockfile of a uv project
     #[arg(long, value_name = "DIR", conflicts_with = "no_sdk")]
     pub project: Option<PathBuf>,
     /// Skip the Python SDK

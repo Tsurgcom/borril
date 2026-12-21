@@ -3,10 +3,7 @@
 ## Install
 
 ```sh
-gh auth login
-gh auth setup-git
-gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2
-uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
+curl -fsSL https://borril.com/install.sh | sh -s -- --project .
 cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime      # Rust; tests also want: cargo add --dev borril-providers
 ```
 
@@ -16,7 +13,7 @@ Before writing code, check which version the project pins (`pyproject.toml`, `uv
 
 | The task is... | Use | Read |
 | --- | --- | --- |
-| A Python app (3.10+) | the `borril` package, plus the `borrild` binary | [python.md](python.md) |
+| A Python app (3.10+) | the `borril` package, plus the `borrild` daemon | [python.md](python.md) |
 | A Rust app (Tokio) | `borril-runtime`; no daemon | [rust.md](rust.md) |
 | Running an agent without writing an app | `borril run` / `borril repl` on an agent file, `borril chat`, `borril agent` | [cli.md](cli.md) |
 | Deploying | `borrild` as a service or the `ghcr.io/tsurgcom/borrild` image | [operations.md](operations.md) |

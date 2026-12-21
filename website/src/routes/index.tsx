@@ -95,7 +95,7 @@ const footerLinks = [
       ["Source code", githubUrl],
       ["Issues", `${githubUrl}/issues`],
       ["Releases", `${githubUrl}/releases`],
-      ["PolyForm Shield license", `${githubUrl}/blob/master/LICENSE`],
+      ["MIT license", `${githubUrl}/blob/master/LICENSE`],
     ],
   },
 ];

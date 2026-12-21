@@ -102,8 +102,7 @@ The `[mcp.NAME]` tables of a config file expand `${VAR}` in `args`, `env`, `url`
 | --- | --- | --- |
 | `BORRIL_CHANNEL` | `stable` | `stable` or `main`. Same as `--channel`. |
 | `BORRIL_VERSION` | — | Install this release tag, such as `v1.1.2`. Same as `--version`. Overrides the channel. |
-| `BORRIL_REPO` | — | The GitHub repository as `OWNER/NAME`. Same as `--repo`. |
-| `BORRIL_PREFIX` | `~/.local/bin` | Where the binaries go. Same as `--prefix`. |
+| `BORRIL_REPO` | `Tsurgcom/borril` | The GitHub repository as `OWNER/NAME`. Same as `--repo`. |
+| `BORRIL_PREFIX` | `~/.local/bin` | Where the CLI and daemon go. Same as `--prefix`. |
 | `BORRIL_GITHUB_API` | `https://api.github.com` | The GitHub API base URL. |
-| `GITHUB_TOKEN`, `GH_TOKEN` | — | A token for downloads that need authentication. |
 | `XDG_DATA_HOME`, `XDG_CONFIG_HOME`, `BORRIL_HOME` | — | Where the install manifest lives, and what `uninstall.sh --purge` deletes. |

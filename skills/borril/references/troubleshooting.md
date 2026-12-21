@@ -8,7 +8,7 @@ Docs: https://borril.com/docs/guides/troubleshooting
 
 | Symptom (search for this text) | Cause | Fix |
 | --- | --- | --- |
-| ``FileNotFoundError: Could not locate `borrild` binary; set BORRILD_BIN, add it to PATH, ...`` | The Python SDK starts `borrild` and can't find it. `pip install borril` doesn't ship it. | Install the binaries; make sure the app process's `PATH` has `borrild` (service managers have short `PATH`s), or set `BORRILD_BIN`, or `Agent(borrild_bin=...)`. |
+| ``FileNotFoundError: Could not locate `borrild` binary; set BORRILD_BIN, add it to PATH, ...`` | The Python SDK starts `borrild` and can't find it. `pip install borril` doesn't ship it. | Install Borril; make sure the app process's `PATH` has `borrild` (service managers have short `PATH`s), or set `BORRILD_BIN`, or `Agent(borrild_bin=...)`. |
 | `ValueError: pass name= to an Agent with a database file, socket or client: ...` | `db`, `socket` or `client` without `name`. | Add a stable `name=`. Never rename it later: stored sessions live under it. |
 | `ValueError: db, borrild_bin, otel_file, sandbox, daemon_args, coding_secret_paths and profile configure the daemon the agent starts; ...` | Daemon options passed together with `socket=` or `client=`. | Set them on the running daemon (flags or config file). |
 | `No UDS socket path available (BORRIL_SOCKET and XDG_RUNTIME_DIR are unset). ...` | Connecting without a path where no default exists. | Pass `socket="/run/borril/borril.sock"` or set `BORRIL_SOCKET`. |
