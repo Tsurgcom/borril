@@ -332,7 +332,9 @@ pub(crate) fn read(
     secret: SecretCheck<'_>,
     known: &[String],
 ) -> Result<ToolOutput, ToolError> {
-    read_with(project, raw, offset, limit, None, false, secret, known)
+    read_with(
+        project, raw, offset, limit, None, None, false, secret, known,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -341,13 +343,20 @@ pub(crate) fn read_with(
     raw: &str,
     offset: Option<usize>,
     limit: Option<usize>,
+    tail: Option<usize>,
     ranges: Option<&[crate::filetools::LineRange]>,
     outline: bool,
     secret: SecretCheck<'_>,
     known: &[String],
 ) -> Result<ToolOutput, ToolError> {
-    let mode =
-        crate::filetools::validate_read_mode(offset, limit, ranges, outline, DEFAULT_READ_LINES)?;
+    let mode = crate::filetools::validate_read_mode(
+        offset,
+        limit,
+        tail,
+        ranges,
+        outline,
+        DEFAULT_READ_LINES,
+    )?;
     let resolved = project.resolve(raw)?;
     let path = &resolved.real;
     let mut masking = LineMasking::new(path, secret(path), known);
@@ -1860,11 +1869,22 @@ mod tests {
         let no_secret = |_: &Path| false;
 
         let full = read(&project, "cfg.rs", None, None, &no_secret, &[]).unwrap();
-        let outline =
-            read_with(&project, "cfg.rs", None, None, None, true, &no_secret, &[]).unwrap();
+        let outline = read_with(
+            &project,
+            "cfg.rs",
+            None,
+            None,
+            None,
+            None,
+            true,
+            &no_secret,
+            &[],
+        )
+        .unwrap();
         let ranges = read_with(
             &project,
             "cfg.rs",
+            None,
             None,
             None,
             Some(&[

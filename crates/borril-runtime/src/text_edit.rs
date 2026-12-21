@@ -248,21 +248,25 @@ pub struct LineRange {
 pub enum ReadMode {
     /// Contiguous slice starting at 1-based `start` for up to `limit` lines.
     Slice { start: usize, limit: usize },
+    /// Last `lines` lines of the file, ending at EOF.
+    Tail(usize),
     /// Sorted, merged 1-based inclusive line ranges.
     Ranges(Vec<(usize, usize)>),
     /// Structural outline (headings, types, functions, sections) with line numbers.
     Outline,
 }
 
-/// Validates and normalizes `offset`, `limit`, `ranges`, and `outline` arguments for `read`.
+/// Validates and normalizes `offset`, `limit`, `tail`, `ranges`, and `outline` arguments for
+/// `read`.
 ///
 /// # Errors
 ///
-/// Returns [`ToolError::Model`] when mutually exclusive options are combined or any range is
-/// empty, out of order, or exceeds [`MAX_READ_RANGES`].
+/// Returns [`ToolError::Model`] when mutually exclusive options are combined or any argument is
+/// out of range.
 pub fn validate_read_mode(
     offset: Option<usize>,
     limit: Option<usize>,
+    tail: Option<usize>,
     ranges: Option<&[LineRange]>,
     outline: bool,
     default_limit: usize,
@@ -273,12 +277,29 @@ pub fn validate_read_mode(
                 "cannot combine 'outline' with 'ranges'; pass one or the other",
             ));
         }
+        if tail.is_some() {
+            return Err(ToolError::model("cannot combine 'outline' with 'tail'"));
+        }
         if offset.is_some() || limit.is_some() {
             return Err(ToolError::model(
                 "cannot combine 'outline' with 'offset' or 'limit'",
             ));
         }
         return Ok(ReadMode::Outline);
+    }
+    if let Some(tail_lines) = tail {
+        if ranges.is_some() {
+            return Err(ToolError::model("cannot combine 'tail' with 'ranges'"));
+        }
+        if offset.is_some() || limit.is_some() {
+            return Err(ToolError::model(
+                "cannot combine 'tail' with 'offset' or 'limit'",
+            ));
+        }
+        if tail_lines == 0 {
+            return Err(ToolError::model("tail must be at least 1"));
+        }
+        return Ok(ReadMode::Tail(tail_lines));
     }
     if let Some(raw_ranges) = ranges {
         if offset.is_some() || limit.is_some() {
@@ -851,8 +872,8 @@ fn clamp_outline_line(prefix: &str, trimmed: &str) -> String {
     }
 }
 
-/// Streaming collector for `read` / `read_file` supporting contiguous slices, multi-range
-/// reads, and structural outlines within a byte budget.
+/// Streaming collector for `read` / `read_file` supporting contiguous slices, tail reads,
+/// multi-range reads, and structural outlines within a byte budget.
 pub struct ReadCollector {
     mode: ReadMode,
     max_bytes: usize,
@@ -862,6 +883,7 @@ pub struct ReadCollector {
     used: usize,
     cut_short: bool,
     slice_last: usize,
+    tail_buf: std::collections::VecDeque<(usize, String, usize)>,
     range_idx: usize,
     emitted_ranges: Vec<[usize; 2]>,
     scanner: Option<OutlineScanner>,
@@ -891,6 +913,7 @@ impl ReadCollector {
             used: 0,
             cut_short: false,
             slice_last,
+            tail_buf: std::collections::VecDeque::new(),
             range_idx: 0,
             emitted_ranges: Vec::new(),
             scanner,
@@ -905,6 +928,7 @@ impl ReadCollector {
             ReadMode::Slice { start, limit } => {
                 line_no < *start || (line_no < start.saturating_add(*limit) && !self.cut_short)
             }
+            ReadMode::Tail(_) => true,
             ReadMode::Ranges(ranges) => {
                 !self.cut_short && ranges.last().is_some_and(|&(_, end)| line_no <= end)
             }
@@ -930,6 +954,21 @@ impl ReadCollector {
                 self.content.push_str(&numbered);
                 self.used += cost;
                 self.slice_last = line_no;
+            }
+            ReadMode::Tail(max_lines) => {
+                let max_lines = *max_lines;
+                let shown = clamp_line(line, self.max_line_chars);
+                let numbered = format!("{line_no}\t{shown}\n");
+                let cost = self.line_cost(&numbered);
+                self.tail_buf.push_back((line_no, numbered, cost));
+                self.used += cost;
+                while self.tail_buf.len() > max_lines
+                    || (self.tail_buf.len() > 1 && self.used > self.max_bytes)
+                {
+                    if let Some((_, _, dropped_cost)) = self.tail_buf.pop_front() {
+                        self.used = self.used.saturating_sub(dropped_cost);
+                    }
+                }
             }
             ReadMode::Ranges(ranges) => {
                 if self.cut_short {
@@ -1035,6 +1074,30 @@ impl ReadCollector {
                     path: shown_path,
                     start_line: (self.slice_last >= start).then_some(start as u64),
                     end_line: (self.slice_last >= start).then_some(self.slice_last as u64),
+                };
+                Ok(ToolOutput::json(result).with_detail(detail))
+            }
+            ReadMode::Tail(_) => {
+                let first = self.tail_buf.front().map_or(1, |(n, _, _)| *n);
+                let last = self.tail_buf.back().map_or(0, |(n, _, _)| *n);
+                let mut content = String::new();
+                for (_, line, _) in self.tail_buf {
+                    content.push_str(&line);
+                }
+                let mut result = json!({
+                    "path": shown_path,
+                    "content": content,
+                    "first_line": first,
+                    "last_line": last,
+                    "total_lines": total_lines,
+                });
+                if let Some(rev) = rev {
+                    result["rev"] = json!(rev);
+                }
+                let detail = ToolDetail::File {
+                    path: shown_path,
+                    start_line: (last >= first).then_some(first as u64),
+                    end_line: (last >= first).then_some(last as u64),
                 };
                 Ok(ToolOutput::json(result).with_detail(detail))
             }
@@ -1368,9 +1431,17 @@ mod tests {
 
     #[test]
     fn validate_read_mode_merges_ranges_and_rejects_conflicts() {
-        assert!(validate_read_mode(Some(1), None, None, true, 2000).is_err());
+        assert!(validate_read_mode(Some(1), None, None, None, true, 2000).is_err());
+        assert!(validate_read_mode(None, None, Some(0), None, false, 2000).is_err());
+        assert!(validate_read_mode(Some(1), None, Some(5), None, false, 2000).is_err());
+        assert!(validate_read_mode(None, None, Some(5), None, true, 2000).is_err());
+        assert_eq!(
+            validate_read_mode(None, None, Some(10), None, false, 2000).unwrap(),
+            ReadMode::Tail(10)
+        );
         assert!(
             validate_read_mode(
+                None,
                 None,
                 None,
                 Some(&[LineRange {
@@ -1386,6 +1457,7 @@ mod tests {
             validate_read_mode(
                 Some(5),
                 None,
+                None,
                 Some(&[LineRange {
                     start_line: 1,
                     end_line: Some(2),
@@ -1396,6 +1468,7 @@ mod tests {
             .is_err()
         );
         let merged = validate_read_mode(
+            None,
             None,
             None,
             Some(&[

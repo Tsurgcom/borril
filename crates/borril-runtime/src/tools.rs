@@ -563,16 +563,19 @@ impl BorrilReadArtifactHandler {
             name: READ_ARTIFACT_TOOL.into(),
             description:
                 "Read or search a spilled output or compacted observation bookmark (`art_...` ID) \
-                 from the Artifact store verbatim. Pass `query` to search matching lines in one \
-                 call, or `byte_offset`/`max_bytes` to read a specific slice."
+                 from the Artifact store verbatim. Pass `query` (optionally with `regex: true`) to \
+                 search matching lines in one call, `tail_bytes` to read the end of a large log, \
+                 or `byte_offset`/`max_bytes` to read a specific slice."
                     .into(),
             params_schema: json!({
                 "type": "object",
                 "properties": {
                     "artifact_id": { "type": "string", "description": "The `art_...` artifact ID or bookmark key to read." },
-                    "query": { "type": "string", "description": "Optional case-insensitive substring to search lines within the artifact, returning matching lines with context and byte offsets." },
+                    "query": { "type": "string", "description": "Optional case-insensitive substring (or Rust regex when `regex` is true) to search lines within the artifact, returning matching lines with context and byte offsets." },
+                    "regex": { "type": "boolean", "description": "Treat `query` as a case-insensitive regular expression instead of a literal substring (default false)." },
                     "context_lines": { "type": "integer", "description": "Optional lines of context before and after each `query` match (default 2, max 10)." },
-                    "byte_offset": { "type": "integer", "description": "Optional starting UTF-8 byte offset when reading sequentially (default 0)." },
+                    "byte_offset": { "type": "integer", "description": "Optional starting UTF-8 byte offset when reading sequentially (default 0). Mutually exclusive with `tail_bytes`." },
+                    "tail_bytes": { "type": "integer", "description": "Optional number of trailing UTF-8 bytes to read from the end of the artifact (4 to 262144). Mutually exclusive with `byte_offset`." },
                     "max_bytes": { "type": "integer", "description": "Optional max bytes to return (default 16384)." }
                 },
                 "required": ["artifact_id"]
@@ -584,12 +587,10 @@ impl BorrilReadArtifactHandler {
     }
 }
 
-fn clip_search_line(text: &str, needle_lower: &str, max_bytes: usize) -> String {
+fn clip_search_window(text: &str, match_pos: usize, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_string();
     }
-    let lower = text.to_ascii_lowercase();
-    let match_pos = lower.find(needle_lower).unwrap_or(0);
     let half = max_bytes / 2;
     let mut start = match_pos.saturating_sub(half);
     while start < text.len() && !text.is_char_boundary(start) {
@@ -613,11 +614,29 @@ fn clip_search_line(text: &str, needle_lower: &str, max_bytes: usize) -> String 
 fn search_artifact_content(
     content: &str,
     query: &str,
+    use_regex: bool,
     context_lines: usize,
     max_bytes: usize,
-) -> (String, usize, bool) {
+) -> Result<(String, usize, bool), String> {
     const MAX_SEARCH_LINE_BYTES: usize = 800;
+    let compiled = if use_regex {
+        Some(
+            regex::RegexBuilder::new(query)
+                .case_insensitive(true)
+                .size_limit(4 * 1024 * 1024)
+                .build()
+                .map_err(|e| format!("invalid regex '{query}': {e}"))?,
+        )
+    } else {
+        None
+    };
     let needle = query.to_ascii_lowercase();
+    let find_pos = |text: &str| -> Option<usize> {
+        match &compiled {
+            Some(re) => re.find(text).map(|m| m.start()),
+            None => text.to_ascii_lowercase().find(&needle),
+        }
+    };
     let lines: Vec<(usize, &str)> = {
         let mut out = Vec::new();
         let mut offset = 0usize;
@@ -630,11 +649,11 @@ fn search_artifact_content(
     let hits: Vec<usize> = lines
         .iter()
         .enumerate()
-        .filter(|(_, (_, text))| text.to_ascii_lowercase().contains(&needle))
+        .filter(|(_, (_, text))| find_pos(text).is_some())
         .map(|(i, _)| i)
         .collect();
     if hits.is_empty() {
-        return (String::new(), 0, false);
+        return Ok((String::new(), 0, false));
     }
     let mut rendered = String::new();
     let mut truncated = false;
@@ -650,12 +669,13 @@ fn search_artifact_content(
             rendered.push_str("--\n");
         }
         for (idx, (byte_off, text)) in lines.iter().enumerate().take(to).skip(from) {
-            let sep = if idx == hit || text.to_ascii_lowercase().contains(&needle) {
+            let match_pos = find_pos(text);
+            let sep = if idx == hit || match_pos.is_some() {
                 ':'
             } else {
                 '-'
             };
-            let display = clip_search_line(text, &needle, MAX_SEARCH_LINE_BYTES);
+            let display = clip_search_window(text, match_pos.unwrap_or(0), MAX_SEARCH_LINE_BYTES);
             let entry = format!("{}{sep}@{byte_off}{sep}{display}\n", idx + 1);
             if !rendered.is_empty() && rendered.len() + entry.len() > max_bytes {
                 truncated = true;
@@ -668,7 +688,7 @@ fn search_artifact_content(
         }
         printed_to = to;
     }
-    (rendered, hits.len(), truncated)
+    Ok((rendered, hits.len(), truncated))
 }
 
 #[async_trait]
@@ -689,15 +709,26 @@ impl ToolHandler for BorrilReadArtifactHandler {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|q| !q.is_empty());
+        let use_regex = args.get("regex").and_then(|v| v.as_bool()).unwrap_or(false);
         let context_lines = args
             .get("context_lines")
             .and_then(|v| v.as_u64())
             .unwrap_or(2)
             .min(10) as usize;
+        let has_byte_offset = args.get("byte_offset").is_some_and(|v| !v.is_null());
         let byte_offset = args
             .get("byte_offset")
             .and_then(|v| v.as_u64())
             .unwrap_or(0) as usize;
+        let tail_bytes = args
+            .get("tail_bytes")
+            .and_then(|v| v.as_u64())
+            .map(|n| n.clamp(4, 256 * 1024) as usize);
+        if tail_bytes.is_some() && has_byte_offset {
+            return ToolExecutionOutcome::Error {
+                message: "cannot combine `tail_bytes` with `byte_offset`".into(),
+            };
+        }
         let max_bytes = args
             .get("max_bytes")
             .and_then(|v| v.as_u64())
@@ -741,15 +772,38 @@ impl ToolHandler for BorrilReadArtifactHandler {
                 }
                 let total = art.content.len();
                 let out = if let Some(q) = query {
-                    let (matches_text, match_count, truncated) =
-                        search_artifact_content(&art.content, q, context_lines, max_bytes);
+                    let (matches_text, match_count, truncated) = match search_artifact_content(
+                        &art.content,
+                        q,
+                        use_regex,
+                        context_lines,
+                        max_bytes,
+                    ) {
+                        Ok(res) => res,
+                        Err(message) => return ToolExecutionOutcome::Error { message },
+                    };
                     json!({
                         "artifact_id": art.artifact_id,
                         "query": q,
+                        "regex": use_regex,
                         "matches": match_count,
                         "byte_len": total,
                         "truncated": truncated,
                         "content": matches_text,
+                    })
+                } else if let Some(tb) = tail_bytes {
+                    let mut start = total.saturating_sub(tb);
+                    while start < total && !art.content.is_char_boundary(start) {
+                        start += 1;
+                    }
+                    let slice = &art.content[start..total];
+                    json!({
+                        "artifact_id": art.artifact_id,
+                        "byte_offset": start,
+                        "byte_len": total,
+                        "tail": true,
+                        "truncated": start > 0,
+                        "content": slice,
                     })
                 } else {
                     let mut start = byte_offset.min(total);

@@ -550,6 +550,7 @@ impl Plugin for SandboxPlugin {
                                 &args.path,
                                 args.offset,
                                 args.limit,
+                                args.tail,
                                 args.ranges.as_deref(),
                                 args.outline,
                             )
@@ -558,6 +559,7 @@ impl Plugin for SandboxPlugin {
                     let mode = validate_read_mode(
                         args.offset,
                         args.limit,
+                        args.tail,
                         args.ranges.as_deref(),
                         args.outline,
                         DEFAULT_READ_LINES,
@@ -659,24 +661,31 @@ struct BashArgs {
     timeout_secs: Option<u64>,
 }
 
-/// Read a UTF-8 text file from your workspace. Pass `ranges` to fetch multiple disjoint line
-/// ranges in one call, or `outline: true` to list structural symbols/headings with line numbers.
+/// Read a UTF-8 text file from your workspace. Pass `tail` to read the last N lines, `ranges` to
+/// fetch multiple disjoint line ranges in one call, or `outline: true` to list structural
+/// symbols/headings with line numbers.
 #[derive(Deserialize, JsonSchema)]
 struct ReadFileArgs {
     /// Path relative to the workspace, or starting with /workspace/.
     path: String,
-    /// First line to return, counting from 1. Mutually exclusive with `ranges` and `outline`.
+    /// First line to return, counting from 1. Mutually exclusive with `tail`, `ranges`, and
+    /// `outline`.
     #[serde(default)]
     offset: Option<usize>,
-    /// Most lines to return. Defaults to 2000. Mutually exclusive with `ranges` and `outline`.
+    /// Most lines to return. Defaults to 2000. Mutually exclusive with `tail`, `ranges`, and
+    /// `outline`.
     #[serde(default)]
     limit: Option<usize>,
+    /// Read the last N lines of the file. Mutually exclusive with `offset`, `limit`, `ranges`,
+    /// and `outline`.
+    #[serde(default)]
+    tail: Option<usize>,
     /// Disjoint 1-based inclusive line ranges to read in one call. Mutually exclusive with
-    /// `offset`, `limit`, and `outline`.
+    /// `offset`, `limit`, `tail`, and `outline`.
     #[serde(default)]
     ranges: Option<Vec<LineRange>>,
     /// Return only structural symbols/headings with their line numbers instead of full text.
-    /// Mutually exclusive with `offset`, `limit`, and `ranges`.
+    /// Mutually exclusive with `offset`, `limit`, `tail`, and `ranges`.
     #[serde(default)]
     outline: bool,
 }
@@ -1335,7 +1344,7 @@ fn read_file(dir: &Dir, path: &Path, mode: ReadMode) -> Result<ToolOutput, ToolE
             };
             Ok(ToolOutput::json(result).with_detail(detail))
         }
-        mode @ (ReadMode::Ranges(_) | ReadMode::Outline) => {
+        mode @ (ReadMode::Tail(_) | ReadMode::Ranges(_) | ReadMode::Outline) => {
             let mut collector = ReadCollector::new(mode, &shown, MAX_READ_BYTES, 2000, false);
             let mut total = 0usize;
             let mut raw_line = Vec::new();

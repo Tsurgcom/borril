@@ -794,7 +794,7 @@ fn extract_call_target(tool_name: &str, args: &Value) -> Option<String> {
     let raw = match tool_name {
         "read" | "read_file" | "view_image" | "write" | "write_file" | "edit" | "edit_file"
         | "edit_lines" | "multi_edit" | "multi_edit_lines" | "list" | "list_files"
-        | "send_file" => {
+        | "send_file" | "delete" => {
             let path = obj.get("path").and_then(Value::as_str)?;
             if matches!(tool_name, "read" | "read_file") {
                 if obj.get("outline").and_then(Value::as_bool) == Some(true) {
@@ -1007,7 +1007,7 @@ pub fn select_mechanical_pruning(
         {
             match *tool {
                 "read" | "read_file" | "view_image" | "write" | "write_file" | "edit"
-                | "edit_file" | "edit_lines" | "multi_edit" | "multi_edit_lines" => {
+                | "edit_file" | "edit_lines" | "multi_edit" | "multi_edit_lines" | "delete" => {
                     if let Some(path) = args.get("path").and_then(Value::as_str) {
                         let key = canonical_prune_path(path).to_string();
                         latest_file_touch

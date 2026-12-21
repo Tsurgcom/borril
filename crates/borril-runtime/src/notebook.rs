@@ -33,6 +33,7 @@ const MAX_LIST_ENTRIES: usize = 1000;
 const DEFAULT_GREP_RESULTS: usize = 250;
 const MAX_GREP_RESULTS: usize = 2000;
 const MAX_GREP_CONTEXT: usize = 10;
+const MAX_GREP_LINE_CHARS: usize = 500;
 const MAX_MACRO_EXPANSION_BYTES: usize = 32 * 1024;
 const MAX_SEND_FILE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EPOCH_MANIFEST_ENTRIES: usize = 24;
@@ -340,11 +341,11 @@ pub(crate) fn notebook_instructions(send_file: bool) -> String {
     };
     format!(
         "You have a durable session notebook stored per conversation. Use `read`, `write`, `edit`, \
-         `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list`, `copy`, and `move` \
-         to store, search, reorganize, and surgically update long-form text documents across turns \
-         and restarts. Prefer `edit`, `multi_edit`, `edit_lines`, and `multi_edit_lines` over \
-         rewriting whole documents, and use `copy`/`move` to duplicate or rename documents without \
-         re-emitting their contents.{send}"
+         `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list`, `copy`, `move`, \
+         and `delete` to store, search, reorganize, clean up, and surgically update long-form text \
+         documents across turns and restarts. Prefer `edit`, `multi_edit`, `edit_lines`, and \
+         `multi_edit_lines` over rewriting whole documents, and use `copy`/`move` to duplicate or \
+         rename documents without re-emitting their contents.{send}"
     )
 }
 
@@ -364,7 +365,8 @@ pub(crate) fn paired_notebook_instructions(root: &dyn FileRoot, send_file: bool)
             "You also have a durable session notebook stored per conversation. Address notebook \
              documents with the `%/` path prefix (for example `%/heartbeat.md` or \
              `%/notes/plan.md`) in `read`, `write`, `edit`, `edit_lines`, `multi_edit`, \
-             `multi_edit_lines`, `glob`, `grep`, and `list`. Use `copy` and `move` to transfer \
+             `multi_edit_lines`, `glob`, `grep`, and `list`. Use `delete` to remove stale `%/` \
+             notebook documents (it never deletes files in {label}), and `copy`/`move` to transfer \
              UTF-8 text files between `%/` and {label} (or within either root) without \
              re-emitting their contents.{send}"
         )
@@ -373,8 +375,8 @@ pub(crate) fn paired_notebook_instructions(root: &dyn FileRoot, send_file: bool)
             "You also have a durable session notebook stored per conversation. Address notebook \
              documents with the `%/` path prefix (for example `%/heartbeat.md` or \
              `%/notes/plan.md`) in `read_file`, `write_file`, `edit_file`, and `list_files`, as \
-             well as `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, and `grep` (which \
-             operate on the notebook). Use `copy` and `move` to transfer UTF-8 text files \
+             well as `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, and `delete` \
+             (which operate on the notebook). Use `copy` and `move` to transfer UTF-8 text files \
              between `%/` and {label} (or within either root) without re-emitting their contents.{send}"
         )
     }
@@ -1174,18 +1176,20 @@ impl NotebookHandle {
             offset,
             limit,
             None,
+            None,
             false,
         )
         .await
     }
 
-    /// Reads a notebook document using either `offset`/`limit`, disjoint line `ranges`, or a
-    /// structural `outline`, returning a revision token (`rev`).
+    /// Reads a notebook document using either `offset`/`limit`, `tail`, disjoint line `ranges`,
+    /// or a structural `outline`, returning a revision token (`rev`).
     pub async fn read_with(
         &self,
         raw_path: &str,
         offset: Option<usize>,
         limit: Option<usize>,
+        tail: Option<usize>,
         ranges: Option<&[LineRange]>,
         outline: bool,
     ) -> Result<ToolOutput, ToolError> {
@@ -1195,6 +1199,7 @@ impl NotebookHandle {
             raw_path,
             offset,
             limit,
+            tail,
             ranges,
             outline,
         )
@@ -1475,16 +1480,18 @@ pub(crate) async fn put_host_doc(
     Ok((doc, existing))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_doc(
     store: &dyn BorrilStore,
     instance_id: &InstanceId,
     raw_path: &str,
     offset: Option<usize>,
     limit: Option<usize>,
+    tail: Option<usize>,
     ranges: Option<&[LineRange]>,
     outline: bool,
 ) -> Result<ToolOutput, ToolError> {
-    let mode = validate_read_mode(offset, limit, ranges, outline, DEFAULT_READ_LINES)?;
+    let mode = validate_read_mode(offset, limit, tail, ranges, outline, DEFAULT_READ_LINES)?;
     let path = normalize_path(raw_path)?;
     let Some(doc) = store
         .notebook_get(instance_id, &path)
@@ -1862,6 +1869,34 @@ async fn glob_docs(
     Ok(json!({ "files": files, "truncated": truncated }))
 }
 
+fn clip_grep_line(line: &str, re: &regex::Regex, is_hit: bool, max_chars: usize) -> String {
+    let total_chars = line.chars().count();
+    if total_chars <= max_chars {
+        return line.to_string();
+    }
+    let start_char = if is_hit && let Some(m) = re.find(line) {
+        let match_char = line[..m.start()].chars().count();
+        let half = max_chars / 2;
+        match_char
+            .saturating_sub(half)
+            .min(total_chars.saturating_sub(max_chars))
+    } else {
+        0
+    };
+    let end_char = (start_char + max_chars).min(total_chars);
+    let mut out = String::new();
+    if start_char > 0 {
+        out.push('…');
+    }
+    for ch in line.chars().skip(start_char).take(end_char - start_char) {
+        out.push(ch);
+    }
+    if end_char < total_chars {
+        out.push('…');
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn grep_docs(
     store: &dyn BorrilStore,
@@ -1948,12 +1983,8 @@ async fn grep_docs(
                         break;
                     }
                     let sep = if is_hit { ':' } else { '-' };
-                    results.push(format!(
-                        "{}{sep}{}{sep}{}",
-                        doc.path,
-                        line_idx + 1,
-                        lines[line_idx]
-                    ));
+                    let shown = clip_grep_line(lines[line_idx], &re, is_hit, MAX_GREP_LINE_CHARS);
+                    results.push(format!("{}{sep}{}{sep}{shown}", doc.path, line_idx + 1));
                 }
                 if truncated {
                     break;
@@ -1974,25 +2005,30 @@ async fn grep_docs(
 }
 
 /// Read a notebook document as numbered lines (`line<TAB>text`) with a short revision (`rev`).
-/// Reads up to 2000 lines or 16 KiB per call (`next_offset` marks more lines). Pass `ranges` to
-/// fetch multiple disjoint line ranges in one call, or `outline: true` to list headings/sections
-/// with their line numbers.
+/// Reads up to 2000 lines or 16 KiB per call (`next_offset` marks more lines). Pass `tail` to
+/// read the last N lines, `ranges` to fetch multiple disjoint line ranges in one call, or
+/// `outline: true` to list headings/sections with their line numbers.
 #[derive(Deserialize, JsonSchema)]
 struct ReadArgs {
     /// Document path in the session notebook, such as `heartbeat.md` or `notes/plan.md`.
     path: String,
-    /// 1-based start line (default 1). Mutually exclusive with `ranges` and `outline`.
+    /// 1-based start line (default 1). Mutually exclusive with `tail`, `ranges`, and `outline`.
     #[serde(default)]
     offset: Option<usize>,
-    /// Maximum lines to return (default 2000). Mutually exclusive with `ranges` and `outline`.
+    /// Maximum lines to return (default 2000). Mutually exclusive with `tail`, `ranges`, and
+    /// `outline`.
     #[serde(default)]
     limit: Option<usize>,
+    /// Read the last N lines of the document. Mutually exclusive with `offset`, `limit`,
+    /// `ranges`, and `outline`.
+    #[serde(default)]
+    tail: Option<usize>,
     /// Disjoint 1-based inclusive line ranges to read in one call. Mutually exclusive with
-    /// `offset`, `limit`, and `outline`.
+    /// `offset`, `limit`, `tail`, and `outline`.
     #[serde(default)]
     ranges: Option<Vec<LineRange>>,
     /// Return only structural headings/symbols with their line numbers instead of full text.
-    /// Mutually exclusive with `offset`, `limit`, and `ranges`.
+    /// Mutually exclusive with `offset`, `limit`, `tail`, and `ranges`.
     #[serde(default)]
     outline: bool,
 }
@@ -2127,6 +2163,36 @@ struct MoveArgs {
     from: String,
     /// Destination file path (use `%/...` for the session notebook).
     to: String,
+}
+
+/// Delete a document from the session notebook (`%/...`). Never deletes host or workspace files.
+#[derive(Deserialize, JsonSchema)]
+struct DeleteArgs {
+    /// Notebook document path to delete (such as `%/scratch/tmp.md`).
+    path: String,
+}
+
+async fn delete_doc(
+    store: &dyn BorrilStore,
+    instance_id: &InstanceId,
+    raw_path: &str,
+    paired: bool,
+) -> Result<ToolOutput, ToolError> {
+    if paired && !is_notebook_path(raw_path) {
+        return Err(ToolError::model(format!(
+            "delete only removes session notebook documents (use a %/ path such as '%/{raw_path}'); \
+             it never deletes host or workspace files"
+        )));
+    }
+    let path = normalize_path(raw_path)?;
+    let deleted = store
+        .notebook_delete(instance_id, &path)
+        .await
+        .map_err(store_err)?;
+    Ok(ToolOutput::json(json!({
+        "path": format!("%/{path}"),
+        "deleted": deleted,
+    })))
 }
 
 async fn transfer_within_notebook(
@@ -2356,6 +2422,7 @@ pub(crate) fn notebook_tools(
                         &args.path,
                         args.offset,
                         args.limit,
+                        args.tail,
                         args.ranges.as_deref(),
                         args.outline,
                     )
@@ -2582,6 +2649,18 @@ pub(crate) fn notebook_tools(
         })
         .mutating()
         .permission(transfer_perm),
+    ));
+
+    let s = store.clone();
+    let paired = file_root.is_some();
+    tools.push(build_tool(
+        rt,
+        tool_fn("delete", move |args: DeleteArgs, cx: ToolCx| {
+            let store = s.clone();
+            async move { delete_doc(store.as_ref(), &cx.session, &args.path, paired).await }
+        })
+        .mutating()
+        .permission(Permission::Allow),
     ));
 
     if config.send_file {

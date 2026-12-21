@@ -1401,3 +1401,182 @@ async fn write_append_and_unpinned_manifest_and_notebook_aware_compaction() {
     );
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn notebook_grep_clips_minified_lines_tail_reads_work_and_delete_frees_quota() {
+    let provider = Arc::new(ScriptedProvider::from_turns(
+        "mock",
+        vec![
+            ScriptedTurn::Immediate(calls(&[
+                (
+                    "gr",
+                    "grep",
+                    json!({
+                        "pattern": "NEEDLE_99",
+                        "path": "uploads/min.json",
+                        "output_mode": "content"
+                    }),
+                ),
+                ("tl", "read", json!({ "path": "app.log", "tail": 3 })),
+                ("del1", "delete", json!({ "path": "%/uploads/min.json" })),
+                ("del2", "delete", json!({ "path": "%/uploads/min.json" })),
+                (
+                    "after_del",
+                    "write",
+                    json!({ "path": "new.md", "content": "freed slot\n" }),
+                ),
+            ])),
+            ScriptedTurn::Immediate(done("all checked")),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .agent(
+            AgentDef::new("assistant")
+                .model("mock/m1")
+                .notebook(NotebookConfig::default().max_files(2)),
+        )
+        .build()
+        .await
+        .unwrap();
+
+    let session = rt.session("assistant", "ada");
+    let minified = format!(
+        "{}\"key\":\"NEEDLE_99\"{}",
+        "a".repeat(4000),
+        "b".repeat(4000)
+    );
+    session
+        .notebook_put("uploads/min.json", &minified, false)
+        .await
+        .unwrap();
+    let log: String = (1..=100).map(|i| format!("line {i}\n")).collect();
+    let log_doc = session.notebook_put("app.log", &log, false).await.unwrap();
+
+    session.run("grep tail delete").await.unwrap();
+    let reqs = provider.seen_requests();
+
+    let gr = ok(&reqs, "gr");
+    let hit = gr["results"][0].as_str().unwrap();
+    assert!(hit.contains("NEEDLE_99"), "{hit}");
+    assert!(
+        hit.len() < 700,
+        "minified grep hit should be clipped: {}",
+        hit.len()
+    );
+    assert!(hit.contains('…'), "{hit}");
+
+    let tl = ok(&reqs, "tl");
+    assert_eq!(tl["first_line"], 98);
+    assert_eq!(tl["last_line"], 100);
+    assert_eq!(tl["total_lines"], 100);
+    assert_eq!(tl["rev"], log_doc.rev);
+    assert_eq!(tl["content"], "98\tline 98\n99\tline 99\n100\tline 100\n");
+
+    assert_eq!(ok(&reqs, "del1")["deleted"], true);
+    assert_eq!(ok(&reqs, "del2")["deleted"], false);
+    assert_eq!(ok(&reqs, "after_del")["created"], true);
+    assert!(
+        session
+            .notebook_get("uploads/min.json")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(session.notebook_get("new.md").await.unwrap().is_some());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn read_artifact_supports_regex_query_and_tail_bytes() {
+    let provider = Arc::new(ScriptedProvider::from_turns(
+        "mock",
+        vec![
+            ScriptedTurn::Immediate(calls(&[
+                (
+                    "rx",
+                    "read_artifact",
+                    json!({
+                        "artifact_id": "art_demo_log",
+                        "query": "error\\[E\\d+\\]|WARN_42",
+                        "regex": true,
+                        "context_lines": 0
+                    }),
+                ),
+                (
+                    "tb",
+                    "read_artifact",
+                    json!({
+                        "artifact_id": "art_demo_log",
+                        "tail_bytes": 24
+                    }),
+                ),
+                (
+                    "bad_combo",
+                    "read_artifact",
+                    json!({
+                        "artifact_id": "art_demo_log",
+                        "byte_offset": 0,
+                        "tail_bytes": 24
+                    }),
+                ),
+            ])),
+            ScriptedTurn::Immediate(done("inspected artifact")),
+        ],
+    ));
+    let store = Arc::new(borril_runtime::SqliteStore::open_in_memory().unwrap());
+    let rt = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(provider.clone())
+        .agent(
+            AgentDef::new("assistant")
+                .model("mock/m1")
+                .tools([borril_runtime::builtins::READ_ARTIFACT_TOOL]),
+        )
+        .build()
+        .await
+        .unwrap();
+
+    let session = rt.session("assistant", "ada");
+    let body = "info: start\nerror[E0308]: mismatched types\ninfo: middle\nWARN_42: slow query\ninfo: tail FINAL_MARKER\n";
+    borril_runtime::BorrilStore::store_artifact(
+        store.as_ref(),
+        &borril_runtime::store::ArtifactRecord {
+            artifact_id: "art_demo_log".into(),
+            instance_id: session.instance_id().canonical(),
+            turn_id: "t0".into(),
+            bookmark_key: None,
+            content_type: "text/plain".into(),
+            byte_len: body.len(),
+            sha256: "00".into(),
+            content: body.into(),
+            created_at_ms: 1,
+            trusted: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    session.run("inspect artifact").await.unwrap();
+    let reqs = provider.seen_requests();
+    let rx = ok(&reqs, "rx");
+    assert_eq!(rx["matches"], 2);
+    assert_eq!(rx["regex"], true);
+    let rx_content = rx["content"].as_str().unwrap();
+    assert!(
+        rx_content.contains("error[E0308]") && rx_content.contains("WARN_42"),
+        "{rx_content}"
+    );
+
+    let tb = ok(&reqs, "tb");
+    assert_eq!(tb["tail"], true);
+    assert_eq!(tb["truncated"], true);
+    assert!(
+        tb["content"].as_str().unwrap().contains("FINAL_MARKER"),
+        "{tb}"
+    );
+
+    let (_, combo_err) = tool_result(&reqs, "bad_combo");
+    assert!(combo_err, "combining byte_offset and tail_bytes must fail");
+    rt.shutdown().await;
+}
