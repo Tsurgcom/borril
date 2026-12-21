@@ -154,7 +154,8 @@ impl DaemonOptions {
     ///
     /// # Errors
     ///
-    /// Returns a message naming an unknown flag or a flag with a missing or invalid value.
+    /// Returns a message naming an unknown flag, a flag with a missing or invalid value, or
+    /// contradictory flags.
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Self>, String> {
         let mut opts = Self::default();
         let mut args = args.into_iter();
@@ -349,6 +350,23 @@ impl DaemonOptions {
                     return Err(format!("unknown argument: {other}"));
                 }
             }
+        }
+        if opts.stdio && opts.socket_path.is_some() {
+            return Err("--stdio and --socket cannot be used together".to_string());
+        }
+        if opts.sandbox_root.is_some() && !opts.builtin_plugins.sandbox_enabled {
+            return Err("--sandbox-root and --no-sandbox cannot be used together".to_string());
+        }
+        if opts.attach_dir.is_some() && opts.no_attach {
+            return Err("--attach-dir and --no-attach cannot be used together".to_string());
+        }
+        if opts.builtin_plugins.coding_checkpoints.is_some()
+            && opts.builtin_plugins.coding_checkpoints_off
+        {
+            return Err(
+                "--coding-checkpoints and --no-coding-checkpoints cannot be used together"
+                    .to_string(),
+            );
         }
         Ok(Some(opts))
     }
@@ -902,4 +920,115 @@ fn with_password_file(db: &str, file: &std::path::Path) -> Result<String, String
         .collect();
     let sep = if db.contains('?') { '&' } else { '?' };
     Ok(format!("{db}{sep}password={encoded}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Option<DaemonOptions>, String> {
+        DaemonOptions::parse(args.iter().map(|a| (*a).to_string()))
+    }
+
+    #[test]
+    fn refuses_contradictory_flag_pairs_in_either_order() {
+        let cases: &[(&[&str], &str)] = &[
+            (
+                &["--stdio", "--socket", "/tmp/borril.sock"],
+                "--stdio and --socket cannot be used together",
+            ),
+            (
+                &["--socket", "/tmp/borril.sock", "--stdio"],
+                "--stdio and --socket cannot be used together",
+            ),
+            (
+                &["--sandbox-root", "/tmp/workspaces", "--no-sandbox"],
+                "--sandbox-root and --no-sandbox cannot be used together",
+            ),
+            (
+                &["--no-sandbox", "--sandbox-root", "/tmp/workspaces"],
+                "--sandbox-root and --no-sandbox cannot be used together",
+            ),
+            (
+                &["--attach-dir", "/tmp/attach", "--no-attach"],
+                "--attach-dir and --no-attach cannot be used together",
+            ),
+            (
+                &["--no-attach", "--attach-dir", "/tmp/attach"],
+                "--attach-dir and --no-attach cannot be used together",
+            ),
+            (
+                &[
+                    "--coding-checkpoints",
+                    "/tmp/checkpoints",
+                    "--no-coding-checkpoints",
+                ],
+                "--coding-checkpoints and --no-coding-checkpoints cannot be used together",
+            ),
+            (
+                &[
+                    "--no-coding-checkpoints",
+                    "--coding-checkpoints",
+                    "/tmp/checkpoints",
+                ],
+                "--coding-checkpoints and --no-coding-checkpoints cannot be used together",
+            ),
+        ];
+
+        for (args, expected) in cases {
+            let err = parse(args).expect_err(&format!("expected error for {args:?}"));
+            assert_eq!(err, *expected, "args: {args:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_each_mutually_exclusive_flag_individually() {
+        let stdio = parse(&["--stdio"]).unwrap().unwrap();
+        assert!(stdio.stdio);
+        assert!(stdio.socket_path.is_none());
+
+        let socket = parse(&["--socket", "/tmp/borril.sock"]).unwrap().unwrap();
+        assert!(!socket.stdio);
+        assert_eq!(
+            socket.socket_path.as_deref(),
+            Some(std::path::Path::new("/tmp/borril.sock"))
+        );
+
+        let sandbox_root = parse(&["--sandbox-root", "/tmp/workspaces"])
+            .unwrap()
+            .unwrap();
+        assert!(sandbox_root.builtin_plugins.sandbox_enabled);
+        assert_eq!(
+            sandbox_root.sandbox_root.as_deref(),
+            Some(std::path::Path::new("/tmp/workspaces"))
+        );
+
+        let no_sandbox = parse(&["--no-sandbox"]).unwrap().unwrap();
+        assert!(!no_sandbox.builtin_plugins.sandbox_enabled);
+        assert!(no_sandbox.sandbox_root.is_none());
+
+        let attach_dir = parse(&["--attach-dir", "/tmp/attach"]).unwrap().unwrap();
+        assert!(!attach_dir.no_attach);
+        assert_eq!(
+            attach_dir.attach_dir.as_deref(),
+            Some(std::path::Path::new("/tmp/attach"))
+        );
+
+        let no_attach = parse(&["--no-attach"]).unwrap().unwrap();
+        assert!(no_attach.no_attach);
+        assert!(no_attach.attach_dir.is_none());
+
+        let checkpoints = parse(&["--coding-checkpoints", "/tmp/checkpoints"])
+            .unwrap()
+            .unwrap();
+        assert!(!checkpoints.builtin_plugins.coding_checkpoints_off);
+        assert_eq!(
+            checkpoints.builtin_plugins.coding_checkpoints.as_deref(),
+            Some(std::path::Path::new("/tmp/checkpoints"))
+        );
+
+        let no_checkpoints = parse(&["--no-coding-checkpoints"]).unwrap().unwrap();
+        assert!(no_checkpoints.builtin_plugins.coding_checkpoints_off);
+        assert!(no_checkpoints.builtin_plugins.coding_checkpoints.is_none());
+    }
 }

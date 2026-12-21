@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Check that the Cargo workspace, its internal dependencies and the Python SDK share one
-# version, and that the shared wire, handshake, hook, dialog, builtin-tool and notification
+# version, and that the shared wire, handshake, hook, dialog, skill, builtin-tool and notification
 # constants duplicated in Rust and Python agree, and that scripts/install.sh uses the pre-release
 # tag pattern of .github/scripts/github-release.sh; print the version.
 #
@@ -185,13 +185,37 @@ check_constant_string() {
 	fi
 }
 
+rust_string_list() {
+	awk -v name="$2" '
+		$0 ~ "^pub const " name ": &\\[&str\\] = &\\[" { inside = 1 }
+		inside { print }
+		inside && /];$/ { exit }
+	' "$1" | grep -o '"[^"]*"' | tr -d '"' | sort || true
+}
+
+python_string_list() {
+	awk -v name="$2" '
+		$0 ~ "^" name "(: [^=]+)? = (frozenset\\(|\\(|\\[|\\{)" {
+			inside = 1
+			depth = 0
+		}
+		inside {
+			print
+			for (i = 1; i <= length($0); i++) {
+				c = substr($0, i, 1)
+				if (c == "(" || c == "[" || c == "{") depth++
+				else if (c == ")" || c == "]" || c == "}") depth--
+			}
+			if (depth <= 0) exit
+		}
+	' "$1" | grep -o '"[^"]*"' | tr -d '"' | sort || true
+}
+
 check_string_list() {
 	local rust_file="$1" rust_name="$2" python_file="$3" python_name="$4"
 	local rust_list python_list
-	rust_list="$(sed -n "/^pub const $rust_name: &\[&str\] = &\[/,/^\];/p" "$rust_file" |
-		sed -n 's/.*"\([^"]*\)".*/\1/p' | sort)"
-	python_list="$(sed -n "/^$python_name: .* = frozenset(/,/^)/p" "$python_file" |
-		sed -n 's/.*"\([^"]*\)".*/\1/p' | sort)"
+	rust_list="$(rust_string_list "$rust_file" "$rust_name")"
+	python_list="$(python_string_list "$python_file" "$python_name")"
 	if [ -z "$rust_list" ]; then
 		fail "$rust_file has no $rust_name list"
 	elif [ -z "$python_list" ]; then
@@ -270,6 +294,27 @@ check_constant_number \
 check_constant_number \
 	crates/borril-kernel/src/dialog.rs MAX_QUESTION_TEXT_CHARS \
 	sdk/python/borril/dialogs.py _MAX_QUESTION_CHARS
+check_constant_number \
+	crates/borril-runtime/src/skills.rs MAX_SKILL_BYTES \
+	sdk/python/borril/skills.py _MAX_SKILL_BYTES
+check_constant_number \
+	crates/borril-runtime/src/skills.rs MAX_RESOURCE_BYTES \
+	sdk/python/borril/skills.py _MAX_RESOURCE_BYTES
+check_constant_number \
+	crates/borril-runtime/src/skills.rs MAX_RESOURCE_FILES \
+	sdk/python/borril/skills.py _MAX_RESOURCE_FILES
+check_constant_number \
+	crates/borril-runtime/src/skills.rs MAX_RESOURCE_DEPTH \
+	sdk/python/borril/skills.py _MAX_RESOURCE_DEPTH
+check_constant_number \
+	crates/borril-runtime/src/skills.rs MAX_CATALOG_BYTES \
+	sdk/python/borril/skills.py _MAX_RESOURCES_TOTAL
+check_string_list \
+	crates/borril-runtime/src/skills.rs RESOURCE_DIRS \
+	sdk/python/borril/skills.py _RESOURCE_DIRS
+check_string_list \
+	crates/borril-runtime/src/skills.rs RESOURCE_SUFFIXES \
+	sdk/python/borril/skills.py _RESOURCE_SUFFIXES
 
 # Rust keeps these JSON-RPC error codes in named constants or WireError
 # constructors; the Python SDK duplicates them in wire.py.

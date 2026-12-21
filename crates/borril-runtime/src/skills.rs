@@ -12,13 +12,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const MAX_SKILLS: usize = 128;
-const MAX_SKILL_BYTES: usize = 16 * 1024;
-const MAX_RESOURCE_BYTES: usize = 64 * 1024;
-const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum byte length of a single `SKILL.md` file.
+pub const MAX_SKILL_BYTES: usize = 16 * 1024;
+/// Maximum byte length of a single skill resource file.
+pub const MAX_RESOURCE_BYTES: usize = 64 * 1024;
+/// Maximum combined byte length of skills and resources loaded into one catalog.
+pub const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SCANNED_ENTRIES: usize = 8192;
-const MAX_RESOURCE_FILES: usize = 64;
-const MAX_RESOURCE_DEPTH: usize = 4;
+/// Maximum number of text resource files per skill.
+pub const MAX_RESOURCE_FILES: usize = 64;
+/// Maximum subdirectory nesting depth inside a skill's resource folders.
+pub const MAX_RESOURCE_DEPTH: usize = 4;
 const RESOURCE_PAGE_BYTES: usize = 4 * 1024;
+/// Subdirectories inside a skill folder scanned for text resources.
+pub const RESOURCE_DIRS: &[&str] = &["assets", "references"];
+/// File extensions (with leading dot) treated as skill text resources.
+pub const RESOURCE_SUFFIXES: &[&str] = &[
+    ".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".csv", ".tsv", ".xml",
+];
 pub(crate) use crate::builtins::READ_SKILL_RESOURCE_TOOL as RESOURCE_TOOL_NAME;
 
 /// Text resources of one skill, keyed by skill-relative path.
@@ -170,7 +181,7 @@ impl FileSkillCatalog {
             let mut summary = parse_skill(&source, &file_path)?;
             account_bytes(root, &mut budget, source.len())?;
             let mut resources = Resources::new();
-            for folder in ["assets", "references"] {
+            for folder in RESOURCE_DIRS {
                 let path = child_path.join(folder);
                 let subdir = match child.symlink_metadata(folder) {
                     Ok(metadata) if metadata.is_dir() => {
@@ -387,10 +398,12 @@ fn is_resource(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| {
-            matches!(
-                extension.to_ascii_lowercase().as_str(),
-                "md" | "txt" | "json" | "yaml" | "yml" | "toml" | "csv" | "tsv" | "xml"
-            )
+            RESOURCE_SUFFIXES.iter().any(|suffix| {
+                suffix
+                    .strip_prefix('.')
+                    .unwrap_or(suffix)
+                    .eq_ignore_ascii_case(extension)
+            })
         })
 }
 
