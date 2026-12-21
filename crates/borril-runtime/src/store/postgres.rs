@@ -3738,6 +3738,12 @@ impl BorrilStore for PostgresStore {
                 .await
                 .map_err(map_pg_err)?;
             }
+            tx.execute(
+                "DELETE FROM vault_entries WHERE namespace = $1",
+                &[&super::shared::vault_namespace(id_str)],
+            )
+            .await
+            .map_err(map_pg_err)?;
             tx.execute("DELETE FROM subagents WHERE subagent_id = $1", &[sub_id])
                 .await
                 .map_err(map_pg_err)?;

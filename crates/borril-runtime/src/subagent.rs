@@ -1311,12 +1311,24 @@ impl RuntimeInner {
             return Ok(Vec::new());
         };
         let instance_id = record.instance_id();
-        self.cancel_children_of(&instance_id);
-        if let Some(token) = self.live_cancel(&instance_id) {
-            token.cancel();
+        let _deleting = self.begin_deleting(&instance_id);
+        let running = self.store.subagent_tree(&instance_id).await?;
+        let _deleting_running: Vec<_> = running.iter().map(|id| self.begin_deleting(id)).collect();
+        self.stop_resident(&instance_id).await?;
+        self.stop_subagents(&instance_id, &running).await?;
+        for child in &running {
+            self.stop_resident(child).await?;
         }
-        self.wait_until_idle(&instance_id).await;
-        let _lock = self.acquire_instance_lock(&instance_id).await;
+        let lock = self.acquire_instance_lock(&instance_id).await;
+        let tree = self.store.subagent_tree(&instance_id).await?;
+        let _deleting_tree: Vec<_> = tree.iter().map(|id| self.begin_deleting(id)).collect();
+        for child in tree.iter().filter(|id| !running.contains(id)) {
+            self.stop_subagents(child, &[]).await?;
+            self.stop_resident(child).await?;
+        }
+        let mut doomed = vec![instance_id.clone()];
+        doomed.extend(tree);
+        self.run_plugin_cleanup(&doomed).await?;
         let result = match self
             .store
             .discard_subagent(subagent_id, now_epoch_ms())
@@ -1328,15 +1340,14 @@ impl RuntimeInner {
             )),
             Err(error) => Err(error.into()),
         };
-        drop(_lock);
-        self.prune_instance_lock(&instance_id).await;
-        if let Ok(ids) = &result {
-            for canonical in ids {
-                if let Some((template_id, key)) = canonical.split_once(':') {
-                    self.forget_instance_state(&InstanceId::new(template_id, key))
-                        .await;
-                }
+        if result.is_ok() {
+            for id in &doomed {
+                self.forget_instance_state(id).await;
             }
+        }
+        drop(lock);
+        if result.is_ok() {
+            self.prune_instance_lock(&instance_id).await;
         }
         result
     }
@@ -1486,12 +1497,17 @@ impl BorrilRuntime {
 
     /// Deletes a subagent of `parent`, its own subagents and all of their work.
     ///
-    /// A running subagent is stopped first. Returns `false` if `parent` has no such subagent.
+    /// A running subagent is stopped first. Every registered plugin then removes what it keeps
+    /// for each discarded subagent through
+    /// [`Plugin::on_instance_deleted`](crate::Plugin::on_instance_deleted), before the store
+    /// rows are removed. Returns `false` if `parent` has no such subagent.
     ///
     /// # Errors
     ///
-    /// Returns [`RuntimeError::Validation`] when the subagent can't be stopped in time and
-    /// [`RuntimeError::Store`] when the store can't delete it.
+    /// Returns [`RuntimeError::Validation`] when the subagent can't be stopped in time,
+    /// [`RuntimeError::PluginCleanup`] when a plugin can't remove its data (in which case the
+    /// store keeps the subagent's rows so a retry or [`delete_instance`](Self::delete_instance)
+    /// can finish), and [`RuntimeError::Store`] when the store can't delete it.
     pub async fn discard_subagent(
         &self,
         parent: &InstanceId,

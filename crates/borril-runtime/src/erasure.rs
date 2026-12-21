@@ -92,7 +92,7 @@ impl RuntimeInner {
         Ok(())
     }
 
-    fn begin_deleting(&self, instance_id: &InstanceId) -> DeletingGuard<'_> {
+    pub(crate) fn begin_deleting(&self, instance_id: &InstanceId) -> DeletingGuard<'_> {
         let key = instance_id.canonical();
         *self
             .deleting
@@ -141,7 +141,7 @@ impl RuntimeInner {
         .await
     }
 
-    async fn stop_resident(&self, instance_id: &InstanceId) -> Result<(), RuntimeError> {
+    pub(crate) async fn stop_resident(&self, instance_id: &InstanceId) -> Result<(), RuntimeError> {
         let resident = {
             let map = self.residents.read().await;
             map.get(&instance_id.canonical())
@@ -164,7 +164,7 @@ impl RuntimeInner {
             })
     }
 
-    async fn stop_subagents(
+    pub(crate) async fn stop_subagents(
         &self,
         instance_id: &InstanceId,
         tree: &[InstanceId],
@@ -202,7 +202,10 @@ impl RuntimeInner {
         }
     }
 
-    async fn run_plugin_cleanup(&self, instances: &[InstanceId]) -> Result<(), RuntimeError> {
+    pub(crate) async fn run_plugin_cleanup(
+        &self,
+        instances: &[InstanceId],
+    ) -> Result<(), RuntimeError> {
         let mut plugins: Vec<_> = self.plugins.read().await.values().cloned().collect();
         plugins.sort_by(|a, b| a.info.name.cmp(&b.info.name));
         for loaded in plugins {

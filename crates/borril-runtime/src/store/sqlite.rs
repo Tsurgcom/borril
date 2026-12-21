@@ -316,6 +316,8 @@ impl SqliteStore {
         options: SqliteOptions,
     ) -> Result<Self, StoreError> {
         let path = path.as_ref();
+        #[cfg(unix)]
+        create_private_file_if_missing(path)?;
         let conn = Connection::open(path).map_err(map_sql_err)?;
         Self::init_connection(conn, options, Some(path))
     }
@@ -487,6 +489,7 @@ impl SqliteStore {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = {};
              PRAGMA foreign_keys = ON;
+             PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = {};
              PRAGMA temp_store = MEMORY;
              PRAGMA cache_size = -4000;
@@ -519,6 +522,7 @@ impl SqliteStore {
             }
         }
         migrate(&mut conn, None)?;
+        ensure_vault_fts_secure_delete(&mut conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             default_max_attempts: DEFAULT_MAILBOX_MAX_ATTEMPTS,
@@ -540,6 +544,60 @@ impl SqliteStore {
         .await
         .map_err(|e| StoreError::Db(format!("blocking task failed: {e}")))?
     }
+}
+
+#[cfg(unix)]
+fn create_private_file_if_missing(path: &Path) -> Result<(), StoreError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    if path.as_os_str().is_empty() || path == Path::new(":memory:") {
+        return Ok(());
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(StoreError::Db(format!(
+            "failed to create database file {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn wal_checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
+    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+        .map_err(map_sql_err)
+}
+
+fn ensure_vault_fts_secure_delete(conn: &mut Connection) -> Result<(), StoreError> {
+    let enabled: Option<i64> = conn
+        .query_row(
+            "SELECT v FROM vault_fts_config WHERE k = 'secure-delete'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(map_sql_err)?;
+    if enabled == Some(1) {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(map_sql_err)?;
+    tx.execute(
+        "INSERT INTO vault_fts(vault_fts, rank) VALUES('secure-delete', 1)",
+        [],
+    )
+    .map_err(map_sql_err)?;
+    tx.execute("INSERT INTO vault_fts(vault_fts) VALUES('rebuild')", [])
+        .map_err(map_sql_err)?;
+    tx.commit().map_err(map_sql_err)?;
+    conn.execute_batch("VACUUM;").map_err(map_sql_err)?;
+    wal_checkpoint_truncate(conn)
 }
 
 fn table_has_column(
@@ -1015,6 +1073,16 @@ fn backup_sqlite(conn: &Connection, path: &Path, version: i32) -> Result<PathBuf
     }
     conn.execute("VACUUM INTO ?1", params![backup.to_string_lossy()])
         .map_err(|e| StoreError::Db(format!("backing up to {}: {e}", backup.display())))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600)).map_err(|e| {
+            StoreError::Db(format!(
+                "restricting permissions on backup {}: {e}",
+                backup.display()
+            ))
+        })?;
+    }
     let copy =
         Connection::open_with_flags(&backup, OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|e| {
             StoreError::Db(format!(
@@ -4374,6 +4442,9 @@ impl BorrilStore for SqliteStore {
                 .map_err(map_sql_err)?;
             let deletion = erasure::delete_instance(&tx, &id_str, &owner_boot_id, now_ms)?;
             tx.commit().map_err(map_sql_err)?;
+            if deletion.existed {
+                wal_checkpoint_truncate(conn)?;
+            }
             Ok(deletion)
         })
         .await
@@ -4454,12 +4525,12 @@ impl BorrilStore for SqliteStore {
         let key = key.to_string();
         let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
         self.run_blocking(move |conn| {
-            match cap {
+            let deleted = match cap {
                 None | Some(Limit::Unset) => conn
                     .execute("DELETE FROM spend_caps WHERE key = ?1", params![key])
                     .map_err(map_sql_err)?,
-                Some(cap) => conn
-                    .execute(
+                Some(cap) => {
+                    conn.execute(
                         "INSERT INTO spend_caps (key, daily_cap_microdollars, updated_at_ms)
                          VALUES (?1, ?2, ?3)
                          ON CONFLICT (key) DO UPDATE SET
@@ -4467,8 +4538,13 @@ impl BorrilStore for SqliteStore {
                              updated_at_ms = excluded.updated_at_ms",
                         params![key, cap_to_sql(cap), now],
                     )
-                    .map_err(map_sql_err)?,
+                    .map_err(map_sql_err)?;
+                    0
+                }
             };
+            if deleted > 0 {
+                wal_checkpoint_truncate(conn)?;
+            }
             Ok(())
         })
         .await
@@ -4477,8 +4553,12 @@ impl BorrilStore for SqliteStore {
     async fn forget_spend(&self, key: &str) -> Result<(), StoreError> {
         let key = key.to_string();
         self.run_blocking(move |conn| {
-            conn.execute("DELETE FROM spend_ledger WHERE key = ?1", params![key])
+            let removed = conn
+                .execute("DELETE FROM spend_ledger WHERE key = ?1", params![key])
                 .map_err(map_sql_err)?;
+            if removed > 0 {
+                wal_checkpoint_truncate(conn)?;
+            }
             Ok(())
         })
         .await
@@ -4928,12 +5008,20 @@ impl BorrilStore for SqliteStore {
                     .map_err(map_sql_err)?;
                 }
                 tx.execute(
+                    "DELETE FROM vault_entries WHERE namespace = ?1",
+                    params![super::shared::vault_namespace(id_str)],
+                )
+                .map_err(map_sql_err)?;
+                tx.execute(
                     "DELETE FROM subagents WHERE subagent_id = ?1",
                     params![sub_id],
                 )
                 .map_err(map_sql_err)?;
             }
             tx.commit().map_err(map_sql_err)?;
+            if !doomed.is_empty() {
+                wal_checkpoint_truncate(conn)?;
+            }
             Ok(doomed.into_iter().map(|(id, _)| id).collect())
         })
         .await
@@ -6481,5 +6569,295 @@ mod tests {
         let log_id = store.event_log_id().await.unwrap();
         assert_eq!(log_id.len(), 32);
         assert!(log_id.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    fn bytes_contain(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    fn wal_path_for(path: &Path) -> PathBuf {
+        let mut s = path.as_os_str().to_owned();
+        s.push("-wal");
+        PathBuf::from(s)
+    }
+
+    fn shm_path_for(path: &Path) -> PathBuf {
+        let mut s = path.as_os_str().to_owned();
+        s.push("-shm");
+        PathBuf::from(s)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn open_file_creates_private_database_and_wal_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "borril-private-db-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("agent.borril.db");
+
+        let store = SqliteStore::open_file(&path).unwrap();
+        let db_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(db_mode, 0o600);
+
+        let id = InstanceId::new("assistant", "alice");
+        store
+            .enqueue_mailbox(&id, &sample_envelope("t1", 1), None)
+            .await
+            .unwrap();
+        let wal = wal_path_for(&path);
+        assert!(wal.is_file());
+        let wal_mode = std::fs::metadata(&wal).unwrap().permissions().mode() & 0o777;
+        assert_eq!(wal_mode & 0o077, 0);
+        assert_eq!(wal_mode, 0o600);
+        let shm = shm_path_for(&path);
+        if shm.is_file() {
+            let shm_mode = std::fs::metadata(&shm).unwrap().permissions().mode() & 0o777;
+            assert_eq!(shm_mode & 0o077, 0);
+        }
+
+        drop(store);
+        let reopened = SqliteStore::open_file(&path).unwrap();
+        assert!(reopened.instance_exists(&id).await.unwrap());
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn erasure_wipes_deleted_plaintext_from_sqlite_files_and_fts_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "borril-secure-delete-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("erasure.db");
+        let wal = wal_path_for(&path);
+
+        let alice = InstanceId::new("assistant", "alice");
+        let bob = InstanceId::new("assistant", "bob");
+
+        let store = SqliteStore::open_file(&path).unwrap();
+        for (id, text, vault_text) in [
+            (&bob, "bob keeps drinking tea", "bob likes chamomile tea"),
+            (&alice, "qwertyzebra", "alice zanzibarquux diagnosis"),
+        ] {
+            let lease = store
+                .claim_and_hydrate(id, "boot", 60_000, 1)
+                .await
+                .unwrap();
+            let entry = FrameEntry {
+                seq: 1,
+                turn_id: "t1".into(),
+                kind: FrameEntryKind::UserInput {
+                    port_id: "chat".into(),
+                    payload: json!(text),
+                    attachments: Vec::new(),
+                },
+                metadata: EntryMetadata::default(),
+            };
+            store
+                .append_frame_fenced(id, lease.fence, &[entry], &[], None, 60_000, 1)
+                .await
+                .unwrap();
+            store
+                .vault_insert(&VaultEntry {
+                    id: format!("v_{}", id.key),
+                    namespace: format!("vault:{}", id.canonical()),
+                    category: "fact".into(),
+                    content: vault_text.into(),
+                    source_turn_id: "t1".into(),
+                    confidence: 1.0,
+                    citation_count: 0,
+                    last_cited_at_ms: None,
+                    created_at_ms: 1,
+                })
+                .await
+                .unwrap();
+            store
+                .release_lease_fenced(id, lease.fence, "hibernated", 2)
+                .await
+                .unwrap();
+        }
+        drop(store);
+
+        let db_before = std::fs::read(&path).unwrap();
+        assert!(bytes_contain(&db_before, b"qwertyzebra"));
+        assert!(bytes_contain(&db_before, b"zanzibarquux"));
+
+        let store = SqliteStore::open_file(&path).unwrap();
+        let lease = store
+            .claim_and_hydrate(&alice, "boot", 60_000, 10)
+            .await
+            .unwrap();
+        let wal_entry = FrameEntry {
+            seq: 2,
+            turn_id: "t2".into(),
+            kind: FrameEntryKind::UserInput {
+                port_id: "chat".into(),
+                payload: json!("walonlymarker"),
+                attachments: Vec::new(),
+            },
+            metadata: EntryMetadata::default(),
+        };
+        store
+            .append_frame_fenced(&alice, lease.fence, &[wal_entry], &[], None, 60_000, 10)
+            .await
+            .unwrap();
+        store
+            .release_lease_fenced(&alice, lease.fence, "hibernated", 11)
+            .await
+            .unwrap();
+
+        let deleted = store.delete_instance(&alice, "boot", 20).await.unwrap();
+        assert!(deleted.existed);
+
+        let fts_blocks: Vec<Vec<u8>> = store
+            .run_blocking(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT block FROM vault_fts_data")
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, Vec<u8>>(0))
+                    .map_err(map_sql_err)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_err)
+            })
+            .await
+            .unwrap();
+        for needle in [b"zanzibarquux".as_slice(), b"diagnosis".as_slice()] {
+            assert!(
+                fts_blocks.iter().all(|block| !bytes_contain(block, needle)),
+                "vault_fts_data still contains {:?}",
+                String::from_utf8_lossy(needle)
+            );
+        }
+
+        let db_open = std::fs::read(&path).unwrap();
+        let wal_open = std::fs::read(&wal).unwrap_or_default();
+        for needle in [
+            b"qwertyzebra".as_slice(),
+            b"zanzibarquux".as_slice(),
+            b"diagnosis".as_slice(),
+            b"walonlymarker".as_slice(),
+        ] {
+            assert!(
+                !bytes_contain(&db_open, needle),
+                ".db still contains {:?} before close",
+                String::from_utf8_lossy(needle)
+            );
+            assert!(
+                !bytes_contain(&wal_open, needle),
+                "-wal still contains {:?} before close",
+                String::from_utf8_lossy(needle)
+            );
+        }
+
+        let bob_hits = store
+            .vault_recall(&format!("vault:{}", bob.canonical()), "chamomile", 5)
+            .await
+            .unwrap();
+        assert_eq!(bob_hits.len(), 1);
+        assert_eq!(bob_hits[0].content, "bob likes chamomile tea");
+
+        drop(store);
+        let db_closed = std::fs::read(&path).unwrap();
+        for needle in [
+            b"qwertyzebra".as_slice(),
+            b"zanzibarquux".as_slice(),
+            b"diagnosis".as_slice(),
+            b"walonlymarker".as_slice(),
+        ] {
+            assert!(
+                !bytes_contain(&db_closed, needle),
+                ".db still contains {:?} after close",
+                String::from_utf8_lossy(needle)
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn opening_an_existing_sqlite_store_rebuilds_fts_and_purges_legacy_tombstones() {
+        let dir = std::env::temp_dir().join(format!(
+            "borril-fts-upgrade-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("legacy.db");
+
+        let store = SqliteStore::open_file(&path).unwrap();
+        drop(store);
+
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "PRAGMA secure_delete = OFF;
+             INSERT INTO vault_fts(vault_fts, rank) VALUES('secure-delete', 0);
+             DELETE FROM vault_fts_config WHERE k = 'secure-delete';
+             INSERT INTO vault_entries (id, namespace, category, content, source_turn_id, created_at_ms)
+             VALUES ('v_legacy', 'vault:assistant:alice', 'fact', 'alice legacytombstone note', 't1', 1);
+             INSERT INTO vault_entries (id, namespace, category, content, source_turn_id, created_at_ms)
+             VALUES ('v_bob', 'vault:assistant:bob', 'fact', 'bob keeps oolong', 't1', 1);
+             DELETE FROM vault_entries WHERE id = 'v_legacy';",
+        )
+        .unwrap();
+        let has_tombstone: bool = {
+            let mut stmt = conn.prepare("SELECT block FROM vault_fts_data").unwrap();
+            stmt.query_map([], |r| r.get::<_, Vec<u8>>(0))
+                .unwrap()
+                .any(|b| bytes_contain(&b.unwrap(), b"legacytombston"))
+        };
+        assert!(has_tombstone);
+        drop(conn);
+
+        let store = SqliteStore::open_file(&path).unwrap();
+        let enabled: Option<i64> = store
+            .run_blocking(|conn| {
+                conn.query_row(
+                    "SELECT v FROM vault_fts_config WHERE k = 'secure-delete'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)
+            })
+            .await
+            .unwrap();
+        assert_eq!(enabled, Some(1));
+
+        let fts_blocks: Vec<Vec<u8>> = store
+            .run_blocking(|conn| {
+                let mut stmt = conn
+                    .prepare("SELECT block FROM vault_fts_data")
+                    .map_err(map_sql_err)?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, Vec<u8>>(0))
+                    .map_err(map_sql_err)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(map_sql_err)
+            })
+            .await
+            .unwrap();
+        assert!(
+            fts_blocks
+                .iter()
+                .all(|block| !bytes_contain(block, b"legacytombston"))
+        );
+
+        let db_bytes = std::fs::read(&path).unwrap();
+        let wal_bytes = std::fs::read(wal_path_for(&path)).unwrap_or_default();
+        assert!(!bytes_contain(&db_bytes, b"legacytombston"));
+        assert!(!bytes_contain(&wal_bytes, b"legacytombston"));
+
+        let bob_hits = store
+            .vault_recall("vault:assistant:bob", "oolong", 5)
+            .await
+            .unwrap();
+        assert_eq!(bob_hits.len(), 1);
+        assert_eq!(bob_hits[0].content, "bob keeps oolong");
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
