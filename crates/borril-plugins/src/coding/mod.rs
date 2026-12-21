@@ -277,25 +277,31 @@ impl FileRoot for CodingFileRoot {
 }
 
 /// Read a text file as numbered lines (`line<TAB>text`) with a short file revision (`rev`).
-/// Reads up to 2000 lines or 16 KiB per call (`next_offset` marks more lines). Use `outline: true`
-/// to list symbols/headings with line numbers on unfamiliar files, or `ranges` to fetch multiple
-/// disjoint line ranges in one call. Masked secrets show as `***`.
+/// Reads up to 2000 lines or 16 KiB per call (`next_offset` marks more lines). Pass `tail` to
+/// read the last N lines of a log or file, `outline: true` to list symbols/headings with line
+/// numbers, or `ranges` to fetch multiple disjoint line ranges in one call. Masked secrets show
+/// as `***`.
 #[derive(Deserialize, JsonSchema)]
 struct ReadArgs {
     /// File path (relative to project root or absolute; `~` is home).
     path: String,
-    /// 1-based start line (default 1). Mutually exclusive with `ranges` and `outline`.
+    /// 1-based start line (default 1). Mutually exclusive with `tail`, `ranges`, and `outline`.
     #[serde(default)]
     offset: Option<usize>,
-    /// Maximum lines to return (default 2000). Mutually exclusive with `ranges` and `outline`.
+    /// Maximum lines to return (default 2000). Mutually exclusive with `tail`, `ranges`, and
+    /// `outline`.
     #[serde(default)]
     limit: Option<usize>,
+    /// Read the last N lines of the file. Mutually exclusive with `offset`, `limit`, `ranges`,
+    /// and `outline`.
+    #[serde(default)]
+    tail: Option<usize>,
     /// Disjoint 1-based inclusive line ranges to read in one call. Mutually exclusive with
-    /// `offset`, `limit`, and `outline`.
+    /// `offset`, `limit`, `tail`, and `outline`.
     #[serde(default)]
     ranges: Option<Vec<LineRange>>,
     /// Return only structural symbols/headings with their line numbers instead of full text.
-    /// Mutually exclusive with `offset`, `limit`, and `ranges`.
+    /// Mutually exclusive with `offset`, `limit`, `tail`, and `ranges`.
     #[serde(default)]
     outline: bool,
 }
@@ -1084,6 +1090,7 @@ impl Plugin for CodingPlugin {
                                 &args.path,
                                 args.offset,
                                 args.limit,
+                                args.tail,
                                 args.ranges.as_deref(),
                                 args.outline,
                             )
@@ -1098,6 +1105,7 @@ impl Plugin for CodingPlugin {
                             &args.path,
                             args.offset,
                             args.limit,
+                            args.tail,
                             args.ranges.as_deref(),
                             args.outline,
                             &secret,

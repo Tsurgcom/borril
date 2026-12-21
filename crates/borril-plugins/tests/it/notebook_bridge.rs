@@ -1094,3 +1094,118 @@ async fn write_append_works_across_coding_sandbox_and_notebook_and_guards_secret
     rt_sb.shutdown().await;
     let _ = std::fs::remove_dir_all(&ws_root);
 }
+
+#[tokio::test]
+async fn tail_read_and_notebook_only_delete_work_across_coding_and_sandbox() {
+    let root = std::env::temp_dir().join(format!(
+        "borril-tail-del-coding-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("server.log"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+
+    let provider = Arc::new(ScriptedProvider::from_turns(
+        "mock",
+        vec![
+            ScriptedTurn::Immediate(calls(&[
+                ("t_proj", "read", json!({ "path": "server.log", "tail": 2 })),
+                ("f_proj", "read", json!({ "path": "server.log" })),
+                ("del_nb", "delete", json!({ "path": "%/scratch.md" })),
+                ("del_host", "delete", json!({ "path": "server.log" })),
+            ])),
+            ScriptedTurn::Immediate(done("ok")),
+        ],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(CodingPlugin::new(&root))
+        .agent(
+            AgentDef::new("coder")
+                .model("mock/m1")
+                .plugin("coding")
+                .with_notebook(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("coder", "ada");
+    session
+        .notebook_put("scratch.md", "temp notes\n", false)
+        .await
+        .unwrap();
+    session.run("tail and delete").await.unwrap();
+
+    let reqs = provider.seen_requests();
+    let t_proj = ok(&reqs, "t_proj");
+    let f_proj = ok(&reqs, "f_proj");
+    assert_eq!(t_proj["first_line"], 4);
+    assert_eq!(t_proj["last_line"], 5);
+    assert_eq!(t_proj["total_lines"], 5);
+    assert_eq!(t_proj["rev"], f_proj["rev"]);
+    assert_eq!(t_proj["content"], "4\tl4\n5\tl5\n");
+    assert_eq!(ok(&reqs, "del_nb")["deleted"], true);
+    assert!(session.notebook_get("scratch.md").await.unwrap().is_none());
+    let (_, host_del_err) = tool_result(&reqs, "del_host");
+    assert!(host_del_err, "delete must refuse host paths without %/");
+    assert!(
+        root.join("server.log").exists(),
+        "host file must remain untouched"
+    );
+    rt.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let ws_root = std::env::temp_dir().join(format!(
+        "borril-tail-del-sandbox-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&ws_root).unwrap();
+    let sb_provider = Arc::new(ScriptedProvider::from_turns(
+        "mock",
+        vec![
+            ScriptedTurn::Immediate(calls(&[
+                ("t_ws", "read_file", json!({ "path": "run.log", "tail": 2 })),
+                ("del_nb", "delete", json!({ "path": "%/tmp.md" })),
+                ("del_ws", "delete", json!({ "path": "run.log" })),
+            ])),
+            ScriptedTurn::Immediate(done("ok")),
+        ],
+    ));
+    let rt_sb = BorrilRuntime::builder()
+        .provider(sb_provider.clone())
+        .plugin(SandboxPlugin::new(&ws_root))
+        .agent(
+            AgentDef::new("runner")
+                .model("mock/m1")
+                .plugin("sandbox")
+                .with_notebook(),
+        )
+        .build()
+        .await
+        .unwrap();
+    let sb_session = rt_sb.session("runner", "ada");
+    sb_session
+        .notebook_put("tmp.md", "scratch\n", false)
+        .await
+        .unwrap();
+    let ws_dir = {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(sb_session.instance_id().canonical().as_bytes());
+        ws_root.join(format!("{:x}", hasher.finalize()))
+    };
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(ws_dir.join("run.log"), "a\nb\nc\nd\n").unwrap();
+
+    sb_session.run("sandbox tail and delete").await.unwrap();
+    let sb_reqs = sb_provider.seen_requests();
+    let t_ws = ok(&sb_reqs, "t_ws");
+    assert_eq!(t_ws["first_line"], 3);
+    assert_eq!(t_ws["last_line"], 4);
+    assert_eq!(t_ws["content"], "3\tc\n4\td\n");
+    assert_eq!(ok(&sb_reqs, "del_nb")["deleted"], true);
+    let (_, ws_del_err) = tool_result(&sb_reqs, "del_ws");
+    assert!(ws_del_err, "delete must refuse workspace paths without %/");
+    assert!(ws_dir.join("run.log").exists());
+    rt_sb.shutdown().await;
+    let _ = std::fs::remove_dir_all(&ws_root);
+}
