@@ -35,16 +35,16 @@ This skill describes Borril 1.0; check which version the project pins before wri
 The `borril` binary runs agents with no host program, keeps each user's conversation in a database, and inspects databases that apps write.
 
 ```sh
-borril connect anthropic                          # store the key once, read from stdin
+borril connect openai                             # store the key once, read from stdin
 borril run coach.json -m "Plan this week's runs"  # one turn; the next run continues the conversation
 borril repl coach.json                            # chat in the terminal
 borril repl app.py                                # any Python file with a module-level Agent, tools included
-borril chat                                       # the built-in personal agent
-borril agent                                      # the built-in coding agent, in the current git project
+borril chat --model openai/gpt-6.3-astra          # the built-in personal agent
+borril agent --model openai/gpt-6.3-astra         # the built-in coding agent (beta), in the current git project
 borril doctor                                     # check SDK, keys, database and sandbox
 ```
 
-A minimal agent file is `{"name": "coach", "model": "anthropic/claude-sonnet-5-5", "instructions": "..."}`; unknown keys are an error. `borril run` is scriptable: `--json` or `--jsonl` for machine output, exit status `3` when the turn waits for a person, then `--approve`, `--reject REASON` or `--answer` to resume. The CLI ignores key variables such as `ANTHROPIC_API_KEY` and uses only keys stored with `borril connect`. To serve agents to programs in other languages, run `borrild` itself (`borrild --db PATH --socket PATH`) and speak the wire protocol to its socket. Details: [references/cli.md](references/cli.md), [references/operations.md](references/operations.md).
+`borril chat` and `borril agent` default to `anthropic/claude-sonnet-5-5`; pass `--model`, or set `[agent] model` in `~/.config/borril/borril.toml` for `borril agent`. A minimal agent file is `{"name": "coach", "model": "openai/gpt-6.3-astra", "instructions": "..."}`; unknown keys are an error. `borril run` is scriptable: `--json` or `--jsonl` for machine output, exit status `3` when the turn waits for a person, then `--approve`, `--reject REASON` or `--answer` to resume. The CLI ignores key variables such as `OPENAI_API_KEY` and uses only keys stored with `borril connect`. To serve agents to programs in other languages, run `borrild` itself (`borrild --db PATH --socket PATH`) and speak the wire protocol to its socket. Details: [references/cli.md](references/cli.md), [references/operations.md](references/operations.md).
 
 ## Things to know
 
@@ -54,13 +54,13 @@ A minimal agent file is `{"name": "coach", "model": "anthropic/claude-sonnet-5-5
 - **Tool errors (Python).** Any exception a tool raises becomes the tool's error result and the model reads `str(exc)` and may retry; the turn does not fail. Raise `ToolArgumentError` for bad arguments the model can fix (the SDK raises it itself on schema mismatches). Keep secrets and stack details out of messages. In Rust, `ToolError::model(..)` goes to the model; `ToolError::fatal(..)` ends the turn.
 - **Suspensions and failures differ by API.** Python `run`/`resume`/`answer` raise `BorrilSuspendedError` (with `.interaction_id`, `.kind`, `.prompt`, `.payload`, `.suspended`); a Python stream ends with a `Suspended` event instead. A failed Python turn raises `BorrilTurnError` (`.code`, such as `Cancelled`, `RecoveryRequired`, `ModelFatal`). Rust `Session::run` returns `Ok` for completed, budget-exhausted and suspended turns (`TurnOutcome::Suspended`), and `Err(RuntimeError::TurnFailed(result))` for failed ones; `send(..)` then `collect_result()` returns every outcome as `Ok`.
 - **`output_schema` is not validated.** It is added to the prompt and sent as structured output where the provider supports it. Validate `reply.output` yourself.
-- **Model IDs are `provider/model` from the catalog**, such as `anthropic/claude-sonnet-5-5` (default), `anthropic/claude-haiku-4-5`, `openai/gpt-4.1`, `gemini/gemini-2.5-pro`. Do not invent IDs; check `crates/borril-providers/data/models.default.json` in the release or https://borril.com/docs/reference/model-catalog. The provider's key (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...) must be in the environment of whatever runs the model: the daemon when connecting over a socket. The `borril` CLI is the exception: it uses keys stored with `borril connect PROVIDER`.
+- **Model IDs are `provider/model` from the catalog**, such as `openai/gpt-6.3-astra`, `anthropic/claude-opus-5-5`, `anthropic/claude-sonnet-5-5` (the CLI's default), `gemini/gemini-2.5-pro`. Do not invent IDs; check `crates/borril-providers/data/models.default.json` in the release or https://borril.com/docs/reference/model-catalog. The provider's key (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, ...) must be in the environment of whatever runs the model: the daemon when connecting over a socket. The `borril` CLI is the exception: it uses keys stored with `borril connect PROVIDER`.
 - **Permission modes** for the runtime are `ask`, `auto` (default: a judge model reviews mutating calls), `allow_all` and `plan`. `accept-edits` exists only in the `borril agent` CLI. Only the host changes the mode; the model cannot.
 - **Tool timeouts.** Python `timeout_ms` defaults to 60 s and counts from the last `await ctx.heartbeat(...)`; call it in long tools. Rust tools default to 30 s (`RuntimeBuilder::tool_timeout`), capped at 30 min.
 - **One host per daemon.** A daemon accepts one host connection (the one registering tools). A second process registering the same agent fails with RPC error `-32005`. Run the web app as one async process, or connect extra workers with `role="client"` / `"observer"`. A SQLite database file belongs to one process at a time.
 - **Interrupted tool calls are not re-run.** A crash during a tool call ends that turn with `RecoveryRequired`; check the external effect before retrying. Make side-effecting tools idempotent where possible.
 - **Production profile** (`borrild --profile production`, `Agent(profile=Profile.PRODUCTION)`, or `BORRIL_PROFILE=production`) refuses `:memory:` databases, a temporary sandbox directory (set `--sandbox-root DIR` or `--no-sandbox`), models without credentials or price under a spend cap, and unconfirmed `allow_all`. Its default limits: 50 steps and 100 model calls (whole subagent tree) per turn, $3 per turn, $5 per user per rolling 24 h; development has unlimited steps, $15 per turn and no daily cap. Agent or config settings override them. Older database schemas need `borrild upgrade` first.
-- **Tests never call real models.** Use `ProviderSpec.scripted` (Python) or `ScriptedProvider` (Rust) with the real provider id (`"anthropic"`), keeping the agent definition unchanged.
+- **Tests never call real models.** Use `ProviderSpec.scripted` (Python) or `ScriptedProvider` (Rust) with the real provider id (`"openai"`), keeping the agent definition unchanged.
 
 ## Test and verify offline
 
@@ -70,14 +70,14 @@ A scripted model replays fixed replies; tools, storage, approvals and events sta
 from borril import Agent, ProviderSpec
 
 model = ProviderSpec.scripted(
-    "anthropic",
+    "openai",
     [[("look_up_order", {"order_id": "A-1042"})], "Order A-1042 has shipped."],
 )
-agent = Agent(name="support", model="anthropic/claude-sonnet-5-5", tools=[look_up_order], provider=model)
+agent = Agent(name="support", model="openai/gpt-6.3-astra", tools=[look_up_order], provider=model)
 ```
 
 ```rust
-let model = ScriptedProvider::new("anthropic", vec![
+let model = ScriptedProvider::new("openai", vec![
     ScriptedProvider::tool_calls([("look_up_order", json!({ "order_id": "A-1042" }))]),
     ScriptedProvider::text("Order A-1042 has shipped."),
 ]);
@@ -102,6 +102,7 @@ The full docs are at https://borril.com/docs, in forms an agent can fetch:
 | https://borril.com/llms.txt | An index of every page with its title, description and URL, grouped by section |
 | https://borril.com/llms-full.txt | The full text of every page in one file; each section also has its own, such as https://borril.com/docs/guides/llms-full.txt |
 | Any page URL plus `.md` | That page as Markdown, such as https://borril.com/docs/quickstart.md |
+| https://borril.com/api/mcp | An MCP server (streamable HTTP, no auth) with `search`, `list_pages` and `get_page` tools over the same docs |
 | https://borril.com/skills/borril/SKILL.md | This skill; its reference files are under https://borril.com/skills/borril/references/ |
 
 Offline, the docs' sources are the MDX files under `website/content/docs/` in https://github.com/Tsurgcom/borril, the Python API is documented in its docstrings (`python -m pydoc borril.Agent`), and the Rust API in `cargo doc -p borril-runtime --open`.

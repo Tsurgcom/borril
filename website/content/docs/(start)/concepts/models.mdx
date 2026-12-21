@@ -3,13 +3,20 @@ title: Models
 description: How Borril names, resolves and prices models, which roles a model plays in an agent, and how a conversation moves to another model.
 ---
 
-An agent runs on a model named as `provider/model`, such as `anthropic/claude-sonnet-5-5`. Borril resolves that name through a model catalog, calls the provider through one of its adapters, and records the tokens and cost of every call. This page explains the catalog, the roles a model can play, fallback, switching a conversation's model and reasoning effort. To configure providers and keys, see [Models and providers](/docs/guides/models-and-providers).
+An agent runs on a model named as `provider/model`, such as `openai/gpt-6.3-astra`.
 
-## Models are data
+Borril resolves that name through a model catalog, calls the provider through one of its adapters, and records the tokens and cost of every call. To configure providers and keys, see [Models and providers](/docs/guides/models-and-providers).
 
-Providers, models, context windows, capabilities and prices come from a JSON catalog, not from code. Borril ships a built-in catalog, and only the wire adapters are code. Adding a model, or pointing at a local server with your own prices, needs no new release.
+## Model references
 
-The built-in catalog knows these providers:
+A model reference is `provider/model`. The part before the first `/` is the provider id. The rest is the model name within that provider, which may itself contain slashes, as in `openrouter/anthropic/claude-sonnet-5`.
+
+The provider must be one the runtime knows: from the catalog with its API key set, or registered by your host. Its id is the prefix you use in model references.
+
+- In Python, `ProviderSpec` registers a provider, such as an OpenAI-compatible server on your network.
+- In Rust, a type that implements `ModelProvider` does.
+
+### Built-in providers
 
 | Provider id | API key variable |
 | --- | --- |
@@ -22,81 +29,90 @@ The built-in catalog knows these providers:
 | `vllm` | `VLLM_API_KEY`, optional (local server) |
 | `ollama`, `llama_cpp` | none (local servers) |
 
-These variables are read by `borrild`, the Python SDK and Rust embedders. The `borril` command ignores them and reads keys only from its credential store; store them with [borril connect](/docs/cli/connect).
+`borrild`, the Python SDK and Rust embedders read these variables. The `borril` command ignores them and reads keys only from its credential store; store them with [borril connect](/docs/cli/connect).
 
-Each model entry gives its context window, maximum output tokens, prices per million tokens (input, output, cache read and cache write), the reasoning efforts it accepts and what it can do, such as tool calls, images or prompt caching. A model ID that starts with a listed ID, such as a dated snapshot or `gpt-5.2-my-finetune`, takes that entry's limits and price; see [Resolving a model](/docs/reference/model-catalog#resolving-a-model). Models the catalog doesn't match at all take its defaults: a 128,000-token window and 16,384 output tokens.
+## Model catalog
 
-You layer your own catalog files on top with `BORRIL_MODELS`, a list of paths separated like `PATH`. Each file overrides fields of the same provider or model and adds new ones. The [model catalog reference](/docs/reference/model-catalog) describes the format and lists the built-in models.
+Providers, models, context windows, capabilities and prices come from a JSON catalog, not from code.
 
-## Naming a model
+Borril ships a built-in catalog, and only the wire adapters are code, so adding a model, or pointing at a local server with your own prices, needs no new release.
 
-A model reference is `provider/model`. The part before the first `/` is the provider id, and the rest is the model name within that provider, which may itself contain slashes, as in `openrouter/anthropic/claude-sonnet-5`.
+Each model entry gives:
 
-The provider must be one the runtime knows: from the catalog with its API key set, or registered by your host. In Python, `ProviderSpec` registers a provider, such as an OpenAI-compatible server on your network. In Rust, a type that implements `ModelProvider` does. Its id is the prefix you use in model references.
+- its context window and maximum output tokens;
+- prices per million tokens: input, output, cache read and cache write;
+- the reasoning efforts it accepts;
+- what it can do, such as tool calls, images or prompt caching.
 
-## Three roles
+A model ID that starts with a listed ID, such as a dated snapshot or `gpt-5.2-my-finetune`, takes that entry's limits and price; see [Resolving a model](/docs/reference/model-catalog#resolving-a-model).
 
-An agent has up to three models.
+A model the catalog doesn't match at all takes its defaults: a 128,000-token window and 16,384 output tokens.
+
+### Your own catalog files
+
+Set `BORRIL_MODELS` to a list of catalog files, separated like `PATH`, to layer them on top of the built-in catalog. Each file overrides fields of the same provider or model and adds new ones.
+
+The [model catalog reference](/docs/reference/model-catalog) describes the format and lists the built-in models.
+
+## Model roles
+
+An agent has up to three models:
 
 | Role | Used for | Default |
 | --- | --- | --- |
 | Primary | Every turn. | Required. |
-| Utility | The permission judge, and summarizing a transcript when the prompt cache is cold. | The cheap model the catalog names for the primary's provider, such as `anthropic/claude-haiku-5-5` for Anthropic, unless the primary costs no more. |
+| Utility | The permission judge, and summarizing a transcript when the prompt cache is cold. | The cheap model the catalog names for the primary's provider, such as `openai/gpt-6-luna` for OpenAI, unless the primary costs no more. |
 | Fallback | A turn whose primary model keeps failing. | None. |
 
 The judge can also have its own model: `judge_model` in Python, `BorrilRuntime::set_template_judge_model` in Rust. Borril adds no other hidden model slots, so the cost and behaviour of an agent stay predictable.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
-
-```python
+```python tab="Python"
 from borril import Agent
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
-    fallback_model="openai/gpt-5.5",
-    judge_model="anthropic/claude-haiku-5-5",
+    model="openai/gpt-6.3-astra",
+    fallback_model="anthropic/claude-opus-5-5",
+    judge_model="openai/gpt-6-luna",
     db="support.db",
 )
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 use borril_runtime::prelude::*;
 
 let support = AgentDef::new("support")
-    .model("anthropic/claude-sonnet-5-5")
-    .utility_model("anthropic/claude-haiku-5-5")
-    .fallback_model("openai/gpt-5.5");
+    .model("openai/gpt-6.3-astra")
+    .utility_model("openai/gpt-6-luna")
+    .fallback_model("anthropic/claude-opus-5-5");
 ```
 
-</Tab>
-</Tabs>
+### Retries and fallback
 
-## Retries and fallback
-
-When a model call fails with a rate limit, an overloaded provider or a network error, the turn waits and retries, up to three times, with exponential backoff or the delay the provider asked for. When the retries run out, or the provider filters the content, the turn moves to the fallback model and continues there for the rest of the turn. Without a fallback, the turn fails. An authentication error or an invalid request fails the turn at once, because retrying would not help.
+| Failure | What the turn does |
+| --- | --- |
+| A rate limit, an overloaded provider or a network error | Waits and retries, up to three times, with exponential backoff or the delay the provider asked for. |
+| Retries run out, or the provider filters the content | Moves to the fallback model for the rest of the turn. Without a fallback, the turn fails. |
+| An authentication error or an invalid request | Fails at once, because retrying would not help. |
 
 The fallback has its own context window, so Borril measures the context against it. Adapters drop the reasoning another provider wrote and replay their own.
 
-## Switching a conversation's model
+## Switching models
 
-A session can move to another model or reasoning effort while keeping its history. Only the host or the person moves it, through the API, the protocol or the terminal's `/model` and `/effort` commands. The model can never switch itself, so injected text can't raise the cost of later turns or reach a model the developer never tested.
+A session can move to another model or reasoning effort while keeping its history. Only the host or the person moves it, through the API, the protocol or the terminal's `/model` and `/effort` commands.
+
+The model can never switch itself, so injected text can't raise the cost of later turns or reach a model the developer never tested.
 
 A session can switch only to a model its agent allows: the primary, the fallback and any listed in `switchable_models`. An agent that lists none can only return to its own model.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+Be ready for the switch to ask for confirmation when it is expensive:
 
-```python
+```python tab="Python"
 from borril import Agent, BorrilConfirmationRequired
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     switchable_models=["anthropic/claude-opus-5-5"],
     db="support.db",
 )
@@ -110,10 +126,7 @@ async def upgrade(user_id: str) -> None:
         await session.switch_model("anthropic/claude-opus-5-5", confirm=err.confirm())
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 use borril_runtime::prelude::*;
 
 async fn upgrade(rt: &BorrilRuntime, user_id: &str) -> Result<(), RuntimeError> {
@@ -133,10 +146,11 @@ async fn upgrade(rt: &BorrilRuntime, user_id: &str) -> Result<(), RuntimeError> 
 }
 ```
 
-</Tab>
-</Tabs>
+- `reset_model` puts the session back on the agent's model and effort.
+- `model_status` returns the current model, the agent's model and the models the session may switch to.
+- In production, every model an agent allows needs credentials, a catalog entry and a price.
 
-What a switch does:
+### What a switch does
 
 - **It takes effect at the next turn.** It waits for a running turn to end and is refused while a turn is suspended on an approval. One turn never mixes two models.
 - **It persists.** The choice is stored with the session and survives restarts. If the agent is registered again without allowing that model, the session goes back to the agent's model.
@@ -144,22 +158,28 @@ What a switch does:
 - **It starts the prompt cache cold.** The new model has no cache for this conversation, so the switch reports how many tokens the next turn sends uncached and what that costs.
 - **It asks first when that is expensive.** When the uncached context is at or above `switch_confirm_context_tokens` (100,000 tokens in both profiles), the switch is refused with a confirmation dialog that states the tokens and cost. Nothing changes until the caller repeats the switch with the answer. `unlimited` never asks; `0` asks before every switch.
 
-`reset_model` puts the session back on the agent's model and effort. `model_status` returns the current model, the agent's model and the models the session may switch to. In production, every model an agent allows needs credentials, a catalog entry and a price.
+### Reasoning effort
 
-## Reasoning effort
+Set the effort on the agent with `reasoning_effort`, or per session with `set_reasoning_effort`. A session can only use an effort the catalog lists for its model.
 
-Reasoning effort is one of `none`, `low`, `medium`, `high`, `max` and `adaptive`. Adapters translate it to the levels each provider supports: `none` turns reasoning off or asks for the lowest level, `max` asks for the highest, and `adaptive` uses a provider's adaptive mode, or `medium` where there is none.
+| Effort | Sent to the provider |
+| --- | --- |
+| `none` | Reasoning off, or the lowest level. |
+| `low`, `medium`, `high` | The matching level the provider supports. |
+| `max` | The highest level. |
+| `adaptive` | The provider's adaptive mode, or `medium` where there is none. |
 
-Set it on the agent with `reasoning_effort`, or per session with `set_reasoning_effort`. A session can only use an effort the catalog lists for its model. In Python, an agent created with `reasoning_effort` pins the effort, and sessions can't change it. Leave it unset if sessions should choose. A change of effort alone keeps the cache's prefix, although a provider may drop cached messages when its thinking settings change.
+- In Python, an agent created with `reasoning_effort` pins the effort, and sessions can't change it. Leave it unset if sessions should choose.
+- A change of effort alone keeps the cache's prefix, although a provider may drop cached messages when its thinking settings change.
 
 ## Usage and cost
 
-Every model call records its token usage: input, output, reasoning, and tokens read from and written to the prompt cache. Borril prices them from the catalog, so every turn reports its usage and its cost in US dollars, including the judge, compaction summaries, subagents and searches made through a provider.
+Every model call records its token usage: input, output, reasoning, and tokens read from and written to the prompt cache.
 
-Those prices drive the spend limits: per turn, per subagent tree and per user per day. A model without a price can't be counted, which is why production refuses unpriced models when a spend cap is set. In Python, `ProviderSpec(pricing=...)` and `ModelPricing` set prices for a provider you register. See [Production](/docs/guides/production) for limits and [Observability](/docs/guides/observability) for reporting.
+Borril prices them from the catalog, so every turn reports its usage and its cost in US dollars, including the judge, compaction summaries, subagents and searches made through a provider. See [Observability](/docs/guides/observability) for reporting.
 
-## Next steps
+Those prices drive the spend limits: per turn, per subagent tree and per user per day. See [Production](/docs/guides/production).
 
-- [Models and providers](/docs/guides/models-and-providers): API keys, catalog files, local servers and custom providers.
-- [Model catalog reference](/docs/reference/model-catalog): the file format and the built-in models.
-- [Prompts and context](/docs/concepts/prompts-and-context): context windows, caching and compaction.
+<Callout type="warn">
+A model without a price can't be counted, so production refuses unpriced models when a spend cap is set. In Python, `ProviderSpec(pricing=...)` and `ModelPricing` set prices for a provider you register.
+</Callout>

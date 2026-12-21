@@ -3,7 +3,7 @@ title: WebAssembly plugin ABI
 description: The exports, imports, memory conventions and manifest a WebAssembly module needs to load as a Borril plugin.
 ---
 
-The ABI defines how Borril loads a WebAssembly module, calls its tools and reads the results. For Rust plugins, [`borril-plugin-guest`](/docs/guides/wasm-plugins) implements this contract.
+The ABI defines how Borril loads a WebAssembly module, calls its tools and reads the results. Write a Rust plugin with [`borril-plugin-guest`](/docs/guides/wasm-plugins), which implements this contract. Read this page to build a plugin in another language.
 
 The guest crate defines the ABI names and constants in `crates/borril-plugin-guest/src/lib.rs`. The host loader in `borril-plugins` re-exports them.
 
@@ -16,7 +16,7 @@ The guest crate defines the ABI names and constants in `crates/borril-plugin-gue
 | Target | `wasm32-unknown-unknown`, a core WebAssembly module with no WASI |
 | Largest module | 64 MiB (67,108,864 bytes) |
 
-Version 2 adds the two host imports and the optional `borril_panic_message` export. Version 1 is version 2 without them: a module that reports version 1 may not import anything. Modules built for version 1 load unchanged.
+Modules built for version 1 load unchanged. Version 2 adds the two host imports and the optional `borril_panic_message` export. A module that reports version 1 may not import anything.
 
 Any other version fails to load with:
 
@@ -30,7 +30,11 @@ WASM plugin uses plugin ABI version 3, but this Borril supports versions 1 to 2;
 - **A packed result** is an `i64` that holds a pointer in the high 32 bits and a length in the low 32 bits: `(ptr << 32) | len`. A length of 0 is an empty result.
 - **Text** is UTF-8. Arguments, manifest and replies are JSON encoded as UTF-8.
 
-<PackedResult />
+```mermaid
+packet-beta
+  0-31: "Pointer (bits 63-32)"
+  32-63: "Byte length (bits 31-0)"
+```
 
 ## Exports
 
@@ -46,11 +50,16 @@ A module exports one linear memory and these functions.
 | `borril_call` | `(name_ptr: i32, name_len: i32, args_ptr: i32, args_len: i32) -> i64` | Yes | Runs the named tool on JSON arguments and returns its reply as a packed result. |
 | `borril_panic_message` | `() -> i64` | No (version 2) | Returns the message of the panic that made the last call trap, as a packed result, or `0` when there is none. |
 
-The host checks at load time that `memory` is a memory, that the five required functions exist, and that `borril_panic_message`, if present, has the type `() -> i64`. It checks the exact type of every other function when it calls it. A mismatch on `borril_abi_version` or `borril_manifest` fails the load; a mismatch on `borril_alloc` or `borril_call` fails each call with `broke the plugin ABI: export '<name>': ...`.
+The host checks the exports in two places:
+
+- At load time: `memory` is a memory, the five required functions exist, and `borril_panic_message`, if present, has the type `() -> i64`.
+- When it calls a function: the function's exact type. A mismatch on `borril_abi_version` or `borril_manifest` fails the load. A mismatch on `borril_alloc` or `borril_call` fails each call with `broke the plugin ABI: export '<name>': ...`.
 
 ### Start function
 
-A module may have a WebAssembly start function. When the module loads, the host moves it to an export named `borril:start` and calls it at the beginning of every call, under that call's limits. A module must not export `borril:start` itself.
+A module may have a WebAssembly start function, and must not export `borril:start` itself.
+
+When the module loads, the host moves the start function to an export named `borril:start`. It calls it at the beginning of every call, under that call's limits.
 
 ## Imports
 
@@ -141,24 +150,41 @@ Each tool:
 | `parameters` | object | No | A JSON schema for the arguments. Its `type`, if present, must be `"object"`. Defaults to `{"type": "object", "properties": {}}`. |
 | `effect` | string | No | `"read_only"` (the default) or `"mutating"`. |
 
-A field set to `null` counts as absent. An unknown field, in the manifest or in a tool, fails the load, so a later ABI version can add fields without an older host misreading them. Every manifest error starts with `invalid WASM plugin manifest:`.
+A field set to `null` counts as absent. An unknown field, in the manifest or in a tool, fails the load, so a later ABI version can add fields without an older host misreading them.
 
-`effect` decides only how calls are scheduled. Calls of a read-only tool may run in parallel with other read-only calls. A mutating tool's calls run alone. Every tool of a WebAssembly plugin is trusted and runs without asking for approval, whatever its effect, because the sandbox gives it nothing but its arguments and the clock.
+Every manifest error starts with `invalid WASM plugin manifest:`.
+
+`effect` decides only how calls are scheduled:
+
+- Calls of a read-only tool may run in parallel with other read-only calls.
+- A mutating tool's calls run alone.
+
+Every tool of a WebAssembly plugin runs without asking for approval, whatever its effect. It is trusted because the sandbox gives it nothing but its arguments and the clock.
 
 ## Calling a tool
 
 Every tool call gets a fresh instance, which the host drops when the call returns. No memory, global or table survives from one call to the next.
 
-<Flow>
+```mermaid
+sequenceDiagram
+  participant H as Host
+  participant G as Guest module
+  H->>G: Instantiate, run start function
+  H->>G: borril_alloc for tool name
+  H->>G: borril_alloc for JSON arguments
+  Note over H: Writes each input into its buffer
+  H->>G: borril_call
+  G->>H: Packed pointer and length
+  Note over H: Reads guest memory, parses JSON
+```
 
-1. **Instantiate the module** The host runs the start function if one is present.
-2. **Write the inputs** The host calls `borril_alloc(len)` for the tool name and again for the JSON arguments. It writes each input into its own buffer.
-3. **Invoke the tool** The host calls `borril_call(name_ptr, name_len, args_ptr, args_len)`.
-4. **Read the reply** The host unpacks the pointer and byte length, reads that range of guest memory and parses the JSON.
+- The start function runs only if one is present.
+- Each allocation is `borril_alloc(len)`, and the call is `borril_call(name_ptr, name_len, args_ptr, args_len)`.
+- The host unpacks the pointer and byte length from the reply, reads that range of guest memory and parses the JSON.
 
-</Flow>
+Treat empty arguments as `{}`: the host skips `borril_alloc` for an empty input and passes `0, 0` instead.
 
-The host skips `borril_alloc` for an empty input and passes `0, 0` instead. A guest should treat empty arguments as `{}`. `borril_alloc` must return a non-zero pointer inside the memory: `0` fails the call with `borril_alloc(<len>) returned 0`, or with the memory-limit error when the memory could not grow.
+`borril_alloc` must return a non-zero pointer inside the memory. A `0` fails the call with `borril_alloc(<len>) returned 0`, or with the memory-limit error when the memory could not grow.
 
 ### The reply
 
@@ -169,15 +195,27 @@ The result of `borril_call` must be a JSON object with exactly one key:
 | `{"ok": <any JSON>}` | The value, as the tool result. |
 | `{"error": "<message>"}` | The message, as a tool error. A non-string value is sent as its JSON text. |
 
-Anything else is a tool error: invalid JSON gives `... returned invalid JSON: <detail>`, and any other shape gives `... returned neither {"ok": ...} nor {"error": ...}`. A result that lies outside the memory fails with `broke the plugin ABI: the result at <ptr> with length <len> is outside the module's memory`.
+Report an unknown tool name, or arguments that don't fit the schema, as an `{"error": ...}` reply. The Rust guest crate replies `unknown tool '<name>'` and `invalid arguments: <detail>`.
 
-A guest should report an unknown tool name or arguments that don't fit the schema as an `{"error": ...}` reply. The Rust guest crate replies `unknown tool '<name>'` and `invalid arguments: <detail>`.
+Anything else is a tool error:
+
+| Result | Tool error |
+| --- | --- |
+| Invalid JSON | `... returned invalid JSON: <detail>` |
+| Any other shape | `... returned neither {"ok": ...} nor {"error": ...}` |
+| Outside the memory | `broke the plugin ABI: the result at <ptr> with length <len> is outside the module's memory` |
 
 ### Traps and panics
 
-If `borril_call` traps on an `unreachable` instruction, the host calls `borril_panic_message` on the same instance with a fresh budget of 1,000,000 fuel. It reads at most 4 KiB of the returned text, replaces control characters with spaces and trims it. A non-empty message gives the tool error `panicked: <message>`. When the export is missing, returns `0` or returns empty text, the error is ``trapped: it reached an `unreachable` instruction, which is how a Rust plugin panics``. Any other trap gives `trapped: <trap description>`.
+Export `borril_panic_message` so the model sees why a call panicked. The Rust guest crate stores the panic message and its source location, `<message> (at <file>:<line>)`, from a panic hook, and returns it from that export.
 
-The Rust guest crate stores the panic message and its source location, `<message> (at <file>:<line>)`, from a panic hook, and returns it from `borril_panic_message`.
+If `borril_call` traps on an `unreachable` instruction, the host calls `borril_panic_message` on the same instance with a fresh budget of 1,000,000 fuel. It reads at most 4 KiB of the returned text, replaces control characters with spaces and trims it.
+
+| Trap | Tool error |
+| --- | --- |
+| `unreachable`, with a non-empty message | `panicked: <message>` |
+| `unreachable`, when the export is missing, returns `0` or returns empty text | ``trapped: it reached an `unreachable` instruction, which is how a Rust plugin panics`` |
+| Any other trap | `trapped: <trap description>` |
 
 ## Limits as the guest sees them
 
@@ -192,7 +230,9 @@ Each call runs under the plugin's [limits](/docs/guides/wasm-plugins#limits). Th
 | Concurrency | A call waits in the host until a slot is free. The guest sees nothing. | None |
 | Cancellation | Cancelling the turn stops the call at the next slice boundary. | `was cancelled` |
 
-An instance has one memory and at most 100,000 table elements. The full tool error is `WASM plugin '<plugin>' tool '<tool>' <suffix>`. A trap, a panic, an exhausted limit or an `{"error": ...}` reply always becomes a tool error the model sees, never a failed turn.
+A trap, a panic, an exhausted limit or an `{"error": ...}` reply always becomes a tool error the model sees, never a failed turn. The full tool error is `WASM plugin '<plugin>' tool '<tool>' <suffix>`.
+
+An instance has one memory and at most 100,000 table elements.
 
 ## Load errors
 

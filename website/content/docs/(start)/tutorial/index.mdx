@@ -3,56 +3,67 @@ title: Tutorial
 description: Build a customer-support agent for a small online shop in Python, from a first reply to a production deployment.
 ---
 
-This tutorial builds one agent from start to finish: the support assistant for Fern & Field, a small online shop that sells houseplants and pots. Each page adds one capability to the same program, names the Borril idea behind it, and ends with the complete file, ready to run.
+This tutorial builds the support assistant for Fern & Field, a small online shop that sells houseplants and pots.
 
-## What you build
+Each page adds one capability to the same program and ends with the complete file, ready to run. If you want the picture first, read [How Borril works](/docs/concepts/how-borril-works).
 
-By the last page, the assistant:
+## Requirements
 
-- answers questions about shipping and returns, and streams its reply as the model writes it;
-- looks up orders with typed tools and recovers when it passes a bad order number;
-- keeps one durable conversation per customer in a database file, so it remembers each customer after a restart;
-- asks a member of staff to approve every refund, and waits for the answer even if the program stops in between;
-- serves customers and staff over HTTP with FastAPI, streaming replies as server-sent events;
-- checks a delayed order again later on its own, and delivers what it finds to the customer's inbox;
-- runs under Borril's production profile, with spend limits per turn and per customer.
+- Linux, with Python 3.10 or later.
+- The `borrild` binary and the `borril` Python package, which the first page installs.
+- An API key for a model provider.
 
 The shop's orders live in a Python dict, so you need no database server and no account beyond your model provider. Swap the dict for your real order system and the rest of the code stays the same.
 
-## Pages
+Every turn calls the model, so working through the tutorial costs a few cents. To run the same code with no key and no cost, for example in tests, see [Test agents without a model](/docs/guides/testing).
 
-1. [Your first agent](/docs/tutorial/first-agent): install Borril, define the agent, run a turn and stream it.
-2. [Tools](/docs/tutorial/tools): let the model look up orders, and return errors it can fix.
-3. [Sessions](/docs/tutorial/sessions): one conversation per customer that survives restarts.
-4. [Approvals](/docs/tutorial/approvals): a refund tool that waits for a person.
-5. [A web app](/docs/tutorial/web): serve customers and staff over HTTP.
-6. [Follow-ups](/docs/tutorial/schedules): the agent checks a delayed order again later.
-7. [Production](/docs/tutorial/production): the production profile, spend limits and a shared daemon.
+## Model
 
-## Before you start
+The tutorial uses OpenAI's `openai/gpt-6.3-astra` by default. Export your key before you run anything:
 
-You need:
-
-- Linux, with Python 3.10 or later;
-- the `borrild` binary and the `borril` Python package, which the first page installs;
-- an API key for a model provider.
-
-The tutorial uses Anthropic's `anthropic/claude-sonnet-5-5` by default, so export your key before you run anything:
-
-```sh
-export ANTHROPIC_API_KEY=...
+```bash
+export OPENAI_API_KEY=sk-...
 ```
 
-Every file reads the model from the `BORRIL_MODEL` environment variable and falls back to that default. To use another provider, set `BORRIL_MODEL` to a `provider/model` reference from the [model catalog](/docs/reference/model-catalog) and export that provider's key instead:
+To use another provider, set `BORRIL_MODEL` to a `provider/model` reference from the [model catalog](/docs/reference/model-catalog) and export that provider's key instead. Every file reads the model from `BORRIL_MODEL` and falls back to the default.
 
-```sh
+```bash
 export BORRIL_MODEL=openai/gpt-6-luna
 export OPENAI_API_KEY=...
 ```
 
-Every turn calls the model, so working through the tutorial costs a few cents. To run the same code with no key and no cost, for example in tests, see [Test agents without a model](/docs/guides/testing).
+## Pages
 
-## Next steps
+By the last page, the assistant:
 
-- [Your first agent](/docs/tutorial/first-agent): start the tutorial.
-- [How Borril works](/docs/concepts/how-borril-works): the daemon, the runtime and the life of a turn, if you want the picture first.
+- answers questions about shipping and returns
+- looks up orders
+- remembers each customer after a restart
+- waits for staff to approve refunds
+- serves a web app
+- follows up on delayed orders on its own
+- runs under the production profile
+
+<Cards>
+  <Card title="Your first agent" href="/docs/tutorial/first-agent">
+    Install Borril, define the agent, and stream its reply as the model writes it.
+  </Card>
+  <Card title="Tools" href="/docs/tutorial/tools">
+    Look up orders with typed tools, and recover when the model passes a bad order number.
+  </Card>
+  <Card title="Sessions" href="/docs/tutorial/sessions">
+    Keep one durable conversation per customer in a database file, so the agent remembers them after a restart.
+  </Card>
+  <Card title="Approvals" href="/docs/tutorial/approvals">
+    Ask a member of staff to approve every refund, and wait for the answer even if the program stops in between.
+  </Card>
+  <Card title="A web app" href="/docs/tutorial/web">
+    Serve customers and staff over HTTP with FastAPI, streaming replies as server-sent events.
+  </Card>
+  <Card title="Follow-ups" href="/docs/tutorial/schedules">
+    Check a delayed order again later, and deliver what the agent finds to the customer's inbox.
+  </Card>
+  <Card title="Production" href="/docs/tutorial/production">
+    Run under the production profile, with spend limits per turn and per customer, and a shared daemon.
+  </Card>
+</Cards>

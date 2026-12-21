@@ -1,7 +1,7 @@
 import { createFileRoute, Outlet } from "@tanstack/react-router";
 import { createServerFn } from "@tanstack/react-start";
 import { useFumadocsLoader } from "fumadocs-core/source/client";
-import { DocsLayout } from "fumadocs-ui/layouts/docs";
+import { DocsLayout } from "fumadocs-ui/layouts/spacious";
 import { baseOptions } from "@/lib/layout.shared";
 import { source } from "@/lib/source";
 
@@ -21,7 +21,7 @@ function Layout() {
   const { pageTree } = useFumadocsLoader(Route.useLoaderData());
 
   return (
-    <DocsLayout {...baseOptions()} links={[]} tabMode="top" tree={pageTree}>
+    <DocsLayout {...baseOptions()} links={[]} tree={pageTree}>
       <Outlet />
     </DocsLayout>
   );

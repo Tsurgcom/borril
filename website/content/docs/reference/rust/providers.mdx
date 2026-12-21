@@ -3,11 +3,15 @@ title: Providers
 description: The ModelProvider trait, ProviderEvent, ScriptedProvider, the three HTTP adapters, ModelCatalog, build_provider and remote catalogs, from borril-providers.
 ---
 
-`borril-providers` connects the runtime to model APIs. A provider implements `ModelProvider`, and the runtime calls it for every model request. Three adapters cover the Anthropic Messages API, the OpenAI Responses API and OpenAI-compatible chat completions. `ModelCatalog` holds the models, their limits and prices as data. For how to pick and configure models, see [Choose and configure models](/docs/guides/models-and-providers). Everything on this page is in `borril_providers`, and the prelude of `borril-runtime` re-exports `ModelProvider`, `ModelCatalog`, `ModelInfo`, `ProviderInfo`, `RemoteCatalogFormat`, `RemoteCatalogSource`, `build_provider` and `build_provider_from_env`.
+`borril-providers` connects the runtime to model APIs. The runtime calls a `ModelProvider` for every model request, and `ModelCatalog` holds the models, their limits and prices as data.
+
+Three adapters cover the Anthropic Messages API, the OpenAI Responses API and OpenAI-compatible chat completions. To pick and configure models, see [Choose and configure models](/docs/guides/models-and-providers).
+
+Everything on this page is in `borril_providers`. The prelude of `borril-runtime` re-exports `ModelProvider`, `ModelCatalog`, `ModelInfo`, `ProviderInfo`, `RemoteCatalogFormat`, `RemoteCatalogSource`, `build_provider` and `build_provider_from_env`.
 
 ## Registering providers
 
-Most hosts let the runtime build providers from the catalog and the environment:
+Let the runtime build providers from the catalog and the environment:
 
 ```rust
 use borril_runtime::prelude::*;
@@ -15,7 +19,16 @@ use borril_runtime::prelude::*;
 let builder = BorrilRuntime::builder().providers_from_catalog();
 ```
 
-At build, this registers every catalog provider whose credentials are set: `ANTHROPIC_API_KEY` for `anthropic`, `OPENAI_API_KEY` for `openai`, `GEMINI_API_KEY` for `gemini`, `OLLAMA_URL` for `ollama`, and so on. The [model catalog reference](/docs/reference/model-catalog) lists every provider and its variables.
+At build, this registers every catalog provider whose credentials are set:
+
+| Provider | Variable |
+| --- | --- |
+| `anthropic` | `ANTHROPIC_API_KEY` |
+| `openai` | `OPENAI_API_KEY` |
+| `gemini` | `GEMINI_API_KEY` |
+| `ollama` | `OLLAMA_URL` |
+
+The [model catalog reference](/docs/reference/model-catalog) lists every provider and its variables.
 
 To configure a provider in code, build it yourself and pass it to `RuntimeBuilder::provider`:
 
@@ -50,9 +63,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-A provider's `id()` is the prefix in model references such as `anthropic/claude-sonnet-5-5`. See [Models and providers](/docs/guides/models-and-providers).
+A provider's `id()` is the prefix in model references such as `openai/gpt-6.3-astra`. See [Models and providers](/docs/guides/models-and-providers).
 
-## ModelProvider
+## `ModelProvider`
+
+Implement it to connect a model API the adapters don't cover:
 
 ```rust
 #[async_trait]
@@ -86,7 +101,7 @@ pub trait ModelProvider: Send + Sync {
 | `stream_with_overrides(request, ProviderRequestOverrides, cancel)` | The same, with overrides from a `before_provider_request` hook: `extra_body`, `extra_headers`, `reasoning_effort`, `max_output_tokens` and `purpose` (`Conversation` or `Judge`). Defaults to `stream`. |
 | `reset_continuation(reason)` | Tells a stateful session that the next request does not extend the last one. After undo, redo or edit, `reason` is `HEAD_MOVED_RESET`; after Stage 1 mechanical compaction, `reason` is `CONTEXT_PRUNED_RESET`. |
 
-### ProviderCapabilities
+### `ProviderCapabilities`
 
 | Field | Type |
 | --- | --- |
@@ -97,9 +112,9 @@ pub trait ModelProvider: Send + Sync {
 | `max_cache_breakpoints` | `u8` |
 | `supports_ws_continuation`, `supports_mid_convo_system_deltas`, `supports_incremental_tools` | `bool` |
 
-## ProviderEvent
+## `ProviderEvent`
 
-What a provider stream yields:
+A provider stream yields these:
 
 | Variant | Meaning |
 | --- | --- |
@@ -112,7 +127,7 @@ What a provider stream yields:
 | `Completed { stop_reason, usage }` | The reply ended. `StopReason` is in `borril_kernel`, such as `EndTurn` or `ToolUse`. |
 | `Error(ProviderError)` | The request failed. |
 
-## ProviderError
+## `ProviderError`
 
 | Variant | Retried |
 | --- | --- |
@@ -125,9 +140,11 @@ What a provider stream yields:
 
 `is_retryable()` is `true` for the two transient variants, and `is_overloaded()` for a network error that says the provider is overloaded.
 
-## ScriptedProvider
+## `ScriptedProvider`
 
-A provider that plays back scripted replies, for tests and examples that must not call a model API. Each script is one model reply. The provider answers requests in order. Once the scripts run out, each reply is an empty completed reply.
+Use it in tests and examples that must not call a model API. Each script is one model reply, and the provider answers requests in order. Once the scripts run out, each reply is an empty completed reply.
+
+Give the provider the id your agents' models use, here `anthropic`, so the same agent definition runs against the real provider in production:
 
 ```rust
 use borril_providers::ScriptedProvider;
@@ -137,7 +154,7 @@ use std::sync::Arc;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = Arc::new(ScriptedProvider::new(
-        "anthropic",
+        "openai",
         vec![
             ScriptedProvider::tool_calls([("lookup_order", json!({"order_id": "A-1001"}))]),
             ScriptedProvider::text("Order A-1001 ships tomorrow."),
@@ -147,7 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .provider(model.clone())
         .agent(
             AgentDef::new("support")
-                .model("anthropic/claude-sonnet-5-5")
+                .model("openai/gpt-6.3-astra")
                 .with_tool(tool_fn("lookup_order", |_args: Value, _cx| async move {
                     Ok(json!({ "status": "packed" }))
                 })),
@@ -162,8 +179,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
-
-Give the provider the id your agents' models use, here `anthropic`, so the same agent definition runs against the real provider in production.
 
 | Item | Does |
 | --- | --- |
@@ -181,11 +196,19 @@ Give the provider the id your agents' models use, here `anthropic`, so the same 
 
 For assertions on whole runs, `borril-eval`'s `RecordingProvider` adds more checks. See [Testing](/docs/guides/testing) and [borril-eval](/docs/reference/rust/plugins#borril-eval).
 
-## The HTTP adapters
+## HTTP adapters
 
-Each adapter takes a config struct with public fields and has `new(config)`, `with_catalog(config, catalog)` (model limits come from that catalog instead of the built-in one) and `with_client(reqwest::Client)`.
+Each adapter takes a config struct with public fields, and has three constructors:
 
-### AnthropicMessagesProvider
+| Constructor | Does |
+| --- | --- |
+| `new(config)` | Uses the built-in catalog for model limits. |
+| `with_catalog(config, catalog)` | Takes model limits from that catalog instead. |
+| `with_client(reqwest::Client)` | Sends requests through your client. |
+
+All adapters honour the usual proxy environment variables.
+
+### `AnthropicMessagesProvider`
 
 `AnthropicConfig::new(api_key)` fills in the catalog's `anthropic` entry. `AnthropicConfig::from_env()` reads `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`.
 
@@ -202,9 +225,9 @@ Each adapter takes a config struct with public fields and has `new(config)`, `wi
 | `strict_tools` | `None` |
 | `eager_input_streaming` | `false` |
 
-### OpenAiResponsesProvider
+### `OpenAiResponsesProvider`
 
-`OpenAiResponsesConfig::new(api_key)` and `OpenAiResponsesConfig::from_env()`, which reads `OPENAI_API_KEY` and `OPENAI_BASE_URL`.
+Build the config with `OpenAiResponsesConfig::new(api_key)`, or with `OpenAiResponsesConfig::from_env()`, which reads `OPENAI_API_KEY` and `OPENAI_BASE_URL`.
 
 | Field | Default |
 | --- | --- |
@@ -216,11 +239,13 @@ Each adapter takes a config struct with public fields and has `new(config)`, `wi
 | `transport` | `HttpTransportConfig::default()` |
 | `strict_tools` | `None` |
 
-### OpenAiCompatProvider
+### `OpenAiCompatProvider`
 
-For any server that speaks OpenAI chat completions: Gemini, DeepSeek, OpenRouter, Groq, Ollama, llama.cpp and vLLM in the built-in catalog, or your own. Build the config with `OpenAiCompatConfig::from_provider_info(&info, api_key)`, which reads the catalog entry's options, then change fields as needed: `base_url`, `api_key`, `cache_mode`, `max_tokens`, `use_max_completion_tokens`, `extra_headers`, `extra_body`, `transport` and the reasoning replay flags.
+Use it for any server that speaks OpenAI chat completions: Gemini, DeepSeek, OpenRouter, Groq, Ollama, llama.cpp and vLLM in the built-in catalog, or your own.
 
-### HttpTransportConfig
+Build the config with `OpenAiCompatConfig::from_provider_info(&info, api_key)`, which reads the catalog entry's options. Then change fields as needed: `base_url`, `api_key`, `cache_mode`, `max_tokens`, `use_max_completion_tokens`, `extra_headers`, `extra_body`, `transport` and the reasoning replay flags.
+
+### `HttpTransportConfig`
 
 | Field | Default |
 | --- | --- |
@@ -230,9 +255,7 @@ For any server that speaks OpenAI chat completions: Gemini, DeepSeek, OpenRouter
 | `pool_idle_timeout` | 90 s |
 | `tcp_keepalive` | 30 s |
 
-All adapters honour the usual proxy environment variables.
-
-## ModelCatalog
+## `ModelCatalog`
 
 The catalog maps provider and model names to API kinds, limits, capabilities and prices. It is cheap to clone, and clones share one catalog.
 
@@ -249,11 +272,19 @@ The catalog maps provider and model names to API kinds, limits, capabilities and
 | `set_default_context_window(tokens)` | Context window assumed for unknown models. |
 | `refresh_remote(&RemoteCatalogSource, &reqwest::Client).await -> RefreshOutcome` | Fetches and merges a remote catalog. |
 
-The file format is described in [Model catalog](/docs/reference/model-catalog).
+The file format is in [Model catalog](/docs/reference/model-catalog).
 
-`ProviderInfo` has `id`, `name`, `api` (`ProviderApi::AnthropicMessages`, `OpenAiResponses` or `OpenAiChat`), `base_url`, `base_url_env`, `api_key_env`, `headers`, `options`, `model_defaults` and `models`. `ModelInfo` has `id`, `provider`, `name`, `context_window`, `max_input_tokens`, `max_output_tokens`, `pricing: Option<ModelPricing>`, `capabilities`, `deprecated` and `known`, among others. `ModelPricing` gives US dollars per million tokens: `input_per_mtok_usd`, `cached_read_per_mtok_usd`, `cache_write_per_mtok_usd`, `output_per_mtok_usd` and `reasoning_per_mtok_usd`.
+### Entries
+
+| Type | Fields |
+| --- | --- |
+| `ProviderInfo` | `id`, `name`, `api` (`ProviderApi::AnthropicMessages`, `OpenAiResponses` or `OpenAiChat`), `base_url`, `base_url_env`, `api_key_env`, `headers`, `options`, `model_defaults` and `models` |
+| `ModelInfo` | `id`, `provider`, `name`, `context_window`, `max_input_tokens`, `max_output_tokens`, `pricing: Option<ModelPricing>`, `capabilities`, `deprecated` and `known`, among others |
+| `ModelPricing` | US dollars per million tokens: `input_per_mtok_usd`, `cached_read_per_mtok_usd`, `cache_write_per_mtok_usd`, `output_per_mtok_usd` and `reasoning_per_mtok_usd` |
 
 ### Remote catalogs
+
+Fetch a catalog from a URL and keep a cached copy:
 
 ```rust
 use borril_providers::{RemoteCatalogFormat, RemoteCatalogSource};
@@ -266,9 +297,16 @@ let source = RemoteCatalogSource::new(
 .with_cache_path("/var/cache/support/models.json", Duration::from_secs(3600));
 ```
 
-`RemoteCatalogFormat` is `Borril`, `ModelsDev`, `OpenRouter` or `OpenAiModels`. `with_provider_id(id)` names the provider the fetched models belong to, for formats that list one provider's models. Without a cache path the TTL is 6 hours. `RefreshOutcome` reports `updated`, `from_cache`, `not_modified` and `warnings`. A failed fetch falls back to the cached copy.
+Pass the source to `ModelCatalog::refresh_remote`. A failed fetch falls back to the cached copy.
 
-## build_provider
+- `RemoteCatalogFormat` is `Borril`, `ModelsDev`, `OpenRouter` or `OpenAiModels`.
+- `with_provider_id(id)` names the provider the fetched models belong to, for formats that list one provider's models.
+- Without a cache path the TTL is 6 hours.
+- `RefreshOutcome` reports `updated`, `from_cache`, `not_modified` and `warnings`.
+
+## `build_provider`
+
+Build the adapter a catalog entry names, as `providers_from_catalog` does:
 
 ```rust
 pub fn build_provider<F>(
@@ -285,4 +323,6 @@ pub fn build_provider_from_env(
 ) -> Result<Arc<dyn ModelProvider>, ProviderError>;
 ```
 
-Builds the adapter a catalog entry names, looking up its `api_key_env` and `base_url_env` variables through `env_lookup`. `build_provider_from_env` reads the process environment. It fails with `AuthFatal` when an Anthropic or OpenAI Responses provider has no key, and `InvalidRequest` when there is no base URL.
+`build_provider` looks up the entry's `api_key_env` and `base_url_env` variables through `env_lookup`. `build_provider_from_env` reads the process environment instead.
+
+Both fail with `AuthFatal` when an Anthropic or OpenAI Responses provider has no key, and with `InvalidRequest` when there is no base URL.

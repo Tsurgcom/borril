@@ -3,11 +3,13 @@ title: Approve refunds
 description: Add a refund tool that pauses the turn until a member of staff approves it, even across a restart.
 ---
 
-Refunds cost the shop money, so the model may propose one but a person decides. On this page you add a `refund_order` tool that always asks for approval. The turn suspends at the call, the program asks a member of staff, and the turn resumes with their answer. Borril stores the wait in the database, so it survives the program stopping in between.
+Refunds cost the shop money, so the model may propose one but a person decides.
 
-## Add a refund tool that asks first
+The turn suspends at the refund call, a member of staff answers, and the turn resumes with their answer, even if the program stopped in between.
 
-The tool marks the order refunded and reports the amount. Its permission makes Borril ask before every call:
+## Refund tool
+
+Give a tool `permission=Permission.ASK` to have a person approve every call before the function runs:
 
 ```python title="support.py"
 @tool(permission=Permission.ASK)
@@ -26,11 +28,15 @@ def refund_order(ctx: ToolContext, order_id: str, reason: str) -> dict:
     return {"order_id": order_id, "refunded_eur": order["total_eur"]}
 ```
 
-`permission=Permission.ASK` means every call needs a person's approval before the function runs, in every permission mode except `allow_all`, which this tutorial doesn't use. An existing approval or a matching session grant lets the call run without asking again. When the model calls `refund_order`, Borril stores the call, suspends the turn and reports what it is waiting for. The function body runs only after someone approves.
+When the model calls `refund_order`, Borril stores the call, suspends the turn and reports what it is waiting for. The function body, which marks the order refunded and reports the amount, runs only after someone approves.
 
-The read-only tools from the earlier pages keep the default permission and run without asking. [Permissions](/docs/concepts/permissions) explains the other levels and the permission modes that decide who answers.
+- `Permission.ASK` applies in every permission mode except `allow_all`, which this tutorial doesn't use.
+- An existing approval or a matching session grant lets the call run without asking again.
+- The read-only tools from the earlier pages keep the default permission and run without asking.
 
-Add `Permission`, `ResumeDecision` and `Suspended` to the `from borril import (...)` list. This page uses all three. Then add the tool to `tools=`, and add a line to the instructions so the model knows when a refund is appropriate:
+[Permissions](/docs/concepts/permissions) explains the other levels and the permission modes that decide who answers.
+
+Add `Permission`, `ResumeDecision` and `Suspended` to the `from borril import (...)` list; this page uses all three. Then add the tool to `tools=`, and tell the model when a refund is appropriate:
 
 ```python title="support.py"
         "and never guess a status or a date. Offer a refund when an order "
@@ -39,9 +45,9 @@ Add `Permission`, `ResumeDecision` and `Suspended` to the `from borril import (.
     tools=[list_orders, lookup_order, refund_order],
 ```
 
-## Notice the suspension
+## The `Suspended` event
 
-When a turn suspends, its stream ends with a `Suspended` event instead of a reply. Change the printing loop into a function that returns that event, or `None` when the turn completed:
+A suspended turn's stream ends with a `Suspended` event instead of a reply. Change the printing loop into a function that returns that event, or `None` when the turn completed:
 
 ```python title="support.py"
 async def show(stream) -> Suspended | None:
@@ -59,9 +65,9 @@ async def show(stream) -> Suspended | None:
 
 `Suspended.interaction_id` names what the turn is waiting on. For a tool approval, `Suspended.payload` holds the tool's name and the arguments the model chose, under `"tool_name"` and `"args"`.
 
-## Ask staff and resume
+## Resuming with a decision
 
-In the terminal, the person at the keyboard plays the member of staff too. `review` asks them about the refund and resumes the turn with their decision, and `reply` now calls it after each message:
+In the terminal, the person at the keyboard plays the member of staff too. Add `review`, which asks them about the refund and resumes the turn with their decision, and call it from `reply` after each message:
 
 ```python title="support.py"
 async def review(session: Session, pending: Suspended) -> None:
@@ -85,7 +91,9 @@ async def reply(session: Session, message: str) -> None:
     await review(session, pending)
 ```
 
-`ResumeDecision.approve()` runs the call once. `ResumeDecision.reject(reason)` skips it, and the model reads the reason as the tool's result, so it can tell the customer. `session.resume_stream` continues the same turn and streams the rest of it, which may suspend again if the model asks for a second refund. That's why `review` loops.
+- `ResumeDecision.approve()` runs the call once.
+- `ResumeDecision.reject(reason)` skips it, and the model reads the reason as the tool's result, so it can tell the customer.
+- `session.resume_stream` continues the same turn and streams the rest of it. The rest may suspend again if the model asks for a second refund, so `review` loops.
 
 Run the chat and report a damaged plant:
 
@@ -103,11 +111,11 @@ Your refund of €54.00 for FF-1001 has been approved and is on its way.
 
 The `[refund_order ...]` line prints after the approval, because the stream reports a tool call when it starts running.
 
-## Approve after a restart
+## Approving after a restart
 
-A suspended turn doesn't hold your program open. Borril stores it, and the session waits in the database until someone answers, whether that's in a second or tomorrow. Ask for another refund, and at the `staff>` prompt press Ctrl-D instead of answering. The program exits with the turn still waiting.
+A suspended turn doesn't hold your program open. Borril stores it, and the session waits in the database until someone answers, whether that's in a second or tomorrow.
 
-When the program starts again, it should offer the waiting approval first. `session.inspect()` reads a session's stored state without loading it. Its `suspended_interaction` holds the interaction a suspended turn waits on, with the same `interaction_id`, `kind` and `payload` as the event:
+To offer a waiting approval when the program starts, read it with `session.inspect()`, which reads a session's stored state without loading it. Its `suspended_interaction` has the same `interaction_id`, `kind` and `payload` as the event:
 
 ```python title="support.py"
 async def waiting_approval(session: Session) -> Suspended | None:
@@ -132,7 +140,7 @@ async def chat(customer_id: str) -> None:
         ...
 ```
 
-Start the program again:
+To try it, ask for another refund and press Ctrl-D at the `staff>` prompt instead of answering. The program exits with the turn still waiting. Start it again:
 
 ```sh
 python support.py --customer cust-ada
@@ -143,9 +151,9 @@ staff> Refund FF-1001 (The pot arrived broken.)? [y/N] n
 I'm sorry, Ada. Our team wasn't able to approve a refund for FF-1001 ...
 ```
 
-## What happened
+A different process resumed the turn: the model's call, its arguments and the conversation so far came back from `support.db`.
 
-A different process resumed the turn. The model's call, its arguments and the conversation so far all came back from `support.db`. To suspend a turn is to pause it durably until a person answers, and resume it later, even after a restart. Borril stored the call before it suspended, so it knows the refund hasn't run yet and never runs it without an approval. [Durability](/docs/concepts/durability) explains what survives a crash.
+Borril stored the call before it suspended, so it knows the refund hasn't run yet and never runs it without an approval. [Durability](/docs/concepts/durability) explains what survives a crash.
 
 <Callout type="info">
 While a turn is suspended, the session starts no new turn. A message sent to it is stored and runs as its own turn after the suspended one is resumed and finishes. Answer approvals promptly, or reject them, so customers aren't left waiting.
@@ -175,7 +183,7 @@ from borril import (
     tool,
 )
 
-MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+MODEL = os.environ.get("BORRIL_MODEL", "openai/gpt-6.3-astra")
 
 CUSTOMERS = {
     "cust-ada": {"name": "Ada", "customer_since": 2024},
@@ -341,11 +349,3 @@ if __name__ == "__main__":
 
 </Accordion>
 </Accordions>
-
-## Next steps
-
-Staff shouldn't have to sit at the customer's terminal.
-
-- [Serve it from a web app](/docs/tutorial/web): move the assistant into FastAPI, with separate endpoints for staff.
-- [Permissions](/docs/concepts/permissions): the permission levels and the modes that decide who answers.
-- [Durability](/docs/concepts/durability): what survives a crash.

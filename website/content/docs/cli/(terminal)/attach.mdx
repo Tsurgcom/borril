@@ -3,7 +3,9 @@ title: Attach to a running agent
 description: Open a terminal on an agent that your app, borrild or another terminal is already running, and share its turns, approvals and events.
 ---
 
-A SQLite database has one owner: the process that holds its lock, runs the agent's tools and has the `host` role. That can be your app, `borrild` serving your app, or a `borril repl`, `chat` or `agent` that opened the database itself. Any other terminal that opens the same database attaches to the owner instead of failing on the lock. Every attached terminal sees the same turns, approvals and answers, whichever one started them.
+Open a terminal on an agent while your app is running it, to watch its conversations or take part in them. Every attached terminal sees the same turns, approvals and answers, whichever one started them.
+
+## Attaching to your app
 
 Start your app, then open a terminal on the same database:
 
@@ -13,7 +15,7 @@ from support import lookup_order, refund_order
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     instructions="You help customers of a small online shop.",
     tools=[lookup_order, refund_order],
     db="shop.db",
@@ -24,7 +26,7 @@ agent = Agent(
 borril repl support.py --db shop.db
 ```
 
-```text
+```text title="Output"
 ● support.py · agent support · user ada (login name) · shop.db
 ⇄ attached: another process holds this agent and runs its tools; turns, approvals and answers are shared with every terminal
 / for commands · @ for files · /help for keys · Ctrl+G edits in $VISUAL or $EDITOR
@@ -32,9 +34,21 @@ borril repl support.py --db shop.db
 Hello from the app.
 ```
 
-The terminal shows the conversation the app had with `ada` and can continue it. Its own Python child exits once it attaches, because the owner already serves the tools.
+The terminal shows the conversation the app had with `ada` and can continue it. Its own Python child exits once it attaches, because the app already serves the tools.
 
-## What attaches
+From Python, `borril.attach(db_path)` returns a client of the owner. See the [client reference](/docs/reference/python/client).
+
+### The owner
+
+A SQLite database has one owner: the process that holds its lock, runs the agent's tools and has the `host` role. The owner can be:
+
+- Your app.
+- `borrild` serving your app.
+- A `borril repl`, `chat` or `agent` that opened the database itself.
+
+Any other terminal that opens the same database attaches to the owner instead of failing on the lock.
+
+## Commands that attach
 
 | Command | On a database another process holds |
 | --- | --- |
@@ -44,21 +58,17 @@ The terminal shows the conversation the app had with `ada` and can continue it. 
 | `borril run`, `chat -m`, `agent -m` | Exit with status 2 at once. |
 | `borril agents` | Reads the database without attaching. See [borril agents](/docs/cli/agents). |
 
-One-turn commands don't attach. A script relies on their exit status and JSON report, which they build from a runtime they hold, so they fail at once rather than return a partial answer or block behind someone's terminal.
-
-From Python, `borril.attach(db_path)` returns a client of the owner. See the [client reference](/docs/reference/python/client).
+One-turn commands don't attach. A script relies on their exit status and JSON report, which they build from a runtime they hold. They fail at once rather than return a partial answer or block behind someone's terminal.
 
 ## Roles
 
-A connection to the runtime has one of three roles: `host`, `client` or `observer`. The owner is the only host. An attached terminal is a client or an observer, never a second host.
+A connection to the runtime has one of three roles. The owner is the only host. An attached terminal is a client or an observer, never a second host.
 
 | Role | Can |
 | --- | --- |
-| host | Everything a client can, and register or replace tools, agents, plugins, hooks, developer rules and configuration. |
-| client | Send and steer messages, cancel, answer approvals and plan approvals, undo and redo, restore files, switch the model and the permission mode, add and remove conversation rules, run commands, read history and delete the conversation. |
-| observer | Read history, status, settings, checkpoints, model status, exports and usage, and follow events. Nothing else. |
-
-History and exports read by a client or an observer show credentials in your messages masked, as the live view does.
+| `host` | Everything a client can, and register or replace tools, agents, plugins, hooks, developer rules and configuration. |
+| `client` | Send and steer messages, cancel, answer approvals and plan approvals, undo and redo, restore files, switch the model and the permission mode, add and remove conversation rules, run commands, read history and delete the conversation. |
+| `observer` | Read history, status, settings, checkpoints, model status, exports and usage, and follow events. Nothing else. |
 
 A terminal opened on your own user attaches as a client. A terminal opened on another user's agent without `--write` attaches as an observer, and the owner enforces that as well:
 
@@ -66,33 +76,55 @@ A terminal opened on your own user attaches as a client. A terminal opened on an
 borril repl support.py --db shop.db --user bob
 ```
 
-```text
+```text title="Output"
 read-only: bob is not your login name, so its agent is read-only; pass --write to send to bob's agent
 ```
 
 ## Shared turns and approvals
 
-Every client follows the same stream of agent events, so a turn looks the same in every terminal. Work no terminal started, such as a scheduled turn or an idle compaction, reaches them too. The message that starts a turn and each steer reach every client with their source: a named client, the host, a schedule, a proactive check or another agent.
+Every client follows the same stream of agent events, so a turn looks the same in every terminal.
 
-An approval reaches every client. The first valid answer wins and the runtime refuses later ones. Every client learns who answered.
+- Work no terminal started, such as a scheduled turn or an idle compaction, reaches every client too.
+- The message that starts a turn and each steer reach every client with their source: a named client, the host, a schedule, a proactive check or another agent.
+- An approval reaches every client. The first valid answer wins and the runtime refuses later ones. Every client learns who answered.
 
-Credentials are masked in messages and their text attachments before they are queued or stored, and in history that an attached terminal reads. The masking keeps secrets off screens and out of scrollback. It is not access control.
+### Masked credentials
+
+Credentials are masked in messages and their text attachments before they are queued or stored. History and exports read by a client or an observer show them masked too, as the live view does.
+
+The masking keeps secrets off screens and out of scrollback. It is not access control.
 
 ## When the owner exits
 
-If the owner exits, an attached terminal that can run the agent itself, such as `borril repl` on the agent file, takes the database over. Recovery then resumes the turn the owner left. A tool call the owner had started never runs a second time. The terminal shows it as [needing recovery](/docs/concepts/turns#outcomes) and asks whether to continue. A client that can't run the agent reports that the owner went away.
+An attached terminal that can run the agent itself, such as `borril repl` on the agent file, takes the database over. Recovery then resumes the turn the owner left.
+
+A tool call the owner had started never runs a second time. The terminal shows it as [needing recovery](/docs/concepts/turns#outcomes) and asks whether to continue.
+
+A client that can't run the agent reports that the owner went away.
 
 ## Who can attach
 
-Attaching is for one user's own terminals. The owner serves an attach socket in a directory only its user can enter: `$XDG_RUNTIME_DIR/borril`, else `/tmp/borril-UID`, which must be a real directory owned by that user with mode `0700`. The socket's name is a hash of the database's canonical path, so every spelling of the path finds the same socket.
+Attaching is for one user's own terminals. To share an agent between people, go through your host application.
 
-The owner checks each peer's user ID and accepts only its own, and the client checks that the owner runs as its own user. To share an agent between people, go through your host application. `borrild --no-attach` turns the socket off, and `--attach-dir DIR` moves it. See the [borrild reference](/docs/reference/borrild).
+- The owner serves an attach socket in a directory only its user can enter: `$XDG_RUNTIME_DIR/borril`, else `/tmp/borril-UID`. It must be a real directory owned by that user with mode `0700`.
+- The socket's name is a hash of the database's canonical path, so every spelling of the path finds the same socket.
+- The owner checks each peer's user ID and accepts only its own, and the client checks that the owner runs as its own user.
+
+`borrild --no-attach` turns the socket off, and `--attach-dir DIR` moves it. See the [borrild reference](/docs/reference/borrild).
 
 A Postgres database has no attach socket. See [Postgres](/docs/guides/postgres).
 
-## borril attach
+## `borril attach`
 
-`borril attach` is the terminal half of `Agent.repl()` in Python. Python starts it with two pipes, sends a handshake and serves the agent over them. You don't run it yourself.
+`borril attach` is the terminal half of `Agent.repl()` in Python. You don't run it yourself: Python starts it with two pipes, sends a handshake and serves the agent over them.
+
+`Agent.repl()` hands over to `borril attach` only when:
+
+- stdin and stdout are terminals,
+- the agent has not started and starts its own daemon, and
+- the `borril` binary is installed.
+
+Otherwise, or with `BORRIL_REPL=python`, it runs the SDK's line-by-line chat.
 
 | Option | Description |
 | --- | --- |
@@ -102,5 +134,3 @@ A Postgres database has no attach socket. See [Postgres](/docs/guides/postgres).
 | `--no-reasoning` | Hide the model's reasoning. |
 | `--no-tools` | Hide tool calls. |
 | `--theme THEME` | Terminal colour theme preset. Default: `$BORRIL_THEME`, then `[ui] theme`, then `ansi`. |
-
-`Agent.repl()` hands over to `borril attach` only when stdin and stdout are terminals, the agent has not started and starts its own daemon, and the `borril` binary is installed. Otherwise, or with `BORRIL_REPL=python`, it runs the SDK's line-by-line chat.

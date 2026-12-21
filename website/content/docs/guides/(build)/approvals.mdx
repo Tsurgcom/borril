@@ -3,12 +3,11 @@ title: Ask a person before acting
 description: Pause a turn until a person approves a tool call, answers a question or accepts a plan, then resume it, even after a restart.
 ---
 
-Some calls should wait for a person: a refund, an email to a customer, a deleted record. Borril handles this by suspending the turn. The pending call is stored, the turn stops, and your app shows the question. When the answer comes, minutes or days later and in the same process or another, you resume the turn and it continues from that call.
+Some calls should wait for a person: a refund, an email to a customer, a deleted record.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+Give such a tool the `ask` permission. Its calls suspend the turn until a person answers, minutes or days later, in the same process or another.
 
-```python title="refunds.py"
+```python tab="Python" title="refunds.py"
 import asyncio
 
 from borril import Agent, BorrilSuspendedError, Concurrency, Permission, ResumeDecision, tool
@@ -27,7 +26,7 @@ def refund_order(order_id: str, amount_eur: float) -> str:
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     db="support.db",
     instructions="Refund damaged orders when the customer asks.",
     tools=[refund_order],
@@ -54,10 +53,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust title="src/main.rs"
+```rust tab="Rust" title="src/main.rs"
 use borril_runtime::prelude::*;
 
 /// Refund part or all of an order to the customer's card.
@@ -79,7 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .sqlite_file("support.db")
         .agent(
             AgentDef::new("support")
-                .model("anthropic/claude-sonnet-5-5")
+                .model("openai/gpt-6.3-astra")
                 .instructions("Refund damaged orders when the customer asks.")
                 .with_tool(
                     tool_fn("refund_order", refund_order)
@@ -110,17 +106,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-</Tab>
-</Tabs>
+- In Python, a suspended turn raises `BorrilSuspendedError`. Its `suspended` attribute is the `Suspended` event.
+- In Rust, `Session::run` returns normally, with `result.outcome` set to `TurnOutcome::Suspended`.
 
-In Python a suspended turn raises `BorrilSuspendedError`, whose `suspended` attribute is the `Suspended` event. In Rust, `Session::run` returns normally and `result.outcome` is `TurnOutcome::Suspended`. Approving runs the stored call and lets the model continue. Rejecting doesn't run it: the model reads your reason as the call's error result and carries on, usually by telling the user.
+Approving runs the stored call, and the model continues. Rejecting doesn't run it: the model reads your reason as the call's error result, and usually tells the user.
 
-## Decide which calls ask
+## Choosing which calls ask
 
-Two settings decide whether a call waits for a person:
+Two settings decide whether a call waits for a person: the tool's permission and the session's permission mode.
 
-- The tool's **permission**, set by you when you define it. `ask` means a person decides every call, unless a rule the person added allows it. `ask_if_mutating`, the default, means a call of a mutating tool (one declared `EXCLUSIVE`, keyed, or `.mutating()`) is reviewed. `allow` never asks.
-- The session's **permission mode**, set by your host and never by the model. `auto`, the default, sends reviewed calls to a judge model, which approves, denies, or asks a person when it is unsure. `ask` sends them all to a person. `allow_all` runs them. `plan` refuses every mutating call (see [plan mode](#let-the-agent-plan-before-it-acts) below).
+### Tool permission
+
+You set it when you define the tool.
+
+| Permission | Behaviour |
+| --- | --- |
+| `allow` | Never asks. |
+| `ask_if_mutating` (default) | Reviews a call of a mutating tool: one declared `EXCLUSIVE`, keyed, or `.mutating()`. |
+| `ask` | A person decides every call, unless a rule the person added allows it. |
+
+### Permission mode
+
+Your host sets it, never the model.
+
+| Mode | Behaviour |
+| --- | --- |
+| `auto` (default) | Sends reviewed calls to a judge model, which approves, denies, or asks a person when it is unsure. Without a usable judge model, it behaves as `ask`. |
+| `ask` | Sends every reviewed call to a person. |
+| `allow_all` | Runs every call. |
+| `plan` | Refuses every mutating call. See [Plan mode](#plan-mode). |
+
+Together they give:
 
 | Tool permission | `ask` mode | `auto` mode | `allow_all` mode |
 | --- | --- | --- | --- |
@@ -129,11 +145,13 @@ Two settings decide whether a call waits for a person:
 | `ask_if_mutating`, mutating tool | person | judge, then person if unsure | runs |
 | `ask` | person | person | runs |
 
-Set the mode for every session of an agent with `Agent(permission_mode=PermissionMode.ASK)` (Python) or `BorrilRuntime::set_template_permission_mode` (Rust), and for one session with `session.set_permission_mode(...)`. In `auto` mode an agent without a usable judge model behaves as `ask`. [Permissions](/docs/concepts/permissions) covers the judge, argument rules and session grants in full.
+Set the mode for every session of an agent with `Agent(permission_mode=PermissionMode.ASK)` in Python or `BorrilRuntime::set_template_permission_mode` in Rust. Set it for one session with `session.set_permission_mode(...)`.
 
-## Show the approval as a dialog
+[Permissions](/docs/concepts/permissions) covers the judge, argument rules and session grants in full.
 
-Every question Borril puts to a person has one shape, a dialog, so your interface needs only one widget. `pending.dialog` builds it for a tool approval:
+## Approval dialogs
+
+Every question Borril puts to a person has one shape, a dialog, so your interface needs only one widget. Read it from `pending.dialog`:
 
 ```python
 dialog = pending.dialog
@@ -144,7 +162,13 @@ for option in question.options:
     print(option.id, option.label)       # approve / always / reject
 ```
 
-The three options are `approve` (run this call once), `always` (run it, and run matching calls in this conversation without asking) and `reject`. The question accepts free text, which becomes the rejection reason. Send what the person chose with `session.answer`:
+| Option | Effect |
+| --- | --- |
+| `approve` | Runs this call once. |
+| `always` | Runs it, and runs matching calls in this conversation without asking. |
+| `reject` | Doesn't run it. Free text in the answer becomes the rejection reason. |
+
+Send what the person chose with `session.answer`:
 
 ```python
 from borril import DialogAnswer
@@ -155,15 +179,30 @@ reply = await session.answer(
 )
 ```
 
-For "always", Python also has `session.approve_always(interaction_id, rule)` with a rule from `session.suggest_rule(pending)`, and Rust has `Session::approve_with_rule` with `Session::suggested_rule`. The rule is matched against later calls' arguments.
+### Approving with a rule
 
-To allow a tool for the rest of the session without adding a rule, use `session.approve_for_session(interaction_id)` in Python or `Session::approve_for_session` in Rust. Both take the tool from the pending approval and grant it only when that answer wins; when resuming fails, nothing is granted. The grant lives in the daemon's memory: it ends when the daemon restarts or the session is cleared, and a changed tool definition asks again.
+To approve and allow similar calls later, pass a rule that is matched against later calls' arguments:
 
-To approve with changed arguments, pass `ResumeDecision.edit({...})` in Python. The tool runs with the new arguments.
+- Python: `session.approve_always(interaction_id, rule)`, with a rule from `session.suggest_rule(pending)`.
+- Rust: `Session::approve_with_rule`, with a rule from `Session::suggested_rule`.
 
-## Resume after a restart
+### Approving for the session
 
-A suspended turn is stored, so it survives the process. Nothing holds memory while it waits: the session hibernates like any idle one. Any process that opens the same database and agent name can resume it. Ask the session what it waits on:
+To allow the tool for the rest of the session without a rule, use `session.approve_for_session(interaction_id)` in Python or `Session::approve_for_session` in Rust.
+
+- The tool comes from the pending approval, and is granted only when that answer wins. If resuming fails, nothing is granted.
+- The grant lives in the daemon's memory. It ends when the daemon restarts or the session is cleared.
+- A changed tool definition asks again.
+
+### Approving with changed arguments
+
+Pass `ResumeDecision.edit({...})` in Python. The tool runs with the new arguments.
+
+## Resuming after a restart
+
+A suspended turn is stored, so it survives the process. While it waits, the session hibernates like any idle one and holds no memory. Any process that opens the same database and agent name can resume it.
+
+Ask the session what it waits on:
 
 ```python
 async with agent:
@@ -175,23 +214,25 @@ async with agent:
         reply = await session.resume(waiting["interaction_id"], ResumeDecision.approve())
 ```
 
-In a web app you usually store the `interaction_id` with the conversation when you show the approval, and resume when the person clicks. The first valid answer wins: if two clients answer the same approval, the second gets an error. While a turn waits, new messages to the session queue behind it; each becomes its own turn after the suspended one ends.
+In a web app, store the `interaction_id` with the conversation when you show the approval, and resume when the person clicks.
+
+- The first valid answer wins. If two clients answer the same approval, the second gets an error.
+- New messages to a waiting session queue behind the suspended turn. Each becomes its own turn after it ends.
 
 <Callout type="info">
 A suspension waits until someone answers it. To give up on one, reject it with a reason, or cancel the turn with `session.cancel()`.
 </Callout>
 
-## Let the model ask the user a question
+## Questions from the model
 
-`ask_user` is a built-in tool the model uses to ask one to four multiple-choice questions and wait for the answers. Turn it on with `Agent(ask_user=True)` in Python, or `.tool(ASK_USER_TOOL)` on the `AgentDef` in Rust. The turn suspends with kind `"ask_user"` and the dialog the model wrote:
+`ask_user` is a built-in tool the model uses to ask one to four multiple-choice questions and wait for the answers. Turn it on with `Agent(ask_user=True)` in Python, or `.tool(ASK_USER_TOOL)` on the `AgentDef` in Rust.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+The turn suspends with kind `"ask_user"` and the dialog the model wrote:
 
-```python
+```python tab="Python"
 from borril import Agent, BorrilSuspendedError, DialogAnswer
 
-agent = Agent(name="support", model="anthropic/claude-sonnet-5-5", ask_user=True)
+agent = Agent(name="support", model="openai/gpt-6.3-astra", ask_user=True)
 
 async with agent:
     session = agent.session("user-42")
@@ -207,17 +248,14 @@ async with agent:
     print(reply.text)
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 use borril_runtime::interaction_dialog;
 use borril_runtime::prelude::*;
 
 let runtime = BorrilRuntime::builder()
     .agent(
         AgentDef::new("support")
-            .model("anthropic/claude-sonnet-5-5")
+            .model("openai/gpt-6.3-astra")
             .tool(ASK_USER_TOOL),
     )
     .build()
@@ -243,26 +281,32 @@ if let TurnOutcome::Suspended { interaction, .. } = &result.outcome {
 }
 ```
 
-</Tab>
-</Tabs>
+Each question has two to six options, and may:
 
-Each question has two to six options, may allow several choices (`multi_select`) or the person's own words (`allow_free_text`), and may name a `recommended` option. Answers use option ids, not labels. For free text, pass `DialogAnswer(question_id=q.id, text="...")`. To decline, resume with `ResumeDecision.reject("...")` in Python or `Session::reject` in Rust. The model reads the decline like a rejected call.
+- allow several choices (`multi_select`),
+- allow the person's own words (`allow_free_text`),
+- name a `recommended` option.
 
-The person's choices, with their labels, become the result of the `ask_user` call. An answer never approves anything: it can't approve a tool call, add a rule or end plan mode, because the model wrote the options and could otherwise phrase its own approval.
+Answers use option ids, not labels. For free text, pass `DialogAnswer(question_id=q.id, text="...")`. To decline, resume with `ResumeDecision.reject("...")` in Python or `Session::reject` in Rust; the model reads the decline like a rejected call.
 
-## Let the agent plan before it acts
+The person's choices, with their labels, become the result of the `ask_user` call.
 
-In plan mode the agent reads, searches and proposes, and changes nothing. A mutating call is refused with an error telling the model to describe the change in its plan instead. Give the model the built-in `propose_plan` tool so it can present the plan for a person to approve:
+<Callout type="warn">
+An answer never approves anything: not a tool call, a rule or the end of plan mode. The model wrote the options, and could otherwise phrase its own approval.
+</Callout>
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+## Plan mode
 
-```python
+In plan mode the agent reads, searches and proposes, and changes nothing. A mutating call is refused, with an error telling the model to describe the change in its plan instead.
+
+Give the model the built-in `propose_plan` tool so it can present the plan for a person to approve:
+
+```python tab="Python"
 from borril import Agent, BorrilSuspendedError, PermissionMode, ResumeDecision
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     tools=[look_up_order, refund_order],
     propose_plan=True,
     permission_mode=PermissionMode.PLAN,
@@ -279,17 +323,14 @@ async with agent:
         # reply = await session.resume(err.suspended.interaction_id, ResumeDecision.reject("Refund only the mug."))
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 use borril_runtime::PROPOSE_PLAN_TOOL;
 use borril_runtime::prelude::*;
 
 let runtime = BorrilRuntime::builder()
     .agent(
         AgentDef::new("support")
-            .model("anthropic/claude-sonnet-5-5")
+            .model("openai/gpt-6.3-astra")
             .tool(PROPOSE_PLAN_TOOL)
             .with_tool(tool_fn("refund_order", refund_order).mutating()),
     )
@@ -310,19 +351,25 @@ if let TurnOutcome::Suspended { interaction, .. } = result.outcome {
 }
 ```
 
-</Tab>
-</Tabs>
+The suspension has kind `"plan_approval"` (`PLAN_APPROVAL_KIND`), and its payload holds the plan as markdown.
 
-The suspension has kind `"plan_approval"` (`PLAN_APPROVAL_KIND`) and its payload holds the plan as markdown. Approving ends plan mode: the session continues in the mode you pass, or in the agent's mode (`ask` when that is plan), and the model carries out the plan in the same turn. Rejecting keeps plan mode and gives the model your feedback. Only your host enters or leaves plan mode. The model has no tool for either.
+- **Approving** ends plan mode. The session continues in the mode you pass, or in the agent's mode (`ask` when that is plan), and the model carries out the plan in the same turn.
+- **Rejecting** keeps plan mode and gives the model your feedback.
 
-## Confirm a command outside a turn
+Only your host enters or leaves plan mode. The model has no tool for either.
 
-Some host commands ask for confirmation before they act, without suspending anything. Switching a large conversation to another model is one: the new model has no prompt cache for it, so the next turn re-sends the whole context uncached. A switch asks once the context reaches the `switch_confirm_context_tokens` limit (100,000 tokens by default), and only to a model the agent allows: its own model, its fallback, or one listed in `switchable_models`. The command fails with the dialog, and you repeat it with the answer:
+## Confirmations outside a turn
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+Some host commands ask for confirmation before they act, without suspending anything. Switching a large conversation to another model is one: the new model has no prompt cache for it, so the next turn re-sends the whole context uncached.
 
-```python
+A switch asks when both are true:
+
+- the context has reached the `switch_confirm_context_tokens` limit, 100,000 tokens by default;
+- the target is a model the agent allows: its own model, its fallback, or one listed in `switchable_models`.
+
+The command fails with the dialog. Repeat it with the answer:
+
+```python tab="Python"
 from borril import BorrilConfirmationRequired
 
 try:
@@ -332,10 +379,7 @@ except BorrilConfirmationRequired as err:
     await session.switch_model("anthropic/claude-opus-4-7", confirm=err.confirm())
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 let target = "anthropic/claude-opus-4-7";
 match runtime.switch_model(session.instance_id(), target, None).await {
     Err(RuntimeError::ConfirmationRequired(required)) => {
@@ -351,14 +395,11 @@ match runtime.switch_model(session.instance_id(), target, None).await {
 }
 ```
 
-</Tab>
-</Tabs>
+A confirmation is stateless: nothing is stored. A confirmation for a different dialog, such as one answered after the conversation moved to another model, is asked again. [Models](/docs/concepts/models) explains when a switch asks.
 
-A confirmation is stateless: nothing is stored, and a confirmation for a different dialog, such as one answered after the conversation moved to another model, is asked again. [Models](/docs/concepts/models) explains when a switch asks.
-
-## Next steps
-
-- [Stream a turn](/docs/guides/streaming): show approvals as they arrive with the `Suspended` event.
-- [Permissions](/docs/concepts/permissions): modes, the judge, argument rules and grants.
-- [Approvals in the tutorial](/docs/tutorial/approvals): a refund flow built step by step.
-- [Subagents](/docs/guides/subagents): approvals a subagent asks for.
+<Cards>
+  <Card title="Stream a turn" href="/docs/guides/streaming" description="Show approvals as they arrive with the Suspended event." />
+  <Card title="Permissions" href="/docs/concepts/permissions" description="Modes, the judge, argument rules and grants." />
+  <Card title="Approvals in the tutorial" href="/docs/tutorial/approvals" description="A refund flow built step by step." />
+  <Card title="Subagents" href="/docs/guides/subagents" description="Approvals a subagent asks for." />
+</Cards>

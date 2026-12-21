@@ -3,10 +3,11 @@ title: Tools
 description: Define the functions a model can call, with their schemas, trust and permission settings.
 ---
 
+Decorate a function with `@tool` and pass it to `Agent(tools=[...])`. The decorator reads the tool's name, description and parameter schema from the signature and docstring.
 
-A tool is a Python function the model can call. The `@tool` decorator wraps a function in a `Tool`, reading its name, description and parameter schema from the signature and docstring. Pass tools to `Agent(tools=[...])`. For a guided walk-through, see [Tools](/docs/guides/tools); for how trust levels and permissions behave, see [Tools](/docs/concepts/tools) in Concepts.
+The [Tools guide](/docs/guides/tools) walks through writing one. [Tools in Concepts](/docs/concepts/tools) explains how trust levels and permissions behave.
 
-## tool()
+## `tool()`
 
 ```python
 tool(fn: Optional[Callable[..., Any]] = None, **options: Any) -> Any
@@ -38,7 +39,7 @@ async def delete_note(title: Annotated[str, "Exact note title."]) -> str:
     '''Deletes a note.'''
 ```
 
-## Tool
+## `Tool`
 
 ```python
 Tool(
@@ -58,7 +59,12 @@ Tool(
 
 A Python function the model can call.
 
-Usually created with the `@tool` decorator. The tool's description is the function's docstring up to its first section, and each parameter is described by `Annotated[T, "description"]` or by the docstring's Google-style `Args:` section. Sync functions run in a worker thread and async functions run on the event loop. A first parameter named `ctx` or `context` receives a `ToolContext` and is hidden from the model.
+Usually created with the `@tool` decorator.
+
+- The description is the function's docstring up to its first section.
+- Each parameter is described by `Annotated[T, "description"]` or by the docstring's Google-style `Args:` section.
+- Sync functions run in a worker thread, and async functions run on the event loop.
+- A first parameter named `ctx` or `context` receives a `ToolContext` and is hidden from the model.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -77,7 +83,7 @@ Usually created with the `@tool` decorator. The tool's description is the functi
 
 - `ValueError`: `permission` is not a known permission.
 
-### Tool.approval
+### `Tool.approval`
 
 ```python
 Tool.approval: bool  # property
@@ -85,7 +91,7 @@ Tool.approval: bool  # property
 
 Whether calls can need approval, for code written before `permission`.
 
-### Tool.invoke()
+### `Tool.invoke()`
 
 ```python
 async def Tool.invoke(ctx: Any, args: dict[str, Any]) -> Any
@@ -100,7 +106,7 @@ Calls the function with validated arguments.
 
 **Returns:** The function's return value.
 
-### Tool.validate_and_coerce()
+### `Tool.validate_and_coerce()`
 
 ```python
 Tool.validate_and_coerce(args: Any) -> dict[str, Any]
@@ -118,11 +124,11 @@ Checks the model's arguments against the signature and converts them.
 
 - `ToolArgumentError`: An argument is missing, unexpected or has the wrong type.
 
-## ToolContext
+## `ToolContext`
 
 What a tool knows about the call it is running for.
 
-A tool receives it through its first parameter, which must be named `ctx` or `context`. The type annotation does not matter. The model does not see that parameter.
+Name the tool's first parameter `ctx` or `context` to receive it. The type annotation does not matter, and the model does not see the parameter.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -135,7 +141,7 @@ A tool receives it through its first parameter, which must be named `ctx` or `co
 | `approved` | `bool` | — | Whether a person approved this call. |
 | `timeout_ms` | `int` | — | Milliseconds the call may run without a heartbeat. |
 
-### ToolContext.heartbeat()
+### `ToolContext.heartbeat()`
 
 ```python
 async def ToolContext.heartbeat(progress_text: Optional[str] = None) -> None
@@ -147,7 +153,7 @@ Tells the daemon the tool is still working, resetting its timeout.
 | --- | --- | --- | --- |
 | `progress_text` | `Optional[str]` | `None` | Progress to show the host, if any. |
 
-### ToolContext.session_key
+### `ToolContext.session_key`
 
 ```python
 ToolContext.session_key: str  # property
@@ -157,7 +163,7 @@ The key of the session the call belongs to, as passed to `Agent.session`.
 
 Use it to find the user or conversation whose data a tool should use.
 
-### ToolContext.suspend()
+### `ToolContext.suspend()`
 
 ```python
 ToolContext.suspend(
@@ -184,11 +190,11 @@ The tool returns this result to pause its call until the host or a person respon
 
 **Returns:** The `SuspendResult` to return from the tool.
 
-## ToolArgumentError
+## `ToolArgumentError`
 
 Raised when the model calls a tool with arguments that do not match its signature. The message is sent back to the model as the tool's error.
 
-## infer_tool_params_schema()
+## `infer_tool_params_schema()`
 
 ```python
 infer_tool_params_schema(fn: Callable[..., Any]) -> dict[str, Any]
@@ -196,7 +202,10 @@ infer_tool_params_schema(fn: Callable[..., Any]) -> dict[str, Any]
 
 Builds the JSON Schema of a function's parameters.
 
-Each parameter becomes a property typed from its annotation. Its description comes from `Annotated[T, "description"]` if present, otherwise from the docstring's Google-style `Args:` section. Parameters without a default are required. A first parameter named `ctx` or `context` receives the `ToolContext` and is left out, as are `*args` and `**kwargs`.
+- Each parameter becomes a property typed from its annotation.
+- Its description comes from `Annotated[T, "description"]` if present, otherwise from the docstring's Google-style `Args:` section.
+- Parameters without a default are required.
+- A first parameter named `ctx` or `context` is left out, as are `*args` and `**kwargs`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -204,7 +213,7 @@ Each parameter becomes a property typed from its annotation. Its description com
 
 **Returns:** A JSON Schema object describing the function's keyword arguments.
 
-## Trust
+## `Trust`
 
 ```python
 class Trust(str, Enum)
@@ -217,15 +226,17 @@ How the model should treat the results of a tool's calls.
 | `TRUSTED` | `'trusted'` | Results are ordinary tool output from the application. |
 | `UNTRUSTED_EXTERNAL` | `'untrusted_external'` | Results carry outside content, such as web pages or subagent replies. The model sees them marked as untrusted data and the permission judge never sees them; reading them never changes a later permission decision. |
 
-## Permission
+## `Permission`
 
 ```python
 class Permission(str, Enum)
 ```
 
-When a tool's calls need someone's approval before they run.
+When a tool's calls need someone's approval before they run. The session's `PermissionMode` decides the calls that need it.
 
-Calls that need approval are decided by the session's `PermissionMode`. A tool that writes memory must be declared mutating with an `EXCLUSIVE` or `resource_keyed` concurrency and use `ASK_IF_MUTATING` or `ASK`, so its writes are reviewed too; the daemon refuses a memory write from a call that was not reviewed or allowed.
+<Callout type="warn" title="Tools that write memory">
+  Declare them mutating, with an `EXCLUSIVE` or `resource_keyed` concurrency, and use `ASK_IF_MUTATING` or `ASK`. The daemon refuses a memory write from a call that was not reviewed or allowed.
+</Callout>
 
 | Member | Value | Meaning |
 | --- | --- | --- |
@@ -233,18 +244,18 @@ Calls that need approval are decided by the session's `PermissionMode`. A tool t
 | `ASK_IF_MUTATING` | `'ask_if_mutating'` | Needs approval when the tool is not read-only. The default. |
 | `ASK` | `'ask'` | Needs approval for every call except in `PermissionMode.ALLOW_ALL`. In auto mode a person answers, never the judge. |
 
-## ToolGroup
+## `ToolGroup`
 
 Tools registered under a shared name prefix.
 
-Created with `BorrilClient.tool_group(prefix)`. Each tool is named `<prefix>_<name>`, and the group can be listed in a template's `allowed_tools` to allow all of its tools.
+Create one with `BorrilClient.tool_group(prefix)`. Each tool is named `<prefix>_<name>`. List the group in a template's `allowed_tools` to allow all of its tools.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `prefix` |  | required | The name prefix, without a trailing separator. |
 | `tool_names` |  | required | Full names of the tools registered so far. |
 
-### ToolGroup.tool()
+### `ToolGroup.tool()`
 
 ```python
 ToolGroup.tool(

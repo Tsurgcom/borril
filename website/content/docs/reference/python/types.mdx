@@ -3,12 +3,11 @@ title: Types and errors
 description: Reference for providers, model and budget policies, limits, enums, the low-level template types and every exception the SDK raises.
 ---
 
+Most applications only touch `ProviderSpec`, the enums, `ResumeDecision`, `ContentPart` and the [errors](#errors). `Template`, `Port`, `ModelPolicy` and the gate types are the low-level forms that `Agent` builds for you. To choose models and providers, see [Choose and configure models](/docs/guides/models-and-providers).
 
-This page lists the value types, enums and exceptions that the other reference pages use. Most applications only touch `ProviderSpec`, the enums, `ResumeDecision`, `ContentPart` and the exceptions. `Template`, `Port`, `ModelPolicy` and the gate types are the low-level forms that `Agent` builds for you. For choosing models and providers, see [Choose and configure models](/docs/guides/models-and-providers).
+## Providers and models
 
-Every error the daemon returns is a `BorrilRpcError` or one of its subclasses, `BorrilDailyLimitError` and `BorrilConfirmationRequired`. A connection that drops and cannot be restored raises `BorrilConnectionLost`. A turn that fails raises `BorrilTurnError`, and one that waits for a person raises `BorrilSuspendedError`. They are listed at the end of the page.
-
-## ProviderSpec
+### `ProviderSpec`
 
 ```python
 ProviderSpec(
@@ -42,7 +41,7 @@ Pass it to `Agent(provider=...)`, `Agent(providers=...)`, or `BorrilClient.regis
 | `pricing` | `dict[str, ModelPricing]` | `{}` | Map of model name or prefix pattern to `ModelPricing`, registered when the provider is registered. Patterns match case-insensitively against `provider:model` or `model`. |
 | `replies` | `list[dict[str, Any]]` | `[]` | Raw scripted replies when `kind="scripted"`: each entry is `{"text": "..."}` or `{"tool_calls": [{"name": ..., "args": {...}}]}`. Prefer `ProviderSpec.scripted` to build these. |
 
-### ProviderSpec.scripted()
+#### `ProviderSpec.scripted()`
 
 ```python
 @classmethod
@@ -54,7 +53,17 @@ ProviderSpec.scripted(
 
 Returns a provider that plays back fixed model replies, with no network.
 
-Use it to run an agent offline, in a demo or a test: everything but the model is real, so tools run, turns are stored and streams carry the usual events. Each model call takes the next reply; once they run out, the model answers with nothing.
+Use it to run an agent offline, in a demo or a test. Everything but the model is real: tools run, turns are stored and streams carry the usual events.
+
+Each model call takes the next reply. Once they run out, the model answers with nothing.
+
+```python
+offline = ProviderSpec.scripted(
+    "openai",
+    [[("get_weather", {"city": "Paris"})], "Paris is sunny."],
+)
+agent = Agent(model="openai/gpt-6.3-astra", provider=offline)
+```
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -63,15 +72,7 @@ Use it to run an agent offline, in a demo or a test: everything but the model is
 
 **Returns:** The provider, to pass as `Agent(provider=...)`.
 
-```python
-offline = ProviderSpec.scripted(
-    "anthropic",
-    [[("get_weather", {"city": "Paris"})], "Paris is sunny."],
-)
-agent = Agent(model="anthropic/claude-sonnet-5-5", provider=offline)
-```
-
-### ProviderSpec.to_wire()
+#### `ProviderSpec.to_wire()`
 
 ```python
 ProviderSpec.to_wire() -> dict[str, Any]
@@ -81,7 +82,7 @@ Returns this provider spec as the wire dictionary sent to the daemon.
 
 **Returns:** A dictionary with `id` and `kind`, plus every set option and non-empty collection, with pricing converted to wire form.
 
-## ModelRef
+### `ModelRef`
 
 ```python
 ModelRef(provider: str, model: str, reasoning_effort: Optional[ReasoningEffort] = None)
@@ -91,11 +92,11 @@ A provider, model and optional reasoning effort.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `provider` | `str` | — | Provider id, the part before the `/` in `"provider/model"`, such as `"anthropic"`. |
-| `model` | `str` | — | Model name within the provider, such as `"claude-sonnet-5-5"`. |
+| `provider` | `str` | — | Provider id, the part before the `/` in `"provider/model"`, such as `"openai"`. |
+| `model` | `str` | — | Model name within the provider, such as `"gpt-6.3-astra"`. |
 | `reasoning_effort` | `Optional[ReasoningEffort]` | `None` | Reasoning effort to request from this model, or `None` to use the model's default. |
 
-### ModelRef.to_wire()
+#### `ModelRef.to_wire()`
 
 ```python
 ModelRef.to_wire() -> dict[str, Any]
@@ -105,7 +106,7 @@ Returns this model reference as the wire dictionary sent to the daemon.
 
 **Returns:** A dictionary with `provider` and `model`, plus `reasoning_effort` when set.
 
-## ModelPolicy
+### `ModelPolicy`
 
 ```python
 ModelPolicy(
@@ -123,7 +124,7 @@ Chooses the models an agent runs on.
 | `utility` | `Optional[ModelRef]` | `None` | The model that summarizes a transcript when the prompt cache has expired or the context overflowed. When omitted, the daemon uses the cheap model its catalog names for the primary's provider, such as `claude-haiku-5-5` on `anthropic`. Pass the primary model to summarize on it instead. |
 | `fallback` | `Optional[ModelRef]` | `None` | The model a turn switches to when the primary fails. |
 
-### ModelPolicy.to_wire()
+#### `ModelPolicy.to_wire()`
 
 ```python
 ModelPolicy.to_wire() -> dict[str, Any]
@@ -133,7 +134,7 @@ Returns this model policy as the wire dictionary sent to the daemon.
 
 **Returns:** A dictionary with `primary`, plus `utility` and `fallback` when set.
 
-## ModelPricing
+### `ModelPricing`
 
 ```python
 ModelPricing(
@@ -155,7 +156,7 @@ A model's prices in US dollars per million tokens.
 | `output_per_mtok_usd` | `float` | — | Price per million output tokens. |
 | `reasoning_per_mtok_usd` | `Optional[float]` | `None` | Price per million reasoning tokens when billed above the output rate; `None` bills them at the output rate. |
 
-### ModelPricing.to_wire()
+#### `ModelPricing.to_wire()`
 
 ```python
 ModelPricing.to_wire() -> dict[str, Any]
@@ -165,7 +166,28 @@ Returns these prices as the wire dictionary sent to the daemon.
 
 **Returns:** A dictionary of per-million-token USD prices, including `reasoning_per_mtok_usd` only when set.
 
-## BudgetPolicy
+### `ReasoningEffort`
+
+```python
+class ReasoningEffort(str, Enum)
+```
+
+How much reasoning a model should do on a call. Provider adapters translate these values to the levels a model supports.
+
+| Member | Value | Meaning |
+| --- | --- | --- |
+| `NONE` | `'none'` | No reasoning, or the lowest reasoning level the model supports when it cannot turn reasoning off. |
+| `LOW` | `'low'` | Low reasoning effort. |
+| `MEDIUM` | `'medium'` | Medium reasoning effort. |
+| `HIGH` | `'high'` | High reasoning effort. |
+| `MAX` | `'max'` | The highest level the model lists. |
+| `ADAPTIVE` | `'adaptive'` | The provider's adaptive thinking mode; maps to medium where adaptive thinking is unsupported. |
+
+A level the model does not list moves to the nearest one it does.
+
+## Limits and spend
+
+### `BudgetPolicy`
 
 ```python
 BudgetPolicy(
@@ -205,9 +227,9 @@ Limits how much one agent's turns may spend and how its context is compacted.
 | `compact_keep_recent_tokens` | `int` | `20000` | Recent history kept verbatim when compacting. |
 | `compaction_enabled` | `bool` | `True` | Whether the context is compacted at all. |
 | `compact_ahead_percent` | `int` | `10` | How far below the compaction threshold, as a percentage of the context window, a finished turn starts summarizing in the background while the prompt cache is still warm. 0 turns background compaction off. |
-| `idle_compaction_min_tokens` | `Optional[int]` | `100000` | Smallest context, in estimated tokens, that an idle agent summarizes shortly before the prompt cache expires. None turns idle compaction off. |
+| `idle_compaction_min_tokens` | `Optional[int]` | `100000` | Smallest context, in estimated tokens, that an idle agent summarizes shortly before the prompt cache expires. `None` turns idle compaction off. |
 
-### BudgetPolicy.to_wire()
+#### `BudgetPolicy.to_wire()`
 
 ```python
 BudgetPolicy.to_wire() -> dict[str, Any]
@@ -215,22 +237,7 @@ BudgetPolicy.to_wire() -> dict[str, Any]
 
 Returns these limits and settings as the daemon's wire dictionary.
 
-## Profile
-
-```python
-class Profile(str, Enum)
-```
-
-The daemon profile whose defaults and startup checks apply.
-
-`DEVELOPMENT` is lenient. `PRODUCTION` sets tighter limits, needs a durable database and refuses to register an agent whose model is misconfigured.
-
-| Member | Value | Meaning |
-| --- | --- | --- |
-| `DEVELOPMENT` | `'development'` | Lenient defaults for local work. |
-| `PRODUCTION` | `'production'` | Tighter limits; needs a durable database and refuses to start with a misconfigured model. |
-
-## UNLIMITED
+### `UNLIMITED`
 
 ```python
 UNLIMITED: Unlimited
@@ -238,11 +245,65 @@ UNLIMITED: Unlimited
 
 Lifts a limit explicitly, such as `Agent(max_steps_per_turn=UNLIMITED)`. `None` leaves the limit to the daemon's profile instead.
 
-## Unlimited
+### `Unlimited`
 
 The type of `UNLIMITED`, which lifts a limit instead of leaving it to the profile.
 
-## PermissionMode
+### `Profile`
+
+```python
+class Profile(str, Enum)
+```
+
+The daemon profile whose defaults and startup checks apply.
+
+| Member | Value | Meaning |
+| --- | --- | --- |
+| `DEVELOPMENT` | `'development'` | Lenient defaults for local work. |
+| `PRODUCTION` | `'production'` | Tighter limits. Needs a durable database and refuses to register an agent whose model is misconfigured. |
+
+### `DailySpend`
+
+```python
+DailySpend(
+    key: str,
+    spent_usd: float,
+    cap_usd: MoneyLimit,
+    cap_source: str,
+    limit_reached: bool,
+    resets_in: Optional[float],
+)
+```
+
+One user's model spend over the last 24 hours, against their daily cap.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `key` | `str` | — | The user, a session key, counted across all agents and subagents. |
+| `spent_usd` | `float` | — | Spent in the last 24 hours, in dollars. |
+| `cap_usd` | `MoneyLimit` | — | The cap in dollars, or `UNLIMITED`. |
+| `cap_source` | `str` | — | Where the cap came from: `"host"` for a per-user override, otherwise `"built-in"`, `"config file"` or `"flag"`. |
+| `limit_reached` | `bool` | — | Whether new turns are refused for the user. |
+| `resets_in` | `Optional[float]` | — | When the limit is reached, seconds until new turns can start; otherwise `None`. |
+
+#### `DailySpend.from_wire()`
+
+```python
+@classmethod
+DailySpend.from_wire(raw: dict[str, Any]) -> DailySpend
+```
+
+Builds a `DailySpend` from the daemon's wire dictionary.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `raw` | `dict[str, Any]` | required | The spend object from the daemon. |
+
+**Returns:** The parsed spend.
+
+## Permissions
+
+### `PermissionMode`
 
 ```python
 class PermissionMode(str, Enum)
@@ -257,7 +318,7 @@ Who approves a session's calls that need approval. Only the host sets it.
 | `ALLOW_ALL` | `'allow_all'` | Runs calls without a person or the judge. Checks that always ask, such as sending a recorded secret off the machine, still ask a person. |
 | `PLAN` | `'plan'` | The agent reads, searches and proposes without changing anything. Calls that would change files or other state are refused unless the tool declares that it keeps plan mode's promise itself, and the model can only propose its plan for a person to approve. |
 
-## RuleScope
+### `RuleScope`
 
 ```python
 class RuleScope(str, Enum)
@@ -270,7 +331,7 @@ Where a permission rule applies.
 | `CONVERSATION` | `'conversation'` | One session, until the daemon stops or the session is deleted. |
 | `DEVELOPER` | `'developer'` | Every session in the daemon, after the session's own rules. The config file's `[permissions]` table starts it. Held in memory, never stored. |
 
-## ScopedRule
+### `ScopedRule`
 
 ```python
 ScopedRule(scope: RuleScope, rule: str)
@@ -283,40 +344,108 @@ A permission rule in effect, with the scope it comes from.
 | `scope` | `RuleScope` | — | Where the rule applies. |
 | `rule` | `str` | — | The rule in canonical form, such as `bash(git status*)=allow`. |
 
-## ReasoningEffort
+## Messages
+
+### `ContentPart`
 
 ```python
-class ReasoningEffort(str, Enum)
+ContentPart(
+    type: str,
+    text: Optional[str] = None,
+    media_type: Optional[str] = None,
+    data_or_url: Optional[str] = None,
+    filename: Optional[str] = None,
+)
 ```
 
-How much reasoning a model should do on a call.
+One text, image or document part of a user message. Build it with the factory classmethods below rather than directly.
 
-Provider adapters translate these values to the levels a model supports. `NONE` asks for reasoning off, or the lowest supported level on models that cannot turn it off. `ADAPTIVE` selects a provider's adaptive thinking mode and maps to medium where adaptive thinking is unsupported. `MAX` requests the highest level the model lists, and a level the model does not list moves to the nearest one it does.
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `type` | `str` | — | Part kind: `"text"`, `"image"` or `"document"`. |
+| `text` | `Optional[str]` | `None` | The text for a `"text"` part. |
+| `media_type` | `Optional[str]` | `None` | MIME type for an image or document, such as `"image/png"` or `"application/pdf"`. |
+| `data_or_url` | `Optional[str]` | `None` | For an image or document, a URL or base64-encoded data. |
+| `filename` | `Optional[str]` | `None` | Optional file name for a document part, kept on the wire. |
 
-| Member | Value | Meaning |
-| --- | --- | --- |
-| `NONE` | `'none'` | No reasoning, or the lowest reasoning level the model supports. |
-| `LOW` | `'low'` | Low reasoning effort. |
-| `MEDIUM` | `'medium'` | Medium reasoning effort. |
-| `HIGH` | `'high'` | High reasoning effort. |
-| `MAX` | `'max'` | Highest reasoning effort. |
-| `ADAPTIVE` | `'adaptive'` | Let the provider adapt the effort; maps to medium where unsupported. |
-
-## StreamMode
+#### `ContentPart.from_text()`
 
 ```python
-class StreamMode(str, Enum)
+@classmethod
+ContentPart.from_text(text: str) -> ContentPart
 ```
 
-How a port streams reply text to the host.
+Returns a text part for a message.
 
-| Member | Value | Meaning |
-| --- | --- | --- |
-| `LIVE_TEXT` | `'LiveText'` | Streams text deltas live as the model writes them. |
-| `BUFFERED_GATED` | `'BufferedGated'` | Holds the draft reply until the port's verifier gate passes, then commits it as one piece. |
-| `LIVE_WITH_ROLLBACK` | `'LiveWithRollback'` | Streams live and emits a stream reset when the verifier gate rejects a draft and starts a retry. |
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `text` | `str` | required | The text to include. |
 
-## Concurrency
+**Returns:** A text `ContentPart`.
+
+#### `ContentPart.image_file()`
+
+```python
+@classmethod
+ContentPart.image_file(
+    path: str | Path,
+    media_type: Optional[str] = None,
+) -> ContentPart
+```
+
+Returns an image part that embeds a local file as base64 data.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `path` | `str \| Path` | required | Path to the image file to read. |
+| `media_type` | `Optional[str]` | `None` | MIME type of the image. When `None`, guessed from the file extension, falling back to `"image/png"`. |
+
+**Returns:** An image `ContentPart` holding the file's base64 bytes.
+
+#### `ContentPart.image_url()`
+
+```python
+@classmethod
+ContentPart.image_url(url: str, media_type: str = 'image/png') -> ContentPart
+```
+
+Returns an image part pointing at a URL.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `url` | `str` | required | URL of the image. |
+| `media_type` | `str` | `'image/png'` | MIME type of the image. |
+
+**Returns:** An image `ContentPart`.
+
+#### `ContentPart.pdf_file()`
+
+```python
+@classmethod
+ContentPart.pdf_file(path: str | Path) -> ContentPart
+```
+
+Returns a PDF document part that embeds a local file as base64 data.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `path` | `str \| Path` | required | Path to the PDF file to read. Its file name is kept as the part's `filename`. |
+
+**Returns:** A document `ContentPart` with media type `"application/pdf"`.
+
+#### `ContentPart.to_wire()`
+
+```python
+ContentPart.to_wire() -> dict[str, Any]
+```
+
+Returns this part as the wire dictionary sent to the daemon.
+
+**Returns:** A dictionary with the part's type and fields, filling in default media types and empty text or data when unset.
+
+## Tools
+
+### `Concurrency`
 
 ```python
 class Concurrency(str, Enum)
@@ -329,16 +458,14 @@ How a tool call may run alongside other calls at the same time.
 | `READ_ONLY_PARALLEL` | `'read_only_parallel'` | May run alongside other read-only calls. This is the default for tools. |
 | `EXCLUSIVE` | `'exclusive'` | Runs alone, with no other call running concurrently. |
 
-### Concurrency.resource_keyed()
+#### `Concurrency.resource_keyed()`
 
 ```python
 @staticmethod
 Concurrency.resource_keyed(key: str) -> dict[str, str]
 ```
 
-Returns a concurrency value that serialises calls sharing `key`.
-
-Calls with the same key run one at a time. Calls with different keys may run alongside each other.
+Returns a concurrency value that serialises calls sharing `key`. Calls with the same key run one at a time. Calls with different keys may run alongside each other.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -346,20 +473,9 @@ Calls with the same key run one at a time. Calls with different keys may run alo
 
 **Returns:** A wire concurrency value to pass as a tool's `concurrency`.
 
-## OnSteerPolicy
+## Suspending and resuming
 
-```python
-class OnSteerPolicy(str, Enum)
-```
-
-What happens to a suspended turn when a new steering message arrives.
-
-| Member | Value | Meaning |
-| --- | --- | --- |
-| `CANCEL` | `'Cancel'` | Cancels the suspended turn when a steering message arrives. |
-| `KEEP` | `'Keep'` | Keeps the turn suspended and leaves the interaction waiting. |
-
-## ResumeDecision
+### `ResumeDecision`
 
 ```python
 ResumeDecision(
@@ -369,12 +485,15 @@ ResumeDecision(
     reason: str = '',
     mode: Optional[PermissionMode] = None,
     answers: tuple[DialogAnswer, ...] = (),
+    for_session: bool = False,
 )
 ```
 
-What a host decides for a suspended turn, passed to `Session.resume`.
+What a host decides for a suspended turn, passed to `Session.resume`. Build it with the classmethods `approve`, `approve_for_session`, `reject`, `edit`, `answer` and `approve_plan` rather than directly.
 
-Prefer the classmethods `approve`, `reject`, `edit`, `answer` and `approve_plan` over constructing this directly.
+```python
+await session.resume(interaction_id, ResumeDecision.approve())
+```
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -386,7 +505,66 @@ Prefer the classmethods `approve`, `reject`, `edit`, `answer` and `approve_plan`
 | `answers` | `tuple[DialogAnswer, ...]` | `()` | Dialog answers for an `"answer"` decision. |
 | `for_session` | `bool` | `False` | For an `"approve"` decision, also let the session call the approved tool without asking until the daemon restarts or the tool's definition changes. Needs protocol `0.17`. |
 
-### ResumeDecision.answer()
+#### `ResumeDecision.approve()`
+
+```python
+@classmethod
+ResumeDecision.approve() -> ResumeDecision
+```
+
+Approves the pending tool call once.
+
+**Returns:** The decision to pass to `Session.resume`.
+
+#### `ResumeDecision.approve_for_session()`
+
+```python
+@classmethod
+ResumeDecision.approve_for_session() -> ResumeDecision
+```
+
+Approves the pending tool call and lets the session call that tool again without asking.
+
+The daemon takes the tool from the pending approval and grants it only when this answer wins.
+
+The grant lives in the daemon's memory: it ends when the daemon restarts or the session is cleared, and a changed tool definition asks again.
+
+A daemon below protocol `0.17` can't grant, so `resume` raises `BorrilProtocolError` there.
+
+**Returns:** The decision to pass to `Session.resume`.
+
+#### `ResumeDecision.reject()`
+
+```python
+@classmethod
+ResumeDecision.reject(reason: str, *, source: str = 'user') -> ResumeDecision
+```
+
+Rejects the pending tool call or question with a reason.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `reason` | `str` | required | Explanation the model reads in the tool result. |
+| `source` | `str` | `'user'` | Who rejected it, usually `"user"`. |
+
+**Returns:** The decision to pass to `Session.resume`.
+
+#### `ResumeDecision.edit()`
+
+```python
+@classmethod
+ResumeDecision.edit(edited_args: Any) -> ResumeDecision
+```
+
+Approves the pending tool call with edited arguments.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `edited_args` | `Any` | required | Replacement arguments to run the tool with. |
+
+**Returns:** The decision to pass to `Session.resume`.
+
+#### `ResumeDecision.answer()`
 
 ```python
 @classmethod
@@ -403,33 +581,7 @@ An answer to an `ask_user` question becomes the call's result and never approves
 
 **Returns:** The decision to pass to `resume`.
 
-### ResumeDecision.approve()
-
-```python
-@classmethod
-ResumeDecision.approve() -> ResumeDecision
-```
-
-Approves the pending tool call once.
-
-**Returns:** The decision to pass to `Session.resume`.
-
-```python
-await session.resume(interaction_id, ResumeDecision.approve())
-```
-
-### ResumeDecision.approve_for_session()
-
-```python
-@classmethod
-ResumeDecision.approve_for_session() -> ResumeDecision
-```
-
-Approves the pending tool call and lets the session call that tool again without asking. The daemon takes the tool from the pending approval and grants it only when this answer wins. The grant lives in the daemon's memory: it ends when the daemon restarts or the session is cleared, and a changed tool definition asks again. A daemon below protocol `0.17` can't grant, so `resume` raises `BorrilProtocolError` there.
-
-**Returns:** The decision to pass to `Session.resume`.
-
-### ResumeDecision.approve_plan()
+#### `ResumeDecision.approve_plan()`
 
 ```python
 @classmethod
@@ -444,38 +596,7 @@ Approves a plan the model proposed and ends plan mode.
 
 **Returns:** The decision to pass to `resume`.
 
-### ResumeDecision.edit()
-
-```python
-@classmethod
-ResumeDecision.edit(edited_args: Any) -> ResumeDecision
-```
-
-Approves the pending tool call with edited arguments.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `edited_args` | `Any` | required | Replacement arguments to run the tool with. |
-
-**Returns:** The decision to pass to `Session.resume`.
-
-### ResumeDecision.reject()
-
-```python
-@classmethod
-ResumeDecision.reject(reason: str, *, source: str = 'user') -> ResumeDecision
-```
-
-Rejects the pending tool call or question with a reason.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `reason` | `str` | required | Explanation the model reads in the tool result. |
-| `source` | `str` | `'user'` | Who rejected it, usually `"user"`. |
-
-**Returns:** The decision to pass to `Session.resume`.
-
-### ResumeDecision.to_wire()
+#### `ResumeDecision.to_wire()`
 
 ```python
 ResumeDecision.to_wire() -> dict[str, Any]
@@ -483,7 +604,16 @@ ResumeDecision.to_wire() -> dict[str, Any]
 
 Returns this decision as the daemon's wire dictionary.
 
-## SuspendResult
+### `ResumeResult`
+
+What answering a suspended interaction started.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `turn_id` | `str` | — | The resumed turn. |
+| `replayed` | `bool` | — | Whether this was a retry of the answer that already won, matched by its idempotency key. |
+
+### `SuspendResult`
 
 ```python
 SuspendResult(
@@ -505,7 +635,7 @@ Returned by `ToolContext.suspend` to pause a tool for a host interaction.
 | `payload` | `Any` | `{}` | Structured payload for the interaction. |
 | `on_steer` | `OnSteerPolicy` | `OnSteerPolicy.KEEP` | Whether a steering message keeps or cancels the suspension. |
 
-### SuspendResult.to_wire()
+#### `SuspendResult.to_wire()`
 
 ```python
 SuspendResult.to_wire() -> dict[str, Any]
@@ -513,183 +643,35 @@ SuspendResult.to_wire() -> dict[str, Any]
 
 Returns this suspension as the daemon's wire dictionary.
 
-## ContentPart
+### `OnSteerPolicy`
 
 ```python
-ContentPart(
-    type: str,
-    text: Optional[str] = None,
-    media_type: Optional[str] = None,
-    data_or_url: Optional[str] = None,
-    filename: Optional[str] = None,
-)
+class OnSteerPolicy(str, Enum)
 ```
 
-One text, image or document part of a user message.
+What happens to a suspended turn when a new steering message arrives.
 
-Usually built with the factory classmethods rather than directly.
+| Member | Value | Meaning |
+| --- | --- | --- |
+| `CANCEL` | `'Cancel'` | Cancels the suspended turn when a steering message arrives. |
+| `KEEP` | `'Keep'` | Keeps the turn suspended and leaves the interaction waiting. |
+
+### `CancelResult`
+
+What a cancel stopped.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `type` | `str` | — | Part kind: `"text"`, `"image"` or `"document"`. |
-| `text` | `Optional[str]` | `None` | The text for a `"text"` part. |
-| `media_type` | `Optional[str]` | `None` | MIME type for an image or document, such as `"image/png"` or `"application/pdf"`. |
-| `data_or_url` | `Optional[str]` | `None` | For an image or document, a URL or base64-encoded data. |
-| `filename` | `Optional[str]` | `None` | Optional file name for a document part, kept on the wire. |
+| `cancelled` | `bool` | — | Whether a turn was cancelled. |
+| `turn_id` | `Optional[str]` | — | The cancelled turn, or `None` when nothing was or the turn was suspended without an id. |
 
-### ContentPart.from_text()
+## Session state
 
-```python
-@classmethod
-ContentPart.from_text(text: str) -> ContentPart
-```
+Each class in this section is frozen and built from the daemon's reply by its `from_wire(raw)` classmethod.
 
-Returns a text part for a message.
+### `InstanceInspection`
 
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `text` | `str` | required | The text to include. |
-
-**Returns:** A text `ContentPart`.
-
-### ContentPart.image_file()
-
-```python
-@classmethod
-ContentPart.image_file(
-    path: str | Path,
-    media_type: Optional[str] = None,
-) -> ContentPart
-```
-
-Returns an image part that embeds a local file as base64 data.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `path` | `str \| Path` | required | Path to the image file to read. |
-| `media_type` | `Optional[str]` | `None` | MIME type of the image. When `None`, guessed from the file extension, falling back to `"image/png"`. |
-
-**Returns:** An image `ContentPart` holding the file's base64 bytes.
-
-### ContentPart.image_url()
-
-```python
-@classmethod
-ContentPart.image_url(url: str, media_type: str = 'image/png') -> ContentPart
-```
-
-Returns an image part pointing at a URL.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `url` | `str` | required | URL of the image. |
-| `media_type` | `str` | `'image/png'` | MIME type of the image. Defaults to `"image/png"`. |
-
-**Returns:** An image `ContentPart`.
-
-### ContentPart.pdf_file()
-
-```python
-@classmethod
-ContentPart.pdf_file(path: str | Path) -> ContentPart
-```
-
-Returns a PDF document part that embeds a local file as base64 data.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `path` | `str \| Path` | required | Path to the PDF file to read. Its file name is kept as the part's `filename`. |
-
-**Returns:** A document `ContentPart` with media type `"application/pdf"`.
-
-### ContentPart.to_wire()
-
-```python
-ContentPart.to_wire() -> dict[str, Any]
-```
-
-Returns this part as the wire dictionary sent to the daemon.
-
-**Returns:** A dictionary with the part's type and fields, filling in default media types and empty text or data when unset.
-
-## DailySpend
-
-```python
-DailySpend(
-    key: str,
-    spent_usd: float,
-    cap_usd: MoneyLimit,
-    cap_source: str,
-    limit_reached: bool,
-    resets_in: Optional[float],
-)
-```
-
-One user's model spend over the last 24 hours, against their daily cap.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `key` | `str` | — | The user, a session key, counted across all agents and subagents. |
-| `spent_usd` | `float` | — | Spent in the last 24 hours, in dollars. |
-| `cap_usd` | `MoneyLimit` | — | The cap in dollars, or `UNLIMITED`. |
-| `cap_source` | `str` | — | Where the cap came from: "host" for a per-user override, otherwise "built-in", "config file" or "flag". |
-| `limit_reached` | `bool` | — | Whether new turns are refused for the user. |
-| `resets_in` | `Optional[float]` | — | When the limit is reached, seconds until new turns can start; otherwise None. |
-
-### DailySpend.from_wire()
-
-```python
-@classmethod
-DailySpend.from_wire(raw: dict[str, Any]) -> DailySpend
-```
-
-Builds a `DailySpend` from the daemon's wire dictionary.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `raw` | `dict[str, Any]` | required | The spend object from the daemon. |
-
-**Returns:** The parsed spend.
-
-## UsageSummary
-
-Token use and cost of model calls.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `total_calls` | `int` | required | Number of model calls. |
-| `tokens_in` | `int` | required | Input tokens, cached ones included. |
-| `tokens_cached` | `int` | required | Input tokens read from the prompt cache. |
-| `tokens_cache_write` | `int` | required | Input tokens written to the prompt cache. |
-| `tokens_out` | `int` | required | Output tokens. |
-| `tokens_reasoning` | `int` | required | Reasoning tokens. |
-| `cache_hit_rate` | `float` | required | `tokens_cached / tokens_in`. |
-| `total_cost_usd` | `float` | required | Cost in US dollars. |
-
-## ContextUsage
-
-How full a session's context is.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `tokens` | `int` | required | Estimated input tokens of the next model call. |
-| `compaction_threshold` | `int` | required | Size at which a turn compacts before calling the model. |
-| `context_window` | `int` | required | The model's context window. |
-
-## CompactionReport
-
-How a requested compaction ended.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `status` | `str` | required | `"compacted"`, `"nothing_to_compact"` or `"failed"`. |
-| `joined` | `bool` | required | Whether it waited for a summary that was already running. |
-| `checkpoint_seq` | `int` | required | The history position the summary covers. |
-| `detail` | `str` | required | Why it failed. |
-
-## InstanceInspection
-
-A session's state as `inspect` reports it, read without loading it. Each class below is frozen and built by its `from_wire(raw)` classmethod from the daemon's reply.
+A session's state as `inspect` reports it, read without loading it.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -698,7 +680,7 @@ A session's state as `inspect` reports it, read without loading it. Each class b
 | `active_subagents` | `int` | — | Subagents of the session running now. |
 | `raw` | `dict[str, Any]` | `{}` | The daemon's reply as it was sent. |
 
-## InstanceState
+### `InstanceState`
 
 One stored session's state, as `inspect` and `list_instances` report it.
 
@@ -720,7 +702,43 @@ One stored session's state, as `inspect` and `list_instances` report it.
 | `prompt_cache_expires_at_ms` | `Optional[int]` | — | When the prompt cache of that request expires. |
 | `raw` | `dict[str, Any]` | `{}` | Every field the daemon sent, including ones not named here, such as `model`. |
 
-## EventRecord
+### `UsageSummary`
+
+Token use and cost of model calls.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `total_calls` | `int` | required | Number of model calls. |
+| `tokens_in` | `int` | required | Input tokens, cached ones included. |
+| `tokens_cached` | `int` | required | Input tokens read from the prompt cache. |
+| `tokens_cache_write` | `int` | required | Input tokens written to the prompt cache. |
+| `tokens_out` | `int` | required | Output tokens. |
+| `tokens_reasoning` | `int` | required | Reasoning tokens. |
+| `cache_hit_rate` | `float` | required | `tokens_cached / tokens_in`. |
+| `total_cost_usd` | `float` | required | Cost in US dollars. |
+
+### `ContextUsage`
+
+How full a session's context is.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `tokens` | `int` | required | Estimated input tokens of the next model call. |
+| `compaction_threshold` | `int` | required | Size at which a turn compacts before calling the model. |
+| `context_window` | `int` | required | The model's context window. |
+
+### `CompactionReport`
+
+How a requested compaction ended.
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `status` | `str` | required | `"compacted"`, `"nothing_to_compact"` or `"failed"`. |
+| `joined` | `bool` | required | Whether it waited for a summary that was already running. |
+| `checkpoint_seq` | `int` | required | The history position the summary covers. |
+| `detail` | `str` | required | Why it failed. |
+
+### `EventRecord`
 
 One stored event of a session, as `events_since` and `wait_turn` return it. It shares its `type` and fields with the matching event notification, so one parser reads both.
 
@@ -735,7 +753,7 @@ One stored event of a session, as `events_since` and `wait_turn` return it. It s
 
 `ends_turn` is true for `turn.completed`, `turn.failed`, `turn.gate_failed` and `turn.suspended`.
 
-## EventPage
+### `EventPage`
 
 A page of a session's stored events, as `events_since` returns it.
 
@@ -747,7 +765,7 @@ A page of a session's stored events, as `events_since` returns it.
 
 `next_cursor` is the last event's `event_seq`, the cursor to read the next page after, or `None` for an empty page.
 
-## HistoryPage
+### `HistoryPage`
 
 A page of a session's stored history, as `instance_history` and `Session.history` return it.
 
@@ -756,25 +774,7 @@ A page of a session's stored history, as `instance_history` and `Session.history
 | `entries` | `list[dict[str, Any]]` | — | History entries in order, each with its `seq`, `kind` and, for a message or result a request named someone for, `principal`. |
 | `latest_seq` | `int` | — | The position to read the next page after. |
 
-## ResumeResult
-
-What answering a suspended interaction started.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `turn_id` | `str` | — | The resumed turn. |
-| `replayed` | `bool` | — | Whether this was a retry of the answer that already won, matched by its idempotency key. |
-
-## CancelResult
-
-What a cancel stopped.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `cancelled` | `bool` | — | Whether a turn was cancelled. |
-| `turn_id` | `Optional[str]` | — | The cancelled turn, or `None` when nothing was or the turn was suspended without an id. |
-
-## WatchEvent
+### `WatchEvent`
 
 One event `watch` yields: the runtime's rich event for terminals.
 
@@ -784,7 +784,11 @@ One event `watch` yields: the runtime's rich event for terminals.
 | `turn_id` | `Optional[str]` | — | The turn it belongs to, or `None` for an event of no turn. |
 | `data` | `dict[str, Any]` | — | Every field of the event, `type` included. |
 
-## Template
+## Templates and gates
+
+Most applications use `Agent(...)`, which builds these for you.
+
+### `Template`
 
 ```python
 Template(
@@ -818,8 +822,6 @@ Template(
 
 A low-level agent template description sent to the daemon.
 
-Most applications use `Agent(...)` instead of building a `Template`.
-
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `id` | `str` | — | Template ID. Sessions are stored under it. |
@@ -848,7 +850,7 @@ Most applications use `Agent(...)` instead of building a `Template`.
 | `environment` | `PromptChoice` | `'default'` | As `Agent(environment=...)`. |
 | `surface` | `Optional[str]` | `None` | As `Agent(surface=...)`. |
 
-### Template.to_wire()
+#### `Template.to_wire()`
 
 ```python
 Template.to_wire(resolved_tools: Optional[list[str]] = None) -> dict[str, Any]
@@ -862,7 +864,7 @@ Returns this template as the wire dictionary sent to the daemon.
 
 **Returns:** The template dictionary, with its model policy, ports, policies, skills and prompt fields converted to their wire forms.
 
-## Port
+### `Port`
 
 ```python
 Port(
@@ -886,7 +888,7 @@ An input port of an agent template and how its replies are handled.
 | `max_gate_retries` | `int` | `0` | How many extra model attempts are allowed after a retryable gate failure. |
 | `reasoning_effort` | `Optional[ReasoningEffort]` | `None` | Reasoning effort override for calls on this port, or `None` to use the primary model's effort. |
 
-### Port.to_wire()
+#### `Port.to_wire()`
 
 ```python
 Port.to_wire() -> dict[str, Any]
@@ -896,7 +898,21 @@ Returns this port as the wire dictionary sent to the daemon.
 
 **Returns:** A dictionary with the port id, extracted JSON Schema, stream mode, gate settings and optional reasoning effort.
 
-## CoreProfileSchema
+### `StreamMode`
+
+```python
+class StreamMode(str, Enum)
+```
+
+How a port streams reply text to the host.
+
+| Member | Value | Meaning |
+| --- | --- | --- |
+| `LIVE_TEXT` | `'LiveText'` | Streams text deltas live as the model writes them. |
+| `BUFFERED_GATED` | `'BufferedGated'` | Holds the draft reply until the port's verifier gate passes, then commits it as one piece. |
+| `LIVE_WITH_ROLLBACK` | `'LiveWithRollback'` | Streams live and emits a stream reset when the verifier gate rejects a draft and starts a retry. |
+
+### `CoreProfileSchema`
 
 ```python
 CoreProfileSchema(max_total_chars: int = 3200, slots: list[CoreProfileSlot] = [])
@@ -909,7 +925,7 @@ The layout and limits of an agent's core profile.
 | `max_total_chars` | `int` | `3200` | Total character budget across all slots. |
 | `slots` | `list[CoreProfileSlot]` | `[]` | Named slots the profile may fill. |
 
-### CoreProfileSchema.to_wire()
+#### `CoreProfileSchema.to_wire()`
 
 ```python
 CoreProfileSchema.to_wire() -> dict[str, Any]
@@ -917,7 +933,7 @@ CoreProfileSchema.to_wire() -> dict[str, Any]
 
 Returns this schema as the daemon's wire dictionary.
 
-## CoreProfileSlot
+### `CoreProfileSlot`
 
 ```python
 CoreProfileSlot(name: str, max_entries: int = 8, max_entry_chars: int = 240)
@@ -931,7 +947,7 @@ One named slot in an agent's core profile.
 | `max_entries` | `int` | `8` | Most entries the slot may hold. |
 | `max_entry_chars` | `int` | `240` | Character limit for each entry. |
 
-### CoreProfileSlot.to_wire()
+#### `CoreProfileSlot.to_wire()`
 
 ```python
 CoreProfileSlot.to_wire() -> dict[str, Any]
@@ -939,7 +955,7 @@ CoreProfileSlot.to_wire() -> dict[str, Any]
 
 Returns this slot as the daemon's wire dictionary.
 
-## GateContext
+### `GateContext`
 
 ```python
 GateContext(gate_id: str, instance_id: str, turn_id: str, port_id: str, attempt: int)
@@ -955,7 +971,7 @@ Context passed to a host verifier gate handler.
 | `port_id` | `str` | — | Port whose verifier gate is running. |
 | `attempt` | `int` | — | Verification attempt number, starting at 1. |
 
-## GateResult
+### `GateResult`
 
 ```python
 GateResult(
@@ -975,7 +991,22 @@ The verdict a verifier gate returns for a draft reply.
 | `diagnostics` | `str` | `''` | Why the gate rejected the draft. |
 | `retryable` | `bool` | `True` | Whether a rejection allows another model attempt. |
 
-### GateResult.fail()
+#### `GateResult.pass_()`
+
+```python
+@classmethod
+GateResult.pass_(normalized_output: Any = None) -> GateResult
+```
+
+Returns a passing verdict, optionally with normalized output.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `normalized_output` | `Any` | `None` | Replacement output, or `None` to keep the draft. |
+
+**Returns:** A passing `GateResult`.
+
+#### `GateResult.fail()`
 
 ```python
 @classmethod
@@ -991,22 +1022,7 @@ Returns a failing verdict with feedback for the model.
 
 **Returns:** A failing `GateResult`.
 
-### GateResult.pass_()
-
-```python
-@classmethod
-GateResult.pass_(normalized_output: Any = None) -> GateResult
-```
-
-Returns a passing verdict, optionally with normalized output.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `normalized_output` | `Any` | `None` | Replacement output, or `None` to keep the draft. |
-
-**Returns:** A passing `GateResult`.
-
-### GateResult.to_wire()
+#### `GateResult.to_wire()`
 
 ```python
 GateResult.to_wire() -> dict[str, Any]
@@ -1014,7 +1030,17 @@ GateResult.to_wire() -> dict[str, Any]
 
 Returns this verdict as the daemon's wire dictionary.
 
-## BorrilRpcError
+## Errors
+
+| Exception | Raised when |
+| --- | --- |
+| `BorrilRpcError` | The daemon returns an error. `BorrilDailyLimitError` and `BorrilConfirmationRequired` are subclasses. |
+| `BorrilConnectionLost` | The connection drops and cannot be restored. |
+| `BorrilProtocolError` | The daemon's protocol is too old for a feature. |
+| `BorrilTurnError` | A turn fails. |
+| `BorrilSuspendedError` | A turn waits for a person. |
+
+### `BorrilRpcError`
 
 ```python
 BorrilRpcError(code: int, message: str, data: Any = None)
@@ -1028,7 +1054,65 @@ An error reply from the daemon.
 | `message` | `str` | required | Human-readable error message. |
 | `data` | `Any` | `None` | Structured error data, or `None`. |
 
-## BorrilConnectionLost
+### `BorrilDailyLimitError`
+
+```python
+BorrilDailyLimitError(message: str, data: dict[str, Any])
+```
+
+A user reached their daily spend cap, so the daemon refused a new turn. A subclass of `BorrilRpcError`.
+
+The message is ready to show, such as "daily limit reached for user 'alice': spent $5.20 of $5 in the last 24 hours, resets in 3h 12m".
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `message` | `str` | required | The error message, ready to show to the user. |
+| `data` | `dict[str, Any]` | required | The error data from the daemon, holding `key`, `spent_microdollars`, `cap_microdollars` and `resets_in_ms`. |
+
+| Attribute | Type | Description |
+| --- | --- | --- |
+| `key` | `str` | The user, a session key, counted across all agents. |
+| `spent_usd` | `float` | Spent in the last 24 hours, in dollars. |
+| `cap_usd` | `float` | The user's daily cap, in dollars. |
+| `resets_in` | `float` | Seconds until a new turn can start. |
+
+### `BorrilConfirmationRequired`
+
+```python
+BorrilConfirmationRequired(message: str, data: dict[str, Any])
+```
+
+A command waits for a person to confirm it. Nothing has run yet. A subclass of `BorrilRpcError`.
+
+Show `dialog`, then repeat the same command with the confirmation the person gave, such as `confirm=error.confirm()`.
+
+Switching a conversation whose context reaches `switch_confirm_context_tokens` to another model raises it, because the new model re-reads the context uncached.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `message` | `str` | required | The error message. |
+| `data` | `dict[str, Any]` | required | The error data from the daemon, holding `dialog` and `confirm_option`. |
+
+| Attribute | Type | Description |
+| --- | --- | --- |
+| `dialog` | `Dialog` | What to ask, with the cost and the threshold in its body. |
+| `confirm_option` | `str` | The option that lets the command go ahead. |
+
+#### `BorrilConfirmationRequired.confirm()`
+
+```python
+BorrilConfirmationRequired.confirm(option: Optional[str] = None) -> Confirmation
+```
+
+Returns the confirmation to repeat the command with.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `option` | `Optional[str]` | `None` | The option the person chose; `None` goes ahead. |
+
+**Returns:** The confirmation naming this dialog and the option.
+
+### `BorrilConnectionLost`
 
 ```python
 BorrilConnectionLost(*args)
@@ -1036,15 +1120,19 @@ BorrilConnectionLost(*args)
 
 The daemon connection dropped and could not be restored. A subclass of `ConnectionError`.
 
-Raised by a request when `auto_reconnect` is off, or when it is on and every reconnect attempt failed within `reconnect_timeout`. A request that was already sent when the connection dropped also raises it; whether the daemon applied that request is unknown.
+A request raises it when `auto_reconnect` is off, or when it is on and every reconnect attempt failed within `reconnect_timeout`.
 
-## BorrilProtocolError
+A request that was already sent when the connection dropped also raises it. Whether the daemon applied that request is unknown.
+
+### `BorrilProtocolError`
 
 ```python
 BorrilProtocolError(feature: str, required: str, negotiated: str)
 ```
 
-The connected daemon speaks a protocol too old for a feature. A subclass of `RuntimeError`. Raised before anything is sent, so nothing was done: upgrade `borrild` or leave the feature out. `utility_model` and `ResumeDecision.approve_for_session()` need protocol `0.17`.
+The connected daemon speaks a protocol too old for a feature. A subclass of `RuntimeError`.
+
+It is raised before anything is sent, so nothing was done: upgrade `borrild` or leave the feature out. `utility_model` and `ResumeDecision.approve_for_session()` need protocol `0.17`.
 
 | Attribute | Type | Description |
 | --- | --- | --- |
@@ -1052,7 +1140,7 @@ The connected daemon speaks a protocol too old for a feature. A subclass of `Run
 | `required` | `str` | The protocol version the feature needs. |
 | `negotiated` | `str` | The version this connection negotiated. |
 
-## BorrilTurnError
+### `BorrilTurnError`
 
 ```python
 BorrilTurnError(failed: TurnFailed)
@@ -1071,15 +1159,15 @@ A turn failed.
 | `detail` | `str` | Human-readable failure detail, copied from `failed.detail`. |
 | `turn_id` | `str` | The failed turn. |
 
-## BorrilSuspendedError
+### `BorrilSuspendedError`
 
 ```python
 BorrilSuspendedError(suspended: Suspended)
 ```
 
-A turn suspended waiting for a person or host to answer an interaction.
+A turn suspended waiting for a person or host to answer an interaction. Tool approvals, plan approvals and `ask_user` questions all raise it.
 
-For an `ask_user` question, display `suspended.dialog` and answer with `Session.answer(interaction_id, [DialogAnswer...])`. Tool and plan approvals use the same exception.
+For an `ask_user` question, show `suspended.dialog` and answer with `Session.answer(interaction_id, [DialogAnswer...])`.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -1095,63 +1183,3 @@ The other attributes are copied from `suspended`:
 | `prompt` | Human-readable prompt. |
 | `payload` | Structured interaction payload from the daemon. |
 | `turn_id` | The suspended turn. |
-
-## BorrilDailyLimitError
-
-```python
-BorrilDailyLimitError(message: str, data: dict[str, Any])
-```
-
-A user reached their daily spend cap, so the daemon refused a new turn.
-
-A subclass of `BorrilRpcError`.
-
-The message is ready to show, such as "daily limit reached for user 'alice': spent $5.20 of $5 in the last 24 hours, resets in 3h 12m".
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `message` | `str` | required | The error message, ready to show to the user. |
-| `data` | `dict[str, Any]` | required | The error data from the daemon, holding `key`, `spent_microdollars`, `cap_microdollars` and `resets_in_ms`. |
-
-| Attribute | Type | Description |
-| --- | --- | --- |
-| `key` | `str` | The user, a session key, counted across all agents. |
-| `spent_usd` | `float` | Spent in the last 24 hours, in dollars. |
-| `cap_usd` | `float` | The user's daily cap, in dollars. |
-| `resets_in` | `float` | Seconds until a new turn can start. |
-
-## BorrilConfirmationRequired
-
-```python
-BorrilConfirmationRequired(message: str, data: dict[str, Any])
-```
-
-A command waits for a person to confirm it. Nothing has run yet.
-
-A subclass of `BorrilRpcError`.
-
-Show `dialog`, then repeat the same command with the confirmation the person gave, such as `confirm=error.confirm()`. A switch of a conversation whose context reaches `switch_confirm_context_tokens` to another model raises it, because the new model re-reads the context uncached.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `message` | `str` | required | The error message. |
-| `data` | `dict[str, Any]` | required | The error data from the daemon, holding `dialog` and `confirm_option`. |
-
-| Attribute | Type | Description |
-| --- | --- | --- |
-| `dialog` | `Dialog` | What to ask, with the cost and the threshold in its body. |
-| `confirm_option` | `str` | The option that lets the command go ahead. |
-
-### BorrilConfirmationRequired.confirm()
-
-```python
-BorrilConfirmationRequired.confirm(option: Optional[str] = None) -> Confirmation
-```
-
-Returns the confirmation to repeat the command with.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `option` | `Optional[str]` | `None` | The option the person chose; `None` goes ahead. |
-
-**Returns:** The confirmation naming this dialog and the option.

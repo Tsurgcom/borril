@@ -3,12 +3,11 @@ title: Test agents without a model
 description: Replace the model with a scripted one, assert on tool calls, events and outcomes, and gate behaviour in CI with deterministic replay.
 ---
 
-A test that calls a real model is slow, costs money and gives a different answer each run. Borril lets you swap the model for a scripted one that plays back fixed replies. Everything else stays real: your tools run, turns are stored, approvals suspend and events stream as usual.
+Replace the model with a scripted one that plays back fixed replies. Your tests then run fast, cost nothing and give the same result every run.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+Everything else stays real: your tools run, turns are stored, approvals suspend and events stream as usual.
 
-```python title="test_support.py"
+```python tab="Python" title="test_support.py"
 import unittest
 
 from borril import Agent, ProviderSpec, ToolCall, ToolResult, TurnCompleted, tool
@@ -22,7 +21,7 @@ async def order_status(order_id: str) -> dict:
 
 def support_agent(provider: ProviderSpec) -> Agent:
     return Agent(
-        model="anthropic/claude-sonnet-5-5",
+        model="openai/gpt-6.3-astra",
         instructions="Answer questions about orders. Look the order up first.",
         tools=[order_status],
         provider=provider,
@@ -32,7 +31,7 @@ def support_agent(provider: ProviderSpec) -> Agent:
 class OrderStatusTest(unittest.IsolatedAsyncioTestCase):
     async def test_looks_up_the_order_before_answering(self):
         model = ProviderSpec.scripted(
-            "anthropic",
+            "openai",
             [
                 [("order_status", {"order_id": "A-1042"})],
                 "Order A-1042 has shipped with DHL.",
@@ -56,14 +55,7 @@ if __name__ == "__main__":
     unittest.main()
 ```
 
-```sh
-python -m unittest test_support.py
-```
-
-</Tab>
-<Tab value="Rust">
-
-```rust title="tests/support.rs"
+```rust tab="Rust" title="tests/support.rs"
 use borril_providers::ScriptedProvider;
 use borril_runtime::prelude::*;
 use std::sync::Arc;
@@ -85,7 +77,7 @@ async fn support_runtime(model: ScriptedProvider) -> BorrilRuntime {
         .tool(tool_fn("order_status", order_status))
         .agent(
             AgentDef::new("support")
-                .model("anthropic/claude-sonnet-5-5")
+                .model("openai/gpt-6.3-astra")
                 .instructions("Answer questions about orders. Look the order up first.")
                 .tool("order_status"),
         )
@@ -97,7 +89,7 @@ async fn support_runtime(model: ScriptedProvider) -> BorrilRuntime {
 #[tokio::test]
 async fn looks_up_the_order_before_answering() {
     let model = ScriptedProvider::new(
-        "anthropic",
+        "openai",
         vec![
             ScriptedProvider::tool_calls([("order_status", json!({ "order_id": "A-1042" }))]),
             ScriptedProvider::text("Order A-1042 has shipped with DHL."),
@@ -123,12 +115,19 @@ async fn looks_up_the_order_before_answering() {
 }
 ```
 
-Add `borril-providers`, `tokio` (with `macros` and `rt-multi-thread`) and `serde` to `[dev-dependencies]`.
+Run the tests:
 
-</Tab>
-</Tabs>
+```bash tab="Python"
+python -m unittest test_support.py
+```
 
-## Write the script
+```bash tab="Rust"
+cargo test
+```
+
+In Rust, add `borril-providers`, `tokio` (with `macros` and `rt-multi-thread`) and `serde` to `[dev-dependencies]` first.
+
+## Scripts
 
 Each model call takes the next reply from the script. A reply either answers with text or calls one or more tools in parallel. When the script runs out, the model answers with nothing.
 
@@ -137,24 +136,34 @@ Each model call takes the next reply from the script. A reply either answers wit
 | `"Some text."` | `ScriptedProvider::text("Some text.")` | answers and ends the turn |
 | `[("tool", {...}), ("other", {...})]` | `ScriptedProvider::tool_calls([("tool", json!({...})), ...])` | calls these tools, then gets the results in the next call |
 
-The first argument is the provider ID. Use the real provider of the agent's model, such as `"anthropic"` for `anthropic/claude-sonnet-5-5`, and the agent definition stays exactly as it is in production. Only the provider is replaced.
-
 A turn with one tool call takes two replies: one that calls the tool and one that answers with its result. Plan the script as one entry per [step](/docs/concepts/turns).
 
-The script belongs to the process, not to the database. A test that restarts the agent on the same database, to check that a session or a suspended turn survives, gives the second agent a new scripted provider that holds only the replies still to come.
+### Provider ID
 
-The Rust `ScriptedProvider` also records what the runtime sent it. `seen_requests()` returns each request, so a test can check the system prompt, the tool list or the history the model received. Other builders:
+The first argument is the provider ID. Use the real provider of the agent's model, such as `"openai"` for `openai/gpt-6.3-astra`. The agent definition then stays exactly as it is in production; only the provider is replaced.
 
-- `with_judge_scripts(...)` answers permission-judge requests from their own script, apart from the conversation. Without one, a judge request fails and the runtime asks a person.
-- `with_context_window(model, tokens)` reports a small context window, to test compaction.
-- `with_token_delay(duration)` waits before each event, to test streaming, steering and cancelling.
-- `with_search_responses(...)` answers the built-in `web_search` tool.
+### Restarts
+
+The script belongs to the process, not to the database.
+
+A test that restarts the agent on the same database, to check that a session or a suspended turn survives, gives the second agent a new scripted provider that holds only the replies still to come.
+
+### Rust builders
+
+The Rust `ScriptedProvider` also records what the runtime sent it. `seen_requests()` returns each request, so a test can check the system prompt, the tool list or the history the model received.
+
+| Builder | Use |
+| --- | --- |
+| `with_judge_scripts(...)` | Answers permission-judge requests from their own script, apart from the conversation. Without one, a judge request fails and the runtime asks a person. |
+| `with_context_window(model, tokens)` | Reports a small context window, to test compaction. |
+| `with_token_delay(duration)` | Waits before each event, to test streaming, steering and cancelling. |
+| `with_search_responses(...)` | Answers the built-in `web_search` tool. |
 
 See [providers](/docs/reference/rust/providers) for the full list.
 
-## Assert on what happened
+## Assertions
 
-Test behaviour, not wording. The model's text comes from your script, so asserting on it only checks the script. What your code controls, and what can break, is everything around it:
+Test behaviour, not wording. The model's text comes from your script, so asserting on it only checks the script. Assert on what your code controls:
 
 - **Which tools ran, with which arguments.** Collect `ToolCall` and `ToolResult` events in Python, or `AgentEvent::ToolCallStarted` and `ToolCallFinished` in Rust.
 - **What your tool returned to the model.** `ToolResult.content` and `is_error` show whether a tool failed on the arguments the script gave it.
@@ -163,14 +172,11 @@ Test behaviour, not wording. The model's text comes from your script, so asserti
 
 The [Python events reference](/docs/reference/python/events) lists every event class.
 
-## Test an approval
+## Approvals
 
-A tool with `permission="ask"` suspends the turn until a person answers. In a test you are that person. The turn suspends before the tool runs, so you can check that nothing happened yet, then approve and check that it did.
+A tool with `permission="ask"` suspends the turn before it runs, until a person answers. In a test you are that person: check that nothing happened yet, then approve and check that it did.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
-
-```python title="test_refund.py"
+```python tab="Python" title="test_refund.py"
 import unittest
 
 from borril import Agent, BorrilSuspendedError, ProviderSpec, ResumeDecision, tool
@@ -188,11 +194,11 @@ async def refund_order(order_id: str) -> str:
 class RefundTest(unittest.IsolatedAsyncioTestCase):
     async def test_refund_waits_for_approval(self):
         model = ProviderSpec.scripted(
-            "anthropic",
+            "openai",
             [[("refund_order", {"order_id": "A-1042"})], "Your refund is on its way."],
         )
         async with Agent(
-            model="anthropic/claude-sonnet-5-5",
+            model="openai/gpt-6.3-astra",
             tools=[refund_order],
             provider=model,
         ) as agent:
@@ -211,10 +217,7 @@ class RefundTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reply.text, "Your refund is on its way.")
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust title="tests/refund.rs"
+```rust tab="Rust" title="tests/refund.rs"
 use borril_providers::ScriptedProvider;
 use borril_runtime::prelude::*;
 use std::sync::Arc;
@@ -229,7 +232,7 @@ struct RefundArgs {
 #[tokio::test]
 async fn refund_waits_for_approval() {
     let model = ScriptedProvider::new(
-        "anthropic",
+        "openai",
         vec![
             ScriptedProvider::tool_calls([("refund_order", json!({ "order_id": "A-1042" }))]),
             ScriptedProvider::text("Your refund is on its way."),
@@ -244,7 +247,7 @@ async fn refund_waits_for_approval() {
         .tool(refund)
         .agent(
             AgentDef::new("support")
-                .model("anthropic/claude-sonnet-5-5")
+                .model("openai/gpt-6.3-astra")
                 .tool("refund_order"),
         )
         .build()
@@ -270,14 +273,14 @@ async fn refund_waits_for_approval() {
 }
 ```
 
-</Tab>
-</Tabs>
+- **Python.** `Session.run` raises `BorrilSuspendedError` when a turn suspends.
+- **Rust.** `Session::run` returns the suspension as `TurnOutcome::Suspended`, and only a failed turn is an error.
 
-In Python, `Session.run` raises `BorrilSuspendedError` when a turn suspends. In Rust, `Session::run` returns the suspension as `TurnOutcome::Suspended`, and only a failed turn is an error. [Approvals](/docs/guides/approvals) covers rejecting, dialogs and plan mode.
+[Approvals](/docs/guides/approvals) covers rejecting, dialogs and plan mode.
 
-## Grade runs with borril-eval
+## Grading with `borril-eval`
 
-The `borril-eval` crate turns scripted runs into graded cases, the way Borril's own regression suite gates every change. You describe what a run must show in an `EvalExpects`, record the run, and grade it into a report.
+Use the `borril-eval` crate to turn scripted runs into graded cases, the way Borril's own regression suite gates every change. Describe what a run must show in an `EvalExpects`, record the run, and grade it into a report:
 
 ```rust title="examples/eval_support.rs"
 use borril_eval::{
@@ -298,7 +301,7 @@ struct OrderArgs {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let model = Arc::new(RecordingProvider::new(
-        "anthropic",
+        "openai",
         vec![
             RecordingProvider::tool_call_turn(vec![(
                 "call_1".into(),
@@ -315,7 +318,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }))
         .agent(
             AgentDef::new("support")
-                .model("anthropic/claude-sonnet-5-5")
+                .model("openai/gpt-6.3-astra")
                 .tool("order_status"),
         )
         .build()
@@ -352,7 +355,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-```text
+```text title="Output"
 ### support — 1/1 passed (100.0%)
 
 | Case | Status | Outcome | Tools | Checks | Duration | Detail |
@@ -360,9 +363,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `order_status` | PASS | `completed` | 1 | 7/7 | 0ms | Looks the order up once, then answers with its status |
 ```
 
-`"ask"` is the default input port of a Rust `AgentDef`; a Python `Agent`'s is `"chat"`. `RecordingProvider` is a scripted provider that also checks every request it receives: `wire_violations()` lists requests a real provider would reject, and `prefix_violations()` lists requests whose prompt prefix changed when it should have stayed stable for the prompt cache. `build_run_record` copies both into the record.
+`"ask"` is the default input port of a Rust `AgentDef`; a Python `Agent`'s is `"chat"`.
 
-`EvalExpects` fields you can assert on:
+### `RecordingProvider`
+
+`RecordingProvider` is a scripted provider that also checks every request it receives. `build_run_record` copies both checks into the record:
+
+- `wire_violations()` lists requests a real provider would reject.
+- `prefix_violations()` lists requests whose prompt prefix changed when it should have stayed stable for the prompt cache.
+
+### `EvalExpects`
 
 | Field | Checks |
 | --- | --- |
@@ -378,16 +388,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `expect_stream_reset` | whether a model stream was reset |
 | `expect_recalled_in_history` | a substring a memory recall put in the history |
 
-`grade_record` fails a case whose `EvalExpects` asserts nothing, or would also pass an empty run, so a case can't pass by checking nothing. `SuiteReport` also renders JSON with `to_json()`, and `pass_pow_k(k)` reports how often a case passed all of `k` trials, for comparison runs against live models.
+`grade_record` fails a case whose `EvalExpects` asserts nothing, or would also pass an empty run, so a case can't pass by checking nothing.
 
-## Gate CI on replay
+### `SuiteReport`
 
-Run scripted tests in CI on every change. They need no API key and no network, and they fail the same way every time, which is what a gate needs. Keep live-model runs for comparing prompts and models, outside the gate. A gate built on a live model either flakes or gets ignored.
+- `to_markdown_table()` renders the report as above, and `to_json()` as JSON.
+- `pass_pow_k(k)` reports how often a case passed all of `k` trials, for comparison runs against live models.
+- `exit_code()` returns non-zero when any case failed, so an eval binary fails the CI job directly.
 
-`SuiteReport::exit_code()` returns non-zero when any case failed, so an eval binary fails the CI job directly. Python tests need the `borrild` binary on `PATH`, or `BORRILD_BIN` pointing at it, because the SDK starts a private daemon for each `Agent`. See [installation](/docs/installation).
+## CI
 
-## Next steps
+Run scripted tests in CI on every change. They need no API key and no network, and they fail the same way every time, which is what a gate needs.
 
-- [Approvals](/docs/guides/approvals): every way to answer a suspended turn.
-- [Streaming](/docs/guides/streaming): the events you assert on, as a person sees them.
-- [Deterministic replay](/docs/internals/evaluation): how Borril's own regression suite works.
+Keep live-model runs for comparing prompts and models, outside the gate. A gate built on a live model either flakes or gets ignored.
+
+Python tests need the `borrild` binary on `PATH`, or `BORRILD_BIN` pointing at it, because the SDK starts a private daemon for each `Agent`. See [installation](/docs/installation).

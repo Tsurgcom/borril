@@ -3,33 +3,65 @@ title: Observability
 description: Read borrild's logs, export OpenTelemetry spans for every model and tool call, and track cost per turn and per user.
 ---
 
-Borril gives you three views of a running deployment: the daemon's logs, an OpenTelemetry span for every model call, tool call and compaction, and the usage and cost of every turn. From a terminal, `borril agents` reads the same database while the daemon runs.
+Borril gives you three views of a running deployment:
 
-```sh
+- the daemon's logs
+- an OpenTelemetry span for every model call, tool call and compaction
+- the usage and cost of every turn
+
+From a terminal, `borril agents` reads the same database while the daemon runs.
+
+To write spans to a file:
+
+```bash
 borrild --config /etc/borril/borril.toml --otel-file /var/log/borril/spans.jsonl
 ```
 
-## Read the logs
+## Logs
 
 `borrild` writes logs to standard error. The production profile writes one JSON object per line, and the development profile writes text. Choose explicitly with `--log-format text|json` or `log_format` in `[daemon]`.
 
-```text
+```text title="Output"
 {"timestamp":"2026-03-02T09:14:07.512Z","level":"INFO","fields":{"message":"listening on /run/borril/borril.sock (profile=production from flag, config=/etc/borril/borril.toml (from BORRIL_CONFIG), db=/var/lib/borril/borril.db, env_providers=[\"anthropic\"])","profile":"production","profile_source":"flag","config":"/etc/borril/borril.toml (from BORRIL_CONFIG)"},"target":"borrild"}
 ```
 
+- Under systemd, the logs go to the journal (`journalctl -u borrild`).
+- In a container, read them with `docker logs`.
+
+### Log level
+
 The filter defaults to `warn,borrild=info,borril_plugins::wasm=info`. Change it with `--log-level`, `log_level` in `[daemon]`, or `RUST_LOG` when neither is set. The syntax is a default level followed by per-module levels:
 
-```sh
+```bash
 borrild --config /etc/borril/borril.toml --log-level "warn,borrild=info,borril_runtime=debug"
 ```
 
 An invalid `--log-level` stops startup. An invalid `RUST_LOG` is ignored with a warning, and the default applies.
 
-Under systemd the logs go to the journal (`journalctl -u borrild`). In a container, read them with `docker logs`.
+## OpenTelemetry spans
 
-## Export OpenTelemetry spans
+### Writing to a file
 
-`borrild --otel-file FILE` (or `BORRIL_OTEL_FILE`) appends spans to a file as OTLP JSON, one export batch per line. The Python SDK passes the same setting to a daemon it starts: `Agent(otel_file="spans.jsonl")`. Feed the file to an OpenTelemetry Collector with its file receiver, or read it directly.
+`borrild --otel-file FILE` (or `BORRIL_OTEL_FILE`) appends spans to a file as OTLP JSON, one export batch per line. Feed the file to an OpenTelemetry Collector with its file receiver, or read it directly.
+
+The Python SDK passes the same setting to a daemon it starts:
+
+```python
+agent = Agent(name="support", model="openai/gpt-6.3-astra", otel_file="spans.jsonl")
+```
+
+### Sending to a collector
+
+To send spans straight to a collector instead, set `OTEL_EXPORTER_OTLP_ENDPOINT` in the daemon's environment.
+
+- `borrild` posts each batch as OTLP JSON over HTTP, and appends `/v1/traces` when the URL lacks it.
+- If your collector needs headers, set `OTEL_EXPORTER_OTLP_HEADERS` as `key=value,key=value`.
+- With both the endpoint and a file set, every batch goes to both.
+- Spans are exported in the background in batches of up to 64, and the exporter flushes for up to two seconds on shutdown.
+
+A Rust host gets the same exporter by building `borril-runtime` with the `otel` feature and passing `TelemetryExporter::from_env()` to `RuntimeBuilder::telemetry`. Without the feature, it can write only the file.
+
+### Spans
 
 Borril emits a span for each of these operations, following the OpenTelemetry GenAI conventions:
 
@@ -39,13 +71,19 @@ Borril emits a span for each of these operations, following the OpenTelemetry Ge
 | `execute_tool` | `execute_tool <tool>` | each tool call |
 | `compact` | `compact` | each context compaction |
 
+- The service name is `borril`. Set `OTEL_SERVICE_NAME` to change it.
+- Spans don't contain message text or tool arguments.
+- A failed span's status message carries the error text, with recognised credentials masked as in stored messages.
+
+### Attributes
+
 Each span carries the attributes that apply to it:
 
 | Attribute | Meaning |
 | --- | --- |
 | `gen_ai.operation.name` | `chat`, `execute_tool` or `compact` |
-| `gen_ai.provider.name` | provider, such as `anthropic` |
-| `gen_ai.request.model` | model, such as `claude-sonnet-5-5` |
+| `gen_ai.provider.name` | provider, such as `openai` |
+| `gen_ai.request.model` | model, such as `gpt-6.3-astra` |
 | `gen_ai.response.finish_reasons` | why the model stopped, such as `end_turn` |
 | `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens` | tokens |
 | `gen_ai.usage.cache_read.input_tokens`, `gen_ai.usage.cache_write.input_tokens` | prompt cache tokens |
@@ -55,15 +93,9 @@ Each span carries the attributes that apply to it:
 | `borril.cost_usd` | cost of the call, in dollars |
 | `error.type` | the error, on failed spans: for a model call its class, such as `rate_limit`, `invalid_request`, `auth` or `context_overflow` |
 
-The service name is `borril`; set `OTEL_SERVICE_NAME` to change it. Spans don't contain message text or tool arguments. A failed span's status message carries the error text, with recognised credentials masked as in stored messages.
+## Usage and cost
 
-To send spans straight to a collector instead, set `OTEL_EXPORTER_OTLP_ENDPOINT` in the daemon's environment. `borrild` posts each batch as OTLP JSON over HTTP and appends `/v1/traces` when the URL lacks it. If your collector needs headers, set `OTEL_EXPORTER_OTLP_HEADERS` as `key=value,key=value`. With both the endpoint and a file set, every batch goes to both.
-
-A Rust host gets the same exporter by building `borril-runtime` with the `otel` feature and passing `TelemetryExporter::from_env()` to `RuntimeBuilder::telemetry`. Without the feature it can write only the file.
-
-Spans are exported in the background in batches of up to 64, and the exporter flushes for up to two seconds on shutdown.
-
-## Track usage and cost
+### Per turn
 
 Every turn reports what it used and cost. In Python, `TurnReply.usage` and `TurnReply.cost` hold the totals, and streamed turns emit usage events as they go:
 
@@ -72,7 +104,10 @@ reply = await agent.run("Where is order 1042?", session="user-42")
 print(reply.usage, reply.cost)
 ```
 
-The cost covers the whole turn: its model calls, its subagents', the permission judge's and compaction's. Borril prices calls from the model catalog. A model with no price is counted in tokens but not in dollars. [Models](/docs/concepts/models) covers pricing.
+- The cost covers the whole turn: its model calls, its subagents', the permission judge's and compaction's.
+- Borril prices calls from the model catalog. A model with no price is counted in tokens but not in dollars. [Models](/docs/concepts/models) covers pricing.
+
+### Per user
 
 To see what one user spent in the last 24 hours across every agent, ask for their daily spend:
 
@@ -83,15 +118,15 @@ print(f"${spend.spent_usd:.2f} of {spend.cap_usd}, limit reached: {spend.limit_r
 
 [Run Borril in production](/docs/guides/production#daily-spend-per-user) shows how to cap it.
 
-## Inspect agents from a terminal
+## Inspecting agents from a terminal
 
-`borril agents` reads a SQLite database without taking its lock and changes nothing, so it works while `borrild` serves it. Run it as the daemon's user, since the database is readable only by that user.
+Use `borril agents` to see every session while `borrild` serves the database. It reads a SQLite database without taking its lock and changes nothing. Run it as the daemon's user, since the database is readable only by that user.
 
-```sh
+```bash
 borril agents list --db /var/lib/borril/borril.db
 ```
 
-```text
+```text title="Output"
 AGENT    USER     STATUS   LAST ACTIVE  ENTRIES  COST     WAITING FOR
 support  user-42  active   just now     4        $0.0213  -
 support  user-7   waiting  2h ago       18       $0.1840  tool_approval
@@ -99,12 +134,12 @@ support  user-7   waiting  2h ago       18       $0.1840  tool_approval
 
 Show one session's status, usage and pending approval, or print its recent conversation:
 
-```sh
+```bash
 borril agents show support --user user-42 --db /var/lib/borril/borril.db
 borril agents history support --user user-42 --db /var/lib/borril/borril.db --last 5
 ```
 
-```text
+```text title="Output"
 agent     support
 user      user-42
 status    active (active)
@@ -114,14 +149,11 @@ usage     in 1.8k out 212 · $0.0213
 model     the agent's own
 ```
 
-Each command takes `--json`. [borril agents](/docs/cli/agents) documents the output. These commands only read. To change a live session, such as cancelling a turn, use your application or the SDK.
+- Each command takes `--json`. [borril agents](/docs/cli/agents) documents the output.
+- These commands only read. To change a live session, such as cancelling a turn, use your application or the SDK.
 
-## Check health
+## Health checks
 
-`borrild health --socket PATH` exits 0 when the daemon answers. Use it in load balancer checks and supervisors.
+Use `borrild health --socket PATH` in load balancer checks and supervisors. It exits 0 when the daemon answers.
 
-## Next steps
-
-- [Troubleshooting](/docs/guides/troubleshooting): what the errors in your logs mean.
-- [Events](/docs/concepts/events): follow a session's events live from another process.
-- [Data and privacy](/docs/guides/data-and-privacy): how long traces are kept.
+To follow a session's events live from another process, see [Events](/docs/concepts/events).

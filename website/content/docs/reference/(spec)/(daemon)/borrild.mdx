@@ -3,7 +3,9 @@ title: borrild
 description: Every flag and subcommand of the Borril daemon, where it listens, how it shuts down and what its exit codes mean.
 ---
 
-`borrild` is the daemon: the Borril runtime as a separate process. Python hosts, the `borril` CLI and clients in other languages talk to it with the [wire protocol](/docs/reference/protocol), over its standard input and output or over a private Unix socket. This page lists every flag, subcommand, exit status and startup check. Most settings can also come from the [config file](/docs/reference/configuration), and a flag always wins over the file. To run the daemon in production, see [Deployment](/docs/guides/deployment).
+`borrild` is the daemon: the Borril runtime as a separate process. Python hosts, the `borril` CLI and clients in other languages talk to it with the [wire protocol](/docs/reference/protocol), over its standard input and output or a private Unix socket.
+
+Most settings can also come from the [config file](/docs/reference/configuration). A flag always wins over the file. To run the daemon in production, see [Deployment](/docs/guides/deployment).
 
 ```text
 borrild [OPTIONS]
@@ -12,7 +14,9 @@ borrild health [--socket PATH]
 borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--db-schema NAME] [--config FILE] [--profile development|production] [--check]
 ```
 
-```sh
+A production daemon names its database and sandbox directory:
+
+```bash
 borrild --db /var/lib/borril/borril.db --sandbox-root /var/lib/borril/sandbox --profile production
 ```
 
@@ -22,7 +26,14 @@ borrild --db /var/lib/borril/borril.db --sandbox-root /var/lib/borril/sandbox --
 
 ### Unix socket
 
-The daemon listens on `--socket PATH`, else `[daemon] socket`, else `BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock` when that directory exists and belongs to you. With none of these, it stops and asks for `--socket`, `XDG_RUNTIME_DIR` or `--stdio`.
+Choose the socket path with `--socket PATH`. Without it, the daemon tries, in order:
+
+1. `[daemon] socket` in the config file
+2. `BORRIL_SOCKET`
+3. `$XDG_RUNTIME_DIR/borril.sock`
+4. `/run/user/UID/borril.sock`, when that directory exists and belongs to you
+
+With none of these, it stops and asks for `--socket`, `XDG_RUNTIME_DIR` or `--stdio`.
 
 - The socket's directory is created with mode `0700`. The daemon refuses a directory owned by another user, unless it is a sticky directory owned by root.
 - The socket file has mode `0600`, and a `PATH.lock` file keeps a second daemon off the same path. A stale socket file left by a crashed daemon is removed.
@@ -31,21 +42,37 @@ The daemon listens on `--socket PATH`, else `[daemon] socket`, else `BORRIL_SOCK
 
 ### Standard streams
 
-With `--stdio`, the daemon serves one host over stdin and stdout and exits when stdin closes. Logs go to stderr. Under `--stdio` (or with `--parent-pid`), the daemon asks Linux to send it `SIGTERM` when its parent exits. With `--parent-pid PID`, it exits at once if its parent is not already `PID`. The Python SDK starts `borrild` this way.
+Use `--stdio` to serve one host over stdin and stdout. The Python SDK starts `borrild` this way.
+
+- The daemon exits when stdin closes. Logs go to stderr.
+- Under `--stdio` or `--parent-pid`, the daemon asks Linux to send it `SIGTERM` when its parent exits.
+- With `--parent-pid PID`, it exits at once if its parent is not already `PID`.
 
 ### Attach socket
 
-When the database is a SQLite file, the daemon also serves an attach socket, so `borril repl`, `borril.attach()` from Python and other terminals can join its agents as clients or observers but never as a second host. The socket is `attach-HASH.sock`, where `HASH` comes from the database's canonical path, in `--attach-dir`, else `$XDG_RUNTIME_DIR/borril/`, else `/tmp/borril-UID/`. `--no-attach` turns it off.
+`borril repl`, `borril.attach()` from Python and other terminals join a running daemon's agents through its attach socket, as clients or observers but never as a second host.
+
+The daemon serves it when the database is a SQLite file. `--no-attach` turns it off.
+
+The socket is `attach-HASH.sock`, where `HASH` comes from the database's canonical path. It lives in `--attach-dir`, else `$XDG_RUNTIME_DIR/borril/`, else `/tmp/borril-UID/`.
 
 ## Database
 
-`--db` takes a SQLite file path, `sqlite://PATH`, `:memory:`, or `postgres://` (also `postgresql://`) URL. Unset, the daemon uses `[daemon] db`, then `BORRIL_DB`, then `borril.db` in the working directory under the development profile. The production profile refuses `:memory:` and refuses to start without a database.
+`--db` takes a SQLite file path, `sqlite://PATH`, `:memory:`, or a `postgres://` (also `postgresql://`) URL.
+
+Unset, the daemon uses `[daemon] db`, then `BORRIL_DB`, then `borril.db` in the working directory under the development profile. The production profile refuses `:memory:` and refuses to start without a database.
 
 - A SQLite file is locked with `PATH.lock` for as long as the daemon runs, so only one process serves it. Others can join through the attach socket.
 - A Postgres schema is leased to one daemon. A second daemon on the same schema stops with "another borrild is using this database schema".
 - In development, an older schema is upgraded on start. In production, the daemon stops instead and you run `borrild upgrade`.
-- `--db-password-file FILE` reads the Postgres password from a file (without its trailing newline) and adds it to the URL, so it stays out of the process list. It needs a `postgres://` database.
-- `--db-schema NAME` keeps the tables in the Postgres schema `NAME` and creates it when missing, so several deployments can share one database. Unset, the daemon uses `[daemon] db_schema`, then the first schema on the connection's `search_path`. The name is lowercase ASCII letters, digits and underscores, starts with a letter or underscore and does not start with `pg_`. It needs a `postgres://` database. `borrild upgrade` takes it too.
+- `--db-password-file FILE` keeps the Postgres password out of the process list. The daemon reads it from the file, without its trailing newline, and adds it to the URL. It needs a `postgres://` database.
+
+### Postgres schema
+
+Use `--db-schema NAME` to let several deployments share one Postgres database. The daemon keeps its tables in the schema `NAME` and creates it when missing. `borrild upgrade` takes the flag too. It needs a `postgres://` database.
+
+- Unset, the daemon uses `[daemon] db_schema`, then the first schema on the connection's `search_path`.
+- The name is lowercase ASCII letters, digits and underscores. It starts with a letter or underscore and does not start with `pg_`.
 
 ## Options
 
@@ -55,7 +82,7 @@ When the database is a SQLite file, the daemon also serves an attach socket, so 
 | --- | --- | --- | --- |
 | `--stdio` | — | off | Serve one peer over stdin and stdout. |
 | `--parent-pid` | `PID` | — | Exit when process `PID` exits. |
-| `--socket` | `PATH` | see [Transport](#transport) | Unix socket to listen on. |
+| `--socket` | `PATH` | see [Unix socket](#unix-socket) | Unix socket to listen on. |
 | `--allow-uid` | `UID` | the daemon's own UID | A UID allowed to connect. Repeatable. |
 | `--attach-dir` | `DIR` | see [Attach socket](#attach-socket) | Directory of the attach socket. |
 | `--no-attach` | — | off | Serve no attach socket. |
@@ -74,13 +101,13 @@ When the database is a SQLite file, the daemon also serves an attach socket, so 
 
 ### Models and providers
 
+The daemon registers every catalog provider whose credentials are in its environment, and allows every catalog provider's key variables and base URL. See [Environment variables](/docs/reference/environment#provider-credentials-and-endpoints). Use these flags for other providers:
+
 | Flag | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--models` | `PATH` | — | A catalog file layered over the built-in catalog. Repeatable. |
 | `--allow-api-key-env` | `VAR` | — | Let a host name `VAR` as `api_key_env` in `registry.register_provider`. Repeatable. |
 | `--allow-api-key-base-url` | `URL` | — | Let such a key be sent to `URL`. Repeatable. |
-
-The daemon registers every catalog provider whose credentials are in its environment. See [Environment variables](/docs/reference/environment#provider-credentials-and-endpoints). Every catalog provider's key variables and base URL are allowed automatically.
 
 ### Logging and telemetry
 
@@ -110,7 +137,9 @@ Each flag sets the [config file limit](/docs/reference/configuration#limits) of 
 
 ### Sandbox plugin
 
-The built-in `sandbox` plugin runs shell commands in bubblewrap with no network. Its workspaces live under `--sandbox-root`, else next to a SQLite database as `PATH.sandbox`, else in a temporary directory that is removed on exit for `:memory:`. Postgres and the production profile need `--sandbox-root` or `--no-sandbox`. For the size limits, `0` means no limit.
+The built-in `sandbox` plugin runs shell commands in bubblewrap with no network. Postgres and the production profile need `--sandbox-root` or `--no-sandbox`.
+
+Without `--sandbox-root`, workspaces live next to a SQLite database as `PATH.sandbox`. For `:memory:` they live in a temporary directory that is removed on exit. For the size limits, `0` means no limit.
 
 | Flag | Value | Default | Description |
 | --- | --- | --- | --- |
@@ -130,7 +159,11 @@ The built-in `sandbox` plugin runs shell commands in bubblewrap with no network.
 
 ### Python plugin
 
-The built-in `python` plugin runs code in a sandboxed interpreter with no files or network. Values must be positive and within the listed range. Each call runs in a new `borrild` process that limits its own memory, on Linux, and is killed when the call goes over its time limit or is cancelled. A call over its memory limit fails with a `MemoryError` tool error, and the daemon and other calls keep running.
+The built-in `python` plugin runs code in a sandboxed interpreter with no files or network. Values must be positive and within the listed range.
+
+- Each call runs in a new `borrild` process that limits its own memory, on Linux.
+- A call is killed when it goes over its time limit or is cancelled.
+- A call over its memory limit fails with a `MemoryError` tool error. The daemon and other calls keep running.
 
 | Flag | Value | Default | Description |
 | --- | --- | --- | --- |
@@ -143,7 +176,7 @@ The built-in `python` plugin runs code in a sandboxed interpreter with no files 
 
 ### Coding plugin
 
-The `coding` plugin reads, writes and runs commands in a project on the host. It exists only when `--coding-root` names the project. The other `--coding-*` flags apply only with it.
+Pass `--coding-root DIR` to give agents the `coding` plugin, which reads, writes and runs commands in that project on the host. The other `--coding-*` flags apply only with it.
 
 | Flag | Value | Default | Description |
 | --- | --- | --- | --- |
@@ -159,6 +192,8 @@ The `coding` plugin reads, writes and runs commands in a project on the host. It
 
 ### WebAssembly plugins
 
+These are the defaults for every plugin. A host can override them per plugin in `registry.load_wasm_plugin`.
+
 | Flag | Value | Default | Description |
 | --- | --- | --- | --- |
 | `--plugin` | `FILE.wasm` | — | Load this plugin at startup. Repeatable. |
@@ -167,8 +202,6 @@ The `coding` plugin reads, writes and runs commands in a project on the host. It
 | `--wasm-timeout-ms` | `N`, 1 ms to 600 s | `10000` | Time one call may take. |
 | `--wasm-max-output-bytes` | `N`, 1 B to 8 MiB | `1048576` | Largest output of one call, in bytes. |
 | `--wasm-max-concurrency` | `N`, 1 to 256 | `4` | Calls running at once. |
-
-These are the defaults for every plugin. A host can override them per plugin in `registry.load_wasm_plugin`.
 
 ### Other
 
@@ -179,27 +212,34 @@ These are the defaults for every plugin. A host can override them per plugin in 
 
 ## `borrild health`
 
-```sh
+Use `borrild health` as a container health check. It connects to the socket, found as in [Unix socket](#unix-socket), and calls `daemon.health`.
+
+```bash
 borrild health --socket /run/borril/borril.sock
 ```
 
-Connects to the socket (default: as above) and calls `daemon.health`. It exits 0 when the daemon answers with status `ok` within 5 seconds. Otherwise it prints `unhealthy: REASON` to stderr and exits 1, including while the daemon is draining. A bad argument exits 2. Use it as a container health check.
+| Exit status | Meaning |
+| --- | --- |
+| 0 | The daemon answered with status `ok` within 5 seconds. |
+| 1 | Anything else, including while the daemon is draining. It prints `unhealthy: REASON` to stderr. |
+| 2 | A bad argument. |
 
 ## `borrild upgrade`
 
-```sh
+Use `borrild upgrade` to see the database's schema version and upgrade it to this build's version. Add `--check` to only report. See [Upgrades and backups](/docs/guides/upgrades-and-backups).
+
+```bash
 borrild upgrade --db /var/lib/borril/borril.db --check
 ```
 
-Reports the database's schema version and, without `--check`, upgrades it to this build's version. It starts no runtime, providers or plugins. `--db`, `--config` and `--profile` resolve the database as the daemon does.
-
-```text
+```text title="Output"
 database: /var/lib/borril/borril.db
 schema version: 19
 this build: 19
 up to date
 ```
 
+- It starts no runtime, providers or plugins. `--db`, `--config` and `--profile` resolve the database as the daemon does.
 - When steps are pending, it lists them. `--check` stops there and changes nothing.
 - A SQLite database is copied to a backup first and the copy is verified. The command prints the backup's path.
 - On Postgres, all steps run in one transaction under the migration lock. Nothing copies the data, so take a backup with `pg_dump` first.
@@ -207,7 +247,11 @@ up to date
 - A database newer than the build is refused: Borril never downgrades a database.
 - An empty database is reported and left for the daemon to create on first start.
 
-Exit codes: 0 when up to date, upgraded or checked; 1 when the database can't be read, is newer than the build, or the upgrade fails; 2 for a bad argument. See [Upgrades and backups](/docs/guides/upgrades-and-backups).
+| Exit status | Meaning |
+| --- | --- |
+| 0 | Up to date, upgraded or checked. |
+| 1 | The database can't be read, is newer than the build, or the upgrade fails. |
+| 2 | A bad argument. |
 
 ## Startup checks
 
@@ -219,11 +263,19 @@ Before it serves, the daemon:
 4. Registers the built-in plugins: `python`, `web`, `sandbox` (unless off), `sandbox-net` (with `--sandbox-network`) and `coding` (with `--coding-root`). Then it connects the config file's MCP servers and loads `--plugin` modules.
 5. Recovers turns that a previous daemon left unfinished and reports them to the host as `reaped_orphans` in the [handshake](/docs/reference/protocol#handshake).
 
-It logs one line naming the socket (or `--stdio`), the profile and where it came from, the config file, the database and the providers it registered.
+It then logs one line naming the socket (or `--stdio`), the profile and where it came from, the config file, the database and the providers it registered.
 
 ## Signals and exit status
 
-`SIGINT` or `SIGTERM` starts a graceful shutdown. The daemon stops accepting connections, gives running turns up to 5 seconds to reach a durable point, closes MCP servers, removes the socket file and the temporary sandbox and checkpoint directories, and exits 0. A second signal exits at once with status 130. Turns cut short are recovered on the next start.
+Send `SIGINT` or `SIGTERM` to shut the daemon down gracefully. Turns cut short are recovered on the next start. The daemon:
+
+1. Stops accepting connections.
+2. Gives running turns up to 5 seconds to reach a durable point.
+3. Closes MCP servers.
+4. Removes the socket file and the temporary sandbox and checkpoint directories.
+5. Exits 0.
+
+A second signal exits at once with status 130.
 
 | Status | Meaning |
 | --- | --- |

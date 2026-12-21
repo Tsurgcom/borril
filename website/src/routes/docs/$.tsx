@@ -2,13 +2,15 @@ import { createFileRoute, notFound } from "@tanstack/react-router";
 import { createServerFn } from "@tanstack/react-start";
 import {
   DocsBody,
+  DocsDescription,
   DocsPage,
   DocsTitle,
   MarkdownCopyButton,
   ViewOptionsPopover,
-} from "fumadocs-ui/layouts/docs/page";
+} from "fumadocs-ui/layouts/spacious/page";
 import { Suspense, use } from "react";
 import { getMDXComponents } from "@/components/mdx";
+import { ModelSwap } from "@/components/model-picker";
 import { appName, getPageImageUrl, gitConfig, siteUrl } from "@/lib/shared";
 import { docsClient, source } from "@/lib/source";
 
@@ -65,12 +67,14 @@ const serverLoader = createServerFn({
 function Content({
   path,
   title,
+  description,
   full,
   intro,
   markdownUrl,
 }: {
   path: string;
   title: string;
+  description?: string;
   full?: boolean;
   intro: boolean;
   markdownUrl: string;
@@ -94,9 +98,15 @@ function Content({
             />
           </div>
         </div>
+        {!intro && (
+          <DocsDescription className="mt-3 mb-0 max-w-[74ch] text-pretty">
+            {description}
+          </DocsDescription>
+        )}
       </header>
       <DocsBody>
         <MDX components={getMDXComponents()} />
+        <ModelSwap />
       </DocsBody>
     </DocsPage>
   );

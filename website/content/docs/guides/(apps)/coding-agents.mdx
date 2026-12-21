@@ -3,12 +3,17 @@ title: Build a coding agent
 description: Give an agent file, search and shell tools on a project, run its commands in a sandbox, and restore files after an undo.
 ---
 
-A coding agent reads a project, edits files and runs builds and tests. Borril ships the tools for that as plugins, so you choose a model, point the tools at a directory and decide how much the agent may do without asking. This guide builds one on your own project, then shows the sandboxed alternative, file checkpoints, and the Python and web tools.
+A coding agent reads a project, edits files and runs builds and tests.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+Borril ships the tools for that as plugins: you choose a model, point the tools at a directory and decide how much the agent may do without asking.
 
-```python title="coder.py"
+<Callout type="info">
+To code with Borril rather than build a product on it, use `borril agent`: a ready-made coding agent built on these tools, with a terminal UI, project settings and extensions. See [the coding agent](/docs/cli/coding-agent).
+</Callout>
+
+Point the `coding` plugin at a project and run the agent in a terminal. In Rust, add `borril-plugins` next to `borril-runtime`:
+
+```python tab="Python" title="coder.py"
 import sys
 from pathlib import Path
 
@@ -18,7 +23,7 @@ project = sys.argv[1]
 
 agent = Agent(
     name="coder",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     instructions=(
         "You are a careful software engineer. Read code before you change it. "
         "Run the tests before you call a task done."
@@ -35,14 +40,7 @@ if __name__ == "__main__":
     agent.repl(session="user-42")
 ```
 
-```sh
-ANTHROPIC_API_KEY=sk-ant-... python coder.py ~/projects/support-desk
-```
-
-</Tab>
-<Tab value="Rust">
-
-```rust title="src/main.rs"
+```rust tab="Rust" title="src/main.rs"
 use borril_plugins::{Checkpoints, CodingPlugin, OsSandbox, WebPlugin};
 use borril_runtime::prelude::*;
 
@@ -61,7 +59,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .plugin(WebPlugin::new())
         .agent(
             AgentDef::new("coder")
-                .model("anthropic/claude-sonnet-5-5")
+                .model("openai/gpt-6.3-astra")
                 .instructions(
                     "You are a careful software engineer. Read code before you change it. \
                      Run the tests before you call a task done.",
@@ -87,73 +85,109 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Add `borril-plugins` next to `borril-runtime`.
+Run the Python agent on a project:
 
-</Tab>
-</Tabs>
+```bash
+OPENAI_API_KEY=sk-... python coder.py ~/projects/support-desk
+```
 
-The agent gets `read`, `view_image`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list` and `bash`, all bound to the project directory. In `ask` mode, each call that changes a file or runs a command waits for a person to approve it. The terminal that `repl` opens shows each one and asks.
+The agent gets `read`, `view_image`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list` and `bash`, all bound to the project directory.
 
-<Callout type="info">
-`borril agent` is a ready-made coding agent built on these tools, with a terminal UI, project settings and extensions. Use it if you want to code with Borril rather than build a product on it. See [the coding agent](/docs/cli/coding-agent).
-</Callout>
+In `ask` mode, each call that changes a file or runs a command waits for a person to approve it. The terminal that `repl` opens shows each one and asks.
 
-## Choose where the agent works
+## Choosing where the agent works
 
-Borril has two plugins for agents that run code. They answer different questions.
+Use `coding` for a developer's own assistant on the real files, and `sandbox` for code your users ask for. Tools that touch the host's files are never on by default.
 
 | | `coding` | `sandbox` |
 | --- | --- | --- |
-| Works on | a project directory on the host, the real files | a private workspace per session |
+| When | A developer's own coding assistant | Code your users ask for: scripts, data jobs, generated projects |
+| Works on | A project directory on the host, the real files | A private workspace per session |
 | Tools | `read`, `view_image`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list`, `bash`, `bash_output`, `bash_stop` | `read_file`, `write_file`, `edit_file`, `list_files`, `bash` |
-| Main safeguard | permission rules and review of every change | isolation: the workspace is all it can touch |
-| Bubblewrap | optional second layer for `bash` | required |
-| Network | on, unless the OS sandbox turns it off | off, unless the operator offers `sandbox-net` |
-| Good for | a developer's own coding assistant | code your users ask for: scripts, data jobs, generated projects |
+| Main safeguard | Permission rules and review of every change | Isolation: the workspace is all it can touch |
+| Bubblewrap | Optional second layer for `bash` | Required, but only when a command runs |
+| Network | On, unless the OS sandbox turns it off | Off, unless the operator offers `sandbox-net` |
+| Registered | Only when the operator names a project root, with `--coding-root DIR` on `borrild` or `CodingPlugin::new(root)` in Rust | By every daemon, unless it is started with `--no-sandbox` |
 
-`coding` exists only when the daemon's operator names a project root, with `--coding-root DIR` on `borrild` or `CodingPlugin::new(root)` in Rust. Tools that touch the host's files are never on by default. Every daemon registers `sandbox` unless it is started with `--no-sandbox`; it needs `bwrap` only when a command runs.
+## Working on a project on the host
 
-## Work on a project on the host
+Relative paths resolve against the project root, and `bash` runs there. All writes are atomic. The tools are built for how models edit code:
 
-Relative paths resolve against the project root, and `bash` runs there. The tools are built for how models edit code:
-
-- `read` returns numbered lines, up to 2000 lines or 16 KiB at a time, with an offset to page on. It refuses binary files.
-- `edit` replaces exact text that must occur once, unless `replace_all` is set. `edit_lines` replaces or deletes a 1-based line range guarded by `rev`. `multi_edit` applies several exact replacements to one file, and `multi_edit_lines` applies several non-overlapping line-range replacements against one `rev`, both all or nothing. Writes are atomic.
-- `glob`, `grep` and `list` skip what `.gitignore` and `.ignore` exclude, and the `.git` directory.
-- `bash` runs `bash -c` in its own process group, with a two-minute default timeout the model can raise to ten minutes. A timeout or a cancel kills the whole group. With `run_in_background`, it returns an ID for `bash_output` and `bash_stop`, and a notice tells the model when the command ends.
+| Tool | Behaviour |
+| --- | --- |
+| `read` | Returns numbered lines, up to 2000 lines or 16 KiB at a time, with an offset to page on. Refuses binary files. |
+| `edit` | Replaces exact text that must occur once, unless `replace_all` is set. |
+| `edit_lines` | Replaces or deletes a 1-based line range guarded by `rev`. |
+| `multi_edit` | Applies several exact replacements to one file, all or nothing. |
+| `multi_edit_lines` | Applies several non-overlapping line-range replacements against one `rev`, all or nothing. |
+| `glob`, `grep`, `list` | Skip what `.gitignore` and `.ignore` exclude, and the `.git` directory. |
+| `bash` | Runs `bash -c` in its own process group, with a two-minute default timeout the model can raise to ten minutes. A timeout or a cancel kills the whole group. |
+| `bash_output`, `bash_stop` | Read or stop a command that `bash` started with `run_in_background`, by the ID it returned. A notice tells the model when the command ends. |
 
 ### What the agent may do
 
-Each tool declares the argument permission rules match: the path for file tools, the command for `bash`. So rules such as `edit(src/**)`, `read(~/.ssh/**)=deny` or `bash(cargo test*)` decide calls before a person or the judge sees them. See [permissions](/docs/concepts/permissions) for modes and rules.
+To decide calls before a person or the judge sees them, write permission rules against the argument each tool declares: the path for file tools, the command for `bash`.
 
-On top of the rules:
+For example `edit(src/**)`, `read(~/.ssh/**)=deny` or `bash(cargo test*)`. See [permissions](/docs/concepts/permissions) for modes and rules.
 
-- Writes outside the project root ask for approval. `CodingPlugin::ask_outside_root(true)` makes reads outside it ask too.
-- A path inside the root that leads through a symbolic link to outside it is refused.
-- A path that leads through a symbolic link inside the project, whether a file tool names it or a `bash` command reads it, also meets the rules on its real target. A deny rule there refuses the call. An ask rule there refuses it too, unless a person approved the call, and the model is told to name the real path so the person is asked.
-- The file tools never write inside a `.git` directory, because git runs the hooks kept there.
-- `CodingPlugin::protect_path(path)` refuses every write under a path, whatever the rules say.
-- File contents and command output are untrusted. The model sees them marked as data, and the judge never sees them.
+On top of the rules, the plugin enforces these:
 
-In `auto` mode, known-safe commands such as `ls`, `cat`, `git status` and `git diff` run without the judge. A fixed set of commands always asks a person in every mode but `allow_all`: `sudo`, any `git push`, history rewrites, writes outside the project, global package installs and similar. The [permissions and safety internals](/docs/internals/permissions-and-safety) list both.
+| Case | What happens |
+| --- | --- |
+| A write outside the project root | Asks for approval. `CodingPlugin::ask_outside_root(true)` makes reads outside it ask too. |
+| A path inside the root that leads through a symbolic link to outside it | Refused. |
+| A path through a symbolic link inside the project, named by a file tool or read by a `bash` command | Also meets the rules on its real target. A deny rule there refuses the call. An ask rule there refuses it too, unless a person approved the call, and the model is told to name the real path so the person is asked. |
+| A write inside a `.git` directory | Refused by the file tools, because git runs the hooks kept there. |
+| A write under a path given to `CodingPlugin::protect_path(path)` | Refused, whatever the rules say. |
+| File contents and command output | Untrusted. The model sees them marked as data, and the judge never sees them. |
+
+The permission mode adds two command lists:
+
+| List | Examples | Behaviour |
+| --- | --- | --- |
+| Known-safe commands | `ls`, `cat`, `git status`, `git diff` | Run without the judge in `auto` mode. |
+| Floor commands | `sudo`, any `git push`, history rewrites, writes outside the project, global package installs | Always ask a person, in every mode but `allow_all`. |
+
+The [permissions and safety internals](/docs/internals/permissions-and-safety) list both in full.
 
 ### Run commands in a sandbox
 
-`--coding-sandbox` on `borrild`, or `OsSandbox::new()` in Rust, runs `bash` in [bubblewrap](https://github.com/containers/bubblewrap): the project is writable, the rest of the file system is read-only, and there is no network. Files marked secret, with `CodingPlugin::secret_path` in Rust or `coding_secret_paths` (`--coding-secret-path` on `borrild`) in Python, are hidden from commands nobody approved. `OsSandbox::network(true)`, or `--sandbox-network` on `borrild`, turns the network back on, and `writable_path` adds a directory such as a build cache.
+To run `bash` in [bubblewrap](https://github.com/containers/bubblewrap), pass `--coding-sandbox` to `borrild`, or use `OsSandbox::new()` in Rust. Inside it, the project is writable, the rest of the file system is read-only, and there is no network.
 
-The sandbox is a second layer behind the permission rules, never a replacement. When bubblewrap is missing or can't create a sandbox, commands run without it and each result says why. `OsSandbox::check().await` tells you up front. In plan mode, `bash` runs only in the sandbox with the project read-only, and without one it asks before each command.
+Bubblewrap needs Linux with unprivileged user namespaces. Install the `bubblewrap` package from your distribution, then use `borril doctor` to check that it works:
 
-Bubblewrap needs Linux with unprivileged user namespaces. Install the `bubblewrap` package from your distribution, and run `borril doctor` to check it works.
+```bash
+borril doctor
+```
+
+| Setting | Python or `borrild` | Rust |
+| --- | --- | --- |
+| Hide secret files from commands nobody approved | `coding_secret_paths`, `--coding-secret-path` | `CodingPlugin::secret_path` |
+| Turn the network back on | `--sandbox-network` | `OsSandbox::network(true)` |
+| Add a writable directory, such as a build cache | | `writable_path` |
+
+The sandbox is a second layer behind the permission rules, never a replacement:
+
+| Case | What happens |
+| --- | --- |
+| Bubblewrap is missing or can't create a sandbox | Commands run without it, and each result says why. `OsSandbox::check().await` tells you up front. |
+| Plan mode, with a sandbox | `bash` runs only in the sandbox, with the project read-only. |
+| Plan mode, without a sandbox | `bash` asks before each command. |
 
 ### Project instructions
 
-The plugin loads `AGENTS.md` files into the agent's prompt: the user's own, from `~/.config/borril/AGENTS.md`, then one per directory from the root of the git repository down to the project root. A directory with no `AGENTS.md` contributes its `CLAUDE.md`. Each file is cut at 32 KiB. Files are read when the plugin is registered, so an edit reaches the agent on its next start. Turn loading off with `--no-coding-instructions` or `instruction_files(false)`.
+The plugin loads `AGENTS.md` files into the agent's prompt, in this order:
 
-## Restore files after an undo
+1. The user's own, from `~/.config/borril/AGENTS.md`.
+2. One per directory, from the root of the git repository down to the project root. A directory with no `AGENTS.md` contributes its `CLAUDE.md`.
 
-Undo, redo and edit move only the conversation. To put the files back too, the plugin keeps checkpoints: it snapshots the project's working tree before a turn first changes anything, and again when the turn ends. Snapshots use `git` in a directory of their own, so they never touch the project's `.git`, and they catch changes made by `bash` as well as by the file tools.
+- Each file is cut at 32 KiB.
+- Files are read when the plugin is registered, so an edit reaches the agent on its next start.
+- To turn loading off, pass `--no-coding-instructions`, or `instruction_files(false)` in Rust.
 
-`borrild` keeps checkpoints next to a SQLite database (`coder.db.checkpoints` for `coder.db`), or where `--coding-checkpoints DIR` says. In Rust, pass `Checkpoints::new(dir)`. A relative path is resolved against the working directory of the process. The last 100 turns are kept, up to 2 GiB, and files over 10 MiB are skipped.
+## Restoring files after an undo
+
+Undo, redo and edit move only the conversation. To put the files back too, preview a restore, show the dry run to the person, then apply it:
 
 ```python
 session = agent.session("user-42")
@@ -166,11 +200,32 @@ if not plan["conflicts"]:
     await session.restore_files()
 ```
 
-`restore_files()` with no target makes the files match the conversation's head, which after an undo is the state before the undone turn. A restore touches only files the agent changed. A file that also changed outside the agent since is a conflict, and nothing is restored until you list each conflict in `force=[...]`. A file the agent didn't create is never deleted, so if one sits in a directory that has to become a file again, the restore fails and changes nothing. Show the dry run to the person before you apply it.
+`restore_files()` with no target makes the files match the conversation's head, which after an undo is the state before the undone turn. In Rust, `Session::checkpoints` and `Session::restore_files(RestoreRequest { .. })` do the same.
 
-`session.checkpoints()` lists the turns that can be restored, with the files each changed. To restore before you edit an earlier message, pass `to={"turn_id": ..., "side": "before"}` first, because an edit starts its new turn at once. In Rust, `Session::checkpoints` and `Session::restore_files(RestoreRequest { .. })` do the same.
+| Case | What happens |
+| --- | --- |
+| A file the agent changed | Restored. A restore touches only these. |
+| A file that also changed outside the agent since | A conflict. Nothing is restored until you list each conflict in `force=[...]`. |
+| A file the agent didn't create | Never deleted. If one sits in a directory that has to become a file again, the restore fails and changes nothing. |
 
-## Give each session a private workspace
+- To restore to an earlier turn, list the turns that can be restored, with the files each changed, with `session.checkpoints()`.
+- To restore before you edit an earlier message, pass `to={"turn_id": ..., "side": "before"}` first, because an edit starts its new turn at once.
+
+### How checkpoints are kept
+
+The plugin snapshots the project's working tree before a turn first changes anything, and again when the turn ends.
+
+Snapshots use `git` in a directory of their own, so they never touch the project's `.git`, and they catch changes made by `bash` as well as by the file tools.
+
+| Setting | Value |
+| --- | --- |
+| Location with `borrild` | Next to a SQLite database (`coder.db.checkpoints` for `coder.db`), or `--coding-checkpoints DIR` |
+| Location in Rust | `Checkpoints::new(dir)` |
+| Relative paths | Resolved against the working directory of the process |
+| Turns kept | The last 100, up to 2 GiB |
+| Files skipped | Over 10 MiB |
+
+## Giving each session a private workspace
 
 For code your users ask for, give each session its own Linux workspace instead of your files:
 
@@ -182,7 +237,7 @@ from borril import Agent, Sandbox, TimeSettings
 
 agent = Agent(
     name="coder",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     instructions=(
         "You are a careful software engineer working in your own Linux workspace. "
         "Run your code and its tests before you call a task done."
@@ -198,7 +253,14 @@ if __name__ == "__main__":
     agent.repl(session=sys.argv[1] if len(sys.argv) > 1 else "scratch")
 ```
 
-Each session gets a workspace under `coder.db.sandbox/`, mounted at `/workspace`. It is kept between turns and restarts, and removed after 7 days unused. `bash` runs there in bubblewrap, offline, under limits on CPU time, memory, processes, file size and open files. Its file tools and `bash` run without review, because all they can change is the session's own workspace.
+- Each session gets a workspace under `coder.db.sandbox/`, mounted at `/workspace`.
+- It is kept between turns and restarts, and removed after 7 days unused.
+- `bash` runs there in bubblewrap, offline, under limits on CPU time, memory, processes, file size and open files.
+- Its file tools and `bash` run without review, because all they can change is the session's own workspace.
+
+<Callout type="warn">
+The sandbox needs `bwrap` installed and unprivileged user namespaces. Without them, `bash` fails rather than running unconfined.
+</Callout>
 
 To hand the agent files, or read what it made, use the workspace directory on the host:
 
@@ -208,32 +270,36 @@ workspace = await session.workspace()
 await session.run("Summarise orders.csv by week")
 ```
 
-`Sandbox(read_only_paths=[...])` mounts host directories read-only inside the sandbox, such as a project the agent may copy but not change. The Rust example in the repository, `crates/borril-plugins/examples/coding_agent.rs`, does exactly that with `SandboxPlugin::new(root).read_only_path(project)`.
+| To | Use |
+| --- | --- |
+| Mount host directories read-only, such as a project the agent may copy but not change | `Sandbox(read_only_paths=[...])`. The Rust example in the repository, `crates/borril-plugins/examples/coding_agent.rs`, does this with `SandboxPlugin::new(root).read_only_path(project)`. |
+| Put some agents online | Start the daemon with `--sandbox-network`, or `Sandbox(network=True)` in Python, and enable `sandbox-net` on those agents. With the network on, `bash` is reviewed like any other mutating tool. The `sandbox` plugin itself never has the network. |
+| Cap memory and processes for a whole command instead of per process | A delegated cgroup v2 directory, `Sandbox(cgroup=...)`. |
 
-The `sandbox` plugin never has the network. An operator who wants some agents online starts the daemon with `--sandbox-network`, or `Sandbox(network=True)` in Python, and those agents enable `sandbox-net` instead. With the network on, `bash` is reviewed like any other mutating tool.
+[Plugins](/docs/reference/rust/plugins) lists every limit and its default.
 
-The sandbox needs `bwrap` installed and unprivileged user namespaces. Without them, `bash` fails rather than running unconfined. For whole-command memory and process caps instead of per-process limits, give it a delegated cgroup v2 directory with `Sandbox(cgroup=...)`. [Plugins](/docs/reference/rust/plugins) lists every limit and its default.
+## Running calculations without a shell
 
-## Run calculations without a shell
-
-The `python` plugin gives the agent a Python interpreter for calculations, data processing and short scripts. It runs in an interpreter linked into the daemon, with no files, network or environment, and starts in microseconds. It needs no bubblewrap and no installed Python.
+To give the agent a Python interpreter for calculations, data processing and short scripts, enable the `python` plugin:
 
 ```python
-agent = Agent(model="anthropic/claude-sonnet-5-5", plugins=["python"])
+agent = Agent(model="openai/gpt-6.3-astra", plugins=["python"])
 ```
 
-Each call starts fresh, nothing persists between calls, and imports outside a built-in subset of the standard library (`math`, `statistics`, `json`, `re`, `datetime`, `collections` and others) fail. A call stops after 5 seconds by default. Use `sandbox` when the code needs files, packages or process limits.
+It runs in an interpreter linked into the daemon, with no files, network or environment, and starts in microseconds. It needs no bubblewrap and no installed Python.
 
-## Read the web
+- Each call starts fresh, and nothing persists between calls.
+- Imports outside a built-in subset of the standard library (`math`, `statistics`, `json`, `re`, `datetime`, `collections` and others) fail.
+- A call stops after 5 seconds by default.
 
-The `web` plugin gives the agent `web_fetch`, which reads a page as text: HTML becomes markdown with absolute links. Fetched content is untrusted. A request to a loopback, private or link-local address, such as a service on the developer's own machine, asks a person first in every mode, because a page can steer the model into reaching one. Rules match the URL's host, so `web_fetch(docs.rs)` allows a site and `web_fetch(evil.example)=deny` blocks one.
+Use `sandbox` when the code needs files, packages or process limits.
 
-`web_search` is a built-in tool a Rust agent lists by name, `.tool("web_search")`. It uses the model provider's own search where the catalog says it has one, as Anthropic and OpenAI do.
+## Reading the web
 
-## Next steps
+To let the agent read pages, enable the `web` plugin. It adds `web_fetch`, which reads a page as text. HTML becomes markdown with absolute links.
 
-- [Permissions](/docs/concepts/permissions): modes, rules and the judge.
-- [Secrets](/docs/guides/secrets): how `.env` files and credentials stay out of the model's context.
-- [Approvals](/docs/guides/approvals): answering the questions a coding agent asks.
-- [Plugins](/docs/guides/plugins): the sandbox, Python and web plugins, and writing your own.
-- [Plugins reference](/docs/reference/rust/plugins): every builder method and limit.
+- **Untrusted output.** Fetched content is marked as data.
+- **Private addresses.** A request to a loopback, private or link-local address, such as a service on the developer's own machine, asks a person first in every mode, because a page can steer the model into reaching one.
+- **Rules by host.** Rules match the URL's host, so `web_fetch(docs.rs)` allows a site and `web_fetch(evil.example)=deny` blocks one.
+
+To let a Rust agent search the web, list the built-in `web_search` tool by name, `.tool("web_search")`. It uses the model provider's own search where the catalog says it has one, as Anthropic and OpenAI do.

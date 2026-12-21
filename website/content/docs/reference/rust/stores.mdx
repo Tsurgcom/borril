@@ -3,7 +3,9 @@ title: Stores
 description: The BorrilStore trait, SqliteStore and its options, PostgresStore, schema upgrades, RetentionPolicy and GcStats.
 ---
 
-A store keeps everything durable: sessions and their history, queued messages, suspended turns, schedules, memory, artifacts and traces. Borril ships two stores, `SqliteStore` and `PostgresStore`, behind the `BorrilStore` trait. Most hosts never call a store directly: they pass one to the builder and let the runtime use it. To run on PostgreSQL, see [Use Postgres](/docs/guides/postgres).
+A store keeps everything durable: sessions and their history, queued messages, suspended turns, schedules, memory, artifacts and traces. Borril ships two, `SqliteStore` and `PostgresStore`, behind the `BorrilStore` trait.
+
+Most hosts never call a store directly. Open one, pass it to the builder, and clean up old data with `gc`:
 
 ```rust
 use borril_runtime::prelude::*;
@@ -23,7 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = BorrilRuntime::builder()
         .providers_from_catalog()
         .store(Arc::new(store))
-        .agent(AgentDef::new("support").model("anthropic/claude-sonnet-5-5"))
+        .agent(AgentDef::new("support").model("openai/gpt-6.3-astra"))
         .build()
         .await?;
 
@@ -37,15 +39,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`RuntimeBuilder::sqlite_file(path)` is a shorter way to get a `SqliteStore` with default options.
+For a `SqliteStore` with default options, `RuntimeBuilder::sqlite_file(path)` is shorter. To run on PostgreSQL, see [Use Postgres](/docs/guides/postgres).
 
-## BorrilStore
+## `BorrilStore`
 
-`BorrilStore` is an `async_trait` with methods for every durable operation the runtime makes. Every write that changes an instance is fenced: it carries the lease fence the writer holds, and the store refuses it with `StoreError::FenceLost` if another process has taken the instance over since. That is what makes it safe to run more than one process against one database. See [Durability](/docs/concepts/durability) and [Persistence](/docs/internals/persistence).
+`BorrilStore` is an `async_trait` with a method for every durable operation the runtime makes. The full method list is on [docs.rs](https://docs.rs/borril-runtime/latest/borril_runtime/store/trait.BorrilStore.html).
 
-To write your own backend, implement the trait and run the conformance suite against it: turn on the `conformance` feature of `borril-runtime`, implement `store::conformance::ConformanceBackend` and call `store::conformance::run_conformance` from a test. The full method list is on [docs.rs](https://docs.rs/borril-runtime/latest/borril_runtime/store/trait.BorrilStore.html).
+You can run more than one process against one database.
 
-## SqliteStore
+Every write that changes an instance carries the lease fence its writer holds. The store refuses it with `StoreError::FenceLost` if another process has taken the instance over since. See [Durability](/docs/concepts/durability) and [Persistence](/docs/internals/persistence).
+
+### Writing a backend
+
+Implement the trait, then run the conformance suite against it from a test:
+
+1. Turn on the `conformance` feature of `borril-runtime`.
+2. Implement `store::conformance::ConformanceBackend`.
+3. Call `store::conformance::run_conformance`.
+
+## `SqliteStore`
 
 The default store. It uses WAL mode and keeps one database file.
 
@@ -63,7 +75,7 @@ The default store. It uses WAL mode and keeps one database file.
 
 All return `Result<_, StoreError>`.
 
-### SqliteOptions
+### `SqliteOptions`
 
 | Field | Type | Default | Does |
 | --- | --- | --- | --- |
@@ -71,25 +83,41 @@ All return `Result<_, StoreError>`.
 | `busy_timeout_ms` | `u32` | `5_000` | How long a write waits for a lock held by another connection. |
 | `upgrade` | `UpgradePolicy` | `Automatic` | What opening a file with an older schema does. |
 
-### UpgradePolicy
+### `UpgradePolicy`
+
+What opening a store with an older schema does. A store newer than the build is always refused, and an empty file is always created at the current version.
 
 | Variant | Does |
 | --- | --- |
 | `Automatic` | Upgrades on open. A SQLite file is first copied to `<path>.v<old>.bak` and the copy is checked. The development profile uses this. |
 | `Explicit` | Refuses to open until `borrild upgrade` has run. The production profile uses this: `RuntimeBuilder::build` sets it for `sqlite_file` under `Profile::Production`. |
 
-A store newer than the build is always refused, and an empty file is always created at the current version. `upgrade_file` copies and checks the file, runs every step in one transaction, then runs `PRAGMA integrity_check`, `PRAGMA foreign_key_check` and compares the result with a freshly created database. See [Upgrades and backups](/docs/guides/upgrades-and-backups).
+`upgrade_file` takes these steps:
 
-`SchemaStatus` has `current` (0 for a file with no Borril tables) and `target`. `UpgradeReport` has `from`, `to`, `backup: Option<PathBuf>` and `steps: Vec<String>`.
+1. Copies the file and checks the copy.
+2. Runs every upgrade step in one transaction.
+3. Runs `PRAGMA integrity_check` and `PRAGMA foreign_key_check`.
+4. Compares the result with a freshly created database.
 
-## PostgresStore
+See [Upgrades and backups](/docs/guides/upgrades-and-backups).
 
-Requires the `postgres` feature of `borril-runtime`.
+### `SchemaStatus` and `UpgradeReport`
+
+| Type | Fields |
+| --- | --- |
+| `SchemaStatus` | `current` (0 for a file with no Borril tables) and `target`. |
+| `UpgradeReport` | `from`, `to`, `backup: Option<PathBuf>` and `steps: Vec<String>`. |
+
+## `PostgresStore`
+
+Turn on the `postgres` feature of `borril-runtime`:
 
 ```toml title="Cargo.toml"
 [dependencies]
 borril-runtime = { version = "1.0", features = ["postgres"] }
 ```
+
+Connect with options to keep Borril's tables in their own schema:
 
 ```rust
 use borril_runtime::{BorrilRuntime, PostgresOptions, PostgresStore, RuntimeBuilder};
@@ -117,9 +145,13 @@ async fn postgres_builder() -> Result<RuntimeBuilder, borril_runtime::StoreError
 | `PostgresStore::upgrade(url, &options).await` | Upgrades the schema in one transaction under a migration lock, and checks the result against a freshly created schema. It takes no backup: run `pg_dump` first. |
 | `lock_exclusive().await -> PostgresOwnerLock` | Claims the store for this process alone with a session advisory lock. Fails with `StoreError::AlreadyLeased` when another process holds it. The claim ends when the lock is dropped; `lost().await` waits until its connection closes. |
 
-Every fenced write locks its instance row with `SELECT … FOR UPDATE` in a READ COMMITTED transaction. The URL accepts `sslmode` (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`) and `sslrootcert`. TLS always verifies the server certificate, against `sslrootcert` when given and the Mozilla roots otherwise. Error messages never contain the password.
+Every fenced write locks its instance row with `SELECT … FOR UPDATE` in a READ COMMITTED transaction. Error messages never contain the password.
 
-### PostgresOptions
+### Connection URL
+
+The URL accepts `sslmode` (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`) and `sslrootcert`. TLS always verifies the server certificate, against `sslrootcert` when given and the Mozilla roots otherwise.
+
+### `PostgresOptions`
 
 | Field | Type | Default | Does |
 | --- | --- | --- | --- |
@@ -129,7 +161,7 @@ Every fenced write locks its instance row with `SELECT … FOR UPDATE` in a READ
 
 See [Postgres](/docs/guides/postgres).
 
-## StoreError
+## `StoreError`
 
 | Variant | When |
 | --- | --- |
@@ -142,9 +174,11 @@ See [Postgres](/docs/guides/postgres).
 | `Db(String)` | Any other database error. |
 | `Serde(serde_json::Error)` | Stored JSON could not be read. |
 
-## RetentionPolicy
+## `RetentionPolicy`
 
-What `BorrilRuntime::gc` removes. All fields are public, and `Default` removes nothing.
+What `BorrilRuntime::gc` removes. To remove one user's data entirely, use `Session::delete` or `BorrilRuntime::delete_key` instead. See [Data and privacy](/docs/guides/data-and-privacy).
+
+All fields are public, and `Default` removes nothing.
 
 | Field | Type | Removes |
 | --- | --- | --- |
@@ -159,8 +193,6 @@ What `BorrilRuntime::gc` removes. All fields are public, and `Default` removes n
 
 `RetentionPolicy::all_created_before(cutoff_ms)` turns on everything except `prune_compacted_frames`.
 
-## GcStats
+### `GcStats`
 
 What `gc` removed: `artifacts_deleted`, `traces_deleted`, `durable_events_deleted`, `mailbox_rows_deleted`, `frame_entries_deleted` and `schedules_deleted`, each a `u64`.
-
-To remove one user's data entirely, use `Session::delete` or `BorrilRuntime::delete_key` instead. See [Data and privacy](/docs/guides/data-and-privacy).

@@ -3,9 +3,11 @@ title: Use Postgres
 description: Store sessions in PostgreSQL instead of a SQLite file, and know what behaves differently.
 ---
 
-Borril stores sessions in a SQLite file by default. Use PostgreSQL when you already run Postgres, want the daemon's state off its host, or want managed backups. Point `borrild` at a `postgres://` URL. Agents and the SDK stay the same.
+Borril stores sessions in a SQLite file by default. Use PostgreSQL when you already run Postgres, want the daemon's state off its host, or want managed backups.
 
-```sh
+Point `borrild` at a `postgres://` URL. Agents and the SDK stay the same.
+
+```bash
 borrild --profile production \
   --db postgres://borril@db.internal:5432/borril \
   --db-password-file /etc/borril/db-password \
@@ -13,17 +15,17 @@ borrild --profile production \
   --socket /run/borril/borril.sock
 ```
 
-## Get a borrild with Postgres support
+## Postgres support
 
 Postgres support is a Cargo feature, `postgres`. The `ghcr.io/tsurgcom/borrild` image is built with it. If you build `borrild` yourself, enable it:
 
-```sh
+```bash
 cargo install borrild --features postgres
 ```
 
 A `borrild` built without it refuses a Postgres URL at startup:
 
-```text
+```text title="Output"
 postgres://borril@db.internal/borril: this borrild was built without PostgreSQL support (cargo feature `postgres`)
 ```
 
@@ -34,11 +36,22 @@ Rust hosts that embed the runtime enable the feature on `borril-runtime`:
 borril-runtime = { version = "1.0", features = ["postgres"] }
 ```
 
-## Connect to Postgres
+## Connection
 
-`--db` (or `[daemon] db`, or `BORRIL_DB`) accepts `postgres://` and `postgresql://` URLs. The URL may carry `sslmode` (`disable`, `prefer`, `require`, `verify-ca` or `verify-full`) and `sslrootcert`. TLS always verifies the server's certificate, against `sslrootcert` when you give one and against the Mozilla root certificates otherwise.
+`--db` (or `[daemon] db`, or `BORRIL_DB`) accepts `postgres://` and `postgresql://` URLs. The URL may carry:
 
-Keep the password out of the URL. `--db-password-file FILE` (or `db_password_file` in `[daemon]`) reads it from a file and adds it to the URL inside the daemon, so it never appears in the config file, the environment or the process list:
+- `sslmode`: `disable`, `prefer`, `require`, `verify-ca` or `verify-full`
+- `sslrootcert`
+
+TLS always verifies the server's certificate, against `sslrootcert` when you give one and against the Mozilla root certificates otherwise.
+
+The first connection creates Borril's tables, so the database role needs permission to create tables in its schema.
+
+### Password
+
+Keep the password out of the URL.
+
+`--db-password-file FILE` (or `db_password_file` in `[daemon]`) reads it from a file and adds it to the URL inside the daemon, so it never appears in the config file, the environment or the process list:
 
 ```toml title="/etc/borril/borril.toml"
 profile = "production"
@@ -50,29 +63,38 @@ socket = "/run/borril/borril.sock"
 sandbox_root = "/var/lib/borril/sandbox"
 ```
 
-Make the file readable only by the daemon's user. A trailing newline is ignored. Error messages about the connection never contain the password.
+- Make the file readable only by the daemon's user.
+- A trailing newline is ignored.
+- Error messages about the connection never contain the password.
 
-The first connection creates Borril's tables. The database role needs permission to create tables in its schema.
+### Pool size
 
-### Give each deployment its own schema
+`PostgresOptions::max_connections` sets the pool size, 8 by default.
 
-Borril keeps its tables in the first schema on the connection's `search_path`, usually `public`. To run several independent deployments on one database, give each daemon its own schema with `--db-schema` (or `db_schema` in `[daemon]`). The daemon creates the schema when it is missing, so the role needs permission to create schemas in the database:
+## Schemas
 
-```sh
+Borril keeps its tables in the first schema on the connection's `search_path`, usually `public`.
+
+### A schema per deployment
+
+To run several independent deployments on one database, give each daemon its own schema with `--db-schema` (or `db_schema` in `[daemon]`). The daemon creates the schema when it is missing, so the role needs permission to create schemas in the database:
+
+```bash
 borrild --db postgres://borril@db.internal/borril --db-password-file /etc/borril/db-password \
   --db-schema support_desk --sandbox-root /var/lib/borril/sandbox --profile production
 ```
 
-Pass the same `--db-schema` to `borrild upgrade`. Schema names are lowercase ASCII letters, digits and underscores.
+- Pass the same `--db-schema` to `borrild upgrade`.
+- Schema names are up to 63 lowercase ASCII letters, digits and underscores, starting with a letter or underscore and not with `pg_`.
 
-Without the flag, you can instead give each deployment its own role and set that role's `search_path` to a schema you created:
+Without the flag, you can instead give each deployment its own role, and set that role's `search_path` to a schema you created:
 
 ```sql
 CREATE SCHEMA support_desk AUTHORIZATION borril_support;
 ALTER ROLE borril_support SET search_path = support_desk;
 ```
 
-A Rust host can name the schema directly with `PostgresOptions::schema`. Borril creates the schema when it is missing. Schema names follow the `--db-schema` rule: up to 63 lowercase ASCII letters, digits and underscores, starting with a letter or underscore and not with `pg_`.
+A Rust host can name the schema directly with `PostgresOptions::schema`. Borril creates the schema when it is missing, and the name follows the `--db-schema` rule.
 
 ```rust
 use std::sync::Arc;
@@ -94,21 +116,25 @@ let runtime = BorrilRuntime::builder()
     .await?;
 ```
 
-`PostgresOptions::max_connections` sets the pool size, 8 by default.
+### One daemon per schema
 
-## One daemon per schema
+Each schema has one owner at a time. On startup, `borrild` takes a session-level advisory lock on the schema and holds it on a dedicated connection. A second daemon pointed at the same schema exits:
 
-Each schema has one owner at a time. On startup `borrild` takes a session-level advisory lock on the schema and holds it on a dedicated connection. A second daemon pointed at the same schema exits:
-
-```text
+```text title="Output"
 postgres://borril@db.internal/borril: another borrild is using this database schema
 ```
 
-If the connection that holds the lock closes, for example because the database restarted or the network dropped, the daemon logs `lost the connection that holds this daemon's claim on the store` and exits with status 1. Run it under a supervisor that restarts it, such as the systemd unit or `restart: unless-stopped` in Compose. [Deploy borrild](/docs/guides/deployment) shows both.
+If the connection that holds the lock closes, for example because the database restarted or the network dropped, the daemon logs `lost the connection that holds this daemon's claim on the store` and exits with status 1.
 
-## How Postgres differs from SQLite
+Run it under a supervisor that restarts it, such as the systemd unit or `restart: unless-stopped` in Compose. [Deploy borrild](/docs/guides/deployment) shows both.
 
-The same rules apply on both: every tool call is stored before it runs, and every write is fenced by the session's lease, so no tool runs twice. Postgres enforces this with row locks (`SELECT … FOR UPDATE`) in READ COMMITTED transactions. A few things behave differently:
+## Differences from SQLite
+
+The same rules apply on both: every tool call is stored before it runs, and every write is fenced by the session's lease, so no tool runs twice.
+
+Postgres enforces this with row locks (`SELECT … FOR UPDATE`) in READ COMMITTED transactions.
+
+A few things behave differently:
 
 | | SQLite | Postgres |
 | --- | --- | --- |
@@ -121,27 +147,29 @@ The same rules apply on both: every tool call is stored before it runs, and ever
 | Schema upgrade without the production profile | automatic, with a backup | automatic, in one transaction |
 | `borril agents` and `borril doctor --db` | read the file | not supported |
 
-### Why leases wait
+### Lease recovery
 
-A Postgres advisory lock proves less than a file lock. If a daemon's connection drops, Postgres frees the lock while the old process may still be running. A new daemon therefore doesn't take over the leases the previous one held. It waits for them to expire, then resumes the interrupted turns. Recovery after a crash therefore takes one lease period longer than on SQLite. A clean stop (`SIGTERM`) releases the leases, so a restart during a deploy doesn't wait.
+Recovery after a crash takes one lease period longer than on SQLite. A clean stop (`SIGTERM`) releases the leases, so a restart during a deploy doesn't wait.
+
+A Postgres advisory lock proves less than a file lock. If a daemon's connection drops, Postgres frees the lock while the old process may still be running.
+
+A new daemon therefore doesn't take over the leases the previous one held. It waits for them to expire, then resumes the interrupted turns.
 
 ### No attach socket
 
-On SQLite, the daemon serves an attach socket next to the database so `borril repl` and other terminals of the same user can join a running session. A Postgres database can be shared by processes on several machines, and a Unix socket only reaches one machine, so a daemon on Postgres serves no attach socket. Your application still connects to the daemon's main socket as usual.
+A daemon on Postgres serves no attach socket. Your application still connects to the daemon's main socket as usual.
 
-## Upgrade a Postgres database
+On SQLite, the daemon serves an attach socket next to the database, so `borril repl` and other terminals of the same user can join a running session.
+
+A Postgres database can be shared by processes on several machines, and a Unix socket only reaches one machine.
+
+## Upgrades
 
 In production, a daemon refuses a schema older than its own build until you run `borrild upgrade`. Borril can't copy a Postgres database, so back it up first:
 
-```sh
+```bash
 pg_dump --format=custom --file=borril-before-upgrade.dump "postgres://borril@db.internal/borril"
 borrild upgrade --db postgres://borril@db.internal/borril --db-password-file /etc/borril/db-password
 ```
 
-The steps run in one transaction under a migration lock, so a failed step leaves the schema as it was. [Upgrades and backups](/docs/guides/upgrades-and-backups) covers the full procedure.
-
-## Next steps
-
-- [Deploy borrild](/docs/guides/deployment): the Compose stack runs Postgres and `borrild` together.
-- [Upgrades and backups](/docs/guides/upgrades-and-backups): the full upgrade and rollback procedure.
-- [Stores reference](/docs/reference/rust/stores): `PostgresStore`, `PostgresOptions` and the `BorrilStore` trait.
+The steps run in one transaction under a migration lock, so a failed step leaves the schema as it was. [Upgrades and backups](/docs/guides/upgrades-and-backups) covers the full procedure, and [Stores](/docs/reference/rust/stores) documents `PostgresStore`, `PostgresOptions` and the `BorrilStore` trait.

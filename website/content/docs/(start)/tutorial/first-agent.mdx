@@ -3,18 +3,16 @@ title: Your first agent
 description: Install Borril, define a support agent for the shop and stream its first reply.
 ---
 
-You start by installing Borril and asking the Fern & Field assistant one question. Then you give it the shop's policies and stream its answer to your terminal as the model writes it, which is how a support chat should feel.
+## Installing Borril
 
-## Install Borril
-
-Borril has two parts. The `borril` Python package is the SDK you import. It talks to `borrild`, the daemon that runs the agent loop and stores conversations. Your program starts its own private `borrild`, so the binary only has to be on your `PATH`.
+The `borril` Python package is the SDK you import. It talks to `borrild`, the daemon that runs the agent loop and stores conversations. Your program starts its own private `borrild`, so the binary only has to be on your `PATH`.
 
 <Steps>
 <Step>
 
 Install `borril` and `borrild` into `~/.local/bin`:
 
-```sh
+```bash
 gh auth login
 gh auth setup-git
 gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2
@@ -25,9 +23,9 @@ Check that `borrild` is on your `PATH` with `borrild --help`. If you keep it els
 </Step>
 <Step>
 
-Create a project and install the Python package. It uses only the standard library.
+Create a project and install the Python package, which uses only the standard library:
 
-```sh
+```bash
 mkdir fern-support && cd fern-support
 python3 -m venv .venv && . .venv/bin/activate
 python -m pip install 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
@@ -36,20 +34,20 @@ python -m pip install 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.
 </Step>
 <Step>
 
-Export your API key, as described in the [tutorial overview](/docs/tutorial#before-you-start):
+Export your API key, as described in the [tutorial overview](/docs/tutorial#model):
 
-```sh
-export ANTHROPIC_API_KEY=...
+```bash
+export OPENAI_API_KEY=sk-...
 ```
 
 </Step>
 </Steps>
 
-[Installation](/docs/installation) covers other platforms, the Docker image and `borril doctor`, which checks your setup.
+To check your setup, run `borril doctor`. [Installation](/docs/installation) covers it, other platforms and the Docker image.
 
-## Ask one question
+## Asking one question
 
-First, check that the model answers. An `Agent` is a definition: the model, the instructions and, later, the tools. Create `support.py`:
+Check that the model answers before you build anything. An `Agent` is a definition: the model, the instructions and, later, the tools.
 
 ```python title="support.py"
 import os
@@ -57,7 +55,7 @@ import os
 from borril import Agent
 
 agent = Agent(
-    model=os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5"),
+    model=os.environ.get("BORRIL_MODEL", "openai/gpt-6.3-astra"),
     instructions=(
         "You are the customer support assistant for Fern & Field, "
         "a small online shop that sells houseplants and pots."
@@ -67,21 +65,21 @@ agent = Agent(
 print(agent.ask("Hi! Do you ship to Ireland?"))
 ```
 
-Run it:
-
-```sh
+```bash
 python support.py
 ```
 
-```text
+```text title="Output"
 Yes, Fern & Field can send orders to Ireland. Delivery times depend on ...
 ```
 
-`agent.ask` starts the daemon, runs one turn and returns the reply text. A turn is one message in, the agent's work on it, and one outcome. The model doesn't know the shop's policies yet, so its answer is vague. The next version tells it.
+`agent.ask` starts the daemon, runs one turn and returns the reply text. A turn is one message in, the agent's work on it, and one outcome. The model doesn't know the shop's policies yet, so its answer is vague.
 
-## Stream the reply
+## Streaming the reply
 
-`ask` blocks until the turn ends. A support chat should show the reply as the model writes it, so switch to `agent.stream`, which yields the turn's events as they happen. At the same time, put the shop's policies in the instructions. Replace `support.py` with:
+A support chat should show the reply as the model writes it, and `ask` blocks until the turn ends.
+
+Switch to `agent.stream`, which yields the turn's events as they happen, and put the shop's policies in the instructions. Replace `support.py` with:
 
 ```python title="support.py"
 import asyncio
@@ -89,7 +87,7 @@ import os
 
 from borril import Agent, TextDelta
 
-MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+MODEL = os.environ.get("BORRIL_MODEL", "openai/gpt-6.3-astra")
 
 agent = Agent(
     model=MODEL,
@@ -114,25 +112,23 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-```sh
+```bash
 python support.py
 ```
 
-```text
+```text title="Output"
 Yes, we ship to Ireland. Orders leave our greenhouse within two working days ...
 ```
 
 The answer now states the shop's policy, and it appears a few words at a time.
 
-## What happened
+- **Instructions** carry the shop's policies. Borril puts them in the agent's system prompt, after its own base rules. [Prompts and context](/docs/concepts/prompts-and-context) shows the whole prompt.
+- **`async with agent`** starts the daemon and registers the agent. Inside an `asyncio` program, use it instead of `ask`. Leaving the block stops the private daemon.
+- **`agent.stream`** yields the turn's events. `TextDelta` events carry pieces of the answer. Other events report tool calls, usage, and how the turn ended. The stream ends after the turn's last event. [Events](/docs/concepts/events) lists them all.
 
-Three things changed:
+The agent still forgets everything when the program exits, and it can't see any orders yet.
 
-- The instructions carry the shop's policies. Borril puts them in the agent's system prompt, after its own base rules. [Prompts and context](/docs/concepts/prompts-and-context) shows the whole prompt.
-- `async with agent` starts the daemon and registers the agent. Inside an `asyncio` program, use it instead of `ask`. Leaving the block stops the private daemon.
-- `agent.stream` yields the turn's events. `TextDelta` events carry pieces of the answer. Other events report tool calls, usage, and how the turn ended. The stream ends after the turn's last event. [Events](/docs/concepts/events) lists them all.
-
-## The complete file
+## Complete file
 
 <Accordions>
 <Accordion title="support.py after this page">
@@ -143,7 +139,7 @@ import os
 
 from borril import Agent, TextDelta
 
-MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+MODEL = os.environ.get("BORRIL_MODEL", "openai/gpt-6.3-astra")
 
 agent = Agent(
     model=MODEL,
@@ -170,11 +166,3 @@ asyncio.run(main())
 
 </Accordion>
 </Accordions>
-
-## Next steps
-
-The agent forgets everything when the program exits, and it can't see any orders yet.
-
-- [Give the agent tools](/docs/tutorial/tools): let the model look up orders.
-- [Events](/docs/concepts/events): every event a turn can stream.
-- [Prompts and context](/docs/concepts/prompts-and-context): what the model sees on each turn.

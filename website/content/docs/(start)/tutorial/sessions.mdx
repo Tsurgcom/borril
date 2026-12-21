@@ -3,11 +3,15 @@ title: One session per customer
 description: Give each customer a durable conversation stored in a database file, and pass the host's facts about them with every message.
 ---
 
-Until now every message went to the same conversation, and the agent forgot it when the program exited. On this page each customer gets their own session, stored in a SQLite file. Ada and Grace never see each other's orders, and the assistant remembers both after a restart. You also turn `support.py` into an interactive chat.
+So far every message went to one conversation, which was lost when the program exited.
 
-## Name the agent and give it a database
+Here each customer gets their own session in a SQLite file: Ada and Grace never see each other's orders, and the assistant remembers both after a restart.
 
-A session is one durable conversation between an agent and one user, named by a key you choose. The same key always reaches the same session. For sessions to outlast the program, the agent needs a stable name and a place to store them. Add two arguments to `Agent`:
+## Storing sessions
+
+A session is one durable conversation between an agent and one user, named by a key you choose. The same key always reaches the same session.
+
+To keep sessions after the program exits, give `Agent` a name and a database file:
 
 ```python title="support.py"
 agent = Agent(
@@ -22,7 +26,9 @@ agent = Agent(
 - `db` is the SQLite file the daemon stores conversations in. Without it, the agent keeps everything in memory and loses it when the program stops.
 - `name` identifies the agent across restarts. A restarted program with the same name finds the same stored sessions, even after you change the instructions or the tools.
 
-The agent gets a second tool in the next section, so change "Look orders up with lookup_order" in the instructions to "Look orders up with your tools". This page also needs more imports. Replace the imports at the top of the file:
+The agent gets a second tool in the next section, so change "Look orders up with lookup_order" in the instructions to "Look orders up with your tools".
+
+Replace the imports at the top of the file with the ones this page uses:
 
 ```python title="support.py"
 import argparse
@@ -41,9 +47,11 @@ from borril import (
 )
 ```
 
-## Scope the tools to the customer
+## Customer-scoped tools
 
-The session key is the customer's ID, so the tools can use it to decide what the customer may see. A tool receives the context of the call through its first parameter when that parameter is named `ctx` or `context`, and `ctx.session_key` says whose conversation the call came from. The model never sees that parameter, so it can't pretend to be another customer.
+Use the session key, the customer's ID, to decide what a tool may show.
+
+Name a tool's first parameter `ctx` or `context` to receive the call's context: `ctx.session_key` says whose conversation the call came from. The model never sees that parameter, so it can't pretend to be another customer.
 
 Add a tool that lists the customer's orders, and make `lookup_order` refuse orders that belong to someone else:
 
@@ -80,9 +88,13 @@ def lookup_order(ctx: ToolContext, order_id: str) -> dict:
 
 Your code decides who the customer is and what they may see. The model only chooses which tool to call.
 
-## Tell the agent who it's talking to
+## Host truth
 
-The assistant should greet Ada by name, but the model shouldn't learn her name from the chat, where anyone can type anything. Pass it as host truth: facts your application supplies with a message, which the model treats as true and can't change. Add a small customer table below `MODEL`:
+Host truth is facts your application supplies with a message. The model treats them as true and can't change them.
+
+Use it for what the model shouldn't learn from the chat, where anyone can type anything, such as the customer's name.
+
+Add a small customer table below `MODEL`:
 
 ```python title="support.py"
 CUSTOMERS = {
@@ -105,9 +117,11 @@ async def reply(session: Session, message: str) -> None:
     print()
 ```
 
-`agent.session(key)` returns a `Session`, and `session.stream` works like `agent.stream` did, for that customer only. Borril sends the model only what changed since the session last saw it, so passing the same dict with every message adds nothing to the context. [Prompts and context](/docs/concepts/prompts-and-context) explains where it appears in the model's context.
+`agent.session(key)` returns a `Session`, and `session.stream` works like `agent.stream` did, for that customer only.
 
-## Chat in the terminal
+Pass the same dict with every message: Borril sends the model only what changed since the session last saw it, so a repeat adds nothing to the context. [Prompts and context](/docs/concepts/prompts-and-context) explains where host truth appears in the model's context.
+
+## Terminal chat
 
 To talk to one customer's session at a time, replace `main` and the `asyncio.run(main())` line with a chat loop that picks the customer from the command line:
 
@@ -133,9 +147,9 @@ if __name__ == "__main__":
 
 `input` blocks, so the loop runs it in a thread with `asyncio.to_thread`. That keeps the event loop free for the daemon's tool calls.
 
-## Restart and continue
+## Restarting
 
-Now check that the conversation survives a restart. Talk to Ada's session, then press Ctrl-D to quit:
+Talk to Ada's session, then press Ctrl-D to quit:
 
 ```sh
 python support.py --customer cust-ada
@@ -158,7 +172,9 @@ python support.py --customer cust-ada
 That's your fiddle-leaf fig, order FF-1002, the one held at the Dublin depot.
 ```
 
-The second run answered without calling a tool: the earlier turn, with its tool result, came back from `support.db`. Now try Grace:
+The second run answered without calling a tool: Borril loaded Ada's session from `support.db` when the first message with her key arrived, with the earlier turn and its tool result.
+
+Now try Grace:
 
 ```sh
 python support.py --customer cust-grace
@@ -172,11 +188,14 @@ I couldn't find an order FF-1002 on your account. Could you check the number? Yo
 
 Grace's session has no history with Ada, and the tool refused Ada's order.
 
-## What happened
+### Many sessions
 
-Each customer ID named a separate session, and the daemon stored every turn in `support.db` under it. When the second run sent a message with the same key, Borril loaded that session from the file and the conversation carried on. Borril loads a session when its first message arrives and unloads it from memory when it goes quiet. A hibernated session costs nothing until its next message, so you can keep one per customer without counting them. [Agents and sessions](/docs/concepts/agents-and-sessions) explains how.
+Keep one session per customer without counting them. Borril unloads a session from memory when it goes quiet, and a hibernated session costs nothing until its next message. [Agents and sessions](/docs/concepts/agents-and-sessions) explains how.
 
-To start a customer over while you experiment, delete `support.db`. In an application, `session.delete()` erases one customer's conversation, and `agent.delete_user(key)` erases everything stored under their key.
+### Starting over
+
+- While you experiment, delete `support.db` to start every customer over.
+- In an application, `session.delete()` erases one customer's conversation, and `agent.delete_user(key)` erases everything stored under their key.
 
 ## The complete file
 
@@ -199,7 +218,7 @@ from borril import (
     tool,
 )
 
-MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+MODEL = os.environ.get("BORRIL_MODEL", "openai/gpt-6.3-astra")
 
 CUSTOMERS = {
     "cust-ada": {"name": "Ada", "customer_since": 2024},
@@ -312,9 +331,3 @@ if __name__ == "__main__":
 
 </Accordion>
 </Accordions>
-
-## Next steps
-
-- [Approve refunds](/docs/tutorial/approvals): let the assistant issue refunds, but only with a person's approval.
-- [Agents and sessions](/docs/concepts/agents-and-sessions): how sessions load, hibernate and stay apart.
-- [Data and privacy](/docs/guides/data-and-privacy): delete a customer's conversation or everything stored under their key.

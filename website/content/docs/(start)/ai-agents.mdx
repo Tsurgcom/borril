@@ -1,51 +1,44 @@
 ---
 title: Use Borril with AI coding agents
-description: Give Claude Code, Codex and other coding agents the Borril skill and plain-text docs so they write correct Borril code.
+description: Give Claude Code, Codex and other coding agents the Borril skill, the docs MCP server and plain-text docs so they write correct Borril code.
 ---
 
-Coding agents write better Borril code when they can read Borril's API instead of guessing it. Borril publishes an agent skill and a plain-text copy of these docs for that purpose.
+## Borril skill
 
-## Install the Borril skill
+Install the skill so your coding agent writes Borril code from the current API:
 
-The Borril skill is a folder in the [Agent Skills](https://agentskills.io) format: a `SKILL.md` file with short instructions, plus reference files for getting started, the Python SDK, the Rust runtime, the CLI, deployment and troubleshooting. The agent reads `SKILL.md` when a task involves Borril and opens a reference file only when it needs one.
-
-The skill lives in the Borril repository at [`skills/borril/`](https://github.com/Tsurgcom/borril/tree/master/skills/borril). Copy that folder into your project:
-
-```sh
-git clone --depth 1 https://github.com/Tsurgcom/borril /tmp/borril
-mkdir -p .claude/skills
-cp -r /tmp/borril/skills/borril .claude/skills/
+```bash
+npx skills add Tsurgcom/Borril
 ```
 
-Where the folder goes depends on the tool:
+Add `-g` to install it for all your projects. After you upgrade Borril, run `npx skills update borril`.
 
-| Tool | Folder |
-| --- | --- |
-| Claude Code | `.claude/skills/borril/` in the project, or `~/.claude/skills/borril/` for all projects |
-| Other tools that read `.agents/skills` | `.agents/skills/borril/` |
+## Docs MCP server
 
-Commit the folder so everyone on the project gets the same version. When you upgrade Borril, copy the skill again from the matching release.
+Connect the MCP server to let the agent search these docs and read any page:
 
-The entry file is also served at [`https://borril.com/skills/borril/SKILL.md`](https://borril.com/skills/borril/SKILL.md), so an agent can read it without a local copy.
+```bash
+claude mcp add --transport http borril-docs https://borril.com/api/mcp
+```
 
-## Point an agent at the docs
+Other tools take the URL in their MCP config:
 
-Every docs page has a Markdown version. Add `.md` to the page URL:
+```json title=".cursor/mcp.json"
+{
+  "mcpServers": {
+    "borril-docs": {
+      "url": "https://borril.com/api/mcp"
+    }
+  }
+}
+```
+
+## Plain-text docs
+
+Add `.md` to any page URL to get it as Markdown. `llms.txt` lists every page, and `llms-full.txt` holds all of them in one file:
 
 ```text
 https://borril.com/docs/quickstart.md
+https://borril.com/llms.txt
+https://borril.com/llms-full.txt
 ```
-
-The site also serves two files in the [llms.txt](https://llmstxt.org) format:
-
-| URL | Contains |
-| --- | --- |
-| [`/llms.txt`](https://borril.com/llms.txt) | An index of every page with its title, description and URL, grouped by section. Each section links its own full-text file, such as `/docs/guides/llms-full.txt`. |
-| [`/llms-full.txt`](https://borril.com/llms-full.txt) | The full text of every page in one file. |
-
-Give an agent `llms.txt` when it can fetch pages on demand, and `llms-full.txt` when you want to load all of the docs into its context at once. The copy button at the top of each page puts that page's Markdown on your clipboard.
-
-## Next steps
-
-- [Installation](/docs/installation): install the binaries, the Python SDK or the Rust crates.
-- [Quickstart](/docs/quickstart): build a first agent with a tool and a durable session.

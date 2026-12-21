@@ -3,7 +3,13 @@ title: borril run and borril repl
 description: Run one turn of an agent defined in a Python or JSON file from a script, or chat with it in a terminal.
 ---
 
-`borril run` and `borril repl` work on an agent defined in a file. `run` sends one message, prints the outcome and exits with a status a script can branch on. `repl` opens the [interactive terminal](/docs/cli/terminal) on the same agent. Both continue the same durable conversation, so you can start a turn in a script and finish it in a terminal. A [turn](/docs/concepts/turns) is one message in, the agent's work on it, and one outcome.
+Use `borril run` to send an agent one message from a script, and `borril repl` to chat with it in the [interactive terminal](/docs/cli/terminal).
+
+Both work on an agent defined in a file and continue the same durable conversation, so you can start a turn in a script and finish it in a terminal.
+
+## Running one turn
+
+Define an agent in a Python file:
 
 ```python title="support.py"
 from borril import Agent, tool
@@ -23,21 +29,25 @@ def refund_order(order_id: str, reason: str) -> str:
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     instructions="You help customers of a small online shop.",
     tools=[lookup_order, refund_order],
 )
 ```
 
+Then send it a message:
+
 ```sh
 borril run support.py -m "Where is order A-1001?"
 ```
 
-```text
+```text title="Output"
 ⏺ lookup_order({"order_id":"A-1001"})
 Order A-1001 shipped with DHL.
 borril: created support.borril.db to keep the users of support.py; keep it out of git with a `*.borril.db*` line in .gitignore
 ```
+
+`run` sends one message as a [turn](/docs/concepts/turns), prints the outcome and exits with a status a script can branch on.
 
 The reply goes to stdout. The tool call line, reasoning and notices go to stderr, so `borril run ... > reply.txt` captures only the answer.
 
@@ -53,26 +63,28 @@ The reply goes to stdout. The tool call line, reasoning and notices go to stderr
 
 ### Python files
 
-`borril` starts Python as a child process. The child loads the file, registers the agent and serves its tools, while the native binary runs the runtime and draws the output. The file is loaded as a module, not as `__main__`, so an `if __name__ == "__main__":` block doesn't run.
-
 If the file defines several agents, name one:
 
 ```text
 borril: support.py defines several agents (agent, triage); pick one with --agent NAME or support.py:<name>
 ```
 
-An `Agent` without `name=` gets a name made from the file stem and the variable, such as `support_agent`. Give agents an explicit `name` so the name stays the same when you rename the file.
+Give each agent an explicit `name`, so the name stays the same when you rename the file. An `Agent` without `name=` gets a name made from the file stem and the variable, such as `support_agent`.
+
+The file is loaded as a module, not as `__main__`, so an `if __name__ == "__main__":` block doesn't run.
+
+`borril` starts Python as a child process: the child loads the file, registers the agent and serves its tools, while the native binary runs the runtime and draws the output.
 
 The interpreter is `--python PATH`, else `$BORRIL_PYTHON`, else the active virtual environment, else `python3`. It must be able to import the `borril` package. `borril doctor` checks this.
 
 ### JSON files
 
-A JSON agent has no tools of its own. Use it for an agent that needs only a model, a prompt, skills and built-in plugins:
+Use a JSON file for an agent that needs only a model, a prompt, skills and built-in plugins. A JSON agent has no tools of its own.
 
 ```json title="writer.json"
 {
   "name": "release-notes",
-  "model": "anthropic/claude-sonnet-5-5",
+  "model": "openai/gpt-6.3-astra",
   "purpose": "Write release notes for each version of the shop's app.",
   "instructions": "Write in plain English. Group changes by area.",
   "skills": ["skills"],
@@ -82,17 +94,23 @@ A JSON agent has no tools of its own. Use it for an agent that needs only a mode
 }
 ```
 
-`name` and `model` are required. `model` and each entry of `switchable_models` must be `provider/model`. `skills` lists directories of skill folders, relative to the JSON file. [The agent file reference](/docs/reference/agent-file) describes every field.
+- `name` and `model` are required.
+- `model` and each entry of `switchable_models` must be `provider/model`.
+- `skills` lists directories of skill folders, relative to the JSON file.
 
-## Which database
+[The agent file reference](/docs/reference/agent-file) describes every field.
 
-Unless the agent names its own database or you pass `--db`, a file agent keeps its users in `STEM.borril.db` beside the file, or in `$BORRIL_HOME/STEM.borril.db` when `BORRIL_HOME` is set. A Python agent names its own database with `Agent(db=...)`. Every command on the same file, user and database reaches the same conversation.
+## Databases
 
 Add `*.borril.db*` to `.gitignore`. The pattern covers the database, its lock and its WAL files.
 
-`--temp` runs in memory and keeps nothing. `--user`, `--write` and `--temp` work as described in [Users and databases](/docs/cli#an-agent-is-a-definition-and-a-user).
+A file agent keeps its users in `STEM.borril.db` beside the file, or in `$BORRIL_HOME/STEM.borril.db` when `BORRIL_HOME` is set. A Python agent can name its own database with `Agent(db=...)`, and `--db` overrides both.
 
-## borril run
+Every command on the same file, user and database reaches the same conversation.
+
+`--temp` runs in memory and keeps nothing. `--user`, `--write` and `--temp` work as described in [Users and databases](/docs/cli#users).
+
+## `borril run`
 
 ```sh
 borril run [OPTIONS] FILE
@@ -103,6 +121,8 @@ The message comes from `-m`, else from stdin:
 ```sh
 git log --oneline v1.0..HEAD | borril run writer.json
 ```
+
+`--model` changes the model the agent is registered with for this run. `--no-reasoning` and `--no-tools` only affect text output.
 
 ### Options
 
@@ -128,19 +148,32 @@ git log --oneline v1.0..HEAD | borril run writer.json
 | `--no-tools` | Hide tool calls. |
 | `--theme THEME` | Terminal colour theme preset. Interactive sessions use `$BORRIL_THEME`, then `[ui] theme`, then `ansi` when this is omitted; one-turn runs validate only an explicit `--theme`. |
 
-`--model` changes the model the agent is registered with for this run. `--no-reasoning` and `--no-tools` only affect text output.
+### Held databases
 
-`borril run` never attaches to another process. If a terminal or an app holds the database, it exits with status 2 instead of waiting. When a Python agent's host attaches to the running owner and can't run the turn, it says:
+`borril run` never attaches to another process. If a terminal or an app holds the database, it exits with status 2 instead of waiting.
+
+When a Python agent's host attaches to the running owner and can't run the turn, it says:
 
 ```text
 borril: the database is held by another process; use borril chat, borril agent or borril repl for interactive use
 ```
 
-For a JSON agent the message names the database's lock, which another process holds. If the holder doesn't answer on its attach socket, the error says so.
+For a JSON agent, the message names the database's lock, which another process holds. If the holder doesn't answer on its attach socket, the error says so.
 
-## One-turn options
+### Exit status
 
-These options belong to `borril run` and to `borril chat` and `borril agent` when they run one turn.
+| Status | Meaning |
+| --- | --- |
+| `0` | The turn completed. |
+| `1` | The turn failed. |
+| `2` | Usage or configuration error, or the database is held by another process. |
+| `3` | The turn is suspended and waits for a person. |
+| `130` | Interrupted. Borril cancels the turn before it exits. |
+| `129`, `131`, `143` | Stopped by `SIGHUP`, `SIGQUIT` or `SIGTERM`. Borril cancels the turn before it exits. |
+
+## Answering from a script
+
+These options belong to `borril run`, and to `borril chat` and `borril agent` when they run one turn.
 
 ### Approvals
 
@@ -150,7 +183,7 @@ A tool with `permission="ask"` [suspends](/docs/concepts/permissions) the turn u
 borril run support.py -m "Refund A-1001, it arrived damaged"
 ```
 
-```text
+```text title="Output"
 ⏸ Approve tool 'refund_order'?
   ⏺ refund_order A-1001
     {
@@ -160,15 +193,17 @@ borril run support.py -m "Refund A-1001, it arrived damaged"
 borril: turn suspended awaiting tool_approval (interaction approve_call_52df…); resume it with --approve or --reject REASON
 ```
 
-For an edit, the call is followed by up to 40 lines of its diff; for other calls, up to 12 lines of pretty-printed arguments are shown. Longer output ends with a `… N more lines` note, and `--json` keeps every argument in the report's `payload`. The terminal's `e` shortcut to explain a call is interactive-only.
+For an edit, the call is followed by up to 40 lines of its diff. For other calls, up to 12 lines of pretty-printed arguments are shown.
 
-The turn stays suspended in the database. Nothing runs until you answer, even across restarts. Resume it with `--approve`:
+Longer output ends with a `… N more lines` note, and `--json` keeps every argument in the report's `payload`. The terminal's `e` shortcut to explain a call is interactive-only.
+
+The turn stays suspended in the database, and nothing runs until you answer, even across restarts. Resume it with `--approve`:
 
 ```sh
 borril run support.py --approve
 ```
 
-```text
+```text title="Output"
 ⏺ refund_order({"order_id":"A-1001","reason":"damaged"})
 Refunded A-1001.
 ```
@@ -179,13 +214,14 @@ Or refuse it with a reason the model reads:
 borril run support.py --reject "Ask a manager first"
 ```
 
-`--approve` and `--reject` act on the pending request of that user's agent. On an agent with nothing pending they fail with status 2. A new message sent to an agent that is still waiting doesn't start a turn. `run` reports the pending request and exits with status 3.
+- `--approve` and `--reject` act on the pending request of that user's agent. On an agent with nothing pending they fail with status 2.
+- A new message sent to an agent that is still waiting doesn't start a turn. `run` reports the pending request and exits with status 3.
 
 ### Dialog answers
 
 When an agent asks a person a question, the turn suspends on a dialog. `run` prints each question with its options and exits with status 3:
 
-```text
+```text title="Output"
   colour: Which colour should the banner be? [red=Red, blue=Blue]
 borril: turn waits for an answer (interaction ask_…); answer it with --answer QUESTION=OPTION or --answer-text QUESTION=TEXT, or decline with --reject REASON
 ```
@@ -200,11 +236,11 @@ Repeat `--answer` for each question. Separate several options for one question w
 
 ## JSON output
 
-### --json
+### `--json`
 
-`--json` prints one object on stdout when the turn ends. A completed turn:
+Pass `--json` to get one object on stdout when the turn ends. A completed turn:
 
-```json
+```json title="Output"
 {
   "cost_usd": 0.00018,
   "instance_id": "support:ada",
@@ -236,9 +272,11 @@ Repeat `--answer` for each question. Separate several options for one question w
 | `output` | The turn's output: the text, or structured output when the agent has an output schema. |
 | `usage` | Token counts for the turn. |
 
+#### Suspended turns
+
 A turn that waits for a person (exit status 3) reports what it waits for. `kind` is `tool_approval` for an approval, and `dialog` holds the questions and options that `--answer` refers to:
 
-```json
+```json title="Output"
 {
   "status": "suspended",
   "instance_id": "support:ada",
@@ -273,48 +311,42 @@ A turn that waits for a person (exit status 3) reports what it waits for. `kind`
 }
 ```
 
-A failed turn (exit status 1) has `"status": "failed"`, a `code` naming the failure, such as `ModelFatal` (see [failure codes](/docs/concepts/turns#outcomes)), a `detail` message and `usage`. A verifier gate failure has `"code": "GateFailed"`, its diagnostics in `detail`, and the rejected draft in `last_draft`; text output prints both the diagnostics and the last draft. An interrupted turn has `"status": "interrupted"`.
+#### Failed and interrupted turns
 
-### --jsonl
+- A failed turn (exit status 1) has `"status": "failed"`, a `code` naming the failure, such as `ModelFatal` (see [failure codes](/docs/concepts/turns#outcomes)), a `detail` message and `usage`.
+- A verifier gate failure has `"code": "GateFailed"`, its diagnostics in `detail`, and the rejected draft in `last_draft`. Text output prints both the diagnostics and the last draft.
+- An interrupted turn has `"status": "interrupted"`.
 
-`--jsonl` streams the turn as it runs. Stdout holds only JSON objects, one per line, each flushed as it is written:
+### `--jsonl`
+
+Pass `--jsonl` to stream the turn as it runs. Stdout holds only JSON objects, one per line, each flushed as it is written:
 
 1. A `start` line with `agent`, `user`, `model`, `protocol_version` and `borril_version`.
 2. One `event` line per agent event, as `{"type":"event","event":{...}}`. The `event` object is exactly what the daemon's `agent.event` notification carries, with the same redaction and cleaning. `message_delta` events stream the reply as it arrives.
 3. A `result` line with every field of the `--json` report and `"type":"result"`.
 
-```text
-{"agent":"support","borril_version":"1.1.2","model":"anthropic/claude-sonnet-5-5","protocol_version":"0.17","type":"start","user":"ada"}
+```text title="Output"
+{"agent":"support","borril_version":"1.1.2","model":"openai/gpt-6.3-astra","protocol_version":"0.17","type":"start","user":"ada"}
 {"event":{"port_id":"chat","turn_id":"turn_545b…","type":"turn_started"},"type":"event"}
 {"event":{"source":{"kind":"host"},"steer":false,"text":"Where is order A-1001?","turn_id":"turn_545b…","type":"user_message"},"type":"event"}
 {"event":{"call_id":"call_e83a…","delta":"{\"order_id\": \"A-1001\"}","index":0,"stream_gen":1,"tool_name":"lookup_order","turn_id":"turn_545b…","type":"tool_call_args_delta"},"type":"event"}
-{"event":{"context":{…},"cost_usd":0.00009,"model":"claude-sonnet-5-5","provider":"anthropic","step_index":1,"turn_id":"turn_545b…","turn_spend":{…},"type":"usage","usage":{…}},"type":"event"}
+{"event":{"context":{…},"cost_usd":0.00009,"model":"gpt-6.3-astra","provider":"openai","step_index":1,"turn_id":"turn_545b…","turn_spend":{…},"type":"usage","usage":{…}},"type":"event"}
 {"event":{"args":{"order_id":"A-1001"},"call_id":"call_e83a…","item_id":"tool_call_e83a…","tool_name":"lookup_order","turn_id":"turn_545b…","type":"tool_call_started"},"type":"event"}
 {"event":{"call_id":"call_e83a…","duration_ms":1,"is_error":false,"item_id":"tool_call_e83a…","result":{"carrier":"DHL","order_id":"A-1001","status":"shipped"},"tool_name":"lookup_order","turn_id":"turn_545b…","type":"tool_call_finished"},"type":"event"}
 {"event":{"item_id":"msg_turn_545b…_2","stream_gen":1,"turn_id":"turn_545b…","type":"message_start"},"type":"event"}
 {"event":{"delta":"Order A-1001 shipped with DHL.","item_id":"msg_turn_545b…_2","stream_gen":1,"turn_id":"turn_545b…","type":"message_delta"},"type":"event"}
 {"event":{"item_id":"msg_turn_545b…_2","stream_gen":1,"text":"Order A-1001 shipped with DHL.","turn_id":"turn_545b…","type":"message_end"},"type":"event"}
-{"event":{"context":{…},"cost_usd":0.00009,"model":"claude-sonnet-5-5","provider":"anthropic","step_index":2,"turn_id":"turn_545b…","turn_spend":{…},"type":"usage","usage":{…}},"type":"event"}
+{"event":{"context":{…},"cost_usd":0.00009,"model":"gpt-6.3-astra","provider":"openai","step_index":2,"turn_id":"turn_545b…","turn_spend":{…},"type":"usage","usage":{…}},"type":"event"}
 {"event":{"outcome":{"Completed":{"output":"Order A-1001 shipped with DHL.","usage":{…}}},"turn_id":"turn_545b…","type":"turn_finished"},"type":"event"}
 {"cost_usd":0.00018,"instance_id":"support:ada","output":"Order A-1001 shipped with DHL.","status":"completed","template_id":"support","text":"Order A-1001 shipped with DHL.","turn_id":"turn_545b…","type":"result","usage":{…},"user":"ada"}
 ```
 
-A turn that waits for approval ends on a `result` line whose `status` is `suspended`, and `borril` exits with status 3. A run that fails before its turn prints only `{"type":"error","message":"..."}` instead, with the usual exit status, and no `start` or `result` line. The event types are listed in [Events](/docs/concepts/events) and their wire form in the [protocol reference](/docs/reference/protocol#notifications).
+- A turn that waits for approval ends on a `result` line whose `status` is `suspended`, and `borril` exits with status 3.
+- A run that fails before its turn prints only `{"type":"error","message":"..."}`, with the usual exit status, and no `start` or `result` line.
 
-## Exit status
+The event types are listed in [Events](/docs/concepts/events) and their wire form in the [protocol reference](/docs/reference/protocol#notifications).
 
-`borril run` maps the turn's outcome to its exit status:
-
-| Status | Meaning |
-| --- | --- |
-| `0` | The turn completed. |
-| `1` | The turn failed. |
-| `2` | Usage or configuration error, or the database is held by another process. |
-| `3` | The turn is suspended and waits for a person. |
-| `130` | Interrupted. Borril cancels the turn before it exits. |
-| `129`, `131`, `143` | Stopped by `SIGHUP`, `SIGQUIT` or `SIGTERM`. Borril cancels the turn before it exits. |
-
-## borril repl
+## `borril repl`
 
 ```sh
 borril repl [OPTIONS] FILE
@@ -322,7 +354,7 @@ borril repl [OPTIONS] FILE
 
 `repl` opens your agent, shows the last exchanges and continues the conversation in the [interactive terminal](/docs/cli/terminal). The header names the file, the agent, the user and where the user came from, and the database:
 
-```text
+```text title="Output"
 ● support.py · agent support · user ada (login name) · support.borril.db
 / for commands · @ for files · /help for keys · Ctrl+G edits in $VISUAL or $EDITOR
 ┄ earlier messages not shown ┄
@@ -333,11 +365,18 @@ Refunded A-1001.
 ›
 ```
 
-The prompt appears before Python has finished loading the agent, and what you type is kept until the agent is registered.
+You can type before Python has finished loading the agent. What you type is kept until the agent is registered.
 
-If another process already holds the database, such as your app or another `borril repl`, this terminal attaches to it and the Python child exits, because the owner already serves the tools. If that owner exits, `repl` takes the database over and recovery resumes any turn the owner left. See [Attach to a running agent](/docs/cli/attach).
+To open the same terminal from your own script, call `Agent.repl()` in Python. See the [Python reference](/docs/reference/python/agent).
 
-When stdin or stdout is not a terminal, a Python agent runs in the Python SDK's line-by-line chat instead. A JSON agent needs a terminal. Use `borril run` to send it one message.
+### Held databases and other users
+
+- If another process already holds the database, such as your app or another `borril repl`, this terminal attaches to it and the Python child exits, because the owner already serves the tools. If that owner exits, `repl` takes the database over and recovery resumes any turn the owner left. See [Attach to a running agent](/docs/cli/attach).
+- Without `--write`, `repl` opens another user's agent read-only. It opens without provider credentials, offers only the read commands, and refuses input, `/connect` and project-hook trust prompts.
+
+### Without a terminal
+
+When stdin or stdout is not a terminal, a Python agent runs in the Python SDK's line-by-line chat instead. A JSON agent needs a terminal: use `borril run` to send it one message.
 
 ### Options
 
@@ -354,7 +393,3 @@ When stdin or stdout is not a terminal, a Python agent runs in the Python SDK's 
 | `--no-reasoning` | Hide the model's reasoning. |
 | `--no-tools` | Hide tool calls. |
 | `--theme THEME` | Terminal colour theme preset. Interactive sessions use `$BORRIL_THEME`, then `[ui] theme`, then `ansi` when this is omitted; one-turn runs validate only an explicit `--theme`. |
-
-Without `--write`, `repl` opens another user's agent read-only: it opens without provider credentials, offers only the read commands, and refuses input, `/connect` and project-hook trust prompts.
-
-`Agent.repl()` in Python opens the same terminal from your own script. See the [Python reference](/docs/reference/python/agent).

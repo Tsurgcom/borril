@@ -5,7 +5,9 @@ description: The published findings behind each of Borril's design decisions, wh
 
 Each of Borril's main design decisions answers a problem that research or production engineering has already described. This page pairs each decision with its evidence, and says where the evidence stops.
 
-Borril makes agents more reliable to run, not more capable. A model that misreads a task makes the same mistake inside Borril. What Borril changes is what happens around that mistake. The turn is stored, it ends in a defined outcome, it can be replayed, and it doesn't repeat a side effect.
+Borril makes agents more reliable to run, not more capable. A model that misreads a task makes the same mistake inside Borril.
+
+What Borril changes is what happens around that mistake. The turn is stored, it ends in a defined outcome, it can be replayed, and it doesn't repeat a side effect.
 
 | Decision | The problem | Evidence |
 | --- | --- | --- |
@@ -21,7 +23,9 @@ Borril makes agents more reliable to run, not more capable. A model that misread
 - **MAST** (Cemri et al., 2025) studied over 1,600 annotated traces from seven multi-agent frameworks. It found 14 distinct failure modes in three groups: system design, misalignment between agents, and task verification. The annotators agreed closely (κ = 0.88).
 - **AgentBench** (Liu et al., 2023) evaluated models in eight environments. It traced failures mainly to poor long-term reasoning, decision-making and instruction following.
 
-**What Borril does.** Every turn ends in one of a fixed set of [outcomes](/docs/concepts/turns#outcomes) with a failure code, instead of an exception somewhere in your stack. Because the kernel is deterministic, a turn recorded once replays the same way, so a failure can be reproduced and turned into a regression test without calling a model. [Testing](/docs/guides/testing) shows how.
+**What Borril does.** Every turn ends in one of a fixed set of [outcomes](/docs/concepts/turns#outcomes) with a failure code, instead of an exception somewhere in your stack.
+
+Because the kernel is deterministic, a turn recorded once replays the same way, so a failure can be reproduced and turned into a regression test without calling a model. [Testing](/docs/guides/testing) shows how.
 
 **What it doesn't do.** These failures come mostly from the model's reasoning. A runtime can make them visible and repeatable, not rarer.
 
@@ -31,7 +35,9 @@ Borril makes agents more reliable to run, not more capable. A model that misread
 - Stripe's idempotency keys exist so that "you can safely retry it with the same idempotency key, and the customer is charged only once" ([Leach, 2017](https://stripe.com/blog/idempotency)).
 - Event sourcing records "all changes to an application state as a sequence of events", so state can be rebuilt after the fact ([Fowler, 2005](https://martinfowler.com/eaaDev/EventSourcing.html)).
 
-**What Borril does.** It writes each tool call to the database before the tool runs, and never runs a stored call a second time. A message sent with an idempotency key runs once, however often the host retries it. A lease fences every write, so a stalled process can't record a call twice. [Durability](/docs/concepts/durability) has the details.
+**What Borril does.** It writes each tool call to the database before the tool runs, and never runs a stored call a second time.
+
+A message sent with an idempotency key runs once, however often the host retries it. A lease fences every write, so a stalled process can't record a call twice. [Durability](/docs/concepts/durability) has the details.
 
 **What it doesn't do.** Durable execution engines choose to retry an interrupted step. Borril chooses not to, so recovery is left to your app. [Compared to alternatives](/docs/why/alternatives#a-tool-call-cut-off-by-a-crash) weighs the two choices.
 
@@ -50,9 +56,15 @@ Borril makes agents more reliable to run, not more capable. A model that misread
 - Simon Willison's "lethal trifecta" names the dangerous combination: access to private data, exposure to untrusted content, and the ability to communicate externally ([Willison, 2025](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/)).
 - The OWASP Top 10 for LLM applications (2025) lists prompt injection, sensitive information disclosure, excessive agency and unbounded consumption. For excessive agency it recommends: "Utilise human-in-the-loop control to require a human to approve high-impact actions before they are taken" ([OWASP LLM06](https://genai.owasp.org/llmrisk/llm062025-excessive-agency/)).
 
-**What Borril does.** [Permission rules](/docs/concepts/permissions) decide whether each call runs, asks a person, goes to a judge model or is refused. Approvals suspend the turn durably. Credentials in tool output are [masked](/docs/guides/secrets) before the model or the database sees them. Spend limits cap each turn and each user's day, and shell and file tools can run in a sandbox.
+**What Borril does.** [Permission rules](/docs/concepts/permissions) decide whether each call runs, asks a person, goes to a judge model or is refused. Approvals suspend the turn durably.
 
-**What it doesn't do.** No runtime can stop prompt injection. Masking catches only credentials it recognises, a judge model is itself a model that can be fooled, and an approval is only as good as the person giving it. These controls limit the damage an injected instruction can do. They don't make injection impossible.
+Credentials in tool output are [masked](/docs/guides/secrets) before the model or the database sees them. Spend limits cap each turn and each user's day, and shell and file tools can run in a sandbox.
+
+**What it doesn't do.** No runtime can stop prompt injection. These controls limit the damage an injected instruction can do. They don't make injection impossible:
+
+- Masking catches only credentials it recognises.
+- A judge model is itself a model that can be fooled.
+- An approval is only as good as the person giving it.
 
 ## Idle conversations should cost nothing
 

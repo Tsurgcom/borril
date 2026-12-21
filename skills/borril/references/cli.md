@@ -19,11 +19,11 @@ To serve agents to programs instead of a terminal, run the daemon on its own: `b
 | `borril agent` | The built-in coding agent for the current project. |
 | `borril completions SHELL` | Print a completion script (`bash`, `elvish`, `fish`, `powershell`, `zsh`). |
 
-**Keys.** The CLI never reads provider keys from the environment: `ANTHROPIC_API_KEY` and the other catalog key variables are ignored (a terminal offers a one-time import) and removed before any child process starts. Store keys with `borril connect PROVIDER` or `/connect` in the TUI; they live in the OS keychain, else in an owner-only `credentials.toml` in the data directory. A run with no stored key for its model's provider exits 2 and names the `borril connect` command. The CLI passes stored keys to the catalog providers of a Python agent file; a custom provider the file registers with `api_key_env` naming a catalog variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...) gets the stored key only for that provider's own API and origin, so a gateway needs a variable of its own, read from the environment. `borrild`, the Python SDK run directly and Rust embedders still read the environment.
+**Keys.** The CLI never reads provider keys from the environment: `OPENAI_API_KEY` and the other catalog key variables are ignored (a terminal offers a one-time import) and removed before any child process starts. Store keys with `borril connect PROVIDER` or `/connect` in the TUI; they live in the OS keychain, else in an owner-only `credentials.toml` in the data directory. A run with no stored key for its model's provider exits 2 and names the `borril connect` command. The CLI passes stored keys to the catalog providers of a Python agent file; a custom provider the file registers with `api_key_env` naming a catalog variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...) gets the stored key only for that provider's own API and origin, so a gateway needs a variable of its own, read from the environment. `borrild`, the Python SDK run directly and Rust embedders still read the environment.
 
 ```sh
-borril connect anthropic                                    # paste the key; not echoed
-pass show anthropic | borril connect anthropic              # or pipe it from a password manager
+borril connect openai                                       # paste the key; not echoed
+pass show openai | borril connect openai                    # or pipe it from a password manager
 borril connect ollama --base-url http://127.0.0.1:11434/v1  # a local provider: a base URL, no key
 borril connect --list                                       # what is stored, never the values
 ```
@@ -85,10 +85,10 @@ Opens the agent, shows the last exchanges and continues the conversation. If a h
 ```json
 {
   "name": "coach",
-  "model": "anthropic/claude-sonnet-5-5",
+  "model": "openai/gpt-6.3-astra",
   "purpose": "Help the user train for their first half marathon.",
   "instructions": "Plan weekly runs and adjust them to how the user feels.",
-  "switchable_models": ["anthropic/claude-opus-4-5"],
+  "switchable_models": ["anthropic/claude-opus-5-5"],
   "plugins": ["python"],
   "skills": ["skills"],
   "max_steps": 20

@@ -5,71 +5,156 @@ description: How Borril streams from model providers, retries failures, counts c
 
 `borril-providers` translates requests into each provider’s wire format and converts its response stream into events. `borril-runtime` decides when to summarize a long conversation.
 
-## The model
+## Providers
 
-Providers, models, capabilities and prices are data, read from a JSON catalog (`borril-providers/data/models.default.json`) that users can layer and override. Only the wire adapters are code: one for Anthropic, one for OpenAI-compatible chat completions and one for the OpenAI Responses API. New models appear every week, and adding one, or pointing at a local server, needs no release.
+### Providers are data
 
-<Flow>
+Providers, models, capabilities and prices are data, read from a JSON catalog (`borril-providers/data/models.default.json`) that users can layer and override. Adding a model, or pointing at a local server, needs no release.
 
-1. **Kernel** `Effect::CallModel` carries the `ProjectedRequest`.
-2. **Runtime** Reserve the worst-case spend and open a provider session.
-3. **Adapter** Render system instructions, tools, messages and cache markers. POST the request and pass the event stream through `SseParser` and the dialect handler.
-4. **Provider events** Emit text and reasoning deltas, reasoning blocks, tool calls and argument deltas, usage, completion or errors.
-5. **Runtime** Forward live agent events and return `ModelCompleted` or `ModelFailed` to the kernel.
+Only the wire adapters are code:
 
-</Flow>
+- Anthropic
+- OpenAI-compatible chat completions
+- the OpenAI Responses API
 
-## Streaming
+```mermaid
+sequenceDiagram
+  participant K as Kernel
+  participant R as Runtime
+  participant A as Adapter
+  participant P as Provider
+  K->>R: Effect::CallModel
+  Note over R: Reserve spend, open session
+  R->>A: ProjectedRequest
+  A->>P: POST request
+  P-->>A: Event stream
+  A-->>R: Provider events
+  R->>K: ModelCompleted or ModelFailed
+```
 
-`SseParser` (`borril-providers/src/sse.rs`) is an incremental server-sent events parser. It accepts any line ending, joins multi-line `data:` fields, and refuses an event larger than 16 MiB instead of growing without bound. `drive_sse_stream` (`borril-providers/src/http_common.rs`) feeds its events to a per-provider dialect handler that emits `ProviderEvent`s. A stream that stays silent past the idle timeout (120 s by default) fails, and so does a request whose response headers take longer than 300 s to arrive; both count as network errors and are retried. Connecting has its own 15 s timeout.
+- `Effect::CallModel` carries the `ProjectedRequest`. The runtime reserves the worst-case spend before opening a provider session.
+- The adapter renders system instructions, tools, messages and cache markers, then passes the event stream through `SseParser` and the dialect handler.
+- Provider events are text and reasoning deltas, reasoning blocks, tool calls and argument deltas, usage, completion or errors. The runtime forwards live agent events as they arrive.
 
-Tool arguments arrive in pieces. Each piece becomes a `ToolCallArgsDelta`, which the runtime forwards to subscribers as display data so a terminal can show a file being written while the model writes it. The kernel never sees the pieces. It receives the complete call in `ModelCompleted`. If the assembled arguments are not valid JSON, because the stream was cut, `parse_tool_arguments` returns a marker for truncated arguments, and the kernel settles the call as an error without running it.
+### Streaming
 
-## Wire tool-result projection
+`SseParser` (`borril-providers/src/sse.rs`) is an incremental server-sent events parser. It:
 
-Tool results stay structured JSON in the durable frame log and in `ProjectedBlock::ToolResult`, but `format_value_text` (`borril-providers/src/http_common.rs`) renders common multiline tool payloads as plain text with real newlines and compact metadata headers when building provider requests: file reads (with leading line-number padding stripped and `rev=...` in the header), command outputs (`bash`/`bash_output`, with ANSI escape sequences stripped and `\r` progress bars collapsed), search result lists (`grep` matches grouped by file path when multiple lines match in the same file, plus `glob`/`list`), compacted observation stubs, unchanged-observation deduplication stubs, and structured objects with multiline text fields. For results wrapped in `<untrusted_data>`, the rendered body is re-passed through tag neutralization before re-wrapping so untrusted content can never spoof wrapper tags.
+- accepts any line ending
+- joins multi-line `data:` fields
+- refuses an event larger than 16 MiB instead of growing without bound
 
-## Errors and retries
+`drive_sse_stream` (`borril-providers/src/http_common.rs`) feeds its events to a per-provider dialect handler that emits `ProviderEvent`s.
 
-Adapters classify every failure into a `ModelError` (`borril-kernel/src/events.rs`): rate limit, overload, network, context overflow, runaway repetition, content filter, invalid request, or authentication. HTTP status, the `retry-after` and `x-should-retry` headers, and known error texts for quota and context overflow decide the class.
+| Timeout | Default | On expiry |
+| --- | --- | --- |
+| Connect | 15 s | Its own timeout, separate from the others |
+| Response headers | 300 s | Network error, retried |
+| Idle stream | 120 s | Network error, retried |
+
+### Tool arguments
+
+Tool arguments arrive in pieces. Each piece becomes a `ToolCallArgsDelta`, which the runtime forwards to subscribers as display data, so a terminal can show a file being written while the model writes it.
+
+The kernel never sees the pieces; it receives the complete call in `ModelCompleted`.
+
+If the stream was cut and the assembled arguments are not valid JSON, `parse_tool_arguments` returns a marker for truncated arguments. The kernel settles the call as an error without running it.
+
+### How tool results are sent
+
+Tool results stay structured JSON in the durable frame log and in `ProjectedBlock::ToolResult`. When building provider requests, `format_value_text` (`borril-providers/src/http_common.rs`) renders common multiline payloads as plain text with real newlines and compact metadata headers:
+
+| Result | Rendering |
+| --- | --- |
+| File reads | Leading line-number padding stripped, `rev=...` in the header |
+| Command output (`bash`, `bash_output`) | ANSI escape sequences stripped, `\r` progress bars collapsed |
+| `grep` | Matches grouped by file path when several lines match in the same file |
+| `glob`, `list` | Plain text list |
+| Compacted observation stubs | Plain text |
+| Unchanged-observation deduplication stubs | Plain text |
+| Structured objects with multiline text fields | Text fields with real newlines |
+
+For results wrapped in `<untrusted_data>`, the rendered body passes through tag neutralization again before it is re-wrapped, so untrusted content can never spoof wrapper tags.
+
+### Errors and retries
+
+Adapters classify every failure into a `ModelError` (`borril-kernel/src/events.rs`):
+
+- rate limit
+- overload
+- network
+- context overflow
+- runaway repetition
+- content filter
+- invalid request
+- authentication
+
+The class comes from the HTTP status, the `retry-after` and `x-should-retry` headers, and known error texts for quota and context overflow.
 
 The retry policy lives in the kernel, not in the adapters, so it is the same for every provider and testable without a network:
 
 | Error | Kernel response |
 | --- | --- |
 | Rate limit, overload, network | Retry up to `max_model_retries` (default 3) with exponential backoff, capped at 120 s, honouring `retry-after`. Then fail over to the fallback model, if any. |
-| Context overflow | Try Stage 1 mechanical pruning once; if the retry still overflows (or pruning cannot reclaim enough headroom), escalate to Stage 2 compaction once and retry. |
+| Context overflow | Try Stage 1 mechanical pruning once. If the retry still overflows, or pruning cannot reclaim enough headroom, escalate to Stage 2 compaction once and retry. |
 | Content filter | Fail over to the fallback model, else fail. |
 | Runaway repetition | Stop the stream, record a notice, end the turn. |
 | Invalid request, authentication | Fail the turn. |
 
 A retry waits in `BackoffWait` and is driven by a `ScheduleBackoff` effect. It does not count as a step.
 
-## Context accounting
+## Context
 
-The kernel needs to know how large the next request will be without calling a tokenizer. `FrameLog` (`borril-kernel/src/frame.rs`) keeps two measures:
+### Context accounting
+
+The kernel estimates the size of the next request without calling a tokenizer. `FrameLog` (`borril-kernel/src/frame.rs`) keeps two measures:
 
 - A rough estimate from the byte size of each visible entry.
 - A usage anchor: after each model call, the provider's reported input and output tokens, the sequence of the last entry they covered, and the ratio of the real count to the rough estimate, clamped between 0.5 and 1.6.
 
-With an anchor, the estimate is the anchored count plus the rough size of newer entries scaled by the ratio. Without one, as after an undo, a compaction or a reload, it falls back to the rough estimate plus the static prefix. An undo that hides the anchored entries clears the anchor, so a stale count never survives a head move.
+With an anchor, the estimate is the anchored count plus the rough size of newer entries, scaled by the ratio. Without one, as after an undo, a compaction or a reload, it is the rough estimate plus the static prefix.
+
+An undo that hides the anchored entries clears the anchor, so a stale count never survives a head move.
 
 The compaction threshold is the model's context window minus a reserve (`compact_reserve_tokens`). The window comes from the catalog or from `max_context_tokens`.
 
-## Compaction
+### Compaction stages
 
-Compaction runs in two stages so bulky tool outputs can be reclaimed cheaply before asking a model to summarize, while keeping every compacted observation recoverable verbatim via `read_artifact`.
+Compaction runs in two stages. Stage 1 reclaims bulky tool outputs cheaply, before Stage 2 asks a model to summarize. Every compacted observation stays recoverable verbatim through `read_artifact`.
 
 ### Stage 1: mechanical observation pruning
 
-When a model call would cross the compaction threshold—or on a first `ContextOverflow`—`select_mechanical_pruning` (`borril-kernel/src/frame.rs`) inspects tool results strictly before the `compact_keep_recent_tokens` verbatim tail (never touching `load_skill` results or already-stubbed entries). It ranks superseded `read`, `list` and `glob` results first, then older large observations (`>= 1024` bytes), and selects candidates only when pruning frees enough budget to avoid thrashing.
+Stage 1 runs when a model call would cross the compaction threshold, or on a first `ContextOverflow`. It never runs mid-epoch under the threshold, so normal turns keep their prompt-cache hits.
 
-The kernel emits `Effect::PruneContext`. The runtime persists each candidate verbatim as a multiline text artifact (`art_bk_<instance>_<seq>_<hash>`, where `<instance>` is a short hash of the session, bookmark key `obs:<seq>`), resets stateful provider continuations with `CONTEXT_PRUNED_RESET`, and returns `KernelEvent::ContextPruned` with compact `compacted_observation` stubs. The kernel appends `FrameEntryKind::ContextEdit` entries—which `project_request` and token estimation apply without deleting history—and proceeds straight to `Effect::CallModel` with zero LLM summary calls. Stage 1 never runs mid-epoch under the threshold, so normal turns keep their prompt-cache hits. If Stage 1 cannot reclaim enough tokens, fails (`ContextPruningFailed`), or a retried call still overflows, the kernel escalates to Stage 2.
+`select_mechanical_pruning` (`borril-kernel/src/frame.rs`) inspects tool results strictly before the `compact_keep_recent_tokens` verbatim tail. It never touches `load_skill` results or entries already stubbed. It ranks candidates:
+
+1. Superseded `read`, `list` and `glob` results.
+2. Older large observations, of 1024 bytes or more.
+
+It selects candidates only when pruning frees enough budget to avoid thrashing.
+
+```mermaid
+sequenceDiagram
+  participant K as Kernel
+  participant R as Runtime
+  K->>R: Effect::PruneContext
+  Note over R: Persist candidates as artifacts
+  Note over R: Reset provider continuations
+  R->>K: KernelEvent::ContextPruned
+  Note over K: Append ContextEdit entries
+  K->>R: Effect::CallModel
+```
+
+- Each candidate is stored verbatim as a multiline text artifact, `art_bk_<instance>_<seq>_<hash>`, where `<instance>` is a short hash of the session, with bookmark key `obs:<seq>`.
+- Stateful provider continuations are reset with `CONTEXT_PRUNED_RESET`. `KernelEvent::ContextPruned` carries compact `compacted_observation` stubs.
+- `project_request` and token estimation apply the `FrameEntryKind::ContextEdit` entries without deleting history. The kernel goes straight to `Effect::CallModel` with no summary call.
+
+The kernel escalates to Stage 2 when Stage 1 cannot reclaim enough tokens, fails (`ContextPruningFailed`), or a retried call still overflows.
 
 ### Stage 2: when summarization runs
 
-- **In the turn.** A model call that passes the threshold after Stage 1 is skipped or insufficient compacts via Stage 2. A context overflow that persists after Stage 1 (or has no prunable observations) does the same, once per turn.
-- **Ahead, in the background.** A turn that ends within `compact_ahead_percent` of the threshold starts a summary right after its answer is committed. The next message does not wait for it. The summary is swapped in when no turn is running. A turn that reaches the threshold first waits for that summary instead of starting another.
+- **In the turn.** A model call that passes the threshold, when Stage 1 is skipped or not enough, compacts with Stage 2. So does a context overflow that persists after Stage 1 or has no prunable observations, once per turn.
+- **Ahead, in the background.** A turn that ends within `compact_ahead_percent` of the threshold starts a summary right after its answer is committed. The next message does not wait for it. The summary is swapped in when no turn is running, and a turn that reaches the threshold first waits for it instead of starting another.
 - **On request.** The host can ask for a summary with instructions for what it keeps. It waits for a running turn and is refused while a turn is suspended.
 - **While idle.** See [Idle compaction](#idle-compaction).
 
@@ -77,34 +162,80 @@ A conversation usually crosses the threshold at the start of a turn, after the u
 
 ### Where to cut
 
-`select_compaction_cut` walks back from the newest entry until the kept tail holds at least `compact_keep_recent_tokens`. Everything before the tail is a candidate. The cut never separates a tool call from its result: it moves to a point where every call before it has its result before it too. A history too short to cut is left alone.
+`select_compaction_cut` walks back from the newest entry until the kept tail holds at least `compact_keep_recent_tokens`. Everything before the tail is a candidate.
+
+The cut never separates a tool call from its result: it moves to a point where every call before it has its result before it too. A history too short to cut is left alone.
 
 ### How the summary is written
 
-Before requesting a Stage 2 summary, the runtime persists durable multiline bookmark artifacts for large tool observations in the compacted span (reusing any Stage 1 stubs) and appends a bookmark manifest to the compaction prompt. Both cached and transcript paths use a rolling six-section schema (`Goal & Constraints`, `Completed Work & Decisions`, `Files & State`, `Disproven Approaches & Open Issues`, `Recoverable Bookmarks`, `Exact Identifiers & Next Steps`). If the summarizer omits the bookmarks section, `ensure_bookmarks_in_summary` deterministically appends `## Recoverable Bookmarks` so the `artifact_id` handles are never lost.
+Before requesting a Stage 2 summary, the runtime persists durable multiline bookmark artifacts for large tool observations in the compacted span, reusing any Stage 1 stubs. It appends a bookmark manifest to the compaction prompt.
 
-<Branches>
+Both the cached and the transcript paths use a rolling six-section schema:
 
-- **Likely cache hit** Reuse the conversation’s request and cache key on the serving model. Append the structured summary instruction and bookmark manifest.
-- **Cold cache, overflow or failed attempt** Cap the transcript to a token budget. Ask the utility model for the structured summary and fall back to the serving model if needed.
+1. `Goal & Constraints`
+2. `Completed Work & Decisions`
+3. `Files & State`
+4. `Disproven Approaches & Open Issues`
+5. `Recoverable Bookmarks`
+6. `Exact Identifiers & Next Steps`
 
-</Branches>
+If the summarizer omits the bookmarks section, `ensure_bookmarks_in_summary` appends `## Recoverable Bookmarks`, so the `artifact_id` handles are never lost.
 
-With a warm cache the history is read at the cache price, so a summary costs about two ordinary turns and sees every message verbatim. With a cold cache, resending would pay full price for the whole history, so a capped transcript is cheaper. `borril-runtime/src/compaction.rs` caps each transcript entry and the whole prompt, scaled to the model's window. If no summary can be written at all, `deterministic_fallback_digest` emits a structured digest (`Prior Summary`, `Files & State`, `Recent Errors`, `Recoverable Bookmarks`, `Recent Activity`).
+```mermaid
+flowchart LR
+  Q{Likely cache hit?} -- yes --> W[Serving model, same request]
+  Q -- "no: cold, overflow or failed" --> C[Capped transcript, utility model]
+```
 
-Compaction moves the checkpoint forward and leaves older entries stored. The checkpoint, summary and baselines are persisted only when the summary is swapped in, so the stored checkpoint always matches the baselines each commit writes. Compaction calls count against the turn's spend cap.
+- **Likely cache hit:** reuse the conversation’s request and cache key on the serving model, and append the structured summary instruction and bookmark manifest.
+- **Cold cache, overflow or failed attempt:** cap the transcript to a token budget, then ask the utility model for the structured summary, falling back to the serving model if needed.
+
+With a warm cache, the history is read at the cache price, so a summary costs about two ordinary turns and sees every message verbatim.
+
+With a cold cache, resending would pay full price for the whole history, so a capped transcript is cheaper.
+
+`borril-runtime/src/compaction.rs` caps each transcript entry and the whole prompt, scaled to the model's window. If no summary can be written at all, `deterministic_fallback_digest` emits a structured digest: `Prior Summary`, `Files & State`, `Recent Errors`, `Recoverable Bookmarks` and `Recent Activity`.
+
+Compaction moves the checkpoint forward and leaves older entries stored. The checkpoint, summary and baselines are persisted only when the summary is swapped in, so the stored checkpoint always matches the baselines each commit writes.
+
+Compaction calls count against the turn's spend cap.
 
 ### Idle compaction
 
-After a turn leaves a large context, the runtime persists a deadline shortly before the provider's prompt cache would expire. At that deadline the idle-compaction sweeper wakes the agent, even from hibernation or after a restart, and writes a summary from the warm cache. A message before the deadline cancels it, and a missed deadline is skipped. Idle compaction never uses a transcript, because a cold summary would pay for the whole prefix to save nothing. It is timed by each provider's documented cache lifetime, and a provider without a fixed lifetime is never compacted while idle. No request is ever sent only to keep a cache warm.
+After a turn leaves a large context, the runtime persists a deadline shortly before the provider's prompt cache would expire.
+
+At that deadline, the idle-compaction sweeper wakes the agent, even from hibernation or after a restart, and writes a summary from the warm cache.
+
+- A message before the deadline cancels it.
+- A missed deadline is skipped.
+- Idle compaction never uses a transcript, because a cold summary would pay for the whole prefix to save nothing.
+- It is timed by each provider's documented cache lifetime. A provider without a fixed lifetime is never compacted while idle.
+- No request is ever sent only to keep a cache warm.
 
 ## Caching
 
-Every rule about the log serves the prompt cache. The request is projected in three layers, a static prefix, an epoch snapshot and an append-only tail (see [Persistence](/docs/internals/persistence#the-log-is-append-only)), so each request extends the one before it byte for byte. Late context is appended, never inserted. The tool list stays the same for the whole conversation, and a turn at its step limit keeps its tools rather than changing the prefix.
+### A stable prefix
 
-Adapters place cache markers where the provider supports them. The Anthropic adapter marks the system blocks, the last tool definition and the last block of the conversation with `cache_control`, using a one-hour TTL when extended retention is configured. The OpenAI Responses adapter sends a `prompt_cache_key` per conversation. Reasoning blocks from another provider are dropped and an adapter replays only its own.
+Every rule about the log serves the prompt cache. The request is projected in three layers, a static prefix, an epoch snapshot and an append-only tail (see [Persistence](/docs/internals/persistence#the-log-is-append-only)). Each request extends the one before it byte for byte.
 
-Switching a conversation's model is an explicit cache epoch: the system prompt, tools and frozen core profile stay identical, so switching back while the old model's cache is warm finds it there. The regression suite renders every request through every adapter and fails if one does not extend an earlier one (see [Evaluation](/docs/internals/evaluation)).
+- Late context is appended, never inserted.
+- The tool list stays the same for the whole conversation.
+- A turn at its step limit keeps its tools rather than changing the prefix.
+
+### Cache markers
+
+Adapters place cache markers where the provider supports them:
+
+- The Anthropic adapter marks the system blocks, the last tool definition and the last block of the conversation with `cache_control`. It uses a one-hour TTL when extended retention is configured.
+- The OpenAI Responses adapter sends a `prompt_cache_key` per conversation.
+
+Reasoning blocks from another provider are dropped; an adapter replays only its own.
+
+### Switching models
+
+Switching a conversation's model is an explicit cache epoch. The system prompt, tools and frozen core profile stay identical, so switching back while the old model's cache is warm finds it there.
+
+The regression suite renders every request through every adapter and fails if one does not extend an earlier one (see [Evaluation](/docs/internals/evaluation)).
 
 ## Limits
 

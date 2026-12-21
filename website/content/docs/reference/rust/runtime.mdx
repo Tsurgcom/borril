@@ -3,7 +3,7 @@ title: Runtime
 description: BorrilRuntime, RuntimeBuilder, RuntimeConfig and RuntimeError, sessions, turn input and results, and the AgentEvent stream.
 ---
 
-`BorrilRuntime` runs agent turns inside your process. You build one with `RuntimeBuilder`, open a `Session` per user, and send it messages. Every item on this page is in `borril_runtime`, and most are in its [prelude](/docs/reference/rust#the-prelude). For how sessions and turns behave, see [Agents and sessions](/docs/concepts/agents-and-sessions).
+`BorrilRuntime` runs agent turns inside your process. Build one with `RuntimeBuilder`, open a `Session` per user, and send it messages:
 
 ```rust
 use borril_providers::ScriptedProvider;
@@ -14,10 +14,10 @@ use std::sync::Arc;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = BorrilRuntime::builder()
         .provider(Arc::new(ScriptedProvider::new(
-            "anthropic",
+            "openai",
             vec![ScriptedProvider::text("Hello! How can I help?")],
         )))
-        .agent(AgentDef::new("support").model("anthropic/claude-sonnet-5-5"))
+        .agent(AgentDef::new("support").model("openai/gpt-6.3-astra"))
         .build()
         .await?;
 
@@ -29,11 +29,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-## RuntimeBuilder
+Every item on this page is in `borril_runtime`, and most are in its [prelude](/docs/reference/rust#prelude). For how sessions and turns behave, see [Agents and sessions](/docs/concepts/agents-and-sessions).
 
-`BorrilRuntime::builder()` and `RuntimeBuilder::new()` return a builder with an in-memory SQLite store, the built-in model catalog, the `development` profile and no providers. Every method takes `self` and returns `Self`, except `limit`, which returns `Result<Self, RuntimeError>`.
+## `RuntimeBuilder`
 
-Without the builder, `BorrilRuntime::new(store, hygiene)`, `with_telemetry(store, hygiene, telemetry)`, `with_telemetry_and_catalog(store, hygiene, telemetry, catalog)` and `with_telemetry_and_catalog_and_maintenance(store, hygiene, telemetry, catalog, maintenance)` build a runtime over an existing store; the last one with `maintenance = false` is for read-only or inspection runtimes, such as one over `SqliteStore::open_file_read_only` or `PostgresStore::connect_read_only`, so opening the store starts no work of its own.
+`BorrilRuntime::builder()` and `RuntimeBuilder::new()` return a builder with these defaults:
+
+- an in-memory SQLite store
+- the built-in model catalog
+- the `development` profile
+- no providers
+
+Every method takes `self` and returns `Self`, except `limit`, which returns `Result<Self, RuntimeError>`.
+
+### Without the builder
+
+These constructors build a runtime over a store you already opened:
+
+- `BorrilRuntime::new(store, hygiene)`
+- `with_telemetry(store, hygiene, telemetry)`
+- `with_telemetry_and_catalog(store, hygiene, telemetry, catalog)`
+- `with_telemetry_and_catalog_and_maintenance(store, hygiene, telemetry, catalog, maintenance)`
+
+Use the last one with `maintenance = false` for read-only or inspection runtimes, such as one over `SqliteStore::open_file_read_only` or `PostgresStore::connect_read_only`. Opening the store then starts no work of its own.
 
 ### Storage
 
@@ -83,7 +101,9 @@ When exactly one provider is registered, an agent may name its model without a p
 | `max_subagent_fanout(usize)` | Caps the subagents that run at once under one root instance. |
 | `agent_schedule_limits(max_active, min_delay)` | Bounds the wake-ups an agent sets itself. 32 active and 60 seconds by default. |
 
-A production runtime needs a durable store: `build` fails with an in-memory store, and it opens a SQLite file that needs a schema upgrade only after `borrild upgrade` has run. See [Production](/docs/guides/production).
+<Callout type="warn" title="Production needs a durable store">
+  Under the production profile, `build` fails with an in-memory store. It opens a SQLite file that needs a schema upgrade only after `borrild upgrade` has run. See [Production](/docs/guides/production).
+</Callout>
 
 ### Timeouts and sweeps
 
@@ -99,15 +119,21 @@ A production runtime needs a durable store: `build` fails with an in-memory stor
 | `speculative_execution(bool)` | `false` | Starts calls of speculative-safe tools before the model's reply finishes. |
 | `scrub_tags(tags)` | none | XML-like tags removed from the model's streamed text. |
 
-### build
+### `build`
 
 ```rust
 pub async fn build(self) -> Result<BorrilRuntime, RuntimeError>
 ```
 
-Opens the store, registers providers, tools, plugins and agents, recovers instances that a previous process left mid-turn, and starts the background sweeps. It fails with `RuntimeError::UnknownProvider` when an agent's model names a provider that is not registered, with `RuntimeError::Validation` when an agent names an unknown tool or plugin, two tools of one name differ, a time zone is unknown, or the production profile has no durable store, and with `RuntimeError::Store` when the store can't be opened.
+Opens the store, registers providers, tools, plugins and agents, recovers instances that a previous process left mid-turn, and starts the background sweeps.
 
-## RuntimeConfig
+| Error | When |
+| --- | --- |
+| `RuntimeError::UnknownProvider` | An agent's model names a provider that is not registered. |
+| `RuntimeError::Validation` | An agent names an unknown tool or plugin, two tools of one name differ, a time zone is unknown, or the production profile has no durable store. |
+| `RuntimeError::Store` | The store can't be opened. |
+
+## `RuntimeConfig`
 
 `runtime.config()` returns a snapshot of the settings the builder sets. All fields are public.
 
@@ -129,11 +155,15 @@ Opens the store, registers providers, tools, plugins and agents, recovers instan
 | `exclusive_store` | `bool` | `false` |
 | `allow_all_confirmed` | `bool` | `false` |
 
-A running runtime changes some of these with `set_tool_timeout`, `set_max_tool_timeout`, `set_hook_timeout`, `set_hitl_proxy_timeout`, `set_max_subagent_fanout`, `set_speculative_execution`, `set_scrub_tags`, `set_exclusive_store`, `set_allow_all_confirmed` and `set_limits`. `limits()` returns the active profile and every limit with where its value came from.
+To change some of these on a running runtime, call `set_tool_timeout`, `set_max_tool_timeout`, `set_hook_timeout`, `set_hitl_proxy_timeout`, `set_max_subagent_fanout`, `set_speculative_execution`, `set_scrub_tags`, `set_exclusive_store`, `set_allow_all_confirmed` or `set_limits`.
 
-## BorrilRuntime
+`limits()` returns the active profile and every limit with where its value came from.
 
-`BorrilRuntime` is cheap to clone: clones share one runtime. Methods that address one conversation take an `&InstanceId`, which is `InstanceId::new(agent_name, key)`. Most hosts use the same methods through [`Session`](#session) instead.
+## `BorrilRuntime`
+
+Most hosts call these methods through [`Session`](#session) instead. `BorrilRuntime` is cheap to clone: clones share one runtime.
+
+Methods that address one conversation take an `&InstanceId`, which is `InstanceId::new(agent_name, key)`.
 
 ### Sessions and lifecycle
 
@@ -149,7 +179,9 @@ A running runtime changes some of these with `set_tool_timeout`, `set_max_tool_t
 
 ### Registration
 
-`register_provider`, `register_tool`, `register_tool_with_spec`, `register_tool_with_permission`, `register_typed_tool`, `register_plugin`, `register_shared_plugin`, `replace_plugin`, `register_template`, `register_hooks`, `clear_hooks`, `register_gate` and `register_pricing` do at run time what the builder methods do at build. `list_providers`, `list_plugins`, `list_templates`, `list_pricing` and `catalog()` report what is registered.
+These do at run time what the builder methods do at build: `register_provider`, `register_tool`, `register_tool_with_spec`, `register_tool_with_permission`, `register_typed_tool`, `register_plugin`, `register_shared_plugin`, `replace_plugin`, `register_template`, `register_hooks`, `clear_hooks`, `register_gate` and `register_pricing`.
+
+`list_providers`, `list_plugins`, `list_templates`, `list_pricing` and `catalog()` report what is registered.
 
 ### Conversation control
 
@@ -192,7 +224,7 @@ A running runtime changes some of these with `set_tool_timeout`, `set_max_tool_t
 | `vault_insert`, `vault_recall` | The session's long-term memory. |
 | `query_traces`, `metrics_summary` | Stored traces and usage totals. |
 
-## RuntimeError
+## `RuntimeError`
 
 | Variant | When |
 | --- | --- |
@@ -214,9 +246,11 @@ A running runtime changes some of these with `set_tool_timeout`, `set_max_tool_t
 | `TurnFailed(Box<TurnResult>)` | Returned by `Session::run` for a failed turn, or one that failed its output gate. The result holds the outcome and usage. |
 | `ConfirmationRequired(Box<ConfirmationRequired>)` | A command waits for a person to confirm it. Nothing was done. |
 
-## Session
+## `Session`
 
-A `Session` is one durable conversation: an agent and a key, usually a user ID. It is `Clone` and holds only the runtime and the `InstanceId`, so create one per request if that suits your app. Get it with `runtime.session(agent, key)`.
+A `Session` is one durable conversation: an agent and a key, usually a user ID. Get it with `runtime.session(agent, key)`.
+
+It is `Clone` and holds only the runtime and the `InstanceId`, so you can create one per request.
 
 ### Sending messages
 
@@ -232,7 +266,11 @@ A `Session` is one durable conversation: an agent and a key, usually a user ID. 
 | `cancel_with_scope(CancelScope)` | | `CancelScope::Turn` cancels only the turn; `Tree` also cancels its subagents. |
 | `events()` | `InstanceEvents` | Every event of this session, including turns other clients started. |
 
-`with_port(port_id)` sends to a named port instead of the agent's default, and `with_label(label)` names who answers approvals through this session, which appears as `by` in `AgentEvent::InteractionAnswered`. `instance_id()` returns the `InstanceId`.
+| Method | Does |
+| --- | --- |
+| `with_port(port_id)` | Sends to a named port instead of the agent's default. |
+| `with_label(label)` | Names who answers approvals through this session. It appears as `by` in `AgentEvent::InteractionAnswered`. |
+| `instance_id()` | Returns the `InstanceId`. |
 
 ### Answering a suspended turn
 
@@ -269,9 +307,9 @@ A suspension is stored, so the answer may come from another process or after a r
 | `notebook_get(path)`, `notebook_put(path, content, pinned)`, `notebook_delete(path)`, `notebook_list(prefix)`, `notebook_pinned()`, `notebook_usage()` | Read, write, delete, list and measure documents in this session's notebook. |
 | `delete()`, `export()` | Erase or export everything stored for this session and its subagents. |
 
-## TurnInput
+## `TurnInput`
 
-What `send`, `run`, `edit` and the schedule methods accept. `&str`, `String` and `serde_json::Value` convert into it.
+`send`, `run`, `edit` and the schedule methods accept it. `&str`, `String` and `serde_json::Value` convert into it.
 
 | Item | Does |
 | --- | --- |
@@ -282,7 +320,7 @@ What `send`, `run`, `edit` and the schedule methods accept. `&str`, `String` and
 
 Schedules carry a payload only: an input with attachments or host truth fails with `RuntimeError::Validation`.
 
-## TurnResult
+## `TurnResult`
 
 | Field | Type | Holds |
 | --- | --- | --- |
@@ -303,18 +341,22 @@ Schedules carry a payload only: an input with attachments or host truth fails wi
 | `Failed { code, detail, .. }` | The turn failed. `code` is a `borril_kernel::FailureCode` (not in the prelude), such as `ModelFatal`, `Cancelled` or `RecoveryRequired`. |
 | `BudgetExhausted { output, .. }` | The turn reached its spend cap plus its wrap-up allowance, or its step or time limit, before the model answered. `output` is Borril's closing message, which names the limit. |
 
-## TurnStream
+## `TurnStream`
 
-A `TurnStream` is a `futures::Stream` of `AgentEvent` for one turn. Iterate it with `StreamExt::next`. It ends after the turn's terminal event: `TurnFinished`, or `Suspended`. If events were dropped because the reader fell behind, it yields a `Gap` and then recovers the terminal event from the store.
+A `futures::Stream` of `AgentEvent` for one turn. Iterate it with `StreamExt::next`. It ends after the turn's terminal event: `TurnFinished`, or `Suspended`.
+
+If the reader fell behind and events were dropped, it yields a `Gap`, then recovers the terminal event from the store.
 
 | Method | Does |
 | --- | --- |
 | `turn_id()` | The turn this stream follows. |
 | `collect_result().await` | Consumes the stream and returns the `TurnResult`, whether the turn completed, suspended or failed. |
 
-## AgentEvent
+## `AgentEvent`
 
-`AgentEvent` is serialized with a `type` tag in snake case. Most variants carry `turn_id`. Text events carry `item_id` and `stream_gen`: a `StreamReset` with a newer generation discards text streamed under an older one.
+`AgentEvent` is serialized with a `type` tag in snake case. Most variants carry `turn_id`.
+
+Text events carry `item_id` and `stream_gen`. A `StreamReset` with a newer generation discards text streamed under an older one.
 
 | Variant | Fields | Sent when |
 | --- | --- | --- |
@@ -339,4 +381,6 @@ A `TurnStream` is a `futures::Stream` of `AgentEvent` for one turn. Iterate it w
 | `TurnsUndone`, `TurnsRedone` | `report` | Undo or redo moved the head. |
 | `Gap` | `missed`, `channel: GapChannel` | Events were dropped for a slow reader. |
 
-`event.turn_id()` returns the turn an event belongs to, if any. `MessageSource` is `Host { by }`, `Schedule`, `Proactive` or `Agent { from }`. See [Events](/docs/concepts/events) for how live and durable events relate.
+`event.turn_id()` returns the turn an event belongs to, if any. `MessageSource` is `Host { by }`, `Schedule`, `Proactive` or `Agent { from }`.
+
+For how live and durable events relate, see [Events](/docs/concepts/events).

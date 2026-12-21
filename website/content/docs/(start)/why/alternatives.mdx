@@ -25,9 +25,13 @@ Compare how agent frameworks, runtimes and workflow engines handle persistence, 
 
 Borril is closest to an agent framework with durability built in. It doesn't offer a general workflow engine, and it isn't a hosted platform.
 
-## A tool call cut off by a crash
+## How they compare
 
-The biggest difference between these tools is what happens to a tool call that was running when the process died. There are two honest answers. Run it again, and the refund may be issued twice. Or never run it again, and someone has to check whether it went through.
+### A tool call cut off by a crash
+
+The biggest difference between these tools is what happens to a tool call that was running when the process died.
+
+There are two honest answers. Run it again, and the refund may be issued twice. Or never run it again, and someone has to check whether it went through.
 
 | Tool | What its docs say happens |
 | --- | --- |
@@ -50,7 +54,7 @@ eve takes a middle path: it doesn't rerun the call itself, and lets the model de
 
 A model call cut off by a crash is a different case: Borril repeats it, and you pay for it twice. [Durability](/docs/concepts/durability) lists what survives a crash and what can run twice.
 
-## Waiting for a person
+### Waiting for a person
 
 An approval can take a minute or a week. The question is whether a process has to stay alive while it waits.
 
@@ -71,7 +75,7 @@ An approval can take a minute or a week. The question is whether a process has t
 | Restate | A handler suspends while it waits for a person's answer. |
 | DBOS | A workflow can wait for a message. Waiting without holding a process needs DBOS's Enterprise Extensions. |
 
-## Safety controls
+### Safety controls
 
 | Control | Borril | Other tools with a documented equivalent |
 | --- | --- | --- |
@@ -81,7 +85,9 @@ An approval can take a minute or a week. The question is whether a process has t
 | Sandboxed shell and file tools | Yes, with bubblewrap on Linux | eve (Vercel Sandbox microVM or Docker), Claude Agent SDK (Bash tool), Mastra (opt-in bubblewrap or Seatbelt), LangChain middleware (Docker), OpenAI Agents SDK (hosted code interpreter) |
 | Credentials masked in tool output | On by default | LangChain middleware (PII redaction, opt-in for tool results) |
 
-eve is the closest tool to Borril overall: durable sessions, approvals that hold no compute, and safety controls, in TypeScript. The Claude Agent SDK is close on safety controls, but its sessions are files on one machine unless you add a session store adapter, and its approvals wait inside a live call.
+eve is the closest tool to Borril overall: durable sessions, approvals that hold no compute, and safety controls, in TypeScript.
+
+The Claude Agent SDK is close on safety controls. But its sessions are files on one machine unless you add a session store adapter, and its approvals wait inside a live call.
 
 ## Where Borril is weaker
 
@@ -107,7 +113,9 @@ eve is the closest tool to Borril overall: durable sessions, approvals that hold
 | A hosted service with no infrastructure to run | A hosted agent platform such as Letta |
 | The largest ecosystem of integrations and examples | LangGraph or the OpenAI Agents SDK |
 
-Borril fits best when your product gives each user a long-lived agent: support assistants, personal agents, coding agents. That works when approvals and side effects matter, you can run a Linux service, and you write your backend in Python or Rust.
+Borril fits best when your product gives each user a long-lived agent: support assistants, personal agents, coding agents.
+
+It suits you when approvals and side effects matter, you can run a Linux service, and you write your backend in Python or Rust.
 
 ## One page per tool
 

@@ -3,12 +3,11 @@ title: Serve an agent from a web app
 description: Give every user of a web application their own durable conversation, from one agent object, a shared daemon or another process.
 ---
 
-A web app embeds Borril the same way a script does: it creates one agent when it starts and sends each request to the session of the user who made it. Conversations live in the database, not in the web process, so a deploy or crash loses nothing and idle users cost no memory.
+Create one agent when the app starts and send each request to the session of the user who made it.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+Conversations live in the database, not in the web process, so a deploy or crash loses nothing and idle users cost no memory.
 
-```python title="app.py"
+```python tab="Python" title="app.py"
 import json
 from contextlib import asynccontextmanager
 
@@ -31,7 +30,7 @@ def order_status(ctx: ToolContext, order_id: str) -> dict:
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     instructions="You answer questions about the customer's orders.",
     tools=[order_status],
     db="support.db",
@@ -70,14 +69,7 @@ async def chat_stream(message: Message, x_user_id: str = Header()):
     return StreamingResponse(events(), media_type="text/event-stream")
 ```
 
-```sh
-ANTHROPIC_API_KEY=... uvicorn app:app
-```
-
-</Tab>
-<Tab value="Rust">
-
-```rust title="src/main.rs"
+```rust tab="Rust" title="src/main.rs"
 use borril_runtime::prelude::*;
 
 async fn handle_message(
@@ -96,7 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .sqlite_file("support.db")
         .agent(
             AgentDef::new("support")
-                .model("anthropic/claude-sonnet-5-5")
+                .model("openai/gpt-6.3-astra")
                 .instructions("You answer questions about the customer's orders."),
         )
         .build()
@@ -112,20 +104,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`BorrilRuntime` and `Session` are cheap to clone. Build the runtime once, store it in your web framework's shared state, and call `runtime.session("support", user_id)` in each handler.
+Start the Python app:
 
-</Tab>
-</Tabs>
+```bash
+OPENAI_API_KEY=sk-... uvicorn app:app
+```
 
+In Rust, `BorrilRuntime` and `Session` are cheap to clone. Build the runtime once, store it in your web framework's shared state, and call `runtime.session("support", user_id)` in each handler.
+
+<Callout type="warn" title="Take the key from your authentication">
 The `X-User-Id` header keeps the example short. In a real app, take the key from your authenticated user, never from a value the browser chooses: the key is the only thing that separates one user's conversation from another's. Borril has no authentication of its own, because your app already knows who the user is.
+</Callout>
 
-## One agent, one session per user
+## Agents and sessions
 
-Create the `Agent` once per process and start it when the app starts, as the `lifespan` handler does. Starting it launches a private `borrild` over stdio and registers the agent's tools. Starting one per request would start a daemon per request.
+Create the `Agent` once per process and start it when the app starts, as the `lifespan` handler does.
 
-Each distinct key passed as `session=` is its own durable conversation. The first message to a key creates it. Later messages, after a restart too, continue it. An idle session hibernates and is loaded again when its next message arrives, so a million users who aren't talking cost only disk.
+Starting it launches a private `borrild` over stdio and registers the agent's tools, so starting one per request would start a daemon per request.
 
-Give the agent a `name` whenever it uses a database file or a shared daemon. Sessions are stored under that name, and the SDK refuses to guess one, because a name that changed between deploys would orphan every stored conversation. See [Agents and sessions](/docs/concepts/agents-and-sessions).
+Each distinct key passed as `session=` is its own durable conversation:
+
+- The first message to a key creates it.
+- Later messages, after a restart too, continue it.
+- An idle session hibernates and is loaded again when its next message arrives, so a million users who aren't talking cost only disk.
+
+Give the agent a `name` whenever it uses a database file or a shared daemon.
+
+Sessions are stored under that name, and the SDK refuses to guess one, because a name that changed between deploys would orphan every stored conversation. See [Agents and sessions](/docs/concepts/agents-and-sessions).
 
 Tools receive the session key in `ToolContext.session_key`. Use it to scope database queries to the user, so a model can't ask for another customer's order by guessing its number.
 
@@ -133,11 +138,23 @@ Tools receive the session key in `ToolContext.session_key`. Use it to scope data
 
 Different sessions run in parallel. One `Agent` serves any number of concurrent requests; each `await agent.run(...)` waits only for its own turn.
 
-Within one session, turns run one at a time. A message that arrives while the agent is still working on the previous one is stored and becomes the next turn, so a user who sends twice quickly gets two answers in order. To add to the running turn instead, call `steer` on its `TurnStream`. [Turns](/docs/concepts/turns) explains when a steer is accepted.
+Within one session, turns run one at a time.
 
-A turn that needs a person, such as a tool approval, ends with a `Suspended` event in a stream and raises `BorrilSuspendedError` from `run`. Store the interaction ID, show the question in your UI and answer it from the next request with `Session.resume`. The turn waits durably, across restarts. See [Approvals](/docs/guides/approvals).
+A message that arrives while the agent is still working on the previous one is stored and becomes the next turn, so a user who sends twice quickly gets two answers in order.
 
-If the browser disconnects, the server stops iterating and `async with` closes the `TurnStream`, which cancels the turn. When a turn must finish even if nobody reads it, start it with the agent's client instead. Closing a `dispatch_stream` iterator only stops reading: the turn keeps running and its reply is stored in the session.
+To add to the running turn instead, call `steer` on its `TurnStream`. [Turns](/docs/concepts/turns) explains when a steer is accepted.
+
+### Approvals
+
+A turn that needs a person, such as a tool approval, ends with a `Suspended` event in a stream and raises `BorrilSuspendedError` from `run`.
+
+Store the interaction ID, show the question in your UI and answer it from the next request with `Session.resume`. The turn waits durably, across restarts. See [Approvals](/docs/guides/approvals).
+
+### Disconnects
+
+If the browser disconnects, the server stops iterating and `async with` closes the `TurnStream`, which cancels the turn.
+
+When a turn must finish even if nobody reads it, start it with the agent's client instead. Closing a `dispatch_stream` iterator only stops reading: the turn keeps running and its reply is stored in the session.
 
 ```python
 session = agent.session(x_user_id)
@@ -146,11 +163,12 @@ async for event in agent.client.dispatch_stream(session.instance_id, "chat", mes
         yield f"event: text\ndata: {json.dumps(event.text_delta)}\n\n"
 ```
 
-`agent.client.dispatch` starts a turn without reading it at all and returns its turn ID; `agent.client.wait_turn` waits for that turn to finish or suspend.
+- `agent.client.dispatch` starts a turn without reading it at all and returns its turn ID.
+- `agent.client.wait_turn` waits for that turn to finish or suspend.
 
-### Follow a session from any request
+### Following a session from any request
 
-To let a browser reconnect mid-turn, or show a turn some other request started, keep one subscription per open page instead of one stream per message:
+Keep one subscription per open page instead of one stream per message, to let a browser reconnect mid-turn or show a turn some other request started:
 
 ```python
 async for event in agent.client.subscribe_stream(
@@ -165,54 +183,68 @@ async for event in agent.client.subscribe_stream(
 
 - **Resume by cursor.** Send the page `event_seq` of each stored event (`event.durable` is true); live events such as text deltas have none. On reconnect, pass the last one back as `after_seq` to replay what was missed, each event once and in order.
 - **Start with the snapshot.** With `snapshot=True` the first event carries `active_turn`: the running turn, its tool call and the text written so far, or `None` when idle.
-- **Handle a stale cursor.** A cursor past the end raises `BorrilRpcError` with `CURSOR_INVALID_CODE`; one into events that are gone, such as after the user's data was deleted, raises it with `CURSOR_EXPIRED_CODE`. Either way, reload the page from history and start again from `0`.
+- **Handle a stale cursor.** A cursor past the end raises `BorrilRpcError` with `CURSOR_INVALID_CODE`. One into events that are gone, such as after the user's data was deleted, raises it with `CURSOR_EXPIRED_CODE`. Either way, reload the page from history and start again from `0`.
 - **A plain `dispatch` sends nothing back.** The subscription already shows the turn, so the reply holds only the turn ID. Pass `stream_id`, or `deliver="caller"`, only when the same connection should also stream that turn by itself.
 - **Back off on overload.** One connection runs at most `max_inflight_requests` requests (`borrild --max-inflight-requests`), with as many again queued. Beyond that a request raises `BorrilRpcError` with `OVERLOADED_CODE`; retry after `data["retry_after_ms"]`.
 
 `sdk/python/examples/gateway` in the repository is a complete HTTP gateway built this way.
 
-## Run one host process
+## Host process
 
-A daemon accepts one host: the process that registered the agent's tools and runs them. A second process that starts the same `Agent` against the same daemon fails with:
+A daemon accepts one host: the process that registered the agent's tools and runs them. A second process that starts the same `Agent` against the same daemon fails:
 
-```text
+```text title="Output"
 Borril RPC error -32005: another host connection is already active; pass takeover: true or connect with role: 'observer'
 ```
 
-So run the web app as a single process with an async server, such as `uvicorn app:app` with its default single worker, and let asyncio handle concurrency. A database file also belongs to one process at a time: a private daemon holds its lock for as long as the agent runs.
+Run the web app as a single process with an async server, such as `uvicorn app:app` with its default single worker, and let asyncio handle concurrency.
 
-To serve several agents from one process, start the first and pass its connection to the others with `client=`:
+A database file also belongs to one process at a time: a private daemon holds its lock for as long as the agent runs.
+
+### Several agents in one process
+
+Start the first agent and pass its connection to the others with `client=`:
 
 ```python
-support = Agent(name="support", model="anthropic/claude-sonnet-5-5", db="shop.db")
+support = Agent(name="support", model="openai/gpt-6.3-astra", db="shop.db")
 async with support:
-    billing = Agent(name="billing", model="anthropic/claude-sonnet-5-5", client=support.client)
+    billing = Agent(name="billing", model="openai/gpt-6.3-astra", client=support.client)
     async with billing:
         await billing.run("Is invoice 7781 paid?", session="user-42")
 ```
 
-## Connect to a daemon you run
+## Shared daemon
 
-In production, run `borrild` as its own service with a socket and a database, and point the agent at the socket. The daemon then outlives deploys of the web app, keeps running scheduled turns while the app restarts, and is managed by systemd or a container like any other service.
+In production, run `borrild` as its own service with a socket and a database.
 
-```sh
+The daemon then outlives deploys of the web app, keeps running scheduled turns while the app restarts, and is managed by systemd or a container like any other service.
+
+```bash
 borrild --socket /run/borril/borril.sock --db /var/lib/borril/borril.db
 ```
+
+Point the agent at the socket:
 
 ```python
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     tools=[order_status],
     socket="/run/borril/borril.sock",
 )
 ```
 
-With `socket=`, the `db`, `sandbox` and `profile` arguments belong to the daemon's command line instead. If the socket drops while a turn stream is open or an `on_reply` or `on_proactive` callback is registered, the client reconnects, registers the agent again and resubscribes. [Deploy borrild](/docs/guides/deployment) covers the service files, socket permissions and Docker image.
+With `socket=`, the `db`, `sandbox` and `profile` arguments belong to the daemon's command line instead.
 
-## Send messages from other processes
+If the socket drops while a turn stream is open or an `on_reply` or `on_proactive` callback is registered, the client reconnects, registers the agent again and resubscribes.
 
-A worker that only needs to send messages and read replies, such as a queue consumer, connects with the `client` role. It never registers tools, so it doesn't conflict with the host, and tool calls still run in the host process.
+[Deploy borrild](/docs/guides/deployment) covers the service files, socket permissions and Docker image.
+
+## Other processes
+
+### Workers
+
+Connect a worker that only sends messages and reads replies, such as a queue consumer, with the `client` role. It never registers tools, so it doesn't conflict with the host, and tool calls still run in the host process.
 
 ```python
 from borril import BorrilClient
@@ -225,9 +257,11 @@ async with BorrilClient.connect_uds("/run/borril/borril.sock", role="client") as
 
 The instance ID is the agent's name and the session key joined by a colon. `role="observer"` reads state and follows events without changing anything.
 
-## Serve many users through one connection
+### Scoped connections
 
-An unscoped client connection sees and drives every user's session: anything that can open the socket can read, message, cancel and answer for every key. A backend that serves end users should connect scoped and say which user each request is for:
+An unscoped client connection sees and drives every user's session: anything that can open the socket can read, message, cancel and answer for every key.
+
+Connect a backend that serves end users scoped, and say which user each request is for:
 
 ```python
 client = BorrilClient.connect_uds(
@@ -241,13 +275,18 @@ pending = await alice.list_instances(
 )
 ```
 
-The daemon refuses every request that names a session outside the scope, and `list_instances` returns only sessions inside it. A scope is `{"keys": [...]}` or `{"key_prefix": "..."}`; the client refuses to connect when the daemon does not confirm it. The scope keeps the backend to its own keys; it does not keep one user from another, so derive each session key from the authenticated user, never from the request.
+- **Scope.** `{"keys": [...]}` or `{"key_prefix": "..."}`. The daemon refuses every request that names a session outside the scope, and `list_instances` returns only sessions inside it. The client refuses to connect when the daemon does not confirm the scope.
+- **Principal.** `acting_as` names the end user on every request it sends. The daemon stores it with the messages and approval answers that request sends, and shows it in events and history beside the connection's `label`.
+- **Retries.** Give `resume` an `idempotency_key` so a retried answer whose reply was lost applies once.
+- **Cancelling.** `cancel` a `turn_id` to stop one turn and learn whether it did.
 
-`acting_as` names the end user, the principal, on every request it sends. The daemon stores it with the messages and approval answers that request sends, and shows it in events and history beside the connection's `label`. Give `resume` an `idempotency_key` so a retried answer whose reply was lost applies once, and `cancel` a `turn_id` to stop one turn and learn whether it did. [`examples/gateway`](https://github.com/Tsurgcom/borril/tree/master/sdk/python/examples/gateway) is a complete backend built this way.
+The scope keeps the backend to its own keys; it does not keep one user from another. Derive each session key from the authenticated user, never from the request.
 
-## Attach to an app that owns its database
+[`examples/gateway`](https://github.com/Tsurgcom/borril/tree/master/sdk/python/examples/gateway) is a complete backend built this way.
 
-An agent with a private daemon and a database file serves an attach socket beside it. Another process run by the same Unix user, such as an admin script or a terminal, joins it with `attach`:
+### Attaching to an app that owns its database
+
+An agent with a private daemon and a database file serves an attach socket beside it. Join it with `attach` from another process run by the same Unix user, such as an admin script or a terminal:
 
 ```python
 from borril import attach
@@ -257,11 +296,6 @@ async with attach("support.db", read_only=True) as observer:
         print(event.type)
 ```
 
-`watch` follows every event of a session, whatever started the turn: a web request, a schedule or another terminal. Without `read_only`, the attached client can also send messages, answer approvals and undo turns, but it never registers tools. From a shell, `borril repl` and `borril agent` attach the same way; see [Attach terminals](/docs/cli/attach).
+`watch` follows every event of a session, whatever started the turn: a web request, a schedule or another terminal.
 
-## Next steps
-
-- [Stream a turn](/docs/guides/streaming) to render tool calls and reasoning, not only text.
-- [Schedules and proactive wakes](/docs/guides/schedules) deliver messages the user didn't ask for.
-- [Deploy borrild](/docs/guides/deployment) as a service.
-- [Delete a user's data](/docs/guides/data-and-privacy) when they ask.
+Without `read_only`, the attached client can also send messages, answer approvals and undo turns, but it never registers tools. From a shell, `borril repl` and `borril agent` attach the same way; see [Attach terminals](/docs/cli/attach).

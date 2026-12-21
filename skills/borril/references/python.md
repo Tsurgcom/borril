@@ -13,10 +13,10 @@ gh auth login
 gh auth setup-git
 uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
 gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2
-export ANTHROPIC_API_KEY=sk-ant-...   # the SDK and borrild read the environment
+export OPENAI_API_KEY=sk-...   # the SDK and borrild read the environment
 ```
 
-The `borril` CLI (`borril run app.py`, `borril repl app.py`) ignores key variables; store keys for it with `borril connect anthropic`. See [cli.md](cli.md).
+The `borril` CLI (`borril run app.py`, `borril repl app.py`) ignores key variables; store keys for it with `borril connect openai`. See [cli.md](cli.md).
 
 `borrild` must be on the app process's `PATH`, or set `BORRILD_BIN=/path/to/borrild`, or pass `Agent(borrild_bin=...)`; inside a Borril checkout the SDK also finds `target/{release,debug}/borrild`. Otherwise: ``FileNotFoundError: Could not locate `borrild` binary; set BORRILD_BIN, add it to PATH, or run `cargo build --bin borrild`.``
 
@@ -87,7 +87,7 @@ from borril import Agent, BorrilSuspendedError, BorrilTurnError
 
 agent = Agent(
     name="support",                       # required with db/socket/client; never rename; [A-Za-z0-9_-] only
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     db="support.db",                      # default ":memory:"
     instructions="You are the support assistant of a small online shop.",
     tools=[look_up_order, refund_order],
@@ -212,7 +212,7 @@ from borril import Agent, Proactive, Reply, TimeSettings
 
 assistant = Agent(
     name="assistant",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     db="assistant.db",
     instructions="You are the user's personal assistant. Be brief.",
     time=TimeSettings(
@@ -270,7 +270,7 @@ tone = Skill(
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     skills=["./skills", tone],     # a folder of <skill>/SKILL.md folders, or Skill objects
     plugins=[orders],              # also: Plugin.from_path("./plugins/orders"), "./x.wasm", McpServer(...)
     commands=[Command.prompt("brief", "Answer in one sentence.")],
@@ -295,7 +295,7 @@ from borril import Agent, BorrilClient
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     tools=[look_up_order],
     socket=os.environ.get("BORRIL_SOCKET", "/run/borril/borril.sock"),
 )
@@ -340,7 +340,7 @@ async def refund_order(order_id: str) -> str:
 
 def support_agent(model: ProviderSpec) -> Agent:
     return Agent(
-        model="anthropic/claude-sonnet-5-5",
+        model="openai/gpt-6.3-astra",
         tools=[order_status, refund_order],
         provider=model,
     )
@@ -349,7 +349,7 @@ def support_agent(model: ProviderSpec) -> Agent:
 class SupportTest(unittest.IsolatedAsyncioTestCase):
     async def test_looks_up_before_answering(self):
         model = ProviderSpec.scripted(
-            "anthropic",
+            "openai",
             [[("order_status", {"order_id": "A-1042"})], "Order A-1042 has shipped."],
         )
         async with support_agent(model) as agent:
@@ -360,7 +360,7 @@ class SupportTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_refund_waits_for_approval(self):
         model = ProviderSpec.scripted(
-            "anthropic",
+            "openai",
             [[("refund_order", {"order_id": "A-1042"})], "Your refund is on its way."],
         )
         async with support_agent(model) as agent:
@@ -378,7 +378,7 @@ if __name__ == "__main__":
 ```
 
 - Each script entry is one model call: `"text"` answers, `[("tool", {...}), ...]` calls tools in parallel. A tool call needs two entries (the call, then the answer). When the script runs out the model answers with nothing.
-- Use the agent's real provider id (`"anthropic"` for `anthropic/claude-sonnet-5-5`). Keep the production agent definition and inject `provider=` (or `providers=[...]` with `socket=`).
+- Use the agent's real provider id (`"openai"` for `openai/gpt-6.3-astra`). Keep the production agent definition and inject `provider=` (or `providers=[...]` with `socket=`).
 - Tests need `borrild` (PATH or `BORRILD_BIN`) and no network. Persistence test: use a temp `db`, a `name`, close the agent, open a second `Agent` on the same file, check `await session.history()` or resume a stored suspension.
 
 ## API map

@@ -4,29 +4,44 @@ sidebarTitle: Claude Agent SDK
 description: The Claude Agent SDK packages Claude Code's agent loop, tools and permission system. Borril is a durable multi-user runtime for any model. Here is how they differ.
 ---
 
-The Claude Agent SDK gives Python and TypeScript programs the agent loop behind Claude Code: its built-in tools, its permission system and its sessions. Borril is a runtime for products that give each of their users a long-lived agent, on any model provider. On safety controls the two are close. They differ in where state lives and which models they run.
+The Claude Agent SDK gives Python and TypeScript programs the agent loop behind Claude Code: its built-in tools, its permission system and its sessions. Borril runs a long-lived agent for each user of a product, on any model provider.
+
+The two are close on safety controls. They differ in where state lives and which models they run.
 
 <FeatureMatrix only={["claude-agent-sdk"]} />
 
-## Sessions and durability
+## How they differ
 
-The Claude Agent SDK stores each session as a JSONL file on local disk. A session can be resumed only on the machine that created it, unless you add a session store adapter that mirrors transcripts to shared storage. Its docs don't describe what happens to a tool call that was running when the process died.
+### Sessions and durability
 
-Borril stores sessions in SQLite or Postgres, writes each tool call before it runs and never repeats one after a crash. Any process that opens the database can resume a session. See [Durability](/docs/concepts/durability).
+The Claude Agent SDK stores each session as a JSONL file on local disk. Only the machine that created a session can resume it, unless you add a session store adapter that mirrors transcripts to shared storage.
 
-## Waiting for a person
+Its docs don't describe what happens to a tool call that was running when the process died.
 
-In the Claude Agent SDK, "permission prompts and AskUserQuestion are handled in-loop (they don't end the call)". The call stays open while a person decides. In Borril an approval suspends the turn in the database, the session leaves memory, and the answer can arrive days later in another process.
+Borril stores sessions in SQLite or Postgres, and any process that opens the database can resume one. It writes each tool call before it runs and never repeats one after a crash. See [Durability](/docs/concepts/durability).
 
-## Safety controls
+### Waiting for a person
 
-This is where the two are closest. Both have allow, ask and deny rules, a model that reviews calls (Borril's judge model, the SDK's classifier-based `auto` mode), a sandbox for shell commands and a spending cap. Borril's spend limits apply per turn and per user per day. The SDK's budget applies per run. Borril also [masks credentials](/docs/guides/secrets) in tool output, which we didn't find in the SDK's docs.
+In the Claude Agent SDK, "permission prompts and AskUserQuestion are handled in-loop (they don't end the call)". The call stays open while a person decides.
 
-## Models
+In Borril, an approval suspends the turn in the database and the session leaves memory. The answer can arrive days later, in another process.
+
+### Safety controls
+
+Both have:
+
+- allow, ask and deny rules;
+- a model that reviews calls: Borril's judge model, and the SDK's classifier-based `auto` mode;
+- a sandbox for shell commands;
+- a spending cap. Borril's spend limits apply per turn and per user per day; the SDK's budget applies per run.
+
+Borril also [masks credentials](/docs/guides/secrets) in tool output, which we didn't find in the SDK's docs.
+
+### Models
 
 The Claude Agent SDK runs Claude models, through the Anthropic API, Amazon Bedrock, Google Vertex AI or Microsoft Foundry. Borril runs models from any provider in its [catalog](/docs/reference/model-catalog), and can fall back from one provider to another.
 
-## Platform
+### Platform
 
 The Claude Agent SDK supports Python and TypeScript on any operating system. Borril has Python and Rust SDKs and runs on Linux only.
 
@@ -38,13 +53,13 @@ The Claude Agent SDK supports Python and TypeScript on any operating system. Bor
 
 ## Which to choose
 
-Choose the Claude Agent SDK when:
+### Choose the Claude Agent SDK when
 
 - you want Claude Code's tools and behaviour in your own program;
 - each run belongs to one person on one machine, such as a developer tool;
 - you use only Claude models, or need TypeScript, macOS or Windows.
 
-Choose Borril when:
+### Choose Borril when
 
 - many users each have their own long-lived agent on a server;
 - approvals can take hours or days and shouldn't hold a process;

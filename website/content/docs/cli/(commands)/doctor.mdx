@@ -3,13 +3,13 @@ title: borril doctor
 description: Check the Python SDK, model providers, database, profile limits and sandbox, and learn what to do about each problem it reports.
 ---
 
-`borril doctor` checks your setup: the Python SDK, the model providers that have credentials, the database, the profile and its limits, the config file including its `[ui]` table, and the sandbox. It names credential variables without showing their values, and masks any secret that appears in its report, so you can paste the output into a bug report.
+Run `borril doctor` when something doesn't work, or before you deploy. It checks the Python SDK, the model providers that have credentials, the database, the profile and its limits, the config file including its `[ui]` table, and the sandbox:
 
-```sh
+```bash
 borril doctor
 ```
 
-```text
+```text title="Output"
 borril 1.1.2 (protocol 0.17)
   python     ~/projects/support-desk/.venv/bin/python (Python 3.10.21, borril SDK protocol 0.17)
   profile    development (from default)
@@ -60,7 +60,17 @@ problems
 some checks failed (1 failure, 1 warning)
 ```
 
-The last line is `ok` when nothing failed, or `ok (N warning[s])` when checks passed with warnings. When any check fails it is `some checks failed (F failure[s], N warning[s])`, and warnings do not change the exit status.
+You can paste the output into a bug report. It names credential variables without showing their values, and masks any secret that appears in the report.
+
+The last line is `ok` when nothing failed, or `ok (N warning[s])` when checks passed with warnings. When any check fails it is `some checks failed (F failure[s], N warning[s])`. Warnings do not change the exit status.
+
+## Checking a deployment
+
+Check the database and profile your deployment uses, not the defaults:
+
+```bash
+borril doctor --db /var/lib/borril/borril.db --profile production --config /etc/borril/borril.toml
+```
 
 ## Options
 
@@ -71,12 +81,6 @@ The last line is `ok` when nothing failed, or `ok (N warning[s])` when checks pa
 | `--db PATH` | Database path to check. Default: the chat database. |
 | `--profile PROFILE` | Profile to report: `development` or `production`. Default: `BORRIL_PROFILE`, then the config file, then `development`. |
 | `--config PATH` | Config file to check. Default: `BORRIL_CONFIG`, else the user config `borril agent` reads, `~/.config/borril/borril.toml` (or under `$XDG_CONFIG_HOME`). Doctor connects to the MCP servers the file configures, so it makes network requests. |
-
-Check the database and profile your deployment uses, not the defaults:
-
-```sh
-borril doctor --db /var/lib/borril/borril.db --profile production --config /etc/borril/borril.toml
-```
 
 ## What it reports
 
@@ -99,7 +103,7 @@ Each problem is a `fail` or a `warn`, with the name of the check:
 | `providers` | fail | no provider has credentials in Borril's credential store; run `borril connect PROVIDER` | Store the key of the provider you use with [borril connect](/docs/cli/connect). |
 | `environment` | warn | VAR set in the environment and ignored: borril reads provider keys only from its credential store. Store a key with `borril connect PROVIDER`, then unset the variable, which any program you run can read | The CLI never reads provider keys from the environment. Store the key with `borril connect`, then unset the variable: any program you run can read it from your shell. |
 | `session bus` | warn | the D-Bus session bus listens on an abstract socket, which the sandbox cannot hide with a mount: a sandboxed command with network access can still reach the OS keychain through it. Run the session bus on a path socket, or turn the sandbox's network off | Start the session bus on a path such as `$XDG_RUNTIME_DIR/bus`, or run sandboxed commands without network. |
-| `python` | warn | PATH cannot import the borril SDK, which agents in .py files need; install it or set BORRIL_PYTHON | [Install the SDK](/docs/installation#install-the-python-sdk) into that interpreter, or point `BORRIL_PYTHON` or `--python` at one that has it. |
+| `python` | warn | PATH cannot import the borril SDK, which agents in .py files need; install it or set BORRIL_PYTHON | [Install the SDK](/docs/installation#python-sdk) into that interpreter, or point `BORRIL_PYTHON` or `--python` at one that has it. |
 | `python` | warn | PATH: error; only .json agents will run | The interpreter doesn't exist or can't start. Set `BORRIL_PYTHON`. |
 | `protocol` | warn | the Python SDK speaks protocol X and borril Y; install matching versions | Install matching versions of the `borril` package and the binaries. |
 | `config` | fail | the config file's error | Fix the config file doctor reports: `--config`, `BORRIL_CONFIG` or your user config. The message names the key. |
@@ -120,7 +124,7 @@ Each problem is a `fail` or a `warn`, with the name of the check:
 
 `--json` prints the same report as one pretty-printed object. Its shape, with long lists shortened:
 
-```json
+```json title="Output"
 {
   "version": "1.1.2",
   "protocol_version": "0.17",
@@ -176,7 +180,9 @@ Each problem is a `fail` or a `warn`, with the name of the check:
 }
 ```
 
-`ok` is `false` when any check has `status` `fail`. Each credential variable maps to `true` when it is set and `false` when it isn't, never to its value. For an existing database, `schema` also has `version`, `upgrade_pending`, `newer_than_build` and `production_refuses`.
+`ok` is `false` when any check has `status` `fail`. Each credential variable maps to `true` when it is set and `false` when it isn't, never to its value.
+
+For an existing database, `schema` also has `version`, `upgrade_pending`, `newer_than_build` and `production_refuses`.
 
 ## Exit status
 

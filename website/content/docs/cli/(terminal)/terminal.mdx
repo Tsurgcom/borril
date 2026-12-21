@@ -3,7 +3,7 @@ title: The interactive terminal
 description: Keys, slash commands, file mentions, approvals, dialogs, undo and shell completions in borril chat, repl and agent.
 ---
 
-`borril chat`, `borril repl` and `borril agent` share one terminal interface. This page lists its keys, slash commands and prompts. It writes into your terminal's own scrollback and redraws only a live region at the bottom: the reply still streaming, running tool calls, the input, its completion menu and a status bar. Search, selection, copy and scrollback work as they do for any other program, and the output stays after you exit.
+`borril chat`, `borril repl` and `borril agent` share one terminal interface. It writes into your terminal's own scrollback, so search, selection, copy and scrollback work as they do for any other program, and the output stays after you exit.
 
 ```text
 ● support.py · agent support · user ada (login name) · support.borril.db
@@ -16,11 +16,15 @@ Refunded A-1001.
 ›
 ```
 
-Opening an agent shows a compact header naming the agent, the user, where the user came from and the database, then the last few exchanges, a marker when older messages are not shown, and any pending approval. A new conversation starts with a short welcome; `/help` groups commands and keys in wrapped, aligned columns.
+Opening an agent shows:
 
-## Theme and status
+- A compact header naming the agent, the user, where the user came from and the database.
+- The last few exchanges, with a marker when older messages are not shown.
+- Any pending approval.
 
-The default theme uses your terminal's own sixteen ANSI colours. Choose a named 256-colour preset with `--theme`, then `BORRIL_THEME`, then `[ui] theme` in `borril.toml` (each overriding the next), or `/theme` inside the chat; `/theme` changes the live region and future output immediately. With no argument `/theme` opens a selector (or lists the presets in plain output), `/theme NAME` switches directly, and `/theme list` prints the available presets. An interactive session resolves these before asking for credentials or starting the agent, and reports an invalid value as a usage error; `borril doctor` and `borril connect` validate `[ui]`, while non-interactive one-turn runs validate only an explicit `--theme`. The status bar is one row at the bottom, below the input and any menu. In order it shows the model and reasoning effort, a non-default permission mode (`plan mode`, `allow-all` or `auto`), context use as `ctx N%`, the turn's and session's cost when nonzero, the `read-only` and `⇄ attached` badges, and running subagents. When it does not fit it drops the turn cost first, then the session cost, subagents, context and the model, keeping the mode and safety badges longest, and truncates the last part with an ellipsis instead of wrapping. A tall menu or dialog never pushes the status row off screen. Input history is kept between sessions per agent, user and database, except for `/connect` lines that carry keys; `/clear` removes it.
+A new conversation starts with a short welcome instead.
+
+Only a live region at the bottom is redrawn: the reply still streaming, running tool calls, the input, its completion menu and a status bar.
 
 ## Keys
 
@@ -49,6 +53,8 @@ The default theme uses your terminal's own sixteen ANSI colours. Choose a named 
 | Ctrl+Z / Ctrl+Y | Undo / redo the input. |
 | Ctrl+P / Ctrl+N | Recall earlier / later messages. |
 
+Input history is kept between sessions per agent, user and database, except for `/connect` lines that carry keys. `/clear` removes it.
+
 ### Editing
 
 | Key | Action |
@@ -66,15 +72,20 @@ The default theme uses your terminal's own sixteen ANSI colours. Choose a named 
 
 ### Menus and placeholders
 
-Type `/` anywhere after whitespace to complete a slash command in place: completion replaces only the token under the cursor, so several leading commands such as `/skill-a /skill-b ...` can each be completed on one line. When you type a command that takes arguments and have not typed one yet, the input shows a dim ghost placeholder with its argument hint. Selectors show their choices in the argument menu, each in its own order (alphabetical for themes and models, none to adaptive for effort, ask/auto/allow-all for approvals), filtered by what you type without reordering. ↑/↓ move the highlighted row, and Tab or Enter fills it into the input; Enter submits instead when what you typed already matches the choice exactly.
+- Type `/` anywhere after whitespace to complete a slash command in place. Completion replaces only the token under the cursor, so several leading commands such as `/skill-a /skill-b ...` can each be completed on one line.
+- A command that takes arguments shows a dim placeholder with its argument hint until you type one.
+- Selectors show their choices in the argument menu, filtered by what you type without reordering. Each has its own order: alphabetical for themes and models, none to adaptive for effort, ask/auto/allow-all for approvals.
+- ↑/↓ move the highlighted row, and Tab or Enter fills it into the input. Enter submits instead when what you typed already matches the choice exactly.
 
-Hovering a visible menu row with the mouse highlights it, scrolling over a menu moves its selection, and clicking a row fills it into the input without submitting. Mouse reporting is active only while a menu is shown, so outside menus your terminal's own wheel scrollback, selection and copy work normally.
+The mouse works in a visible menu: hovering a row highlights it, scrolling moves the selection, and clicking a row fills it into the input without submitting.
+
+Mouse reporting is active only while a menu is shown, so outside menus your terminal's own wheel scrollback, selection and copy work normally.
 
 ## Slash commands
 
-Type `/` to open the command menu. `/help` groups the commands and keys in wrapped, aligned columns; `/help NAME` shows one command.
+Type `/` to open the command menu. `/help` groups the commands and keys in wrapped, aligned columns, and `/help NAME` shows one command.
 
-```text
+```text title="Output"
 Commands
   /approvals [ask|auto|allow-all]
                       Choose what needs approval: ask, auto or allow-all
@@ -114,16 +125,18 @@ Keys
 
 Session commands such as `/compact`, `/undo`, `/redo` and `/export` typed during a turn wait until the agent has no running or queued turn, because you mean the conversation as it stands once the reply ends.
 
-```text
+### `/model` and `/status`
+
+```text title="Output"
 › /model
   anthropic/claude-sonnet-5-5  efforts: low, medium, high, max
 ▸ default                     current · agent's own model: anthropic/claude-sonnet-5-5
 ↑↓ move · Tab complete · Enter select · Esc close
 ```
 
-The agent's own model is marked `default` and current until the conversation is switched; after a switch the chosen model is marked current and `default` is not.
+The agent's own model is marked `default` and current until the conversation is switched. After a switch, the chosen model is marked current and `default` is not.
 
-```text
+```text title="Output"
 › /status
 Model     anthropic/claude-sonnet-5-5
 Mode      ask
@@ -131,23 +144,50 @@ Context   ctx 0% of 200.0k window · 0% of 111.6k compaction threshold
 Session   $0.0000 total
 ```
 
-An agent's own commands (prompt templates, skills and handlers registered by the host) appear in the same command menu; `/help` lists them under `Agent commands`. `borril agent` adds the commands in your and the project's command folders, with `(user)` or `(project)` in their descriptions. See [Extensions](/docs/cli/extensions). Each agent keeps one conversation per user, so `/new`, `/fork`, `/sessions`, `/resume` and `/delete` are not available:
+### Agent commands
 
-```text
+An agent's own commands (prompt templates, skills and handlers registered by the host) appear in the same command menu. `/help` lists them under `Agent commands`.
+
+`borril agent` adds the commands in your and the project's command folders, with `(user)` or `(project)` in their descriptions. See [Extensions](/docs/cli/extensions).
+
+Each agent keeps one conversation per user, so `/new`, `/fork`, `/sessions`, `/resume` and `/delete` are not available:
+
+```text title="Output"
 /new is not available here: each agent keeps one conversation per user; /clear empties it
 ```
 
-On another user's agent without `--write`, only the read commands work: `/help`, `/exit`, `/quit`, `/status`, `/reasoning`, `/model` without arguments, `/theme`, `/export`, `/checkpoints` and `/expand`. Read-only views also refuse `/connect`, `/plan`, `/clear`, typing text, and interrupting a running turn with Esc or Ctrl+C, and skip untrusted project hooks without asking. If the conversation is waiting for an approval or a question, opening it shows the call or every question, options and numbered choices once.
+### Read-only views
 
-## Mention files
+On another user's agent without `--write`, only the read commands work: `/help`, `/exit`, `/quit`, `/status`, `/reasoning`, `/model` without arguments, `/theme`, `/export`, `/checkpoints` and `/expand`.
 
-Type `@` to complete a path from the project, the files under the current directory that `.gitignore` and hidden-file rules don't leave out. Sending a message with `@path` attaches that file:
+Read-only views also refuse `/connect`, `/plan`, `/clear`, typing text, and interrupting a running turn with Esc or Ctrl+C. They skip untrusted project hooks without asking.
+
+If the conversation is waiting for an approval or a question, opening it shows the call or every question, options and numbered choices once.
+
+## Mentioning files
+
+Type `@` to attach a file from the project to your message:
 
 ```text
 › Does @src/orders.py handle partial refunds?
 ```
 
-A text file travels as an attachment that wraps its contents in a `<file path="…">` element, and the message stays as you typed it in the history. Credentials in the file are masked as `***` before it is sent. A file the coding agent's [secret files](/docs/cli/coding-agent#secret-files) cover is treated as its `read` tool treats it: a `.env` file is masked and the others are skipped with a warning; with `secret_reads = "deny"` or `"ask"`, every secret file is skipped. An image (`png`, `jpg`, `jpeg`, `gif`, `webp`) is attached as an image, and you can name it by path without `@`, for example by dropping it onto the terminal. Its type is read from its contents rather than its name, so a PNG saved as `photo.jpg` is sent as a PNG. `~/` expands to your home directory. Quote a path that holds a space, as in `@"my notes.txt"`, or escape the space as `my\ notes.txt`; completion inserts the quotes for you. A mention that names no file is reported. Mentions in the arguments of a prompt or skill command, such as `/review @src/orders.py`, are attached to the message the command sends.
+Completion offers the files under the current directory that `.gitignore` and hidden-file rules don't leave out.
+
+- A text file travels as an attachment that wraps its contents in a `<file path="…">` element, and the message stays as you typed it in the history. Credentials in the file are masked as `***` before it is sent.
+- An image (`png`, `jpg`, `jpeg`, `gif`, `webp`) is attached as an image. You can name it by path without `@`, for example by dropping it onto the terminal. Its type is read from its contents rather than its name, so a PNG saved as `photo.jpg` is sent as a PNG.
+- Mentions in the arguments of a prompt or skill command, such as `/review @src/orders.py`, are attached to the message the command sends.
+- A mention that names no file is reported.
+
+### Paths
+
+`~/` expands to your home directory. Quote a path that holds a space, as in `@"my notes.txt"`, or escape the space as `my\ notes.txt`. Completion inserts the quotes for you.
+
+### Secret files
+
+A file the coding agent's [secret files](/docs/cli/coding-agent#secret-files) cover is treated as its `read` tool treats it: a `.env` file is masked and the others are skipped with a warning. With `secret_reads = "deny"` or `"ask"`, every secret file is skipped.
+
+### Limits
 
 | Limit | Value |
 | --- | --- |
@@ -159,7 +199,9 @@ A file that is too large, unreadable, or neither text nor a supported image is s
 
 ## Approvals
 
-A tool call that needs a person's approval, under the session's [permission mode](/docs/concepts/permissions#permission-modes), suspends the turn. The terminal shows the call and its arguments once—or its diff for an edit—and then numbers its choices once. The highlight starts on Reject, so pressing Enter before choosing never approves a call:
+A tool call that needs a person's approval, under the session's [permission mode](/docs/concepts/permissions#permission-modes), suspends the turn.
+
+The terminal shows the call and its arguments once, or its diff for an edit, then numbers its choices. The highlight starts on Reject, so pressing Enter before choosing never approves a call:
 
 ```text
 ? Approve tool 'refund_order'?
@@ -177,10 +219,7 @@ approve? y / n [reason] / a / e · 1-3 or ↑↓/Enter › y
 Refunded A-1001.
 ```
 
-An approval hides nothing:
-
-- For the coding agent's `write`, `edit`, `multi_edit`, `edit_lines` and `multi_edit_lines`, the terminal shows the target path in full, resolved against the project, and marks a target outside the project. In `borril agent` it reads the current file to show the lines the call removes, with their numbers. It also says when `replace_all` replaces every match and when a `write` replaces an existing file, and lists every other argument. Any other tool shows its full arguments.
-- Escape and other control characters show as symbols such as `␛`, and invisible formatting characters as their code points, such as `<U+202E>`.
+### Answers
 
 | Answer | Effect |
 | --- | --- |
@@ -191,7 +230,21 @@ An approval hides nothing:
 | ↑, ↓ then Enter | Move the highlight and choose the highlighted option. Approvals and command confirmations start on the declining option; a trust prompt and a question from the agent start on their recommended option when they name one. Plain output has no highlight, so type a choice there; an empty Enter leaves approvals, questions and trust prompts waiting. |
 | Space | In rich output with the input empty, tick or untick the highlighted option of a multi-select question from the agent. |
 
-An approval also accepts an option id or label, such as `Keep planning` or `approve and allow similar calls`, with optional feedback after a reject choice. Typing words after an approve choice is refused with a hint and leaves the approval waiting. In plain or `NO_COLOR` output the context, numbered options and prompt each print once.
+An approval also accepts an option ID or label, such as `Keep planning` or `approve and allow similar calls`, with optional feedback after a reject choice.
+
+Typing words after an approve choice is refused with a hint and leaves the approval waiting.
+
+In plain or `NO_COLOR` output, the context, numbered options and prompt each print once.
+
+### What an approval shows
+
+An approval hides nothing:
+
+- For the coding agent's `write`, `edit`, `multi_edit`, `edit_lines` and `multi_edit_lines`, the terminal shows the target path in full, resolved against the project, and marks a target outside the project. In `borril agent` it reads the current file to show the lines the call removes, with their numbers. It also says when `replace_all` replaces every match and when a `write` replaces an existing file, and lists every other argument.
+- Any other tool shows its full arguments.
+- Escape and other control characters show as symbols such as `␛`, and invisible formatting characters as their code points, such as `<U+202E>`.
+
+### Plan approvals
 
 A plan approval shows the plan once and offers Approve or Keep planning:
 
@@ -204,34 +257,85 @@ A plan approval shows the plan once and offers Approve or Keep planning:
 approve plan? y / n [feedback] · 1-2 or ↑↓/Enter ›
 ```
 
-Answer `y`, `yes`, `1`, or `approve` to leave plan mode, or `n`, `no`, `2`, `reject`, or `Keep planning` with optional feedback to stay in plan mode and send the feedback to the model. The approval reaches every attached terminal, and the first answer wins. See [Attach to a running agent](/docs/cli/attach).
+- Answer `y`, `yes`, `1`, or `approve` to leave plan mode.
+- Answer `n`, `no`, `2`, `reject`, or `Keep planning`, with optional feedback, to stay in plan mode and send the feedback to the model.
+
+The approval reaches every attached terminal, and the first answer wins. See [Attach to a running agent](/docs/cli/attach).
 
 ## Questions from the agent
 
-When the agent asks you a question, the terminal shows a dialog with numbered options. Type a number or id, choose several with commas, or type your own words when the question allows it. Arrow keys move the highlight, and Enter chooses it (or the ticked options of a multi-select question). In rich output with the input empty, Space ticks or unticks the highlighted option only of the current question when it is multi-select; in plain output, type the choice instead, the prompt does not offer Space, and an empty Enter leaves the question waiting. Type `/decline [reason]` or press Esc to decline, which clears any partial answer and restores the input you had before the question. A read-only view shows all of a multi-question dialog's questions and choices but cannot answer them.
+When the agent asks you a question, the terminal shows a dialog with numbered options.
+
+- Type a number or ID, choose several with commas, or type your own words when the question allows it.
+- Arrow keys move the highlight, and Enter chooses it, or the ticked options of a multi-select question.
+- In rich output with the input empty, Space ticks or unticks the highlighted option of the current question when it is multi-select. In plain output, type the choice instead: the prompt does not offer Space, and an empty Enter leaves the question waiting.
+- Type `/decline [reason]` or press Esc to decline. This clears any partial answer and restores the input you had before the question.
+
+A read-only view shows all of a multi-question dialog's questions and choices but cannot answer them.
 
 ## Recovery
 
-If a turn stopped during a tool call, for example because the process was killed, the tool may or may not have run. The turn fails with the code `RecoveryRequired`, and Borril never runs the call twice. The terminal says so and asks what to do. Answer `c` or `continue` to send the agent a message asking it to check the tool's effects and carry on, or `d`, `dismiss` or Enter with the input empty (in rich or plain output) to leave the turn as it ended.
+If a turn stopped during a tool call, for example because the process was killed, the tool may or may not have run.
+
+The turn fails with the code `RecoveryRequired`, and Borril never runs the call twice. The terminal says so and asks what to do:
+
+- `c` or `continue` sends the agent a message asking it to check the tool's effects and carry on.
+- `d`, `dismiss`, or Enter with the input empty (in rich or plain output) leaves the turn as it ended.
 
 ## Undo and file restore
 
 `/undo` moves the conversation back. Tool side effects stay done, and the terminal names the calls that ran:
 
-```text
+```text title="Output"
 ↶ undid 1 turn
   ⚠ refund_order ran and is not undone
 ```
 
-In `borril agent`, when the turns you undid changed files, the terminal offers to restore them from checkpoints. Files are restored only when you say so. See [The coding agent](/docs/cli/coding-agent).
+In `borril agent`, when the turns you undid changed files, the terminal offers to restore them from checkpoints. Files are restored only when you say so. See [The coding agent](/docs/cli/coding-agent#undoing-turns).
 
 ## Output
 
-Replies render as Markdown once each block is complete, with code highlighted line by line. Tool calls are compact blocks of a header, a few lines of output or a short diff. `/expand` or Ctrl+O prints one in full. Links print their URL beside their text, reference-style links included; a paragraph whose `[text][label]` link is defined further down waits until the definition arrives. The terminal strips control and escape sequences from all model, tool and host text, so that text can't move the cursor or rewrite the screen.
+Replies render as Markdown once each block is complete, with code highlighted line by line.
+
+- Tool calls are compact blocks of a header, a few lines of output or a short diff. `/expand` or Ctrl+O prints one in full.
+- Links print their URL beside their text, reference-style links included. A paragraph whose `[text][label]` link is defined further down waits until the definition arrives.
+- The terminal strips control and escape sequences from all model, tool and host text, so that text can't move the cursor or rewrite the screen.
 
 `--no-reasoning` and `--no-tools` hide reasoning and tool calls. `/reasoning` toggles reasoning during a session.
 
-With `NO_COLOR` set, or `TERM=dumb`, the terminal prints plain appended text with no colours and no cursor movement. Its live input stays on one row: a line wider than the terminal shows its end after `…` instead of wrapping, and redraws safely after a resize. Bracketed paste stays enabled so a multiline paste arrives as one block instead of submitting or answering prompts line by line.
+### Plain output
+
+With `NO_COLOR` set, or `TERM=dumb`, the terminal prints plain appended text with no colours and no cursor movement.
+
+- Its live input stays on one row. A line wider than the terminal shows its end after `…` instead of wrapping, and redraws safely after a resize.
+- Bracketed paste stays enabled, so a multiline paste arrives as one block instead of submitting or answering prompts line by line.
+
+## Themes
+
+The default theme uses your terminal's own sixteen ANSI colours. To switch to a named 256-colour preset during a session, use `/theme`:
+
+- `/theme` opens a selector, or lists the presets in plain output.
+- `/theme NAME` switches directly.
+- `/theme list` prints the available presets.
+
+`/theme` changes the live region and future output immediately.
+
+To set the theme at startup, pass `--theme`, set `BORRIL_THEME`, or set `theme` in the `[ui]` table of `borril.toml`. Each overrides the next.
+
+An interactive session resolves the theme before asking for credentials or starting the agent, and reports an invalid value as a usage error. `borril doctor` and `borril connect` validate `[ui]`. Non-interactive one-turn runs validate only an explicit `--theme`.
+
+## Status bar
+
+The status bar is one row at the bottom, below the input and any menu. A tall menu or dialog never pushes it off screen. In order, it shows:
+
+1. The model and reasoning effort.
+2. A non-default permission mode: `plan mode`, `allow-all` or `auto`.
+3. Context use, as `ctx N%`.
+4. The turn's and the session's cost, when nonzero.
+5. The `read-only` and `⇄ attached` badges.
+6. Running subagents.
+
+When the bar does not fit, it drops the turn cost first, then the session cost, subagents, context and the model, keeping the mode and safety badges longest. It truncates the last part with an ellipsis instead of wrapping.
 
 ## Shell completions
 

@@ -4,32 +4,42 @@ sidebarTitle: eve
 description: eve is a TypeScript framework for durable agents, built on the AI SDK. It is the closest tool to Borril. Here is where they match and where they differ.
 ---
 
-eve is a TypeScript framework for "durable backend AI agents that run on Vercel or your own infrastructure", built on the Vercel AI SDK. Of the tools compared here it is the closest to Borril. Both keep a conversation alive across restarts and redeploys, park a turn with no compute while a person decides, refuse to rerun a tool call blindly after a crash, and ship approvals, usage limits and a sandbox. The main differences are language, how a crash is resolved, and what each treats as a session.
+eve is a TypeScript framework for "durable backend AI agents that run on Vercel or your own infrastructure", built on the Vercel AI SDK. Of the tools compared here, it is the closest to Borril.
+
+The main differences are language, how a crash is resolved, and what each treats as a session.
 
 <FeatureMatrix only={["eve"]} />
 
 ## Where they match
+
+Both keep a conversation alive across restarts and redeploys, park a turn with no compute while a person decides, refuse to rerun a tool call blindly after a crash, and ship approvals, usage limits and a sandbox.
 
 - **Durable sessions.** "An eve session is a conversation that can run for days and survives process restarts and redeploys." A Borril session does the same, stored in SQLite or Postgres. eve stores its sessions as workflow runs, in a local SQLite file, in Postgres or in Vercel Workflow.
 - **Waiting without a process.** An eve turn waiting for input "parks and holds no compute until the input arrives". A Borril turn suspends in the database, and its session leaves memory.
 - **Approvals with a model's help.** eve's approval modes include `auto()`, where a decision model classifies each call. Borril's permission rules can send a call to a judge model.
 - **A model call can repeat.** In both, a model call interrupted by a crash runs again and is paid for twice.
 
-## Recovery after a crash
+## How they differ
+
+### Recovery after a crash
 
 Both refuse to rerun a tool call blindly. They differ in who decides what happens next.
 
-In eve, "a call that the step already started doesn't run again. The model reads that the call may have taken effect and decides whether to repeat it." The turn continues, and the model makes the call. eve's docs also list cases where a call may still run twice, and state that "recovery doesn't make external effects exactly-once".
-
-In Borril, the interrupted call is never run again, and the turn ends with `RecoveryRequired`. Your app, or a person, checks what happened, then retries or moves on. The turn doesn't continue until someone has looked. See [Durability](/docs/concepts/durability).
+| | eve | Borril |
+| --- | --- | --- |
+| The interrupted call | "A call that the step already started doesn't run again. The model reads that the call may have taken effect and decides whether to repeat it." | Never run again. The turn ends with `RecoveryRequired` |
+| What happens next | The turn continues, and the model makes the call | Your app, or a person, checks what happened, then retries or moves on. The turn doesn't continue until someone has looked |
+| Limits | The docs list cases where a call may still run twice, and state that "recovery doesn't make external effects exactly-once" | See [Durability](/docs/concepts/durability) |
 
 eve's way needs no code from you, and it recovers on its own. Borril's way keeps the decision out of the model's hands, which matters when a repeat would charge a card twice.
 
-## Sessions and users
+### Sessions and users
 
-An eve session is one conversation, bound to an address on a channel such as a Slack thread, and only one active session can hold an address. Borril is built around one long-lived agent per user: a session per user that hibernates after 30 seconds idle and wakes on the next message, so thousands of mostly idle users cost little memory. See [Agents and sessions](/docs/concepts/agents-and-sessions).
+An eve session is one conversation, bound to an address on a channel such as a Slack thread. Only one active session can hold an address.
 
-## Safety controls
+Borril gives each user one long-lived agent. Its session hibernates after 30 seconds idle and wakes on the next message, so thousands of mostly idle users cost little memory. See [Agents and sessions](/docs/concepts/agents-and-sessions).
+
+### Safety controls
 
 | Control | Borril | eve |
 | --- | --- | --- |
@@ -38,15 +48,19 @@ An eve session is one conversation, bound to an address on a channel such as a S
 | Sandbox | bubblewrap, on Linux | Vercel Sandbox (a microVM), Docker, or no isolation on the host |
 | Credentials in tool output | Masked with `***` by default | Kept out of the sandbox, and connection tokens never stored in session state. Masking tool output isn't documented; the docs tell tool authors not to return secrets |
 
-## Platform
+### Platform
 
-eve is TypeScript only, runs on Node.js 24 or newer, and deploys to Vercel or runs as a Node server you host. It brings channels such as Slack, HTTP, ACP, A2A and MCP. Borril has Python and Rust SDKs, runs on Linux only, and leaves channels to your app.
+eve is TypeScript only and runs on Node.js 24 or newer. It deploys to Vercel or runs as a Node server you host, and brings channels such as Slack, HTTP, ACP, A2A and MCP.
 
-eve moves fast: its changelog shows five releases between 15 and 17 December 2026, and its docs track the main branch. This page may be out of date sooner than the others.
+Borril has Python and Rust SDKs, runs on Linux only, and leaves channels to your app.
+
+<Callout title="This page may age quickly">
+  eve moves fast: its changelog shows five releases between 15 and 17 December 2026, and its docs track the main branch.
+</Callout>
 
 ## What eve does that Borril can't yet
 
-eve covers more of the product around the agent. Each row below is something eve documents and Borril doesn't offer today.
+eve covers more of the product around the agent. Each row is something eve documents and Borril doesn't offer today.
 
 | eve | Borril today |
 | --- | --- |
@@ -65,17 +79,17 @@ eve covers more of the product around the agent. Each row below is something eve
 | Subagents deployed separately, as remote agents with their own configuration | Subagents run inside the same runtime |
 | Code Mode, where the model writes one JavaScript program that composes tools, approvals and subagents across pauses | No equivalent |
 
-Several of these follow from eve living inside the Vercel and AI SDK ecosystem, such as channels, browser hooks and hosted deployment. Others, such as cron schedules, memory providers and publishing an agent over MCP, are gaps Borril could close.
+Channels, browser hooks and hosted deployment follow from eve living inside the Vercel and AI SDK ecosystem. Cron schedules, memory providers and publishing an agent over MCP are gaps Borril could close.
 
 ## Which to choose
 
-Choose eve when:
+### Choose eve when
 
 - your backend is TypeScript, or you deploy on Vercel;
 - you want the model to resolve an interrupted call and the turn to carry on by itself;
 - you want ready-made channels such as Slack.
 
-Choose Borril when:
+### Choose Borril when
 
 - your backend is Python or Rust;
 - after a crash, your code, not the model, should decide whether a tool call is repeated;

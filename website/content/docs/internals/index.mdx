@@ -4,19 +4,28 @@ description: How Borril is built, which crate owns which decision, and the princ
 sidebarTitle: Overview
 ---
 
-The Rust workspace separates turn decisions, I/O and host integrations. For the application developer’s view, see [How Borril works](/docs/concepts/how-borril-works).
+These pages explain how the Rust workspace is built. For the application developer's view, read [How Borril works](/docs/concepts/how-borril-works).
 
 ## The crates
 
-<Flow>
+The workspace keeps turn decisions, I/O and host integrations in separate layers:
 
-1. **Kernel and providers** `borril-kernel` defines the state machine. `borril-providers` adapts model APIs.
-2. **Runtime** `borril-runtime` drives actors and stores their state. The evaluation harness runs against this layer.
-3. **Plugins and hosts** `borril-plugins` supplies tools to the coding agent and the daemon.
-   - The CLI links `borril-agent` and `borrild`.
-   - The Python SDK reaches `borrild` over length-prefixed JSON-RPC.
+```mermaid
+flowchart TB
+  K[borril-kernel] --> R[borril-runtime]
+  P[borril-providers] --> R
+  R --> E[evaluation harness]
+  R --> PL[borril-plugins]
+  PL --> A[borril-agent]
+  PL --> D[borrild]
+  A --> C[CLI]
+  D --> C
+  PY[Python SDK] -- "length-prefixed JSON-RPC" --> D
+```
 
-</Flow>
+- `borril-kernel` defines the state machine; `borril-providers` adapts model APIs.
+- `borril-runtime` drives actors and stores their state. The evaluation harness runs against this layer.
+- `borril-plugins` supplies tools to the coding agent and the daemon. The CLI links `borril-agent` and `borrild`.
 
 | Crate | Owns |
 | --- | --- |
@@ -34,23 +43,41 @@ The Python SDK is a thin client. It contains no runtime logic and talks only to 
 
 ### Decisions are pure, effects are not
 
-The kernel decides every turn transition in one synchronous function and does no I/O: no async runtime, no network, no database, no file system, no clock and no randomness. Time enters as `now_ms` on events. Side effects leave as `Effect` values that the runtime carries out. This keeps each rule testable in microseconds without mocks, lets randomized event sequences check invariants, and lets a crashed turn be rebuilt from stored state. See [Kernel](/docs/internals/kernel).
+The kernel decides every turn transition in one synchronous function. It does no I/O: no async runtime, network, database, file system, clock or randomness.
+
+Time enters as `now_ms` on events. Side effects leave as `Effect` values that the runtime carries out. As a result:
+
+- each rule is testable in microseconds without mocks;
+- randomized event sequences can check invariants;
+- a crashed turn can be rebuilt from stored state.
+
+See [Kernel](/docs/internals/kernel).
 
 ### Persist before execute, fence every commit
 
-A tool call is written to the store before it runs, so a crash can never lose the record that a side effect may have happened. Every state write carries the fence of the lease the writing actor holds, so a stale process that lost its lease cannot overwrite newer state. See [Persistence](/docs/internals/persistence).
+A tool call is written to the store before it runs, so a crash never loses the record that a side effect may have happened.
+
+Every state write carries the fence of the lease the writing actor holds. A stale process that lost its lease cannot overwrite newer state. See [Persistence](/docs/internals/persistence).
 
 ### One instance per user, loaded on demand
 
-An instance is the stored state behind a session. It is identified by a template and a key and serves one user or scope. It loads when a message arrives and hibernates to zero memory when idle. Chats, approvals, long waits and subagents all use one primitive: suspend, persist, resume. See [Runtime](/docs/internals/runtime).
+An instance is the stored state behind a session. It is identified by a template and a key, and serves one user or scope. It loads when a message arrives and hibernates to zero memory when idle.
+
+Chats, approvals, long waits and subagents all use one primitive: suspend, persist, resume. See [Runtime](/docs/internals/runtime).
 
 ### The log is append-only
 
-History entries are never edited. Compaction moves a checkpoint forward, undo appends a marker that hides entries, and late context such as recalled memories is appended rather than written into the system prompt. This keeps provider prompt caches valid and every turn auditable. See [Providers and context](/docs/internals/providers-and-context).
+History entries are never edited:
+
+- Compaction moves a checkpoint forward.
+- Undo appends a marker that hides entries.
+- Late context, such as recalled memories, is appended rather than written into the system prompt.
+
+This keeps provider prompt caches valid and every turn auditable. See [Providers and context](/docs/internals/providers-and-context).
 
 ### Permission depends on the call, not on what was read
 
-Whether a tool call runs is a function of the call, the permission mode, the rules, session grants and recorded secrets. What the conversation read earlier never changes it. See [Permissions and safety](/docs/internals/permissions-and-safety).
+Whether a tool call runs depends on the call, the permission mode, the rules, session grants and recorded secrets. What the conversation read earlier never changes it. See [Permissions and safety](/docs/internals/permissions-and-safety).
 
 ### Context is explicit
 

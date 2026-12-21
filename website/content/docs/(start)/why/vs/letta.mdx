@@ -4,25 +4,44 @@ sidebarTitle: Letta
 description: Letta is a server for stateful agents with long-term memory, self-hosted or in Letta Cloud. Borril is a durable runtime you embed in your own app. Here is how they differ.
 ---
 
-Letta is a platform for stateful agents. Agents live on a Letta server, self-hosted with Postgres or in Letta Cloud, and your app talks to them through its API. Letta's focus is memory: agents that keep and edit what they know across conversations. Borril is a runtime you embed: the Rust crate inside your program, or the `borrild` daemon beside it, with your own tools registered in your own code.
+Letta is a platform for stateful agents. Agents live on a Letta server, self-hosted with Postgres or in Letta Cloud, and your app talks to them through its API.
+
+Letta's focus is memory: agents that keep and edit what they know across conversations.
+
+Borril is a runtime you embed: the Rust crate inside your program, or the `borrild` daemon beside it, with your own tools registered in your own code.
 
 <FeatureMatrix only={["letta"]} />
 
-## Where the agent runs
+## How they differ
 
-With Letta, agents run on the Letta server, and your app sends them messages over its API. With Borril, agents run in your process or in a daemon your process starts. Your tools are ordinary functions in your code, and the agent's state sits in your own SQLite file or Postgres database.
+### Where the agent runs
 
-## Memory
+With Letta, agents run on the Letta server, and your app sends them messages over its API.
 
-Long-term memory is Letta's core feature. Borril keeps each session's full history and [compacts it](/docs/concepts/prompts-and-context) when the context fills. Each session also has a memory vault that the agent can search, and that can be recalled into each turn automatically. That vault belongs to one session. Borril has nothing like Letta's memory system, where agents keep and edit what they know across conversations.
+With Borril, agents run in your process or in a daemon your process starts. Your tools are ordinary functions in your code, and the agent's state sits in your own SQLite file or Postgres database.
 
-## Durability and approvals
+### Memory
 
-Self-hosted Letta stores agent data in Postgres. A tool can be marked `requires_approval`, and the agent stays paused until the approval arrives. Letta's docs don't describe what happens to a tool call that was running during a crash. Borril stores each tool call before it runs and never repeats one after a crash, and an approval suspends the turn in the database until the answer arrives. See [Durability](/docs/concepts/durability).
+Long-term memory is Letta's core feature: agents keep and edit what they know across conversations. Borril has nothing like it.
 
-## Safety controls
+Borril keeps each session's full history and [compacts it](/docs/concepts/prompts-and-context) when the context fills. Each session also has a memory vault that the agent can search, and that can be recalled into each turn automatically. That vault belongs to one session.
 
-Borril has [permission rules](/docs/concepts/permissions) with a judge model, spend limits in money per turn and per user per day, a sandbox for shell and file tools, and [credential masking](/docs/guides/secrets). We didn't find equivalents in the Letta pages we read, apart from approvals.
+### Durability and approvals
+
+Self-hosted Letta stores agent data in Postgres. A tool can be marked `requires_approval`, and the agent stays paused until the approval arrives. Letta's docs don't describe what happens to a tool call that was running during a crash.
+
+Borril stores each tool call before it runs and never repeats one after a crash. An approval suspends the turn in the database until the answer arrives. See [Durability](/docs/concepts/durability).
+
+### Safety controls
+
+Borril has:
+
+- [permission rules](/docs/concepts/permissions) with a judge model;
+- spend limits in money per turn and per user per day;
+- a sandbox for shell and file tools;
+- [credential masking](/docs/guides/secrets).
+
+We didn't find equivalents in the Letta pages we read, apart from approvals.
 
 ## What Letta does that Borril can't yet
 
@@ -32,13 +51,13 @@ Borril has [permission rules](/docs/concepts/permissions) with a judge model, sp
 
 ## Which to choose
 
-Choose Letta when:
+### Choose Letta when
 
 - long-term memory is the heart of your agent;
 - you'd rather call a hosted or self-hosted agent server than embed a runtime;
 - you want a managed cloud.
 
-Choose Borril when:
+### Choose Borril when
 
 - you want the agent inside your own app, with tools as plain functions in your code;
 - a crash must never repeat a tool call;

@@ -3,35 +3,30 @@ title: Durability
 description: What survives a crash or a restart, which work can run twice and which never does, and how a turn is recovered.
 ---
 
-Borril stores every decision about a turn before it acts on it. If the process dies, the next process that opens the database picks up each conversation from its last stored state: queued messages still run, approvals still wait and finished turns stay finished. This page lists exactly what survives, what can run twice and what Borril refuses to repeat.
+Borril stores every decision about a turn before it acts on it.
 
-## Durability needs a database
+If the process dies, the next process that opens the database picks up each conversation from its last stored state: queued messages still run, approvals still wait and finished turns stay finished.
 
-A session is only as durable as its store. In Python an `Agent` keeps everything in memory unless you pass `db`. In Rust the runtime uses an in-memory store unless you call `sqlite_file` or `store`.
+## Database
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+A session is only as durable as its store. In Python, an `Agent` keeps everything in memory unless you pass `db`. In Rust, the runtime uses an in-memory store unless you call `sqlite_file` or `store`.
 
-```python
-agent = Agent(name="support", model="anthropic/claude-sonnet-5-5", db="support.db")
+```python tab="Python"
+agent = Agent(name="support", model="openai/gpt-6.3-astra", db="support.db")
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 let runtime = BorrilRuntime::builder()
     .providers_from_catalog()
     .sqlite_file("support.db")
-    .agent(AgentDef::new("support").model("anthropic/claude-sonnet-5-5"))
+    .agent(AgentDef::new("support").model("openai/gpt-6.3-astra"))
     .build()
     .await?;
 ```
 
-</Tab>
-</Tabs>
-
-The agent's `name` is what ties stored sessions to your code across restarts, so keep it stable. See [Agents and sessions](/docs/concepts/agents-and-sessions). SQLite runs with `synchronous = FULL` by default, so a committed write survives a power loss as well as a process crash. For several machines, use [Postgres](/docs/guides/postgres).
+- The agent's `name` ties stored sessions to your code across restarts, so keep it stable. See [Agents and sessions](/docs/concepts/agents-and-sessions).
+- SQLite runs with `synchronous = FULL` by default, so a committed write survives a power loss as well as a process crash.
+- For several machines, use [Postgres](/docs/guides/postgres).
 
 ## What survives
 
@@ -47,23 +42,24 @@ The agent's `name` is what ties stored sessions to your code across restarts, so
 | Live events: text deltas, tool progress, usage per call | Not stored. A reconnecting client reads the stored outcome instead. |
 | Notices from tools or the host that the model hasn't read yet | Lost. They describe processes that the restart ended. |
 
-## Persist before execute
+## Tool calls
 
-When the model asks for tools, the runtime writes the calls to the database first and runs them after. That order gives recovery a clear rule.
+A tool runs at most once per call. A model call can run more than once; a tool call can't.
+
+### Persist before execute
+
+When the model asks for tools, the runtime writes the calls to the database first and runs them after. That order gives recovery a clear rule:
 
 - If the process stopped **before** the calls were stored, nothing ran. The model call is repeated, and the model decides again.
-- If it stopped **after** the calls were stored, a tool may already have acted: sent the email, issued the refund, deleted the file. Borril can't know whether it did, so it never runs that call a second time. The turn ends with the `RecoveryRequired` code and this detail: "An interrupted turn may already have run tools. Verify external outcomes before retrying."
+- If it stopped **after** the calls were stored, a tool may already have acted: sent the email, issued the refund, deleted the file. Borril can't know whether it did, so it never runs that call a second time.
 
-The rule is that a tool runs at most once per call. A model call can run more than once. A tool call can't.
+In the second case, the turn ends with the `RecoveryRequired` code and this detail: "An interrupted turn may already have run tools. Verify external outcomes before retrying."
 
-## Handle a turn that needs recovery
+### Handling a turn that needs recovery
 
-A recovered turn reaches the host like any failed turn. Check the outcome before you offer a retry.
+A recovered turn reaches the host like any failed turn. Check the outcome before you offer a retry:
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
-
-```python
+```python tab="Python"
 from borril import BorrilTurnError
 
 try:
@@ -75,10 +71,7 @@ except BorrilTurnError as err:
         raise
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 use borril_kernel::FailureCode;
 
 let result = session.send("Refund order A-1001.").await?.collect_result().await?;
@@ -87,49 +80,64 @@ if let TurnOutcome::Failed { code: FailureCode::RecoveryRequired, detail, .. } =
 }
 ```
 
-</Tab>
-</Tabs>
-
 The session itself is not stuck. The next message starts a normal turn.
 
-Tools you write should make repeats harmless where they can: look up the refund before issuing it, or pass the call ID to the payment provider as its idempotency key. [Tools](/docs/concepts/tools) covers the context a tool receives.
+Make repeats harmless in the tools you write where you can: look up the refund before issuing it, or pass the call ID to the payment provider as its idempotency key. [Tools](/docs/concepts/tools) covers the context a tool receives.
 
-## Idempotent sends
+## Repeated messages
 
-A host that retries a request, for example after a web request timed out, can send the same message twice. Pass an idempotency key and the session runs it once.
+### Idempotent sends
+
+A host that retries a request, for example after a web request timed out, can send the same message twice. Pass an idempotency key and the session runs it once:
 
 ```python
 reply = await session.run("Where is order A-1001?", idempotency_key="msg-7f3a")
 ```
 
-A second send with the same key starts nothing. It returns the outcome of the turn the first send started, including a recovery outcome if that turn was interrupted. A key belongs to the request it first came with: sending the same key with a different message, port or attachments is refused with an error instead of starting a turn. Use one key per user action, such as the ID of the chat message in your own database. In Rust, `Session::send_with_idempotency` takes the key.
+In Rust, `Session::send_with_idempotency` takes the key.
 
-## A message that keeps crashing the process
+- A second send with the same key starts nothing. It returns the outcome of the turn the first send started, including a recovery outcome if that turn was interrupted.
+- A key belongs to the request it first came with. Sending the same key with a different message, port or attachments is refused with an error instead of starting a turn.
+- Use one key per user action, such as the ID of the chat message in your own database.
 
-If a turn takes the process down on every attempt, recovery would retry it forever. Borril counts crashes per message (a clean stop doesn't count): after five it stops, ends the turn with the `PoisonMessage` code and moves on to the next message.
+### A message that keeps crashing the process
 
-## Leases and fencing
+If a turn takes the process down on every attempt, recovery would retry it forever.
 
-Only one process may run a session's turns at a time. When a process loads a session it takes a lease on it in the database, and every write it makes carries that lease. A process that lost its lease, because it stalled for longer than the lease or because another process took over, has its writes refused. It can't overwrite newer state or record a tool call twice.
+Borril counts crashes per message; a clean stop doesn't count. After five, it ends the turn with the `PoisonMessage` code and moves on to the next message.
 
-The lease lasts 60 seconds by default (`RuntimeBuilder::lease_duration`) and the owner renews it when a third has run out. On SQLite the process that opens the database holds its file lock, so any lease left by an earlier process belongs to a process that is gone, and the new owner takes it over at once. On Postgres several machines can share a database, so a new process waits for an old lease to expire, which costs up to one lease period after a crash.
+## Processes
 
-## Restarts during a deploy
+### Leases and fencing
 
-A clean stop is treated like a crash. When `borrild` or your app shuts down in the middle of a turn, it releases its leases and leaves the turn as it stood. The next process recovers it at once: a turn cut off while calling the model runs again, and a turn cut off during a tool call ends as needing recovery.
+Only one process may run a session's turns at a time. When a process loads a session, it takes a lease on it in the database, and every write it makes carries that lease.
+
+A process that lost its lease has its writes refused, so it can't overwrite newer state or record a tool call twice. It loses the lease when it stalls for longer than the lease, or when another process takes over.
+
+The lease lasts 60 seconds by default (`RuntimeBuilder::lease_duration`), and the owner renews it when a third has run out. Taking over an old lease depends on the store:
+
+- **SQLite.** The process that opens the database holds its file lock, so any lease left by an earlier process belongs to a process that is gone. The new owner takes it over at once.
+- **Postgres.** Several machines can share a database, so a new process waits for an old lease to expire. After a crash, that costs up to one lease period.
+
+### Restarts during a deploy
+
+A clean stop is treated like a crash. When `borrild` or your app shuts down in the middle of a turn, it releases its leases and leaves the turn as it stood. The next process recovers it at once:
+
+- A turn cut off while calling the model runs again.
+- A turn cut off during a tool call ends as needing recovery.
 
 A restart never cancels a turn. Only an explicit cancel by the host or a person does, so a deploy doesn't throw away the work in flight.
 
 <Callout type="warn">
-A session keeps the agent definition it loaded with until it hibernates; after a restart it loads the definition the new process registered. If you register a tool again with different parameters while a session that loaded the old definition is still in memory, that session's calls to the tool fail without running instead of running with arguments shaped for the old schema.
+A session keeps the agent definition it loaded with until it hibernates; after a restart it loads the definition the new process registered.
+
+If you register a tool again with different parameters while a session that loaded the old definition is still in memory, that session's calls to the tool fail without running.
+
+They are not run with arguments shaped for the old schema.
 </Callout>
 
-## Hibernation loses nothing
+### Hibernation loses nothing
 
-An idle session hibernates: the runtime drops it from memory and keeps only what is in the database. Because every step is already stored, hibernating loses nothing, and a hibernated session writes nothing until its next message, schedule or answer arrives. See [Agents and sessions](/docs/concepts/agents-and-sessions#hibernation).
+An idle session hibernates: the runtime drops it from memory and keeps only what is in the database. Every step is already stored, so hibernating loses nothing.
 
-## Next steps
-
-- [Turns](/docs/concepts/turns#outcomes): every outcome a turn can end with.
-- [Postgres](/docs/guides/postgres): share one database between several machines.
-- [Persistence](/docs/internals/persistence): how the store implements these rules.
+A hibernated session writes nothing until its next message, schedule or answer arrives. See [Agents and sessions](/docs/concepts/agents-and-sessions#hibernation).

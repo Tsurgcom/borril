@@ -3,33 +3,21 @@ title: Choose and configure models
 description: Pick a model, give Borril your provider's API key, add a local or private model, and set fallback, judge and switchable models.
 ---
 
-An agent names its model as `provider/model`, and Borril finds the provider, its API key and the model's limits and prices in a built-in model catalog. This page shows how to choose a model, supply credentials, point Borril at a local server, and decide which models an agent may fall back or switch to.
+Name a model as `provider/model`. Borril finds the provider, its API key, and the model's limits and prices in a built-in model catalog.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
-
-```python title="support.py"
+```python tab="Python" title="support.py"
 from borril import Agent
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
-    fallback_model="openai/gpt-5.4",
-    switchable_models=["anthropic/claude-opus-5-5"],
-    judge_model="anthropic/claude-haiku-5-5",
+    model="openai/gpt-6.3-astra",
+    fallback_model="anthropic/claude-opus-5-5",
+    switchable_models=["openai/gpt-5.4"],
+    judge_model="openai/gpt-6-luna",
 )
 ```
 
-```sh
-export ANTHROPIC_API_KEY=sk-ant-...
-export OPENAI_API_KEY=sk-...
-python support.py
-```
-
-</Tab>
-<Tab value="Rust">
-
-```rust title="src/main.rs"
+```rust tab="Rust" title="src/main.rs"
 use borril_kernel::ModelRef;
 use borril_runtime::prelude::*;
 use borril_runtime::ReasoningEffort;
@@ -40,10 +28,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .providers_from_catalog()
         .agent(
             AgentDef::new("support")
-                .model("anthropic/claude-sonnet-5-5")
+                .model("openai/gpt-6.3-astra")
                 .reasoning_effort(ReasoningEffort::Medium)
-                .fallback_model("openai/gpt-5.4")
-                .switchable_models(["anthropic/claude-opus-5-5"]),
+                .fallback_model("anthropic/claude-opus-5-5")
+                .switchable_models(["openai/gpt-5.4"]),
         )
         .build()
         .await?;
@@ -51,8 +39,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .set_template_judge_model(
             "support",
             Some(ModelRef {
-                provider: "anthropic".into(),
-                model: "claude-haiku-5-5".into(),
+                provider: "openai".into(),
+                model: "gpt-6-luna".into(),
                 reasoning_effort: None,
             }),
         )
@@ -62,16 +50,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`providers_from_catalog()` registers every catalog provider whose API key is set in the environment, and every provider that needs no key whose base URL variable is set. Without it, a Rust host registers only the providers it passes to `provider(...)`.
+Set the keys of the providers you use before the app starts:
 
-</Tab>
-</Tabs>
+```bash
+export OPENAI_API_KEY=sk-...
+export ANTHROPIC_API_KEY=sk-ant-...
+python support.py
+```
 
-## Give Borril an API key
+In Rust, `providers_from_catalog()` registers every catalog provider whose API key is set in the environment, and every keyless provider whose base URL variable is set. Without it, a Rust host registers only the providers it passes to `provider(...)`.
 
-Borril reads each provider's key from its usual environment variable. Set the ones for the providers you use before your app starts. A Python agent's daemon inherits your process's environment. This applies to `borrild`, the Python SDK and Rust embedders.
+## API keys
 
-The `borril` command is different: it ignores these key variables and reads keys only from its own credential store. Store a key with [`borril connect PROVIDER`](/docs/cli/connect), which reads it from standard input. When you run a Python file with `borril repl app.py` or `borril run app.py`, the CLI hands the stored keys to the catalog providers of the file's agent.
+`borrild`, the Python SDK and Rust embedders read each provider's key from its usual environment variable. A Python agent's daemon inherits your process's environment.
 
 | Provider ID | Key | Base URL override |
 | --- | --- | --- |
@@ -85,21 +76,35 @@ The `borril` command is different: it ignores these key variables and reads keys
 | `llama_cpp` | none | `LLAMA_CPP_URL` |
 | `vllm` | `VLLM_API_KEY`, optional | `VLLM_URL` |
 
-A provider whose key is missing isn't registered, and a turn on one of its models fails. `borril doctor` lists the providers it found credentials for. The three local providers register only when one of their variables is set (`VLLM_API_KEY` counts for `vllm`), so a machine without a local server doesn't get one by accident.
+- A provider whose key is missing isn't registered, and a turn on one of its models fails.
+- The three local providers register only when one of their variables is set (`VLLM_API_KEY` counts for `vllm`), so a machine without a local server doesn't get one by accident.
+- Run `borril doctor` to list the providers Borril found credentials for.
+- Borril masks these keys in everything the model and the store see. See [Secrets](/docs/guides/secrets).
 
-Borril masks these keys in everything the model and the store see. See [secrets](/docs/guides/secrets).
+### Keys for the `borril` command
 
-## Choose a model
+The `borril` command ignores these variables and reads keys only from its own credential store. Store a key with [`borril connect PROVIDER`](/docs/cli/connect), which reads it from standard input.
 
-Write models as `provider/model`: `anthropic/claude-sonnet-5-5`, `openai/gpt-5.4`, `gemini/gemini-3.5-flash`. The [model catalog reference](/docs/reference/model-catalog) lists every built-in model with its context window and price.
+When you run a Python file with `borril repl app.py` or `borril run app.py`, the CLI hands the stored keys to the catalog providers of the file's agent.
 
-The catalog is what makes the rest of Borril work without configuration. For each model it holds the context window, which decides when the history is [compacted](/docs/concepts/prompts-and-context), the maximum output, the reasoning efforts the model accepts, and the price per million tokens, which spend limits and usage reports use.
+## Choosing a model
 
-A model the catalog doesn't know still runs in development, with default limits and no price. The production profile refuses it, and refuses a model with no price when a spend cap is set, so add it to a catalog file or register its price in code first.
+Write models as `provider/model`: `openai/gpt-6.3-astra`, `anthropic/claude-opus-5-5`, `gemini/gemini-3.5-flash`. The [model catalog reference](/docs/reference/model-catalog) lists every built-in model with its context window and price.
 
-## Use a local or private model
+The catalog lets the rest of Borril work without configuration. For each model it holds:
 
-Any server that speaks the OpenAI chat completions API works: vLLM, llama.cpp, Ollama, LM Studio, or a gateway in front of a hosted model. There are two ways to add one.
+- the context window, which decides when the history is [compacted](/docs/concepts/prompts-and-context);
+- the maximum output;
+- the reasoning efforts the model accepts;
+- the price per million tokens, which spend limits and usage reports use.
+
+A model the catalog doesn't know still runs in development, with default limits and no price. The production profile refuses it, and refuses a model with no price when a spend cap is set.
+
+Add such a model to a catalog file, or register its price in code, first.
+
+## Local and private models
+
+Any server that speaks the OpenAI chat completions API works: vLLM, llama.cpp, Ollama, LM Studio, or a gateway in front of a hosted model. Add one from a catalog file, or from code in Python.
 
 ### From a catalog file
 
@@ -132,22 +137,14 @@ A catalog file adds providers and models, or overrides fields of built-in ones. 
 
 Then load it:
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
-
-```python
+```python tab="Python"
 agent = Agent(
     model="local_vllm/qwen3-coder-32b",
     daemon_args=["--models", "borril.models.json"],
 )
 ```
 
-`borrild` also reads every file listed in `BORRIL_MODELS`, separated like `PATH`, so `BORRIL_MODELS=borril.models.json` works without code.
-
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 let runtime = BorrilRuntime::builder()
     .models_file("borril.models.json")
     .providers_from_catalog()
@@ -156,14 +153,18 @@ let runtime = BorrilRuntime::builder()
     .await?;
 ```
 
-A Rust host reads `BORRIL_MODELS` only if it asks to: `.catalog(ModelCatalog::from_env().0)`.
+To load files without code, list them in `BORRIL_MODELS`, separated like `PATH`, such as `BORRIL_MODELS=borril.models.json`. `borrild` always reads it. A Rust host reads it only if it asks to, with `.catalog(ModelCatalog::from_env().0)`.
 
-</Tab>
-</Tabs>
+Files merge field by field over the built-in catalog. A file can change one thing, such as the price you negotiated for a hosted model, without restating the rest. The [model catalog reference](/docs/reference/model-catalog) has every field.
 
-`api` is `anthropic_messages`, `openai_chat` or `openai_responses`, the three wire formats Borril speaks. `borrild` registers a provider from a catalog file that needs no key and has a `base_url` on its own—including a local `openai_responses` server or proxy configured with `"api_key_env": []` (optionally with `"stateful_continuation": false`, `"strict_tools"`, or `"extra_body"` in `options`). A Rust host's `providers_from_catalog()` registers a provider only once one of its `api_key_env` or `base_url_env` variables is set; register it in code otherwise. `anthropic_messages` providers and `openai_responses` providers with `api_key_env` configured require a key. Prices are in US dollars per million tokens. The [model catalog reference](/docs/reference/model-catalog) has every field.
+- `api` is `anthropic_messages`, `openai_chat` or `openai_responses`, the three wire formats Borril speaks.
+- Prices are in US dollars per million tokens.
 
-Files merge field by field over the built-in catalog, so a file can also change one thing, such as the price you negotiated for a hosted model, without restating the rest.
+Which providers from a file get registered:
+
+- `borrild` registers a provider that needs no key and has its own `base_url`. That includes a local `openai_responses` server or proxy configured with `"api_key_env": []`, optionally with `"stateful_continuation": false`, `"strict_tools"` or `"extra_body"` in `options`.
+- A Rust host's `providers_from_catalog()` registers a provider only once one of its `api_key_env` or `base_url_env` variables is set. Otherwise, register it in code.
+- `anthropic_messages` providers, and `openai_responses` providers with `api_key_env` configured, require a key.
 
 ### From code, in Python
 
@@ -178,29 +179,46 @@ agent = Agent(
 )
 ```
 
-`id` is the part before the `/` in the model. `kind` picks the adapter: `openai_compat` for any OpenAI-compatible server, or a named one such as `anthropic`, `openai`, `ollama` or `llama_cpp`. `api_key` passes a key directly. `api_key_env` names a variable for the daemon to read instead, and only the providers' standard variables are allowed. Add another with `--allow-api-key-env VAR` on `borrild`, and a base URL to pair it with using `--allow-api-key-base-url URL`, so a client can't send your OpenAI key to a server of its choosing.
+| Field | Meaning |
+| --- | --- |
+| `id` | The part before the `/` in the model. |
+| `kind` | The adapter: `openai_compat` for any OpenAI-compatible server, or a named one such as `anthropic`, `openai`, `ollama` or `llama_cpp`. |
+| `api_key` | A key, passed directly. |
+| `api_key_env` | A variable for the daemon to read the key from instead. |
+| `pricing` | Prices, registered with `ModelPricing`. |
 
-Under the `borril` command, a provider registered with `api_key_env` set to a catalog variable such as `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` gets the stored key only when it uses that provider's own API and origin. A gateway or proxy at another URL gets none: give it a variable of its own, allowed as above, which the CLI still reads from the environment. `pricing` registers prices with `ModelPricing`. `providers=[...]` registers several.
+Pass `providers=[...]` to register several.
 
-## Fall back to a second model
+`api_key_env` accepts only the providers' standard variables, so a client can't send your OpenAI key to a server of its choosing. Allow another with `--allow-api-key-env VAR` on `borrild`, and the base URL to pair it with using `--allow-api-key-base-url URL`.
 
-`fallback_model` is the model a turn moves to when the primary keeps failing or refuses the request: after three retries of a rate limit, an overloaded provider or a network error, or when the provider filters the reply as content it won't produce. Authentication and invalid-request errors fail the turn at once, without the fallback. The turn goes on from where it was, on the fallback. Put it on a different provider, so one outage doesn't take out both.
+Under the `borril` command, a provider whose `api_key_env` is a catalog variable, such as `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`, gets the stored key only when it uses that provider's own API and origin.
 
-## Choose the judge and utility models
+A gateway or proxy at another URL gets none. Give it a variable of its own, allowed as above; the CLI still reads that one from the environment.
 
-An agent uses at most three models, and you choose each one.
+## Fallback model
+
+`fallback_model` is the model a turn moves to when the primary keeps failing or refuses the request. Put it on a different provider, so one outage doesn't take out both.
+
+- The turn moves after three retries of a rate limit, an overloaded provider or a network error, or when the provider filters the reply as content it won't produce.
+- Authentication and invalid-request errors fail the turn at once, without the fallback.
+- The turn goes on from where it was, on the fallback.
+
+## Judge and utility models
+
+An agent uses at most three models, and you choose each one. [Models](/docs/concepts/models) explains the roles in depth.
 
 | Role | Set with | Does | Default |
 | --- | --- | --- | --- |
 | Primary | `model` | Serves every turn. | Required |
-| Utility | `utility_model` | Summarizes the history when the prompt cache has expired. | The cheap model the catalog names for the primary's provider, such as `claude-haiku-5-5` on `anthropic` |
+| Utility | `utility_model` | Summarizes the history when the prompt cache has expired. | The cheap model the catalog names for the primary's provider, such as `gpt-6-luna` on `openai` |
 | Judge | `judge_model` (Python), `set_template_judge_model` (Rust) | Approves or denies tool calls in `auto` [permission mode](/docs/concepts/permissions). | The utility model |
 
-While the prompt cache is warm, the primary model writes the summary itself, because re-reading a cached history costs a tenth of fresh input or less. Only when the cache has expired does the utility model summarize a capped transcript. Without a judge or a utility model, `auto` mode asks a person instead. [Models](/docs/concepts/models) explains the roles in depth.
+- While the prompt cache is warm, the primary model writes the summary itself, because re-reading a cached history costs a tenth of fresh input or less. Only after the cache expires does the utility model summarize a capped transcript.
+- Without a judge or a utility model, `auto` mode asks a person instead.
 
-## Let people switch models
+## Switching models
 
-A session can move to another model, keeping its history, but only your app or the user moves it, never the model. It can move only to models the agent allows: its own model, its fallback and the ones in `switchable_models`.
+Your app or the user can move a session to another model, keeping its history. The model itself never can. The session can move only to models the agent allows: its own model, its fallback and the ones in `switchable_models`.
 
 ```python
 session = agent.session("user-42")
@@ -209,23 +227,35 @@ print(await session.model_status())
 await session.reset_model()
 ```
 
-The switch applies from the next turn and survives restarts. It returns what the switch will cost: the new model has no prompt cache for the conversation, so the next turn sends the history uncached, and the reply's `cold_prefix_tokens` and `cold_prefix_cost_microdollars` say how much. When the context is at or above 100,000 tokens (`switch_confirm_context_tokens`), the switch raises `BorrilConfirmationRequired` first. Show the person its message, then call `switch_model` again with `confirm=error.confirm()`.
-
 In Rust, `BorrilRuntime::switch_model(&instance_id, "anthropic/claude-opus-5-5", effort)`, `model_status`, `set_reasoning_effort` and `reset_model` do the same.
+
+The switch applies from the next turn and survives restarts.
+
+### Cost of a switch
+
+The new model has no prompt cache for the conversation, so the next turn sends the history uncached. `switch_model` returns `cold_prefix_tokens` and `cold_prefix_cost_microdollars`, which say how much that costs.
+
+When the context is at or above 100,000 tokens (`switch_confirm_context_tokens`), the switch first raises `BorrilConfirmationRequired`. Show the person its message, then call `switch_model` again with `confirm=error.confirm()`.
 
 In production, every model an agent lists needs credentials, a catalog entry and a price, so a switch can always show its cost and spend limits can count it.
 
-## Set reasoning effort
+## Reasoning effort
 
-`reasoning_effort` asks the model to think more or less: `none`, `low`, `medium`, `high`, `max` or `adaptive`. Adapters translate it to what each model supports, and `max` maps to the highest level a model has. `session.set_reasoning_effort(...)` changes it for one session, to one of the efforts the catalog lists for the model.
+`reasoning_effort` asks the model to think more or less: `none`, `low`, `medium`, `high`, `max` or `adaptive`. Adapters translate it to what each model supports, and `max` maps to the model's highest level.
+
+`session.set_reasoning_effort(...)` changes it for one session, to one of the efforts the catalog lists for the model.
 
 <Callout type="info">
 In Python, `Agent(reasoning_effort=...)` sets the effort on the primary and fallback models and also fixes it on the agent's input port, so `set_reasoning_effort` and an effort in `switch_model` are then refused. Leave it unset if people should be able to change the effort. In Rust, `AgentDef::reasoning_effort` sets it on the primary model only, and sessions can still change it.
 </Callout>
 
-## Write your own provider in Rust
+## Custom providers in Rust
 
-When a model sits behind an API that none of the three wire formats fits, implement `ModelProvider`. A provider opens a session per conversation, and each request returns a stream of `ProviderEvent`s: text and reasoning deltas, tool calls, usage and a final `Completed`.
+Implement `ModelProvider` when a model sits behind an API that none of the three wire formats fits.
+
+A provider opens a session per conversation, and each request returns a stream of `ProviderEvent`s: text and reasoning deltas, tool calls, usage and a final `Completed`.
+
+This one needs `async-trait`, `futures` and `tokio-util` alongside the Borril crates:
 
 ```rust title="src/maintenance.rs"
 use async_trait::async_trait;
@@ -304,10 +334,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-This one needs `async-trait`, `futures` and `tokio-util` alongside the Borril crates. A real adapter reads the history and tools from the `ProjectedRequest`, streams the provider's reply as it arrives, reports `ProviderError::TransientRateLimit` or `TransientNetwork` for errors worth retrying, and stops when `cancel` fires. The built-in adapters, `AnthropicMessagesProvider`, `OpenAiResponsesProvider` and `OpenAiCompatProvider`, are the reference. See [providers](/docs/reference/rust/providers).
+A real adapter also:
 
-## Next steps
+- reads the history and tools from the `ProjectedRequest`;
+- streams the provider's reply as it arrives;
+- reports `ProviderError::TransientRateLimit` or `TransientNetwork` for errors worth retrying;
+- stops when `cancel` fires.
 
-- [Models](/docs/concepts/models): how roles, fallback and switching work.
-- [Model catalog](/docs/reference/model-catalog): the file format and the built-in models.
-- [Production](/docs/guides/production): spend limits and what production requires of each model.
+The built-in adapters, `AnthropicMessagesProvider`, `OpenAiResponsesProvider` and `OpenAiCompatProvider`, are the reference. See [providers](/docs/reference/rust/providers), and [Production](/docs/guides/production) for spend limits and what production requires of each model.

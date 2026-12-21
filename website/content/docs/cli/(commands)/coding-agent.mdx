@@ -1,47 +1,64 @@
 ---
 title: borril agent
 description: Run Borril's built-in coding agent in a project, choose how much it may do without asking, and undo the files it changed.
+sidebarTitle: borril agent (beta)
 ---
 
-`borril agent` is a ready-made coding agent that comes with the `borril` command. Start it in a project folder and ask in plain language, such as "why does this test fail?" or "add a refund endpoint". It reads and searches your code, edits files and runs commands in a bubblewrap sandbox. It asks before it changes anything unless you choose a looser mode.
+<Callout type="warn" title="Beta">
+`borril agent` is in beta: its tools, prompts and settings may still change between releases.
+</Callout>
 
-The agent keeps file checkpoints, so you can take back a turn and the files it touched. It keeps one conversation per project, and that conversation survives restarts. You write no code to use it. It runs on the same runtime you embed in your own app.
+`borril agent` is a coding agent that comes with the `borril` command. Ask it in plain language, such as "why does this test fail?" or "add a refund endpoint".
+
+It reads and searches your code, edits files and runs commands in a sandbox, and asks before it changes anything.
+
+You write no code to use it. It runs on the same runtime you embed in your own app.
+
+## Starting the agent
+
+Connect a provider once, then start the agent in a project folder:
 
 ```sh
 cd ~/projects/support-desk
-borril connect anthropic
-borril agent
+borril connect openai
+borril agent --model openai/gpt-6.3-astra
 ```
 
-In a terminal this opens the interactive chat. With `-m`, piped input, `--json`, `--jsonl`, `--approve`, `--reject` or a dialog answer, it runs one turn and exits:
+Set `model` in the [`[agent]` table](#settings) of your config file to drop `--model`. The [CLI quickstart](/docs/cli/quickstart#before-you-start) walks through any provider.
+
+In a terminal this opens the interactive chat. [The terminal](/docs/cli/terminal) covers its keys, slash commands, `@` mentions and approvals.
+
+To run one turn and exit, pass `-m`:
 
 ```sh
 borril agent -m "Why does test_refund_window fail?"
 ```
 
-The terminal itself (keys, slash commands, `@` mentions, approvals) is described in [The terminal](/docs/cli/terminal). The one-turn options and exit statuses are the same as for `borril chat` and `borril run`. See [borril run and repl](/docs/cli/run-and-repl).
+Piped input, `--json`, `--jsonl`, `--approve`, `--reject` and a dialog answer also run one turn. The one-turn options and exit statuses are the same as for `borril chat` and `borril run`, described in [borril run and repl](/docs/cli/run-and-repl).
+
+`borril agent` needs credentials for its model before a writable terminal or a one-turn run starts.
 
 ## The project
 
-The project is the top of the git work tree that holds the current directory: the nearest directory, going up, that has a `.git` entry. Outside a repository, the project is the current directory. Starting the agent from `src/billing/` therefore continues the same conversation as starting it from the repository root.
+The project is the top of the git work tree that holds the current directory: the nearest directory, going up, that has a `.git` entry. Outside a repository, it is the current directory.
 
-The project root does three things:
+Starting the agent from `src/billing/` continues the same conversation as starting it from the repository root.
 
-- It bounds the file tools. Reads inside the project run. Reads and writes outside it ask.
-- It is the working directory of every `bash` command.
-- It names the database that keeps the conversation.
+The project root:
 
-When the project has an `AGENTS.md` at its root, or a `CLAUDE.md` when there is no `AGENTS.md`, the agent reads it into its instructions, along with your own `~/.config/borril/AGENTS.md` (or `$XDG_CONFIG_HOME/borril/AGENTS.md`). Each file is read up to 32 KiB. See [Prompts and context](/docs/concepts/prompts-and-context) for where these files sit in the prompt.
+- Bounds the file tools. Reads inside the project run. Reads and writes outside it ask.
+- Is the working directory of every `bash` command.
+- Names the database that keeps the conversation.
 
-## One conversation per user per project
+### Project instructions
 
-Each user has one conversation per project. The user is your login name (from `USER` or `LOGNAME`) unless you pass `--user`. The conversation lives outside the work tree:
+Put an `AGENTS.md` at the project root to give the agent instructions for this project. When there is no `AGENTS.md`, it reads `CLAUDE.md` instead.
 
-```text
-$BORRIL_HOME/projects/<project>-<hash>/agent.borril.db
-```
+Instructions for every project go in `~/.config/borril/AGENTS.md` (or `$XDG_CONFIG_HOME/borril/AGENTS.md`). Each file is read up to 32 KiB. [Prompts and context](/docs/concepts/prompts-and-context) shows where these files sit in the prompt.
 
-When `BORRIL_HOME` is unset, the folder is `$XDG_DATA_HOME/borril/projects`, else `~/.local/share/borril/projects`. `<project>` is the project folder's name and `<hash>` is a short hash of its full path, so two checkouts with the same name keep separate conversations. Moving or renaming the project folder starts a new conversation. The old one stays in its database.
+## Conversations
+
+The agent keeps one conversation per user per project, and the conversation survives restarts. The user is your login name (from `USER` or `LOGNAME`) unless you pass `--user`.
 
 | Option | Effect |
 | --- | --- |
@@ -50,13 +67,35 @@ When `BORRIL_HOME` is unset, the folder is `$XDG_DATA_HOME/borril/projects`, els
 | `--temp` | Run in memory: keep no conversation, no checkpoints and no database. |
 | `--db PATH` | Keep the conversation in `PATH` instead of the project's database. |
 
-`/clear` asks for confirmation, then deletes your conversation, memory and persisted input history in this project and resets the terminal's mode and model. The agent continues empty. [The borril command](/docs/cli) explains users, `--write` and `--temp` for every subcommand.
+[The borril command](/docs/cli) explains users, `--write` and `--temp` for every subcommand.
 
-When a second terminal runs `borril agent` in a project that another terminal already serves, it attaches to that process instead of opening the database again. Both terminals see the same conversation, and either can type. A one-turn run, such as `-m`, does not attach. It fails at once while another process holds the project. See [Attach to a running agent](/docs/cli/attach).
+A read-only view of another user's agent opens without credentials. It shows the stored history, mode, model and pending questions, and refuses changes.
+
+### Clearing a conversation
+
+`/clear` asks for confirmation, then deletes your conversation, memory and persisted input history in this project. It also resets the terminal's mode and model. The agent continues empty.
+
+### Where the conversation is stored
+
+The conversation lives outside the work tree:
+
+```text
+$BORRIL_HOME/projects/<project>-<hash>/agent.borril.db
+```
+
+When `BORRIL_HOME` is unset, the folder is `$XDG_DATA_HOME/borril/projects`, else `~/.local/share/borril/projects`.
+
+`<project>` is the project folder's name and `<hash>` is a short hash of its full path, so two checkouts with the same name keep separate conversations.
+
+Moving or renaming the project folder starts a new conversation. The old one stays in its database.
+
+### Opening a second terminal
+
+Running `borril agent` in a project that another terminal already serves attaches to that process instead of opening the database again. Both terminals see the same conversation, and either can type. See [Attach to a running agent](/docs/cli/attach).
+
+A one-turn run, such as `-m`, does not attach. It fails at once while another process holds the project.
 
 ## Tools
-
-The agent has these tools:
 
 | Tool | What it does |
 | --- | --- |
@@ -78,17 +117,29 @@ The agent has these tools:
 | `ask_user` | Ask you a question with options to choose from. |
 | `propose_plan` | Present a plan for you to approve. |
 
-It also gets the tools of the MCP servers in your config file and a tool to load skills when you have any (see [Extensions](/docs/cli/extensions)). Its default context budget is 200,000 tokens (24,000 reserve, 28,000 recent verbatim tail) with two-stage recoverable compaction so long sessions stay fast without losing earlier tool output.
+It also gets the tools of the MCP servers in your config file, and a tool to load skills when you have any. See [Extensions](/docs/cli/extensions).
 
-A `bash` command stops after two minutes unless the model asks for a longer timeout, up to ten minutes. Long-running jobs, such as a dev server, run in the background and the model reads their output with `bash_output`. The output of the last 16 finished background commands is kept; older ones are dropped once the model has been told they finished.
+### Commands
 
-You can switch the model during a conversation with `/model`, to any model whose provider has credentials. The starting model is `--model`, else `model` in the `[agent]` table, else `BORRIL_MODEL`, else `anthropic/claude-sonnet-5-5`.
+A `bash` command stops after two minutes unless the model asks for a longer timeout, up to ten minutes.
+
+Long-running jobs, such as a dev server, run in the background, and the model reads their output with `bash_output`.
+
+The output of the last 16 finished background commands is kept. Older ones are dropped once the model has been told they finished.
+
+### Context
+
+The default context budget is 200,000 tokens, with a 24,000-token reserve and a 28,000-token recent tail kept verbatim. Compaction runs in two recoverable stages, so long sessions stay fast without losing earlier tool output.
+
+## Models
+
+Switch the model during a conversation with `/model`, to any model whose provider has credentials.
+
+The starting model is `--model`, else `model` in the `[agent]` table, else `BORRIL_MODEL`, else `anthropic/claude-sonnet-5-5`.
 
 ## Permission modes
 
 The mode decides which calls run without asking. Set it with `--mode`, or with `mode` in the `[agent]` table. The default is `ask`.
-
-The coding agent spells two modes with a hyphen. `allow-all` is the runtime's `allow_all` mode. `accept-edits` is the runtime's `ask` mode plus rules that allow the file tools inside the project. When the terminal that runs the agent started in `accept-edits`, `/approvals` offers it as a fourth choice, and choosing any other mode drops those rules until you choose `accept-edits` again. The other names match the [permission modes](/docs/concepts/permissions#permission-modes) one to one.
 
 | Mode | What runs without asking |
 | --- | --- |
@@ -98,17 +149,24 @@ The coding agent spells two modes with a hyphen. `allow-all` is the runtime's `a
 | `allow-all` | Everything runs, except what a rule denies or asks for, a fetch of a private address and a call that would send a secret. |
 | `plan` | The agent reads and proposes a plan. Nothing changes until you approve it. |
 
-Some decisions hold in every mode:
+The names match the [runtime's permission modes](/docs/concepts/permissions#permission-modes) one to one, with two differences:
+
+- `allow-all` is the runtime's `allow_all` mode.
+- `accept-edits` is the runtime's `ask` mode plus rules that allow the file tools inside the project.
+
+When the terminal that runs the agent started in `accept-edits`, `/approvals` offers it as a fourth choice. Choosing any other mode drops those rules until you choose `accept-edits` again.
+
+### Decisions in every mode
 
 - **Known-safe commands run.** Read-only commands such as `ls`, `cat`, `grep`, `git status` and `git diff` run without asking in `ask` and `auto`, as long as their paths stay inside the project. Builds and tests such as `cargo test`, `pytest` or `npm test` run without asking only when `bash` is sandboxed, because they run code the agent can edit.
-- **The floor asks.** `sudo`, `git push`, history rewrites such as `git rebase` or `git reset --hard`, writes and deletes outside the project or in its `.borril` folder, a download piped into a shell, global package installs and service changes ask you in every mode but `allow-all`, whatever the judge or an earlier "always allow" would say. Only an allow rule in your own config can let one of them run unasked.
+- **The floor asks.** `sudo`, `git push`, history rewrites such as `git rebase` or `git reset --hard`, writes and deletes outside the project or in its `.borril` folder, a download piped into a shell, global package installs and service changes ask you in every mode but `allow-all`. That holds whatever the judge or an earlier "always allow" would say. Only an allow rule in your own config can let one of them run unasked.
 - **Secrets stay on the machine.** A call that would send a value read from a secret file off the machine (through `web_fetch`, `web_search`, an MCP tool or `bash`) asks you in every mode, `allow-all` included.
 
 [Permissions](/docs/concepts/permissions) describes how modes, rules and the judge decide a call. [Internals: permissions and safety](/docs/internals/permissions-and-safety) lists the shell classifier and the floor in full.
 
 ### Rules
 
-Permission rules allow, ask for or deny calls by their arguments. Put your own in the config file, under the active profile:
+Add rules to allow, ask for or deny calls by their arguments. Put them in the config file, under the active profile:
 
 ```toml title="~/.config/borril/borril.toml"
 [development.permissions]
@@ -121,11 +179,14 @@ rules = [
 ]
 ```
 
-A rule without `=` allows. A deny rule wins wherever it is. Otherwise the first rule that matches decides. When you answer "always" to an approval, the agent adds a rule to the conversation. Such rules are kept in memory, not in the database, so they end when the process that runs the agent stops. A project can add deny and ask rules of its own, but never allow rules. See [Extensions](/docs/cli/extensions#project-rules).
+- A rule without `=` allows.
+- A deny rule wins wherever it is. Otherwise the first rule that matches decides.
+- Answering "always" to an approval adds a rule to the conversation. It is kept in memory, not in the database, so it ends when the process that runs the agent stops.
+- A project can add deny and ask rules of its own, but never allow rules. See [Extensions](/docs/cli/extensions#project-rules).
 
 ## Plan mode
 
-In plan mode the agent researches and proposes, and changes nothing:
+Start in plan mode to have the agent research and propose a change without making it:
 
 ```sh
 borril agent --plan
@@ -139,31 +200,47 @@ While plan mode is on:
 - `bash` runs with the project mounted read-only, a private `/tmp` and no network. Without a working sandbox, every command asks you first.
 - Reads, searches, `web_fetch` and `web_search` run as usual.
 
-When the agent has a plan, it calls `propose_plan` and the terminal shows the plan. Approve it and the conversation leaves plan mode for the mode you choose, and the agent starts the work. Reject it with feedback and the agent stays in plan mode and revises. The model can't enter or leave plan mode on its own.
+### Approving a plan
 
-`--plan` and `/plan` set the mode of your conversation, not of the agent, so it stays in plan mode across restarts until a plan is approved or you turn it off. The banner shows the conversation's mode as it is stored.
+When the agent has a plan, it calls `propose_plan` and the terminal shows the plan.
+
+- Approve it to leave plan mode for the mode you choose. The agent starts the work.
+- Reject it with feedback to keep the agent in plan mode. It revises the plan.
+
+The model can't enter or leave plan mode on its own.
+
+`--plan` and `/plan` set the mode of your conversation, not of the agent. It stays in plan mode across restarts until a plan is approved or you turn it off. The banner shows the conversation's mode as it is stored.
 
 ## The sandbox
 
-`bash` runs inside [bubblewrap](https://github.com/containers/bubblewrap) by default. Inside the sandbox:
-
-- The whole file system is read-only, except the project and the paths in `writable_paths`.
-- `/tmp` is a private, empty directory.
-- For a command no person approved, the project's `.git` directory and `.borril` folder are read-only, because git and the agent run what they hold as you, outside the sandbox. Git commands that change the repository, such as `git commit`, then fail unless you approved the command. When the project has no `.borril` folder yet, the sandbox mounts an empty, throwaway one there, so an empty `.borril` folder appears in the project.
-- A command no person approved doesn't see your runtime folder (`/run/user/UID`, `$XDG_RUNTIME_DIR`), so it can't reach the agent's attach socket, your SSH and GPG agents, the session bus or your desktop's sockets.
-- Commands have no access to your terminal.
-- Secret files (see below) are hidden: files read as empty and folders as empty folders.
-- The network is on, because builds fetch dependencies. Set `sandbox_network = false` to cut it.
-
-The banner says at startup whether commands are sandboxed:
+`bash` runs inside [bubblewrap](https://github.com/containers/bubblewrap) by default. The banner says at startup whether commands are sandboxed:
 
 ```text
 bash is sandboxed by bubblewrap: commands can write only the project (network on)
 ```
 
-`bubblewrap` needs to be installed (`apt install bubblewrap`, `dnf install bubblewrap` or `pacman -S bubblewrap`) and allowed to create unprivileged user namespaces. When it is missing or can't start, the banner says `bash is NOT sandboxed` with the reason, and each command runs without the sandbox and says so in its result. Builds and tests then ask before they run. `borril doctor` reports the same check on its `agent bash` line.
+Inside the sandbox:
 
-To turn the sandbox off, pass `--no-sandbox` or set `sandbox = false`. Commands can then read and write whatever you can.
+- The whole file system is read-only, except the project and the paths in `writable_paths`.
+- `/tmp` is a private, empty directory.
+- For a command no person approved, the project's `.git` directory and `.borril` folder are read-only, because git and the agent run what they hold as you, outside the sandbox. Git commands that change the repository, such as `git commit`, then fail unless you approved the command.
+- When the project has no `.borril` folder yet, the sandbox mounts an empty, throwaway one there, so an empty `.borril` folder appears in the project.
+- A command no person approved doesn't see your runtime folder (`/run/user/UID`, `$XDG_RUNTIME_DIR`), so it can't reach the agent's attach socket, your SSH and GPG agents, the session bus or your desktop's sockets.
+- Commands have no access to your terminal.
+- [Secret files](#secret-files) are hidden: files read as empty and folders as empty folders.
+- The network is on, because builds fetch dependencies. Set `sandbox_network = false` to cut it.
+
+### Installing bubblewrap
+
+Install `bubblewrap` with `apt install bubblewrap`, `dnf install bubblewrap` or `pacman -S bubblewrap`. It must be allowed to create unprivileged user namespaces.
+
+When it is missing or can't start, the banner says `bash is NOT sandboxed` with the reason.
+
+Each command then runs without the sandbox and says so in its result, and builds and tests ask before they run. `borril doctor` reports the same check on its `agent bash` line.
+
+### Turning the sandbox off
+
+Pass `--no-sandbox` or set `sandbox = false`. Commands can then read and write whatever you can.
 
 <Callout type="warn">
 Without the sandbox, a command the agent runs has your access to your files and network. Commands that no person approved still run without the environment variables that hold credentials, and the floor still asks, but the sandbox is what keeps a command from writing outside the project.
@@ -179,21 +256,38 @@ These files are secret by default:
 ~/.netrc   ~/.pgpass   ~/.docker/config.json   ~/.config/gh/hosts.yml
 ```
 
-`read` and `grep` show `.env` files with every credential masked, as in `STRIPE_SECRET_KEY=***`, so the agent still sees ports, hosts and flags. The other secret files are refused, because nothing would be left once masked. `edit` refuses to write `***` back over a real value, so editing other lines of a `.env` keeps the values on disk. A `bash` command that hands a secret file to a program that prints or copies it, such as `cat .env` or `base64 .env`, is refused unless you approve it.
+- `read` and `grep` show `.env` files with every credential masked, as in `STRIPE_SECRET_KEY=***`, so the agent still sees ports, hosts and flags.
+- The other secret files are refused, because nothing would be left once masked.
+- `edit` refuses to write `***` back over a real value, so editing other lines of a `.env` keeps the values on disk.
+- A `bash` command that hands a secret file to a program that prints or copies it, such as `cat .env` or `base64 .env`, is refused unless you approve it.
 
-Two settings change this. `secret_reads = "deny"` refuses `.env` files too, and `secret_reads = "ask"` asks you before any secret file is read. `secret_paths` sets the list of secret files. [Keep secrets out of the model's context](/docs/guides/secrets) explains masking in full.
+To refuse `.env` files too, set `secret_reads = "deny"`. To be asked before any secret file is read, set `secret_reads = "ask"`. `secret_paths` sets the list of secret files. [Keep secrets out of the model's context](/docs/guides/secrets) explains masking in full.
 
-## Checkpoints and restore
+## Undoing turns
 
-Before a turn first writes, edits or runs a command, the agent snapshots the project's working tree, and it snapshots again when the turn ends. Because the whole tree is snapshotted, changes `bash` makes are covered as well as those of the file tools.
+Use these commands to take back what the agent did:
 
-- **`/checkpoints`** lists the turns that have checkpoints.
-- **`/undo [n]`** takes back the last `n` turns of the conversation (one by default). When those turns changed files, the terminal then lists the files it would put back and asks `also restore N files? [y/N]`.
-- **`/redo`** brings back what the last `/undo` took back, and offers to restore the files to how those turns left them.
+| Command | Effect |
+| --- | --- |
+| `/checkpoints` | List the turns that have checkpoints. |
+| `/undo [n]` | Take back the last `n` turns of the conversation (one by default). When those turns changed files, the terminal lists the files it would put back and asks `also restore N files? [y/N]`. |
+| `/redo` | Bring back what the last `/undo` took back, and offer to restore the files to how those turns left them. |
 
-Undo always moves the conversation. Files change only when you answer yes. A restore touches only files the agent changed in the turns it crosses, and never deletes a file the agent did not create. When a file also changed outside the agent since, the terminal lists it as a conflict and asks `[a]ll / [N]o`. Answering `a` overwrites your change. Restores are refused while a turn is running or waiting for your answer.
+Undo always moves the conversation. Files change only when you answer yes.
 
-Checkpoints are kept in a git directory of their own, in the `checkpoints` folder next to the project's database. They never touch the project's `.git`, and they work in projects that are not repositories, but they need the `git` program. What they leave out:
+- A restore touches only files the agent changed in the turns it crosses, and never deletes a file the agent did not create.
+- When a file also changed outside the agent since, the terminal lists it as a conflict and asks `[a]ll / [N]o`. Answering `a` overwrites your change.
+- Restores are refused while a turn is running or waiting for your answer.
+
+### Checkpoints
+
+Before a turn first writes, edits or runs a command, the agent snapshots the project's working tree, and it snapshots again when the turn ends.
+
+The whole tree is snapshotted, so changes `bash` makes are covered as well as those of the file tools.
+
+Checkpoints need the `git` program. They are kept in a git directory of their own, in the `checkpoints` folder next to the project's database. They never touch the project's `.git`, and they work in projects that are not repositories.
+
+They leave out:
 
 - Files that `.gitignore` excludes, and files larger than 10 MiB.
 - The files of nested repositories and submodules. A restore lists them as not restored.
@@ -203,11 +297,11 @@ The agent keeps checkpoints for the last 100 turns that changed files, up to abo
 
 ## Settings
 
-The agent reads its settings from the `[agent]` table of your config file, then from flags, which win. The config file is the one `BORRIL_CONFIG` names, else `~/.config/borril/borril.toml` (`$XDG_CONFIG_HOME/borril/borril.toml`) when it exists. See [Configuration](/docs/cli/configuration) for the file as a whole.
+Set the agent's defaults in the `[agent]` table of your config file. Flags win over the file. The config file is the one `BORRIL_CONFIG` names, else `~/.config/borril/borril.toml` (`$XDG_CONFIG_HOME/borril/borril.toml`) when it exists. See [Configuration](/docs/cli/configuration) for the file as a whole.
 
 ```toml title="~/.config/borril/borril.toml"
 [agent]
-model = "anthropic/claude-opus-5-5"
+model = "openai/gpt-6.3-astra"
 effort = "high"
 mode = "accept-edits"
 sandbox_network = false
@@ -231,19 +325,23 @@ command = "cargo fmt"
 | `writable_paths` | list of strings | `[]` | | More paths sandboxed commands may write, such as a build cache. Give absolute paths; a leading `~/` expands to your home folder, and any other relative path is an error. A path that doesn't exist yet is left out, and the banner names it. |
 | `hooks` | list of tables | `[]` | | Your own hooks. See [Hooks](/docs/cli/extensions#hooks). |
 
-An unknown key, a wrong type or an unknown value stops the agent with a message that names the key, because an ignored typo in `mode` or `secret_paths` would change what runs without asking:
+<Callout type="warn">
+`secret_paths` replaces the default list. It does not add to it. To add a pattern, copy the defaults above into your list and append yours, or the files they cover stop being secret.
+</Callout>
+
+An unknown key, a wrong type or an unknown value stops the agent with a message that names the key. An ignored typo in `mode` or `secret_paths` would change what runs without asking.
 
 ```text
 borril: ~/.config/borril/borril.toml: unknown key 'agent.mood'; expected one of model, effort, mode, secret_paths, secret_reads, sandbox, sandbox_network, writable_paths, hooks
 ```
 
-<Callout type="warn">
-`secret_paths` replaces the default list. It does not add to it. To add a pattern, copy the defaults above into your list and append yours, or the files they cover stop being secret.
-</Callout>
+### Flags of the running process
 
-`--plan`, `--mode` and `--no-sandbox` change the process that runs the agent. A terminal that attaches to an agent another terminal runs refuses them, because the mode and the sandbox belong to that process. Use `/plan` in any terminal instead, or quit the other terminal first. A read-only view of another user's agent refuses them too; pass `--write` to change that agent.
+`--plan`, `--mode` and `--no-sandbox` change the process that runs the agent.
 
-`borril agent` needs credentials for its model before a writable terminal or one-turn run starts. A read-only view of another user's agent opens without them, showing stored history, mode, model and pending questions while refusing changes.
+A terminal attached to an agent another terminal runs refuses them, because the mode and the sandbox belong to that process. Use `/plan` in any terminal instead, or quit the other terminal first.
+
+A read-only view of another user's agent refuses them too. Pass `--write` to change that agent.
 
 ## Options
 
@@ -270,17 +368,13 @@ borril: ~/.config/borril/borril.toml: unknown key 'agent.mood'; expected one of 
 | `--no-tools` | Hide tool calls. |
 | `--theme THEME` | Terminal colour theme preset. Interactive sessions use `$BORRIL_THEME`, then `[ui] theme`, then `ansi` when this is omitted; one-turn runs validate only an explicit `--theme`. |
 
+`--json` and `--jsonl` print the same report and events as [`borril run`](/docs/cli/run-and-repl).
+
+### Approving from a script
+
 A one-turn run that ends suspended, waiting for your approval, exits with status 3. Approve or reject it with another one-turn run:
 
 ```sh
 borril agent -m "Bump the version to 1.4.0 and run the tests"
 borril agent --approve
 ```
-
-`--json` and `--jsonl` print the same report and events as [`borril run`](/docs/cli/run-and-repl).
-
-## Next steps
-
-- [Extensions](/docs/cli/extensions): add your own slash commands, skills and hooks.
-- [Configuration](/docs/cli/configuration): the config file, environment variables and data folders.
-- [Build a coding agent](/docs/guides/coding-agents): the same tools in an agent of your own.

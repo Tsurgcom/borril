@@ -3,10 +3,31 @@ title: Skills, plugins and commands
 description: Reference for skills, plugins, MCP servers, WebAssembly plugins, slash commands, custom prompts, the sandbox and subagents.
 ---
 
+These classes extend what an agent knows and can do beyond its own tools. Pass each to the matching `Agent` argument:
 
-These classes extend what an agent knows and can do beyond its own tools. Pass skills to `Agent(skills=...)` or `Agent(pinned_skills=...)`, plugins, MCP servers and WebAssembly plugins to `Agent(plugins=...)`, commands to `Agent(commands=...)`, and a `CustomPrompt` to `Agent(base_prompt=...)` or `Agent(environment=...)`. For how to use them, see the [Skills, commands and hooks](/docs/guides/skills), [Plugins](/docs/guides/plugins), [WebAssembly plugins](/docs/guides/wasm-plugins), [Coding agents](/docs/guides/coding-agents) and [Subagents](/docs/guides/subagents) guides.
+| Class | `Agent` argument |
+| --- | --- |
+| `Skill` | `skills` or `pinned_skills` |
+| `Plugin`, `McpServer`, `WasmPlugin` | `plugins` |
+| `Command` | `commands` |
+| `CustomPrompt` | `base_prompt` or `environment` |
 
-## Skill
+For how to use them, see the [Skills, commands and hooks](/docs/guides/skills), [Plugins](/docs/guides/plugins), [WebAssembly plugins](/docs/guides/wasm-plugins), [Coding agents](/docs/guides/coding-agents) and [Subagents](/docs/guides/subagents) guides.
+
+## Skills
+
+### `Skill`
+
+Instructions the agent can follow for one kind of task. Most skills are written as a directory holding a `SKILL.md` file in the Agent Skills format and passed to `Agent(skills=...)` by path. You can also build one in code:
+
+```python
+review = Skill(
+    name="code-review",
+    description="Review a diff for bugs. Use when asked for a review.",
+    instructions="Read the whole diff before commenting. ...",
+)
+agent = Agent(model=..., skills=[review, "./skills"])
+```
 
 ```python
 Skill(
@@ -18,14 +39,6 @@ Skill(
 )
 ```
 
-Instructions the agent can follow for one kind of task.
-
-An agent sees each skill's name and description. By default the full instructions are loaded only when the model asks for them with the built-in `load_skill` tool. A pinned skill's instructions are always in the prompt instead. Most skills are written as a directory holding a `SKILL.md` file in the Agent Skills format and passed to `Agent(skills=...)` by path.
-
-A skill can carry text resources, such as reference documents. They are not put in the prompt: when the model loads the skill it sees their paths, and it reads one with the built-in `read_skill_resource` tool.
-
-Registering a changed skill under the same name, for example after editing its `SKILL.md`, adds a new version on the daemon instead of changing the old one. Agents started afterwards use the new version. A session already loaded in the daemon keeps the versions it loaded with until it hibernates. Instructions the model already loaded with `load_skill` stay in the conversation as they were. A pinned skill is part of the prompt prefix, so a session first sees its new version when it loads again after hibernating. Earlier messages are never rewritten, but that one request can't reuse the cached prefix.
-
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `name` | `str` | — | Identifier the model uses to load the skill. |
@@ -34,23 +47,27 @@ Registering a changed skill under the same name, for example after editing its `
 | `version` | `str` | `'1.0.0'` | Version recorded with the skill. |
 | `resources` | `Mapping[str, str]` | `{}` | Text files the model can read on demand, keyed by skill-relative path such as `references/api.md`. At most 64 files of 64 KiB each. |
 
-```python
-review = Skill(
-    name="code-review",
-    description="Review a diff for bugs. Use when asked for a review.",
-    instructions="Read the whole diff before commenting. ...",
-)
-agent = Agent(model=..., skills=[review, "./skills"])
-```
+An agent sees each skill's name and description. By default the full instructions are loaded only when the model asks for them with the built-in `load_skill` tool. A pinned skill's instructions are always in the prompt instead.
 
-### Skill.discover()
+Resources, such as reference documents, are not put in the prompt. When the model loads the skill it sees their paths, and it reads one with the built-in `read_skill_resource` tool.
+
+#### Changing a skill
+
+Registering a changed skill under the same name, for example after editing its `SKILL.md`, adds a new version on the daemon instead of changing the old one:
+
+- Agents started afterwards use the new version.
+- A session already loaded in the daemon keeps the versions it loaded with until it hibernates.
+- Instructions the model already loaded with `load_skill` stay in the conversation as they were.
+- A pinned skill is part of the prompt prefix, so a session first sees its new version when it loads again after hibernating. Earlier messages are never rewritten, but that one request can't reuse the cached prefix.
+
+#### `Skill.discover()`
+
+Reads every skill at a path.
 
 ```python
 @classmethod
 Skill.discover(path: str | os.PathLike[str]) -> list[Skill]
 ```
-
-Reads every skill at a path.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -63,20 +80,26 @@ Reads every skill at a path.
 - `ValueError`: No skill was found, or a skill is invalid.
 - `OSError`: A file cannot be read.
 
-### Skill.from_path()
+#### `Skill.from_path()`
+
+Reads one skill from a directory containing `SKILL.md`.
 
 ```python
 @classmethod
 Skill.from_path(path: str | os.PathLike[str]) -> Skill
 ```
 
-Reads one skill from a directory containing `SKILL.md`.
+`SKILL.md` starts with YAML frontmatter between `---` lines holding `name` and `description`, followed by the Markdown instructions. Other frontmatter keys are ignored.
 
-`SKILL.md` starts with YAML frontmatter between `---` lines holding `name` and `description`, followed by the Markdown instructions. Other frontmatter keys are ignored. The name, description and size limits match Borril's Rust loader. The frontmatter parser handles plain, quoted and block scalars but is not a full YAML parser.
+The frontmatter parser handles plain, quoted and block scalars but is not a full YAML parser. The name, description and size limits match Borril's Rust loader.
+
+Text files under `assets/` and `references/` become the skill's resources, with the same rules as Borril's Rust loader:
+
+- Files ending in `.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.tsv` or `.xml`.
+- At most four directories deep.
+- Hidden names are skipped, and other files are ignored.
 
 The skill remembers its directory. An `Agent` reads it from there again when it starts, and a client when it reconnects to the daemon, so edits made since are registered as a new version.
-
-Text files under `assets/` and `references/` become the skill's resources, with the same rules as Borril's Rust loader: files ending in `.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.tsv` or `.xml`, at most four directories deep, skipping hidden names. Other files are ignored.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -89,23 +112,39 @@ Text files under `assets/` and `references/` become the skill's resources, with 
 - `ValueError`: The file is missing required frontmatter, the name is not a lowercase hyphenated identifier of at most 64 characters matching its directory, the description is empty or longer than 1024 characters, the instructions are empty, the file is larger than 16 KiB, or a resource is a symlink, is not UTF-8, or breaks the size limits.
 - `OSError`: The file cannot be read.
 
-### Skill.sha256
+#### `Skill.sha256`
+
+Hex SHA-256 of the instructions, checked by the daemon.
 
 ```python
 Skill.sha256: str  # property
 ```
 
-Hex SHA-256 of the instructions, checked by the daemon.
+#### `Skill.to_wire()`
 
-### Skill.to_wire()
+Returns the `registry.register_skill` parameters for this skill.
 
 ```python
 Skill.to_wire() -> dict[str, Any]
 ```
 
-Returns the `registry.register_skill` parameters for this skill.
+## Plugins
 
-## Plugin
+### `Plugin`
+
+A named bundle of tools, skills and instructions that agents enable.
+
+```python
+notes = Plugin(
+    "notes",
+    tools=[add_note, search_notes],
+    skills=["./skills/note-taking"],
+    instructions="Write down anything the user asks you to remember.",
+)
+agent = Agent(model=..., plugins=["sandbox", notes])
+```
+
+Plugins built into the daemon, such as `sandbox`, are enabled by name: `Agent(plugins=["sandbox"])`.
 
 ```python
 Plugin(
@@ -118,14 +157,6 @@ Plugin(
     description: str = '',
 )
 ```
-
-A named bundle of tools, skills and instructions that agents enable.
-
-A plugin is registered with the daemon once per connection, however many agents use it, and the daemon shares it between all of them. An agent enables it with `Agent(plugins=[my_plugin])`. Its tools run in this process, like the agent's own tools. Its skills join the agent's skills, and its instructions are appended to the agent's instructions.
-
-Plugins built into the daemon, such as `sandbox`, are enabled by name instead: `Agent(plugins=["sandbox"])`.
-
-The daemon never changes a registered plugin. A changed plugin under the same name, including one whose skills changed, is loaded as a new version that agents started afterwards enable. Sessions already loaded keep the version they started with until they hibernate.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -140,30 +171,22 @@ The daemon never changes a registered plugin. A changed plugin under the same na
 
 - `ValueError`: The name is invalid, a skill path holds no valid skill, or two different skills share a name.
 
-```python
-notes = Plugin(
-    "notes",
-    tools=[add_note, search_notes],
-    skills=["./skills/note-taking"],
-    instructions="Write down anything the user asks you to remember.",
-)
-agent = Agent(model=..., plugins=["sandbox", notes])
-```
+The plugin's tools run in this process, like the agent's own tools. Its skills join the agent's skills, and its instructions are appended to the agent's instructions.
 
-### Plugin.from_path()
+A plugin is registered with the daemon once per connection, however many agents use it, and the daemon shares it between all of them.
+
+The daemon never changes a registered plugin.
+
+A changed plugin under the same name, including one whose skills changed, is loaded as a new version that agents started afterwards enable. Sessions already loaded keep the version they started with until they hibernate.
+
+#### `Plugin.from_path()`
+
+Loads a plugin from a directory. The directory name is the plugin name.
 
 ```python
 @classmethod
 Plugin.from_path(path: str | os.PathLike[str]) -> Plugin
 ```
-
-Loads a plugin from a directory.
-
-The directory name is the plugin name. Everything in it is optional:
-
-- `plugin.py`: if it defines a module-level `plugin` that is a `Plugin`, that object is returned as is and nothing else is read. Otherwise every module-level `Tool`, such as a function decorated with `@tool`, becomes one of the plugin's tools, and the module docstring's first paragraph its description.
-- `INSTRUCTIONS.md`: the instructions.
-- `skills/`: skill directories, each with a `SKILL.md`.
 
 ```text
 plugins/notes/
@@ -172,7 +195,15 @@ plugins/notes/
     skills/note-taking/SKILL.md
 ```
 
-`plugin.py` is imported as a regular module, so it runs with the host's permissions. Load only plugins you trust.
+Everything in the directory is optional:
+
+- `plugin.py`: if it defines a module-level `plugin` that is a `Plugin`, that object is returned as is and nothing else is read. Otherwise every module-level `Tool`, such as a function decorated with `@tool`, becomes one of the plugin's tools, and the module docstring's first paragraph its description.
+- `INSTRUCTIONS.md`: the instructions.
+- `skills/`: skill directories, each with a `SKILL.md`.
+
+<Callout type="warn" title="Load only plugins you trust">
+  `plugin.py` is imported as a regular module, so it runs with the host's permissions.
+</Callout>
 
 The plugin remembers its directory. An `Agent` loads it from there again when it starts, and a client when it reconnects to the daemon, importing `plugin.py` anew, so edits made since are registered as a new version.
 
@@ -187,15 +218,27 @@ The plugin remembers its directory. An `Agent` loads it from there again when it
 - `ValueError`: The path is not a directory, its name is not a valid plugin name, or a skill is invalid.
 - `OSError`: A file cannot be read.
 
-### Plugin.to_wire()
+#### `Plugin.to_wire()`
+
+Returns the `registry.register_plugin` parameters for this plugin.
 
 ```python
 Plugin.to_wire() -> dict[str, Any]
 ```
 
-Returns the `registry.register_plugin` parameters for this plugin.
+### `McpServer`
 
-## McpServer
+An MCP server the daemon connects to, whose tools agents can use.
+
+```python
+github = McpServer(
+    "github",
+    url="https://api.githubcopilot.com/mcp/",
+    headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}"},
+    tools={"search_issues": "read", "create_issue": "ask"},
+)
+agent = Agent(model=..., plugins=[github])
+```
 
 ```python
 McpServer(
@@ -212,12 +255,6 @@ McpServer(
     timeout: float | timedelta | None = None,
 )
 ```
-
-An MCP server the daemon connects to, whose tools agents can use.
-
-The daemon starts a stdio server as a subprocess, or connects to an HTTP server with the streamable HTTP transport, and keeps the connection: a server that goes away is reconnected on the next call, and its tools fail with an error the model reads until it is back. Only the tools named in `tools` are offered, as `mcp__NAME__TOOL`, so permission rules such as `"mcp__github__*=ask"` match them. Their output is untrusted unless `trusted` is true: the model sees it inside an `untrusted_data` mark and the judge never sees it.
-
-`Agent(plugins=[McpServer(...)])` registers the server and enables it; agents enable a server registered another way by its plugin name, `mcp-NAME`. Registering the same settings again, as a reconnect does, keeps the running connection; other settings reconnect it.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -236,35 +273,46 @@ The daemon starts a stdio server as a subprocess, or connects to an HTTP server 
 
 - `ValueError`: The name is invalid, neither or both of `command` and `url` are given, or a tool's kind is not `"read"` or `"ask"`.
 
-```python
-github = McpServer(
-    "github",
-    url="https://api.githubcopilot.com/mcp/",
-    headers={"Authorization": f"Bearer {os.environ['GITHUB_TOKEN']}"},
-    tools={"search_issues": "read", "create_issue": "ask"},
-)
-agent = Agent(model=..., plugins=[github])
-```
+The daemon starts a stdio server as a subprocess, or connects to an HTTP server with the streamable HTTP transport, and keeps the connection.
 
-### McpServer.plugin_name
+A server that goes away is reconnected on the next call, and its tools fail with an error the model reads until it is back.
+
+Only the tools named in `tools` are offered, as `mcp__NAME__TOOL`, so permission rules such as `"mcp__github__*=ask"` match them.
+
+Their output is untrusted unless `trusted` is true: the model sees it inside an `untrusted_data` mark and the judge never sees it.
+
+`Agent(plugins=[McpServer(...)])` registers the server and enables it. Agents enable a server registered another way by its plugin name, `mcp-NAME`. Registering the same settings again, as a reconnect does, keeps the running connection; other settings reconnect it.
+
+#### `McpServer.plugin_name`
+
+The plugin name agents enable the server by: `mcp-NAME`.
 
 ```python
 McpServer.plugin_name: str  # property
 ```
 
-The plugin name agents enable the server by: `mcp-NAME`.
+#### `McpServer.to_wire()`
 
-### McpServer.to_wire()
+Returns the `registry.register_mount` parameters for this server.
 
 ```python
 McpServer.to_wire() -> dict[str, Any]
 ```
 
-Returns the `registry.register_mount` parameters for this server.
-
 **Returns:** The server's wire parameters, including its transport, tools, trust level and either the `command` or `url` settings.
 
-## WasmPlugin
+### `WasmPlugin`
+
+A plugin compiled to WebAssembly, loaded and run by the daemon.
+
+`Agent(plugins=["./plugins/convert.wasm"])` creates one for you: any path ending in `.wasm` is a WebAssembly plugin. Create one yourself to change the limits each call runs under:
+
+```python
+convert = WasmPlugin(
+    "./plugins/convert.wasm", fuel=50_000_000, timeout=2, memory_mb=16
+)
+agent = Agent(model=..., plugins=[convert])
+```
 
 ```python
 WasmPlugin(
@@ -278,11 +326,7 @@ WasmPlugin(
 )
 ```
 
-A plugin compiled to WebAssembly, loaded and run by the daemon.
-
-The daemon compiles the module once and shares it between every agent that enables it. Each tool call runs in a fresh, sandboxed instance with no file or network access; a plugin can only write log lines and read the clock. The plugin's name, tools and instructions come from the module's manifest, so `name` is known only once the module is loaded. A daemon the SDK starts sends its log lines, the plugin's included, to the `borril.daemon` logger at their own level; the plugin's info lines show with `logging.basicConfig(level=logging.INFO)`.
-
-`Agent(plugins=["./plugins/convert.wasm"])` creates one for you: any path ending in `.wasm` is a WebAssembly plugin. Create one yourself to change the limits each call runs under. A limit left as `None` takes the daemon's default, set with its `--wasm-*` flags. Each load sends the module again, so an edited module, or the same one with other limits, becomes a new version of the plugin for agents started afterwards; agents already started keep theirs. Limits belong to the plugin version, not to an agent: two agents that enable the plugin share the limits of the version current when each started.
+A limit left as `None` takes the daemon's default, set with its `--wasm-*` flags.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -297,22 +341,33 @@ The daemon compiles the module once and shares it between every agent that enabl
 
 - `ValueError`: A limit is not a positive number. Upper bounds are checked by the daemon, which raises `BorrilRpcError` on load.
 
-```python
-convert = WasmPlugin(
-    "./plugins/convert.wasm", fuel=50_000_000, timeout=2, memory_mb=16
-)
-agent = Agent(model=..., plugins=[convert])
-```
+Each tool call runs in a fresh, sandboxed instance with no file or network access; a plugin can only write log lines and read the clock.
 
-### WasmPlugin.to_wire()
+The daemon compiles the module once and shares it between every agent that enables it.
+
+The plugin's name, tools and instructions come from the module's manifest, so `name` is known only once the module is loaded.
+
+A daemon the SDK starts sends its log lines, the plugin's included, to the `borril.daemon` logger at their own level. The plugin's info lines show with `logging.basicConfig(level=logging.INFO)`.
+
+Each load sends the module again, so an edited module, or the same one with other limits, becomes a new version of the plugin for agents started afterwards; agents already started keep theirs.
+
+Limits belong to the plugin version, not to an agent: two agents that enable the plugin share the limits of the version current when each started.
+
+#### `WasmPlugin.to_wire()`
+
+Returns the `registry.load_wasm_plugin` parameters for this plugin.
 
 ```python
 WasmPlugin.to_wire() -> dict[str, Any]
 ```
 
-Returns the `registry.load_wasm_plugin` parameters for this plugin.
+## Commands
 
-## Command
+### `Command`
+
+A slash command users can type in a chat interface. Build one with `Command.prompt`, `Command.skill`, `Command.ui` or the `@command` decorator, and pass it to `Agent(commands=[...])`.
+
+A command the host registers overrides a built-in, skill or plugin command of the same name.
 
 ```python
 Command(
@@ -327,10 +382,6 @@ Command(
 )
 ```
 
-A slash command users can type in a chat interface.
-
-Build one with `Command.prompt`, `Command.skill`, `Command.ui` or the `@command` decorator, and pass it to `Agent(commands=[...])`. A command the host registers overrides a built-in, skill or plugin command of the same name.
-
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `name` | `str` | required | The name typed after `/`: a lowercase letter or digit, then up to 63 lowercase letters, digits, `-`, `_`, `.` or `:`. Other names raise `ValueError`. |
@@ -341,7 +392,9 @@ Build one with `Command.prompt`, `Command.skill`, `Command.ui` or the `@command`
 | `handler` | `Optional[Tool]` | `None` | For a `"handler"` command, the `Tool` the host runs. Prefer `@command`. |
 | `arg_hint` | `Optional[str]` | `None` | Hint for the command's arguments, shown in menus, such as `"[message]"`. |
 
-### Command.prompt()
+#### `Command.prompt()`
+
+Adds instructions ahead of the rest of the line, then sends it.
 
 ```python
 @classmethod
@@ -354,8 +407,6 @@ Command.prompt(
 ) -> Command
 ```
 
-Adds instructions ahead of the rest of the line, then sends it.
-
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `name` | `str` | required | The name typed after `/`. |
@@ -365,16 +416,14 @@ Adds instructions ahead of the rest of the line, then sends it.
 
 **Returns:** The command.
 
-### Command.skill()
+#### `Command.skill()`
+
+Loads one of the agent's skills under another name. Every skill already appears as `/skill-name`, so use this for an alias.
 
 ```python
 @classmethod
 Command.skill(name: str, skill: str, *, description: str = '') -> Command
 ```
-
-Loads one of the agent's skills under another name.
-
-Every skill already appears as `/skill-name`. Use this for an alias.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -384,22 +433,14 @@ Every skill already appears as `/skill-name`. Use this for an alias.
 
 **Returns:** The command.
 
-### Command.to_wire()
+#### `Command.ui()`
 
-```python
-Command.to_wire() -> dict[str, Any]
-```
-
-Returns the command as the daemon's template registration takes it.
-
-### Command.ui()
+Lists a command that only the user interface handles.
 
 ```python
 @classmethod
 Command.ui(name: str, *, description: str = '') -> Command
 ```
-
-Lists a command that only the user interface handles.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -408,7 +449,19 @@ Lists a command that only the user interface handles.
 
 **Returns:** The command.
 
-## command()
+#### `Command.to_wire()`
+
+Returns the command as the daemon's template registration takes it.
+
+```python
+Command.to_wire() -> dict[str, Any]
+```
+
+### `command()`
+
+Turns a function into a slash command the user invokes, like a tool. The function's parameters are the command's typed arguments, and its return value is the command's result.
+
+The model never sees it. The docstring's first line is the menu description.
 
 ```python
 command(
@@ -420,10 +473,6 @@ command(
 ) -> Any
 ```
 
-Turns a function into a slash command the user invokes, like a tool.
-
-The function's parameters are the command's typed arguments, and its return value is the command's result. The model never sees it. The docstring's first line is the menu description.
-
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `fn` | `Optional[Callable[..., Any]]` | `None` | The function, when used as `@command` without arguments. |
@@ -433,7 +482,7 @@ The function's parameters are the command's typed arguments, and its return valu
 
 **Returns:** A `Command`, or a decorator that makes one.
 
-## CommandInfo
+### `CommandInfo`
 
 A slash command as `Session.commands` lists it.
 
@@ -447,7 +496,7 @@ A slash command as `Session.commands` lists it.
 | `args_schema` | `dict[str, Any]` | required | JSON Schema of the arguments. |
 | `arg_hint` | `str` | required | Placeholder a menu shows after the name. |
 
-## CommandResult
+### `CommandResult`
 
 What a command returned, when a line ran a command instead of a turn.
 
@@ -459,25 +508,38 @@ What a command returned, when a line ran a command instead of a turn.
 | `switch_to` | `str` | required | Session key to continue in, after `/new` or `/fork`. |
 | `is_error` | `bool` | required | Whether a handler reported an error. |
 
-## CustomPrompt
+## `CustomPrompt`
 
-```python
-CustomPrompt(text: str)
-```
-
-Your own text for a built-in prompt layer, in place of Borril's.
-
-Pass it as `base_prompt` or `environment` to `Agent` or `upsert_template`.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `text` | `str` | — | The text the layer shows the model. |
+Your own text for a built-in prompt layer, in place of Borril's. Pass it as `base_prompt` or `environment` to `Agent` or `upsert_template`.
 
 ```python
 Agent(model=..., base_prompt=CustomPrompt("You are terse and exact."))
 ```
 
-## Sandbox
+```python
+CustomPrompt(text: str)
+```
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `text` | `str` | — | The text the layer shows the model. |
+
+## `Sandbox`
+
+Settings for the built-in sandbox of the daemon an agent starts. The daemon applies them to every agent that enables the `sandbox` or `sandbox-net` plugin.
+
+```python
+Agent(
+    model="openai/gpt-6.3-astra",
+    plugins=["sandbox"],
+    sandbox=Sandbox(
+        cpu_secs=30,
+        memory_mib=512,
+        quota_mib=200,
+        read_only_paths=["/srv/support-desk"],
+    ),
+)
+```
 
 ```python
 Sandbox(
@@ -496,11 +558,7 @@ Sandbox(
 )
 ```
 
-Settings for the built-in sandbox of the daemon an agent starts.
-
-The daemon applies them to every agent that enables the `sandbox` or `sandbox-net` plugin. A limit left as `None` keeps the daemon's default, and `0` turns it off.
-
-To put files into a session's workspace, or read what the agent left there, use the directory `Session.workspace()` returns.
+A limit left as `None` keeps the daemon's default, and `0` turns it off.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -517,30 +575,25 @@ To put files into a session's workspace, or read what the agent left there, use 
 | `bwrap` | `Optional[PathLike]` | `None` | The `bwrap` executable, by path or by name on `PATH`. |
 | `read_only_paths` | `Sequence[PathLike]` | `()` | Absolute host paths mounted read-only at the same place inside the sandbox, such as a project the agent may read but not change, or a toolchain under `/opt`. Paths under `/tmp` work; `/`, `/tmp` itself, paths under `/proc`, `/dev` or `/workspace`, and paths that hold the workspace root or lie inside it are refused. |
 
-```python
-Agent(
-    model="anthropic/claude-sonnet-5-5",
-    plugins=["sandbox"],
-    sandbox=Sandbox(
-        cpu_secs=30,
-        memory_mib=512,
-        quota_mib=200,
-        read_only_paths=["/srv/support-desk"],
-    ),
-)
-```
+To put files into a session's workspace, or read what the agent left there, use the directory `Session.workspace()` returns.
 
-### Sandbox.to_args()
+### `Sandbox.to_args()`
+
+Returns the `borrild` command-line flags for these settings.
 
 ```python
 Sandbox.to_args() -> list[str]
 ```
 
-Returns the `borrild` command-line flags for these settings.
-
 **Returns:** The flags, such as `["--sandbox-cpu-secs", "30"]`.
 
-## Subagent
+## Subagents
+
+### `Subagent`
+
+A durable subagent that an agent spawned, with its task and latest outcome.
+
+Subagents persist like sessions. Stopping one, by cancelling its parent's turn, with `Session.stop_subagent` or by restarting the daemon, keeps its history. Only `Session.discard_subagent` deletes it.
 
 ```python
 Subagent(
@@ -557,10 +610,6 @@ Subagent(
 )
 ```
 
-A durable subagent that an agent spawned, with its task and latest outcome.
-
-Subagents persist like sessions. Stopping one, by cancelling its parent's turn, with `Session.stop_subagent` or by restarting the daemon, keeps its history, and only `Session.discard_subagent` deletes it.
-
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `id` | `str` | — | The subagent's ID. |
@@ -574,22 +623,22 @@ Subagents persist like sessions. Stopping one, by cancelling its parent's turn, 
 | `created_at_ms` | `int` | `0` | When it was spawned, in milliseconds since the Unix epoch. |
 | `updated_at_ms` | `int` | `0` | When its status last changed, in milliseconds since the Unix epoch. |
 
-### Subagent.error
+#### `Subagent.error`
+
+Returns why a failed or stopped run ended, or `None`.
 
 ```python
 Subagent.error: Optional[str]  # property
 ```
 
-Returns why a failed or stopped run ended, or `None`.
+#### `Subagent.from_wire()`
 
-### Subagent.from_wire()
+Builds a subagent from a record in the daemon's `subagent.list` reply.
 
 ```python
 @classmethod
 Subagent.from_wire(data: dict[str, Any]) -> Subagent
 ```
-
-Builds a subagent from a record in the daemon's `subagent.list` reply.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -597,31 +646,33 @@ Builds a subagent from a record in the daemon's `subagent.list` reply.
 
 **Returns:** The parsed subagent.
 
-### Subagent.instance_id
+#### `Subagent.instance_id`
+
+Returns the subagent's own instance ID, as `template_id:subagent_id`.
 
 ```python
 Subagent.instance_id: str  # property
 ```
 
-Returns the subagent's own instance ID, as `template_id:subagent_id`.
+#### `Subagent.interaction`
 
-### Subagent.interaction
+Returns the approval a waiting subagent asks for, or `None`.
 
 ```python
 Subagent.interaction: Optional[dict[str, Any]]  # property
 ```
 
-Returns the approval a waiting subagent asks for, or `None`.
+#### `Subagent.output`
 
-### Subagent.output
+Returns the reply of a completed run, or `None`.
 
 ```python
 Subagent.output: Any  # property
 ```
 
-Returns the reply of a completed run, or `None`.
+### `SubagentResult`
 
-## SubagentResult
+How one run of a subagent ended. A stopped subagent keeps its history, so resume it with `Session.resume_subagent` instead of spawning a new one.
 
 ```python
 SubagentResult(
@@ -632,10 +683,6 @@ SubagentResult(
 )
 ```
 
-How one run of a subagent ended.
-
-A stopped subagent keeps its history, so resume it with `Session.resume_subagent` instead of spawning a new one.
-
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `id` | `str` | — | Stable subagent ID, used to resume, stop or discard it. |
@@ -643,22 +690,22 @@ A stopped subagent keeps its history, so resume it with `Session.resume_subagent
 | `status` | `str` | — | `"running"`, `"waiting"` (for an approval), `"stopped"` (interrupted, work kept), `"completed"` or `"failed"`. |
 | `outcome` | `Optional[dict[str, Any]]` | `None` | The run's outcome as the daemon sent it, keyed by `Completed`, `Failed`, `GateFailed` or `Suspended`, or `None` before the first run ends. |
 
-### SubagentResult.error
+#### `SubagentResult.error`
+
+Returns why a failed or stopped run ended, or `None`.
 
 ```python
 SubagentResult.error: Optional[str]  # property
 ```
 
-Returns why a failed or stopped run ended, or `None`.
+#### `SubagentResult.from_wire()`
 
-### SubagentResult.from_wire()
+Builds a result from the daemon's `subagent.resume` reply.
 
 ```python
 @classmethod
 SubagentResult.from_wire(data: dict[str, Any]) -> SubagentResult
 ```
-
-Builds a result from the daemon's `subagent.resume` reply.
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -666,18 +713,18 @@ Builds a result from the daemon's `subagent.resume` reply.
 
 **Returns:** The parsed result.
 
-### SubagentResult.interaction
+#### `SubagentResult.interaction`
+
+Returns the approval a waiting subagent asks for, or `None`.
 
 ```python
 SubagentResult.interaction: Optional[dict[str, Any]]  # property
 ```
 
-Returns the approval a waiting subagent asks for, or `None`.
+#### `SubagentResult.output`
 
-### SubagentResult.output
+Returns the reply of a completed run, or `None`.
 
 ```python
 SubagentResult.output: Any  # property
 ```
-
-Returns the reply of a completed run, or `None`.

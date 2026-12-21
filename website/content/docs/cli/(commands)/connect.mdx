@@ -3,33 +3,50 @@ title: borril connect
 description: Store, list and remove model provider API keys for the borril command, in the OS keychain or a private file.
 ---
 
-`borril connect` stores the API key of a model provider for the `borril` command. The CLI reads provider keys only from this credential store, never from environment variables such as `ANTHROPIC_API_KEY`. It reads the config file (an explicit `BORRIL_CONFIG` must exist and be a regular file) and validates its `[ui]` table, refusing an invalid one with status 2.
+Store the API key of a model provider before you use the `borril` command:
 
-```sh
-borril connect anthropic
+```bash
+borril connect openai
 ```
 
-The key is read from standard input as one line. In a terminal it is not echoed; pressing Esc or Ctrl-C at the key prompt, or at any other prompt it shows, cancels quietly and exits with status 0. It is never taken as an argument, so it does not end up in your shell history or the process list. You can also pipe it:
+The CLI reads provider keys only from this credential store, never from environment variables such as `OPENAI_API_KEY`.
 
-```sh
-pass show anthropic | borril connect anthropic
+The key is read from standard input as one line, and in a terminal it is not echoed.
+
+It is never taken as an argument, so it does not end up in your shell history or the process list. To store a key from a password manager, pipe it:
+
+```bash
+pass show openai | borril connect openai
 ```
 
-A key with a space, a line break or an invisible character inside can't be sent, so Borril refuses it: `/connect` and the first-run prompt ask again, and `borril connect` exits with status 2. `borril doctor` warns about a stored key like that.
+Press Esc or Ctrl-C at the key prompt, or at any other prompt it shows, to cancel quietly with status 0.
 
-A provider that needs no key, such as `ollama`, `llama_cpp` or `vllm`, is asked for its base URL instead. An empty answer stores the catalog's default URL. The URL must start with `http://` or `https://` and name a host, such as `http://127.0.0.1:11434/v1`. Borril refuses anything else without repeating it, so a key pasted at this prompt by mistake is neither stored nor shown.
+A key with a space, a line break or an invisible character inside can't be sent, so Borril refuses it. `/connect` and the first-run prompt ask again, and `borril connect` exits with status 2.
 
-## Where keys are stored
+`borril doctor` warns about a stored key like that.
 
-Borril stores keys in the OS keychain when one answers: the macOS Keychain, the Windows Credential Manager, or the Secret Service on Linux. Otherwise it writes `credentials.toml` in Borril's data folder (`$BORRIL_HOME`, else `$XDG_DATA_HOME/borril`, else `~/.local/share/borril`). The file is readable only by you (mode 0600) in a folder only you can open (mode 0700).
+`borril connect` also reads the config file and validates its `[ui]` table, refusing an invalid one with status 2. An explicit `BORRIL_CONFIG` must exist and be a regular file.
 
-To choose the store yourself:
+## Local providers
 
-| Setting | Values |
-| --- | --- |
-| `--store` | `keychain` or `file`, for this command. |
-| `[credentials] store` in the [config file](/docs/cli/configuration) | `"keychain"` or `"file"`. |
-| `BORRIL_CREDENTIAL_STORE` | `keychain` or `file`. Forces the store and wins over the config file. |
+A provider that needs no key, such as `ollama`, `llama_cpp` or `vllm`, is asked for its base URL instead. Pass it with `--base-url`, or answer the prompt:
+
+```bash
+borril connect ollama --base-url http://localhost:11434
+```
+
+An empty answer stores the catalog's default URL. The URL must start with `http://` or `https://` and name a host, such as `http://127.0.0.1:11434/v1`.
+
+Borril refuses anything else without repeating it, so a key pasted at this prompt by mistake is neither stored nor shown.
+
+## Listing and removing keys
+
+```bash
+borril connect --list
+borril connect --remove openai
+```
+
+`--list` never shows the values. When a keychain entry can't be deleted, Borril keeps track of it and says so. Run `--remove` again to retry.
 
 ## Options
 
@@ -41,32 +58,58 @@ To choose the store yourself:
 | `--base-url URL` | Store the base URL of a local provider in place of a key. `ollama`, `llama_cpp` and `vllm` take a base URL; a provider that needs a key refuses it. |
 | `--store keychain\|file` | Where to store the key. |
 
-```sh
-borril connect ollama --base-url http://localhost:11434
-borril connect --list
-borril connect --remove openai
-```
+## Where keys are stored
+
+Borril stores keys in the OS keychain when one answers: the macOS Keychain, the Windows Credential Manager, or the Secret Service on Linux.
+
+Otherwise it writes `credentials.toml` in Borril's data folder (`$BORRIL_HOME`, else `$XDG_DATA_HOME/borril`, else `~/.local/share/borril`). The file is readable only by you (mode 0600) in a folder only you can open (mode 0700).
+
+Choose the store yourself with one of these:
+
+| Setting | Values |
+| --- | --- |
+| `--store` | `keychain` or `file`, for this command. |
+| `[credentials] store` in the [config file](/docs/cli/configuration) | `"keychain"` or `"file"`. |
+| `BORRIL_CREDENTIAL_STORE` | `keychain` or `file`. Forces the store and wins over the config file. |
 
 ## In the terminal
 
-In `borril agent`, `borril chat` and `borril repl`, `/connect` opens a provider picker and asks for the key without showing it. Borril stores the key, registers the provider for the running session and, if the current model has no credentials, switches to one of the provider's models. `/connect` takes no key as an argument. In a terminal attached to another process or in a read-only view it refuses; run it in a writable terminal that owns the conversation.
+Type `/connect` in `borril agent`, `borril chat` or `borril repl` to add a key without leaving the session. It opens a provider picker and asks for the key without showing it.
 
-On first run, when the model's provider has no stored credentials and a writable borril runs in a terminal, it asks for the provider and key before it starts. For `borril repl`, this covers a JSON agent and a Python agent run with `--model`; a Python agent without `--model` may bring its own provider, so it starts without asking. A read-only view of another user's agent opens without asking for credentials. Runs that are not interactive (`borril run`, `-m`, `--json`, `--jsonl`, or no terminal) stop with status 2 and name the command to run:
+Borril stores the key, registers the provider for the running session and, if the current model has no credentials, switches to one of the provider's models.
 
-```text
+`/connect` takes no key as an argument. It refuses in a terminal attached to another process and in a read-only view: run it in a writable terminal that owns the conversation.
+
+### First run
+
+When the model's provider has no stored credentials and a writable `borril` runs in a terminal, it asks for the provider and key before it starts.
+
+For `borril repl`, this covers a JSON agent and a Python agent run with `--model`. A Python agent without `--model` may bring its own provider, so it starts without asking.
+
+A read-only view of another user's agent opens without asking for credentials.
+
+Runs that are not interactive (`borril run`, `-m`, `--json`, `--jsonl`, or no terminal) stop with status 2 and name the command to run:
+
+```text title="Output"
 borril: no credentials for the "anthropic" provider of anthropic/claude-sonnet-5-5: run `borril connect anthropic` to store its API key, or choose another model with --model or BORRIL_MODEL. borril reads provider keys only from its credential store, never from the environment; `borril connect --list` shows what is stored
 ```
 
 ## Keys in the environment
 
-If a provider key variable such as `ANTHROPIC_API_KEY` is set, borril ignores it. In an interactive terminal it offers once to import the key into the credential store. Otherwise it prints a warning:
+If a provider key variable such as `OPENAI_API_KEY` is set, `borril` ignores it. In an interactive terminal it offers once to import the key into the credential store. Otherwise it prints a warning:
 
-```text
-borril: ignoring ANTHROPIC_API_KEY: borril reads provider keys only from its credential store. Run `borril connect anthropic` to store it, then unset ANTHROPIC_API_KEY: ...
+```text title="Output"
+borril: ignoring OPENAI_API_KEY: borril reads provider keys only from its credential store. Run `borril connect openai` to store it, then unset OPENAI_API_KEY: ...
 ```
 
 Unset the variable once the key is stored. Any program you start from that shell, including a command the agent runs, can read its environment. Base URL variables such as `ANTHROPIC_BASE_URL` are still read.
 
-The CLI keeps keys out of every environment: it removes provider key variables from its own environment at start, and the credentials file and keychain are closed to all tool calls, even approved ones. The bubblewrap sandbox also hides the D-Bus session bus that the keychain is reached through. [borril doctor](/docs/cli/doctor) shows the store in use, which providers have keys, and any key variable it ignored.
+The CLI keeps keys out of every environment. It removes provider key variables from its own environment at start, and the credentials file and keychain are closed to all tool calls, even approved ones.
 
-This applies only to the `borril` command. `borrild`, the Python SDK and Rust embedders still read provider keys from the environment. See [Models and providers](/docs/guides/models-and-providers).
+The bubblewrap sandbox also hides the D-Bus session bus that the keychain is reached through.
+
+[borril doctor](/docs/cli/doctor) shows the store in use, which providers have keys, and any key variable it ignored.
+
+<Callout title="Only the borril command">
+  `borrild`, the Python SDK and Rust embedders still read provider keys from the environment. See [Models and providers](/docs/guides/models-and-providers).
+</Callout>

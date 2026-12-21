@@ -3,68 +3,81 @@ title: Versioning
 description: How Borril numbers its releases, what stays stable within 1.x, and how SDKs, daemons and databases of different versions work together.
 ---
 
-Borril 1.0 is the first stable release. This page explains what that promise covers, and what happens when the parts of a deployment are at different versions: the binaries, the SDK, the wire protocol between them, and the database.
+Borril 1.0 is the first stable release. The binaries, Python package and Rust crates share one version number.
 
 ## Release numbers
 
-Release tags include all three version numbers, even when the patch number is zero. For example, `1.2.0` uses `v1.2.0`. Earlier releases keep their original tags, including `v1.1`. The binaries, Python package and Rust crates share the same version. `borril --version` prints it, and the first line of `borril doctor` adds the protocol version.
+Run `borril --version` to see the version you have. The first line of `borril doctor` shows it too, with the protocol version:
 
-```text
+```text title="Output"
 borril 1.1.2 (protocol 0.17)
 ```
+
+Release tags include all three numbers, even when the patch number is zero: `1.2.0` is tagged `v1.2.0`. Earlier releases keep their original tags, such as `v1.1`.
 
 To install a specific release, pass its tag to the installer with `--version v1.1.2`. See [Installation](/docs/installation).
 
 ## What is stable
 
-Within the 1.x series these stay compatible:
+Within 1.x, these stay compatible:
 
 - **The public Python API**: the names exported from the `borril` package, their parameters and their behaviour.
 - **The public Rust API** of `borril-runtime`: the items it exports, including its `prelude`.
-- **The wire protocol** between SDKs and `borrild`, within its version range (below).
+- **The wire protocol** between SDKs and `borrild`, within its version range. See [Wire protocol](#wire-protocol).
 - **Your data**: a database written by an earlier release opens in a later one after an upgrade step.
 
-### Cargo and semantic versions
+### Pinning a version
 
-Borril follows semantic versioning: a change that breaks the public API raises the major number. A Cargo requirement of `borril-runtime = "1.0"` accepts every `1.y.z` release and never `2.0.0`. For a private installation, pin the Python SDK to a release tag and commit the resulting lockfile.
+Borril follows semantic versioning: a change that breaks the public API raises the major number. In Cargo, `borril-runtime = "1.0"` accepts every `1.y.z` release and never `2.0.0`.
+
+For a private installation, pin the Python SDK to a release tag and commit the resulting lockfile:
 
 ```sh
 uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
 ```
 
-## The wire protocol
+## Wire protocol
 
-The Python SDK and `borrild` talk through a versioned protocol. Each side knows a range of versions it supports. Borril 1.0 speaks protocol `0.17` and accepts clients down to `0.15`.
+Keep the Python SDK and `borrild` on the same release. When you upgrade a shared daemon, upgrade it before its clients.
 
-When a client connects, it sends its range in the `host.hello` handshake. The daemon picks the highest version both sides support. If the major numbers differ, or the ranges don't overlap, the daemon refuses the connection with an error that names its own range:
+Each side supports a range of protocol versions:
 
-```text
+| Side | Supports |
+| --- | --- |
+| `borrild` in Borril 1.0 | `0.15` to `0.17` |
+| Python SDK | `0.16` and later, so it needs a `borrild` that speaks at least `0.16` |
+
+A client sends its range in the `host.hello` handshake, and the daemon picks the highest version both support. If the major numbers differ or the ranges don't overlap, the daemon refuses the connection and names its own range:
+
+```text title="Output"
 unsupported protocol_version '1.0'; daemon supports '0.15'..='0.17'
 ```
 
-The Python SDK accepts only protocol `0.16` and later, so it needs a `borrild` that speaks at least `0.16`. In practice, keep the SDK and `borrild` on the same release, and upgrade the daemon first when you upgrade a shared one. [Protocol](/docs/reference/protocol) describes the handshake in full.
+[Wire protocol](/docs/reference/protocol) describes the handshake in full.
 
 ## Database upgrades
 
-Each build of Borril knows one version of the database schema. When a release changes the schema, an older database needs an upgrade step before the new build can use it. How that step runs depends on the profile:
+Each build knows one version of the database schema. When a release changes the schema, an older database needs an upgrade step before the new build can use it. The profile decides how that step runs:
 
 | | Development (the default) | Production |
 | --- | --- | --- |
 | Older SQLite database | Upgraded when opened, after a backup | Refused until you run `borrild upgrade` |
 | Newer database | Refused | Refused |
 
-In development, Borril copies the SQLite file to `<db>.v<old>.bak` and checks that the copy opens before it upgrades the original. It never overwrites an existing backup.
-
-In production, an upgrade is a step you choose and schedule, not a side effect of a restart. `borrild upgrade` takes the same backup, runs every step in one transaction and checks the result. `borrild upgrade --check` reports the versions and pending steps without changing anything. For Postgres, take a `pg_dump` first, because Borril can't copy a Postgres database itself.
-
 <Callout type="warn">
   Borril never downgrades a database, and it refuses to open one written by a newer release. To roll back a bad upgrade, restore the backup and run the older release.
 </Callout>
 
+### Development
+
+Borril copies the SQLite file to `<db>.v<old>.bak` and checks that the copy opens before it upgrades the original. It never overwrites an existing backup.
+
+### Production
+
+An upgrade is a step you choose and schedule, not a side effect of a restart.
+
+- `borrild upgrade --check` reports the versions and pending steps without changing anything.
+- `borrild upgrade` takes the same backup as development, runs every step in one transaction and checks the result.
+- For Postgres, take a `pg_dump` first: Borril can't copy a Postgres database itself.
+
 [Upgrades and backups](/docs/guides/upgrades-and-backups) walks through an upgrade in production.
-
-## Next steps
-
-- [Installation](/docs/installation): install or pin a release.
-- [Upgrades and backups](/docs/guides/upgrades-and-backups): upgrade a production deployment.
-- [Production profile](/docs/guides/production): what else changes in production.

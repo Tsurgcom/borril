@@ -3,11 +3,16 @@ title: Prepare for production
 description: Run the support agent under the production profile, cap what each turn and each customer can spend, and share one daemon between processes.
 ---
 
-The assistant works. Before real customers use it, decide what one runaway turn or one very chatty customer may cost, and make sure the agent refuses to start in a setup that would lose data. On this page you switch the agent to Borril's production profile, set spend limits, handle a customer who reaches their daily cap, and run `borrild` as its own service.
+Before real customers use the assistant, decide what one runaway turn or one very chatty customer may cost, and make sure the agent refuses to start in a setup that would lose data.
 
-## Switch to the production profile
+## The production profile
 
-Borril has two profiles. `development`, the default, is lenient so you can experiment. `production` sets tighter default limits and checks the setup when the daemon starts and when the agent registers. Add `Profile` to the `from borril import (...)` list in `support.py` and pass the profile to the agent's private daemon:
+Borril has two profiles:
+
+- **`development`**, the default, is lenient so you can experiment.
+- **`production`** sets tighter default limits and checks the setup when the daemon starts and when the agent registers.
+
+Add `Profile` to the `from borril import (...)` list in `support.py` and pass the profile to the agent's private daemon:
 
 ```python title="support.py"
 agent = Agent(
@@ -22,21 +27,25 @@ agent = Agent(
 )
 ```
 
-In production, Borril refuses a setup that would lose data or money, with a message naming the setting to change. The daemon refuses to start when:
+- `db` now comes from `SUPPORT_DB`, so the deployment chooses where the file lives.
+- This agent runs no commands, so `daemon_args=["--no-sandbox"]` turns the sandbox off.
 
-- the database is in memory, because conversations, approvals and schedules would vanish on restart;
-- the sandbox for command-running tools would live in a temporary directory.
+### Setup checks
 
-Registering the agent fails, so `async with agent` raises `BorrilRpcError`, when:
+In production, Borril refuses a setup that would lose data or money, with a message naming the setting to change:
 
-- the model's provider has no credentials, or the catalog doesn't know the model;
-- the model has no price while a spend cap is set, because the cap could never fire.
+| Check fails | When |
+| --- | --- |
+| The daemon refuses to start | The database is in memory, because conversations, approvals and schedules would vanish on restart. |
+| The daemon refuses to start | The sandbox for command-running tools would live in a temporary directory. |
+| Registering the agent fails: `async with agent` raises `BorrilRpcError` | The model's provider has no credentials, or the catalog doesn't know the model. |
+| Registering the agent fails | The model has no price while a spend cap is set, because the cap could never fire. |
 
-This agent runs no commands, so `daemon_args=["--no-sandbox"]` turns the sandbox off. `db` now comes from `SUPPORT_DB`, so the deployment chooses where the file lives. [The production profile](/docs/guides/production) lists every check.
+[The production profile](/docs/guides/production) lists every check.
 
-## Set spend limits
+## Spend limits
 
-The production profile caps cost by default. Each limit is unset, unlimited, or a value, and an agent that leaves a limit unset gets the profile's default:
+Each limit is unset, unlimited, or a value. An agent that leaves a limit unset gets the profile's default:
 
 | Limit | development | production |
 | --- | --- | --- |
@@ -44,17 +53,29 @@ The production profile caps cost by default. Each limit is unset, unlimited, or 
 | Spend per turn, including subagents | $15 | $3 |
 | Spend per customer per day, rolling 24 hours | none | $5 |
 
-A support reply should cost cents, so `max_turn_spend_usd=0.50` caps each turn well below the default. When a turn reaches its cap, Borril tells the model to wrap up and gives it a small allowance to finish, so the turn usually ends with an answer instead of an error. `UNLIMITED` lifts a limit explicitly. See [Run Borril in production](/docs/guides/production) for the other limits and how they combine.
+- A support reply should cost cents, so `max_turn_spend_usd=0.50` caps each turn well below the default.
+- When a turn reaches its cap, Borril tells the model to wrap up and gives it a small allowance to finish, so the turn usually ends with an answer instead of an error.
+- `UNLIMITED` lifts a limit explicitly.
 
-The daily cap counts everything a customer's session key spends: their own turns, follow-ups and proactive turns. The key is the customer's ID, so the cap is per customer. Give a customer a different cap, for example a paid tier, with:
+[Run Borril in production](/docs/guides/production) covers the other limits and how they combine.
+
+### The daily cap
+
+The daily cap counts everything a session key spends: the customer's own turns, follow-ups and proactive turns. The key is the customer's ID, so the cap is per customer.
+
+To give a customer a different cap, for example on a paid tier:
 
 ```python
 await agent.set_daily_spend_cap("cust-ada", 20.0)
 ```
 
-## Handle a customer at their daily cap
+`agent.daily_spend(key)` returns what a customer spent and the cap that applies.
 
-When a customer is at their cap, Borril refuses new turns with `BorrilDailyLimitError` until enough of the last 24 hours' spend leaves the window. A turn that is already running finishes. In `app.py`, the error surfaces while the response streams, so add `BorrilDailyLimitError` to the `from borril import (...)` list, catch it in `events` and tell the customer:
+### Customers at their cap
+
+When a customer is at their cap, Borril refuses new turns with `BorrilDailyLimitError` until enough of the last 24 hours' spend leaves the window. A turn that is already running finishes.
+
+In `app.py` the error surfaces while the response streams. Add `BorrilDailyLimitError` to the `from borril import (...)` list, catch it in `events` and tell the customer:
 
 ```python title="app.py"
 async def events(stream):
@@ -72,20 +93,21 @@ async def events(stream):
         )
 ```
 
-To tell the customer exactly when they can continue, read the error's `resets_in` attribute: the seconds until a new turn can start. `agent.daily_spend(key)` returns what a customer spent and the cap that applies.
+To tell the customer exactly when they can continue, read the error's `resets_in` attribute: the seconds until a new turn can start.
 
-## Run borrild as a service
+## Running `borrild` as a service
 
-The agent's private daemon starts and stops with the web process. To manage the daemon on its own, under a process supervisor, with its own logs and its own environment, run `borrild` yourself and connect the app to its socket:
+The agent's private daemon starts and stops with the web process. To run the daemon under a process supervisor, with its own logs and environment, start `borrild` yourself:
 
 ```sh
 borrild --socket /run/fern-support/borril.sock --db /var/lib/fern-support/support.db \
   --profile production --no-sandbox
 ```
 
-`borrild` reads provider keys from its own environment, so export `ANTHROPIC_API_KEY` for it. The daemon also takes the profile's limits as flags, such as `--daily-spend-per-user-usd 2`.
+- `borrild` reads provider keys from its own environment, so export `OPENAI_API_KEY` for it.
+- The daemon takes the profile's limits as flags, such as `--daily-spend-per-user-usd 2`.
 
-In `support.py`, replace `db`, `profile` and `daemon_args` with the socket. Those three configure a daemon the agent starts, and `Agent` raises `ValueError` if you pass `profile` or `daemon_args` together with `socket`:
+In `support.py`, replace `db`, `profile` and `daemon_args` with the socket. Those three configure a daemon the agent starts, so `Agent` raises `ValueError` if you pass `profile` or `daemon_args` together with `socket`:
 
 ```python title="support.py"
 agent = Agent(
@@ -98,15 +120,18 @@ agent = Agent(
 )
 ```
 
-Export `BORRIL_SOCKET=/run/fern-support/borril.sock` before you start the web app. The web app now connects to the daemon when it starts and registers the agent and its tools. Tools still run in the web process: the daemon calls back into it for each tool call. Conversations, approvals and schedules live in the daemon's database. [Deploy borrild](/docs/guides/deployment) has a systemd unit, a Docker image and a Compose file.
+Export `BORRIL_SOCKET=/run/fern-support/borril.sock` before you start the web app. The tools and the conversation logic don't change:
+
+| Process | What it does |
+| --- | --- |
+| The web app | Connects to the daemon when it starts, registers the agent and runs its tools. The daemon calls back into it for each tool call. |
+| `borrild` | Keeps conversations, approvals and schedules in its database. |
+
+[How Borril works](/docs/concepts/how-borril-works) shows how the two fit together, and [Deploy borrild](/docs/guides/deployment) has a systemd unit, a Docker image and a Compose file.
 
 <Callout type="warn">
 The daemon stores customers' conversations and tool results. Back up the database, and erase a customer's data on request with `agent.delete_user(key)`. See [Upgrades and backups](/docs/guides/upgrades-and-backups) and [Data and privacy](/docs/guides/data-and-privacy).
 </Callout>
-
-## What happened
-
-The tools and the conversation logic didn't change. The production profile made Borril check the setup when the daemon starts and when the agent registers, and the spend limits gave every turn and every customer a budget. Running `borrild` as a service separated the stored state from the web process: the web app registers the agent and runs its tools, and the daemon keeps conversations, approvals and schedules. [How Borril works](/docs/concepts/how-borril-works) shows how the two fit together.
 
 ## The complete files
 
@@ -136,7 +161,7 @@ from borril import (
     tool,
 )
 
-MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+MODEL = os.environ.get("BORRIL_MODEL", "openai/gpt-6.3-astra")
 
 CUSTOMERS = {
     "cust-ada": {"name": "Ada", "customer_since": 2024},
@@ -451,12 +476,3 @@ async def read_inbox(customer_id: str) -> list[str]:
 
 </Accordion>
 </Accordions>
-
-## Next steps
-
-You have used most of what a Borril host does. To go deeper:
-
-- [Durability](/docs/concepts/durability): what survives a crash and why tool calls never repeat silently.
-- [Test agents without a model](/docs/guides/testing): run this tutorial's code offline with `ProviderSpec.scripted`.
-- [Write a good agent](/docs/guides/writing-agents): instructions, tool design and output schemas.
-- [Python reference](/docs/reference/python): every class and method used here.

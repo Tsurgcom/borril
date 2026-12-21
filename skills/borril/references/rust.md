@@ -60,7 +60,7 @@ async fn refund_order(args: RefundArgs, _cx: ToolCx) -> Result<String, ToolError
 
 pub fn support_agent() -> AgentDef {
     AgentDef::new("support")
-        .model("anthropic/claude-sonnet-5-5")
+        .model("openai/gpt-6.3-astra")
         .instructions("You are the support assistant of a small online shop.")
         .with_tool(tool_fn("look_up_order", look_up_order))
         .with_tool(
@@ -112,7 +112,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- `providers_from_catalog()` registers every catalog provider whose key is set (`ANTHROPIC_API_KEY`, ...). Without the key a turn fails with `UnknownProvider("anthropic")`.
+- `providers_from_catalog()` registers every catalog provider whose key is set (`OPENAI_API_KEY`, ...). Without the key a turn fails with `UnknownProvider("openai")`.
 - Without `sqlite_file` (or `store`) state is in memory and lost on exit.
 - Build the runtime once. `BorrilRuntime` and `Session` are cheap to clone: put the runtime in your web framework's shared state and call `runtime.session("support", user_id)` per request. Call `runtime.shutdown().await` on exit so running turns reach a safe point.
 
@@ -194,7 +194,7 @@ let runtime = BorrilRuntime::builder().store(Arc::new(store)).build().await?;
 ## Models
 
 - `providers_from_catalog()` for env keys; `.provider(Arc<dyn ModelProvider>)` for one provider (same id replaces the catalog one); `.models_file(path)` merges a catalog file; `.pricing(pattern, ModelPricing)` prices a model so a production spend cap accepts it.
-- Model IDs are `provider/model` from the catalog: `anthropic/claude-sonnet-5-5`, `anthropic/claude-haiku-4-5`, `openai/gpt-4.1`, `gemini/gemini-2.5-pro`, ... Don't invent IDs.
+- Model IDs are `provider/model` from the catalog: `openai/gpt-6.3-astra`, `anthropic/claude-opus-5-5`, `anthropic/claude-haiku-4-5`, `gemini/gemini-2.5-pro`, ... Don't invent IDs.
 
 ## Tests with ScriptedProvider
 
@@ -221,7 +221,7 @@ async fn looks_up_the_order_before_answering() {
     let dir = std::env::temp_dir().join(format!("skill-test-a-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let model = ScriptedProvider::new(
-        "anthropic",
+        "openai",
         vec![
             ScriptedProvider::tool_calls([("look_up_order", json!({ "order_id": "A-1042" }))]),
             ScriptedProvider::text("Order A-1042 has shipped."),
@@ -250,7 +250,7 @@ async fn refund_waits_for_approval_across_restart() {
 
     let first = runtime_with(
         ScriptedProvider::new(
-            "anthropic",
+            "openai",
             vec![ScriptedProvider::tool_calls([(
                 "refund_order",
                 json!({ "order_id": "A-1042", "amount_eur": 25.0 }),
@@ -267,7 +267,7 @@ async fn refund_waits_for_approval_across_restart() {
     first.shutdown().await;
 
     let second = runtime_with(
-        ScriptedProvider::new("anthropic", vec![ScriptedProvider::text("Refund issued.")]),
+        ScriptedProvider::new("openai", vec![ScriptedProvider::text("Refund issued.")]),
         &db,
     )
     .await;

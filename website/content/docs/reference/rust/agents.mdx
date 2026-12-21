@@ -3,7 +3,11 @@ title: Agents
 description: AgentDef and every builder method, prompt settings, ports, limits, and time and proactive settings.
 ---
 
-`AgentDef` defines an agent: its model, instructions, tools, skills, plugins and limits. You pass it to `RuntimeBuilder::agent` or `BorrilRuntime::register_agent`. The name you give `AgentDef::new` identifies the agent across restarts, and `runtime.session(name, key)` opens its sessions. For how to write instructions and pick limits, see [Write agents that work well](/docs/guides/writing-agents).
+`AgentDef` defines an agent: its model, instructions, tools, skills, plugins and limits. For how to write instructions and pick limits, see [Write agents that work well](/docs/guides/writing-agents).
+
+## Defining an agent
+
+Build the definition, then pass it to `RuntimeBuilder::agent` or `BorrilRuntime::register_agent`:
 
 ```rust
 use borril_runtime::prelude::*;
@@ -11,8 +15,8 @@ use borril_runtime::BasePrompt;
 use std::time::Duration;
 
 let support = AgentDef::new("support")
-    .model("anthropic/claude-sonnet-5-5")
-    .fallback_model("openai/gpt-5.5")
+    .model("openai/gpt-6.3-astra")
+    .fallback_model("anthropic/claude-opus-5-5")
     .purpose("Help customers of a small online shop with their orders.")
     .instructions("Look orders up before you answer. Offer a refund only for late orders.")
     .base_prompt(BasePrompt::Default)
@@ -28,9 +32,13 @@ let support = AgentDef::new("support")
     .idle_evict(Duration::from_secs(600));
 ```
 
-Every builder method takes `self` and returns `Self`, except `file_skill`, `pinned_file_skill` and `file_skills`, which return `Result<Self, FileSkillError>`. Registration checks the definition and fails with `RuntimeError::Validation` naming the problem.
+- The name you give `AgentDef::new` identifies the agent across restarts. Open its sessions with `runtime.session(name, key)`.
+- Every builder method takes `self` and returns `Self`, except `file_skill`, `pinned_file_skill` and `file_skills`, which return `Result<Self, FileSkillError>`.
+- Registration checks the definition and fails with `RuntimeError::Validation` naming the problem.
 
-## Constructors
+## Builder methods
+
+### Constructors
 
 | Method | Does |
 | --- | --- |
@@ -40,19 +48,19 @@ Every builder method takes `self` and returns `Self`, except `file_skill`, `pinn
 | `id()` | Returns the name. |
 | `version(v)` | Sets the version stored with the agent's template. |
 
-## Model
+### Model
 
 | Method | Does |
 | --- | --- |
-| `model(m)` | Sets the main model. `"anthropic/claude-sonnet-5-5"` sets provider and model. A bare model name uses the only registered provider. Required. |
+| `model(m)` | Sets the main model. `"openai/gpt-6.3-astra"` sets provider and model. A bare model name uses the only registered provider. Required. |
 | `provider_model(provider, model)` | Sets them separately. |
 | `reasoning_effort(ReasoningEffort)` | `None`, `Low`, `Medium`, `High`, `Max` or `Adaptive`, for models that support it. |
 | `fallback_model(m)` | A model the turn moves to when the main model fails. |
-| `utility_model(m)` | The model that summarizes history for compaction. Defaults to the cheap model the catalog names for the main model's provider, such as `claude-haiku-5-5` for `anthropic`. |
+| `utility_model(m)` | The model that summarizes history for compaction. Defaults to the cheap model the catalog names for the main model's provider, such as `gpt-6-luna` for `openai`. |
 | `switchable_models(iter)` | Models the host or the user may switch a session to. The main and fallback models are always allowed. The model never switches itself. |
 | `switchable_to_every_model()` | Allows every priced catalog model whose provider is registered. |
 
-## Prompt
+### Prompt
 
 The system prompt is built in layers: Borril's base rules, the purpose, the instructions, skills and deferred tools, plugin and project instructions, and an environment block. See [Prompts and context](/docs/concepts/prompts-and-context).
 
@@ -66,7 +74,7 @@ The system prompt is built in layers: Borril's base rules, the purpose, the inst
 | `surface(text)` | Where the agent is used, such as `a chat app`, shown in the default environment block. |
 | `prompt_settings(PromptSettings)` | Replaces all of the above except the instructions at once. |
 
-## Tools, skills and plugins
+### Tools, skills and plugins
 
 | Method | Does |
 | --- | --- |
@@ -80,7 +88,7 @@ The system prompt is built in layers: Borril's base rules, the purpose, the inst
 
 Several agents may attach clones of one tool. Registration fails when two tools of one name differ in schema, description or policy.
 
-## Subagents
+### Subagents
 
 | Method | Does |
 | --- | --- |
@@ -90,9 +98,7 @@ Several agents may attach clones of one tool. Registration fails when two tools 
 
 See [Subagents](/docs/guides/subagents).
 
-## Limits
-
-`max_steps`, `max_turn_spend_microdollars` and `max_turn_model_calls` take `impl Into<Limit<T>>`: a plain number becomes `Limit::At(n)`, and `Limit::Unlimited` lifts the cap. The `wrap_up_*` methods take a plain value. A limit left unset (`Limit::Unset`) takes the value from the runtime's builder, then the config file, then the active profile.
+### Limits
 
 | Method | Development | Production | Does |
 | --- | --- | --- | --- |
@@ -104,11 +110,15 @@ See [Subagents](/docs/guides/subagents).
 | `wrap_up_steps(n)` | 3 | 3 | Extra model calls to finish after the step limit. The last runs without tools. |
 | `wrap_up_notice_amounts(bool)` | `false` | `false` | Whether the limit notices tell the model the dollar amounts. |
 
-`budget_policy(BudgetPolicy)` sets all of these at once from the kernel struct. `idle_evict(Duration)` sets how long a session stays in memory with no work before it hibernates.
+- `max_steps`, `max_turn_spend_microdollars` and `max_turn_model_calls` take `impl Into<Limit<T>>`: a plain number becomes `Limit::At(n)`, and `Limit::Unlimited` lifts the cap. The `wrap_up_*` methods take a plain value.
+- A limit left unset (`Limit::Unset`) takes the value from the runtime's builder, then the config file, then the active profile.
+- One micro-dollar is a millionth of a US dollar: `500_000` is $0.50.
+- `budget_policy(BudgetPolicy)` sets all of these at once from the kernel struct.
+- `idle_evict(Duration)` sets how long a session stays in memory with no work before it hibernates.
 
-One micro-dollar is a millionth of a US dollar: `500_000` is $0.50. Daily spend per user is a runtime-wide limit. See `LimitName::DailySpend` and [Production](/docs/guides/production).
+Daily spend per user is a runtime-wide limit. See `LimitName::DailySpend` and [Production](/docs/guides/production).
 
-## Memory
+### Memory
 
 | Method | Does |
 | --- | --- |
@@ -120,14 +130,16 @@ One micro-dollar is a millionth of a US dollar: `500_000` is $0.50. Daily spend 
 
 ## Ports
 
-A port is a named input channel with its own output rules. Without a `port` call an agent has one port, `"ask"` (`DEFAULT_PORT_ID`), that streams text. (Agents defined through the Python SDK use `"chat"`.)
+A port is a named input channel with its own output rules. Without a `port` call an agent has one port, `"ask"` (`DEFAULT_PORT_ID`), that streams text. Agents defined through the Python SDK use `"chat"`.
+
+Add a port when a turn must answer in a fixed shape, such as a classification:
 
 ```rust
 use borril_kernel::{PortSpec, StreamMode};
 use borril_runtime::prelude::*;
 
 let triage = AgentDef::new("triage")
-    .model("anthropic/claude-sonnet-5-5")
+    .model("openai/gpt-6.3-astra")
     .port(PortSpec {
         id: "classify".into(),
         output_schema: Some(json!({
@@ -142,7 +154,15 @@ let triage = AgentDef::new("triage")
     });
 ```
 
-`PortSpec` fields: `id`, `output_schema` (a JSON schema for the answer, added to the system prompt and sent to the provider as strict structured output where the provider supports it; Borril does not validate the answer against it, and the answer arrives in `TurnResult::output`), `stream_mode` (`LiveText`, `BufferedGated` or `LiveWithRollback`), `has_verifier_gate` with `max_gate_retries` (a `VerifierGateHandler` registered with `RuntimeBuilder::gate` checks each draft; a turn whose drafts it keeps rejecting ends as `GateFailed`), and `reasoning_effort`. Send to a port with `session.with_port("classify")`.
+Send to the port with `session.with_port("classify")`.
+
+| `PortSpec` field | Does |
+| --- | --- |
+| `id` | The port's name. |
+| `output_schema` | A JSON schema for the answer, added to the system prompt and sent to the provider as strict structured output where the provider supports it. Borril does not validate the answer against it. The answer arrives in `TurnResult::output`. |
+| `stream_mode` | `LiveText`, `BufferedGated` or `LiveWithRollback`. |
+| `has_verifier_gate`, `max_gate_retries` | A `VerifierGateHandler` registered with `RuntimeBuilder::gate` checks each draft. A turn whose drafts it keeps rejecting ends as `GateFailed`. |
+| `reasoning_effort` | The reasoning effort for turns on this port. |
 
 ## Time
 
@@ -156,21 +176,16 @@ let triage = AgentDef::new("triage")
 | `turn_budget` | `None` | Wall-clock time a turn may run before it must answer. At least 1 second. |
 | `proactive` | `None` | Proactive wakes, below. |
 
-`ProactiveSettings` describes a standing instruction the agent checks on its own:
+### Proactive wakes
 
-| Item | Does |
-| --- | --- |
-| `ProactiveSettings::new(every, instructions)` | Checks every `every`, at least one hour. |
-| `ProactiveSettings::on_demand(instructions)` | Checks only when the host calls `check_proactive`. |
-| `.active_hours(ActiveHours)` | Restricts wakes to local hours. `ActiveHours::parse("08:00", "21:00")`. An end before the start wraps past midnight. A wake due outside them is skipped and the next moves to their start. |
-| `.max_per_day(n)` | Most wakes that may start a turn per local day. 4 by default, at least 1. |
+`ProactiveSettings` describes a standing instruction the agent checks on its own. See [Schedules and proactive agents](/docs/guides/schedules).
 
 ```rust
 use borril_runtime::prelude::*;
 use std::time::Duration;
 
 let coach = AgentDef::new("coach")
-    .model("anthropic/claude-sonnet-5-5")
+    .model("openai/gpt-6.3-astra")
     .time(TimeSettings {
         timezone: Some("Europe/Paris".into()),
         proactive: Some(
@@ -185,9 +200,16 @@ let coach = AgentDef::new("coach")
     });
 ```
 
-See [Schedules and proactive agents](/docs/guides/schedules).
+| Item | Does |
+| --- | --- |
+| `ProactiveSettings::new(every, instructions)` | Checks every `every`, at least one hour. |
+| `ProactiveSettings::on_demand(instructions)` | Checks only when the host calls `check_proactive`. |
+| `.active_hours(ActiveHours)` | Restricts wakes to local hours. `ActiveHours::parse("08:00", "21:00")`. An end before the start wraps past midnight. A wake due outside them is skipped and the next moves to their start. |
+| `.max_per_day(n)` | Most wakes that may start a turn per local day. 4 by default, at least 1. |
 
-## into_template_spec
+## `into_template_spec`
+
+Use it to inspect the tools and prompt an agent will get, for example in a test. It resolves the definition into the stored `TemplateSpec` without registering it. The builder calls it for you.
 
 ```rust
 pub fn into_template_spec(
@@ -196,5 +218,3 @@ pub fn into_template_spec(
     default_provider: Option<&str>,
 ) -> Result<TemplateSpec, RuntimeError>
 ```
-
-Resolves the definition into the stored `TemplateSpec` without registering it. The builder calls it for you. Use it to inspect the tools and prompt an agent will get, for example in a test.

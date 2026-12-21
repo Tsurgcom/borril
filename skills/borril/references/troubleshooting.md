@@ -20,7 +20,7 @@ Docs: https://borril.com/docs/guides/troubleshooting
 | `... resource lock '<db>.lock' is already held by another borrild process` | Another daemon, host app or `borril repl` owns the SQLite file. | Stop it, or connect to it (app socket, `borril.attach(db_path)`, or `borril repl FILE --db PATH`, which attaches). `borril agents` can still read it. |
 | `borril: X is not your login name, so its agent is read-only; pass --write ...` (exit 2) | `borril run/chat --user X` for another user. | Add `--write`. |
 | `borril: no credentials for the "anthropic" provider of ...: run `borril connect anthropic` ...` (exit 2) | The CLI has no stored key for the model's provider. It never reads `ANTHROPIC_API_KEY`. | `borril connect anthropic` (key on stdin), or pick another model. `borril connect --list` shows what is stored. |
-| `borril: ignoring ANTHROPIC_API_KEY: borril reads provider keys only from its credential store ...` | Expected: the CLI ignores exported key variables. | Accept the one-time import in a terminal, or `borril connect PROVIDER`; then unset the variable. |
+| `borril: ignoring OPENAI_API_KEY: borril reads provider keys only from its credential store ...` | Expected: the CLI ignores exported key variables. | Accept the one-time import in a terminal, or `borril connect PROVIDER`; then unset the variable. |
 | `... the OS keychain: it did not answer in time; unlock the keychain and retry, or pass --store file` | Locked keychain, or a Secret Service that doesn't answer (SSH, headless). | Unlock it and retry, or `borril connect PROVIDER --store file` (or `BORRIL_CREDENTIAL_STORE=file`). |
 | doctor `warn session bus: the D-Bus session bus listens on an abstract socket, which the sandbox cannot hide ...` | Sandboxed commands with network access can reach the keychain. | Run the session bus on a path socket, or turn the sandbox's network off. |
 
@@ -35,7 +35,7 @@ Docs: https://borril.com/docs/guides/troubleshooting
 | `config file ...: unknown key '...'; expected one of ...` / `--max-steps-per-turn: ... takes a whole number or 'unlimited'` / `unsupported --db scheme 'mysql'` | Fix the named key or flag; Borril rejects anything it doesn't understand. |
 | `postgres://...: this borrild was built without PostgreSQL support (cargo feature `postgres`)` | Use `ghcr.io/tsurgcom/borrild` or build with `--features postgres`. |
 | `postgres://...: another borrild is using this database schema` | One daemon per schema; stop the other or use another schema/role. |
-| `BorrilRpcError ... -32002: production profile: agent 'X' uses provider 'anthropic' for its main model, which has no credentials: set ANTHROPIC_API_KEY` | Set the key in the **daemon's** environment, restart, check `env_providers` in the `listening on` line. |
+| `BorrilRpcError ... -32002: production profile: agent 'X' uses provider 'openai' for its main model, which has no credentials: set OPENAI_API_KEY` | Set the key in the **daemon's** environment, restart, check `env_providers` in the `listening on` line. |
 | `... which the model catalog does not know; add it to the catalog` | Use a catalog ID (`provider/model`) or add the model with a catalog file. |
 | `... has a spend cap, but its main model '...' has no price, so the cap could never fire; ...` | Add pricing (`ModelPricing`, `RuntimeBuilder::pricing`, catalog file) or set the spend limits to `unlimited`. |
 | `production profile: the allow_all permission mode runs every tool call without asking or judging; confirm it with --confirm-allow-all, ...` | Use another mode, or confirm deliberately. |
@@ -62,6 +62,6 @@ Docs: https://borril.com/docs/guides/troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
-| Test hits the network or needs an API key | Inject `provider=ProviderSpec.scripted("anthropic", [...])` (Python) or `.provider(Arc::new(ScriptedProvider::new("anthropic", ...)))` (Rust) with the model's real provider id. |
+| Test hits the network or needs an API key | Inject `provider=ProviderSpec.scripted("openai", [...])` (Python) or `.provider(Arc::new(ScriptedProvider::new("openai", ...)))` (Rust) with the model's real provider id. |
 | Turn ends with an empty answer | The script ran out: a tool call needs two entries (the call, then the answer). |
 | Python tests fail to start | `borrild` not on `PATH`/`BORRILD_BIN` in CI. |

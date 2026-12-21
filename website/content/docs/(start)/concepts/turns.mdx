@@ -3,17 +3,16 @@ title: Turns
 description: How one message becomes model calls, tool calls and an outcome, and what you can do while a turn runs or after it ends.
 ---
 
-A turn is one message in, the agent's work on it, and one outcome. Every interaction you have with a session is a turn or acts on one: sending a message starts a turn, an approval resumes one, a cancel ends one and an undo takes finished ones back. This page explains how a turn runs, how it can end, and what happens to messages that arrive while it is still running.
+A turn is one message in, the agent's work on it, and one outcome. Sending a message starts a turn, an approval resumes one, a cancel ends one and an undo takes finished ones back.
 
-## Send a message, get an outcome
+## Running a turn
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+`run` waits for the outcome:
 
-```python
+```python tab="Python"
 from borril import Agent, BorrilSuspendedError, BorrilTurnError
 
-async with Agent(name="support", model="anthropic/claude-sonnet-5-5", db="support.db") as agent:
+async with Agent(name="support", model="openai/gpt-6.3-astra", db="support.db") as agent:
     session = agent.session("user-42")
     try:
         reply = await session.run("Where is order A-1001?")
@@ -24,10 +23,7 @@ async with Agent(name="support", model="anthropic/claude-sonnet-5-5", db="suppor
         print("turn failed:", err.code, err.detail)
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 let session = runtime.session("support", "user-42");
 let result = session.send("Where is order A-1001?").await?.collect_result().await?;
 match result.outcome {
@@ -42,30 +38,43 @@ match result.outcome {
 }
 ```
 
-</Tab>
-</Tabs>
-
-`run` waits for the outcome. `stream` (Python) and `send` (Rust) return the turn's events as they happen. See [Events](/docs/concepts/events) and [Stream a turn](/docs/guides/streaming).
+To show the turn's events as they happen, use `stream` in Python or `send` in Rust. See [Events](/docs/concepts/events) and [Stream a turn](/docs/guides/streaming).
 
 ## Steps
 
-A step starts with a model call. If the model requests tools, Borril checks [permissions](/docs/concepts/permissions), runs the allowed tools and sends the results back. A turn might take three steps.
+A step starts with a model call. If the model requests tools, Borril checks [permissions](/docs/concepts/permissions), runs the allowed tools and sends the results back. A turn might take three steps:
 
-<Flow>
+```mermaid
+sequenceDiagram
+  participant B as Borril
+  participant M as Model
+  participant T as Tool
+  B->>M: Step 1: message
+  M->>B: Requests a tool
+  B->>T: Run tool
+  T->>B: Result appended
+  B->>M: Step 2: with first result
+  M->>B: Requests another tool
+  B->>T: Run tool
+  T->>B: Result appended
+  B->>M: Step 3: with both results
+  M->>B: Text only
+  Note over B: Turn ends with Completed
+```
 
-1. **First model call** The agent reads the message and requests a tool. Borril appends the result.
-2. **Second model call** The agent requests another tool using the first result. Borril adds the new result.
-3. **Final model call** The agent replies with text alone. The turn ends with `Completed`.
+The final model call replies with text alone, so the turn ends with `Completed`.
 
-</Flow>
+Tool calls are written to the database before any of them runs, which makes a turn safe to recover after a crash. [Durability](/docs/concepts/durability) explains it.
 
-Tool calls are written to the database before any of them runs. That rule makes a turn safe to recover after a crash. [Durability](/docs/concepts/durability) explains it.
+### Suspending
 
-A step can also pause the turn. When a tool needs approval, or the model asks the person a question with `ask_user`, the turn suspends: its state is stored, the session can hibernate, and the turn continues from the same step when someone answers, even days later and after restarts. See [Approvals](/docs/guides/approvals).
+A step pauses the turn when a tool needs approval or the model asks the person a question with `ask_user`.
+
+The turn's state is stored, the session can hibernate, and the turn continues from the same step when someone answers, even days later and after restarts. See [Approvals](/docs/guides/approvals).
 
 ## Outcomes
 
-Every turn ends with exactly one outcome. The table shows how each appears in the two SDKs.
+Every turn ends with exactly one outcome:
 
 | Outcome | Rust `TurnOutcome` | Python event | Python `run` | Rust `Session::run` |
 | --- | --- | --- | --- | --- |
@@ -78,7 +87,9 @@ Every turn ends with exactly one outcome. The table shows how each appears in th
 
 A suspended turn is not finished. It ends with one of the other outcomes once it is resumed or cancelled.
 
-The failure codes are stable strings you can branch on:
+### Failure codes
+
+Branch on these stable strings:
 
 | Code | Meaning |
 | --- | --- |
@@ -93,13 +104,9 @@ The failure codes are stable strings you can branch on:
 | `UnknownPort` | The message was sent to an input port the agent does not have. |
 | `GateFailed` | The final answer did not pass the verifier gate on the agent's input port. This is a separate outcome in Rust (`TurnOutcome::GateFailed`); Python reports it as `TurnFailed` with code `"GateFailed"`. `output_schema` is not checked by Borril: it goes into the prompt and to providers that support structured output. |
 
-## A turn ends with an answer
+## Limits
 
-When a turn reaches its last allowed model call, the model is told to answer now. It keeps its tools, but any tool call it makes gets an error result, and the turn completes with the text it wrote. A user always gets a reply that says what was done and what wasn't, never a silent stop.
-
-Before that point the agent gets two notices and no countdown. At 80% of the step or spend limit (`wrap_up_warning_at`) it learns the turn is getting close. At the limit it is told to wrap up, and it gets a few extra calls to do so (`wrap_up_steps`, 3 by default, and a dollar allowance for the spend limit).
-
-Limits per turn:
+A turn at its limit always ends with an answer: the user gets a reply that says what was done and what wasn't, never a silent stop.
 
 | Limit | Python | Rust | Development | Production |
 | --- | --- | --- | --- | --- |
@@ -109,96 +116,91 @@ Limits per turn:
 
 In the development profile a turn ends when the model stops calling tools. [Production](/docs/guides/production) explains the profiles and how to set each limit.
 
-## Messages while a turn runs
+The agent gets two notices and no countdown:
 
-A person can type while the agent works. Borril offers two ways to deliver that text, and never guesses which one was meant.
+1. At 80% of the step or spend limit (`wrap_up_warning_at`), it learns the turn is getting close.
+2. At the limit, it is told to wrap up and gets a few extra calls to do so: `wrap_up_steps`, 3 by default, and a dollar allowance for the spend limit.
 
-- **A message** is stored in the session's mailbox and becomes its own turn after the current one. This holds whatever the agent is doing: calling the model, running tools, compacting or waiting for an approval. Call `run` or `stream` again without waiting.
+At the last allowed model call, the model is told to answer now. It keeps its tools, but any tool call it makes gets an error result, and the turn completes with the text it wrote.
+
+## Messages during a turn
+
+A person can type while the agent works. Borril offers two ways to deliver that text, and never guesses which one was meant:
+
+- **A message** is stored in the session's mailbox and becomes its own turn after the current one, whatever the agent is doing: calling the model, running tools, compacting or waiting for an approval. Call `run` or `stream` again without waiting.
 - **A steer** joins the running turn. The model reads it at its next call. If the model hasn't started writing yet, the call restarts with the steer. If the turn was about to end, it makes one more call to read it.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+Send a steer, and fall back to a message when it is refused:
 
-```python
+```python tab="Python"
 result = await session.steer("Only check orders from this week.")
 if not result["applied"]:
     await session.run("Only check orders from this week.")
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 if !session.steer("Only check orders from this week.").await? {
     session.run("Only check orders from this week.").await?;
 }
 ```
 
-</Tab>
-</Tabs>
+### Refused steers
 
-A steer is refused when no turn could read it: no turn is running, the turn is waiting on an approval, a forced final answer has started, or the outcome is being committed. The refusal tells you so, and you send the text as a message instead. A steer sent while the turn waits on an approval whose steer policy is cancel cancels that approval, and the steer is still refused. An accepted steer is stored before you hear it was applied, so a crash can't lose it. If the turn is cancelled before it reads the steer, the steer is written to the history and the next turn sees it.
+A steer is refused when no turn could read it:
 
-## Cancel a turn
+- no turn is running;
+- the turn is waiting on an approval;
+- a forced final answer has started;
+- the outcome is being committed.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+A steer sent while the turn waits on an approval whose steer policy is cancel cancels that approval, and the steer is still refused.
 
-```python
+An accepted steer is stored before you hear it was applied, so a crash can't lose it. If the turn is cancelled before it reads the steer, the steer is written to the history and the next turn sees it.
+
+## Cancelling
+
+```python tab="Python"
 await session.cancel()              # this turn and the subagents it started
 await session.cancel(scope="turn")  # this turn only
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 session.cancel_with_scope(CancelScope::Turn).await; // this turn
 session.cancel().await;                              // this turn and its subagents
 ```
 
-</Tab>
-</Tabs>
+A cancel ends the turn with the `Cancelled` code, including a suspended turn. Tool calls still running get an error result saying they were cancelled, so the history stays valid for the next turn.
 
-A cancel ends the turn with the `Cancelled` code. Tool calls still running get an error result saying they were cancelled, so the history stays valid for the next turn. A cancel also ends a suspended turn. Only an explicit cancel cancels a turn: a restart or a deploy never does.
+Only an explicit cancel cancels a turn: a restart or a deploy never does.
 
 ## Undo, redo and edit
 
-Undo takes the last turns back as if they had not happened. The model no longer sees them and `history` leaves them out. Nothing is deleted: undo appends a marker that moves the conversation's head, and the hidden entries stay stored and appear, marked, in an export.
+Undo takes the last turns back as if they had not happened: the model no longer sees them and `history` leaves them out.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
-
-```python
+```python tab="Python"
 report = await session.undo(1)
 print(report["turn_ids"], report["side_effects"])
 await session.redo()
 reply = await session.edit(turn_id, "Where is order A-1002?")
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 let report = session.undo(1).await?;
 println!("{:?}", report.turn_ids);
 session.redo().await?;
 let (_replaced, stream) = session.edit(&turn_id, "Where is order A-1002?").await?;
 ```
 
-</Tab>
-</Tabs>
-
 - **Undo** hides the last `n` turns. Their side effects stay: tools that ran, memory and profile writes, schedules and subagents. The report lists the tool calls and profile writes so your interface can warn about them. Coding agents can also put files back. See [Coding agents](/docs/guides/coding-agents).
 - **Redo** shows the most recently hidden turns again. It works until the next message or compaction.
 - **Edit** replaces the message of an earlier turn: it hides that turn and everything after it, and runs the new message as a new turn. Redo can't bring back what an edit replaced.
 
-All three run only when the session is idle: no running or suspended turn, no pending steers, no queued messages and no compaction the host asked for. Otherwise they are refused, not queued. Undo also stops at the last compaction, because the summary already describes the turns before it.
+Nothing is deleted: undo appends a marker that moves the conversation's head, and the hidden entries stay stored and appear, marked, in an export.
 
-Undo, redo and edit are operations of the host and the people using it. The model can't call them, and text in a message or a tool result can't trigger them.
+All three run only when the session is idle: no running or suspended turn, no pending steers, no queued messages and no compaction the host asked for.
 
-## Next steps
+Otherwise they are refused, not queued. Undo also stops at the last compaction, because the summary already describes the turns before it.
 
-- [Stream a turn](/docs/guides/streaming): show a turn's events as they happen.
-- [Approvals](/docs/guides/approvals): suspend a turn for a person and resume it.
-- [Python `Session` reference](/docs/reference/python/agent) and [Rust `Session` reference](/docs/reference/rust/runtime): every method.
+Only the host and the people using it can undo, redo and edit. The model can't call them, and text in a message or a tool result can't trigger them.
+
+Every method is in the [Python `Session` reference](/docs/reference/python/agent) and the [Rust `Session` reference](/docs/reference/rust/runtime).

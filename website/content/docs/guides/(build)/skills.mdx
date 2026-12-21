@@ -3,7 +3,9 @@ title: Skills, commands and hooks
 description: Give an agent skill folders it loads when a task needs them, slash commands for the people who chat with it, and hooks that review every tool call.
 ---
 
-An agent's tools and instructions are enough for one focused job. As it grows, Borril gives you larger building blocks: skills the model loads only when a task needs them, slash commands for the people who chat with it, and hooks that review every tool call. To share tools and instructions between agents, or to add tools from an MCP server or a WebAssembly module, see [Plugins](/docs/guides/plugins).
+Tools and instructions are enough for one focused job.
+
+As an agent grows, add skills the model loads only when a task needs them, slash commands for the people who chat with it, and hooks that review every tool call.
 
 ```python title="support.py"
 from borril import Agent, Command, ToolContext, tool
@@ -21,7 +23,7 @@ def order_status(ctx: ToolContext, order_id: str) -> dict:
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     instructions="You are the support assistant for a small online shop.",
     skills=["./skills"],
     tools=[order_status],
@@ -30,9 +32,15 @@ agent = Agent(
 )
 ```
 
+To share tools and instructions between agents, or to add tools from an MCP server or a WebAssembly module, see [Plugins](/docs/guides/plugins).
+
 ## Skills
 
-A skill is a set of instructions for one kind of task, such as the shop's refund policy or a house style for release notes. The model sees every skill's name and description in its prompt. It loads the full instructions with the built-in `load_skill` tool only when a task calls for them, so twenty skills cost twenty lines of prompt until one is needed.
+A skill is a set of instructions for one kind of task, such as the shop's refund policy or a house style for release notes.
+
+The model sees every skill's name and description in its prompt, and loads the full instructions with the built-in `load_skill` tool only when a task calls for them. Twenty skills cost twenty lines of prompt until one is needed.
+
+### Writing a skill
 
 Write a skill as a folder with a `SKILL.md` file in the Agent Skills format:
 
@@ -52,15 +60,27 @@ Write a skill as a folder with a `SKILL.md` file in the Agent Skills format:
 name: refund-policy
 description: The shop's refund rules. Load it before you promise or refuse a refund.
 ---
-# Refunds
 
 1. Orders can be refunded within 30 days of delivery.
 2. Read `references/exceptions.md` for items that can't be refunded.
 ```
 
-The frontmatter needs `name` and `description`. The name is lowercase words joined by hyphens, at most 64 characters, and matches the folder. The description, at most 1,024 characters, is what the model decides from, so say what the skill is for and when to load it. The file may be at most 16 KiB.
+| Field | Rules |
+| --- | --- |
+| `name` | Required. Lowercase words joined by hyphens, at most 64 characters, matching the folder. |
+| `description` | Required, at most 1,024 characters. The model decides from it, so say what the skill is for and when to load it. |
 
-Pass `skills=` a skill folder, a folder of skill folders, or a `Skill` object. `Skill.from_path` reads one folder and `Skill.discover` reads every skill under a path. To build one in code:
+The file may be at most 16 KiB.
+
+### Adding skills to an agent
+
+Pass `skills=` any of:
+
+- a skill folder;
+- a folder of skill folders;
+- a `Skill` object. `Skill.from_path` reads one folder, and `Skill.discover` reads every skill under a path.
+
+To build a skill in code:
 
 ```python
 from borril import Skill
@@ -72,20 +92,6 @@ tone = Skill(
 )
 ```
 
-### Resources
-
-Text files under `assets/` and `references/` become the skill's resources: files ending in `.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.tsv` or `.xml`, at most four folders deep, at most 64 files of 64 KiB each. They stay out of the prompt. When the model loads the skill it sees their paths, and it reads one with the built-in `read_skill_resource` tool.
-
-### Pinned skills
-
-`pinned_skills=` puts a skill's instructions in the system prompt from the start. Pin a skill the agent needs in nearly every turn; leave the rest to load on demand.
-
-### Loading and changing skills
-
-A loaded skill stays loaded for the rest of the session, across compaction and restarts. Each skill is also a slash command: a user who types `/refund-policy can I return this?` loads the skill and sends the rest of the line.
-
-Skills given as paths are read from disk again each time the agent starts or reconnects. An edited skill becomes a new version that sessions use once they load again after hibernating; a session already in memory keeps the version it started with.
-
 In Rust, read a folder of skills with `FileSkillCatalog` and add them to the agent:
 
 ```rust
@@ -94,19 +100,41 @@ use borril_runtime::skills::FileSkillCatalog;
 
 let skills = FileSkillCatalog::discover("skills")?;
 let agent = AgentDef::new("support")
-    .model("anthropic/claude-sonnet-5-5")
+    .model("openai/gpt-6.3-astra")
     .file_skills(&skills)?;
 ```
 
-`file_skills` adds every skill in the catalog to load on demand. To choose, add them one at a time with `file_skill(&skills, name)` or `pinned_file_skill(&skills, name)`; adding the same skill twice is an error.
+`file_skills` adds every skill in the catalog to load on demand. To choose, add them one at a time with `file_skill(&skills, name)` or `pinned_file_skill(&skills, name)`. Adding the same skill twice is an error.
 
-## Plugins
+### Resources
 
-A plugin bundles tools, skills and instructions under one name, so several agents can share them. Its skills join the agent's own skills and load the same way. [Plugins](/docs/guides/plugins) covers the built-in plugins, writing your own, MCP servers and WebAssembly modules.
+Text files under `assets/` and `references/` become the skill's resources. They stay out of the prompt: when the model loads the skill it sees their paths, and reads one with the built-in `read_skill_resource` tool.
+
+- Extensions: `.md`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.tsv` or `.xml`.
+- At most four folders deep, and at most 64 files of 64 KiB each.
+
+### Pinned skills
+
+`pinned_skills=` puts a skill's instructions in the system prompt from the start. Pin a skill the agent needs in nearly every turn, and leave the rest to load on demand.
+
+### Loading and versions
+
+- A loaded skill stays loaded for the rest of the session, across compaction and restarts.
+- Each skill is also a slash command: `/refund-policy can I return this?` loads the skill and sends the rest of the line.
+- Skills given as paths are read from disk again each time the agent starts or reconnects.
+- An edited skill becomes a new version, which sessions use once they load again after hibernating. A session already in memory keeps the version it started with.
+
+### Skills from plugins
+
+A plugin bundles tools, skills and instructions under one name, so several agents can share them. Its skills join the agent's own and load the same way.
+
+[Plugins](/docs/guides/plugins) covers the built-in plugins, writing your own, MCP servers and WebAssembly modules.
 
 ## Slash commands
 
-Slash commands are shortcuts for the person chatting, typed at the start of a line. Every agent has built-in commands such as `/compact`, `/undo`, `/fork` and `/model`, plus one `/skill-name` per skill. Add your own with `commands=`:
+Slash commands are shortcuts for the person chatting, typed at the start of a line. Every agent has built-in commands such as `/compact`, `/undo`, `/fork` and `/model`, plus one `/skill-name` per skill.
+
+Add your own with `commands=`:
 
 ```python
 from borril import Agent, Command, command
@@ -120,7 +148,7 @@ def refund_status(order_id: str) -> dict:
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     commands=[
         Command.prompt("brief", "Answer in one sentence."),
         Command.skill("refunds", "refund-policy"),
@@ -137,9 +165,11 @@ agent = Agent(
 | Handler | `@command` on a function | Runs your function with typed arguments. The model never sees it. |
 | UI | `Command.ui(name)` | Only listed; your interface handles it. |
 
-A command you register replaces a built-in, skill or plugin command of the same name, and `disabled_commands` removes any command, built-ins included.
+A command you register replaces a built-in, skill or plugin command of the same name. `disabled_commands` removes any command, built-ins included.
 
-Commands are read only from text you pass through `Session.submit` or `submit_stream`. `run`, `stream` and `print` send text as it is, and nothing the model, a tool, a web page or another agent writes is ever run as a command. That keeps a page that says `/delete` from deleting anything.
+### Running commands
+
+Send the person's text through `Session.submit` or `submit_stream` to run commands:
 
 ```python
 session = agent.session("user-42")
@@ -148,7 +178,15 @@ result = await session.submit("/refund-status A-1042")
 print(result["result"])
 ```
 
-Prompt and skill commands chain, as in the first line, and then send the remaining text as the message. A handler, UI or session command such as `/compact` must stand alone, and `submit` returns its `CommandResult` instead of a turn's reply. `session.commands()` lists every command with its kind, source and argument schema, for building a menu. The `borril` terminal shows the same list.
+- Prompt and skill commands chain, as in the first line, then send the remaining text as the message.
+- A handler, UI or session command such as `/compact` must stand alone. `submit` returns its `CommandResult` instead of a turn's reply.
+- `session.commands()` lists every command with its kind, source and argument schema, for building a menu. The `borril` terminal shows the same list.
+
+<Callout type="info">
+Only `submit` and `submit_stream` read commands. `run`, `stream` and `print` send text as it is.
+
+Nothing the model, a tool, a web page or another agent writes is ever run as a command. A page that says `/delete` can't delete anything.
+</Callout>
 
 ## Hooks
 
@@ -170,12 +208,24 @@ def block_large_refunds(call: dict) -> dict:
 | `on_yield` | When the model gives its answer | `finish`, or `continue` with a `message` to make it go on |
 | `before_compact`, `after_compact` | Around compaction | |
 
-Hooks apply in every permission mode, including `allow_all`. When the model asks for several tools in one step, `before_tool` runs once for each call, in order, before any of them is judged or run, and isn't called again when the call executes. Its input holds the `tool_name`, `args`, `call_id`, `turn_id` and `instance_id`. A denial wins without the judge being asked, and the judge sees the arguments as the hook edited them. A handler may be a plain or async function. `timeout_ms=` bounds how long the daemon waits, and `on_error=` chooses `"deny"` or `"allow"` when the handler fails or times out: `before_tool` denies by default, the others allow. In Rust, implement `HookHandler` and register it with `RuntimeBuilder::hooks` or a plugin's `PluginRegistrar::hooks`.
+Hooks apply in every permission mode, including `allow_all`. In Rust, implement `HookHandler` and register it with `RuntimeBuilder::hooks` or a plugin's `PluginRegistrar::hooks`.
 
-## Next steps
+### `before_tool`
 
-- [Plugins](/docs/guides/plugins): share tools, skills and instructions between agents.
-- [Define tools](/docs/guides/tools): the tools your skills tell the model to use.
-- [Writing agents](/docs/guides/writing-agents): when to use a skill instead of instructions.
-- [Extensions for `borril agent`](/docs/cli/extensions): commands, skills and hooks from files.
-- [Extensions reference](/docs/reference/python/extensions).
+- Its input holds the `tool_name`, `args`, `call_id`, `turn_id` and `instance_id`.
+- When the model asks for several tools in one step, it runs once for each call, in order, before any of them is judged or run. It isn't called again when the call executes.
+- A denial wins without the judge being asked, and the judge sees the arguments as the hook edited them.
+
+### Handler options
+
+- A handler may be a plain or async function.
+- `timeout_ms=` bounds how long the daemon waits.
+- `on_error=` chooses `"deny"` or `"allow"` when the handler fails or times out. `before_tool` denies by default; the others allow.
+
+<Cards>
+  <Card title="Plugins" href="/docs/guides/plugins" description="Share tools, skills and instructions between agents." />
+  <Card title="Define tools" href="/docs/guides/tools" description="The tools your skills tell the model to use." />
+  <Card title="Writing agents" href="/docs/guides/writing-agents" description="When to use a skill instead of instructions." />
+  <Card title="Extensions for borril agent" href="/docs/cli/extensions" description="Commands, skills and hooks from files." />
+  <Card title="Extensions reference" href="/docs/reference/python/extensions" />
+</Cards>

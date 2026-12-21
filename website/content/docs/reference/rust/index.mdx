@@ -4,9 +4,26 @@ description: Which Borril crates to depend on, what their cargo features turn on
 sidebarTitle: Overview
 ---
 
-Borril ships as a set of Rust crates. A Rust host embeds the runtime directly in its own process, with no daemon. These reference pages cover every item an embedder uses. For the full list of items in each crate, see the API documentation on docs.rs.
+A Rust host embeds the Borril runtime directly in its own process, with no daemon. These pages cover every item an embedder uses. For the full list of items in each crate, see the API documentation on docs.rs.
 
-## The crates
+## Installation
+
+Add the runtime and the providers, with Tokio, `serde` and `schemars` (version 1) for typed tools:
+
+```bash
+cargo add borril-runtime borril-providers
+cargo add tokio --features full
+cargo add serde --features derive
+cargo add serde_json schemars
+```
+
+The runtime runs on Tokio. Typed tools derive `serde::Deserialize` and `schemars::JsonSchema` for their arguments.
+
+<Callout type="info">
+Borril follows semantic versioning: only a change in the major version, such as `1.x` to `2.0`, may break the API. Depend on `"1.0"` to get every compatible release, and use the same version of every Borril crate. See [Versions and stability](/docs/reference/versioning).
+</Callout>
+
+## Crates
 
 | Crate | What it holds | Depend on it when |
 | --- | --- | --- |
@@ -18,22 +35,18 @@ Borril ships as a set of Rust crates. A Rust host embeds the runtime directly in
 | [`borril-eval`](https://docs.rs/borril-eval) | Deterministic replay, `RecordingProvider`, expectations, grading and suite reports | You test agents in CI. |
 | [`borrild`](https://docs.rs/borrild) | The daemon that Python and other languages talk to | You run the daemon. See [borrild](/docs/reference/borrild). |
 
-The dependency direction is `borril-kernel` → `borril-providers` → `borril-runtime` → `borril-plugins` and `borril-eval`. Use the same version of every Borril crate.
-
-```sh
-cargo add borril-runtime borril-providers
-cargo add tokio --features full
-cargo add serde --features derive
-cargo add serde_json schemars
-```
-
-The runtime runs on Tokio. Typed tools derive `serde::Deserialize` and `schemars::JsonSchema` for their arguments, so a host that writes tools also depends on `serde` and `schemars` (version 1).
-
-<Callout type="info">
-Borril follows semantic versioning: only a change in the major version, such as `1.x` to `2.0`, may break the API. Depend on `"1.0"` to get every compatible release. See [Versions and stability](/docs/reference/versioning).
-</Callout>
+The dependency direction is `borril-kernel` → `borril-providers` → `borril-runtime` → `borril-plugins` and `borril-eval`.
 
 ## Cargo features
+
+Turn a feature on, or the default `wasm` feature off, in `Cargo.toml`:
+
+```toml title="Cargo.toml"
+[dependencies]
+borril-runtime = { version = "1.0", features = ["postgres"] }
+borril-plugins = { version = "1.0", default-features = false }
+```
+
 
 | Crate | Feature | Default | Turns on |
 | --- | --- | --- | --- |
@@ -43,15 +56,13 @@ Borril follows semantic versioning: only a change in the major version, such as 
 | `borril-plugins` | `wasm` | on | `WasmPlugin` and the wasmi interpreter that runs WebAssembly plugins. |
 | `borrild` | `postgres` | off | `--db postgres://…` in the daemon. Turns on `borril-runtime/postgres`. The daemon always builds the runtime with `otel`. |
 
-```toml title="Cargo.toml"
-[dependencies]
-borril-runtime = { version = "1.0", features = ["postgres"] }
-borril-plugins = { version = "1.0", default-features = false }
+## Prelude
+
+Import what most hosts need in one line:
+
+```rust
+use borril_runtime::prelude::*;
 ```
-
-## The prelude
-
-`use borril_runtime::prelude::*;` imports what most hosts need in one line:
 
 | Group | Items |
 | --- | --- |
@@ -66,11 +77,13 @@ borril-plugins = { version = "1.0", default-features = false }
 | Providers | `ModelProvider`, `ModelCatalog`, `ModelInfo`, `ProviderInfo`, `RemoteCatalogFormat`, `RemoteCatalogSource`, `build_provider`, `build_provider_from_env` |
 | Re-exports | `async_trait`, `futures::StreamExt`, `schemars::JsonSchema`, `serde_json::Value`, `serde_json::json` |
 
-Everything else is exported from the crate root, such as `borril_runtime::BasePrompt`, `borril_runtime::Limit` or `borril_runtime::BorrilStore`. `PostgresStore` is exported from the root when the `postgres` feature is on.
+Import everything else from the crate root, such as `borril_runtime::BasePrompt`, `borril_runtime::Limit` or `borril_runtime::BorrilStore`. `PostgresStore` is there when the `postgres` feature is on.
 
-## A complete host
+## Example host
 
-This program registers a support agent with two tools, streams a turn, and approves a refund that the agent asked to make. It keeps its sessions in a SQLite file, so a restart continues every conversation.
+A support agent with two tools that streams a turn and approves the refund the agent asks to make. Its sessions are kept in a SQLite file, so a restart continues every conversation.
+
+It needs `OPENAI_API_KEY`: `providers_from_catalog` registers every built-in provider whose API key is set.
 
 ```rust title="src/main.rs"
 use borril_runtime::prelude::*;
@@ -105,7 +118,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .sqlite_file("support.db")
         .agent(
             AgentDef::new("support")
-                .model("anthropic/claude-sonnet-5-5")
+                .model("openai/gpt-6.3-astra")
                 .instructions("You help customers of a small online shop with their orders.")
                 .with_tool(tool_fn("lookup_order", lookup_order))
                 .with_tool(
@@ -146,9 +159,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`providers_from_catalog` registers every built-in provider whose API key is set, so this needs `ANTHROPIC_API_KEY`. To run it without a key, replace that line with `.provider(Arc::new(ScriptedProvider::new("anthropic", ...)))`, as shown in [Providers](/docs/reference/rust/providers#scriptedprovider).
+To run it without a key, replace `.providers_from_catalog()` with a scripted provider, as shown in [Providers](/docs/reference/rust/providers#scriptedprovider):
 
-## Pages in this section
+```rust
+.provider(Arc::new(ScriptedProvider::new("openai", ...)))
+```
+
+## Reference pages
 
 <Cards>
   <Card title="Runtime" href="/docs/reference/rust/runtime">`BorrilRuntime`, `RuntimeBuilder`, sessions, turns and events.</Card>

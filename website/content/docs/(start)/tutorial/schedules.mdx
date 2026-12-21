@@ -3,11 +3,13 @@ title: Follow up on delayed orders
 description: Let the agent schedule a durable check on a delayed order and deliver what it finds to the customer.
 ---
 
-Ada's fiddle-leaf fig is stuck at the Dublin depot. A good assistant offers to check again tomorrow and then does it, without Ada asking twice. On this page you give the model a tool that schedules a follow-up in the customer's session, and the app delivers what the follow-up finds to the customer's inbox. Borril stores the schedule in the database, so it fires even if the server restarts in between.
+Ada's fiddle-leaf fig is stuck at the Dublin depot. On this page the assistant offers to check again tomorrow, and the app delivers what it finds to Ada's inbox.
 
-## Schedule a message to the session
+Borril stores the schedule in the database, so it fires even if the server restarts in between.
 
-`session.schedule` sends a message to a session later. When it fires, Borril starts a turn with that message as if the customer had sent it, and loads the session first if it is hibernated. Wrap it in a tool so the model can decide when a follow-up is worth it:
+## Scheduling a follow-up
+
+Wrap `session.schedule` in a tool, so the model decides when a follow-up is worth it:
 
 ```python title="support.py"
 @tool(permission=Permission.ALLOW)
@@ -29,14 +31,12 @@ async def schedule_follow_up(ctx: ToolContext, order_id: str, hours: float) -> d
     return {"order_id": order_id, "check_at": schedule.next_fire_at.isoformat()}
 ```
 
-Four choices in this tool matter:
+When the schedule fires, Borril starts a turn with its message as if the customer had sent it. A hibernated session is loaded first.
 
-- The message is written for the model, not the customer. When it fires, the model reads it as the next message in the conversation, with the earlier turns about the delay still in context.
-- The tool is async because `session.schedule` is a coroutine. Async tools run on the app's event loop.
-- `permission=Permission.ALLOW` says that a call never needs approval, in every permission mode except plan mode, which refuses tool calls that change things. The tool bounds what the model can do, a delay of at most 72 hours, so nobody needs to review it.
-- `agent` is the module-level `Agent` defined further down. The tool looks it up when the model calls it, by which time it exists.
-
-`session.schedule` also takes `at=` for a fixed time and `every=` for a repeating schedule. `session.schedules()` lists a session's schedules, and `session.cancel_schedule(id)` cancels one. [Schedules and time](/docs/guides/schedules) covers all three.
+- **The message** is written for the model, not the customer. The model reads it as the next message in the conversation, with the earlier turns about the delay still in context.
+- **`async`**: `session.schedule` is a coroutine. Async tools run on the app's event loop.
+- **`permission=Permission.ALLOW`**: a call never needs approval, in every permission mode except plan mode, which refuses tool calls that change things. The tool already bounds the delay to 72 hours, so nobody needs to review it.
+- **`agent`** is the module-level `Agent` defined further down. The tool looks it up when the model calls it, by which time it exists.
 
 Add `from datetime import timedelta` to the imports, list the tool in `tools=`, and tell the model to offer follow-ups:
 
@@ -47,9 +47,22 @@ Add `from datetime import timedelta` to the imports, list the tool in `tools=`, 
     tools=[list_orders, lookup_order, refund_order, schedule_follow_up],
 ```
 
-## Deliver replies nobody asked for
+### Other schedules
 
-When the follow-up fires, no request is waiting for its reply. `agent.on_reply` registers a callback for those turns: every turn a schedule or a proactive check started, but not turns your code started with `stream` or `run`. Borril never contacts customers itself. The callback decides how the reply reaches them. In `app.py`, add `Reply` to the `from borril import (...)` list and register a callback below `INBOX` that puts the reply in the inbox:
+| Call | Use |
+| --- | --- |
+| `session.schedule(message, at=...)` | Send at a fixed time. |
+| `session.schedule(message, every=...)` | Send on a repeating schedule. |
+| `session.schedules()` | List a session's schedules. |
+| `session.cancel_schedule(id)` | Cancel one. |
+
+[Schedules and time](/docs/guides/schedules) covers each.
+
+## Delivering replies
+
+When the follow-up fires, no request is waiting for its reply. Borril never contacts customers itself, so register a callback with `agent.on_reply` that decides how the reply reaches them.
+
+In `app.py`, add `Reply` to the `from borril import (...)` list and register the callback below `INBOX`:
 
 ```python title="app.py"
 @agent.on_reply
@@ -58,9 +71,12 @@ def deliver(reply: Reply) -> None:
         INBOX[reply.key].append(reply.text)
 ```
 
-`reply.key` is the session key, which is the customer's ID. `reply.outcome` is `"suspended"` when the follow-up turn stopped for an approval, for example because the model offered a refund for a late order. That refund then appears in `GET /approvals` like any other. The daemon reads replies from its store, so a reply for a turn that finished while the app was busy still arrives, once.
+- The callback gets every turn a schedule or a proactive check started, but not turns your code started with `stream` or `run`.
+- `reply.key` is the session key, which is the customer's ID.
+- `reply.outcome` is `"suspended"` when the turn stopped for an approval, for example a refund for a late order. That refund appears in `GET /approvals` like any other.
+- The daemon reads replies from its store, so a reply for a turn that finished while the app was busy still arrives, once.
 
-## Try it
+## Trying it
 
 Start the server, then ask about Ada's delayed order and accept the follow-up in the same message:
 
@@ -74,7 +90,7 @@ curl -N -X POST localhost:8000/customers/cust-ada/messages \
   -d '{"text": "Where is FF-1002? Yes, please check again tomorrow if it is still stuck."}'
 ```
 
-```text
+```text title="Output"
 data: {"type": "tool", "name": "lookup_order"}
 
 data: {"type": "tool", "name": "schedule_follow_up"}
@@ -84,25 +100,27 @@ data: {"type": "text", "text": "Your fiddle-leaf fig is still held at the Dublin
 data: {"type": "done"}
 ```
 
-The check fires 24 hours later. To watch one fire sooner, ask for a check "in about a minute": the tool accepts fractions of an hour. Stop the server before it fires and start it again after the time has passed. The daemon runs the overdue schedule as soon as it starts, and the reply lands in the inbox:
+The check fires 24 hours later. To watch one fire sooner, ask for a check "in about a minute": the tool accepts fractions of an hour.
+
+The daemon stores the schedule with the session, not in the web process, and runs an overdue schedule as soon as it starts.
+
+To see the schedule survive a restart, stop the server before it fires and start it again after the time has passed:
 
 ```sh
 curl localhost:8000/customers/cust-ada/inbox
 ```
 
-```json
+```json title="Response"
 ["Quick update on FF-1002: your fiddle-leaf fig is still at the Dublin depot and still expected on 22 December."]
 ```
 
 The fig is still stuck because the shop's data is a dict. With a real order system behind `lookup_order`, the follow-up reports whatever changed.
 
-## What happened
+## Built-in scheduling tools
 
-The model decided a follow-up was worth it and called your tool, and your tool asked Borril for a schedule. The daemon stored the schedule with the session, not in the web process, so a restart didn't lose it. When the time came, the daemon started a turn in Ada's session with the stored message, and `on_reply` handed the result to your code. [Schedules and time](/docs/guides/schedules) explains how schedules fire and repeat.
+To let the model schedule without a tool of your own, `TimeSettings(scheduling=True)` gives it the built-in `schedule_wakeup`, `list_schedules` and `cancel_schedule` tools. `Proactive` wakes an agent at fixed intervals.
 
-<Callout type="info">
-Borril can also give the model built-in `schedule_wakeup`, `list_schedules` and `cancel_schedule` tools with `TimeSettings(scheduling=True)`, and wake an agent at fixed intervals with `Proactive`. Those calls are reviewed under the session's permission mode. [Schedules and time](/docs/guides/schedules) covers both.
-</Callout>
+Calls to the built-in tools are reviewed under the session's permission mode. [Schedules and time](/docs/guides/schedules) covers both, and how schedules fire and repeat.
 
 ## The complete files
 
@@ -129,7 +147,7 @@ from borril import (
     tool,
 )
 
-MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
+MODEL = os.environ.get("BORRIL_MODEL", "openai/gpt-6.3-astra")
 
 CUSTOMERS = {
     "cust-ada": {"name": "Ada", "customer_since": 2024},
@@ -432,8 +450,3 @@ async def read_inbox(customer_id: str) -> list[str]:
 
 </Accordion>
 </Accordions>
-
-## Next steps
-
-- [Prepare for production](/docs/tutorial/production): spend limits, the production profile and a shared daemon.
-- [Schedules and time](/docs/guides/schedules): fixed times, repeating schedules and proactive turns.

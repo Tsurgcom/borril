@@ -3,7 +3,7 @@ title: Installation
 description: Install the borril and borrild binaries, the Python SDK or the Rust crates, and check your setup with borril doctor.
 ---
 
-Borril ships as two binaries, a Python package and a set of Rust crates. Which ones you need depends on how you use it:
+Borril ships as two binaries, a Python package and a set of Rust crates. Install the parts for how you use it:
 
 | You use | You need |
 | --- | --- |
@@ -11,23 +11,32 @@ Borril ships as two binaries, a Python package and a set of Rust crates. Which o
 | Rust | The `borril-runtime` crate. No binaries. |
 | The command line | The `borril` binary. It contains its own runtime. |
 
-## Supported platforms
+## Requirements
 
-Release binaries exist for Linux on amd64 and arm64. The Python SDK needs Python 3.10 or later and uses only the standard library. The Rust crates build wherever their dependencies build, but Borril is tested on Linux.
+- Release binaries exist for Linux on amd64 and arm64.
+- The Python SDK needs Python 3.10 or later and uses only the standard library.
+- The Rust crates build wherever their dependencies build. Borril is tested on Linux.
+- The install script needs `curl`, `tar`, `awk` and `sha256sum` (or `shasum`).
 
-## Install the binaries
+## Binaries
 
-Sign in with a GitHub account that can read `Tsurgcom/borril`. The installer checks both binaries against the release's `SHA256SUMS` and puts them in `~/.local/bin`.
+Sign in with a GitHub account that can read `Tsurgcom/borril`, then run the installer. It checks both binaries against the release's `SHA256SUMS` and puts them in `~/.local/bin`:
 
-```sh
+```bash
 gh auth login
 gh auth setup-git
 gh release download v1.1.2 -R Tsurgcom/borril -p install.sh -O - | sh -s -- --version v1.1.2
 ```
 
-The script needs `curl`, `tar`, `awk` and `sha256sum` (or `shasum`). If `~/.local/bin` isn't on your `PATH`, it prints the line to add.
+If `~/.local/bin` isn't on your `PATH`, the script prints the line to add. Check the result:
 
-Pass options after `sh -s --`. To install everything in one step, add `--project .` for a uv project or `--python .venv/bin/python` for a virtual environment.
+```bash
+borril --version
+```
+
+### Installer options
+
+Pass options after `sh -s --`. To install the Python SDK in the same step, add `--project .` for a uv project or `--python .venv/bin/python` for a virtual environment.
 
 | Option | Environment variable | Meaning |
 | --- | --- | --- |
@@ -35,42 +44,36 @@ Pass options after `sh -s --`. To install everything in one step, add `--project
 | `--channel stable\|main` | `BORRIL_CHANNEL` | `stable` (the default) is the newest release. `main` is the newest development build. |
 | `--prefix DIR` | `BORRIL_PREFIX` | Where the binaries go. Defaults to `~/.local/bin`. |
 
-Check the result:
+## Python SDK
 
-```sh
-borril --version
+Install the binaries first, then the package with one of these. Git uses the credentials from `gh auth setup-git`. Keep the `#subdirectory=sdk/python` fragment: the package is in that folder of the repository.
+
+```bash tab="pip"
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
 ```
 
-## Install the Python SDK
+```bash tab="uv"
+uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
+uv run python -c 'from borril import Agent'
+```
 
-If the binaries are already installed, choose one method below. Git uses the credentials from `gh auth setup-git`. Keep the `#subdirectory=sdk/python` fragment so the installer finds the Python package inside the repository. You need Python 3.10 or newer.
+```bash tab="Release wheel"
+gh release download v1.1.2 -R Tsurgcom/borril -p '*.whl' -p SHA256SUMS -D sdk-dist
+cd sdk-dist
+sha256sum --check --ignore-missing SHA256SUMS && python -m pip install --no-index ./borril-*.whl
+```
 
-<Tabs items={['pip', 'uv', 'Release wheel']}>
-  <Tab value="pip">
-    ```sh
-    python -m venv .venv
-    . .venv/bin/activate
-    python -m pip install 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
-    ```
-  </Tab>
-  <Tab value="uv">
-    ```sh
-    uv add 'borril @ git+https://github.com/Tsurgcom/borril.git@v1.1.2#subdirectory=sdk/python'
-    uv run python -c 'from borril import Agent'
-    ```
-  </Tab>
-  <Tab value="Release wheel">
-    In a virtual environment, download the wheel without cloning the repository. For CI, give `gh` a `GH_TOKEN` with read access to this repository's contents.
+The release wheel installs without cloning the repository; run it in a virtual environment. In CI, give `gh` a `GH_TOKEN` with read access to this repository's contents.
 
-    ```sh
-    gh release download v1.1.2 -R Tsurgcom/borril -p '*.whl' -p SHA256SUMS -D sdk-dist
-    cd sdk-dist
-    sha256sum --check --ignore-missing SHA256SUMS && python -m pip install --no-index ./borril-*.whl
-    ```
-  </Tab>
-</Tabs>
+### Pinning the SDK
 
-Commit `pyproject.toml` and `uv.lock` for a uv project. On another machine with Git access, run `uv sync --locked`. For pip, put the quoted requirement above in `requirements.txt` without the surrounding quotes. Use [borril upgrade](/docs/cli/upgrade) to move to a newer release.
+- With uv, commit `pyproject.toml` and `uv.lock`. On another machine with Git access, run `uv sync --locked`.
+- With pip, put the quoted requirement in `requirements.txt` without the quotes.
+- To move to a newer release, use [`borril upgrade`](/docs/cli/upgrade).
+
+### Finding `borrild`
 
 The SDK runs your agent through `borrild`. It looks for the binary in this order:
 
@@ -80,53 +83,62 @@ The SDK runs your agent through `borrild`. It looks for the binary in this order
 
 If none of these finds it, starting an agent raises `FileNotFoundError`.
 
-## Add the Rust crates
+## Rust crates
 
-```sh
+```bash
 cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime
 cargo add schemars
 cargo add serde --features derive
 cargo add tokio --features full
 ```
 
-`borril-runtime` is the only Borril crate most applications need. Its `prelude` module has the names you use day to day. `serde` and `schemars` derive the argument types of your tools, and Tokio runs the runtime. The other crates are `borril-providers` (model adapters and `ScriptedProvider` for tests), `borril-kernel`, `borril-plugins`, `borril-plugin-guest`, `borril-eval` and `borrild`. The [Rust reference](/docs/reference/rust) explains when to add each.
+`borril-runtime` is the only Borril crate most applications need, and its `prelude` module has the names you use day to day. `serde` and `schemars` derive the argument types of your tools. Tokio runs the runtime.
 
-## Run the daemon in a container
+The other crates are `borril-providers` (model adapters, and `ScriptedProvider` for tests), `borril-kernel`, `borril-plugins`, `borril-plugin-guest`, `borril-eval` and `borrild`. The [Rust reference](/docs/reference/rust) explains when to add each.
 
-The `borrild` image is published at `ghcr.io/tsurgcom/borrild`, tagged `1.1.2` and `latest`:
+## Container image
 
-```sh
+To run the daemon in a container, pull the `borrild` image. It is tagged `1.1.2` and `latest`:
+
+```bash
 docker pull ghcr.io/tsurgcom/borrild:1.1.2
 ```
 
 The image runs `borrild` in the production profile and serves a Unix socket at `/run/borril/borril.sock`. It keeps no database until you configure one. [Deploy borrild](/docs/guides/deployment) shows a complete setup.
 
-## Set an API key
+## API keys
 
-The `borril` command reads provider keys only from its own credential store, never from environment variables. Store the key for the provider your model uses; `borril connect` reads it from standard input without echoing it:
+### `borril` command
 
-```sh
-borril connect anthropic
+The `borril` command reads provider keys only from its own credential store, never from environment variables. Store the key for your model's provider; `borril connect` reads it from standard input without echoing it:
+
+```bash
+borril connect openai
 ```
 
-The key goes into your OS keychain, or into a private file in Borril's data folder when no keychain answers. See [borril connect](/docs/cli/connect).
+`borril chat` and `borril agent` use `anthropic/claude-sonnet-5-5` unless you choose another model, so with an OpenAI key pass `--model openai/gpt-6.3-astra`, or for `borril agent` set `[agent] model = "openai/gpt-6.3-astra"` in `~/.config/borril/borril.toml`.
 
-`borrild` and the Python SDK, when you run an agent through them directly, read provider credentials from the environment. Each provider has its own variable, such as `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` or `OPENROUTER_API_KEY`:
+The key goes into your OS keychain. When no keychain answers, it goes into a private file in Borril's data folder. See [`borril connect`](/docs/cli/connect).
 
-```sh
-export ANTHROPIC_API_KEY=sk-ant-...
+### Python SDK and `borrild`
+
+When you run an agent through `borrild` or the Python SDK directly, set the provider's variable, such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY`:
+
+```bash
+export OPENAI_API_KEY=sk-...
 ```
- [Models and providers](/docs/guides/models-and-providers) covers local servers and custom catalogs.
 
-## Check your setup
+For local servers and custom catalogs, see [Models and providers](/docs/guides/models-and-providers).
 
-`borril doctor` checks the Python interpreter and SDK, the providers that have credentials, the database, the profile and the sandbox. It names credentials and never shows their values:
+## Checking your setup
 
-```sh
+Run `borril doctor` to check the Python interpreter and SDK, the providers that have credentials, the database, the profile and the sandbox. It names credentials and never shows their values:
+
+```bash
 borril doctor
 ```
 
-```text
+```text title="Output"
 borril 1.1.2 (protocol 0.17)
   python     python3 (Python 3.12.3, borril SDK protocol 0.17)
   profile    development (from default)
@@ -144,24 +156,26 @@ providers
   ...
 ```
 
-It ends with a `problems` list, each line marked `warn` or `fail` with what to change, and exits with status 1 when a check fails. [borril doctor](/docs/cli/doctor) explains every check.
+The output ends with a `problems` list. Each line is marked `warn` or `fail` and says what to change. When a check fails, `borril doctor` exits with status 1. [`borril doctor`](/docs/cli/doctor) explains every check.
 
-## Uninstall
+## Uninstalling
 
-The installer records the files it wrote. `uninstall.sh` removes exactly those files and keeps your data:
+Run `uninstall.sh`. It removes exactly the files the installer recorded, and keeps your data:
 
-```sh
+```bash
 gh release download -R Tsurgcom/borril -p uninstall.sh -O - | sh
 ```
 
 To delete Borril's data directories too (`$BORRIL_HOME`, `~/.local/share/borril` and `~/.config/borril`), add `--purge`. The script lists what it will delete and asks first, unless you also pass `--yes`:
 
-```sh
+```bash
 gh release download -R Tsurgcom/borril -p uninstall.sh -O - | sh -s -- --purge
 ```
 
 <Callout type="warn">
-  `--purge` deletes conversations kept by `borril chat` and `borril agent`. When `BORRIL_HOME` is set, agent files keep their `NAME.borril.db` databases in it, so `--purge` deletes those too and lists each one before it asks. Databases you created yourself, such as `support.db`, and `NAME.borril.db` files beside your agent files are never touched.
+  `--purge` deletes conversations kept by `borril chat` and `borril agent`. When `BORRIL_HOME` is set, agent files keep their `NAME.borril.db` databases in it, so `--purge` deletes those too and lists each one before it asks.
+
+  Databases you created yourself, such as `support.db`, and `NAME.borril.db` files beside your agent files are never touched.
 </Callout>
 
 To remove the SDK, run `pip uninstall borril` or `uv remove borril`.

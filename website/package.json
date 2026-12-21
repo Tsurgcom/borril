@@ -14,9 +14,11 @@
     "format": "biome format --write"
   },
   "dependencies": {
+    "@base-ui/react": "^1.9.0",
     "@fontsource-variable/jetbrains-mono": "^5.3.1",
     "@fontsource/finlandica-text": "^5.3.1",
     "@fontsource/jersey-10": "^5.3.1",
+    "@modelcontextprotocol/server": "^2.6.0",
     "@tanstack/react-router": "1.170.46",
     "@tanstack/react-start": "1.170.0",
     "cn": "^0.5.2",
@@ -24,14 +26,18 @@
     "fumadocs-mdx": "16.1.5",
     "fumadocs-ui": "17.0.2",
     "lucide-react": "1.87.0",
+    "pele": "^1.13.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "takumi-js": "^2.22.1",
+    "unist-util-visit": "^5.2.0",
     "zod": "4.6.7"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
     "@tailwindcss/vite": "^4.3.5",
+    "@types/hast": "^3.0.5",
+    "@types/mdast": "^4.0.4",
     "@types/mdx": "^2.0.14",
     "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
@@ -40,6 +46,7 @@
     "nitro": "3.0.261103-rc",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.1.2",
+    "vfile": "^6.0.3",
     "vite": "^8.4.1"
   }
 }

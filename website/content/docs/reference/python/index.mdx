@@ -4,9 +4,11 @@ description: The borril package at a glance, with every public name and the page
 sidebarTitle: Overview
 ---
 
-The `borril` package is the Python SDK for Borril. It uses the standard library only, needs Python 3.10 or later, and talks to the `borrild` daemon, which it starts for you unless you connect to one that is already running. Follow the [private installation instructions for pip or uv](/docs/installation#install-the-python-sdk), and make sure `borrild` is on `PATH` (or set `BORRILD_BIN`, or pass `borrild_bin=`).
+The `borril` package needs Python 3.10 or later and uses only the standard library. Install it with pip or uv by following the [private installation instructions](/docs/installation#python-sdk).
 
-Every public name is importable from the top-level package:
+The package talks to the `borrild` daemon and starts one for you unless you connect to a running one. Put `borrild` on `PATH`, set `BORRILD_BIN`, or pass `borrild_bin=`.
+
+Import every public name from the top-level package:
 
 ```python
 from borril import Agent, ProviderSpec, tool
@@ -41,7 +43,7 @@ from borril import Agent, ProviderSpec, tool
 | [BorrilClient](/docs/reference/python/client) | `BorrilClient`, `attach`, `attach_socket_path`, `VALID_HOOK_NAMES`, `TerminalPrinter` |
 | [Types and errors](/docs/reference/python/types) | `ProviderSpec`, `ModelRef`, `ModelPolicy`, `ModelPricing`, `BudgetPolicy`, `Profile`, `UNLIMITED`, `Unlimited`, `PermissionMode`, `RuleScope`, `ScopedRule`, `ReasoningEffort`, `StreamMode`, `Concurrency`, `OnSteerPolicy`, `ResumeDecision`, `SuspendResult`, `ContentPart`, `DailySpend`, `UsageSummary`, `ContextUsage`, `CompactionReport`, `InstanceInspection`, `InstanceState`, `EventRecord`, `EventPage`, `HistoryPage`, `ResumeResult`, `CancelResult`, `WatchEvent`, `Template`, `Port`, `CoreProfileSchema`, `CoreProfileSlot`, `GateContext`, `GateResult`, `BorrilRpcError`, `BorrilConnectionLost`, `BorrilTurnError`, `BorrilSuspendedError`, `BorrilDailyLimitError`, `BorrilConfirmationRequired` |
 
-## Conventions on these pages
+## Conventions
 
 - Signatures are copied from the code. `Optional[X]` means the value may be `None`. A parameter after `*` is keyword-only.
 - `required` in a parameter table means the caller must pass it. "—" in a field table means the field has no default.

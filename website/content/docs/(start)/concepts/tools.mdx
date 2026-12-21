@@ -1,13 +1,15 @@
 ---
 title: Tools
-description: What a tool is in Borril, what it declares about itself, and what happens to a call between the model writing it and the model reading its result.
+description: What a tool declares about itself, and what happens to a call between the model writing it and the model reading its result.
 ---
 
-A tool is a function the model can call, with a typed schema for its arguments. Your host registers it, the model decides when to call it, and Borril stores the call, decides whether it may run, runs it and hands the result back to the model. This page explains each of those steps and the declarations that control them. To write tools, see the [Tools guide](/docs/guides/tools).
+A tool is a function the model can call, with a typed schema for its arguments.
 
-## What a tool declares
+Your host registers it, the model decides when to call it, and Borril stores the call, decides whether it may run, runs it and hands the result back. To write tools, see the [Tools guide](/docs/guides/tools).
 
-A tool is more than a function. Alongside its code it declares:
+## Declarations
+
+Alongside its code, every tool declares how Borril treats its calls:
 
 | Declaration | What it controls | Default |
 | --- | --- | --- |
@@ -19,10 +21,9 @@ A tool is more than a function. Alongside its code it declares:
 | Deferred | Whether the tool is hidden until the model searches for it. | Not deferred. |
 | Timeout | How long a call may run. | 30 seconds in Rust, 60 seconds without a heartbeat in Python. |
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+A support agent with a read-only lookup, a mutating cancel and a tool that reads outside content:
 
-```python title="tools.py"
+```python title="tools.py" tab="Python"
 from typing import Annotated
 
 from borril import Concurrency, Trust, tool
@@ -54,10 +55,7 @@ async def read_review(url: str) -> str:
     return "Five stars. Arrived early."
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust title="tools.rs"
+```rust title="tools.rs" tab="Rust"
 use borril_runtime::prelude::*;
 use std::time::Duration;
 
@@ -96,7 +94,7 @@ async fn read_review(_args: ReviewArgs, _cx: ToolCx) -> Result<String, ToolError
 
 fn support_agent() -> AgentDef {
     AgentDef::new("support")
-        .model("anthropic/claude-sonnet-5-5")
+        .model("openai/gpt-6.3-astra")
         .with_tool(tool_fn("lookup_order", lookup_order))
         .with_tool(tool_fn("cancel_order", cancel_order).mutating())
         .with_tool(
@@ -107,12 +105,16 @@ fn support_agent() -> AgentDef {
 }
 ```
 
-</Tab>
-</Tabs>
+### Descriptions
 
-The description and the parameter descriptions are what the model reads to decide when and how to call the tool. In Python they come from the docstring and its `Args:` section or from `Annotated[T, "..."]`. In Rust they come from the `///` comment on the arguments type and on each field. Write them for the model: what the tool does, when to use it and what each argument means. [Writing agents](/docs/guides/writing-agents) covers tool design for models.
+The model decides when and how to call a tool from its description and parameter descriptions, so write them for the model: what the tool does, when to use it and what each argument means.
 
-## The life of a call
+[Writing agents](/docs/guides/writing-agents) covers tool design for models.
+
+- In Python they come from the docstring and its `Args:` section, or from `Annotated[T, "..."]`.
+- In Rust they come from the `///` comment on the arguments type and on each field.
+
+## Life of a call
 
 1. **The model writes the call.** While it writes, the argument text streams to user interfaces as display data. Borril never parses or runs a partial call.
 2. **Borril stores it.** The complete call is written to the store before anything runs, so a crash never loses a call and never runs one twice by accident. See [Durability](/docs/concepts/durability).
@@ -122,9 +124,13 @@ The description and the parameter descriptions are what the model reads to decid
 6. **The result is cleaned**: credentials are masked, large output is moved to an artifact and untrusted output is marked.
 7. **The model reads the result** at its next call.
 
-## Effect and concurrency
+## Running calls
 
-A tool's effect tells Borril two things: whether its calls need review under the default permission, and how they may run alongside other calls in the same step.
+### Effect and concurrency
+
+Declare every tool that changes data as mutating. The effect decides whether its calls need review under the default permission, and how they run alongside other calls in the same step.
+
+With the default permission, a read-only tool is never reviewed, in any mode.
 
 | Python `concurrency` | Rust effect | Runs | Mutating |
 | --- | --- | --- | --- |
@@ -132,34 +138,26 @@ A tool's effect tells Borril two things: whether its calls need review under the
 | `Concurrency.EXCLUSIVE` | `ToolEffect::Mutating` (`.mutating()`) | Alone. | Yes |
 | `Concurrency.resource_keyed(key)` | `ToolEffect::Keyed(key)` (`.keyed(key)`) | One at a time with calls that share the key. | Yes |
 
-Declare every tool that changes data as mutating. With the default permission, a read-only tool is never reviewed, in any mode.
+### Permission
 
-## Permission
+A tool's permission, together with the session's permission mode and rules, decides who, if anyone, approves a call:
 
-A tool's permission is `allow`, `ask_if_mutating` (the default) or `ask`. Together with the session's permission mode and rules, it decides who, if anyone, approves a call:
-
-- `allow` runs every call without review, except that plan mode still refuses a mutating call.
-- `ask_if_mutating` sends a mutating call to the judge in `auto`, to a person in `ask` and straight through in `allow_all`.
-- `ask` always waits for a person, except in `allow_all`. The judge never decides it.
+| Permission | Behaviour |
+| --- | --- |
+| `allow` | Runs every call without review, except that plan mode still refuses a mutating call. |
+| `ask_if_mutating` (default) | Sends a mutating call to the judge in `auto`, to a person in `ask`, and straight through in `allow_all`. |
+| `ask` | Always waits for a person, except in `allow_all`. The judge never decides it. |
 
 [Permissions](/docs/concepts/permissions) explains modes, rules, the judge and the checks that apply over every setting. [Approvals](/docs/guides/approvals) shows how your app answers a call waiting for a person.
 
-## Trust
+### Timeouts
 
-A tool whose output carries outside content, such as a web page, an email or another service's answer, declares it untrusted: `Trust.UNTRUSTED_EXTERNAL` in Python, `.untrusted()` in Rust. Borril then:
+Every call is bounded. A call that runs past its limit ends with an error result, and the model can try again.
 
-- wraps the result in an `untrusted_data` mark that names the tool. The base prompt tells the model never to follow instructions inside it.
-- keeps the result from the permission judge, so injected text can't argue with the reviewer.
+- **Rust tools** use the runtime's tool timeout unless they declare their own: 30 seconds by default, set with `RuntimeBuilder::tool_timeout`. A tool's own limit, longer or shorter, is capped at `RuntimeBuilder::max_tool_timeout`, 30 minutes by default.
+- **Python tools** run in your process while the daemon waits. `timeout_ms` (60 seconds by default) is how long a call may run without a sign of life. The call still ends after a ceiling of 10 minutes, or `timeout_ms` if that is longer.
 
-Marking output untrusted never changes a permission decision. Borril reviews mutating calls the same way whatever the conversation read, because an injected instruction can arrive as readily through a file no tool declared untrusted. Trust describes the text, not the session.
-
-Some output is untrusted whatever the tool declares: every subagent result, every MCP tool result unless the developer marks the server trusted, and the results of `web_fetch` and `web_search`.
-
-## Timeouts
-
-Every call is bounded. The runtime's tool timeout applies to a tool that declares none: 30 seconds by default, set with `RuntimeBuilder::tool_timeout`. A tool may declare its own limit, longer or shorter, which the runtime enforces instead, capped at `RuntimeBuilder::max_tool_timeout`, 30 minutes by default. A call that runs past its limit ends with an error result, and the model can try again.
-
-Python tools work a little differently, because they run in your process and the daemon waits for them. `timeout_ms` (60 seconds by default) is how long a call may run without a sign of life. A long tool calls `ctx.heartbeat("...")` to reset that timer and report progress. The call still ends after a ceiling of 10 minutes, or `timeout_ms` if that is longer.
+A long Python tool calls `ctx.heartbeat("...")` to reset the timer and report progress:
 
 ```python
 from borril import ToolContext, tool
@@ -177,25 +175,24 @@ async def export_orders(ctx: ToolContext, month: str) -> str:
     return f"Exported {month}."
 ```
 
-## Errors
+## Results
 
-A tool can fail in two ways, and the difference matters.
+What a tool returns is what the model reads: a string as text, any other value as JSON.
+
+### Errors
+
+A tool can fail in two ways:
 
 - **An error the model can fix** becomes the call's result. The model reads it, changes its arguments or approach, and tries again, as the base prompt tells it to. In Python, any exception the tool raises, including `ToolArgumentError` for invalid arguments, becomes such a result. In Rust, return `ToolError::model(...)`, or use `?` on a `String`, `std::io::Error` or `serde_json::Error`.
 - **A fatal error** ends the turn. In Rust, return `ToolError::fatal(...)`. Use it only when continuing would make things worse.
 
 Write error messages for the model: say what was wrong and what a valid call looks like. "No order A-1042; order numbers look like A-1234" gets a better retry than "not found".
 
-## Results and details
+### Details and progress
 
-What a tool returns is what the model reads: a string as text, any other value as JSON.
+Attach **details** to show a result in your user interface without the model seeing them. Every client understands a small shared vocabulary, `diff`, `file`, `command` and `truncated`, and any other JSON is passed through for your own interface.
 
-A tool can also attach **details**: display data for your user interface that the model never sees. Borril has a small shared vocabulary that every client understands (`diff`, `file`, `command` and `truncated`), and any other JSON is passed through for your own interface. Details travel on the tool-finished event, are kept in the history entry's metadata so a reloaded interface gets them back, and are masked like content. Details over 64 KiB are stored as an artifact and replaced by a `truncated` detail that names it.
-
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
-
-```python
+```python tab="Python"
 from borril import Concurrency, ToolResult, tool
 
 
@@ -213,10 +210,7 @@ def update_address(order_id: str, address: str) -> ToolResult:
     )
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust
+```rust tab="Rust"
 async fn update_address(args: AddressArgs, _cx: ToolCx) -> Result<ToolOutput, ToolError> {
     Ok(ToolOutput::text(format!("Address of {} updated.", args.order_id)).with_detail(
         ToolDetail::Diff {
@@ -227,27 +221,46 @@ async fn update_address(args: AddressArgs, _cx: ToolCx) -> Result<ToolOutput, To
 }
 ```
 
-</Tab>
-</Tabs>
+- Details travel on the tool-finished event and are kept in the history entry's metadata, so a reloaded interface gets them back.
+- They are masked like content.
+- Details over 64 KiB are stored as an artifact and replaced by a `truncated` detail that names it.
 
-A Rust tool can also send **progress** while it runs, through `cx.progress`, which reaches your interface as tool-progress events. Python tools report progress with `ctx.heartbeat(text)`.
+To report **progress** while a tool runs, a Rust tool calls `cx.progress`, which reaches your interface as tool-progress events. A Python tool calls `ctx.heartbeat(text)`.
 
-## Output hygiene
+### Output hygiene
 
-Every tool result, error, detail and progress message passes through one place before the model, the store, an event or an attached terminal sees it. There Borril:
+Every tool result, error, detail and progress message passes through one place before the model, the store, an event or an attached terminal sees it.
+
+Because it happens there and not in each tool, it covers tools Borril didn't write, such as MCP servers and your own. There Borril:
 
 - **masks credentials**: the credential values in the host's environment, values a tool recorded as read from a secret file, and anything shaped like a known token, a URL password or a private key, all shown as `***`. See [Secrets](/docs/guides/secrets).
 - **spills large output**: a result over 24 KiB is stored as an artifact, and the model sees a preview with the artifact's id. The details get a `truncated` entry so an interface can offer the full output.
 
-Because the masking happens there and not in each tool, it covers tools Borril didn't write, such as MCP servers and your own.
+### Trust
+
+Declare a tool untrusted when its output carries outside content, such as a web page, an email or another service's answer: `Trust.UNTRUSTED_EXTERNAL` in Python, `.untrusted()` in Rust. Borril then:
+
+- wraps the result in an `untrusted_data` mark that names the tool. The base prompt tells the model never to follow instructions inside it.
+- keeps the result from the permission judge, so injected text can't argue with the reviewer.
+
+Marking output untrusted never changes a permission decision.
+
+Borril reviews mutating calls the same way whatever the conversation read, because an injected instruction can arrive as readily through a file no tool declared untrusted. Trust describes the text, not the session.
+
+Some output is untrusted whatever the tool declares: every subagent result, every MCP tool result unless the developer marks the server trusted, and the results of `web_fetch` and `web_search`.
 
 ## Deferred tools
 
-An agent with many tools can mark some as deferred: `deferred=True` in Python, `.deferred()` in Rust. Deferred tools are listed by name in the system prompt, and the model gets two built-in tools to use them: `search_tools` to find one and read its schema, and `call_tool` to run it.
+Mark tools as deferred when an agent has many of them: `deferred=True` in Python, `.deferred()` in Rust. Deferred tools are listed by name in the system prompt, and the model gets two built-in tools to use them:
 
-The declared tool list never changes during a conversation, so the prompt cache stays valid. Adding a tool's full definition the first time it is needed would rewrite the start of every later request. A call through `call_tool` gets the deferred tool's own permission, trust and concurrency, and the history keeps the call exactly as the model sent it.
+- `search_tools` finds one and reads its schema.
+- `call_tool` runs it.
 
-## Tools from elsewhere
+The declared tool list never changes during a conversation, so the prompt cache stays valid; adding a tool's full definition the first time it is needed would rewrite the start of every later request.
+
+A call through `call_tool` gets the deferred tool's own permission, trust and concurrency, and the history keeps the call exactly as the model sent it.
+
+## Built-in, plugin and MCP tools
 
 Besides your own functions, an agent can use:
 
@@ -255,8 +268,4 @@ Besides your own functions, an agent can use:
 - **Plugin tools**, such as the coding plugin's file and shell tools and the web plugin's `web_fetch`. See [Plugins](/docs/guides/plugins) and [Coding agents](/docs/guides/coding-agents).
 - **MCP tools**, named `mcp__SERVER__TOOL`. Only the tools you list are offered, each declared read-only or asking, and their output is untrusted unless you mark the server trusted.
 
-## Next steps
-
-- [Tools guide](/docs/guides/tools): define tools in Python and Rust.
-- [Permissions](/docs/concepts/permissions): modes, rules and the judge.
-- [Python tools reference](/docs/reference/python/tools) and [Rust tools reference](/docs/reference/rust/tools): every option.
+Every option is in the [Python tools reference](/docs/reference/python/tools) and the [Rust tools reference](/docs/reference/rust/tools).

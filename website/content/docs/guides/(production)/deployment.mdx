@@ -3,15 +3,15 @@ title: Deploy borrild
 description: Run the Borril daemon as a system service or a container, and connect your application to it over a Unix socket.
 ---
 
-In development, the Python SDK starts a private `borrild` for each process and talks to it over stdio. In production you run one `borrild` yourself, under a supervisor, and every process of your application connects to its Unix socket. The daemon owns the database, so conversations, approvals and schedules outlive every application process that connects.
+In development, the Python SDK starts a private `borrild` for each process and talks to it over stdio. In production, you run one `borrild` yourself under a supervisor, and every process of your application connects to its Unix socket.
 
-This guide runs `borrild` three ways: as a plain command, as a systemd service and in a container. Each uses the production profile, which [Run Borril in production](/docs/guides/production) describes.
+The daemon owns the database, so conversations, approvals and schedules outlive every application process that connects. Each setup below uses the production profile, which [Run Borril in production](/docs/guides/production) describes.
 
-## Run the daemon
+## Running the daemon
 
 The smallest production command names a database, a socket and a sandbox directory:
 
-```sh
+```bash
 borrild --profile production \
   --db /var/lib/borril/borril.db \
   --socket /run/borril/borril.sock \
@@ -20,13 +20,22 @@ borrild --profile production \
 
 The daemon logs one JSON line to standard error when it is ready:
 
-```text
-{"timestamp":"…","level":"INFO","fields":{"message":"listening on /run/borril/borril.sock (profile=production from flag, config=none, db=/var/lib/borril/borril.db, env_providers=[\"anthropic\"])","profile":"production","profile_source":"flag","config":"none"},"target":"borrild"}
+```text title="Output"
+{"timestamp":"…","level":"INFO","fields":{"message":"listening on /run/borril/borril.sock (profile=production from flag, config=none, db=/var/lib/borril/borril.db, env_providers=[\"openai\"])","profile":"production","profile_source":"flag","config":"none"},"target":"borrild"}
 ```
 
-`env_providers` lists the providers whose credentials the daemon found in its environment, such as `ANTHROPIC_API_KEY`. Agents can use only those providers. When a model is refused, check this line first.
+`env_providers` lists the providers whose credentials the daemon found in its environment, such as `OPENAI_API_KEY`. Agents can use only those providers. When a model is refused, check this line first.
 
-Settings come from four layers, lowest first: the profile's built-in values, a config file (`--config FILE` or `BORRIL_CONFIG`), `borrild` flags, and each agent's own settings. Keep daemon settings in a config file and provider keys in the environment:
+### Config file
+
+Settings come from four layers, lowest first:
+
+1. The profile's built-in values
+2. A config file (`--config FILE` or `BORRIL_CONFIG`)
+3. `borrild` flags
+4. Each agent's own settings
+
+Keep daemon settings in a config file and provider keys in the environment:
 
 ```toml title="/etc/borril/borril.toml"
 profile = "production"
@@ -39,49 +48,66 @@ log_format = "json"
 log_level = "warn,borrild=info"
 ```
 
-```sh
-ANTHROPIC_API_KEY=sk-ant-… borrild --config /etc/borril/borril.toml
+```bash
+OPENAI_API_KEY=sk-… borrild --config /etc/borril/borril.toml
 ```
 
 [Configuration](/docs/reference/configuration) lists every key, and [borrild](/docs/reference/borrild) lists every flag.
 
-### Check that the daemon is healthy
+### Health check
 
-`borrild health` connects to a socket, asks the daemon for its status and exits 0 when it answers `ok`:
+Use `borrild health` in supervisors and health checks. It connects to a socket, asks the daemon for its status, and exits 0 when it answers `ok`:
 
-```sh
+```bash
 borrild health --socket /run/borril/borril.sock
 ```
 
 When nothing answers, it prints the reason and exits 1:
 
-```text
+```text title="Output"
 unhealthy: cannot connect to /run/borril/borril.sock: No such file or directory (os error 2)
 ```
 
 The systemd unit and the container image below both use this command as their health check.
 
-### Stop the daemon
+### Stopping
 
-`SIGTERM` or `SIGINT` starts a clean shutdown: the daemon stops accepting work and releases its claims on running sessions. A second signal forces an immediate exit with status 130. The next daemon that opens the database picks up any turn cut off by a forced exit or a crash. [Durability](/docs/concepts/durability) explains how.
+- `SIGTERM` or `SIGINT` starts a clean shutdown: the daemon stops accepting work and releases its claims on running sessions.
+- A second signal forces an immediate exit with status 130.
 
-## Control who can connect
+The next daemon that opens the database picks up any turn cut off by a forced exit or a crash. [Durability](/docs/concepts/durability) explains how.
+
+## Access control
 
 The socket is the daemon's only authentication. Anything that can connect to it can register agents and read every conversation, so `borrild` keeps it private:
 
-- It binds the socket with mode `0600` and needs its parent directory to be owned by the daemon's user.
+- It binds the socket with mode `0600`, and needs its parent directory to be owned by the daemon's user.
 - It checks each connecting process's user ID with `SO_PEERCRED` and accepts only its own, unless you add more with `--allow-uid UID` (repeatable) or `allowed_uids = [1000]` in `[daemon]`.
 - It refuses any other peer and logs the warning `rejected an unauthorized UDS peer` with `error=peer uid 1001 is not authorized to connect to this borrild instance`.
 
-Run your application as the same user as the daemon. `--allow-uid` lets a client running as another user connect if it can reach the socket's directory. The Python SDK makes its own check, though, and refuses a socket or daemon owned by another user (see [Connect your application](#connect-your-application)). A Python application must therefore share the daemon's user.
+Run your application as the same user as the daemon. A Python application must: the Python SDK refuses a socket or daemon owned by another user (see [Connecting your application](#connecting-your-application)).
 
-Without `--socket`, the daemon uses `BORRIL_SOCKET`, then `$XDG_RUNTIME_DIR/borril.sock`, then `/run/user/UID/borril.sock`. A service account usually has none of these, so always pass `--socket` or set `socket` in the config file.
+`--allow-uid` lets a client running as another user connect if it can reach the socket's directory. The Python SDK's own check still applies.
 
-## Run it with systemd
+### Socket path
 
-The repository's `deploy/systemd` folder holds a hardened unit, a `sysusers.d` entry for the `borril` user, a config file and an environment file for provider keys. Install them as root:
+Always pass `--socket` or set `socket` in the config file for a service account. Without it, the daemon uses the first of these that is set, and a service account usually has none:
 
-```sh
+1. `BORRIL_SOCKET`
+2. `$XDG_RUNTIME_DIR/borril.sock`
+3. `/run/user/UID/borril.sock`
+
+## systemd
+
+The repository's `deploy/systemd` folder holds a hardened unit, a `sysusers.d` entry for the `borril` user, a config file and an environment file for provider keys.
+
+<Steps>
+<Step>
+### Install the files
+
+Run as root:
+
+```bash
 install -D -m 0644 borril.sysusers.conf /etc/sysusers.d/borril.conf
 systemd-sysusers
 install -m 0755 borrild /usr/local/bin/borrild
@@ -90,20 +116,30 @@ install -d -m 0750 -g borril /etc/borril
 install -m 0640 -g borril borrild.env.example /etc/borril/borrild.env
 install -m 0640 -g borril borril.toml /etc/borril/borril.toml
 ```
+</Step>
 
-Put your provider keys in `/etc/borril/borrild.env`:
+<Step>
+### Add your provider keys
 
-```sh title="/etc/borril/borrild.env"
-ANTHROPIC_API_KEY=sk-ant-…
-OPENAI_API_KEY=
+```bash title="/etc/borril/borrild.env"
+OPENAI_API_KEY=sk-…
+ANTHROPIC_API_KEY=
 ```
+</Step>
 
-Then start the service:
+<Step>
+### Start the service
 
-```sh
+```bash
 systemctl daemon-reload
 systemctl enable --now borrild
 ```
+</Step>
+</Steps>
+
+Your application must run as the `borril` user. Read the logs with `journalctl -u borrild`.
+
+### The unit
 
 The essential parts of the unit:
 
@@ -138,13 +174,25 @@ LimitNOFILE=65536
 WantedBy=multi-user.target
 ```
 
-systemd creates `/var/lib/borril`, `/var/lib/borril/sandbox` and `/run/borril` owned by `borril` with mode `0700`, which is what the socket check needs. `ExecStartPost` waits up to ten seconds for the health check, so units ordered after `borrild.service` start only once the socket answers.
+- systemd creates `/var/lib/borril`, `/var/lib/borril/sandbox` and `/run/borril` owned by `borril` with mode `0700`, which is what the socket check needs.
+- `ExecStartPost` waits up to ten seconds for the health check, so units ordered after `borrild.service` start only once the socket answers.
 
-The shipped unit also turns on systemd's sandboxing: `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet` and more. It leaves `RestrictNamespaces` and `PrivateUsers` off, because the bubblewrap sandbox that runs agent commands needs unprivileged user namespaces. It leaves `ProtectKernelTunables`, `ProtectKernelLogs` and `ProtectHostname` off, because they cover files under `/proc` and the kernel then refuses the fresh `/proc` bubblewrap mounts (`bwrap: Can't mount proc on /proc: Operation not permitted`), and `RestrictSUIDSGID` off, because its system call filter stops bubblewrap from binding the root (`bwrap: Can't open source /: Function not implemented`). If you add any of them, every sandboxed command fails with one of these errors. It leaves `MemoryDenyWriteExecute` off, because the WebAssembly plugin runtime compiles code at run time.
+### systemd sandboxing
 
-Your application must run as the `borril` user. Read the logs with `journalctl -u borrild`.
+The shipped unit also turns on systemd's sandboxing: `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet` and more. It leaves some options off on purpose:
 
-## Run it in a container
+| Option left off | Why |
+| --- | --- |
+| `RestrictNamespaces`, `PrivateUsers` | The bubblewrap sandbox that runs agent commands needs unprivileged user namespaces. |
+| `ProtectKernelTunables`, `ProtectKernelLogs`, `ProtectHostname` | They cover files under `/proc`, and the kernel then refuses the fresh `/proc` bubblewrap mounts: `bwrap: Can't mount proc on /proc: Operation not permitted`. |
+| `RestrictSUIDSGID` | Its system call filter stops bubblewrap from binding the root: `bwrap: Can't open source /: Function not implemented`. |
+| `MemoryDenyWriteExecute` | The WebAssembly plugin runtime compiles code at run time. |
+
+<Callout type="warn">
+If you add any of the bubblewrap-related options, every sandboxed command fails with one of these errors.
+</Callout>
+
+## Docker
 
 The `ghcr.io/tsurgcom/borrild` image (tags `1.0` and `latest`) holds `borrild` built with Postgres support, on a distroless base, running as UID and GID 65532. Its defaults:
 
@@ -168,10 +216,10 @@ log_format = "json"
 
 Give it a database with `BORRIL_DB`, a `--db` argument or your own config file mounted over this one:
 
-```sh
+```bash
 docker run -d --name borrild \
   -e BORRIL_DB=/var/lib/borril/borril.db \
-  -e ANTHROPIC_API_KEY \
+  -e OPENAI_API_KEY \
   -v borril-data:/var/lib/borril \
   -v borril-run:/run/borril \
   ghcr.io/tsurgcom/borrild:1.1.2
@@ -179,15 +227,15 @@ docker run -d --name borrild \
 
 Your application container mounts the same `borril-run` volume and runs as UID 65532, so the daemon accepts it.
 
-<Callout type="info">
+<Callout type="info" title="No sandboxed shell">
 The image turns the bubblewrap sandbox off because Docker's default seccomp profile blocks the user namespaces it needs. Agents in the container can still use tools your application registers. They can't use the built-in sandboxed shell.
 </Callout>
 
-### Run a complete stack with Docker Compose
+### Docker Compose
 
 `deploy/compose` in the repository runs Postgres, `borrild` and a sample Python application that share the socket through a volume. The build context is the repository root.
 
-```sh
+```bash
 cd deploy/compose
 cp .env.example .env
 mkdir -p secrets && openssl rand -hex 24 > secrets/postgres_password
@@ -195,7 +243,10 @@ chmod 0444 secrets/postgres_password
 docker compose -p borril-deploy up -d --build
 ```
 
-Add `--profile test` to the last command to start a mock model server as well, so the stack runs offline. The daemon's config reads the Postgres password from a Docker secret, so it stays out of the config file, the environment and the process list:
+- Add `--profile test` to the last command to start a mock model server as well, so the stack runs offline.
+- Set `BORRILD_IMAGE=ghcr.io/tsurgcom/borrild:1.1.2` in `.env` to use the published image instead of building one.
+
+The daemon's config reads the Postgres password from a Docker secret, so it stays out of the config file, the environment and the process list:
 
 ```toml title="deploy/compose/borril.toml"
 profile = "production"
@@ -247,9 +298,9 @@ The `borrild` service runs with a read-only root filesystem, a `tmpfs` on `/tmp`
         condition: service_healthy
 ```
 
-Set `BORRILD_IMAGE=ghcr.io/tsurgcom/borrild:1.1.2` in `.env` to use the published image instead of building one. See [Use Postgres](/docs/guides/postgres) for what changes with a Postgres database.
+See [Use Postgres](/docs/guides/postgres) for what changes with a Postgres database.
 
-## Connect your application
+## Connecting your application
 
 Pass the socket path to `Agent`. The agent registers itself with the running daemon instead of starting its own:
 
@@ -260,7 +311,7 @@ from borril import Agent
 
 agent = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     instructions="You help customers of a small online shop with their orders.",
     socket=os.environ.get("BORRIL_SOCKET", "/run/borril/borril.sock"),
 )
@@ -268,9 +319,15 @@ agent = Agent(
 print(agent.ask("Where is order 1042?", session="user-42"))
 ```
 
-Give every agent a `name`. The name identifies the agent's stored conversations across restarts and deploys, so a renamed agent starts with no history.
+- Give every agent a `name`. The name identifies the agent's stored conversations across restarts and deploys, so a renamed agent starts with no history.
+- Set the API keys where `borrild` runs. With a socket, the daemon's environment decides which providers exist, not your application's.
+- The SDK checks the daemon's side too: before it sends anything, it refuses a socket file owned by another user, and a daemon process running as another user.
 
-With a socket, the daemon's environment decides which providers exist, not your application's. Set the API keys where `borrild` runs. One process connects as the host, which registers the agents and runs their tools. Other processes, such as extra web workers, connect as clients or observers. [Embed Borril in a web app](/docs/guides/web-apps) shows how to share one agent across requests.
+### Several processes
+
+One process connects as the host, which registers the agents and runs their tools. Other processes, such as extra web workers, connect as clients or observers. [Embed Borril in a web app](/docs/guides/web-apps) shows how to share one agent across requests.
+
+### Admin scripts
 
 To talk to the daemon without defining an agent, such as from an admin script, create a client with `BorrilClient.connect_uds` and connect it:
 
@@ -282,11 +339,3 @@ await client.connect()
 ```
 
 See [BorrilClient](/docs/reference/python/client) for its methods.
-
-The SDK checks the daemon's side too: it refuses a socket file owned by another user, and a daemon process running as another user, before it sends anything.
-
-## Next steps
-
-- [Run Borril in production](/docs/guides/production): limits, spend caps and the checks the production profile makes.
-- [Upgrades and backups](/docs/guides/upgrades-and-backups): upgrade the daemon without losing data.
-- [Observability](/docs/guides/observability): logs, traces and cost.

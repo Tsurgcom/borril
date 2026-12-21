@@ -11,7 +11,7 @@ Docs: https://borril.com/docs/guides/deployment, https://borril.com/docs/guides/
 ## Minimal command
 
 ```sh
-ANTHROPIC_API_KEY=sk-ant-... borrild --profile production \
+OPENAI_API_KEY=sk-... borrild --profile production \
   --db /var/lib/borril/borril.db \
   --socket /run/borril/borril.sock \
   --sandbox-root /var/lib/borril/sandbox
@@ -43,7 +43,7 @@ borrild health --socket /run/borril/borril.sock   # exit 0 when healthy
 
 - Settings layer, lowest first: profile built-ins, config file, `borrild` flags, the agent's own settings. Unknown config keys and bad values stop startup with a message naming the key.
 - Besides `[daemon]` and `[<profile>.limits]`, the config file takes `models_files` and `[catalog]` (custom models and their pricing), `[permissions]` and `[<profile>.permissions]` (rules), `[mcp.NAME]` (MCP servers whose tools agents can get), and the CLI's `[agent]`, `[credentials]` and `[ui]`. The annotated example of every key is `crates/borrild/borril.example.toml` in the repository; `borrild --help` lists the flags.
-- The ready log line `listening on ... env_providers=["anthropic"]` lists providers with credentials. Keys must be in the daemon's environment, not the app's.
+- The ready log line `listening on ... env_providers=["openai"]` lists providers with credentials. Keys must be in the daemon's environment, not the app's.
 - Socket path: `--socket`, else `BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock`. Service accounts lack the latter two: always set it.
 - `SIGTERM`/`SIGINT` shut down cleanly; a second signal exits with 130. Interrupted turns resume on the next start, except a tool call that was in flight, which ends `RecoveryRequired`.
 
@@ -60,7 +60,7 @@ install -D -m 0644 borril.sysusers.conf /etc/sysusers.d/borril.conf && systemd-s
 install -m 0755 borrild /usr/local/bin/borrild
 install -m 0644 borrild.service /etc/systemd/system/
 install -d -m 0750 -g borril /etc/borril
-install -m 0640 -g borril borrild.env.example /etc/borril/borrild.env   # put ANTHROPIC_API_KEY=... here
+install -m 0640 -g borril borrild.env.example /etc/borril/borrild.env   # put OPENAI_API_KEY=... here
 install -m 0640 -g borril borril.toml /etc/borril/borril.toml
 systemctl daemon-reload && systemctl enable --now borrild
 journalctl -u borrild
@@ -77,7 +77,7 @@ Image `ghcr.io/tsurgcom/borrild` (tags `1.0`, `latest`): built with Postgres sup
 ```sh
 docker run -d --name borrild \
   -e BORRIL_DB=/var/lib/borril/borril.db \
-  -e ANTHROPIC_API_KEY \
+  -e OPENAI_API_KEY \
   -v borril-data:/var/lib/borril \
   -v borril-run:/run/borril \
   ghcr.io/tsurgcom/borrild:1.1.2
@@ -96,7 +96,7 @@ from borril import Agent
 
 agent = Agent(
     name="support",                     # stable forever: sessions are stored under it
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     tools=[look_up_order],
     socket=os.environ.get("BORRIL_SOCKET", "/run/borril/borril.sock"),
 )

@@ -4,33 +4,59 @@ sidebarTitle: LangGraph
 description: LangGraph builds agents as graphs with checkpointed state. Borril runs one durable conversation per user and never repeats an interrupted tool call. Here is how they differ.
 ---
 
-LangGraph is a Python and JavaScript library for building agents as graphs of nodes, with state saved by a checkpointer after each step. Borril is a runtime that runs one durable agent conversation per user, with persistence, approvals and safety controls built in. Both save state to SQLite or Postgres and survive a restart. They differ in what they recover, and in how much of the surrounding product they include.
+LangGraph is a Python and JavaScript library for building agents as graphs of nodes. A checkpointer saves the state after each step.
+
+Borril is a runtime that runs one durable agent conversation per user, with persistence, approvals and safety controls built in.
+
+Both save state to SQLite or Postgres and survive a restart. They differ in what they recover, and in how much of the surrounding product they include.
 
 <FeatureMatrix only={["langgraph"]} />
 
-## Recovery after a crash
+## How they differ
 
-LangGraph saves a checkpoint at each super-step, and the node is the unit of recovery. A node that was running when the process died runs again from its start, along with any tool call inside it. That retries work automatically, so tools inside a node should be safe to repeat.
+### Recovery after a crash
 
-Borril stores each tool call before it runs and never runs a stored call twice. A turn interrupted during a tool call ends with `RecoveryRequired`, and your app checks what happened before retrying. Nothing repeats silently, but recovery isn't automatic. [Durability](/docs/concepts/durability) has the details.
+LangGraph saves a checkpoint at each super-step, and the node is the unit of recovery.
 
-## Waiting for a person
+A node that was running when the process died runs again from its start, along with any tool call inside it. Tools inside a node should be safe to repeat.
 
-Both wait for an approval without a live process. A LangGraph interrupt "waits indefinitely until you resume execution", from its checkpoint. On resume, the node restarts from its beginning, so code before the interrupt runs again. A Borril turn suspends in the database and resumes from the same step, in any process.
+Borril stores each tool call before it runs and never runs a stored call twice. A turn interrupted during a tool call ends with `RecoveryRequired`, and your app checks what happened before retrying.
 
-## Structure
+Nothing repeats silently, but recovery isn't automatic. See [Durability](/docs/concepts/durability).
 
-LangGraph's strength is orchestration. You draw the flow as a graph, with branches, cycles and several cooperating agents. Borril runs one agent loop per session and delegates to [subagents](/docs/guides/subagents). It has no graph language. If your agent is really a branching workflow, LangGraph models it more directly.
+### Waiting for a person
 
-## Safety controls
+Both wait for an approval without a live process:
 
-In LangGraph itself you place interrupts where a person should approve. LangChain's agent middleware, built on LangGraph, adds more: approval decisions per tool, limits on model and tool calls per run and per thread, a shell tool that can run in Docker, and PII redaction that you can apply to tool results.
+- A LangGraph interrupt "waits indefinitely until you resume execution", from its checkpoint. On resume, the node restarts from its beginning, so code before the interrupt runs again.
+- A Borril turn suspends in the database and resumes from the same step, in any process.
 
-Borril builds these in, with some differences. Its [permission rules](/docs/concepts/permissions) match tools and arguments and can consult a judge model. Its spend limits are in money, per turn and per user per day, not in call counts. [Credential masking](/docs/guides/secrets) is on by default.
+### Structure
 
-## Platform
+LangGraph's strength is orchestration. You draw the flow as a graph, with branches, cycles and several cooperating agents.
 
-LangGraph runs in Python and JavaScript on any operating system, has a managed deployment option in LangSmith, and has a large ecosystem of integrations and examples. Borril has Python and Rust SDKs, runs on Linux only and has no hosted option. It is also a much younger project.
+Borril runs one agent loop per session and delegates to [subagents](/docs/guides/subagents). It has no graph language. If your agent is really a branching workflow, LangGraph models it more directly.
+
+### Safety controls
+
+In LangGraph itself you place interrupts where a person should approve. LangChain's agent middleware, built on LangGraph, adds more:
+
+- approval decisions per tool;
+- limits on model and tool calls per run and per thread;
+- a shell tool that can run in Docker;
+- PII redaction that you can apply to tool results.
+
+Borril builds these in, with some differences:
+
+- Its [permission rules](/docs/concepts/permissions) match tools and arguments and can consult a judge model.
+- Its spend limits are in money, per turn and per user per day, not in call counts.
+- [Credential masking](/docs/guides/secrets) is on by default.
+
+### Platform
+
+LangGraph runs in Python and JavaScript on any operating system. It has a managed deployment option in LangSmith, and a large ecosystem of integrations and examples.
+
+Borril has Python and Rust SDKs, runs on Linux only and has no hosted option. It is also a much younger project.
 
 ## What LangGraph does that Borril can't yet
 
@@ -43,13 +69,13 @@ LangGraph runs in Python and JavaScript on any operating system, has a managed d
 
 ## Which to choose
 
-Choose LangGraph when:
+### Choose LangGraph when
 
 - your agent is a graph: branches, cycles or several agents handing off to each other;
 - you want JavaScript, macOS or Windows support, or a managed deployment;
 - automatic retry of interrupted steps suits your tools.
 
-Choose Borril when:
+### Choose Borril when
 
 - each user has a long-lived agent, and most of them are idle at any moment;
 - a repeated tool call would be costly, and you'd rather check than retry;

@@ -1,17 +1,65 @@
 import { Accordion, Accordions } from "fumadocs-ui/components/accordion";
+import {
+  CodeBlockTab as BaseCodeBlockTab,
+  CodeBlockTabs as BaseCodeBlockTabs,
+  CodeBlockTabsTrigger as BaseCodeBlockTabsTrigger,
+} from "fumadocs-ui/components/codeblock";
 import { File, Files, Folder } from "fumadocs-ui/components/files";
 import { Step, Steps } from "fumadocs-ui/components/steps";
-import { Tab, Tabs } from "fumadocs-ui/components/tabs";
+import {
+  Tabs as BaseTabs,
+  Tab,
+  type TabsProps,
+} from "fumadocs-ui/components/tabs";
 import { TypeTable } from "fumadocs-ui/components/type-table";
 import defaultMdxComponents from "fumadocs-ui/mdx";
 import type { MDXComponents } from "mdx/types";
-import {
-  ArchitectureDiagram,
-  DecisionSplitDiagram,
-  SessionLifecycleDiagram,
-} from "./diagrams";
+import type { ComponentProps } from "react";
+import { ArchitectureDiagram } from "./diagrams";
 import { FeatureMatrix } from "./feature-matrix";
-import { Branches, Flow, PackedResult, WireFrame } from "./flow";
+import { Mermaid } from "./mermaid";
+import { ModelSetup, ModelSwapText } from "./model-picker";
+
+const languages = new Set(["Python", "Rust", "CLI"]);
+
+function tabValue<T extends string | undefined>(value: T): T {
+  return (value?.toLowerCase().replace(/\s+/g, "-") ?? value) as T;
+}
+
+function CodeBlockTabs(props: ComponentProps<typeof BaseCodeBlockTabs>) {
+  return (
+    <BaseCodeBlockTabs
+      {...props}
+      defaultValue={tabValue(props.defaultValue as string | undefined)}
+    />
+  );
+}
+
+function CodeBlockTabsTrigger(
+  props: ComponentProps<typeof BaseCodeBlockTabsTrigger>,
+) {
+  return (
+    <BaseCodeBlockTabsTrigger
+      {...props}
+      value={tabValue(props.value as string)}
+    />
+  );
+}
+
+function CodeBlockTab(props: ComponentProps<typeof BaseCodeBlockTab>) {
+  return (
+    <BaseCodeBlockTab {...props} value={tabValue(props.value as string)} />
+  );
+}
+
+function Tabs(props: TabsProps) {
+  const language = props.items?.some((item) => languages.has(item));
+  return language ? (
+    <BaseTabs groupId="language" persist {...props} />
+  ) : (
+    <BaseTabs {...props} />
+  );
+}
 
 export function getMDXComponents(components?: MDXComponents) {
   return {
@@ -19,13 +67,13 @@ export function getMDXComponents(components?: MDXComponents) {
     Accordion,
     Accordions,
     ArchitectureDiagram,
-    Branches,
-    Flow,
-    PackedResult,
-    WireFrame,
-    DecisionSplitDiagram,
+    CodeBlockTab,
+    CodeBlockTabs,
+    CodeBlockTabsTrigger,
     FeatureMatrix,
-    SessionLifecycleDiagram,
+    Mermaid,
+    ModelSetup,
+    ModelSwapText,
     File,
     Files,
     Folder,

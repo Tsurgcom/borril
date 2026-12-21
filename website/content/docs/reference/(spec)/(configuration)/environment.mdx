@@ -3,9 +3,11 @@ title: Environment variables
 description: Every environment variable that borril, borrild, the runtime, the providers and the Python SDK read, and what each one changes.
 ---
 
-This page lists every environment variable Borril reads, with the component that reads it and its effect. An empty or blank value counts as unset unless a row says otherwise. Flags and explicit arguments always take precedence over the variable. To set up provider keys for the first time, see [Installation](/docs/installation#set-an-api-key).
+To set up provider keys for the first time, see [Installation](/docs/installation#api-keys).
 
-Components:
+Flags and explicit arguments always take precedence over a variable. An empty or blank value counts as unset unless a row says otherwise.
+
+The **Read by** column names one of these components:
 
 - **borrild**: the daemon, including the daemon that `borril` and the Python SDK start for you.
 - **borril**: the CLI.
@@ -40,7 +42,11 @@ Components:
 
 ## Provider credentials and endpoints
 
-The built-in catalog names these variables. A provider is registered when its key variable is set, and a keyless local provider when its URL variable is set. A URL variable replaces the provider's `base_url`. A custom catalog can name any other variable in `api_key_env` and `base_url_env`.
+`borrild`, the Python SDK and Rust embedders read these variables. The `borril` CLI ignores the key variables and reads keys only from its credential store, which [`borril connect`](/docs/cli/connect) fills; `BORRIL_CREDENTIAL_STORE=keychain|file` forces the store it uses.
+
+The built-in catalog names the variables below.
+
+A provider is registered when its key variable is set, and a keyless local provider when its URL variable is set. A URL variable replaces the provider's `base_url`. A custom catalog can name any other variable in `api_key_env` and `base_url_env`.
 
 | Provider | Key variables (first set one wins) | URL variable | Default base URL |
 | --- | --- | --- | --- |
@@ -53,8 +59,6 @@ The built-in catalog names these variables. A provider is registered when its ke
 | `ollama` | | `OLLAMA_URL` | `http://127.0.0.1:11434/v1` |
 | `llama_cpp` | | `LLAMA_CPP_URL` | `http://127.0.0.1:8080/v1` |
 | `vllm` | `VLLM_API_KEY` (optional) | `VLLM_URL` | `http://127.0.0.1:8000/v1` |
-
-`borrild`, the Python SDK and Rust embedders read these variables. The `borril` CLI ignores the key variables and reads keys only from its credential store, which [`borril connect`](/docs/cli/connect) fills; `BORRIL_CREDENTIAL_STORE=keychain|file` forces the store it uses.
 
 Besides the catalog's own variables, a host may name these in `registry.register_provider` without extra configuration: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`, `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `MISTRAL_API_KEY`, `XAI_API_KEY`, `TOGETHER_API_KEY`, `FIREWORKS_API_KEY`, `COHERE_API_KEY`, `PERPLEXITY_API_KEY` and `CEREBRAS_API_KEY`.
 

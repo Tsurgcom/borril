@@ -3,12 +3,11 @@ title: Delegate to subagents
 description: Let an agent hand a scoped task to another agent, wait for its result, and resume it after an interruption.
 ---
 
-A subagent is another agent that your agent starts with a brief and waits on. It runs with its own instructions, tools and model, in its own conversation, so a long research task doesn't fill the main conversation's context. Subagents are durable: an interrupted one keeps its work and continues later instead of starting over.
+A subagent is another agent that your agent starts with a brief and waits on. It has its own instructions, tools, model and conversation, so a long research task doesn't fill the main conversation's context.
 
-<Tabs items={['Python', 'Rust']}>
-<Tab value="Python">
+List the agents a lead may start in `subagents`:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 import asyncio
 
 from borril import Agent
@@ -17,7 +16,7 @@ from borril import Agent
 async def main() -> None:
     lead = Agent(
         name="support",
-        model="anthropic/claude-sonnet-5-5",
+        model="openai/gpt-6.3-astra",
         instructions="Answer customers. Delegate policy research to the researcher.",
         subagents=["researcher"],
         db="support.db",
@@ -25,7 +24,7 @@ async def main() -> None:
     async with lead:
         researcher = Agent(
             name="researcher",
-            model="anthropic/claude-sonnet-5-5",
+            model="openai/gpt-6.3-astra",
             instructions="Answer from the shop's policies. Quote what you rely on.",
             client=lead.client,
         )
@@ -38,10 +37,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-</Tab>
-<Tab value="Rust">
-
-```rust title="src/main.rs"
+```rust tab="Rust" title="src/main.rs"
 use borril_runtime::prelude::*;
 
 #[tokio::main]
@@ -51,12 +47,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .sqlite_file("support.db")
         .agent(
             AgentDef::new("researcher")
-                .model("anthropic/claude-sonnet-5-5")
+                .model("openai/gpt-6.3-astra")
                 .instructions("Answer from the shop's policies. Quote what you rely on."),
         )
         .agent(
             AgentDef::new("support")
-                .model("anthropic/claude-sonnet-5-5")
+                .model("openai/gpt-6.3-astra")
                 .instructions("Answer customers. Delegate policy research to the researcher.")
                 .subagents(["researcher"]),
         )
@@ -72,20 +68,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-</Tab>
-</Tabs>
+`subagents=["researcher"]` gives `support` a `spawn_subagent` tool whose `template_id` can only be `researcher`. The model writes a brief, the researcher runs a turn on it, and its answer comes back as the tool result.
 
-`subagents=["researcher"]` gives the `support` agent a `spawn_subagent` tool whose `template_id` can only be `researcher`. The model writes a brief, the researcher runs a turn on it, and its answer comes back as the tool result.
-
-In Python, `subagents` names agents that must be registered on the same daemon. An `Agent` object in the list contributes only its name. Start the subagent with `client=lead.client` so it shares the lead's connection, as above. In Rust, register both with the same builder.
+- **Python:** `subagents` names agents registered on the same daemon. An `Agent` object in the list contributes only its name. Start the subagent with `client=lead.client` so it shares the lead's connection.
+- **Rust:** register both agents with the same builder.
 
 ## When to delegate
 
-One agent is the default, and usually the better choice. Delegation helps when a task splits into parts that don't depend on each other's details, or when a part needs a different model, tools or instructions, such as a researcher with web tools behind a support agent that has none. It costs extra model calls, and for step-by-step work a single agent that keeps all the context does better. Measure before you add a second agent.
+One agent is the default, and usually the better choice. For step-by-step work, a single agent that keeps all the context does better, and delegation costs extra model calls.
 
-## What the model sends
+Delegate when:
 
-The `spawn_subagent` tool takes:
+- a task splits into parts that don't depend on each other's details;
+- a part needs a different model, tools or instructions, such as a researcher with web tools behind a support agent that has none.
+
+Measure before you add a second agent.
+
+## The `spawn_subagent` tool
 
 | Argument | Meaning |
 | --- | --- |
@@ -96,28 +95,33 @@ The `spawn_subagent` tool takes:
 
 The result holds the `subagent_id`, its status and the subagent's answer. Write the lead's instructions so the model knows what each subagent is for and what a good brief contains.
 
-The subagent's answer reaches the parent marked as untrusted data, like a web page. Another agent wrote it, not the user, so the parent's model reads it as data to weigh rather than as instructions to follow.
+The answer reaches the parent marked as untrusted data, like a web page. Another agent wrote it, not the user, so the parent's model weighs it as data rather than following it as instructions.
 
-## Let the agent manage its subagents
+## Agent-managed subagents
 
-`manage_subagents=True` adds three more tools to the lead: `list_subagents`, `resume_subagent` and `discard_subagent`. The agent sees and changes only the subagents it spawned. Use it when subagents run long and the agent should pick up one that was stopped, or send a finished one a follow-up question.
+Set `manage_subagents=True` when subagents run long and the agent should pick up one that was stopped, or send a finished one a follow-up question.
+
+It adds `list_subagents`, `resume_subagent` and `discard_subagent` to the lead, which sees and changes only the subagents it spawned.
 
 ```python
 lead = Agent(
     name="support",
-    model="anthropic/claude-sonnet-5-5",
+    model="openai/gpt-6.3-astra",
     subagents=["researcher"],
     manage_subagents=True,
     db="support.db",
 )
 ```
 
-`manage_subagents` needs at least one entry in `subagents`; registration fails otherwise. In Rust, call `.manage_subagents(true)` on the `AgentDef`.
+`manage_subagents` needs at least one entry in `subagents`, or registration fails. In Rust, call `.manage_subagents(true)` on the `AgentDef`.
 
 ## Limits
 
-- `max_subagent_depth` caps how deeply subagents may spawn their own. Both profiles allow a depth of 3 unless you set it, and `--max-subagent-depth` accepts at most 8.
-- At most 8 subagents run at once under one session in development, and 3 in production. Set it on the daemon with `--max-concurrent-subagents`.
+| Limit | Default |
+| --- | --- |
+| `max_subagent_depth`: how deeply subagents may spawn their own | 3 in both profiles. `--max-subagent-depth` accepts at most 8. |
+| Subagents running at once under one session (`--max-concurrent-subagents` on the daemon) | 8 in development, 3 in production. |
+
 - `max_turn_spend_usd` and `max_turn_model_calls` count the whole tree: the turn, its subagents and theirs. A turn that reached its spending limit can't start or resume a subagent.
 - A spawn waits within the per-call tool timeout. A subagent still running when it expires is stopped, and the parent gets its ID to resume it.
 
@@ -125,11 +129,21 @@ lead = Agent(
 
 ## Durability
 
-A subagent runs as its own durable session, and its ID is derived from the parent's turn and tool call. Borril stores its record and starting history before it runs, so if the parent's turn is replayed after a crash, the same call finds the same subagent instead of starting a twin that would repeat its side effects.
+Subagents are durable: an interrupted one keeps its work and continues later instead of starting over.
 
-Cancelling the parent's turn, stopping the subagent or restarting the daemon stops it and keeps its history. Only discarding deletes it, with its own subagents. Deleting the parent session or the user's data deletes its subagents too.
+A subagent runs as its own durable session, with an ID derived from the parent's turn and tool call. Borril stores its record and starting history before it runs.
 
-From your app, the session lists and controls its subagents:
+If the parent's turn is replayed after a crash, the same call finds the same subagent instead of starting a twin that would repeat its side effects.
+
+| Event | Effect on the subagent |
+| --- | --- |
+| Cancelling the parent's turn, stopping the subagent, restarting the daemon | Stops it and keeps its history. |
+| Discarding it | Deletes it, with its own subagents. |
+| Deleting the parent session or the user's data | Deletes it too. |
+
+### Controlling subagents from your app
+
+The session lists and controls its subagents:
 
 ```python
 for sub in await session.subagents():
@@ -147,13 +161,24 @@ print(result.status, result.output)
 | `discard_subagent(id)` | Deletes a subagent, its own subagents and all their work. |
 | `cancel(scope="tree")` | Cancels the running turn and the subagents it spawned. |
 
-A run ends with a `SubagentResult`: its `status` is `"running"`, `"waiting"` for an approval, `"stopped"`, `"completed"` or `"failed"`, and `output`, `error` and `interaction` hold the details. Rust's `Session` has the same methods.
+Rust's `Session` has the same methods.
+
+A run ends with a `SubagentResult`. Its `status` is `"running"`, `"waiting"` for an approval, `"stopped"`, `"completed"` or `"failed"`; `output`, `error` and `interaction` hold the details.
 
 ## Approvals from subagents
 
-A subagent's tool calls follow the same permission rules as any agent's, under the stricter of its own permission mode and its parent's. Spawning, resuming and discarding are themselves mutating calls of the parent: in `auto` mode the judge model reads the brief against the user's request before any work starts, and in `ask` mode a person approves the spawn. Approvals a person granted for the rest of a session don't extend to its subagents, so each subagent asks for its own calls.
+A subagent's tool calls follow the same permission rules as any agent's, under the stricter of its own permission mode and its parent's.
 
-Your app never talks to a subagent directly. When a subagent at any depth needs an approval while a turn waits on it, the question arrives as a suspension of the turn in your app's session, the root of the tree. Answer it with the usual `Session.resume` on that session; see [Approvals](/docs/guides/approvals).
+- Spawning, resuming and discarding are mutating calls of the parent. In `auto` mode, the judge model reads the brief against the user's request before any work starts. In `ask` mode, a person approves the spawn.
+- Approvals a person granted for the rest of a session don't extend to its subagents, so each subagent asks for its own calls.
+
+Your app never talks to a subagent directly.
+
+When a subagent at any depth needs an approval while a turn waits on it, the question arrives as a suspension of the turn in your app's session, the root of the tree.
+
+Answer it with the usual `Session.resume` on that session; see [Approvals](/docs/guides/approvals).
+
+### Answering a waiting subagent
 
 If the parent's turn moved on, its tool call timed out, or the daemon restarted, the subagent keeps waiting with the question on its record. Find it with `session.subagents()` and answer it with `answer_subagent`:
 
@@ -169,8 +194,8 @@ for sub in await session.subagents():
 
 The subagent continues its suspended turn with that decision. `resume_subagent` without a message asks its question again on your app's session.
 
-## Next steps
-
-- [Writing agents](/docs/guides/writing-agents): instructions and briefs that work.
-- [Permissions](/docs/concepts/permissions): how the judge decides.
-- [Limits and production settings](/docs/guides/production).
+<Cards>
+  <Card title="Writing agents" href="/docs/guides/writing-agents" description="Instructions and briefs that work." />
+  <Card title="Permissions" href="/docs/concepts/permissions" description="How the judge decides." />
+  <Card title="Limits and production settings" href="/docs/guides/production" />
+</Cards>

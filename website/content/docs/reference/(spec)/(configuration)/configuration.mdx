@@ -3,9 +3,9 @@ title: Configuration file
 description: Every key of the Borril config file, with its type, range and built-in default in each profile.
 ---
 
-This page lists every key of the config file. The file sets the profile (`development` or `production`), the [model catalog](/docs/reference/model-catalog), each profile's limits and permission rules, MCP servers, the daemon's settings and the coding agent's settings. `borrild` reads it from `borrild --config FILE`, else `BORRIL_CONFIG`; `borril agent`, `borril doctor`, `borril connect` and the `[ui]` table of interactive CLI sessions read `BORRIL_CONFIG`, else `~/.config/borril/borril.toml` when it exists; other `borril` runtimes read only `BORRIL_CONFIG`. See the [CLI configuration table](/docs/cli/configuration#the-config-file). For how the production profile uses these settings, see [Production](/docs/guides/production).
+Use the config file to set the profile (`development` or `production`), the [model catalog](/docs/reference/model-catalog), each profile's limits and permission rules, MCP servers, the daemon's settings and the coding agent's settings. For how the production profile uses them, see [Production](/docs/guides/production).
 
-The file is TOML. A file whose name ends in `.json` is read as JSON with the same keys. Every key is optional. An unknown key, a wrong type or an out-of-range value stops startup with a message that names the key, so a typo never silently removes a cap.
+The file is TOML, and every key is optional:
 
 ```toml title="borril.toml"
 profile = "production"
@@ -22,7 +22,29 @@ db = "/var/lib/borril/borril.db"
 sandbox_root = "/var/lib/borril/sandbox"
 ```
 
-## Precedence
+An unknown key, a wrong type or an out-of-range value stops startup with a message that names the key, so a typo never silently removes a cap.
+
+A file whose name ends in `.json` is read as JSON with the same keys; see [JSON form](#json-form).
+
+## Loading
+
+### File location
+
+| Reader | Where it looks |
+| --- | --- |
+| `borrild` | `borrild --config FILE`, else `BORRIL_CONFIG` |
+| `borril agent`, `borril doctor`, `borril connect` and the `[ui]` table of interactive CLI sessions | `BORRIL_CONFIG`, else `~/.config/borril/borril.toml` when it exists |
+| Other `borril` runtimes | `BORRIL_CONFIG` only |
+
+See the [CLI configuration table](/docs/cli/configuration#the-config-file).
+
+### Relative paths
+
+Relative paths in the file (`models_file`, `models_files`, and the `[daemon]` keys `socket`, `sandbox_root`, `db_password_file`, `coding_root` and `models`) are resolved against the directory that holds the config file. `[daemon] db` is used as written.
+
+### Precedence
+
+The profile comes from `borrild --profile`, then `BORRIL_PROFILE`, then the file's `profile` key, then `development`.
 
 Limits are layered, lowest first:
 
@@ -31,13 +53,13 @@ Limits are layered, lowest first:
 3. `borrild` flags, such as `--max-steps-per-turn 80`, or the matching `RuntimeBuilder` setting.
 4. The agent's own setting: `Agent(max_steps_per_turn=...)` in Python or `AgentDef::max_steps` in Rust. An agent's own setting always wins.
 
-The profile comes from `borrild --profile`, then `BORRIL_PROFILE`, then the file's `profile` key, then `development`.
+Run `borril doctor` to print every effective limit and where it came from.
 
-For each `[daemon]` key, a `borrild` flag of the same meaning wins. `borril doctor` prints every effective limit and where it came from.
+For each `[daemon]` key, a `borrild` flag of the same meaning wins.
 
-Relative paths in the file (`models_file`, `models_files`, and the `[daemon]` keys `socket`, `sandbox_root`, `db_password_file`, `coding_root` and `models`) are resolved against the directory that holds the config file. `[daemon] db` is used as written.
+## Keys
 
-## Top-level keys
+### Top-level keys
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -56,7 +78,7 @@ Relative paths in the file (`models_file`, `models_files`, and the `[daemon]` ke
 
 A profile table accepts only `limits`, `permissions` and `mcp`.
 
-## Catalog
+### `[catalog]`
 
 `[catalog]` takes the same keys as a [catalog file](/docs/reference/model-catalog#file-format): `version`, `model_defaults` and `providers`, including the long pricing names such as `input_per_mtok_usd`. It is checked strictly: any key the catalog format doesn't define is an error.
 
@@ -74,7 +96,7 @@ pricing = { input = 0.10, output = 0.40 }
 
 The catalog is built in this order: the built-in catalog, then `BORRIL_MODELS`, then `models_file` and `models_files`, then `[catalog]`, then `[daemon] models` files, then `borrild --models` files.
 
-## Limits
+### Limits
 
 `[development.limits]` and `[production.limits]` take these keys. Counts take a whole number, dollar amounts a number of dollars such as `2.5`, and the keys marked so take the string `"unlimited"`. The same keys are `borrild` flags with dashes, such as `--max-turn-spend-usd`.
 
@@ -108,9 +130,11 @@ What each limit does:
 
 An agent can override `max_steps_per_turn`, `max_turn_spend_usd`, `max_turn_model_calls`, `max_subagent_depth` and the four `wrap_up_*` limits. `daily_spend_per_user_usd`, `max_concurrent_subagents` and `switch_confirm_context_tokens` apply to the whole runtime. See [Production](/docs/guides/production) for how the production profile uses them.
 
-## Permission rules
+### Permission rules
 
-`[permissions]`, `[development.permissions]` and `[production.permissions]` take one key, `rules`, a list of strings. The top-level `[permissions]` rules apply to both profiles and are tried before the active profile's own rules. All of them are tried after a conversation's own rules. A project's `.borril/borril.toml` uses the same `[permissions]` spelling, so a rule can be copied between the files.
+`[permissions]`, `[development.permissions]` and `[production.permissions]` take one key, `rules`, a list of strings. The top-level `[permissions]` rules apply to both profiles and are tried before the active profile's own rules.
+
+All of them are tried after a conversation's own rules. A project's `.borril/borril.toml` uses the same `[permissions]` spelling, so a rule can be copied between the files.
 
 ```toml
 [permissions]
@@ -136,7 +160,7 @@ A rule is `TOOL` or `TOOL(PATTERN)`, optionally followed by `=allow` (the defaul
 
 Both profiles have no rules by default. See [Permissions](/docs/concepts/permissions).
 
-## MCP servers
+### MCP servers
 
 `[mcp.NAME]` connects an MCP server for both profiles. `[development.mcp.NAME]` and `[production.mcp.NAME]` add servers to one profile, and replace a shared server of the same name. The server's tools are named `mcp__NAME__TOOL`, and agents enable them as the plugin `mcp-NAME`.
 
@@ -168,9 +192,11 @@ required = false
 | `required` | boolean | `true` | Whether startup stops when the server can't be reached. With `false`, the daemon logs a warning and the plugin has no tools. |
 | `timeout_secs` | positive whole number | — | Seconds one request may take. |
 
-A server has exactly one of `command` and `url`. `headers` applies only to a `url` server, and `args`, `env` and `cwd` only to a `command` server. `${VAR}` in `args`, `env`, `url` and `headers` is read from the daemon's environment at startup, and a variable that is not set stops startup.
+A server has exactly one of `command` and `url`. `headers` applies only to a `url` server, and `args`, `env` and `cwd` only to a `command` server.
 
-## `[daemon]`
+`${VAR}` in `args`, `env`, `url` and `headers` is read from the daemon's environment at startup, and a variable that is not set stops startup.
+
+### `[daemon]`
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -193,7 +219,7 @@ A server has exactly one of `command` and `url`. `headers` applies only to a `ur
 
 `allowed_uids` from the file applies only when no `--allow-uid` flag is given. `confirm_allow_all = true` and `--confirm-allow-all` each turn it on.
 
-## `[agent]`
+### `[agent]`
 
 `[agent]` configures `borril agent`, the coding agent. Flags of `borril agent` override it. See [Coding agent](/docs/cli/coding-agent).
 
