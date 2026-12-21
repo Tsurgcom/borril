@@ -28,6 +28,12 @@ def git(*args: str) -> str:
     return done.stdout
 
 
+def _ref(name: str, value: str) -> str:
+    if not value.strip() or value.lstrip().startswith("-"):
+        raise ValueError(f"{name} must be a git ref, not an option: {value!r}")
+    return value
+
+
 @tool
 def list_commits(since: str, until: str = "HEAD") -> str:
     """List the commits after one git ref up to another, oldest first.
@@ -36,7 +42,18 @@ def list_commits(since: str, until: str = "HEAD") -> str:
         since: Tag, branch or commit to start after, such as "v1.2.0".
         until: Tag, branch or commit to stop at.
     """
-    return git("log", "--reverse", "--format=%h %s", f"{since}..{until}") or "None."
+    start = _ref("since", since)
+    end = _ref("until", until)
+    return (
+        git(
+            "log",
+            "--reverse",
+            "--format=%h %s",
+            "--end-of-options",
+            f"{start}..{end}",
+        )
+        or "None."
+    )
 
 
 @tool
@@ -46,7 +63,9 @@ def show_commit(commit: str) -> str:
     Args:
         commit: Commit hash, as listed by list_commits.
     """
-    return git("show", "--stat", "--format=%B", commit)
+    return git(
+        "show", "--stat", "--format=%B", "--end-of-options", _ref("commit", commit)
+    )
 
 
 agent = Agent(

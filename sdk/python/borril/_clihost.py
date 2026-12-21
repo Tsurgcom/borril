@@ -49,9 +49,16 @@ class _Loaded:
     path: Path
 
 
+def _split_target(target: str) -> tuple[str, str]:
+    idx = target.rfind(".py:")
+    if idx != -1:
+        return target[: idx + 3], target[idx + 4 :]
+    return target, ""
+
+
 def _find_agent(target: str, name: Optional[str] = None) -> _Loaded:
     """Loads a Python file and returns the Agent it names or defines."""
-    path_text, _, attr = target.partition(":")
+    path_text, attr = _split_target(target)
     if name and attr and name != attr:
         raise _UsageError(f"{target} and --agent {name} name different agents")
     attr = attr or name or ""

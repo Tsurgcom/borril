@@ -149,6 +149,48 @@ class TestExamplesRun(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Fix crash on empty input", commits)
         self.assertNotIn("Start", commits)
 
+    def test_release_notes_git_tools_reject_option_like_arguments(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            git(repo, "commit", "--allow-empty", "-m", "Start")
+            git(repo, "commit", "--allow-empty", "-m", "Add feature")
+            head = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=repo,
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            target = repo / "precious.txt"
+            target.write_text("keep me")
+            fresh = repo / "should-not-exist.txt"
+
+            with patch.dict(os.environ, {"BORRILD_BIN": str(BORRILD_BIN)}):
+                namespace = runpy.run_path(
+                    str(EXAMPLES / "01_release_notes.py"), run_name="example"
+                )
+            show_commit = namespace["show_commit"].fn
+            list_commits = namespace["list_commits"].fn
+
+            old_cwd = Path.cwd()
+            os.chdir(repo)
+            try:
+                with self.assertRaises(ValueError):
+                    show_commit(f"--output={target}")
+                with self.assertRaises(ValueError):
+                    show_commit(f"--output={fresh}")
+                with self.assertRaises(ValueError):
+                    list_commits(f"--output={target}")
+                with self.assertRaises(ValueError):
+                    list_commits("HEAD~1", f"--output={target}")
+                self.assertIn("Add feature", show_commit(head))
+                self.assertIn("Add feature", list_commits("HEAD~1", "HEAD"))
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(target.read_text(), "keep me")
+            self.assertFalse(fresh.exists())
+
     async def test_personal_assistant_remembers_a_user_across_restarts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cwd = Path(tmp)

@@ -91,6 +91,7 @@ from .wire import (
     CURSOR_INVALID_CODE,
     MAX_PRINCIPAL_CHARS,
     MIN_PROTOCOL_VERSION,
+    OVERLOADED_CODE,
     PROTOCOL_VERSION,
     RPC_INTERNAL_ERROR,
     RPC_METHOD_NOT_FOUND,
@@ -405,6 +406,23 @@ class ToolGroup:
 _PRINCIPAL: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
     "borril_principal", default=None
 )
+_BYPASS_RPC_SEM: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "borril_bypass_rpc_sem", default=False
+)
+
+_DEFAULT_OVERLOAD_RETRY_MS = 100
+_MAX_OVERLOAD_RETRY_MS = 5_000
+_MAX_OVERLOAD_RETRIES = 8
+
+
+def _overload_retry_delay(err: BorrilRpcError, attempt: int) -> float:
+    raw = err.data.get("retry_after_ms") if isinstance(err.data, dict) else None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        base_ms = float(raw)
+    else:
+        base_ms = float(_DEFAULT_OVERLOAD_RETRY_MS)
+    scaled_ms = min(base_ms * (1.5**attempt), float(_MAX_OVERLOAD_RETRY_MS))
+    return max(scaled_ms, 1.0) / 1000.0
 
 
 class _ActingAs:
@@ -636,6 +654,11 @@ class BorrilClient:
         self.reaped_orphans: list[str] = []
         self.server_capabilities: dict[str, Any] = {}
         self.negotiated_protocol_version: Optional[str] = None
+        self.max_inflight_requests: Optional[int] = None
+        self._rpc_sem: Optional[asyncio.Semaphore] = None
+        self._rpc_sem_limit: Optional[int] = None
+        self._max_overload_retries: int = _MAX_OVERLOAD_RETRIES
+        self._disconnect_event: Optional[asyncio.Event] = None
 
     @classmethod
     def local(
@@ -1137,6 +1160,7 @@ class BorrilClient:
             await asyncio.wait({task})
 
     async def _open_transport(self) -> None:
+        self._disconnect_event = asyncio.Event()
         if self._pipe_fds is not None:
             read_fd, write_fd = self._pipe_fds
             self._pipe_fds = None
@@ -1245,6 +1269,7 @@ class BorrilClient:
         templates: Sequence[Template] = (),
         simple_templates: Sequence[tuple[str, dict[str, Any]]] = (),
         include_hooks: bool = False,
+        protocol_version: Optional[str] = None,
     ) -> None:
         for spec in providers:
             await self.register_provider(spec)
@@ -1263,16 +1288,35 @@ class BorrilClient:
         for template in templates:
             await self.register_template(template)
         for template_id, params in simple_templates:
-            await self._send_upsert_template(template_id, params)
+            await self._send_upsert_template(
+                template_id, params, protocol_version=protocol_version
+            )
         if include_hooks:
             await self.register_hooks()
 
-    def _require_protocol(self, feature: str, required: str) -> None:
-        negotiated = self.negotiated_protocol_version
-        if negotiated is None:
+    def _require_protocol(
+        self,
+        feature: str,
+        required: str,
+        *,
+        negotiated: Optional[str] = None,
+    ) -> None:
+        version = self.negotiated_protocol_version if negotiated is None else negotiated
+        if version is None:
             return
-        if _protocol_tuple(negotiated) < _protocol_tuple(required):
-            raise BorrilProtocolError(feature, required, negotiated)
+        if _protocol_tuple(version) < _protocol_tuple(required):
+            raise BorrilProtocolError(feature, required, version)
+
+    def _set_max_inflight(self, raw: Any) -> None:
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            self.max_inflight_requests = raw
+            if self._rpc_sem_limit != raw:
+                self._rpc_sem = asyncio.Semaphore(raw)
+                self._rpc_sem_limit = raw
+        else:
+            self.max_inflight_requests = None
+            self._rpc_sem = None
+            self._rpc_sem_limit = None
 
     def _apply_hello(self, hello: dict[str, Any]) -> None:
         self._adopt_event_log(hello.get("event_log"))
@@ -1281,58 +1325,64 @@ class BorrilClient:
         self.reaped_orphans = list(hello.get("reaped_orphans", []))
         self.server_capabilities = dict(hello.get("capabilities") or {})
         self.negotiated_protocol_version = hello.get("protocol_version")
+        self._set_max_inflight(hello.get("max_inflight_requests"))
 
     async def _handshake_and_sync(self, *, publish: bool = True) -> dict[str, Any]:
-        self.role = self._effective_role()
+        token = _BYPASS_RPC_SEM.set(True)
+        try:
+            self.role = self._effective_role()
 
-        if self.role == "host":
-            for tpl in self._templates.values():
-                self._validate_template_gates(tpl)
+            if self.role == "host":
+                for tpl in self._templates.values():
+                    self._validate_template_gates(tpl)
 
-        hello_params: dict[str, Any] = {
-            "protocol_version": PROTOCOL_VERSION,
-            "min_protocol_version": MIN_PROTOCOL_VERSION,
-            "max_protocol_version": PROTOCOL_VERSION,
-            "host_id": self.host_id,
-            "role": self.role,
-            "takeover": self.takeover,
-            "capabilities": {
-                "ordered_requests": self.ordered_requests,
-                "opt_out_notifications": self.opt_out_notifications,
-            },
-        }
-        if self.label is not None:
-            hello_params["label"] = self.label
-        if self.scope is not None:
-            hello_params["scope"] = self.scope
-        if self.role == "host" and self._proactive_cursors:
-            hello_params["proactive_cursors"] = dict(self._proactive_cursors)
-            hello_params["event_log"] = self._event_log
-        hello = await self._rpc("host.hello", hello_params)
-        if self.scope is not None and hello.get("scope") != self.scope:
-            raise ConnectionError(
-                f"borrild did not confirm the scope {self.scope!r}; refusing to "
-                "connect without it"
-            )
+            hello_params: dict[str, Any] = {
+                "protocol_version": PROTOCOL_VERSION,
+                "min_protocol_version": MIN_PROTOCOL_VERSION,
+                "max_protocol_version": PROTOCOL_VERSION,
+                "host_id": self.host_id,
+                "role": self.role,
+                "takeover": self.takeover,
+                "capabilities": {
+                    "ordered_requests": self.ordered_requests,
+                    "opt_out_notifications": self.opt_out_notifications,
+                },
+            }
+            if self.label is not None:
+                hello_params["label"] = self.label
+            if self.scope is not None:
+                hello_params["scope"] = self.scope
+            if self.role == "host" and self._proactive_cursors:
+                hello_params["proactive_cursors"] = dict(self._proactive_cursors)
+                hello_params["event_log"] = self._event_log
+            hello = await self._rpc("host.hello", hello_params)
+            if self.scope is not None and hello.get("scope") != self.scope:
+                raise ConnectionError(
+                    f"borrild did not confirm the scope {self.scope!r}; refusing to "
+                    "connect without it"
+                )
 
-        if self.role == "host":
-            self._plugins_sent.clear()
-            await self._register_definitions(
-                providers=list(self._providers.values()),
-                pricing=list(self._pricing.items()),
-                skills=list(self._skills.values()),
-                tools=list(self._tools.values()),
-                plugins=list(self._plugins.values()),
-                wasm_plugins=list(self._wasm_plugins.values()),
-                mcp_servers=list(self._mcp_servers.values()),
-                templates=list(self._templates.values()),
-                simple_templates=list(self._simple_templates.items()),
-                include_hooks=True,
-            )
+            if self.role == "host":
+                self._plugins_sent.clear()
+                await self._register_definitions(
+                    providers=list(self._providers.values()),
+                    pricing=list(self._pricing.items()),
+                    skills=list(self._skills.values()),
+                    tools=list(self._tools.values()),
+                    plugins=list(self._plugins.values()),
+                    wasm_plugins=list(self._wasm_plugins.values()),
+                    mcp_servers=list(self._mcp_servers.values()),
+                    templates=list(self._templates.values()),
+                    simple_templates=list(self._simple_templates.items()),
+                    include_hooks=True,
+                    protocol_version=hello.get("protocol_version"),
+                )
 
-        if publish:
-            self._apply_hello(hello)
-        return hello
+            if publish:
+                self._apply_hello(hello)
+            return hello
+        finally:
+            _BYPASS_RPC_SEM.reset(token)
 
     async def connect(self) -> dict[str, Any]:
         """Connects to the daemon and registers this client's queued definitions.
@@ -1452,53 +1502,57 @@ class BorrilClient:
             self._reconnecting = False
 
     async def _resubscribe(self) -> None:
-        for inst_id, slots in list(self._subscribers.items()):
-            for slot in list(slots):
-                try:
-                    reply = await self.subscribe(
-                        inst_id,
-                        after_seq=slot.after_seq,
-                        turn_id=slot.turn_id,
-                        subscribe_deltas=slot.subscribe_deltas,
-                        until_terminal=slot.until_terminal,
-                        stream_id=slot.stream_id,
-                    )
-                except BorrilRpcError as exc:
-                    if exc.code not in (CURSOR_EXPIRED_CODE, CURSOR_INVALID_CODE):
-                        raise
-                    self._unsubscribe_slot(inst_id, slot)
-                    slot.subscription_id = None
-                    slot.queue.put_nowait(_StreamClosed(error=exc))
-                    continue
-                sub_id = reply.get("subscription_id")
-                if slot not in self._subscribers.get(inst_id, []):
-                    if (
-                        sub_id is not None
-                        and not self._closing
-                        and self._writer is not None
-                    ):
-                        try:
-                            await self.unsubscribe(str(sub_id))
-                        except Exception:
-                            pass
-                    continue
-                slot.subscription_id = str(sub_id) if sub_id is not None else None
-        for inst_id, watches in list(self._watches.items()):
-            for watch in list(watches):
-                reply = await self._rpc("instance.watch", {"instance_id": inst_id})
-                watch_id = reply.get("watch_id")
-                if watch not in self._watches.get(inst_id, []):
-                    if (
-                        watch_id is not None
-                        and not self._closing
-                        and self._writer is not None
-                    ):
-                        try:
-                            await self.unsubscribe(str(watch_id))
-                        except Exception:
-                            pass
-                    continue
-                watch.watch_id = str(watch_id) if watch_id is not None else None
+        token = _BYPASS_RPC_SEM.set(True)
+        try:
+            for inst_id, slots in list(self._subscribers.items()):
+                for slot in list(slots):
+                    try:
+                        reply = await self.subscribe(
+                            inst_id,
+                            after_seq=slot.after_seq,
+                            turn_id=slot.turn_id,
+                            subscribe_deltas=slot.subscribe_deltas,
+                            until_terminal=slot.until_terminal,
+                            stream_id=slot.stream_id,
+                        )
+                    except BorrilRpcError as exc:
+                        if exc.code not in (CURSOR_EXPIRED_CODE, CURSOR_INVALID_CODE):
+                            raise
+                        self._unsubscribe_slot(inst_id, slot)
+                        slot.subscription_id = None
+                        slot.queue.put_nowait(_StreamClosed(error=exc))
+                        continue
+                    sub_id = reply.get("subscription_id")
+                    if slot not in self._subscribers.get(inst_id, []):
+                        if (
+                            sub_id is not None
+                            and not self._closing
+                            and self._writer is not None
+                        ):
+                            try:
+                                await self.unsubscribe(str(sub_id))
+                            except Exception:
+                                pass
+                        continue
+                    slot.subscription_id = str(sub_id) if sub_id is not None else None
+            for inst_id, watches in list(self._watches.items()):
+                for watch in list(watches):
+                    reply = await self._rpc("instance.watch", {"instance_id": inst_id})
+                    watch_id = reply.get("watch_id")
+                    if watch not in self._watches.get(inst_id, []):
+                        if (
+                            watch_id is not None
+                            and not self._closing
+                            and self._writer is not None
+                        ):
+                            try:
+                                await self.unsubscribe(str(watch_id))
+                            except Exception:
+                                pass
+                        continue
+                    watch.watch_id = str(watch_id) if watch_id is not None else None
+        finally:
+            _BYPASS_RPC_SEM.reset(token)
 
     def _reload_from_disk(self) -> None:
         for name, skill in list(self._skills.items()):
@@ -1587,6 +1641,7 @@ class BorrilClient:
             self._fail_pending_and_close_subscribers(
                 ConnectionError("BorrilClient closed")
             )
+            self._disconnect_event = None
 
             if self._managed_proc is not None:
                 proc = self._managed_proc
@@ -1880,8 +1935,18 @@ class BorrilClient:
         )
 
     async def _send_upsert_template(
-        self, template_id: str, params: dict[str, Any]
+        self,
+        template_id: str,
+        params: dict[str, Any],
+        *,
+        protocol_version: Optional[str] = None,
     ) -> dict[str, Any]:
+        if params.get("utility_model") is not None:
+            self._require_protocol(
+                "utility_model",
+                SESSION_GRANT_AND_UTILITY_PROTOCOL,
+                negotiated=protocol_version,
+            )
         return await self._cache_unless_rejected(
             self._rpc("template.upsert", params),
             lambda: self._simple_templates.__setitem__(template_id, params),
@@ -4686,6 +4751,8 @@ class BorrilClient:
         q.put_nowait(ev)
 
     def _fail_pending(self, exc: BaseException) -> None:
+        if self._disconnect_event is not None:
+            self._disconnect_event.set()
         for fut in list(self._pending.values()):
             if not fut.done():
                 fut.set_exception(exc)
@@ -4723,18 +4790,119 @@ class BorrilClient:
                 "the one Agent.ask() and `with agent:` run; use an agent either "
                 "from synchronous code or from one event loop"
             )
-        if self._lost and not self._reconnecting:
-            await self._restore_connection()
+        effective_timeout = (
+            None if wait else self.rpc_timeout if timeout is None else timeout
+        )
+        loop = asyncio.get_running_loop()
+        deadline = (
+            None if effective_timeout is None else loop.time() + effective_timeout
+        )
+        overload_attempt = 0
+        while True:
+            if self._lost and not self._reconnecting:
+                await self._restore_connection()
+            try:
+                return await self._rpc_once(
+                    method, params, effective_timeout, deadline, wait
+                )
+            except BorrilRpcError as err:
+                if (
+                    err.code != OVERLOADED_CODE
+                    or overload_attempt >= self._max_overload_retries
+                    or self._closing
+                ):
+                    raise
+                delay = _overload_retry_delay(err, overload_attempt)
+                overload_attempt += 1
+                if deadline is not None and loop.time() + delay >= deadline:
+                    raise
+                await self._wait_overload_backoff(delay)
+                if self._closing:
+                    raise ConnectionError("BorrilClient closed") from err
+
+    async def _rpc_once(
+        self,
+        method: str,
+        params: dict[str, Any],
+        effective_timeout: Optional[float],
+        deadline: Optional[float],
+        wait: bool,
+    ) -> Any:
         try:
-            return await self._send_request(method, params, timeout, wait)
+            return await self._send_with_limit(
+                method, params, effective_timeout, deadline, wait
+            )
         except _Unsent as unsent:
             if self._reconnecting:
                 raise unsent.lost from unsent.__cause__
         await self._restore_connection()
         try:
-            return await self._send_request(method, params, timeout, wait)
+            return await self._send_with_limit(
+                method, params, effective_timeout, deadline, wait
+            )
         except _Unsent as unsent:
             raise unsent.lost from unsent.__cause__
+
+    async def _send_with_limit(
+        self,
+        method: str,
+        params: dict[str, Any],
+        effective_timeout: Optional[float],
+        deadline: Optional[float],
+        wait: bool,
+    ) -> Any:
+        sem = None if method == "host.hello" or _BYPASS_RPC_SEM.get() else self._rpc_sem
+        if sem is None:
+            remaining = self._remaining_timeout(method, effective_timeout, deadline)
+            return await self._send_request(
+                method, params, remaining, wait, timeout_label=effective_timeout
+            )
+        remaining = self._remaining_timeout(method, effective_timeout, deadline)
+        if remaining is None:
+            await sem.acquire()
+        else:
+            try:
+                await asyncio.wait_for(sem.acquire(), timeout=remaining)
+            except asyncio.TimeoutError as exc:
+                assert effective_timeout is not None
+                raise TimeoutError(
+                    f"{method} got no reply within {effective_timeout:g} seconds"
+                ) from exc
+        try:
+            remaining = self._remaining_timeout(method, effective_timeout, deadline)
+            return await self._send_request(
+                method, params, remaining, wait, timeout_label=effective_timeout
+            )
+        finally:
+            sem.release()
+
+    def _remaining_timeout(
+        self,
+        method: str,
+        effective_timeout: Optional[float],
+        deadline: Optional[float],
+    ) -> Optional[float]:
+        if deadline is None:
+            return None
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            assert effective_timeout is not None
+            raise TimeoutError(
+                f"{method} got no reply within {effective_timeout:g} seconds"
+            )
+        return remaining
+
+    async def _wait_overload_backoff(self, delay: float) -> None:
+        ev = self._disconnect_event
+        if ev is None:
+            await asyncio.sleep(delay)
+            return
+        if ev.is_set():
+            return
+        try:
+            await asyncio.wait_for(ev.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            return
 
     async def _restore_connection(self) -> None:
         if self.auto_reconnect and not self._managed_stdio and not self._closing:
@@ -4749,6 +4917,8 @@ class BorrilClient:
         params: dict[str, Any],
         timeout: Optional[float],
         wait: bool,
+        *,
+        timeout_label: Optional[float] = None,
     ) -> Any:
         if self._writer is None:
             if self._lost:
@@ -4764,6 +4934,7 @@ class BorrilClient:
         effective_timeout = (
             None if wait else self.rpc_timeout if timeout is None else timeout
         )
+        display_timeout = effective_timeout if timeout_label is None else timeout_label
 
         try:
             try:
@@ -4787,8 +4958,9 @@ class BorrilClient:
             try:
                 return await asyncio.wait_for(fut, timeout=effective_timeout)
             except asyncio.TimeoutError as exc:
+                assert display_timeout is not None
                 raise TimeoutError(
-                    f"{method} got no reply within {effective_timeout:g} seconds"
+                    f"{method} got no reply within {display_timeout:g} seconds"
                 ) from exc
         finally:
             self._pending.pop(rpc_id, None)
@@ -5006,6 +5178,7 @@ class BorrilClient:
                     self._fail_pending_and_close_subscribers(close_error)
 
     async def _handle_invoke_tool(self, rpc_id: Any, params: dict[str, Any]) -> None:
+        token = _BYPASS_RPC_SEM.set(True)
         call_id = str(params.get("call_id", ""))
         model_call_id = params.get("model_call_id")
         model_call_str = str(model_call_id) if model_call_id is not None else None
@@ -5089,108 +5262,121 @@ class BorrilClient:
             if isinstance(exc, KeyboardInterrupt):
                 raise
         finally:
+            _BYPASS_RPC_SEM.reset(token)
             self._active_tools.pop(call_id, None)
 
     async def _handle_invoke_gate(self, rpc_id: Any, params: dict[str, Any]) -> None:
-        instance_id = str(params.get("instance_id", ""))
-        template_id = instance_id.split(":", 1)[0] if ":" in instance_id else ""
-        port_id = str(params.get("port_id", ""))
-        handler = self._gates.get(f"{template_id}:{port_id}")
-        if handler is None:
-            await self._reply_ok(
-                rpc_id,
-                {
-                    "verdict": "fail",
-                    "diagnostics": f"no verifier gate registered for '{template_id}:{port_id}'",
-                    "retryable": False,
-                },
-            )
-            return
-
-        ctx = GateContext(
-            gate_id=str(params.get("gate_id", "")),
-            instance_id=instance_id,
-            turn_id=str(params.get("turn_id", "")),
-            port_id=port_id,
-            attempt=int(params.get("attempt", 1)),
-        )
-        draft = params.get("draft_output")
+        token = _BYPASS_RPC_SEM.set(True)
         try:
-            if inspect.iscoroutinefunction(handler):
-                res = await handler(ctx, draft)
-            else:
-                res = await asyncio.to_thread(handler, ctx, draft)
-                if inspect.isawaitable(res):
-                    res = await res
-
-            if isinstance(res, GateResult):
-                await self._reply_ok(rpc_id, res.to_wire())
-            elif isinstance(res, dict) and "verdict" in res:
-                await self._reply_ok(rpc_id, res)
-            else:
-                await self._reply_ok(
-                    rpc_id, {"verdict": "pass", "normalized_output": res}
-                )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if not self._closing:
-                await self._reply_ok(
-                    rpc_id,
-                    {"verdict": "fail", "diagnostics": str(exc), "retryable": False},
-                )
-        except BaseException as exc:
-            if not self._closing:
+            instance_id = str(params.get("instance_id", ""))
+            template_id = instance_id.split(":", 1)[0] if ":" in instance_id else ""
+            port_id = str(params.get("port_id", ""))
+            handler = self._gates.get(f"{template_id}:{port_id}")
+            if handler is None:
                 await self._reply_ok(
                     rpc_id,
                     {
                         "verdict": "fail",
-                        "diagnostics": f"gate {_callback_failure(exc)}",
+                        "diagnostics": f"no verifier gate registered for '{template_id}:{port_id}'",
                         "retryable": False,
                     },
                 )
-            if isinstance(exc, KeyboardInterrupt):
+                return
+
+            ctx = GateContext(
+                gate_id=str(params.get("gate_id", "")),
+                instance_id=instance_id,
+                turn_id=str(params.get("turn_id", "")),
+                port_id=port_id,
+                attempt=int(params.get("attempt", 1)),
+            )
+            draft = params.get("draft_output")
+            try:
+                if inspect.iscoroutinefunction(handler):
+                    res = await handler(ctx, draft)
+                else:
+                    res = await asyncio.to_thread(handler, ctx, draft)
+                    if inspect.isawaitable(res):
+                        res = await res
+
+                if isinstance(res, GateResult):
+                    await self._reply_ok(rpc_id, res.to_wire())
+                elif isinstance(res, dict) and "verdict" in res:
+                    await self._reply_ok(rpc_id, res)
+                else:
+                    await self._reply_ok(
+                        rpc_id, {"verdict": "pass", "normalized_output": res}
+                    )
+            except asyncio.CancelledError:
                 raise
+            except Exception as exc:
+                if not self._closing:
+                    await self._reply_ok(
+                        rpc_id,
+                        {
+                            "verdict": "fail",
+                            "diagnostics": str(exc),
+                            "retryable": False,
+                        },
+                    )
+            except BaseException as exc:
+                if not self._closing:
+                    await self._reply_ok(
+                        rpc_id,
+                        {
+                            "verdict": "fail",
+                            "diagnostics": f"gate {_callback_failure(exc)}",
+                            "retryable": False,
+                        },
+                    )
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+        finally:
+            _BYPASS_RPC_SEM.reset(token)
 
     async def _handle_invoke_hook(self, rpc_id: Any, params: dict[str, Any]) -> None:
-        hook_name = str(params.get("hook", ""))
-        hook_input = params.get("input")
-        handler = self._hooks.get(hook_name)
-        if handler is None:
-            await self._reply_err(
-                rpc_id,
-                RPC_SERVER_ERROR,
-                f"hook '{hook_name}' is not registered on host",
-            )
-            return
-
+        token = _BYPASS_RPC_SEM.set(True)
         try:
-            if inspect.iscoroutinefunction(handler):
-                res = await handler(hook_input)
-            else:
-                res = await asyncio.to_thread(handler, hook_input)
-                if inspect.isawaitable(res):
-                    res = await res
+            hook_name = str(params.get("hook", ""))
+            hook_input = params.get("input")
+            handler = self._hooks.get(hook_name)
+            if handler is None:
+                await self._reply_err(
+                    rpc_id,
+                    RPC_SERVER_ERROR,
+                    f"hook '{hook_name}' is not registered on host",
+                )
+                return
 
-            if isinstance(res, (ToolResult, SuspendResult)):
-                await self._reply_ok(rpc_id, res.to_wire())
-            else:
-                await self._reply_ok(rpc_id, res)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if not self._closing:
-                await self._reply_err(
-                    rpc_id,
-                    RPC_SERVER_ERROR,
-                    f"hook '{hook_name}' failed: {exc}",
-                )
-        except BaseException as exc:
-            if not self._closing:
-                await self._reply_err(
-                    rpc_id,
-                    RPC_SERVER_ERROR,
-                    f"hook '{hook_name}' {_callback_failure(exc)}",
-                )
-            if isinstance(exc, KeyboardInterrupt):
+            try:
+                if inspect.iscoroutinefunction(handler):
+                    res = await handler(hook_input)
+                else:
+                    res = await asyncio.to_thread(handler, hook_input)
+                    if inspect.isawaitable(res):
+                        res = await res
+
+                if isinstance(res, (ToolResult, SuspendResult)):
+                    await self._reply_ok(rpc_id, res.to_wire())
+                else:
+                    await self._reply_ok(rpc_id, res)
+            except asyncio.CancelledError:
                 raise
+            except Exception as exc:
+                if not self._closing:
+                    await self._reply_err(
+                        rpc_id,
+                        RPC_SERVER_ERROR,
+                        f"hook '{hook_name}' failed: {exc}",
+                    )
+            except BaseException as exc:
+                if not self._closing:
+                    await self._reply_err(
+                        rpc_id,
+                        RPC_SERVER_ERROR,
+                        f"hook '{hook_name}' {_callback_failure(exc)}",
+                    )
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+        finally:
+            _BYPASS_RPC_SEM.reset(token)

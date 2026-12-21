@@ -310,6 +310,39 @@ class TestPermissionRulesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
                 id="a", model="scripted/large", utility_model="scripted/small"
             )
 
+    async def test_pre_connect_utility_model_is_refused_on_0_16_handshake(self) -> None:
+        client = BorrilClient(role="host")
+        with self.assertRaises(ConnectionError):
+            await client.upsert_template(
+                id="a", model="scripted/large", utility_model="scripted/small"
+            )
+        self.assertIn("a", client._simple_templates)
+
+        sent_methods: list[str] = []
+
+        async def fake_rpc(
+            method: str, params: dict, **_kwargs: object
+        ) -> dict[str, object]:
+            sent_methods.append(method)
+            if method == "host.hello":
+                return {"protocol_version": "0.16", "conn_id": 1}
+            return {"ok": True}
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        with self.assertRaises(BorrilProtocolError) as exc:
+            await client._handshake_and_sync()
+        self.assertEqual(exc.exception.feature, "utility_model")
+        self.assertEqual(exc.exception.required, "0.17")
+        self.assertEqual(exc.exception.negotiated, "0.16")
+        self.assertEqual(sent_methods, ["host.hello"])
+
+        client.negotiated_protocol_version = "0.17"
+        sent_methods.clear()
+        with self.assertRaises(BorrilProtocolError) as reconnect_exc:
+            await client._handshake_and_sync(publish=False)
+        self.assertEqual(reconnect_exc.exception.feature, "utility_model")
+        self.assertEqual(sent_methods, ["host.hello"])
+
 
 class TestMessageQueuedBehindAnApproval(unittest.IsolatedAsyncioTestCase):
     async def test_its_stream_waits_for_the_suspended_turn_to_finish(self) -> None:

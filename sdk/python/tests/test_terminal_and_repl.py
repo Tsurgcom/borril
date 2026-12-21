@@ -272,6 +272,25 @@ class TestLoadAgentFromFile(unittest.TestCase):
             with self.assertRaisesRegex(_UsageError, "is not an Agent"):
                 _find_agent(f"{none}:x")
 
+    def test_finds_agent_when_directory_contains_colon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dated = Path(tmp) / "runs" / "2026-12-20T10:00"
+            dated.mkdir(parents=True)
+            single = dated / "agent.py"
+            single.write_text(
+                'from borril import Agent\nmy_agent = Agent(model="m/c")\n'
+            )
+            multi = dated / "multi.py"
+            multi.write_text(
+                "from borril import Agent\n"
+                'first = Agent(model="m/1")\n'
+                'my_agent = Agent(model="m/2")\n'
+            )
+
+            self.assertEqual(_find_agent(str(single)).agent.model, "m/c")
+            self.assertEqual(_find_agent(f"{single}:my_agent").agent.model, "m/c")
+            self.assertEqual(_find_agent(f"{multi}:my_agent").agent.model, "m/2")
+
 
 class TestPrintAndReplE2E(unittest.IsolatedAsyncioTestCase):
     async def test_session_print_streams_tool_calls_and_text(self) -> None:
@@ -564,6 +583,45 @@ class TestPrintAndReplE2E(unittest.IsolatedAsyncioTestCase):
         self.assertIn("choose one of the numbers shown", text)
         self.assertIn("Blue it is.", text)
         self.assertFalse(any(p.startswith("approve?") for p in prompts))
+
+    async def test_repl_rejects_superscript_and_circled_digits_without_crashing(
+        self,
+    ) -> None:
+        question = {
+            "title": "Pick",
+            "questions": [
+                {
+                    "text": "Which colour?",
+                    "options": [{"label": "Red"}, {"label": "Blue"}],
+                }
+            ],
+        }
+        inputs = iter(["/history ²", "/undo ²", "/redo ³", "hi", "²", "①", "2"])
+
+        def fake_input(prompt: str) -> str:
+            try:
+                return next(inputs)
+            except StopIteration:
+                raise EOFError from None
+
+        out = io.StringIO()
+        async with Agent(
+            model="anthropic/claude-sonnet-5-5",
+            provider=ProviderSpec.scripted(
+                "anthropic", [[("ask_user", question)], "Blue it is."]
+            ),
+            ask_user=True,
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            repl = Repl(agent, session="sup1", out=out, input_fn=fake_input)
+            await repl.run()
+
+        text = out.getvalue()
+        self.assertIn("usage: /history [n]", text)
+        self.assertIn("usage: /undo [n]", text)
+        self.assertIn("usage: /redo", text)
+        self.assertGreaterEqual(text.count("choose one of the numbers shown"), 2)
+        self.assertIn("Blue it is.", text)
 
 
 if __name__ == "__main__":

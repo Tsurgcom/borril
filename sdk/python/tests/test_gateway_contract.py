@@ -802,6 +802,8 @@ class TestOverload(GatewayCase):
     script = ["ok"] * 1200
 
     async def test_gateway_reports_overload(self) -> None:
+        self.gateway._client._rpc_sem = None
+        self.gateway._client._max_overload_retries = 0
         sends = await asyncio.gather(
             *[self.gateway.send(Principal(f"p{i}"), "hi", f"k{i}") for i in range(400)],
             return_exceptions=True,
@@ -818,6 +820,8 @@ class TestOverload(GatewayCase):
     async def test_g10_overload_has_its_own_retryable_error(self) -> None:
         """G-10: overload should carry a distinct code or retry data."""
         client = await self.raw_client()
+        client._rpc_sem = None
+        client._max_overload_retries = 0
         results = await asyncio.gather(
             *[client.dispatch(f"{AGENT}:o{i}", "chat", "hi") for i in range(400)],
             return_exceptions=True,
