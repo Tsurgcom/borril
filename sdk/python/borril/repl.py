@@ -318,7 +318,9 @@ class Repl:
         )
 
     async def _head_move(self, name: str, arg: str) -> None:
-        if (name == "/redo" and arg) or (arg and not (arg.isdigit() and int(arg) > 0)):
+        if (name == "/redo" and arg) or (
+            arg and not (arg.isdecimal() and int(arg) > 0)
+        ):
             self._say(f"usage: {'/undo [n]' if name == '/undo' else '/redo'}", _YELLOW)
             return
         try:
@@ -345,7 +347,7 @@ class Repl:
                 self._say("  a side effect stays done", _YELLOW)
 
     async def _history(self, arg: str) -> None:
-        if arg and not arg.isdigit():
+        if arg and not arg.isdecimal():
             self._say("usage: /history [n]", _YELLOW)
             return
         entries: list[dict[str, Any]] = []
@@ -498,7 +500,9 @@ class Repl:
             if raw is None or not raw.strip():
                 return None
             picks = [p.strip() for p in raw.split(",")]
-            if all(p.isdigit() and 1 <= int(p) <= len(question.options) for p in picks):
+            if all(
+                p.isdecimal() and 1 <= int(p) <= len(question.options) for p in picks
+            ):
                 if len(picks) == 1 or question.multi_select:
                     chosen = [question.options[int(p) - 1].id for p in picks]
                     text = None

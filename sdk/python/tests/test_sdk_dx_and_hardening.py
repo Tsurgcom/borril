@@ -23,6 +23,7 @@ from borril import (
     Agent,
     BorrilClient,
     BorrilEvent,
+    BorrilRpcError,
     Gap,
     ModelPolicy,
     ModelRef,
@@ -44,7 +45,7 @@ from borril import (
     parse_wire_event,
     tool,
 )
-from borril.wire import WireError, encode_frame, read_frame
+from borril.wire import OVERLOADED_CODE, WireError, encode_frame, read_frame
 
 
 class Units(str, Enum):
@@ -927,3 +928,204 @@ class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(handlers["renamed"], [early, late])
             await agent.start()
             self.assertEqual(handlers["renamed"], [early, late])
+
+
+class TestOverloadQueueAndRetry(unittest.IsolatedAsyncioTestCase):
+    async def test_rpc_retries_overloaded_after_retry_after_ms(self) -> None:
+        client = BorrilClient(rpc_timeout=5.0)
+        attempts = 0
+        sleeps: list[float] = []
+
+        async def fake_send(
+            method: str,
+            params: dict,
+            timeout: Optional[float],
+            wait: bool,
+            *,
+            timeout_label: Optional[float] = None,
+        ) -> dict:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                raise BorrilRpcError(
+                    OVERLOADED_CODE,
+                    "overloaded",
+                    {"retry_after_ms": 20, "max_inflight": 64, "max_queued": 64},
+                )
+            return {"ok": True, "attempts": attempts}
+
+        async def fake_backoff(delay: float) -> None:
+            sleeps.append(delay)
+
+        client._send_request = fake_send  # type: ignore[method-assign]
+        client._wait_overload_backoff = fake_backoff  # type: ignore[method-assign]
+
+        result = await client._rpc("daemon.stats", {})
+        self.assertEqual(result, {"ok": True, "attempts": 3})
+        self.assertEqual(len(sleeps), 2)
+        self.assertAlmostEqual(sleeps[0], 0.02, places=4)
+        self.assertGreaterEqual(sleeps[1], sleeps[0])
+
+    async def test_rpc_raises_overloaded_after_retry_budget_exhausted(self) -> None:
+        client = BorrilClient(rpc_timeout=5.0)
+        client._max_overload_retries = 2
+        attempts = 0
+
+        async def always_overloaded(*_args: object, **_kwargs: object) -> dict:
+            nonlocal attempts
+            attempts += 1
+            raise BorrilRpcError(
+                OVERLOADED_CODE,
+                "overloaded",
+                {"retry_after_ms": 5},
+            )
+
+        async def noop_backoff(_delay: float) -> None:
+            return
+
+        client._send_request = always_overloaded  # type: ignore[method-assign]
+        client._wait_overload_backoff = noop_backoff  # type: ignore[method-assign]
+
+        with self.assertRaises(BorrilRpcError) as ctx:
+            await client._rpc("daemon.stats", {})
+        self.assertEqual(ctx.exception.code, OVERLOADED_CODE)
+        self.assertEqual(attempts, 3)
+
+    async def test_overload_backoff_respects_cancellation_and_close(self) -> None:
+        client = BorrilClient(rpc_timeout=10.0)
+        client._disconnect_event = asyncio.Event()
+        entered = asyncio.Event()
+
+        async def overloaded_once(*_args: object, **_kwargs: object) -> dict:
+            entered.set()
+            raise BorrilRpcError(
+                OVERLOADED_CODE,
+                "overloaded",
+                {"retry_after_ms": 5000},
+            )
+
+        client._send_request = overloaded_once  # type: ignore[method-assign]
+
+        task = asyncio.create_task(client._rpc("daemon.stats", {}))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=2.0)
+
+        entered.clear()
+        client._disconnect_event = asyncio.Event()
+        task2 = asyncio.create_task(client._rpc("daemon.stats", {}))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+        await client.close()
+        with self.assertRaises(ConnectionError):
+            await asyncio.wait_for(task2, timeout=2.0)
+
+    async def test_max_inflight_caps_concurrency_without_deadlocking_nested_tool_rpc(
+        self,
+    ) -> None:
+        client = BorrilClient(rpc_timeout=5.0)
+        client._apply_hello({"max_inflight_requests": 2, "protocol_version": "0.17"})
+        self.assertEqual(client.max_inflight_requests, 2)
+
+        in_flight = 0
+        peak = 0
+        gate = asyncio.Event()
+        both_inside = asyncio.Event()
+
+        async def fake_send(
+            method: str,
+            params: dict,
+            timeout: Optional[float],
+            wait: bool,
+            *,
+            timeout_label: Optional[float] = None,
+        ) -> dict:
+            nonlocal in_flight, peak
+            if method == "nested.call":
+                return {"nested": True}
+            in_flight += 1
+            peak = max(peak, in_flight)
+            if in_flight == 2:
+                both_inside.set()
+            try:
+                await gate.wait()
+                return {"ok": True}
+            finally:
+                in_flight -= 1
+
+        nested_replies: list[dict] = []
+
+        @tool
+        async def call_nested() -> dict:
+            """Call an SDK RPC while all top-level RPC slots are busy."""
+            res = await client._rpc("nested.call", {})
+            nested_replies.append(res)
+            return res
+
+        client.add_tool(call_nested)
+        client._send_request = fake_send  # type: ignore[method-assign]
+        client._writer = object()  # type: ignore[assignment]
+        replies: list[dict] = []
+
+        async def fake_write(_writer: object, _lock: object, payload: dict) -> None:
+            replies.append(payload)
+
+        with mock.patch.object(client_module, "write_frame", fake_write):
+            tasks = [
+                asyncio.create_task(client._rpc("instance.dispatch", {"i": i}))
+                for i in range(6)
+            ]
+            await asyncio.wait_for(both_inside.wait(), timeout=2.0)
+            await asyncio.sleep(0.01)
+            self.assertEqual(peak, 2)
+            await asyncio.wait_for(
+                client._handle_invoke_tool(
+                    99, {"call_id": "c1", "tool_name": "call_nested", "args": {}}
+                ),
+                timeout=2.0,
+            )
+            self.assertEqual(nested_replies, [{"nested": True}])
+            gate.set()
+            results = await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
+        self.assertEqual(len(results), 6)
+        self.assertEqual(peak, 2)
+
+    async def test_150_concurrent_runs_with_async_tool_succeed_without_overload(
+        self,
+    ) -> None:
+        count = 150
+        tool_calls = 0
+
+        @tool
+        async def ping(n: int) -> dict:
+            """Echo a ping number asynchronously.
+
+            Args:
+                n: Ping index.
+            """
+            nonlocal tool_calls
+            tool_calls += 1
+            await asyncio.sleep(0)
+            return {"pong": n}
+
+        replies: list[str | list[tuple[str, dict[str, int]]]] = []
+        for i in range(count):
+            replies.append([("ping", {"n": i})])
+            replies.append("done")
+
+        async with Agent(
+            model="scripted/m",
+            tools=[ping],
+            provider=ProviderSpec.scripted("scripted", replies),
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            self.assertIsNotNone(agent.client.max_inflight_requests)
+            results = await asyncio.gather(
+                *(agent.session(f"u{i}").run("go") for i in range(count))
+            )
+
+        self.assertEqual(len(results), count)
+        self.assertTrue(all(r.text == "done" for r in results))
+        self.assertEqual(tool_calls, count)

@@ -351,6 +351,22 @@ class TestRun(unittest.TestCase):
         self.assertEqual(own.returncode, 0, own.stderr)
         self.assertEqual(own.stdout, "Hi Bob.\n")
 
+    def test_run_loads_agent_from_directory_with_colon(self) -> None:
+        mock = self._mock(
+            [_anthropic_text("From colon dir."), _anthropic_text("Named.")]
+        )
+        colon_dir = self.dir / "runs" / "2026-12-20T10:00"
+        colon_dir.mkdir(parents=True)
+        agent_file = colon_dir / "notes_agent.py"
+        agent_file.write_text(AGENT_FILE)
+        env = _env(MOCK_URL=mock.server.base_url)
+        first = _borril("run", str(agent_file), "-m", "hi", "--temp", env=env)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(first.stdout, "From colon dir.\n")
+        second = _borril("run", f"{agent_file}:agent", "-m", "hi", "--temp", env=env)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(second.stdout, "Named.\n")
+
     def test_the_database_sits_beside_the_file_or_under_borril_home(self) -> None:
         mock = self._mock([_anthropic_text(t) for t in ("A.", "B.", "C.", "D.")])
         beside = self.dir / "notes_agent.borril.db"
