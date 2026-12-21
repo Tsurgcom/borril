@@ -588,6 +588,17 @@ impl BorrilStore for CountingStore {
             .clear_suspension_fenced(instance_id, expected_fence, events, now_ms)
             .await
     }
+    async fn append_durable_event_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        event: &HostEvent,
+        now_ms: u64,
+    ) -> Result<u64, StoreError> {
+        self.inner
+            .append_durable_event_fenced(instance_id, expected_fence, event, now_ms)
+            .await
+    }
     async fn commit_turn_fenced(
         &self,
         instance_id: &InstanceId,
@@ -1197,6 +1208,13 @@ impl BorrilStore for CountingStore {
         doc: &borril_runtime::store::NotebookDoc,
     ) -> Result<(), borril_runtime::store::StoreError> {
         self.inner.notebook_put(doc).await
+    }
+    async fn notebook_put_if_rev(
+        &self,
+        doc: &borril_runtime::store::NotebookDoc,
+        expected_rev: Option<&str>,
+    ) -> Result<bool, borril_runtime::store::StoreError> {
+        self.inner.notebook_put_if_rev(doc, expected_rev).await
     }
     async fn notebook_delete(
         &self,

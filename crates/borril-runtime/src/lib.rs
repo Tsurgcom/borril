@@ -94,7 +94,10 @@ pub use models::{
     AllowedModel, Confirmation, ConfirmationRequired, KEEP_OPTION, ModelStatus, ModelSwitch,
     SWITCH_OPTION,
 };
-pub use notebook::NotebookConfig;
+pub use notebook::{
+    FileRoot, FileRootContent, NotebookConfig, NotebookGrep, NotebookGrepMode, NotebookHandle,
+    is_notebook_path,
+};
 pub use permissions::TemplatePermissions;
 pub use plan::{MAX_PLAN_BYTES, PLAN_APPROVAL_KIND, PROPOSE_PLAN_TOOL};
 pub use plugin::{Plugin, PluginInfo, PluginRegistrar};

@@ -12,8 +12,8 @@ use borril_kernel::{
 };
 use borril_runtime::{
     AgentEvent, BorrilRuntime, CheckpointError, CommandInfo, CommandKind, CommandOutcome,
-    ConfirmationRequired, DialogAnswer, InstanceInspection, RestorePlan, RestoreRequest,
-    RuntimeError, Session, SessionInput, TurnInput,
+    ConfirmationRequired, DialogAnswer, InstanceInspection, NotebookDoc, NotebookEntry,
+    RestorePlan, RestoreRequest, RuntimeError, Session, SessionInput, TurnInput,
 };
 use borrild::methods::{Method, Notification, method_spec_by_id};
 use borrild::wire::{CONFIRMATION_REQUIRED, RpcError, WireFrame, read_frame, write_frame};
@@ -595,6 +595,115 @@ impl Link {
                     )
                     .await?;
                 Ok(reply)
+            }
+        }
+    }
+
+    /// Lists notebook document metadata for this session in path order.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the notebook cannot be read.
+    pub async fn notebook_list(&self, prefix: Option<&str>) -> Result<Vec<NotebookEntry>, String> {
+        match &self.inner {
+            Inner::Local(_, session) => session
+                .notebook_list(prefix)
+                .await
+                .map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let mut params = json!({ "instance_id": self.id.canonical() });
+                if let Some(prefix) = prefix {
+                    params["prefix"] = json!(prefix);
+                }
+                let reply = remote
+                    .call(method_name(Method::NotebookList), params)
+                    .await?;
+                let entries = reply.get("entries").cloned().unwrap_or_else(|| json!([]));
+                decode(entries)
+            }
+        }
+    }
+
+    /// Reads one notebook document for this session, or `None` when absent.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the path is invalid or the notebook cannot be read.
+    pub async fn notebook_get(&self, path: &str) -> Result<Option<NotebookDoc>, String> {
+        match &self.inner {
+            Inner::Local(_, session) => session.notebook_get(path).await.map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        method_name(Method::NotebookGet),
+                        json!({ "instance_id": self.id.canonical(), "path": path }),
+                    )
+                    .await?;
+                if !reply.get("found").and_then(Value::as_bool).unwrap_or(false) {
+                    return Ok(None);
+                }
+                let doc = reply.get("doc").cloned().unwrap_or(Value::Null);
+                decode(doc).map(Some)
+            }
+        }
+    }
+
+    /// Creates or replaces a notebook document for this session as the user.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the write is rejected or fails.
+    pub async fn notebook_put(
+        &self,
+        path: &str,
+        content: &str,
+        pinned: bool,
+    ) -> Result<NotebookDoc, String> {
+        match &self.inner {
+            Inner::Local(_, session) => session
+                .notebook_put(path, content, pinned)
+                .await
+                .map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        method_name(Method::NotebookPut),
+                        json!({
+                            "instance_id": self.id.canonical(),
+                            "path": path,
+                            "content": content,
+                            "pinned": pinned,
+                        }),
+                    )
+                    .await?;
+                let doc = reply.get("doc").cloned().unwrap_or(Value::Null);
+                decode(doc)
+            }
+        }
+    }
+
+    /// Deletes one notebook document for this session, returning whether it existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description when the path is invalid or deletion fails.
+    pub async fn notebook_delete(&self, path: &str) -> Result<bool, String> {
+        match &self.inner {
+            Inner::Local(_, session) => session
+                .notebook_delete(path)
+                .await
+                .map_err(|e| e.to_string()),
+            Inner::Remote(remote) => {
+                let reply = remote
+                    .call(
+                        method_name(Method::NotebookDelete),
+                        json!({ "instance_id": self.id.canonical(), "path": path }),
+                    )
+                    .await?;
+                Ok(reply
+                    .get("deleted")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false))
             }
         }
     }

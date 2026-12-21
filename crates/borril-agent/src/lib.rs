@@ -24,8 +24,8 @@ use borril_plugins::{Checkpoints, CodingPlugin, OsSandbox};
 use borril_runtime::builtins::READ_ARTIFACT_TOOL;
 use borril_runtime::search::WEB_SEARCH_TOOL;
 use borril_runtime::{
-    ASK_USER_TOOL, AgentDef, PROPOSE_PLAN_TOOL, PermissionMode, PermissionRule, ReasoningEffort,
-    RuleAction,
+    ASK_USER_TOOL, AgentDef, NotebookConfig, PROPOSE_PLAN_TOOL, PermissionMode, PermissionRule,
+    ReasoningEffort, RuleAction,
 };
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -226,6 +226,9 @@ pub struct AgentConfig {
     pub writable_paths: Vec<PathBuf>,
     /// The user's own hooks, which run without asking because the user wrote them.
     pub hooks: Vec<hooks::HookDef>,
+    /// Opt-in session notebook configuration (`%/...`), enabled via `agent.notebook` or
+    /// `--notebook`.
+    pub notebook: Option<NotebookConfig>,
 }
 
 impl Default for AgentConfig {
@@ -240,6 +243,7 @@ impl Default for AgentConfig {
             sandbox_network: true,
             writable_paths: Vec::new(),
             hooks: Vec::new(),
+            notebook: None,
         }
     }
 }
@@ -254,7 +258,79 @@ const KEYS: &[&str] = &[
     "sandbox_network",
     "writable_paths",
     "hooks",
+    "notebook",
 ];
+
+const NOTEBOOK_KEYS: &[&str] = &[
+    "enabled",
+    "max_files",
+    "max_file_bytes",
+    "max_total_bytes",
+    "max_pinned_bytes",
+    "route_uploads_over_bytes",
+    "expand_macros",
+    "send_file",
+];
+
+fn parse_usize(key: &str, value: &Value, positive: bool) -> Result<usize, String> {
+    let raw = value
+        .as_u64()
+        .ok_or_else(|| format!("agent.notebook.{key} must be a non-negative integer"))?;
+    let n =
+        usize::try_from(raw).map_err(|_| format!("agent.notebook.{key} is too large: {raw}"))?;
+    if positive && n == 0 {
+        return Err(format!("agent.notebook.{key} must be at least 1"));
+    }
+    Ok(n)
+}
+
+fn parse_notebook(value: &Value) -> Result<Option<NotebookConfig>, String> {
+    match value {
+        Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(NotebookConfig::default())),
+        Value::Object(table) => {
+            let mut enabled = true;
+            let mut cfg = NotebookConfig::default();
+            for (key, val) in table {
+                match key.as_str() {
+                    "enabled" => {
+                        enabled = val.as_bool().ok_or_else(|| {
+                            "agent.notebook.enabled must be true or false".to_string()
+                        })?;
+                    }
+                    "max_files" => cfg.max_files = parse_usize(key, val, true)?,
+                    "max_file_bytes" => cfg.max_file_bytes = parse_usize(key, val, true)?,
+                    "max_total_bytes" => cfg.max_total_bytes = parse_usize(key, val, true)?,
+                    "max_pinned_bytes" => cfg.max_pinned_bytes = parse_usize(key, val, false)?,
+                    "route_uploads_over_bytes" => {
+                        cfg.route_uploads_over_bytes = match val {
+                            Value::Null | Value::Bool(false) => None,
+                            other => Some(parse_usize(key, other, false)?),
+                        };
+                    }
+                    "expand_macros" => {
+                        cfg.expand_macros = val.as_bool().ok_or_else(|| {
+                            "agent.notebook.expand_macros must be true or false".to_string()
+                        })?;
+                    }
+                    "send_file" => {
+                        cfg.send_file = val.as_bool().ok_or_else(|| {
+                            "agent.notebook.send_file must be true or false".to_string()
+                        })?;
+                    }
+                    other => {
+                        return Err(format!(
+                            "unknown key 'agent.notebook.{other}'; expected one of {}",
+                            NOTEBOOK_KEYS.join(", ")
+                        ));
+                    }
+                }
+            }
+            Ok(enabled.then_some(cfg))
+        }
+        _ => Err("agent.notebook must be true, false or a table".into()),
+    }
+}
 
 fn text<'a>(key: &str, value: &'a Value) -> Result<&'a str, String> {
     value
@@ -339,6 +415,7 @@ impl AgentConfig {
                     config.writable_paths = paths;
                 }
                 "hooks" => config.hooks = hooks::parse_hooks(value)?,
+                "notebook" => config.notebook = parse_notebook(value)?,
                 other => {
                     return Err(format!(
                         "unknown key 'agent.{other}'; expected one of {}",
@@ -395,6 +472,9 @@ pub fn definition(config: &AgentConfig, model: &str, extra_plugins: &[String]) -
         .switchable_to_every_model();
     if let Some(effort) = config.effort {
         agent = agent.reasoning_effort(effort);
+    }
+    if let Some(notebook) = &config.notebook {
+        agent = agent.notebook(notebook.clone());
     }
     for plugin in extra_plugins {
         agent = agent.plugin(plugin.clone());
@@ -614,5 +694,53 @@ mod tests {
             std::fs::canonicalize(&deep).unwrap()
         );
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn notebook_boolean_and_table_configure_agent_notebook() {
+        let off = AgentConfig::from_table(&table(json!({ "notebook": false }))).unwrap();
+        assert!(off.notebook.is_none());
+
+        let on = AgentConfig::from_table(&table(json!({ "notebook": true }))).unwrap();
+        assert_eq!(on.notebook, Some(NotebookConfig::default()));
+
+        let custom = AgentConfig::from_table(&table(json!({
+            "notebook": {
+                "max_files": 25,
+                "max_file_bytes": 65536,
+                "max_total_bytes": 524288,
+                "max_pinned_bytes": 4096,
+                "route_uploads_over_bytes": false,
+                "expand_macros": false,
+                "send_file": false,
+            }
+        })))
+        .unwrap();
+        let nb = custom.notebook.as_ref().expect("notebook configured");
+        assert_eq!(nb.max_files, 25);
+        assert_eq!(nb.max_file_bytes, 65536);
+        assert_eq!(nb.max_total_bytes, 524288);
+        assert_eq!(nb.max_pinned_bytes, 4096);
+        assert_eq!(nb.route_uploads_over_bytes, None);
+        assert!(!nb.expand_macros);
+        assert!(!nb.send_file);
+
+        let disabled_table = AgentConfig::from_table(&table(json!({
+            "notebook": { "enabled": false }
+        })))
+        .unwrap();
+        assert!(disabled_table.notebook.is_none());
+
+        for bad in [
+            json!({ "notebook": "yes" }),
+            json!({ "notebook": { "unknown_key": 1 } }),
+            json!({ "notebook": { "max_files": 0 } }),
+            json!({ "notebook": { "send_file": "true" } }),
+        ] {
+            assert!(
+                AgentConfig::from_table(&table(bad.clone())).is_err(),
+                "{bad}"
+            );
+        }
     }
 }

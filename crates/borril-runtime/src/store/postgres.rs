@@ -1655,6 +1655,36 @@ impl BorrilStore for PostgresStore {
         tx.commit().await.map_err(map_pg_err)
     }
 
+    async fn append_durable_event_fenced(
+        &self,
+        instance_id: &InstanceId,
+        expected_fence: u64,
+        event: &HostEvent,
+        now_ms: u64,
+    ) -> Result<u64, StoreError> {
+        let id_str = instance_id.canonical();
+        let mut client = self.pool.get().await?;
+        let tx = client.transaction().await.map_err(map_pg_err)?;
+        let (mut next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence).await?;
+        let assigned = next_event_seq;
+        insert_outbox_events(
+            &tx,
+            &id_str,
+            &mut next_event_seq,
+            std::slice::from_ref(event),
+            now_ms,
+        )
+        .await?;
+        tx.execute(
+            "UPDATE instances SET next_event_seq = $2 WHERE instance_id = $1",
+            &[&id_str, &(next_event_seq as i64)],
+        )
+        .await
+        .map_err(map_pg_err)?;
+        tx.commit().await.map_err(map_pg_err)?;
+        Ok(assigned)
+    }
+
     async fn persist_judge_wait_fenced(
         &self,
         instance_id: &InstanceId,
@@ -2397,6 +2427,15 @@ impl BorrilStore for PostgresStore {
              SELECT $1, seq, turn_id, kind_json, metadata_json, created_at_ms
              FROM frame_entries WHERE instance_id = $2 AND seq >= $3",
             &[&dst_id, &src_id, &checkpoint_seq],
+        )
+        .await
+        .map_err(map_pg_err)?;
+        tx.execute(
+            "INSERT INTO notebook_files
+             (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
+             SELECT $1, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms
+             FROM notebook_files WHERE instance_id = $2",
+            &[&dst_id, &src_id],
         )
         .await
         .map_err(map_pg_err)?;
@@ -3842,6 +3881,66 @@ impl BorrilStore for PostgresStore {
             .await
             .map_err(map_pg_err)?;
         Ok(())
+    }
+
+    async fn notebook_put_if_rev(
+        &self,
+        doc: &NotebookDoc,
+        expected_rev: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let Some(expected) = expected_rev else {
+            self.notebook_put(doc).await?;
+            return Ok(true);
+        };
+        let client = self.pool.get().await?;
+        let changed = if expected.is_empty() {
+            client
+                .execute(
+                    "INSERT INTO notebook_files
+                     (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                     ON CONFLICT (instance_id, path) DO NOTHING",
+                    &[
+                        &doc.instance_id,
+                        &doc.path,
+                        &doc.content,
+                        &(doc.byte_len as i64),
+                        &doc.rev,
+                        &doc.pinned,
+                        &doc.last_writer.as_str(),
+                        &(doc.created_at_ms as i64),
+                        &(doc.updated_at_ms as i64),
+                    ],
+                )
+                .await
+                .map_err(map_pg_err)?
+        } else {
+            client
+                .execute(
+                    "UPDATE notebook_files SET
+                         content       = $3,
+                         byte_len      = $4,
+                         rev           = $5,
+                         pinned        = $6,
+                         last_writer   = $7,
+                         updated_at_ms = $8
+                     WHERE instance_id = $1 AND path = $2 AND rev = $9",
+                    &[
+                        &doc.instance_id,
+                        &doc.path,
+                        &doc.content,
+                        &(doc.byte_len as i64),
+                        &doc.rev,
+                        &doc.pinned,
+                        &doc.last_writer.as_str(),
+                        &(doc.updated_at_ms as i64),
+                        &expected,
+                    ],
+                )
+                .await
+                .map_err(map_pg_err)?
+        };
+        Ok(changed > 0)
     }
 
     async fn notebook_delete(

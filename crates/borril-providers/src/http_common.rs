@@ -1005,6 +1005,64 @@ fn render_structured_tool_object(map: &Map<String, Value>) -> Option<String> {
         return Some(format!("{header}\n{}", body.trim_end_matches('\n')));
     }
 
+    if let (Some(path), Some(content)) = (
+        map.get("path").and_then(Value::as_str),
+        map.get("content").and_then(Value::as_str),
+    ) && map.get("outline").and_then(Value::as_bool) == Some(true)
+        && map.contains_key("total_lines")
+    {
+        let total = map.get("total_lines").and_then(Value::as_u64).unwrap_or(0);
+        let symbols = map.get("symbols").and_then(Value::as_u64).unwrap_or(0);
+        let mut header = format!("path: {path} (outline: {symbols} symbols, {total} lines");
+        if let Some(rev) = map.get("rev").and_then(Value::as_str) {
+            header.push_str(&format!("; rev={rev}"));
+        }
+        if map.get("truncated").and_then(Value::as_bool) == Some(true) {
+            header.push_str("; truncated=true");
+        }
+        header.push(')');
+        let body = strip_read_line_padding(content);
+        if body.is_empty() {
+            return Some(header);
+        }
+        return Some(format!("{header}\n{}", body.trim_end_matches('\n')));
+    }
+
+    if let (Some(path), Some(content), Some(ranges)) = (
+        map.get("path").and_then(Value::as_str),
+        map.get("content").and_then(Value::as_str),
+        map.get("ranges").and_then(Value::as_array),
+    ) && map.contains_key("total_lines")
+    {
+        let total = map.get("total_lines").and_then(Value::as_u64).unwrap_or(0);
+        let spans: Vec<String> = ranges
+            .iter()
+            .filter_map(|item| {
+                let pair = item.as_array()?;
+                let s = pair.first()?.as_u64()?;
+                let e = pair.get(1)?.as_u64()?;
+                Some(if s == e {
+                    s.to_string()
+                } else {
+                    format!("{s}-{e}")
+                })
+            })
+            .collect();
+        let mut header = format!("path: {path} (ranges {} of {total}", spans.join(", "));
+        if let Some(rev) = map.get("rev").and_then(Value::as_str) {
+            header.push_str(&format!("; rev={rev}"));
+        }
+        if map.get("truncated").and_then(Value::as_bool) == Some(true) {
+            header.push_str("; truncated=true");
+        }
+        header.push(')');
+        let body = strip_read_line_padding(content);
+        if body.is_empty() {
+            return Some(header);
+        }
+        return Some(format!("{header}\n{}", body.trim_end_matches('\n')));
+    }
+
     if let Some(output) = map.get("output").and_then(Value::as_str)
         && (map.contains_key("exit_code") || map.contains_key("status"))
     {
@@ -1046,7 +1104,6 @@ fn render_structured_tool_object(map: &Map<String, Value>) -> Option<String> {
 
     for list_key in ["results", "files", "entries"] {
         if let Some(arr) = map.get(list_key).and_then(Value::as_array)
-            && !arr.is_empty()
             && arr.iter().all(Value::is_string)
         {
             let mut meta = Vec::new();
@@ -1083,18 +1140,28 @@ fn render_structured_tool_object(map: &Map<String, Value>) -> Option<String> {
                 out.push_str(&meta.join(" | "));
                 out.push('\n');
             }
-            let mode = map.get("mode").and_then(Value::as_str);
-            if list_key == "results" && !matches!(mode, Some("count" | "files_with_matches")) {
-                let known = map
-                    .get("paths")
-                    .and_then(Value::as_array)
-                    .map(|paths| paths.iter().filter_map(Value::as_str).collect());
-                render_grouped_results(arr, known, &mut out);
+            if arr.is_empty() {
+                let empty_label = if list_key == "entries" {
+                    "(empty)"
+                } else {
+                    "(no matches)"
+                };
+                out.push_str(empty_label);
+                out.push('\n');
             } else {
-                for item in arr {
-                    if let Some(s) = item.as_str() {
-                        out.push_str(s);
-                        out.push('\n');
+                let mode = map.get("mode").and_then(Value::as_str);
+                if list_key == "results" && !matches!(mode, Some("count" | "files_with_matches")) {
+                    let known = map
+                        .get("paths")
+                        .and_then(Value::as_array)
+                        .map(|paths| paths.iter().filter_map(Value::as_str).collect());
+                    render_grouped_results(arr, known, &mut out);
+                } else {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            out.push_str(s);
+                            out.push('\n');
+                        }
                     }
                 }
             }
@@ -1184,7 +1251,8 @@ pub fn render_fragment_text(frag: &ContextFragment) -> String {
     match frag.kind {
         FragmentKind::HostTruthDiff => format!("Updated host state: {}", frag.text),
         FragmentKind::ProfileUpdate => format!("Core profile updated: {}", frag.text),
-        FragmentKind::TurnAborted
+        FragmentKind::NotebookDiff
+        | FragmentKind::TurnAborted
         | FragmentKind::GateFeedback
         | FragmentKind::VaultRecall
         | FragmentKind::CompactionSummary
@@ -2494,5 +2562,59 @@ mod tests {
             other => panic!("expected TransientNetwork, got {other:?}"),
         }
         server.abort();
+    }
+
+    #[test]
+    fn format_value_text_compacts_ranges_outline_and_empty_lists() {
+        let ranges = json!({
+            "path": "src/lib.rs",
+            "rev": "abcd1234",
+            "ranges": [[1, 3], [50, 50]],
+            "total_lines": 200,
+            "truncated": false,
+            "content": "1\tuse std::io;\n2\tfn a() {}\n3\t\n...\n50\tfn b() {}\n",
+        });
+        assert_eq!(
+            format_value_text(&ranges),
+            "path: src/lib.rs (ranges 1-3, 50 of 200; rev=abcd1234)\n\
+             1\tuse std::io;\n\
+             2\tfn a() {}\n\
+             3\t\n\
+             ...\n\
+             50\tfn b() {}"
+        );
+
+        let outline = json!({
+            "path": "src/lib.rs",
+            "rev": "abcd1234",
+            "outline": true,
+            "symbols": 2,
+            "total_lines": 200,
+            "truncated": false,
+            "content": "1\tpub struct App {\n40\timpl App {\n",
+        });
+        assert_eq!(
+            format_value_text(&outline),
+            "path: src/lib.rs (outline: 2 symbols, 200 lines; rev=abcd1234)\n\
+             1\tpub struct App {\n\
+             40\timpl App {"
+        );
+
+        let empty_grep = json!({
+            "mode": "files_with_matches",
+            "results": [],
+            "truncated": false,
+        });
+        assert_eq!(
+            format_value_text(&empty_grep),
+            "mode: files_with_matches\n(no matches)"
+        );
+
+        let empty_list = json!({
+            "path": ".",
+            "entries": [],
+            "truncated": false,
+        });
+        assert_eq!(format_value_text(&empty_list), "path: .\n(empty)");
     }
 }

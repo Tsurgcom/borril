@@ -41,6 +41,7 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         state.active_turn = None;
         state.pending_steers.clear();
         state.pending_notices.clear();
+        state.pending_notebook_diffs.clear();
         return vec![Effect::AbortOnFenceLost];
     }
 
@@ -64,6 +65,7 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
         }
         KernelEvent::SteeringArrived(steer) => handle_steering(state, steer),
         KernelEvent::NoticeArrived(notice) => handle_notice(state, notice),
+        KernelEvent::NotebookDiffArrived(diff) => handle_notebook_diff(state, diff),
         KernelEvent::SteersRecovered { turn_id, steers } => {
             handle_steers_recovered(state, turn_id, steers)
         }
@@ -1105,6 +1107,21 @@ fn drain_steers_into_frame(state: &mut InstanceState, turn_id: &str) -> Vec<Fram
         ));
         state.history_version += 1;
     }
+    while let Some(diff) = state.pending_notebook_diffs.pop_front() {
+        entries.push(state.frame.push(
+            turn_id.to_string(),
+            FrameEntryKind::NotebookDiff {
+                path: diff.path,
+                rev: diff.rev,
+                diff: diff.diff,
+            },
+            EntryMetadata {
+                timestamp_ms: Some(diff.timestamp_ms),
+                ..Default::default()
+            },
+        ));
+        state.history_version += 1;
+    }
     entries
 }
 
@@ -1146,6 +1163,27 @@ fn plan_mode_notice(state: &mut InstanceState, turn_id: &str) -> Option<FrameEnt
 
 fn handle_notice(state: &mut InstanceState, notice: crate::types::HostNotice) -> Vec<Effect> {
     state.pending_notices.push_back(notice);
+    if state.active_turn.is_some() || state.suspended.is_some() {
+        return Vec::new();
+    }
+    let Some(turn_id) = state.frame.entries().last().map(|e| e.turn_id.clone()) else {
+        return Vec::new();
+    };
+    let entries = drain_steers_into_frame(state, &turn_id);
+    vec![Effect::PersistFrameAppend {
+        fence: state.fence,
+        entries,
+    }]
+}
+
+fn handle_notebook_diff(
+    state: &mut InstanceState,
+    diff: crate::types::NotebookDiff,
+) -> Vec<Effect> {
+    if state.needs_epoch_context() {
+        return Vec::new();
+    }
+    state.pending_notebook_diffs.push_back(diff);
     if state.active_turn.is_some() || state.suspended.is_some() {
         return Vec::new();
     }

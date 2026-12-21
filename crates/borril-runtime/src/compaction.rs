@@ -1267,6 +1267,16 @@ fn format_entry_line(entry: &FrameEntry, max_chars: usize) -> Option<String> {
                 truncate_chars(&diff.to_string(), max_chars)
             )
         }
+        FrameEntryKind::NotebookDiff { path, rev, diff } => {
+            let rev_part = rev
+                .as_deref()
+                .map(|r| format!(" rev={r}"))
+                .unwrap_or_default();
+            format!(
+                "notebook_diff({path}{rev_part}): {}",
+                truncate_chars(diff.trim(), max_chars)
+            )
+        }
         FrameEntryKind::ProfilePatchNotice { patch } => {
             format!(
                 "profile_patch: {}",

@@ -138,65 +138,110 @@ impl StreamMasker {
     }
 }
 
-pub(crate) fn clean_terminal_noise(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut stripped = String::with_capacity(input.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b && i + 1 < bytes.len() {
-            match bytes[i + 1] {
-                b'[' => {
-                    i += 2;
-                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
-                        i += 1;
+#[derive(Clone, Copy)]
+enum EscapeState {
+    Normal,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+}
+
+struct TerminalNoiseFilter {
+    state: EscapeState,
+    line: Vec<u8>,
+    pending_cr: bool,
+}
+
+impl TerminalNoiseFilter {
+    fn new() -> Self {
+        Self {
+            state: EscapeState::Normal,
+            line: Vec::new(),
+            pending_cr: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(&[u8])) {
+        for &b in bytes {
+            match self.state {
+                EscapeState::Normal => {
+                    if b == 0x1b {
+                        self.state = EscapeState::Esc;
+                    } else {
+                        self.push_plain(b, &mut emit);
                     }
-                    if i < bytes.len() {
-                        i += 1;
-                    }
-                    continue;
                 }
-                b']' => {
-                    i += 2;
-                    while i < bytes.len() {
-                        if bytes[i] == 0x07 {
-                            i += 1;
-                            break;
+                EscapeState::Esc => match b {
+                    b'[' => self.state = EscapeState::Csi,
+                    b']' => self.state = EscapeState::Osc,
+                    _ => {
+                        self.state = EscapeState::Normal;
+                        self.push_plain(0x1b, &mut emit);
+                        if b == 0x1b {
+                            self.state = EscapeState::Esc;
+                        } else {
+                            self.push_plain(b, &mut emit);
                         }
-                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
-                            i += 2;
-                            break;
-                        }
-                        i += 1;
                     }
-                    continue;
+                },
+                EscapeState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.state = EscapeState::Normal;
+                    }
                 }
-                _ => {}
+                EscapeState::Osc => {
+                    if b == 0x07 {
+                        self.state = EscapeState::Normal;
+                    } else if b == 0x1b {
+                        self.state = EscapeState::OscEsc;
+                    }
+                }
+                EscapeState::OscEsc => {
+                    if b == b'\\' {
+                        self.state = EscapeState::Normal;
+                    } else if b != 0x1b {
+                        self.state = EscapeState::Osc;
+                    }
+                }
             }
         }
-        let ch = input[i..].chars().next().unwrap();
-        stripped.push(ch);
-        i += ch.len_utf8();
     }
 
-    if !stripped.contains('\r') {
-        return stripped;
-    }
-
-    let mut out = String::with_capacity(stripped.len());
-    for chunk in stripped.split_inclusive('\n') {
-        let (body, nl) = match chunk.strip_suffix('\n') {
-            Some(b) => (b, "\n"),
-            None => (chunk, ""),
-        };
-        let body = body.strip_suffix('\r').unwrap_or(body);
-        if let Some((_, last)) = body.rsplit_once('\r') {
-            out.push_str(last);
-        } else {
-            out.push_str(body);
+    fn push_plain(&mut self, b: u8, emit: &mut impl FnMut(&[u8])) {
+        if b == b'\r' {
+            self.pending_cr = true;
+            return;
         }
-        out.push_str(nl);
+        if b == b'\n' {
+            self.pending_cr = false;
+            self.line.push(b'\n');
+            emit(&self.line);
+            self.line.clear();
+            return;
+        }
+        if self.pending_cr {
+            self.pending_cr = false;
+            self.line.clear();
+        }
+        self.line.push(b);
+        if self.line.len() >= MAX_PARTIAL_LINE {
+            emit(&self.line);
+            self.line.clear();
+        }
     }
-    out
+
+    fn finish(&mut self, mut emit: impl FnMut(&[u8])) {
+        if matches!(self.state, EscapeState::Esc) {
+            self.push_plain(0x1b, &mut emit);
+            self.state = EscapeState::Normal;
+        }
+        self.pending_cr = false;
+        if !self.line.is_empty() {
+            emit(&self.line);
+            self.line.clear();
+        }
+    }
 }
 
 pub(crate) fn collect_output(
@@ -210,17 +255,9 @@ pub(crate) fn collect_output(
     let mut head: Vec<u8> = Vec::new();
     let mut tail: VecDeque<u8> = VecDeque::new();
     let mut total = 0usize;
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        };
-        on_chunk(&buf[..n]);
-        total += n;
-        let mut chunk = &buf[..n];
+    let mut filter = TerminalNoiseFilter::new();
+    let mut push_clean = |mut chunk: &[u8]| {
+        total += chunk.len();
         if head.len() < head_cap {
             let take = (head_cap - head.len()).min(chunk.len());
             head.extend_from_slice(&chunk[..take]);
@@ -231,11 +268,23 @@ pub(crate) fn collect_output(
             let excess = tail.len() - tail_cap;
             tail.drain(..excess);
         }
+    };
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        on_chunk(&buf[..n]);
+        filter.push(&buf[..n], &mut push_clean);
     }
+    filter.finish(&mut push_clean);
     let tail: Vec<u8> = tail.into();
     if total <= max {
         head.extend_from_slice(&tail);
-        return (clean_terminal_noise(&String::from_utf8_lossy(&head)), total);
+        return (String::from_utf8_lossy(&head).into_owned(), total);
     }
     let (head_end, tail_start) = if align_lines {
         let head_end = match head.iter().rposition(|b| *b == b'\n') {
@@ -262,9 +311,9 @@ pub(crate) fn collect_output(
     let (head, tail) = (&head[..head_end], &tail[tail_start..]);
     let text = format!(
         "{}\n[output truncated: {} of {total} bytes omitted]\n{}",
-        clean_terminal_noise(&String::from_utf8_lossy(head)),
+        String::from_utf8_lossy(head),
         total - head.len() - tail.len(),
-        clean_terminal_noise(&String::from_utf8_lossy(tail))
+        String::from_utf8_lossy(tail)
     );
     (text, total)
 }
@@ -415,5 +464,43 @@ mod tests {
             cleaned,
             "Compiling app v1.0\nDownloading 100%\nerror: failed\n"
         );
+    }
+
+    #[test]
+    fn heavy_cr_progress_and_ansi_noise_clean_before_truncation_cap() {
+        let mut raw = String::new();
+        for i in 0..1000 {
+            raw.push_str(&format!(
+                "\x1b[1;32mProgress\x1b[0m frame {i:04} [##########]\r"
+            ));
+        }
+        raw.push_str("Progress complete\n");
+        raw.push_str("\x1b[31merror[E0308]\x1b[0m: mismatched types at src/lib.rs:42\n");
+        assert!(raw.len() > 32_000);
+        let (cleaned, total) = collect_output(raw.as_bytes(), 1024, true, |_| {});
+        assert_eq!(
+            cleaned,
+            "Progress complete\nerror[E0308]: mismatched types at src/lib.rs:42\n"
+        );
+        assert_eq!(total, cleaned.len());
+    }
+
+    #[test]
+    fn streaming_ansi_and_crlf_handle_chunk_boundaries() {
+        struct OneByteReader<'a>(&'a [u8]);
+        impl Read for OneByteReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0.is_empty() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.0[0];
+                self.0 = &self.0[1..];
+                Ok(1)
+            }
+        }
+        let raw = b"\x1b[1;34mhello\x1b[0m\r\nstep 1\rstep 2\x1b]0;title\x1b\\\nend";
+        let (cleaned, total) = collect_output(OneByteReader(raw), 1024, true, |_| {});
+        assert_eq!(cleaned, "hello\nstep 2\nend");
+        assert_eq!(total, cleaned.len());
     }
 }

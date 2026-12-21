@@ -114,6 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 - `providers_from_catalog()` registers every catalog provider whose key is set (`OPENAI_API_KEY`, ...). Without the key a turn fails with `UnknownProvider("openai")`.
 - Without `sqlite_file` (or `store`) state is in memory and lost on exit.
+- Opt-in session notebook: `.with_notebook()` or `.notebook(NotebookConfig::default().route_uploads_over_bytes(Some(16 * 1024)).expand_macros(true))` on `AgentDef`; pair with `CodingPlugin` or `SandboxPlugin` for `%/` routing and `copy`/`move`/`send_file` (text `"utf-8"` or binary `"base64"` via `AgentEvent::FileSent` + `runtime.load_artifact`), gate zero-cost proactive wakes with `ProactiveSettings::from_notebook(every, "heartbeat.md")`, and manage documents via `Session::notebook_*` (including optimistic CAS `notebook_put_if_rev`).
 - Build the runtime once. `BorrilRuntime` and `Session` are cheap to clone: put the runtime in your web framework's shared state and call `runtime.session("support", user_id)` per request. Call `runtime.shutdown().await` on exit so running turns reach a safe point.
 
 ## Tools

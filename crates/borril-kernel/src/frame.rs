@@ -109,6 +109,12 @@ pub enum FrameEntryKind {
     HostTruthDiff {
         diff: Value,
     },
+    NotebookDiff {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rev: Option<String>,
+        diff: String,
+    },
     ProfilePatchNotice {
         patch: ProfilePatch,
     },
@@ -614,6 +620,9 @@ pub(crate) fn estimate_entry_tokens(entry: &FrameEntry) -> u32 {
             res.call_id.len() + res.tool_name.len() + json_byte_len(&res.content) + att_bytes + 8
         }
         FrameEntryKind::HostTruthDiff { diff } => json_byte_len(diff),
+        FrameEntryKind::NotebookDiff { path, rev, diff } => {
+            path.len() + rev.as_ref().map_or(0, String::len) + diff.len() + 24
+        }
         FrameEntryKind::ProfilePatchNotice { patch } => match patch {
             ProfilePatch::Upsert { slot, key, value } => slot.len() + key.len() + value.len() + 8,
             ProfilePatch::Retire { slot, key } => slot.len() + key.len() + 8,
@@ -771,22 +780,41 @@ pub const PRUNE_MIN_BYTES: usize = 1_024;
 const ESTIMATED_STUB_TOKENS: u32 = 80;
 const MIN_PRUNE_SAVINGS_TOKENS: u32 = 2_000;
 
+fn canonical_prune_path(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("/workspace/")
+        .or_else(|| trimmed.strip_prefix("./"))
+        .unwrap_or(trimmed);
+    stripped.trim_start_matches("./")
+}
+
 fn extract_call_target(tool_name: &str, args: &Value) -> Option<String> {
     let obj = args.as_object()?;
     let raw = match tool_name {
-        "read" | "view_image" | "write" | "edit" | "edit_lines" | "multi_edit"
-        | "multi_edit_lines" | "list" => {
+        "read" | "read_file" | "view_image" | "write" | "write_file" | "edit" | "edit_file"
+        | "edit_lines" | "multi_edit" | "multi_edit_lines" | "list" | "list_files"
+        | "send_file" => {
             let path = obj.get("path").and_then(Value::as_str)?;
-            if tool_name == "read"
-                && let Some(offset) = obj.get("offset").and_then(Value::as_u64)
-            {
-                match obj.get("limit").and_then(Value::as_u64) {
-                    Some(limit) => format!("{path}:{offset}-{}", offset.saturating_add(limit)),
-                    None => format!("{path}:{offset}+"),
+            if matches!(tool_name, "read" | "read_file") {
+                if obj.get("outline").and_then(Value::as_bool) == Some(true) {
+                    format!("{path} (outline)")
+                } else if let Some(offset) = obj.get("offset").and_then(Value::as_u64) {
+                    match obj.get("limit").and_then(Value::as_u64) {
+                        Some(limit) => format!("{path}:{offset}-{}", offset.saturating_add(limit)),
+                        None => format!("{path}:{offset}+"),
+                    }
+                } else {
+                    path.to_string()
                 }
             } else {
                 path.to_string()
             }
+        }
+        "copy" | "move" => {
+            let from = obj.get("from").and_then(Value::as_str)?;
+            let to = obj.get("to").and_then(Value::as_str)?;
+            format!("{from} -> {to}")
         }
         "bash" => obj.get("command").and_then(Value::as_str)?.to_string(),
         "grep" | "glob" => {
@@ -978,19 +1006,42 @@ pub fn select_mechanical_pruning(
             && let Some((tool, args)) = call_args.get(res.call_id.as_str())
         {
             match *tool {
-                "read" | "view_image" | "write" | "edit" | "edit_lines" | "multi_edit"
-                | "multi_edit_lines" => {
+                "read" | "read_file" | "view_image" | "write" | "write_file" | "edit"
+                | "edit_file" | "edit_lines" | "multi_edit" | "multi_edit_lines" => {
                     if let Some(path) = args.get("path").and_then(Value::as_str) {
+                        let key = canonical_prune_path(path).to_string();
                         latest_file_touch
-                            .entry(path.to_string())
+                            .entry(key)
                             .and_modify(|s| *s = (*s).max(entry.seq))
                             .or_insert(entry.seq);
                     }
                 }
-                "list" | "glob" => {
+                "copy" => {
+                    if let Some(to) = args.get("to").and_then(Value::as_str) {
+                        let key = canonical_prune_path(to).to_string();
+                        latest_file_touch
+                            .entry(key)
+                            .and_modify(|s| *s = (*s).max(entry.seq))
+                            .or_insert(entry.seq);
+                    }
+                }
+                "move" => {
+                    for field in ["from", "to"] {
+                        if let Some(path) = args.get(field).and_then(Value::as_str) {
+                            let key = canonical_prune_path(path).to_string();
+                            latest_file_touch
+                                .entry(key)
+                                .and_modify(|s| *s = (*s).max(entry.seq))
+                                .or_insert(entry.seq);
+                        }
+                    }
+                }
+                "list" | "list_files" | "glob" => {
                     let key = format!(
                         "{tool}:{}:{}",
-                        args.get("path").and_then(Value::as_str).unwrap_or("."),
+                        canonical_prune_path(
+                            args.get("path").and_then(Value::as_str).unwrap_or(".")
+                        ),
                         args.get("pattern").and_then(Value::as_str).unwrap_or("")
                     );
                     latest_list_touch
@@ -1026,16 +1077,17 @@ pub fn select_mechanical_pruning(
         }
         let args = call_args.get(res.call_id.as_str()).map(|(_, a)| *a);
         let superseded = match (res.tool_name.as_str(), args) {
-            ("read" | "view_image", Some(a)) => a
+            ("read" | "read_file" | "view_image", Some(a)) => a
                 .get("path")
                 .and_then(Value::as_str)
+                .map(canonical_prune_path)
                 .and_then(|p| latest_file_touch.get(p))
                 .is_some_and(|&latest| latest > entry.seq),
-            ("list" | "glob", Some(a)) => {
+            ("list" | "list_files" | "glob", Some(a)) => {
                 let key = format!(
                     "{}:{}:{}",
                     res.tool_name,
-                    a.get("path").and_then(Value::as_str).unwrap_or("."),
+                    canonical_prune_path(a.get("path").and_then(Value::as_str).unwrap_or(".")),
                     a.get("pattern").and_then(Value::as_str).unwrap_or("")
                 );
                 latest_list_touch
@@ -1681,6 +1733,28 @@ pub fn project_request(
                         kind: FragmentKind::HostTruthDiff,
                         role: FragmentRole::Developer,
                         text: diff.to_string(),
+                    })],
+                    repair_id: None,
+                });
+            }
+            FrameEntryKind::NotebookDiff { path, rev, diff } => {
+                let header = match rev {
+                    Some(rev) => format!("Pinned notebook `{path}` updated by host (rev={rev}):"),
+                    None => format!("Pinned notebook `{path}` updated by host:"),
+                };
+                let body = neutralise_wrapper_tags(diff);
+                let text = if body.is_empty() {
+                    header
+                } else {
+                    format!("{header}\n{body}")
+                };
+                messages.push(ProjectedMessage {
+                    seq: entry.seq,
+                    role: ProjectedRole::SystemDelta,
+                    blocks: vec![ProjectedBlock::Fragment(ContextFragment {
+                        kind: FragmentKind::NotebookDiff,
+                        role: FragmentRole::Developer,
+                        text,
                     })],
                     repair_id: None,
                 });

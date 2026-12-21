@@ -271,6 +271,7 @@ impl AgentEventSubscription {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LiveStreamItem {
     Event(LiveStreamEvent),
@@ -528,6 +529,11 @@ pub enum ActorCommand {
     },
     Notice {
         notice: borril_kernel::HostNotice,
+        reply: SteerReply,
+        _residency_guard: OwnedRwLockReadGuard<()>,
+    },
+    NotebookDiff {
+        diff: borril_kernel::NotebookDiff,
         reply: SteerReply,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
@@ -1389,7 +1395,8 @@ impl<'a> ActorDriver<'a> {
         match &cmd {
             ActorCommand::MailboxWake { .. }
             | ActorCommand::Steer { .. }
-            | ActorCommand::Notice { .. } => self.handle_message_command(state, cmd).await,
+            | ActorCommand::Notice { .. }
+            | ActorCommand::NotebookDiff { .. } => self.handle_message_command(state, cmd).await,
             ActorCommand::HeadMove { .. } => self.handle_head_move_command(state, cmd).await,
             ActorCommand::Resume { .. } | ActorCommand::Cancel { .. } => {
                 self.handle_resume_command(state, cmd).await
@@ -1516,6 +1523,14 @@ impl<'a> ActorDriver<'a> {
             }
             ActorCommand::Notice { notice, reply, .. } => {
                 let effects = borril_kernel::step(state, KernelEvent::NoticeArrived(notice));
+                let done = self.drive_effects(state, effects, false).await;
+                if let Some(sender) = take_reply(&reply) {
+                    let _ = sender.send(true);
+                }
+                done
+            }
+            ActorCommand::NotebookDiff { diff, reply, .. } => {
+                let effects = borril_kernel::step(state, KernelEvent::NotebookDiffArrived(diff));
                 let done = self.drive_effects(state, effects, false).await;
                 if let Some(sender) = take_reply(&reply) {
                     let _ = sender.send(true);
@@ -3035,7 +3050,17 @@ impl<'a> ActorDriver<'a> {
                                 now_epoch_ms(),
                             )
                             .await;
-                            let bookmark_manifest = render_bookmark_manifest(&bookmarks);
+                            let notebook_manifest = store
+                                .notebook_list(&instance_id, None)
+                                .await
+                                .ok()
+                                .and_then(|entries| {
+                                    crate::notebook::render_compaction_notebook_manifest(&entries)
+                                });
+                            let bookmark_manifest = crate::notebook::combine_compaction_manifests(
+                                render_bookmark_manifest(&bookmarks),
+                                notebook_manifest,
+                            );
                             let out = match run_compaction_pipeline(
                                 CompactionPipeline {
                                     conversation_provider,
@@ -3337,6 +3362,7 @@ impl<'a> ActorDriver<'a> {
                 self.exec.cancel_all_inflight().await;
                 if let Some(rt) = self.handles.runtime.upgrade() {
                     rt.park_notices(&state.id, state.pending_notices.drain(..));
+                    rt.park_notebook_diffs(&state.id, state.pending_notebook_diffs.drain(..));
                     let _inst_lock = rt.acquire_instance_lock(&state.id).await;
                     self.cleanup.remove_now().await;
                     drop(_inst_lock);
@@ -3357,6 +3383,7 @@ impl<'a> ActorDriver<'a> {
 
                 let inst_lock = if let Some(rt) = self.handles.runtime.upgrade() {
                     rt.park_notices(&state.id, state.pending_notices.drain(..));
+                    rt.park_notebook_diffs(&state.id, state.pending_notebook_diffs.drain(..));
                     Some(rt.acquire_instance_lock(&state.id).await)
                 } else {
                     None
@@ -3697,6 +3724,18 @@ async fn run_instance_actor_inner(
         .unwrap_or_default();
     for notice in parked {
         let effects = borril_kernel::step(&mut state, KernelEvent::NoticeArrived(notice));
+        if driver.drive_effects(&mut state, effects, false).await {
+            return;
+        }
+    }
+
+    let parked_diffs = handles
+        .runtime
+        .upgrade()
+        .map(|rt| rt.take_parked_notebook_diffs(&state.id))
+        .unwrap_or_default();
+    for diff in parked_diffs {
+        let effects = borril_kernel::step(&mut state, KernelEvent::NotebookDiffArrived(diff));
         if driver.drive_effects(&mut state, effects, false).await {
             return;
         }
@@ -4150,15 +4189,20 @@ async fn epoch_facts_at(state: &InstanceState, handles: &ActorHandles, now_ms: u
     let mut facts =
         crate::prompts::epoch_facts(&handles.template.session_context, name.as_deref(), now_ms)
             .await;
-    if let Some(ref cfg) = handles.template.notebook
-        && let Ok(pinned) = handles.store.notebook_pinned(&state.id).await
-    {
-        facts
-            .environment
-            .extend(crate::notebook::render_pinned_epoch_lines(
-                &pinned,
-                cfg.max_pinned_bytes,
-            ));
+    if let Some(ref cfg) = handles.template.notebook {
+        if let Ok(pinned) = handles.store.notebook_pinned(&state.id).await {
+            facts
+                .environment
+                .extend(crate::notebook::render_pinned_epoch_lines(
+                    &pinned,
+                    cfg.max_pinned_bytes,
+                ));
+        }
+        if let Ok(entries) = handles.store.notebook_list(&state.id, None).await
+            && let Some(line) = crate::notebook::render_unpinned_epoch_manifest(&entries)
+        {
+            facts.environment.push(line);
+        }
     }
     facts
 }

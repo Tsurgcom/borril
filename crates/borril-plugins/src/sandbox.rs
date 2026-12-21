@@ -6,12 +6,17 @@ pub use workspace::{SweepReport, WorkspaceLease};
 
 use crate::bwrap::{self, ProbeError};
 use crate::filetools::{
-    self, ListCollector, MAX_LIST_ENTRIES, ReplaceError, SNIFF_BYTES, TextReadOptions,
-    looks_binary, with_diff, workspace_path,
+    self, LineRange, ListCollector, MAX_LIST_ENTRIES, ReadCollector, ReadMode, ReplaceError,
+    SNIFF_BYTES, TextReadOptions, looks_binary, validate_read_mode, with_diff, workspace_path,
 };
 use crate::fsutil::write_atomic_in_dir;
+use async_trait::async_trait;
 use borril_kernel::{InstanceId, Permission, TrustLevel};
-use borril_runtime::{Plugin, PluginRegistrar, ToolCx, ToolDetail, ToolError, ToolOutput, tool_fn};
+use borril_runtime::text_edit::TextReplacement;
+use borril_runtime::{
+    FileRoot, FileRootContent, Plugin, PluginRegistrar, ToolCx, ToolDetail, ToolError, ToolOutput,
+    is_notebook_path, tool_fn,
+};
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
 use limits::{
@@ -41,6 +46,123 @@ const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_READ_BYTES: usize = 64 * 1024;
 const DEFAULT_READ_LINES: usize = 2000;
 const MAX_LIST_DEPTH: usize = 8;
+const COVERED_NOTEBOOK_TOOLS: &[&str] = &["read", "write", "edit", "list"];
+
+struct SandboxFileRoot {
+    sandbox: Arc<Sandbox>,
+}
+
+#[async_trait]
+impl FileRoot for SandboxFileRoot {
+    fn label(&self) -> &str {
+        "/workspace"
+    }
+
+    fn covered_notebook_tools(&self) -> &'static [&'static str] {
+        COVERED_NOTEBOOK_TOOLS
+    }
+
+    fn write_permission(&self) -> Permission {
+        Permission::Allow
+    }
+
+    fn same_path(&self, _cx: &ToolCx, a: &str, b: &str) -> Result<bool, ToolError> {
+        Ok(workspace_path(a)? == workspace_path(b)?)
+    }
+
+    async fn read_text(
+        &self,
+        cx: &ToolCx,
+        path: &str,
+        max_bytes: usize,
+        _for_move: bool,
+    ) -> Result<String, ToolError> {
+        let limit = (max_bytes as u64).min(MAX_FILE_BYTES);
+        self.sandbox
+            .with_workspace(cx, path, move |dir, path, _| {
+                let shown = path.display().to_string();
+                let meta = dir.metadata(path).map_err(|e| io_error(path, e))?;
+                if !meta.is_file() {
+                    return Err(ToolError::model(format!("{shown} is not a regular file")));
+                }
+                if meta.len() > limit {
+                    return Err(ToolError::model(format!(
+                        "{shown} is {} bytes, over the {limit} byte transfer limit",
+                        meta.len()
+                    )));
+                }
+                let bytes = dir.read(path).map_err(|e| io_error(path, e))?;
+                if looks_binary(&bytes) {
+                    return Err(ToolError::model(format!(
+                        "{shown} is a binary file and cannot be copied as UTF-8 text"
+                    )));
+                }
+                String::from_utf8(bytes)
+                    .map_err(|_| ToolError::model(format!("{shown} is not UTF-8 text")))
+            })
+            .await
+    }
+
+    async fn read_for_send(
+        &self,
+        cx: &ToolCx,
+        path: &str,
+        max_bytes: usize,
+    ) -> Result<FileRootContent, ToolError> {
+        let limit = (max_bytes as u64).min(MAX_FILE_BYTES);
+        self.sandbox
+            .with_workspace(cx, path, move |dir, path, _| {
+                let shown = path.display().to_string();
+                let meta = dir.metadata(path).map_err(|e| io_error(path, e))?;
+                if !meta.is_file() {
+                    return Err(ToolError::model(format!("{shown} is not a regular file")));
+                }
+                if meta.len() > limit {
+                    return Err(ToolError::model(format!(
+                        "{shown} is {} bytes, over the {limit} byte send_file limit",
+                        meta.len()
+                    )));
+                }
+                let bytes = dir.read(path).map_err(|e| io_error(path, e))?;
+                if !looks_binary(&bytes)
+                    && let Ok(text) = String::from_utf8(bytes.clone())
+                {
+                    return Ok(FileRootContent::Text(text));
+                }
+                Ok(FileRootContent::Binary(bytes))
+            })
+            .await
+    }
+
+    async fn write_text(
+        &self,
+        cx: &ToolCx,
+        path: &str,
+        content: &str,
+    ) -> Result<ToolOutput, ToolError> {
+        let content = content.to_string();
+        self.sandbox
+            .with_workspace(cx, path, move |dir, path, quota| {
+                write_file(dir, path, &content, false, quota)
+            })
+            .await
+    }
+
+    async fn remove_file(&self, cx: &ToolCx, path: &str) -> Result<(), ToolError> {
+        self.sandbox
+            .with_workspace(cx, path, move |dir, path, quota| {
+                let shown = path.display().to_string();
+                let meta = dir.metadata(path).map_err(|e| io_error(path, e))?;
+                if !meta.is_file() {
+                    return Err(ToolError::model(format!("{shown} is not a regular file")));
+                }
+                dir.remove_file(path).map_err(|e| io_error(path, e))?;
+                quota.invalidate();
+                Ok(())
+            })
+            .await
+    }
+}
 const SYSTEM_DIRS: &[&str] = &["/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32"];
 const SYSTEM_FILES: &[&str] = &[
     "/etc/ld.so.cache",
@@ -420,10 +542,28 @@ impl Plugin for SandboxPlugin {
             tool_fn("read_file", move |args: ReadFileArgs, cx: ToolCx| {
                 let s = s.clone();
                 async move {
-                    let offset = args.offset.unwrap_or(1).max(1);
-                    let limit = args.limit.unwrap_or(DEFAULT_READ_LINES).max(1);
+                    if is_notebook_path(&args.path)
+                        && let Some(nb) = cx.notebook()
+                    {
+                        return nb
+                            .read_with(
+                                &args.path,
+                                args.offset,
+                                args.limit,
+                                args.ranges.as_deref(),
+                                args.outline,
+                            )
+                            .await;
+                    }
+                    let mode = validate_read_mode(
+                        args.offset,
+                        args.limit,
+                        args.ranges.as_deref(),
+                        args.outline,
+                        DEFAULT_READ_LINES,
+                    )?;
                     s.with_workspace(&cx, &args.path, move |dir, path, _| {
-                        read_file(dir, path, offset, limit)
+                        read_file(dir, path, mode)
                     })
                     .await
                 }
@@ -435,9 +575,15 @@ impl Plugin for SandboxPlugin {
             tool_fn("write_file", move |args: WriteFileArgs, cx: ToolCx| {
                 let s = s.clone();
                 async move {
+                    if is_notebook_path(&args.path)
+                        && let Some(nb) = cx.notebook()
+                    {
+                        return nb.write_with(&args.path, &args.content, args.append).await;
+                    }
                     let content = args.content;
+                    let append = args.append;
                     s.with_workspace(&cx, &args.path, move |dir, path, quota| {
-                        write_file(dir, path, &content, quota)
+                        write_file(dir, path, &content, append, quota)
                     })
                     .await
                 }
@@ -450,6 +596,16 @@ impl Plugin for SandboxPlugin {
             tool_fn("edit_file", move |args: EditFileArgs, cx: ToolCx| {
                 let s = s.clone();
                 async move {
+                    if is_notebook_path(&args.path)
+                        && let Some(nb) = cx.notebook()
+                    {
+                        let rep = TextReplacement {
+                            old_string: args.old_string,
+                            new_string: args.new_string,
+                            replace_all: args.replace_all,
+                        };
+                        return nb.edit(&args.path, &rep).await;
+                    }
                     let (old, new, replace_all) =
                         (args.old_string, args.new_string, args.replace_all);
                     s.with_workspace(&cx, &args.path, move |dir, path, quota| {
@@ -466,16 +622,29 @@ impl Plugin for SandboxPlugin {
             tool_fn("list_files", move |args: ListFilesArgs, cx: ToolCx| {
                 let s = s.clone();
                 async move {
+                    if args.path.as_deref().is_some_and(is_notebook_path)
+                        && let Some(nb) = cx.notebook()
+                    {
+                        let depth = if args.recursive.unwrap_or(false) {
+                            5
+                        } else {
+                            1
+                        };
+                        return nb.list(args.path.as_deref(), depth).await;
+                    }
                     let recursive = args.recursive.unwrap_or(false);
                     let path = args.path.unwrap_or_else(|| ".".into());
                     s.with_workspace(&cx, &path, move |dir, path, _| {
-                        list_files(dir, path, recursive)
+                        list_files(dir, path, recursive).map(ToolOutput::json)
                     })
                     .await
                 }
             })
             .read_only(),
         );
+        plugin.file_root(Arc::new(SandboxFileRoot {
+            sandbox: sandbox.clone(),
+        }));
         plugin.instructions(sandbox.instructions());
     }
 }
@@ -490,26 +659,39 @@ struct BashArgs {
     timeout_secs: Option<u64>,
 }
 
-/// Read a UTF-8 text file from your workspace.
+/// Read a UTF-8 text file from your workspace. Pass `ranges` to fetch multiple disjoint line
+/// ranges in one call, or `outline: true` to list structural symbols/headings with line numbers.
 #[derive(Deserialize, JsonSchema)]
 struct ReadFileArgs {
     /// Path relative to the workspace, or starting with /workspace/.
     path: String,
-    /// First line to return, counting from 1.
+    /// First line to return, counting from 1. Mutually exclusive with `ranges` and `outline`.
     #[serde(default)]
     offset: Option<usize>,
-    /// Most lines to return. Defaults to 2000.
+    /// Most lines to return. Defaults to 2000. Mutually exclusive with `ranges` and `outline`.
     #[serde(default)]
     limit: Option<usize>,
+    /// Disjoint 1-based inclusive line ranges to read in one call. Mutually exclusive with
+    /// `offset`, `limit`, and `outline`.
+    #[serde(default)]
+    ranges: Option<Vec<LineRange>>,
+    /// Return only structural symbols/headings with their line numbers instead of full text.
+    /// Mutually exclusive with `offset`, `limit`, and `ranges`.
+    #[serde(default)]
+    outline: bool,
 }
 
-/// Create or overwrite a file in your workspace, creating parent directories as needed.
+/// Create, overwrite, or append to a file in your workspace, creating parent directories as
+/// needed. Set `append: true` to append text without reading the file first.
 #[derive(Deserialize, JsonSchema)]
 struct WriteFileArgs {
     /// Path relative to the workspace, or starting with /workspace/.
     path: String,
-    /// Full new content of the file.
+    /// Content to write (or append when `append` is true).
     content: String,
+    /// Append `content` to the end of the file instead of overwriting (default false).
+    #[serde(default)]
+    append: bool,
 }
 
 /// Replace exact text in a workspace file.
@@ -1070,7 +1252,7 @@ fn read_text(dir: &Dir, path: &Path) -> Result<String, ToolError> {
     )
 }
 
-fn read_file(dir: &Dir, path: &Path, offset: usize, limit: usize) -> Result<ToolOutput, ToolError> {
+fn read_file(dir: &Dir, path: &Path, mode: ReadMode) -> Result<ToolOutput, ToolError> {
     let shown = path.display().to_string();
     let meta = dir.metadata(path).map_err(|e| io_error(path, e))?;
     if !meta.is_file() {
@@ -1099,60 +1281,92 @@ fn read_file(dir: &Dir, path: &Path, offset: usize, limit: usize) -> Result<Tool
         )));
     }
     let mut reader = BufReader::new(io::Cursor::new(head).chain(file));
-    let end_limit = offset.saturating_add(limit);
-    let mut content = String::new();
-    let mut total = 0usize;
-    let mut end = offset - 1;
-    let mut cut_short = false;
-    let mut raw_line = Vec::new();
-    loop {
-        raw_line.clear();
-        let n = reader
-            .read_until(b'\n', &mut raw_line)
-            .map_err(|e| io_error(path, e))?;
-        if n == 0 {
-            break;
+    match mode {
+        ReadMode::Slice {
+            start: offset,
+            limit,
+        } => {
+            let end_limit = offset.saturating_add(limit);
+            let mut content = String::new();
+            let mut total = 0usize;
+            let mut end = offset - 1;
+            let mut cut_short = false;
+            let mut raw_line = Vec::new();
+            loop {
+                raw_line.clear();
+                let n = reader
+                    .read_until(b'\n', &mut raw_line)
+                    .map_err(|e| io_error(path, e))?;
+                if n == 0 {
+                    break;
+                }
+                total += 1;
+                let line = std::str::from_utf8(&raw_line)
+                    .map_err(|_| ToolError::model(format!("{shown} is not UTF-8 text")))?;
+                if total < offset || total >= end_limit || cut_short {
+                    continue;
+                }
+                if !content.is_empty() && content.len() + line.len() > MAX_READ_BYTES {
+                    cut_short = true;
+                    continue;
+                }
+                content.push_str(line);
+                end = total;
+            }
+            if offset > total.max(1) {
+                return Err(ToolError::model(format!(
+                    "offset {offset} is past the end of {shown} ({total} lines)"
+                )));
+            }
+            let mut result = json!({
+                "path": path,
+                "content": content,
+                "start_line": offset,
+                "end_line": end,
+                "total_lines": total,
+            });
+            if end < total {
+                result["next_offset"] = json!(end + 1);
+            }
+            let detail = ToolDetail::File {
+                path: shown,
+                start_line: (end >= offset).then_some(offset as u64),
+                end_line: (end >= offset).then_some(end as u64),
+            };
+            Ok(ToolOutput::json(result).with_detail(detail))
         }
-        total += 1;
-        let line = std::str::from_utf8(&raw_line)
-            .map_err(|_| ToolError::model(format!("{shown} is not UTF-8 text")))?;
-        if total < offset || total >= end_limit || cut_short {
-            continue;
+        mode @ (ReadMode::Ranges(_) | ReadMode::Outline) => {
+            let mut collector = ReadCollector::new(mode, &shown, MAX_READ_BYTES, 2000, false);
+            let mut total = 0usize;
+            let mut raw_line = Vec::new();
+            loop {
+                raw_line.clear();
+                let n = reader
+                    .read_until(b'\n', &mut raw_line)
+                    .map_err(|e| io_error(path, e))?;
+                if n == 0 {
+                    break;
+                }
+                total += 1;
+                let line = std::str::from_utf8(&raw_line)
+                    .map_err(|_| ToolError::model(format!("{shown} is not UTF-8 text")))?;
+                if !collector.wants_line(total) {
+                    continue;
+                }
+                let text = line.strip_suffix('\n').unwrap_or(line);
+                let text = text.strip_suffix('\r').unwrap_or(text);
+                collector.push_line(total, text);
+            }
+            collector.finish(shown, total, None)
         }
-        if !content.is_empty() && content.len() + line.len() > MAX_READ_BYTES {
-            cut_short = true;
-            continue;
-        }
-        content.push_str(line);
-        end = total;
     }
-    if offset > total.max(1) {
-        return Err(ToolError::model(format!(
-            "offset {offset} is past the end of {shown} ({total} lines)"
-        )));
-    }
-    let mut result = json!({
-        "path": path,
-        "content": content,
-        "start_line": offset,
-        "end_line": end,
-        "total_lines": total,
-    });
-    if end < total {
-        result["next_offset"] = json!(end + 1);
-    }
-    let detail = ToolDetail::File {
-        path: shown,
-        start_line: (end >= offset).then_some(offset as u64),
-        end_line: (end >= offset).then_some(end as u64),
-    };
-    Ok(ToolOutput::json(result).with_detail(detail))
 }
 
 fn write_file(
     dir: &Dir,
     path: &Path,
     content: &str,
+    append: bool,
     quota: &mut Quota<'_>,
 ) -> Result<ToolOutput, ToolError> {
     let shown = path.display().to_string();
@@ -1171,9 +1385,32 @@ fn write_file(
         Err(e) if e.kind() == io::ErrorKind::NotFound => (true, Some(String::new())),
         Err(e) => return Err(io_error(path, e)),
     };
+    if append && before.is_none() {
+        return Err(ToolError::model(format!(
+            "Cannot append to {shown}: file is binary or exceeds the {MAX_FILE_BYTES} byte limit"
+        )));
+    }
+    let final_content: std::borrow::Cow<'_, str> = if append {
+        match before.as_deref() {
+            Some(old) if !old.is_empty() => {
+                if old.len().saturating_add(content.len()) as u64 > MAX_FILE_BYTES {
+                    return Err(ToolError::model(format!(
+                        "Cannot append to {shown}: resulting file would exceed {MAX_FILE_BYTES} bytes"
+                    )));
+                }
+                let mut combined = String::with_capacity(old.len() + content.len());
+                combined.push_str(old);
+                combined.push_str(content);
+                std::borrow::Cow::Owned(combined)
+            }
+            _ => std::borrow::Cow::Borrowed(content),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(content)
+    };
     let mut created_dir = false;
-    let written = filetools::write_text(
-        content,
+    let total_written = filetools::write_text(
+        final_content.as_ref(),
         |len| quota.check(dir, path, len),
         || {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
@@ -1185,16 +1422,20 @@ fn write_file(
             }
             Ok(())
         },
-        || write_atomic_in_dir(dir, path, content.as_bytes()).map_err(|e| io_error(path, e)),
+        || write_atomic_in_dir(dir, path, final_content.as_bytes()).map_err(|e| io_error(path, e)),
     )?;
     if created_dir {
         quota.invalidate();
     }
     let mut result = json!({
         "path": path,
-        "bytes_written": written,
+        "bytes_written": content.len(),
         "created": created,
     });
+    if append {
+        result["appended"] = json!(true);
+        result["total_bytes"] = json!(total_written);
+    }
     if before.is_none() {
         result["note"] = json!("The replaced content was binary or too large to show a diff.");
     }
@@ -1202,7 +1443,7 @@ fn write_file(
         result,
         &shown,
         before.as_deref().unwrap_or(""),
-        content,
+        final_content.as_ref(),
     ))
 }
 

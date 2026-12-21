@@ -72,6 +72,8 @@ pub enum ProactiveSkip {
     Busy,
     /// The instance is suspended, waiting for the host.
     Suspended,
+    /// The configured notebook heartbeat document is absent or empty, so no model call ran.
+    EmptyHeartbeat,
 }
 
 /// How a proactive check ended.
@@ -655,11 +657,51 @@ impl RuntimeInner {
             return skipped(ProactiveSkip::DailyLimit);
         }
 
+        let mut instructions = settings.instructions.clone();
+        if let Some(raw_doc) = settings.heartbeat_doc.as_deref() {
+            let norm = match crate::notebook::normalize_path(raw_doc) {
+                Ok(path) => path,
+                Err(error) => {
+                    return ProactiveOutcome::Failed {
+                        error: format!("invalid proactive heartbeat_doc {raw_doc:?}: {error}"),
+                        check_id: None,
+                    };
+                }
+            };
+            let doc = match self.store.notebook_get(instance_id, &norm).await {
+                Ok(doc) => doc,
+                Err(error) => {
+                    return ProactiveOutcome::Failed {
+                        error: format!("could not read notebook heartbeat document: {error}"),
+                        check_id: None,
+                    };
+                }
+            };
+            let trimmed = doc.as_ref().map(|d| d.content.trim()).unwrap_or("");
+            if trimmed.is_empty() {
+                if context.is_none() {
+                    return skipped(ProactiveSkip::EmptyHeartbeat);
+                }
+            } else {
+                let masked = borril_kernel::mask_text(trimmed);
+                let excerpt = if masked.len() > borril_kernel::MAX_NOTEBOOK_DIFF_BYTES {
+                    let cut = masked.floor_char_boundary(borril_kernel::MAX_NOTEBOOK_DIFF_BYTES);
+                    format!("{}\n… [truncated]", &masked[..cut])
+                } else {
+                    masked
+                };
+                instructions = format!(
+                    "{}\n\nCurrent notebook heartbeat `%/{norm}`:\n{excerpt}",
+                    instructions.trim()
+                );
+            }
+        }
+
         let (reply_tx, reply_rx) = oneshot::channel();
         let reply: ProactiveReply = Arc::new(StdMutex::new(Some(reply_tx)));
         let port_id = schedule.port_id.clone();
         let make_check = |guard| ActorCommand::ProactiveCheck {
-            instructions: settings.instructions.clone(),
+            instructions: instructions.clone(),
             context: context.clone(),
             zone: zone.clone(),
             port_id: port_id.clone(),

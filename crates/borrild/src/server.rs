@@ -1423,6 +1423,12 @@ async fn handle_request(
         ),
         Method::SubagentStop => (handle_subagent_stop(state, params).await, None),
         Method::SubagentDiscard => (handle_subagent_discard(state, params).await, None),
+        Method::NotebookGet => (handle_notebook_get(state, params).await, None),
+        Method::NotebookPut => (handle_notebook_put(state, params).await, None),
+        Method::NotebookDelete => (handle_notebook_delete(state, params).await, None),
+        Method::NotebookList => (handle_notebook_list(state, params).await, None),
+        Method::NotebookPinned => (handle_notebook_pinned(state, params).await, None),
+        Method::NotebookUsage => (handle_notebook_usage(state, params).await, None),
     }
 }
 
@@ -2282,6 +2288,8 @@ struct RegisterTemplateParams {
     time: Option<TimeParams>,
     #[serde(default)]
     plugins: Vec<String>,
+    #[serde(default)]
+    notebook: Option<WireNotebookConfig>,
     #[serde(default, rename = "seal_policy")]
     _seal_policy: Option<serde::de::IgnoredAny>,
     #[serde(flatten)]
@@ -2332,11 +2340,14 @@ struct TimeParams {
 struct ProactiveParams {
     #[serde(default)]
     every_ms: Option<u64>,
+    #[serde(default)]
     instructions: String,
     #[serde(default)]
     active_hours: Option<ActiveHoursParams>,
     #[serde(default = "default_proactive_max_per_day")]
     max_per_day: u32,
+    #[serde(default)]
+    heartbeat_doc: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -2373,11 +2384,22 @@ fn time_settings(params: Option<TimeParams>) -> Result<TimeSettings, RpcError> {
                 .map(|h| ActiveHours::parse(&h.start, &h.end))
                 .transpose()
                 .map_err(|e| RpcError::validation(format!("time.proactive.active_hours: {e}")))?;
+            let instructions = if pro.instructions.trim().is_empty()
+                && let Some(doc) = pro
+                    .heartbeat_doc
+                    .as_deref()
+                    .filter(|d| !d.trim().is_empty())
+            {
+                ProactiveSettings::default_heartbeat_instructions(doc)
+            } else {
+                pro.instructions
+            };
             Some(ProactiveSettings {
                 every: pro.every_ms.map(Duration::from_millis),
-                instructions: pro.instructions,
+                instructions,
                 active_hours,
                 max_per_day: pro.max_per_day,
+                heartbeat_doc: pro.heartbeat_doc,
             })
         }
         None => None,
@@ -2509,12 +2531,73 @@ async fn resolve_skills(
     })
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum WireNotebookConfig {
+    Enabled(bool),
+    Options(WireNotebookOptions),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireNotebookOptions {
+    #[serde(default)]
+    max_file_bytes: Option<usize>,
+    #[serde(default)]
+    max_total_bytes: Option<usize>,
+    #[serde(default)]
+    max_files: Option<usize>,
+    #[serde(default)]
+    max_pinned_bytes: Option<usize>,
+    #[serde(default)]
+    route_uploads_over_bytes: Option<usize>,
+    #[serde(default)]
+    expand_macros: Option<bool>,
+    #[serde(default)]
+    send_file: Option<bool>,
+}
+
+impl WireNotebookConfig {
+    fn into_config(self) -> Option<borril_runtime::NotebookConfig> {
+        match self {
+            Self::Enabled(false) => None,
+            Self::Enabled(true) => Some(borril_runtime::NotebookConfig::default()),
+            Self::Options(opts) => {
+                let mut cfg = borril_runtime::NotebookConfig::default();
+                if let Some(v) = opts.max_file_bytes {
+                    cfg = cfg.max_file_bytes(v);
+                }
+                if let Some(v) = opts.max_total_bytes {
+                    cfg = cfg.max_total_bytes(v);
+                }
+                if let Some(v) = opts.max_files {
+                    cfg = cfg.max_files(v);
+                }
+                if let Some(v) = opts.max_pinned_bytes {
+                    cfg = cfg.max_pinned_bytes(v);
+                }
+                if opts.route_uploads_over_bytes.is_some() {
+                    cfg = cfg.route_uploads_over_bytes(opts.route_uploads_over_bytes);
+                }
+                if let Some(v) = opts.expand_macros {
+                    cfg = cfg.expand_macros(v);
+                }
+                if let Some(v) = opts.send_file {
+                    cfg = cfg.send_file(v);
+                }
+                Some(cfg)
+            }
+        }
+    }
+}
+
 async fn register_template_with_plugins(
     state: &DaemonState,
     template: TemplateSpec,
     resources: SkillResources,
     plugins: &[String],
     commands: CommandSet,
+    notebook: Option<borril_runtime::NotebookConfig>,
 ) -> Result<Vec<String>, RpcError> {
     let offered = state.runtime.list_plugins().await;
     if let Some(withheld) = plugins
@@ -2529,7 +2612,7 @@ async fn register_template_with_plugins(
     }
     state
         .runtime
-        .register_template_with_commands(template, plugins, resources, commands)
+        .register_template_with_notebook(template, plugins, resources, commands, notebook)
         .await
         .map_err(|e| RpcError::validation(e.to_string()))?;
     let host_plugins = state.host_plugins.read().await;
@@ -2746,6 +2829,7 @@ async fn handle_register_template(
             permissions: p.permissions,
             owned_tools: p.allowed_tools,
             gate_ports,
+            notebook: p.notebook.and_then(WireNotebookConfig::into_config),
         },
     )
     .await?;
@@ -2804,6 +2888,8 @@ struct UpsertTemplateParams {
     version: String,
     #[serde(default)]
     plugins: Vec<String>,
+    #[serde(default)]
+    notebook: Option<WireNotebookConfig>,
     #[serde(default)]
     time: Option<TimeParams>,
     #[serde(default)]
@@ -3094,6 +3180,7 @@ async fn handle_upsert_template(
             permissions: p.permissions,
             owned_tools: p.tools,
             gate_ports: Vec::new(),
+            notebook: p.notebook.and_then(WireNotebookConfig::into_config),
         },
     )
     .await?;
@@ -3115,6 +3202,7 @@ struct PendingTemplateRegistration {
     permissions: WireTemplatePermissions,
     owned_tools: Vec<String>,
     gate_ports: Vec<(String, u64)>,
+    notebook: Option<borril_runtime::NotebookConfig>,
 }
 
 async fn finalize_template_registration(
@@ -3131,6 +3219,7 @@ async fn finalize_template_registration(
         pending.resources,
         &pending.plugins,
         commands,
+        pending.notebook,
     )
     .await?;
     pending.permissions.apply(state, &id).await?;
@@ -5518,6 +5607,154 @@ struct ArtifactListParams {
     limit: usize,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotebookGetParams {
+    instance_id: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotebookPutParams {
+    instance_id: String,
+    path: String,
+    content: String,
+    #[serde(default)]
+    pinned: bool,
+    #[serde(default)]
+    expected_rev: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotebookDeleteParams {
+    instance_id: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotebookListParams {
+    instance_id: String,
+    #[serde(default)]
+    prefix: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NotebookInstanceParams {
+    instance_id: String,
+}
+
+fn notebook_doc_json(doc: &borril_runtime::NotebookDoc) -> Value {
+    json!({
+        "instance_id": doc.instance_id,
+        "path": doc.path,
+        "content": doc.content,
+        "byte_len": doc.byte_len,
+        "rev": doc.rev,
+        "pinned": doc.pinned,
+        "last_writer": doc.last_writer.as_str(),
+        "created_at_ms": doc.created_at_ms,
+        "updated_at_ms": doc.updated_at_ms,
+    })
+}
+
+fn notebook_entry_json(entry: &borril_runtime::NotebookEntry) -> Value {
+    json!({
+        "path": entry.path,
+        "byte_len": entry.byte_len,
+        "rev": entry.rev,
+        "pinned": entry.pinned,
+        "last_writer": entry.last_writer.as_str(),
+        "created_at_ms": entry.created_at_ms,
+        "updated_at_ms": entry.updated_at_ms,
+    })
+}
+
+async fn handle_notebook_get(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: NotebookGetParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let session = state.runtime.session(&id.template_id, &id.key);
+    let doc = session
+        .notebook_get(&p.path)
+        .await
+        .map_err(runtime_rpc_error)?;
+    match doc {
+        Some(doc) => Ok(json!({ "found": true, "doc": notebook_doc_json(&doc) })),
+        None => Ok(json!({ "found": false, "doc": null })),
+    }
+}
+
+async fn handle_notebook_put(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: NotebookPutParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let session = state.runtime.session(&id.template_id, &id.key);
+    let doc = match p.expected_rev.as_deref() {
+        Some(rev) => session
+            .notebook_put_if_rev(&p.path, &p.content, p.pinned, rev)
+            .await
+            .map_err(runtime_rpc_error)?,
+        None => session
+            .notebook_put(&p.path, &p.content, p.pinned)
+            .await
+            .map_err(runtime_rpc_error)?,
+    };
+    Ok(json!({ "doc": notebook_doc_json(&doc) }))
+}
+
+async fn handle_notebook_delete(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: NotebookDeleteParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let session = state.runtime.session(&id.template_id, &id.key);
+    let deleted = session
+        .notebook_delete(&p.path)
+        .await
+        .map_err(runtime_rpc_error)?;
+    Ok(json!({ "deleted": deleted }))
+}
+
+async fn handle_notebook_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: NotebookListParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let session = state.runtime.session(&id.template_id, &id.key);
+    let entries = session
+        .notebook_list(p.prefix.as_deref())
+        .await
+        .map_err(runtime_rpc_error)?;
+    Ok(json!({
+        "entries": entries.iter().map(notebook_entry_json).collect::<Vec<_>>(),
+    }))
+}
+
+async fn handle_notebook_pinned(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: NotebookInstanceParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let session = state.runtime.session(&id.template_id, &id.key);
+    let docs = session.notebook_pinned().await.map_err(runtime_rpc_error)?;
+    Ok(json!({
+        "docs": docs.iter().map(notebook_doc_json).collect::<Vec<_>>(),
+    }))
+}
+
+async fn handle_notebook_usage(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+    let p: NotebookInstanceParams =
+        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
+    let session = state.runtime.session(&id.template_id, &id.key);
+    let usage = session.notebook_usage().await.map_err(runtime_rpc_error)?;
+    Ok(json!({
+        "file_count": usage.file_count,
+        "total_bytes": usage.total_bytes,
+    }))
+}
+
 async fn handle_artifact_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
     let p: ArtifactListParams =
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
@@ -6935,6 +7172,37 @@ fn format_host_event_fields(
                 "stream_seq": stream_seq,
             }),
         ),
+        HostEvent::FileSent {
+            turn_id,
+            call_id,
+            artifact_id,
+            path,
+            filename,
+            media_type,
+            encoding,
+            byte_len,
+            sha256,
+            caption,
+        } => {
+            let mut body = json!({
+                "instance_id": instance_id,
+                "turn_id": turn_id,
+                "call_id": call_id,
+                "artifact_id": artifact_id,
+                "path": path,
+                "filename": filename,
+                "media_type": media_type,
+                "encoding": encoding,
+                "byte_len": byte_len,
+                "sha256": sha256,
+                "event_seq": event_seq,
+                "stream_seq": stream_seq,
+            });
+            if let Some(caption) = caption {
+                body["caption"] = json!(caption);
+            }
+            (Notification::FileSent.name(), body)
+        }
         HostEvent::ToolSettled {
             turn_id,
             call_id,

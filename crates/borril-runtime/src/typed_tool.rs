@@ -115,7 +115,9 @@ pub struct ToolCx {
     /// A call that runs under a grant or a permission rule, even one a person added, leaves
     /// this unset, because nobody looked at it. Implies [`approved`](Self::approved).
     pub approved_by_person: bool,
+    pub(crate) fence: u64,
     known_secrets: Vec<String>,
+    notebook: Option<crate::notebook::NotebookHandle>,
 }
 
 impl ToolCx {
@@ -150,6 +152,12 @@ impl ToolCx {
     /// [`MIN_SECRET_CHARS`](borril_kernel::MIN_SECRET_CHARS) are not included.
     pub fn known_secret_values(&self) -> &[String] {
         &self.known_secrets
+    }
+
+    /// Returns a handle to the active session's notebook when the agent enables `notebook`, or
+    /// `None` when disabled.
+    pub fn notebook(&self) -> Option<&crate::notebook::NotebookHandle> {
+        self.notebook.as_ref()
     }
 }
 
@@ -912,6 +920,9 @@ pub type SecretCallback = Arc<dyn Fn(&InstanceId, String, Vec<String>) + Send + 
 
 pub type KnownSecretsSource = Arc<dyn Fn() -> Vec<String> + Send + Sync>;
 
+pub type NotebookSource =
+    Arc<dyn Fn(&InstanceId, &InstanceId) -> Option<crate::notebook::NotebookHandle> + Send + Sync>;
+
 /// Records secret values a tool read, so that a later call that would send one off the
 /// machine asks a person first.
 ///
@@ -1019,6 +1030,7 @@ pub struct TypedToolAdapter<T: Tool> {
     notices: Option<NoticeCallback>,
     secrets: Option<SecretCallback>,
     known_secrets: Option<KnownSecretsSource>,
+    notebook: Option<NotebookSource>,
 }
 
 impl<T: Tool> TypedToolAdapter<T> {
@@ -1032,6 +1044,7 @@ impl<T: Tool> TypedToolAdapter<T> {
             notices: None,
             secrets: None,
             known_secrets: None,
+            notebook: None,
         }
     }
 
@@ -1054,6 +1067,13 @@ impl<T: Tool> TypedToolAdapter<T> {
     /// through [`ToolCx::known_secret_values`].
     pub fn with_known_secrets_source(mut self, source: KnownSecretsSource) -> Self {
         self.known_secrets = Some(source);
+        self
+    }
+
+    /// Sets the source that provides a [`NotebookHandle`](crate::NotebookHandle) for tools
+    /// running on templates with `notebook` enabled.
+    pub fn with_notebook_source(mut self, source: NotebookSource) -> Self {
+        self.notebook = Some(source);
         self
     }
 
@@ -1149,11 +1169,16 @@ impl<T: Tool> ToolHandler for TypedToolAdapter<T> {
             approved,
             plan_mode: ctx.plan_mode,
             approved_by_person: approved && ctx.approved_by_person,
+            fence: ctx.fence,
             known_secrets: self
                 .known_secrets
                 .as_ref()
                 .map(|source| source())
                 .unwrap_or_default(),
+            notebook: self
+                .notebook
+                .as_ref()
+                .and_then(|source| source(&ctx.instance_id, &ctx.root_instance_id)),
         };
 
         let res = self.tool.call(typed_args, cx).await;

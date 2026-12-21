@@ -16,6 +16,7 @@ from typing import (
     Sequence,
     TextIO,
     TypeVar,
+    Union,
     overload,
 )
 
@@ -65,6 +66,10 @@ from .types import (
     DailySpend,
     HistoryPage,
     InstanceInspection,
+    NotebookConfig,
+    NotebookDoc,
+    NotebookEntry,
+    NotebookUsage,
     PermissionMode,
     ProviderSpec,
     ReasoningEffort,
@@ -1590,6 +1595,100 @@ class Session:
         await self._agent.client.fork(self.instance_id, target.instance_id)
         return target
 
+    async def notebook_get(self, path: str) -> Optional[NotebookDoc]:
+        """Reads one document from this session's notebook, or `None` when absent.
+
+        Args:
+            path: Document path inside the notebook, with or without `%/`.
+
+        Returns:
+            The `NotebookDoc`, or `None` when absent.
+        """
+        return await self._agent.client.notebook_get(self.instance_id, path)
+
+    async def notebook_put(
+        self,
+        path: str,
+        content: str,
+        *,
+        pinned: bool = False,
+        expected_rev: Optional[str] = None,
+    ) -> NotebookDoc:
+        """Creates or replaces a document in this session's notebook as the user/host.
+
+        Args:
+            path: Document path inside the notebook, with or without `%/`.
+            content: Full UTF-8 document text.
+            pinned: Whether to pin this document into Layer 2 epoch baselines.
+            expected_rev: Optional optimistic concurrency guard. Pass `""` for
+                create-only or a prior `rev` to fail on concurrent edits.
+
+        Returns:
+            The stored `NotebookDoc`.
+        """
+        return await self._agent.client.notebook_put(
+            self.instance_id,
+            path,
+            content,
+            pinned=pinned,
+            expected_rev=expected_rev,
+        )
+
+    async def notebook_delete(self, path: str) -> bool:
+        """Deletes one document from this session's notebook.
+
+        Args:
+            path: Document path inside the notebook, with or without `%/`.
+
+        Returns:
+            `True` if a document existed and was deleted, otherwise `False`.
+        """
+        return await self._agent.client.notebook_delete(self.instance_id, path)
+
+    async def notebook_list(self, prefix: Optional[str] = None) -> list[NotebookEntry]:
+        """Lists notebook document metadata for this session in path order.
+
+        Args:
+            prefix: Optional directory or path prefix to filter by.
+
+        Returns:
+            Matching `NotebookEntry` objects.
+        """
+        return await self._agent.client.notebook_list(self.instance_id, prefix=prefix)
+
+    async def notebook_pinned(self) -> list[NotebookDoc]:
+        """Returns all pinned notebook documents for this session in path order."""
+        return await self._agent.client.notebook_pinned(self.instance_id)
+
+    async def notebook_usage(self) -> NotebookUsage:
+        """Returns aggregate document count and byte usage for this session's notebook."""
+        return await self._agent.client.notebook_usage(self.instance_id)
+
+    async def get_artifact(
+        self,
+        artifact_id: str,
+        *,
+        byte_offset: int = 0,
+        max_bytes: int = 1024 * 1024,
+    ) -> Optional[dict[str, Any]]:
+        """Fetches a durable artifact (such as one delivered by `send_file`).
+
+        Args:
+            artifact_id: Artifact id from `FileSent.artifact_id` or a spilled tool output.
+            byte_offset: Starting byte offset.
+            max_bytes: Maximum bytes to return.
+
+        Returns:
+            The artifact dictionary (with `content`, `content_type`, `sha256`,
+            and `byte_len`), or `None` if not found.
+        """
+        res = await self._agent.client.get_artifact(
+            artifact_id, byte_offset=byte_offset, max_bytes=max_bytes
+        )
+        if not res.get("found") or not isinstance(res.get("artifact"), dict):
+            return None
+        return dict(res["artifact"])
+
 
 _Entry = TypeVar("_Entry")
 
@@ -1711,6 +1810,7 @@ class Agent:
         profile: Optional[Profile | str] = None,
         propose_plan: bool = False,
         ask_user: bool = False,
+        notebook: Optional[Union[bool, NotebookConfig]] = None,
     ) -> None:
         """Initializes the agent, preparing its client and configuration.
 
@@ -2049,6 +2149,7 @@ class Agent:
         self.judge_model = judge_model
         self.propose_plan = propose_plan
         self.ask_user = ask_user
+        self.notebook = notebook
 
         self._providers: list[ProviderSpec] = list(providers)
         if provider is not None:
@@ -2233,6 +2334,7 @@ class Agent:
             project_instructions=self.project_instructions,
             environment=self.environment,
             surface=self.surface,
+            notebook=self.notebook,
         )
 
     async def close(self) -> None:

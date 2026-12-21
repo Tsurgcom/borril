@@ -1,7 +1,7 @@
 use super::paths::Project;
 use crate::filetools::{
     self, ListCollector, MAX_LIST_ENTRIES, ReplaceError, SNIFF_BYTES, TextReadOptions, format_rev,
-    json_escaped_len, with_diff,
+    with_diff,
 };
 pub(crate) use crate::filetools::{LineReplacement, looks_binary};
 #[cfg(test)]
@@ -323,6 +323,7 @@ fn check_masked_write(
     check_masked_write_with(shown, old, &masked_old, new)
 }
 
+#[cfg(test)]
 pub(crate) fn read(
     project: &Project,
     raw: &str,
@@ -331,6 +332,22 @@ pub(crate) fn read(
     secret: SecretCheck<'_>,
     known: &[String],
 ) -> Result<ToolOutput, ToolError> {
+    read_with(project, raw, offset, limit, None, false, secret, known)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn read_with(
+    project: &Project,
+    raw: &str,
+    offset: Option<usize>,
+    limit: Option<usize>,
+    ranges: Option<&[crate::filetools::LineRange]>,
+    outline: bool,
+    secret: SecretCheck<'_>,
+    known: &[String],
+) -> Result<ToolOutput, ToolError> {
+    let mode =
+        crate::filetools::validate_read_mode(offset, limit, ranges, outline, DEFAULT_READ_LINES)?;
     let resolved = project.resolve(raw)?;
     let path = &resolved.real;
     let mut masking = LineMasking::new(path, secret(path), known);
@@ -365,18 +382,19 @@ pub(crate) fn read(
             meta.len()
         )));
     }
-    let start = offset.unwrap_or(1).max(1);
-    let limit = limit.unwrap_or(DEFAULT_READ_LINES).max(1);
-    let end = start.saturating_add(limit);
+    let shown_path = project.show(path);
+    let mut collector = crate::filetools::ReadCollector::new(
+        mode,
+        &shown_path,
+        MAX_READ_BYTES,
+        MAX_LINE_CHARS,
+        true,
+    );
     let mut reader = BufReader::new(HashingReader::new(
         &project.rev_key,
         std::io::Cursor::new(head).chain(file),
     ));
-    let mut content = String::new();
     let mut total = 0usize;
-    let mut last = start.saturating_sub(1);
-    let mut cut_short = false;
-    let mut used = 0usize;
     let mut raw_line = Vec::new();
     loop {
         raw_line.clear();
@@ -392,54 +410,18 @@ pub(crate) fn read(
         total += 1;
         let text = String::from_utf8_lossy(&raw_line);
         let text = text.strip_suffix('\r').unwrap_or(&text);
-        let masked = if total < start || (total < end && !cut_short) || !masking.hidden {
+        let wants = collector.wants_line(total);
+        let masked = if wants || !masking.hidden {
             masking.line(text)
         } else {
             String::new()
         };
-        if total < start || total >= end || cut_short {
-            continue;
+        if wants {
+            collector.push_line(total, &masked);
         }
-        let shown: String = if masked.chars().count() > MAX_LINE_CHARS {
-            let kept: String = masked.chars().take(MAX_LINE_CHARS).collect();
-            format!("{kept}… [line cut at {MAX_LINE_CHARS} characters]")
-        } else {
-            masked
-        };
-        let numbered = format!("{total:>6}\t{shown}\n");
-        let cost = json_escaped_len(&numbered) + 2;
-        if !content.is_empty() && used + cost > MAX_READ_BYTES {
-            cut_short = true;
-            continue;
-        }
-        content.push_str(&numbered);
-        used += cost;
-        last = total;
     }
     let rev = reader.into_inner().hasher.finish(masking.hidden);
-    if total > 0 && start > total {
-        return Err(ToolError::model(format!(
-            "offset {start} is past the end of {}, which has {total} lines",
-            project.show(path)
-        )));
-    }
-    let mut result = json!({
-        "path": project.show(path),
-        "rev": rev,
-        "content": content,
-        "first_line": start,
-        "last_line": last,
-        "total_lines": total,
-    });
-    if last < total {
-        result["next_offset"] = json!(last + 1);
-    }
-    let detail = ToolDetail::File {
-        path: project.show(path),
-        start_line: (last >= start).then_some(start as u64),
-        end_line: (last >= start).then_some(last as u64),
-    };
-    Ok(ToolOutput::json(result).with_detail(detail))
+    collector.finish(shown_path, total, Some(rev))
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
@@ -615,6 +597,17 @@ pub(crate) fn write(
     secret: SecretCheck<'_>,
     known: &[String],
 ) -> Result<ToolOutput, ToolError> {
+    write_with(project, raw, content, false, secret, known)
+}
+
+pub(crate) fn write_with(
+    project: &Project,
+    raw: &str,
+    content: &str,
+    append: bool,
+    secret: SecretCheck<'_>,
+    known: &[String],
+) -> Result<ToolOutput, ToolError> {
     let resolved = project.resolve_for_write(raw)?;
     if resolved.real.is_dir() {
         return Err(ToolError::model(format!(
@@ -638,27 +631,52 @@ pub(crate) fn write(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
         Err(e) => return Err(io_error(project, &resolved.real, e)),
     };
+    if append && before.is_none() {
+        return Err(ToolError::model(format!(
+            "Cannot append to {shown}: file is binary or exceeds the edit size limit"
+        )));
+    }
+    let final_content: Cow<'_, str> = if append {
+        match before.as_deref() {
+            Some(old) if !old.is_empty() => {
+                if old.len().saturating_add(content.len()) as u64 > MAX_EDIT_BYTES {
+                    return Err(ToolError::model(format!(
+                        "Cannot append to {shown}: resulting file would exceed the edit size limit"
+                    )));
+                }
+                let mut combined = String::with_capacity(old.len() + content.len());
+                combined.push_str(old);
+                combined.push_str(content);
+                Cow::Owned(combined)
+            }
+            _ => Cow::Borrowed(content),
+        }
+    } else {
+        Cow::Borrowed(content)
+    };
     let old_masked = match before.as_deref() {
         Some(old) => {
             let masked_old = masked_text(&resolved.real, is_secret, &sorted, old);
-            check_masked_write_with(&shown, old, &masked_old, content)?;
+            check_masked_write_with(&shown, old, &masked_old, final_content.as_ref())?;
             masked_old
         }
-        None if (is_secret || !sorted.is_empty()) && content.contains(borril_kernel::MASK) => {
+        None if (is_secret || !sorted.is_empty())
+            && final_content.contains(borril_kernel::MASK) =>
+        {
             return Err(ToolError::model(format!(
                 "Not written to {shown}: {MASKED_WRITE}"
             )));
         }
         None => String::new(),
     };
-    let created = write_atomically(project, &resolved.real, content)?;
-    let new_masked = masked_text(&resolved.real, is_secret, &sorted, content);
+    let created = write_atomically(project, &resolved.real, final_content.as_ref())?;
+    let new_masked = masked_text(&resolved.real, is_secret, &sorted, final_content.as_ref());
     let rev = rev_from_masked(
         project,
         &resolved.real,
         is_secret,
         &sorted,
-        content,
+        final_content.as_ref(),
         &new_masked,
     );
     let mut result = json!({
@@ -667,6 +685,10 @@ pub(crate) fn write(
         "bytes_written": content.len(),
         "created": created,
     });
+    if append {
+        result["appended"] = json!(true);
+        result["total_bytes"] = json!(final_content.len());
+    }
     if before.is_none() {
         result["note"] = json!("The replaced content was binary or too large to show a diff.");
     }
@@ -1260,12 +1282,12 @@ mod tests {
         let content = out.content["content"].as_str().unwrap();
         assert_eq!(
             content,
-            "     1\tOTHER=1\n\
-             \x20    2\tPRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\n\
-             \x20    3\t***\n\
-             \x20    4\t***\n\
-             \x20    5\t-----END RSA PRIVATE KEY-----\"\n\
-             \x20    6\tAPI_KEY=***\n"
+            "1\tOTHER=1\n\
+             2\tPRIVATE_KEY=\"-----BEGIN RSA PRIVATE KEY-----\n\
+             3\t***\n\
+             4\t***\n\
+             5\t-----END RSA PRIVATE KEY-----\"\n\
+             6\tAPI_KEY=***\n"
         );
         assert_eq!(out.content["total_lines"], 6);
         assert_eq!(out.content["first_line"], 1);
@@ -1284,13 +1306,13 @@ mod tests {
         let out = read(&project, ".env", Some(4), Some(2), &secret, &[]).unwrap();
         assert_eq!(
             out.content["content"],
-            "     4\t***\n     5\t-----END RSA PRIVATE KEY-----\"\n"
+            "4\t***\n5\t-----END RSA PRIVATE KEY-----\"\n"
         );
         assert_eq!(out.content["first_line"], 4);
         assert_eq!(out.content["last_line"], 5);
         assert_eq!(out.content["total_lines"], 6);
         let out = read(&project, ".env", Some(3), Some(1), &secret, &[]).unwrap();
-        assert_eq!(out.content["content"], "     3\t***\n");
+        assert_eq!(out.content["content"], "3\t***\n");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1310,12 +1332,12 @@ mod tests {
         assert!(!content.contains("knownsecretvalue"), "{content}");
         assert!(!content.contains("sk-test/0123456789+abcdef"), "{content}");
         assert!(!content.contains("MIIEbodyline1234"), "{content}");
-        assert!(content.contains("     2\tvalue = \"***\"\n"), "{content}");
+        assert!(content.contains("2\tvalue = \"***\"\n"), "{content}");
         assert!(
             content.contains(
-                "     3\t-----BEGIN RSA PRIVATE KEY-----\n\
-                 \x20    4\t***\n\
-                 \x20    5\t-----END RSA PRIVATE KEY-----\n"
+                "3\t-----BEGIN RSA PRIVATE KEY-----\n\
+                 4\t***\n\
+                 5\t-----END RSA PRIVATE KEY-----\n"
             ),
             "{content}"
         );
@@ -1819,6 +1841,72 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn read_outline_and_ranges_share_rev_and_mask_secrets() {
+        let (root, project) = temp_project("outline-ranges-rev");
+        let src = "pub struct Cfg {\n\
+                   \x20   pub name: &'static str,\n\
+                   }\n\
+                   pub const API_KEY: &str = \"sk-secret-0123456789abcdef\";\n\
+                   impl Cfg {\n\
+                   \x20   pub fn ok(&self) -> bool {\n\
+                   \x20       true\n\
+                   \x20   }\n\
+                   }\n";
+        std::fs::write(root.join("cfg.rs"), src).unwrap();
+        let no_secret = |_: &Path| false;
+
+        let full = read(&project, "cfg.rs", None, None, &no_secret, &[]).unwrap();
+        let outline =
+            read_with(&project, "cfg.rs", None, None, None, true, &no_secret, &[]).unwrap();
+        let ranges = read_with(
+            &project,
+            "cfg.rs",
+            None,
+            None,
+            Some(&[
+                crate::filetools::LineRange {
+                    start_line: 1,
+                    end_line: Some(2),
+                },
+                crate::filetools::LineRange {
+                    start_line: 6,
+                    end_line: Some(8),
+                },
+            ]),
+            false,
+            &no_secret,
+            &[],
+        )
+        .unwrap();
+
+        let rev = full.content["rev"].as_str().unwrap();
+        assert_eq!(outline.content["rev"], rev);
+        assert_eq!(ranges.content["rev"], rev);
+        assert!(
+            !outline.content["content"]
+                .as_str()
+                .unwrap()
+                .contains("sk-secret-"),
+            "outline must mask credentials: {}",
+            outline.content["content"]
+        );
+
+        let edited = edit_lines(
+            &project,
+            "cfg.rs",
+            rev,
+            7,
+            Some(7),
+            "        false",
+            &no_secret,
+            &[],
+        )
+        .unwrap();
+        assert_ne!(edited.content["rev"], rev);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

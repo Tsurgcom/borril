@@ -26,6 +26,7 @@ from typing import (
     Mapping,
     Optional,
     Sequence,
+    Union,
     cast,
 )
 
@@ -66,6 +67,10 @@ from .types import (
     InstanceInspection,
     InstanceState,
     ModelPricing,
+    NotebookConfig,
+    NotebookDoc,
+    NotebookEntry,
+    NotebookUsage,
     PermissionMode,
     ProviderSpec,
     ReasoningEffort,
@@ -1922,6 +1927,7 @@ class BorrilClient:
         project_instructions: Optional[Mapping[str, str]] = None,
         environment: PromptChoice = "default",
         surface: Optional[str] = None,
+        notebook: Optional[Union[bool, NotebookConfig]] = None,
     ) -> dict[str, Any]:
         """Creates or replaces a template from a model and a list of tools.
 
@@ -2075,6 +2081,12 @@ class BorrilClient:
                 raise TypeError(f"Unsupported plugin entry: {entry!r}")
         if plugin_names:
             params["plugins"] = plugin_names
+        if notebook is not None:
+            params["notebook"] = (
+                notebook.to_wire()
+                if isinstance(notebook, NotebookConfig)
+                else bool(notebook)
+            )
         if fallback_model is not None:
             params["fallback_model"] = fallback_model
         if utility_model is not None:
@@ -4378,6 +4390,144 @@ class BorrilClient:
             },
         )
         return str(res["turn_id"])
+
+    async def notebook_get(
+        self,
+        instance_id: str,
+        path: str,
+    ) -> Optional[NotebookDoc]:
+        """Reads one document from a session's notebook, or `None` when absent.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            path: Document path inside the notebook, with or without `%/`.
+
+        Returns:
+            The `NotebookDoc`, or `None` when no document exists at `path`.
+
+        Raises:
+            BorrilRpcError: `path` is invalid or the store failed.
+        """
+        res = await self._rpc(
+            "notebook.get",
+            {"instance_id": instance_id, "path": path},
+        )
+        if not res.get("found") or not isinstance(res.get("doc"), dict):
+            return None
+        return NotebookDoc.from_wire(res["doc"])
+
+    async def notebook_put(
+        self,
+        instance_id: str,
+        path: str,
+        content: str,
+        *,
+        pinned: bool = False,
+        expected_rev: Optional[str] = None,
+    ) -> NotebookDoc:
+        """Creates or replaces a document in a session's notebook as the user/host.
+
+        When the session is mid-epoch and this call edits, pins, or unpins a
+        pinned document, the daemon injects an append-only masked diff into
+        Layer 3 without mutating Layer 2.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            path: Document path inside the notebook, with or without `%/`.
+            content: Full UTF-8 document text.
+            pinned: Whether to pin this document into Layer 2 epoch baselines.
+            expected_rev: Optional optimistic concurrency guard. Pass `""` for
+                create-only (fails if the document already exists), or the
+                8-character `rev` from a prior read to fail if the model or
+                another writer modified the document concurrently.
+
+        Returns:
+            The stored `NotebookDoc`.
+
+        Raises:
+            BorrilRpcError: `path` is invalid, the write exceeds notebook
+                limits, or `expected_rev` does not match the current revision.
+        """
+        params: dict[str, Any] = {
+            "instance_id": instance_id,
+            "path": path,
+            "content": content,
+            "pinned": pinned,
+        }
+        if expected_rev is not None:
+            params["expected_rev"] = expected_rev
+        res = await self._rpc("notebook.put", params)
+        return NotebookDoc.from_wire(res["doc"])
+
+    async def notebook_delete(
+        self,
+        instance_id: str,
+        path: str,
+    ) -> bool:
+        """Deletes one document from a session's notebook.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            path: Document path inside the notebook, with or without `%/`.
+
+        Returns:
+            `True` if a document was removed, `False` if it did not exist.
+
+        Raises:
+            BorrilRpcError: `path` is invalid or the store failed.
+        """
+        res = await self._rpc(
+            "notebook.delete",
+            {"instance_id": instance_id, "path": path},
+        )
+        return bool(res.get("deleted", False))
+
+    async def notebook_list(
+        self,
+        instance_id: str,
+        prefix: Optional[str] = None,
+    ) -> list[NotebookEntry]:
+        """Lists notebook document metadata for one session in path order.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+            prefix: Optional directory or path prefix to filter by.
+
+        Returns:
+            Matching `NotebookEntry` objects sorted by path.
+
+        Raises:
+            BorrilRpcError: `prefix` is invalid or the store failed.
+        """
+        params: dict[str, Any] = {"instance_id": instance_id}
+        if prefix is not None:
+            params["prefix"] = prefix
+        res = await self._rpc("notebook.list", params)
+        return [NotebookEntry.from_wire(e) for e in res.get("entries", [])]
+
+    async def notebook_pinned(self, instance_id: str) -> list[NotebookDoc]:
+        """Returns all pinned notebook documents for one session in path order.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+
+        Returns:
+            Pinned `NotebookDoc` objects sorted by path.
+        """
+        res = await self._rpc("notebook.pinned", {"instance_id": instance_id})
+        return [NotebookDoc.from_wire(d) for d in res.get("docs", [])]
+
+    async def notebook_usage(self, instance_id: str) -> NotebookUsage:
+        """Returns aggregate document count and byte usage for one session's notebook.
+
+        Args:
+            instance_id: Instance as `template_id:key`.
+
+        Returns:
+            The session's `NotebookUsage`.
+        """
+        res = await self._rpc("notebook.usage", {"instance_id": instance_id})
+        return NotebookUsage.from_wire(res)
 
     async def vault_insert(
         self,

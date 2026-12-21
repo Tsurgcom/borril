@@ -1,7 +1,8 @@
 use borril_runtime::ToolError;
 pub(crate) use borril_runtime::text_edit::{
-    LineReplacement, ReplaceError, SNIFF_BYTES, apply_line_range, apply_line_ranges, format_rev,
-    json_escaped_len, looks_binary, near_match_hint, replace_text_crlf, with_diff,
+    LineRange, LineReplacement, ReadCollector, ReadMode, ReplaceError, SNIFF_BYTES,
+    apply_line_range, apply_line_ranges, format_rev, looks_binary, near_match_hint,
+    replace_text_crlf, validate_read_mode, with_diff,
 };
 #[cfg(test)]
 pub(crate) use borril_runtime::text_edit::{MAX_DIFF_BYTES, unified_diff};
