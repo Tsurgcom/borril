@@ -789,15 +789,14 @@ class Session:
         subscribe_deltas: bool = True,
         timeout: Optional[float] = None,
     ) -> TurnStream:
-        """Starts a turn in this session and returns a stream of its events.
+        """Returns a stream that starts the turn on first iteration.
 
-        The turn starts when you iterate the returned `TurnStream`. Use
-        `async for event in stream` to receive text, reasoning, tool and
-        terminal events, or `await run` for just the final `TurnReply`.
+        Iterate with `async for` to receive text, reasoning, tool and terminal
+        events. Use `run` if you only need the final reply.
 
         Args:
             message: Text, or a JSON payload dict for a custom input port.
-            attachments: Images or PDFs attached to the message.
+            attachments: Images, PDFs or text files attached to the message.
             host_truth: Host-provided facts the model should treat as true.
             idempotency_key: Deduplicates retrying the same turn.
             subscribe_deltas: Whether to include text and reasoning deltas.
@@ -833,7 +832,7 @@ class Session:
 
         Args:
             message: Text, or a JSON payload dict for a custom input port.
-            attachments: Images or PDFs attached to the message.
+            attachments: Images, PDFs or text files attached to the message.
             host_truth: Host-provided facts the model should treat as true.
             idempotency_key: Deduplicates retrying the same turn.
             timeout: Seconds the turn's stream may stay silent before checking
@@ -881,7 +880,7 @@ class Session:
             tools: Show tool calls and their results.
             usage: Print tokens and cost after the turn.
             out: Text stream to write to; defaults to stdout.
-            attachments: Images or PDFs attached to the message.
+            attachments: Images, PDFs or text files attached to the message.
             host_truth: Host-provided facts the model should treat as true.
             idempotency_key: Deduplicates retrying the same turn.
             timeout: Seconds the turn's stream may stay silent before checking
@@ -2542,18 +2541,13 @@ class Agent:
         idempotency_key: Optional[str] = None,
         timeout: Optional[float] = None,
     ) -> TurnStream:
-        """Starts a turn in a session and returns a stream of its events.
+        """Returns a stream that starts a turn in the selected session on iteration.
 
-        Convenience for `agent.session(session).stream(...)`.
+        See `Session.stream` for the turn options. Deltas are enabled.
 
         Args:
-            message: Text, or a JSON payload dict for a custom input port.
-            session: Session key to send the message to.
-            attachments: Images or PDFs attached to the message.
-            host_truth: Host-provided facts the model should treat as true.
-            idempotency_key: Deduplicates retrying the same turn.
-            timeout: Seconds the stream may stay silent before checking the
-                daemon that the turn is still running.
+            message: Text or a payload for a custom input port.
+            session: Conversation key, defaulting to `"default"`.
 
         Returns:
             A `TurnStream`; iterate or use `async with` on it.
@@ -2578,16 +2572,11 @@ class Agent:
     ) -> TurnReply:
         """Runs one turn in a session and returns its final reply.
 
-        Convenience for `await agent.session(session).run(...)`.
+        See `Session.run` for the turn options.
 
         Args:
-            message: Text, or a JSON payload dict for a custom input port.
-            session: Session key to send the message to.
-            attachments: Images or PDFs attached to the message.
-            host_truth: Host-provided facts the model should treat as true.
-            idempotency_key: Deduplicates retrying the same turn.
-            timeout: Seconds the turn's stream may stay silent before checking
-                that it is still running.
+            message: Text or a payload for a custom input port.
+            session: Conversation key, defaulting to `"default"`.
 
         Returns:
             The final `TurnReply`.
@@ -2621,20 +2610,11 @@ class Agent:
     ) -> TurnReply:
         """Runs one turn in a session, printing its text and details to the terminal.
 
-        Convenience for `await agent.session(session).print(...)`.
+        See `Session.print` for the turn and display options.
 
         Args:
-            message: Text, or a JSON payload dict for a custom input port.
-            session: Session key to send the message to.
-            reasoning: Show the model's reasoning deltas.
-            tools: Show tool calls and their results.
-            usage: Print tokens and cost after the turn.
-            out: Text stream to write to; defaults to stdout.
-            attachments: Images or PDFs attached to the message.
-            host_truth: Host-provided facts the model should treat as true.
-            idempotency_key: Deduplicates retrying the same turn.
-            timeout: Seconds the turn's stream may stay silent before checking
-                that it is still running.
+            message: Text or a payload for a custom input port.
+            session: Conversation key, defaulting to `"default"`.
 
         Returns:
             The final `TurnReply`.
@@ -2765,7 +2745,7 @@ class Agent:
             session: Session key to send the message to.
             stream: Print the reply and details to the terminal while it runs,
                 as `print` does.
-            attachments: Images or PDFs attached to the message.
+            attachments: Images, PDFs or text files attached to the message.
             timeout: Seconds the turn's stream may stay silent before checking
                 that it is still running.
 

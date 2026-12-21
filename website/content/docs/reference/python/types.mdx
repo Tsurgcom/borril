@@ -816,17 +816,7 @@ One stored document in a session's notebook, returned by `Session.notebook_get`,
 
 ### `NotebookEntry`
 
-Metadata for one notebook document without its content, returned by `Session.notebook_list`.
-
-| Field | Type | Description |
-| --- | --- | --- |
-| `path` | `str` | Normalized path inside the notebook without `%/`. |
-| `byte_len` | `int` | UTF-8 byte length of the document. |
-| `rev` | `str` | 8-character content revision token. |
-| `pinned` | `bool` | Whether the document is pinned. |
-| `last_writer` | `str` | `"user"` or `"model"`. |
-| `created_at_ms` | `int` | Creation timestamp in milliseconds since the Unix epoch. |
-| `updated_at_ms` | `int` | Last update timestamp in milliseconds since the Unix epoch. |
+`Session.notebook_list()` returns one entry per document. Each entry has the [document metadata](#notebookdoc) (`path`, `byte_len`, `rev`, `pinned`, `last_writer`, `created_at_ms`, `updated_at_ms`). To read `content` and `instance_id`, call `Session.notebook_get(entry.path)`.
 
 ### `NotebookUsage`
 

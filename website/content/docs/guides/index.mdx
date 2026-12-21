@@ -4,14 +4,13 @@ description: Task-by-task instructions for building agents with Borril and runni
 sidebarTitle: Overview
 ---
 
-Each guide solves one task and starts from a working agent, with code in Python and Rust.
-
-New to Borril? Start with the [Quickstart](/docs/quickstart) or the [Tutorial](/docs/tutorial).
+Start with a working agent from the [quickstart](/docs/quickstart) or [Python tutorial](/docs/tutorial). Choose a task below, or jump to [application integration](#build-applications) or [production operations](#run-in-production).
 
 ## Build agents
 
 <Cards>
   <Card title="Write agents that work well" href="/docs/guides/writing-agents" description="Purpose, instructions, prompt layers, skills and tools that steer the model." />
+  <Card title="Choose and configure models" href="/docs/guides/models-and-providers" description="Provider keys, local models, fallback, judge and switchable models." />
   <Card title="Define tools" href="/docs/guides/tools" description="Typed functions the model calls, and how each call runs, reports progress and fails." />
   <Card title="Ask a person before acting" href="/docs/guides/approvals" description="Pause a turn for an approval, a question or a plan, and resume it after a restart." />
   <Card title="Delegate to subagents" href="/docs/guides/subagents" description="Hand a scoped task to another agent and wait for its result." />
@@ -19,7 +18,6 @@ New to Borril? Start with the [Quickstart](/docs/quickstart) or the [Tutorial](/
   <Card title="Skills, commands and hooks" href="/docs/guides/skills" description="Skill folders, slash commands and hooks that review tool calls." />
   <Card title="Plugins" href="/docs/guides/plugins" description="Built-in plugins, your own plugins and MCP servers." />
   <Card title="WebAssembly plugins" href="/docs/guides/wasm-plugins" description="Sandboxed tools compiled to WebAssembly." />
-  <Card title="Choose and configure models" href="/docs/guides/models-and-providers" description="Provider keys, local models, fallback, judge and switchable models." />
   <Card title="Keep credentials out of the model's context" href="/docs/guides/secrets" description="How Borril masks secrets in tool output, and where masking stops." />
 </Cards>
 

@@ -1,181 +1,36 @@
 ---
 title: Introduction
-description: Borril runs AI agents inside your Python or Rust app, stores every step in your database, and picks each conversation up where it stopped.
+description: Build agents in Python or Rust that remember conversations, wait for approvals and resume after a restart.
 ---
 
-Borril runs AI agents inside your own application. You define an agent in code: a model, instructions and typed tools. Borril runs its conversations, one per user, and stores every step in SQLite or Postgres, so a restart loses nothing.
-
-```python tab="Python" title="support.py"
-from borril import Agent, tool
-
-
-@tool
-def look_up_order(order_id: str) -> dict:
-    """Look up the shipping status of an order.
-
-    Args:
-        order_id: The order number, such as "1042".
-    """
-    return {"order_id": order_id, "status": "shipped", "eta": "Thursday"}
-
-
-agent = Agent(
-    name="support",
-    model="openai/gpt-6.3-astra",
-    db="support.db",
-    tools=[look_up_order],
-)
-
-agent.ask("Where is order 1042?", session="customer-ana", stream=True)
-```
-
-```rust tab="Rust" title="src/main.rs"
-use borril_runtime::prelude::*;
-use serde::{Deserialize, Serialize};
-
-/// Look up the shipping status of an order.
-#[derive(Deserialize, JsonSchema)]
-struct OrderArgs {
-    /// The order number, such as "1042".
-    order_id: String,
-}
-
-#[derive(Serialize)]
-struct OrderStatus {
-    status: &'static str,
-    eta: &'static str,
-}
-
-async fn look_up_order(_args: OrderArgs, _cx: ToolCx) -> Result<OrderStatus, ToolError> {
-    Ok(OrderStatus { status: "shipped", eta: "Thursday" })
-}
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = BorrilRuntime::builder()
-        .providers_from_catalog()
-        .sqlite_file("support.db")
-        .agent(
-            AgentDef::new("support")
-                .model("openai/gpt-6.3-astra")
-                .with_tool(tool_fn("look_up_order", look_up_order)),
-        )
-        .build()
-        .await?;
-
-    let reply = runtime.session("support", "customer-ana").run("Where is order 1042?").await?;
-    println!("{}", reply.text);
-
-    runtime.shutdown().await;
-    Ok(())
-}
-```
-
-Run it again tomorrow, after a deploy, or on another machine that opens the same database: `customer-ana` continues the same conversation.
+Borril is an open-source runtime for agents you embed in your application. You define the model, instructions and tools. Borril runs each conversation and, with SQLite or Postgres, saves its progress across restarts.
 
 <Cards>
-  <Card title="Quickstart" href="/docs/quickstart" description="Pick a model and build this agent step by step." />
-  <Card title="CLI quickstart" href="/docs/cli/quickstart" description="Chat with an agent from the terminal, no code needed." />
+  <Card title="Build your first agent" href="/docs/quickstart" description="Give a support agent an order lookup tool in Python or Rust." />
+  <Card title="Try the CLI" href="/docs/cli/quickstart" description="Chat from a terminal or run a project agent." />
+  <Card title="Follow the Python tutorial" href="/docs/tutorial" description="Build a support app with approvals, reminders and a web interface." />
+  <Card title="Install Borril" href="/docs/installation" description="Set up the CLI, Python SDK or Rust crates." />
 </Cards>
-
-## A turn
-
-Each message starts a turn. Borril calls the model, runs the tools it asks for in your process, and writes every step to the database before it takes the next:
-
-```mermaid
-sequenceDiagram
-    participant App as Your app
-    participant B as Borril
-    participant DB as Database
-    participant M as Model
-    App->>B: Where is order 1042?
-    B->>DB: store message
-    B->>M: history, tools
-    M-->>B: call look_up_order
-    B->>DB: store call
-    B->>App: run look_up_order
-    App-->>B: shipped
-    B->>DB: store result
-    B->>M: history, result
-    M-->>B: reply
-    B->>DB: store reply
-    B-->>App: stream reply
-```
-
-Between those steps, Borril enforces what you configured: which tools need a person's approval, how many steps a turn may take and how much it may spend. [How Borril works](/docs/concepts/how-borril-works) follows a turn in detail.
-
-## Architecture
-
-A Python app talks to `borrild`, a small daemon the SDK starts for you. A Rust app links the same runtime directly. Either way, your tools run in your own process, next to your data:
-
-<ArchitectureDiagram />
-
-Inside the runtime, the work is split in two. A kernel decides every step and does no I/O. The runtime around it calls the model, runs tools and writes to the database:
-
-```mermaid
-flowchart LR
-    kernel["Kernel<br>decides each step"] -->|"effects: call a model,<br>run a tool, store"| runtime["Runtime<br>carries it out"]
-    runtime -->|"events: replies,<br>results, time"| kernel
-```
-
-Because every decision comes from stored state, the agent loop can be tested without mocks, and a new process can take over a conversation after a crash.
 
 ## Sessions
 
-A session is one conversation, named by a key you choose: a user ID for a personal assistant, a ticket ID for a background job. Something arriving for it, such as a message, an approval or a scheduled wake, loads it into memory. After 30 seconds idle it hibernates:
+Use a customer or ticket ID as a [session key](/docs/concepts/agents-and-sessions). Reuse it to continue the conversation. Idle sessions hibernate until a message, approval or scheduled task wakes them.
 
-```mermaid
-stateDiagram-v2
-    direction LR
-    state "Hibernated<br>in the database" as hibernated
-    state "Loaded<br>in memory" as loaded
-    [*] --> hibernated
-    hibernated --> loaded: message, approval<br>or scheduled wake
-    loaded --> hibernated: 30 s idle
-```
+## A turn
 
-A hibernated session costs disk space and nothing else, so one deployment can keep an agent for every user. [Agents and sessions](/docs/concepts/agents-and-sessions) covers keys, sharing and deletion.
+A customer asks for a refund. In one [turn](/docs/concepts/turns), the agent can look up the order, propose a refund and wait for [staff approval](/docs/guides/approvals), even while your app is offline.
 
 ## Restarts
 
-When the process stops, the next one that opens the database picks up each session from its last stored step. What happens to the turn that was running depends on where it stopped:
+Borril records each tool call before running it. If your app crashes before saving the refund result, Borril reports `RecoveryRequired`. [Check whether the payment went through](/docs/concepts/durability#handling-a-turn-that-needs-recovery) before retrying.
 
-```mermaid
-flowchart LR
-    wait["Waiting for<br>a person"] --> waitR["Keeps waiting"]
-    model["In a<br>model call"] --> modelR["Model call<br>runs again"]
-    tool["In a<br>tool call"] --> toolR["Ends with<br>RecoveryRequired"]
-    queue["Queued"] --> queueR["Runs when the<br>session loads"]
-```
+## Architecture
 
-The interrupted tool is never run again. A tool can send an email or issue a refund, so Borril never guesses whether it finished: your app checks the outcome. [Durability](/docs/concepts/durability) lists everything that survives.
+Python apps use the SDK to start or connect to `borrild`. Rust apps embed the runtime directly. In both cases your tools run in your application. [How Borril works](/docs/concepts/how-borril-works) follows a message through each component.
 
 ## Where Borril fits
 
-Borril is built for agents that live with their users: each user keeps one conversation for days or months, the agent acts on real systems, and some actions wait for a person.
-
-```mermaid
-flowchart TD
-    users{"Conversations<br>last days?"} -->|no| simple["A plain<br>agent library"]
-    users -->|yes| durable{"Waits for<br>people?"}
-    durable -->|no| simple
-    durable -->|yes| scope{"Other code<br>durable too?"}
-    scope -->|no| borril["Borril"]
-    scope -->|yes| engine["A durable<br>workflow engine"]
-```
-
-| Borril is a good fit for | Because |
-| --- | --- |
-| One agent per user: a support desk, a tutor, a personal assistant | Every session is stored, and idle sessions hibernate to zero memory. |
-| Actions a person must approve | A waiting turn lives in the database, not in a running process, for minutes or weeks. |
-| Tools with real side effects, such as refunds and emails | Each call is stored before it runs and never runs twice. |
-| Products with a budget | Steps and spend can be capped per turn, and spend per user per day. |
-| Any model, hosted or local | Every provider is set up from one catalog, and a turn can fall back to another provider. |
-
-| Look elsewhere if you need | Instead |
-| --- | --- |
-| Durable execution of any code, not just an agent | A durable workflow engine |
-| Interrupted tools retried automatically | An engine that runs steps at least once, with tools that are safe to repeat |
-| A hosted service that runs agents for you | A hosted agent platform |
-
-[Compared to alternatives](/docs/why/alternatives) puts Borril next to named frameworks, platforms and engines.
+- [Compare approaches](/docs/why/alternatives) to long-running conversations and recovery.
+- [Browse guides](/docs/guides) for tasks such as streaming responses and deploying a shared daemon.
+- [Look up an API or setting](/docs/reference) when you know what you need.
+- [Set up your coding assistant](/docs/ai-agents) with the Borril skill and searchable docs.

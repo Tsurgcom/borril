@@ -1,8 +1,21 @@
-# Borril docs
+# Borril documentation
 
-These docs record two things: why Borril is built the way it is, and what still needs to be done. Current behaviour, exact defaults, flags and tables live in the code, its doc comments and `AGENTS.md`; the design entries link to the files that own them instead of copying them.
+[Start building with Borril](https://borril.com/docs) or browse the [website source](../website/content/docs/). The website covers installation, usage and API reference.
 
-- [Design decisions](design/README.md): the choices the architecture rests on, and the reasons for them, split by topic under [`design/`](design/).
-- [Goals](goals/): one document per piece of work, each stating the goal, why it matters and how we'll know it's done.
+## Working on Borril
 
-When a goal is reached, delete its document. When a decision changes, update its entry under [`design/`](design/) and rewrite it with the new reason.
+- [Development workflow](../AGENTS.md) lists the project rules and checks.
+- [Design decisions](design/README.md) explain why the implementation works this way. Update the relevant entry when a decision changes.
+- [Website guide](../website/WRITING.md) covers examples, terminology and documentation checks.
+
+## Open goals
+
+Each goal describes the problem and how to verify completion. Remove the goal and its link when the work is complete.
+
+| Area | Goals |
+| --- | --- |
+| Getting started | [First embeddable agent](goals/first-agent.md), [Borril agent](goals/borril-agent.md) |
+| Conversations | [Dialogs](goals/dialogs.md), [Delegation](goals/delegation.md), [Personal memory](goals/memory.md) |
+| Model input | [Context and compaction](goals/context.md), [Token efficiency](goals/token-efficiency-followups.md) |
+| Operations | [Recovery](goals/recovery.md), [Fleet scale](goals/scale.md), [Isolation](goals/isolation.md) |
+| Quality | [Comparative evaluation](goals/evaluation.md) |

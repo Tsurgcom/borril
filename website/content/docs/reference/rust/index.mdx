@@ -4,36 +4,23 @@ description: Which Borril crates to depend on, what their cargo features turn on
 sidebarTitle: Overview
 ---
 
-A Rust host embeds the Borril runtime directly in its own process, with no daemon. These pages cover every item an embedder uses. For the full list of items in each crate, see the API documentation on docs.rs.
+Rust apps embed the runtime directly. Start with `borril-runtime` and add crates as your app needs them.
 
 ## Installation
 
-Add the runtime and the providers, with Tokio, `serde` and `schemars` (version 1) for typed tools:
-
-```bash
-cargo add borril-runtime borril-providers
-cargo add tokio --features full
-cargo add serde --features derive
-cargo add serde_json schemars
-```
-
-The runtime runs on Tokio. Typed tools derive `serde::Deserialize` and `schemars::JsonSchema` for their arguments.
-
-<Callout type="info">
-Borril follows semantic versioning: only a change in the major version, such as `1.x` to `2.0`, may break the API. Depend on `"1.0"` to get every compatible release, and use the same version of every Borril crate. See [Versions and stability](/docs/reference/versioning).
-</Callout>
+Follow the [Rust setup](/docs/installation#rust-crates) for Tokio and typed tools. Use the same [release tag](/docs/reference/versioning) for all Borril crates. Add `borril-providers` for custom providers or scripted tests.
 
 ## Crates
 
 | Crate | What it holds | Depend on it when |
 | --- | --- | --- |
-| [`borril-runtime`](https://docs.rs/borril-runtime) | `BorrilRuntime`, `RuntimeBuilder`, `AgentDef`, sessions, tools, plugins, hooks, the SQLite and Postgres stores | Always. This is the crate you embed. |
-| [`borril-providers`](https://docs.rs/borril-providers) | The `ModelProvider` trait, the Anthropic, OpenAI Responses and OpenAI-compatible adapters, `ModelCatalog`, pricing, `ScriptedProvider` | You configure a provider in code, write your own, or test with `ScriptedProvider`. |
-| [`borril-kernel`](https://docs.rs/borril-kernel) | The pure turn state machine and its types: `InstanceId`, `TurnOutcome`, `PermissionMode`, `TimeSettings`, `Limit` | You name kernel types the prelude doesn't re-export, such as `StopReason` or `BudgetPolicy`. |
-| [`borril-plugins`](https://docs.rs/borril-plugins) | Built-in plugins: `coding`, `sandbox`, `python`, `web`, and the WebAssembly plugin loader | You give agents file, shell, Python or web tools. |
-| [`borril-plugin-guest`](https://docs.rs/borril-plugin-guest) | Helpers to write a plugin in Rust and compile it to WebAssembly | You write a WebAssembly plugin. Build it for `wasm32-unknown-unknown`, not for your host. |
-| [`borril-eval`](https://docs.rs/borril-eval) | Deterministic replay, `RecordingProvider`, expectations, grading and suite reports | You test agents in CI. |
-| [`borrild`](https://docs.rs/borrild) | The daemon that Python and other languages talk to | You run the daemon. See [borrild](/docs/reference/borrild). |
+| [`borril-runtime`](https://github.com/Tsurgcom/borril/tree/master/crates/borril-runtime) | `BorrilRuntime`, `RuntimeBuilder`, `AgentDef`, sessions, tools, plugins, hooks, the SQLite and Postgres stores | Always. This is the crate you embed. |
+| [`borril-providers`](https://github.com/Tsurgcom/borril/tree/master/crates/borril-providers) | The `ModelProvider` trait, the Anthropic, OpenAI Responses and OpenAI-compatible adapters, `ModelCatalog`, pricing, `ScriptedProvider` | You configure a provider in code, write your own, or test with `ScriptedProvider`. |
+| [`borril-kernel`](https://github.com/Tsurgcom/borril/tree/master/crates/borril-kernel) | The pure turn state machine and its types: `InstanceId`, `TurnOutcome`, `PermissionMode`, `TimeSettings`, `Limit` | You name kernel types the prelude doesn't re-export, such as `StopReason` or `BudgetPolicy`. |
+| [`borril-plugins`](https://github.com/Tsurgcom/borril/tree/master/crates/borril-plugins) | Built-in plugins: `coding`, `sandbox`, `python`, `web`, and the WebAssembly plugin loader | You give agents file, shell, Python or web tools. |
+| [`borril-plugin-guest`](https://github.com/Tsurgcom/borril/tree/master/crates/borril-plugin-guest) | Helpers to write a plugin in Rust and compile it to WebAssembly | You write a WebAssembly plugin. Build it for `wasm32-unknown-unknown`, not for your host. |
+| [`borril-eval`](https://github.com/Tsurgcom/borril/tree/master/crates/borril-eval) | Deterministic replay, `RecordingProvider`, expectations, grading and suite reports | You test agents in CI. |
+| [`borrild`](https://github.com/Tsurgcom/borril/tree/master/crates/borrild) | The daemon that Python and other languages talk to | You run the daemon. See [borrild](/docs/reference/borrild). |
 
 The dependency direction is `borril-kernel` → `borril-providers` → `borril-runtime` → `borril-plugins` and `borril-eval`.
 

@@ -9,44 +9,7 @@ Some events are live only. Others are stored and replay after a reconnect, so an
 
 ## Streaming a turn
 
-Match on the events of one turn to show its progress as it happens:
-
-```python tab="Python"
-from borril import TextDelta, ToolCall, ToolResult, TurnCompleted, TurnFailed, Suspended
-
-async for event in session.stream("Where is order A-1001?"):
-    match event:
-        case TextDelta(text=text):
-            print(text, end="", flush=True)
-        case ToolCall(name=name, args=args):
-            print(f"\n[calling {name} {args}]")
-        case ToolResult(name=name, is_error=is_error):
-            print(f"[{name} finished, error={is_error}]")
-        case TurnCompleted(cost=cost):
-            print(f"\n${cost.total_usd:.4f}")
-        case Suspended(kind=kind):
-            print(f"\nwaiting for a person: {kind}")
-        case TurnFailed(code=code, detail=detail):
-            print(f"\nfailed: {code}: {detail}")
-```
-
-```rust tab="Rust"
-let mut stream = session.send("Where is order A-1001?").await?;
-while let Some(event) = stream.next().await {
-    match event {
-        AgentEvent::MessageDelta { delta, .. } => print!("{delta}"),
-        AgentEvent::ToolCallStarted { tool_name, args, .. } => println!("\n[calling {tool_name} {args}]"),
-        AgentEvent::ToolCallFinished { tool_name, is_error, .. } => {
-            println!("[{tool_name} finished, error={is_error}]")
-        }
-        AgentEvent::Suspended { interaction, .. } => println!("\nwaiting for a person: {}", interaction.kind),
-        AgentEvent::TurnFinished { outcome, .. } => println!("\n{outcome:?}"),
-        _ => {}
-    }
-}
-```
-
-The stream ends after the turn's outcome: a finished turn or a suspension. [Stream a turn](/docs/guides/streaming) renders these events in a terminal and a web page.
+Use `session.stream(message)` in Python or `session.send(message).await?` in Rust. [Stream a turn](/docs/guides/streaming) shows how to display progress, handle approvals and cancel a turn.
 
 ## Event types
 
@@ -60,10 +23,11 @@ The stream ends after the turn's outcome: a finished turn or a suspension. [Stre
 | A tool reports progress | `ToolCallProgress` | `ToolProgress` | no |
 | The judge decides on a tool call | `ToolJudged` | `ToolJudged` | no |
 | A model call finishes, with its tokens and cost | `Usage` | `CallUsage` | no |
+| The agent sends a file | `FileSent` | [`FileSent`](/docs/reference/python/events#filesent) | yes |
 | A provider call is retried | `Retrying` | `Retrying` | no |
 | History is compacted | `CompactionStarted`, `Compaction`, `CompactionFailed` | `Compaction` | no |
 | The turn waits for a person | `Suspended` | `Suspended` | yes |
-| Someone answers the question | `InteractionAnswered` | `RawEvent` | no |
+| Someone answers the question | `InteractionAnswered` | `RawEvent` | yes |
 | The turn ends | `TurnFinished` | `TurnCompleted`, `TurnFailed` | yes |
 | Turns are undone or redone | `TurnsUndone`, `TurnsRedone` | `RawEvent` | yes |
 | Events were dropped | `Gap` | `Gap` | no |
@@ -75,7 +39,7 @@ The [Python events reference](/docs/reference/python/events) lists every class.
 
 ### Live and stored events
 
-Only what decides the state of the conversation is stored: turn endings, suspensions, undo and redo, and failed proactive checks. Stored events have a sequence number in the session's event log and replay after a reconnect.
+Stored events have a sequence number in the session log. After a reconnect, use that number to replay events you missed. The log also records failed proactive checks.
 
 Everything else is live, because storing every text chunk and progress tick would multiply the writes per step for data that is stale a moment later.
 
@@ -168,8 +132,8 @@ The Python SDK gives you events in a different shape depending on where they com
 | Source | Shape |
 | --- | --- |
 | `Session.stream`, `Agent.stream`, `resume_stream` | Typed classes such as `TextDelta` and `TurnCompleted`. Events without a class arrive as `RawEvent`. |
-| `BorrilClient.watch` | Dictionaries with a snake_case `type`, as the runtime emits them. |
-| `BorrilClient.events_since` | Stored records with `type`, `event_seq`, `turn_id`, `durable`, `created_at_ms` and `data`, in the same vocabulary as `subscribe_stream`'s `BorrilEvent`s. |
+| `BorrilClient.watch` | [`WatchEvent`](/docs/reference/python/types#watchevent) objects with a snake_case `type` and the full event in `data`. |
+| `BorrilClient.events_since` | An [`EventPage`](/docs/reference/python/types#eventpage) containing `EventRecord` objects ordered by sequence number. |
 | `BorrilClient.subscribe_stream` | `BorrilEvent`s with the notification's `type`, `data`, `durable`, and `event_seq` on stored ones. |
 
 Use `watch` for terminals: it is the rich stream, with message starts, reasoning and per-call usage, live only. Use subscriptions and `events_since` for a web backend: they carry the coarse lifecycle, which it can resume by cursor.

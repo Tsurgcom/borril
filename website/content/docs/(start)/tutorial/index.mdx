@@ -10,7 +10,6 @@ Each page adds one capability to the same program and ends with the complete fil
 ## Requirements
 
 - Linux, with Python 3.10 or later.
-- The `borrild` binary and the `borril` Python package, which the first page installs.
 - An API key for a model provider.
 
 The shop's orders live in a Python dict, so you need no database server and no account beyond your model provider. Swap the dict for your real order system and the rest of the code stays the same.
@@ -33,16 +32,6 @@ export OPENAI_API_KEY=...
 ```
 
 ## Pages
-
-By the last page, the assistant:
-
-- answers questions about shipping and returns
-- looks up orders
-- remembers each customer after a restart
-- waits for staff to approve refunds
-- serves a web app
-- follows up on delayed orders on its own
-- runs under the production profile
 
 <Cards>
   <Card title="Your first agent" href="/docs/tutorial/first-agent">

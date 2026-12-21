@@ -1,3 +1,11 @@
+"""Typed events for a single turn.
+
+Each event identifies its session with `instance_id` (`template_id:key`) and
+its turn with `turn_id`, which can be empty outside a turn. A positive
+`event_seq` is the event's position in the session log. Live-only events
+have sequence zero. On deltas, `stream_gen` changes when the stream resets.
+"""
+
 from __future__ import annotations
 
 import json
@@ -104,10 +112,7 @@ class TextDelta:
 
     Attributes:
         text: The next piece of answer text.
-        turn_id: The turn.
-        instance_id: The agent instance.
         stream_gen: Stream generation; a reset stream starts a new generation.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     text: str
@@ -123,10 +128,7 @@ class ReasoningDelta:
 
     Attributes:
         text: The next piece of reasoning text.
-        turn_id: The turn.
-        instance_id: The agent instance.
         stream_gen: Stream generation; a reset stream starts a new generation.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     text: str
@@ -144,9 +146,6 @@ class ToolCall:
         name: Name of the tool to run.
         args: Validated arguments for the tool.
         call_id: ID of the call, matching its `ToolResult`.
-        turn_id: The turn.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     name: str
@@ -181,9 +180,6 @@ class ToolResult:
         call_id: ID of the call.
         is_error: Whether the call failed.
         status: `"ok"` or `"error"`.
-        turn_id: The turn.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
         details: Display data for user interfaces, never sent to the model:
             a detail such as `{"type": "diff", "path": ..., "diff": ...}`, a
             list of them, or any other JSON. See `TOOL_DETAIL_TYPES`. Details
@@ -255,9 +251,6 @@ class ToolArgsDelta:
         delta: The next piece of the arguments' JSON text.
         index: Position of the call among the calls of this model reply.
         stream_gen: The stream generation the piece belongs to.
-        turn_id: The turn.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     name: str
@@ -279,9 +272,6 @@ class ToolProgress:
         call_id: ID of the call.
         message: Text the tool sent, if any.
         data: JSON the tool sent, if any.
-        turn_id: The turn.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     name: str
@@ -308,9 +298,6 @@ class CallUsage:
             `allowance_microdollars`, `ceiling_microdollars` and `wrapping_up`.
         context: How full the context is after the call, with `tokens`,
             `compaction_threshold` and `context_window`, or `None` when unknown.
-        turn_id: The turn.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     provider: str
@@ -338,8 +325,6 @@ class Compaction:
             `"finished"`.
         summary_chars: Length of the new summary, for `"finished"`.
         turn_id: The turn, or `""` outside a turn.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     phase: str
@@ -363,8 +348,6 @@ class ToolJudged:
             asks a person when the host started the turn, and fails otherwise.
         reason: The judge's reason, written by a model: show it, never act on it.
         turn_id: The turn that made the call.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     name: str
@@ -385,9 +368,6 @@ class Retrying:
         reason: Why the previous attempt failed.
         delay_ms: Delay before the retry, in milliseconds.
         diagnostics: More detail about the failure, if any.
-        turn_id: The turn.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     attempt: int
@@ -418,9 +398,6 @@ class Suspended:
         interaction: The interaction as the daemon stores it.
         usage: Tokens used by the turn so far.
         cost: Cost of the turn so far.
-        turn_id: The turn.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     interaction_id: str
@@ -455,9 +432,6 @@ class TurnCompleted:
         output: The answer as the model gave it.
         usage: Tokens the turn used.
         cost: What the turn cost.
-        turn_id: The turn.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
         budget_exhausted: Whether the turn ran out of its spending, step or
             time limit, so Borril ended it with a short closing message
             instead of the model's answer. The user can continue in the next message.
@@ -487,9 +461,6 @@ class TurnFailed:
         last_draft: The last uncommitted model draft, if any.
         diagnostics: Additional diagnostic text for logs.
         resume_from_seq: History sequence to resume from, when retry is possible.
-        turn_id: The turn.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     code: str
@@ -512,9 +483,7 @@ class Gap:
     Attributes:
         kind: Reason for the gap, as reported by the daemon.
         skipped: Number of events that were skipped.
-        event_seq: Position in the instance's event log; 0 for a live event.
         turn_id: The turn, if the gap belongs to one.
-        instance_id: The agent instance.
     """
 
     kind: str
@@ -531,9 +500,6 @@ class RawEvent:
     Attributes:
         type: Wire event type.
         data: Wire event payload.
-        turn_id: The turn.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     type: str
@@ -561,9 +527,6 @@ class FileSent:
         sha256: Lowercase hex SHA-256 digest of the delivered file bytes.
         caption: Optional short caption describing the file.
         call_id: Tool call id that delivered the file.
-        turn_id: The turn.
-        instance_id: The agent instance.
-        event_seq: Position in the instance's event log; 0 for a live event.
     """
 
     artifact_id: str

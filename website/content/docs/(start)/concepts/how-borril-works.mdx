@@ -19,7 +19,7 @@ Your app defines the agents and tools. Borril handles model calls, tool executio
 | Store | Where sessions live: SQLite by default, or Postgres. |
 | Providers | Adapters for model APIs. Models are data in a catalog, named `provider/model`, such as `openai/gpt-6.3-astra`. |
 
-A Python app starts a private `borrild` over stdio by default, so you install the binary and the package and nothing else. Several processes can share one daemon over a socket; see [Deploy borrild](/docs/guides/deployment).
+For Python, [install the SDK and daemon](/docs/installation#python-sdk) together. To share one daemon across processes, see [Deploy borrild](/docs/guides/deployment).
 
 ## Decisions are separate from I/O
 

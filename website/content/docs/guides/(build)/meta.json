@@ -3,6 +3,7 @@
   "icon": "Bot",
   "pages": [
     "writing-agents",
+    "models-and-providers",
     "tools",
     "approvals",
     "subagents",
@@ -10,7 +11,6 @@
     "skills",
     "plugins",
     "wasm-plugins",
-    "models-and-providers",
     "secrets"
   ]
 }

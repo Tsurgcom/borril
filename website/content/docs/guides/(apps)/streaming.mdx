@@ -90,25 +90,9 @@ The stream ends after its terminal event: a completed or failed turn, or a suspe
 
 ## Events
 
-| What happens | Python | Rust `AgentEvent` |
-| --- | --- | --- |
-| A piece of the answer | `TextDelta` (`text`, `stream_gen`) | `MessageDelta` (`delta`), between `MessageStart` and `MessageEnd` |
-| A piece of reasoning | `ReasoningDelta` (`text`) | `ReasoningDelta` (`delta`) |
-| A piece of a tool call's arguments | `ToolArgsDelta` (`name`, `call_id`, `delta`) | `ToolCallArgsDelta` |
-| A tool call starts, with full arguments | `ToolCall` (`name`, `args`, `call_id`) | `ToolCallStarted` |
-| A tool reports progress | `ToolProgress` (`message`, `data`) | `ToolCallProgress` |
-| A tool call ends | `ToolResult` (`is_error`, `content`, `details`) | `ToolCallFinished` (`result`, `is_error`, `duration_ms`, `details`) |
-| The judge decided a call | `ToolJudged` (`verdict`, `reason`) | `ToolJudged` |
-| One model call's tokens and cost | `CallUsage` (`usage`, `cost`, `context`) | `Usage` |
-| A failed model call is retried | `Retrying` (`attempt`, `reason`, `delay_ms`) | `Retrying`, `StreamReset` |
-| The history is compacted | `Compaction` (`phase`) | `CompactionStarted`, `Compaction`, `CompactionFailed` |
-| The turn waits for a person | `Suspended` | `Suspended` |
-| The turn ends | `TurnCompleted` or `TurnFailed` | `TurnFinished` (`outcome`) |
-| Events were dropped under load | `Gap` | `Gap` |
+Use the [event table](/docs/concepts/events#event-types) to match Python and Rust events and check which ones replay. For payloads, see the [Python event classes](/docs/reference/python/events) and [Rust runtime](/docs/reference/rust/runtime).
 
-Python delivers events it has no class for as `RawEvent`, with the wire `type` and `data`. Ignore those you don't need.
-
-The [Python events reference](/docs/reference/python/events) and [Rust runtime reference](/docs/reference/rust/runtime) list every field. [Events](/docs/concepts/events) explains which events are stored and replayed and which are live only.
+Python wraps unrecognized events in `RawEvent`. Check its `type` and `data` before deciding what to display.
 
 ### Rendering rules
 

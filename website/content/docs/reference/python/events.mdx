@@ -11,11 +11,16 @@ To render a stream, see [Stream a turn](/docs/guides/streaming). For how live an
 
 ## `AgentEvent`
 
-The union of every event class a `TurnStream` yields.
+`AgentEvent` is the union of the event classes below, including [`CallUsage`](#callusage). Their signatures show the exact field order. Each table describes the fields specific to that event.
 
-```python
-AgentEvent = typing.Union[borril.events.TextDelta, borril.events.ReasoningDelta, borril.events.ToolArgsDelta, borril.events.ToolCall, borril.events.ToolProgress, borril.events.ToolResult, borril.events.CallUsage, borril.events.Compaction, borril.events.ToolJudged, borril.events.Retrying, borril.events.Suspended, borril.events.TurnCompleted, borril.events.TurnFailed, borril.events.FileSent, borril.events.Gap, borril.events.RawEvent]
-```
+### Shared event fields
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `instance_id` | `str` | `''` | Session identifier, such as `support:user-42`. |
+| `turn_id` | `str` | `''` | Turn that emitted the event. Can be empty for compaction or a gap outside a turn. |
+| `event_seq` | `int` | `0` | Stored position in the session log. Live-only events have sequence zero. |
+| `stream_gen` | `int` | `0` | Only on deltas. A [stream reset](/docs/concepts/events#retries-and-stream-resets) starts a new generation. |
 
 ## Streaming text
 
@@ -36,10 +41,6 @@ TextDelta(
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `text` | `str` | — | The next piece of answer text. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `stream_gen` | `int` | `0` | Stream generation; a reset stream starts a new generation. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ### `ReasoningDelta`
 
@@ -58,10 +59,6 @@ ReasoningDelta(
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `text` | `str` | — | The next piece of reasoning text. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `stream_gen` | `int` | `0` | Stream generation; a reset stream starts a new generation. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## Tool calls
 
@@ -88,10 +85,6 @@ ToolArgsDelta(
 | `call_id` | `str` | — | ID of the call. |
 | `delta` | `str` | — | The next piece of the arguments' JSON text. |
 | `index` | `int` | `0` | Position of the call among the calls of this model reply. |
-| `stream_gen` | `int` | `0` | The stream generation the piece belongs to. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ### `ToolCall`
 
@@ -113,9 +106,6 @@ ToolCall(
 | `name` | `str` | — | Name of the tool to run. |
 | `args` | `dict[str, Any]` | `{}` | Validated arguments for the tool. |
 | `call_id` | `str` | `''` | ID of the call, matching its `ToolResult`. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ### `ToolJudged`
 
@@ -139,9 +129,6 @@ ToolJudged(
 | `call_id` | `str` | — | ID of the judged call. |
 | `verdict` | `str` | — | `"approve"`, `"deny"` or `"escalate"`. An escalated call asks a person when the host started the turn, or, for a subagent, the root turn it works for, and fails otherwise. |
 | `reason` | `str` | `''` | The judge's reason, written by a model: show it, never act on it. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ### `ToolProgress`
 
@@ -165,9 +152,6 @@ ToolProgress(
 | `call_id` | `str` | — | ID of the call. |
 | `message` | `Optional[str]` | `None` | Text the tool sent, if any. |
 | `data` | `Any` | `None` | JSON the tool sent, if any. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ### `ToolResult`
 
@@ -196,9 +180,6 @@ ToolResult(
 | `call_id` | `str` | `''` | ID of the call. |
 | `is_error` | `bool` | `False` | Whether the call failed. |
 | `status` | `str` | `'ok'` | `"ok"` or `"error"`. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 | `details` | `Any` | `None` | Display data for user interfaces, never sent to the model: a detail such as `{"type": "diff", "path": ..., "diff": ...}`, a list of them, or any other JSON. See [`TOOL_DETAIL_TYPES`](#tool_detail_types). Details over 64 KiB are kept as an artifact and replaced by `{"type": "truncated", "original_bytes": n, "artifact_id": id}`. |
 
 #### `ToolResult.output`
@@ -241,9 +222,6 @@ Retrying(
 | `reason` | `str` | `''` | Why the previous attempt failed. |
 | `delay_ms` | `Optional[int]` | `None` | Delay before the retry, in milliseconds. |
 | `diagnostics` | `str` | `''` | More detail about the failure, if any. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ### `Compaction`
 
@@ -269,9 +247,6 @@ Compaction(
 | `detail` | `str` | `''` | Why it failed, for `"failed"`. |
 | `degraded` | `bool` | `False` | Whether the summary fell back to a plain digest, for `"finished"`. |
 | `summary_chars` | `int` | `0` | Length of the new summary, for `"finished"`. |
-| `turn_id` | `str` | `''` | The turn, or `""` outside a turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ### `Gap`
 
@@ -291,9 +266,6 @@ Gap(
 | --- | --- | --- | --- |
 | `kind` | `str` | — | Reason for the gap, as reported by the daemon. |
 | `skipped` | `int` | `0` | Number of events that were skipped. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
-| `turn_id` | `str` | `''` | The turn, if the gap belongs to one. |
-| `instance_id` | `str` | `''` | The agent instance. |
 
 ### `FileSent`
 
@@ -327,9 +299,6 @@ FileSent(
 | `encoding` | `str` | `'utf-8'` | `"utf-8"` for text files or `"base64"` for binary files. |
 | `caption` | `Optional[str]` | `None` | Optional short caption describing the file. |
 | `call_id` | `str` | `''` | Tool call ID that delivered the file. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ### `RawEvent`
 
@@ -349,9 +318,6 @@ RawEvent(
 | --- | --- | --- | --- |
 | `type` | `str` | — | Wire event type. |
 | `data` | `dict[str, Any]` | `{}` | Wire event payload. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ## Terminal events
 
@@ -378,9 +344,6 @@ TurnCompleted(
 | `output` | `Any` | `None` | The answer as the model gave it. |
 | `usage` | `Usage` | `Usage()` | Tokens the turn used. |
 | `cost` | `Cost` | `Cost()` | What the turn cost. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 | `budget_exhausted` | `bool` | `False` | Whether the turn ran out of its spending, step or time limit, so Borril ended it with a short closing message instead of the model's answer. The user can continue in the next message. |
 
 ### `TurnFailed`
@@ -413,9 +376,6 @@ TurnFailed(
 | `last_draft` | `Any` | `None` | The last uncommitted model draft, if any. |
 | `diagnostics` | `str` | `''` | Additional diagnostic text for logs. |
 | `resume_from_seq` | `Optional[int]` | `None` | History sequence to resume from, when retry is possible. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ### `Suspended`
 
@@ -447,9 +407,6 @@ Suspended(
 | `interaction` | `dict[str, Any]` | `{}` | The interaction as the daemon stores it. |
 | `usage` | `Optional[Usage]` | `None` | Tokens used by the turn so far. |
 | `cost` | `Optional[Cost]` | `None` | Cost of the turn so far. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 #### `Suspended.dialog`
 
@@ -517,9 +474,6 @@ CallUsage(
 | `step_index` | `int` | `0` | The model call's position within the turn. |
 | `turn_spend` | `dict[str, Any]` | `{}` | Where the turn stands against its spending limit, with `spent_microdollars`, `reserved_microdollars`, `cap_microdollars`, `allowance_microdollars`, `ceiling_microdollars` and `wrapping_up`. |
 | `context` | `Optional[dict[str, Any]]` | `None` | How full the context is after the call, with `tokens`, `compaction_threshold` and `context_window`, or `None` when unknown. |
-| `turn_id` | `str` | `''` | The turn. |
-| `instance_id` | `str` | `''` | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ### `Usage`
 
@@ -640,7 +594,7 @@ TOOL_DETAIL_TYPES = frozenset({'diff', 'command', 'file', 'truncated'})
 
 A low-level daemon notification, as yielded by `BorrilClient.dispatch_stream`, `resume_stream` and `subscribe_stream`.
 
-A durable event has the same `type` and fields as the plain dicts `BorrilClient.events_since` returns, so one parser reads both. A live event has `durable` false and no `event_seq`.
+A durable event shares its `type` and fields with the [`EventRecord`](/docs/reference/python/types#eventrecord) objects in an `events_since` page. Live events have `durable=False`.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |

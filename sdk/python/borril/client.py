@@ -2892,13 +2892,8 @@ class BorrilClient:
             when the session is idle.
 
         Raises:
-            BorrilRpcError: `CURSOR_EXPIRED_CODE` when `after_seq` points into
-                events that are no longer stored, such as those of an erased
-                session; `CURSOR_INVALID_CODE` when it is past `latest_seq`.
-
-        Raises:
-            BorrilRpcError: The daemon rejected the request or the instance
-                id is invalid.
+            BorrilRpcError: The daemon rejected the subscription. See
+                `events_since` for expired and invalid cursor codes.
         """
         params: dict[str, Any] = {
             "instance_id": instance_id,
@@ -2922,9 +2917,9 @@ class BorrilClient:
         Args:
             instance_id: The instance to follow, as ``"template:key"``.
 
-        Returns:
-            An async generator of events that ends when the connection closes;
-            ``aclose()`` stops watching.
+        Yields:
+            A `WatchEvent` for each live update until the connection closes
+            or you call `aclose()`.
 
         Raises:
             BorrilRpcError: If the daemon refuses, such as when the instance id is malformed.

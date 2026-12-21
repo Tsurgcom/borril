@@ -6,7 +6,7 @@ sidebarTitle: Overview
 
 The `borril` package needs Python 3.10 or later and uses only the standard library. Install it with pip or uv by following the [installation instructions](/docs/installation#python-sdk).
 
-The package talks to the `borrild` daemon and starts one for you unless you connect to a running one. Put `borrild` on `PATH`, set `BORRILD_BIN`, or pass `borrild_bin=`.
+The SDK [locates and starts the daemon](/docs/installation#finding-borrild) unless you connect to a running one.
 
 Import every public name from the top-level package:
 
@@ -37,11 +37,11 @@ from borril import Agent, ProviderSpec, tool
 | --- | --- |
 | [Agent and Session](/docs/reference/python/agent) | `Agent`, `Session`, `TurnStream`, `Repl` |
 | [Tools](/docs/reference/python/tools) | `tool`, `Tool`, `ToolContext`, `ToolArgumentError`, `infer_tool_params_schema`, `Trust`, `Permission`, `ToolGroup` |
-| [Events](/docs/reference/python/events) | `AgentEvent`, `TextDelta`, `ReasoningDelta`, `ToolArgsDelta`, `ToolCall`, `ToolJudged`, `ToolProgress`, `ToolResult`, `Retrying`, `Compaction`, `Gap`, `Suspended`, `TurnCompleted`, `TurnFailed`, `RawEvent`, `TurnReply`, `CallUsage`, `Usage`, `Cost`, `parse_wire_event`, `TOOL_DETAIL_TYPES`, `BorrilEvent` |
+| [Events](/docs/reference/python/events) | `AgentEvent`, `TextDelta`, `ReasoningDelta`, `ToolArgsDelta`, `ToolCall`, `ToolJudged`, `ToolProgress`, `ToolResult`, `FileSent`, `Retrying`, `Compaction`, `Gap`, `Suspended`, `TurnCompleted`, `TurnFailed`, `RawEvent`, `TurnReply`, `CallUsage`, `Usage`, `Cost`, `parse_wire_event`, `TOOL_DETAIL_TYPES`, `BorrilEvent` |
 | [Skills, plugins and commands](/docs/reference/python/extensions) | `Skill`, `Plugin`, `McpServer`, `WasmPlugin`, `Command`, `command`, `CommandInfo`, `CommandResult`, `CustomPrompt`, `Sandbox`, `Subagent`, `SubagentResult` |
 | [Time, schedules and dialogs](/docs/reference/python/time-and-dialogs) | `TimeSettings`, `Proactive`, `ProactiveEvent`, `Schedule`, `Reply`, `Dialog`, `DialogQuestion`, `DialogOption`, `DialogAnswer`, `Confirmation`, `interaction_dialog`, `ASK_USER_TOOL`, `PLAN_APPROVAL_KIND`, `PROPOSE_PLAN_TOOL` |
 | [BorrilClient](/docs/reference/python/client) | `BorrilClient`, `attach`, `attach_socket_path`, `VALID_HOOK_NAMES`, `TerminalPrinter` |
-| [Types and errors](/docs/reference/python/types) | `ProviderSpec`, `ModelRef`, `ModelPolicy`, `ModelPricing`, `BudgetPolicy`, `Profile`, `UNLIMITED`, `Unlimited`, `PermissionMode`, `RuleScope`, `ScopedRule`, `ReasoningEffort`, `StreamMode`, `Concurrency`, `OnSteerPolicy`, `ResumeDecision`, `SuspendResult`, `ContentPart`, `DailySpend`, `UsageSummary`, `ContextUsage`, `CompactionReport`, `InstanceInspection`, `InstanceState`, `EventRecord`, `EventPage`, `HistoryPage`, `ResumeResult`, `CancelResult`, `WatchEvent`, `Template`, `Port`, `CoreProfileSchema`, `CoreProfileSlot`, `GateContext`, `GateResult`, `BorrilRpcError`, `BorrilConnectionLost`, `BorrilTurnError`, `BorrilSuspendedError`, `BorrilDailyLimitError`, `BorrilConfirmationRequired` |
+| [Types and errors](/docs/reference/python/types) | `ProviderSpec`, `ModelRef`, `ModelPolicy`, `ModelPricing`, `BudgetPolicy`, `Profile`, `UNLIMITED`, `Unlimited`, `PermissionMode`, `RuleScope`, `ScopedRule`, `ReasoningEffort`, `StreamMode`, `Concurrency`, `OnSteerPolicy`, `ResumeDecision`, `SuspendResult`, `ContentPart`, `NotebookConfig`, `NotebookDoc`, `NotebookEntry`, `NotebookUsage`, `DailySpend`, `UsageSummary`, `ContextUsage`, `CompactionReport`, `InstanceInspection`, `InstanceState`, `EventRecord`, `EventPage`, `HistoryPage`, `ResumeResult`, `CancelResult`, `WatchEvent`, `Template`, `Port`, `CoreProfileSchema`, `CoreProfileSlot`, `GateContext`, `GateResult`, `BorrilRpcError`, `BorrilProtocolError`, `BorrilConnectionLost`, `BorrilTurnError`, `BorrilSuspendedError`, `BorrilDailyLimitError`, `BorrilConfirmationRequired` |
 
 ## Conventions
 

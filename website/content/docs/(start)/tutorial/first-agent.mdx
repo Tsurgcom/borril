@@ -5,7 +5,7 @@ description: Install Borril, define a support agent for the shop and stream its 
 
 ## Installing Borril
 
-The `borril` Python package is the SDK you import. It talks to `borrild`, the daemon that runs the agent loop and stores conversations. Your program starts its own private `borrild`, so keep `borrild` on your `PATH`.
+The SDK starts `borrild` for you. Make sure `~/.local/bin` is on your `PATH` so the SDK can [find the daemon](/docs/installation#finding-borrild).
 
 <Steps>
 <Step>
