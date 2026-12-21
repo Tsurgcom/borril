@@ -66,10 +66,11 @@ Returns the template's `time` field.
 
 ```python
 Proactive(
-    instructions: str,
+    instructions: str = '',
     every: Optional[Duration] = None,
     active_hours: Optional[tuple[str, str]] = None,
     max_per_day: int = 4,
+    heartbeat_doc: Optional[str] = None,
 )
 ```
 
@@ -82,10 +83,11 @@ The daemon checks wakes only inside the active hours, in the session's time zone
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `instructions` | `str` | — | What the agent checks for on each wake. |
+| `instructions` | `str` | `''` | What the agent checks for on each wake. Optional when `heartbeat_doc` is set. |
 | `every` | `Optional[Duration]` | `None` | How often to check, as a timedelta or seconds. At least one hour. `None` checks only when the host asks. |
 | `active_hours` | `Optional[tuple[str, str]]` | `None` | Local start and end time as `("HH:MM", "HH:MM")`, such as `("08:00", "21:00")`. An end before the start wraps past midnight. `None` allows any time. |
 | `max_per_day` | `int` | `4` | Most wakes that may start a turn per local day. |
+| `heartbeat_doc` | `Optional[str]` | `None` | Notebook path (such as `"heartbeat.md"`) that gates wakes. Skips with `"empty_heartbeat"` and zero model calls when absent or blank and no event context is given. |
 
 ```python
 Proactive(
@@ -93,6 +95,7 @@ Proactive(
     instructions="Remind the user of overdue tasks.",
     active_hours=("08:00", "21:00"),
 )
+Proactive(every=timedelta(hours=1), heartbeat_doc="heartbeat.md")
 Proactive(instructions="Tell the user when a flight they booked is delayed.")
 ```
 

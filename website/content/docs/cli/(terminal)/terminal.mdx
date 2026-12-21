@@ -121,6 +121,7 @@ Keys
 | `/export` | Export everything stored for this conversation to a new `borril-export-USER-TIME.json` in the current directory, readable only by you, and print its full path. Writes nothing when nothing is stored yet. |
 | `/clear` | Ask for confirmation, then delete this user's conversation, memory and persisted input history. The same agent continues empty. |
 | `/plan` | Toggle plan mode: the agent reads and proposes a plan and changes nothing until you approve it. |
+| `/notebook [subcommand]` | Manage the session notebook: `list [prefix]`, `read PATH`, `pin PATH`, `unpin PATH` or `delete PATH`. |
 | `/expand [n]` | Print the full output of a tool call; 1 is the latest. |
 
 Session commands such as `/compact`, `/undo`, `/redo` and `/export` typed during a turn wait until the agent has no running or queued turn, because you mean the conversation as it stands once the reply ends.
@@ -158,7 +159,7 @@ Each agent keeps one conversation per user, so `/new`, `/fork`, `/sessions`, `/r
 
 ### Read-only views
 
-On another user's agent without `--write`, only the read commands work: `/help`, `/exit`, `/quit`, `/status`, `/reasoning`, `/model` without arguments, `/theme`, `/export`, `/checkpoints` and `/expand`.
+On another user's agent without `--write`, only the read commands work: `/help`, `/exit`, `/quit`, `/status`, `/reasoning`, `/model` without arguments, `/theme`, `/export`, `/checkpoints`, `/notebook` (`list` and `read`) and `/expand`.
 
 Read-only views also refuse `/connect`, `/plan`, `/clear`, typing text, and interrupting a running turn with Esc or Ctrl+C. They skip untrusted project hooks without asking.
 
