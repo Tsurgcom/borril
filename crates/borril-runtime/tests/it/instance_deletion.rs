@@ -2013,3 +2013,105 @@ async fn an_exclusive_runtime_finishes_a_deletion_cut_off_by_a_crash_without_wai
     rt.shutdown().await;
     let _ = std::fs::remove_file(&path);
 }
+
+#[tokio::test]
+async fn discarding_a_subagent_runs_plugin_cleanup_for_the_subtree() {
+    let path = temp_db();
+    let store = Arc::new(SqliteStore::open_file(&path).unwrap());
+    let janitor = Janitor::default();
+    let rt = runtime(store.clone(), janitor.clone()).await;
+
+    let alice = rt.session("boss", "alice");
+    let subagent_id = leave_a_waiting_subagent(&alice).await;
+    let child_id = InstanceId::new("helper", &subagent_id);
+    remember(&rt, &child_id, "cardamom").await;
+
+    let grandchild_sub_id = "sub_nested_grandchild".to_string();
+    let grandchild_id = InstanceId::new("notes", &grandchild_sub_id);
+    let grandchild_record = SubagentRecord {
+        subagent_id: grandchild_sub_id.clone(),
+        template_id: "notes".into(),
+        parent_id: child_id.canonical(),
+        root_id: alice.instance_id().canonical(),
+        parent_turn_id: "turn_child".into(),
+        parent_call_id: Some("call_nested".into()),
+        depth: 2,
+        port_id: "chat".into(),
+        task: json!("nested task"),
+        warm_fork: false,
+        allowed_tools: None,
+        max_steps: 4,
+        max_depth: 3,
+        prompt_cache_key: "cache_nested".into(),
+        seed_seq: 0,
+        status: SubagentStatus::Completed,
+        outcome: Some(TurnOutcome::Completed {
+            output: json!("nested done"),
+            usage: TokenUsage::default(),
+        }),
+        runs: 1,
+        created_at_ms: now_ms(),
+        updated_at_ms: now_ms(),
+    };
+    store
+        .create_subagent(&grandchild_record, &SubagentSeed::default())
+        .await
+        .unwrap();
+    remember(&rt, &grandchild_id, "saffron").await;
+    assert_eq!(recall_hits(&path, "cardamom"), 1);
+    assert_eq!(recall_hits(&path, "saffron"), 1);
+
+    let discarded = alice.discard_subagent(&subagent_id).await.unwrap();
+    assert!(discarded);
+    assert_eq!(
+        *janitor.removed.lock().unwrap(),
+        vec![child_id.canonical(), grandchild_id.canonical()]
+    );
+    assert!(alice.subagents().await.unwrap().is_empty());
+    assert!(rt.export_instance(&child_id).await.unwrap().is_none());
+    assert!(rt.export_instance(&grandchild_id).await.unwrap().is_none());
+    assert_eq!(recall_hits(&path, "cardamom"), 0);
+    assert_eq!(recall_hits(&path, "saffron"), 0);
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
+async fn discarding_a_subagent_keeps_store_rows_when_plugin_cleanup_fails() {
+    let path = temp_db();
+    let store = Arc::new(SqliteStore::open_file(&path).unwrap());
+    let janitor = Janitor::default();
+    let rt = runtime(store.clone(), janitor.clone()).await;
+
+    let alice = rt.session("boss", "alice");
+    let subagent_id = leave_a_waiting_subagent(&alice).await;
+    let child_id = InstanceId::new("helper", &subagent_id);
+
+    janitor.fail.store(true, Ordering::SeqCst);
+    let err = alice.discard_subagent(&subagent_id).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            RuntimeError::PluginCleanup {
+                ref plugin,
+                ref instance_id,
+                ..
+            } if plugin == "janitor" && *instance_id == child_id.canonical()
+        ),
+        "{err:?}"
+    );
+    assert!(janitor.removed.lock().unwrap().is_empty());
+    assert_eq!(alice.subagents().await.unwrap().len(), 1);
+    assert!(rt.export_instance(&child_id).await.unwrap().is_some());
+
+    janitor.fail.store(false, Ordering::SeqCst);
+    let discarded = alice.discard_subagent(&subagent_id).await.unwrap();
+    assert!(discarded);
+    assert_eq!(*janitor.removed.lock().unwrap(), vec![child_id.canonical()]);
+    assert!(alice.subagents().await.unwrap().is_empty());
+    assert!(rt.export_instance(&child_id).await.unwrap().is_none());
+
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}

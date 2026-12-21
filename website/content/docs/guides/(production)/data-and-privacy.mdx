@@ -83,6 +83,8 @@ await agent.session("user-42").delete()
 4. Each plugin removes what it keeps outside the store, such as the sandbox workspace.
 5. One transaction removes every row of the session and its subagents: history, messages, approvals, schedules, memories and their search index, artifacts, events, traces and subagent records.
 
+On SQLite, Borril enables `secure_delete` and FTS5 `secure-delete` so deleted rows and search-index terms are overwritten on disk, and checkpoints and truncates the WAL after erasure. On Postgres, deleted tuples remain in table and index files until `VACUUM` runs.
+
 Retrying a failed call is safe:
 
 - Because the last step is one transaction, a crash leaves either everything or nothing.
