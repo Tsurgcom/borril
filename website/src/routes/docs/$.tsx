@@ -11,11 +11,13 @@ import {
 import { Suspense, use } from "react";
 import { getMDXComponents } from "@/components/mdx";
 import { ModelSwap } from "@/components/model-picker";
+import { NotFoundContent } from "@/components/not-found";
 import { appName, getPageImageUrl, gitConfig, siteUrl } from "@/lib/shared";
 import { docsClient, source } from "@/lib/source";
 
 export const Route = createFileRoute("/docs/$")({
   component: PageComponent,
+  notFoundComponent: NotFoundContent,
   loader: async ({ params }) => {
     const slugs = params._splat?.split("/").filter(Boolean) ?? [];
     const data = await serverLoader({ data: slugs });
