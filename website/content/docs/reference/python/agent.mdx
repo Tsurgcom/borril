@@ -111,6 +111,7 @@ Agent(
     profile: Optional[Profile | str] = None,
     propose_plan: bool = False,
     ask_user: bool = False,
+    notebook: Optional[NotebookConfig] = None,
 )
 ```
 
@@ -169,6 +170,7 @@ What the model can call, load and delegate to, and what users can type.
 | `commands` | `Sequence[Command]` | `()` | Slash commands users can type, built with `Command` or the `@command` decorator. Parsed only by `Session.submit` and `submit_stream` (and the REPL/CLI); `run`, `stream` and `print` send text literally. Built-in commands such as `/compact` and one `/skill-name` per skill are always available; a command with the same name replaces one of them. |
 | `disabled_commands` | `Sequence[str]` | `()` | Command names to remove, without the leading `/`, including built-in ones. |
 | `propose_plan` | `bool` | `False` | Give the model the built-in `propose_plan` tool. Enter plan mode with `permission_mode=PermissionMode.PLAN` or `Session.set_permission_mode`. In plan mode the model presents a plan as a suspension of kind `PLAN_APPROVAL_KIND` (catch `BorrilSuspendedError` or see a `Suspended` event); approve with `Session.approve_plan(interaction_id, mode=...)` or reject with `Session.resume(interaction_id, ResumeDecision.reject("..."))`. `False` leaves the tool out. |
+| `notebook` | `Optional[NotebookConfig]` | `None` | Enable the per-session store-backed notebook (`%/...`), optional inbound upload routing, `%name` user macros and `send_file`. Pass `NotebookConfig()` for defaults; `None` keeps it off. |
 | `ask_user` | `bool` | `False` | When `True`, give the model the built-in `ask_user` tool so it can ask a person one to four multiple-choice questions and wait for the answers. This is a Boolean switch, not a callback: the model writes the questions and options during the turn. Each question has 2 to 6 options (answers use option ids, not labels), optional multi-select, optional free text and an optional recommended option. With `run` or `resume`, catch `BorrilSuspendedError` and read `error.suspended.dialog`; with `stream`, watch for a `Suspended` event. Answer with `Session.answer(interaction_id, [DialogAnswer...])`, one `DialogAnswer` per question (`DialogAnswer.choose(q.id, *ids)` for choices or `DialogAnswer(question_id=q.id, text="...")` for free text). Decline with `Session.resume(interaction_id, ResumeDecision.reject("..."))`. An answer never approves anything; `False` (the default) leaves the tool out. |
 
 ### Input and streaming
@@ -910,7 +912,7 @@ The check follows the agent's `Proactive` settings: it respects active hours and
 | `context` | `Optional[str]` | `None` | An event the host just observed, such as "Flight LH 454 is delayed by 40 minutes.", at most 4000 characters. The model sees it next to the standing instructions, and a turn the check starts gets it too. |
 | `force` | `bool` | `False` | Ignore active hours and the daily cap. A busy or suspended session is still skipped. |
 
-**Returns:** The daemon's reply. `outcome` is `"acted"` (with `turn_id` and `message`), `"declined"` (with `well_formed`), `"skipped"` (with `reason`: `"outside_active_hours"`, `"daily_limit"`, `"busy"`, `"suspended"` or `"disabled"`) or `"failed"` (with `error`).
+**Returns:** The daemon's reply. `outcome` is `"acted"` (with `turn_id` and `message`), `"declined"` (with `well_formed`), `"skipped"` (with `reason`: `"outside_active_hours"`, `"daily_limit"`, `"busy"`, `"suspended"`, `"empty_heartbeat"` or `"disabled"`) or `"failed"` (with `error`).
 
 **Raises:**
 
@@ -1685,6 +1687,75 @@ Their side effects stay, such as tools that ran, profile and memory writes, sche
 **Raises:**
 
 - `BorrilRpcError`: A turn is running or the session is suspended on an interaction, messages are queued, a compaction is running, fewer turns can be undone, or a turn is part of a compaction summary. `data["refusal"]` names the reason.
+
+### `Session.notebook_get()`
+
+```python
+async def Session.notebook_get(path: str) -> Optional[NotebookDoc]
+```
+
+Reads one document from this session's notebook, or returns `None` when absent.
+
+### `Session.notebook_put()`
+
+```python
+async def Session.notebook_put(
+    path: str,
+    content: str,
+    *,
+    pinned: bool = False,
+    expected_rev: Optional[str] = None,
+) -> NotebookDoc
+```
+
+Creates or replaces a document in this session's notebook as the user. Mid-epoch edits to pinned documents inject a masked diff into Layer 3 without mutating Layer 2.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `path` | `str` | required | Document path inside the notebook, with or without `%/`. |
+| `content` | `str` | required | Full UTF-8 document text. |
+| `pinned` | `bool` | `False` | Include this document in the Layer 2 epoch baseline. |
+| `expected_rev` | `Optional[str]` | `None` | Optimistic CAS guard: `""` for create-only, or a prior `rev` to fail on concurrent edits. |
+
+### `Session.notebook_delete()`
+
+```python
+async def Session.notebook_delete(path: str) -> bool
+```
+
+Deletes one document from this session's notebook, returning whether it existed.
+
+### `Session.notebook_list()`
+
+```python
+async def Session.notebook_list(prefix: Optional[str] = None) -> list[NotebookEntry]
+```
+
+Lists notebook document metadata in path order, optionally filtered by `prefix`.
+
+### `Session.notebook_pinned()`
+
+```python
+async def Session.notebook_pinned() -> list[NotebookDoc]
+```
+
+Returns every pinned document in this session's notebook, in path order.
+
+### `Session.notebook_usage()`
+
+```python
+async def Session.notebook_usage() -> NotebookUsage
+```
+
+Returns the file count and total bytes used by this session's notebook.
+
+### `Session.get_artifact()`
+
+```python
+async def Session.get_artifact(artifact_id: str) -> Optional[dict[str, Any]]
+```
+
+Loads one stored turn artifact by ID, such as `FileSent.artifact_id` or a spilled tool output, returning `None` when absent.
 
 ### `Session.workspace()`
 

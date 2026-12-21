@@ -126,7 +126,7 @@ Daily spend per user is a runtime-wide limit. See `LimitName::DailySpend` and [P
 | `auto_recall_limit(n)` | How many entries to recall. 5 by default, at least 1. |
 | `background_review(bool)` | After each turn, saves durable facts to memory. In `allow_all` every fact is saved. In `auto` the judge approves each, and without a judge model nothing is saved. In `ask` and `plan` nothing is saved. |
 | `core_profile_schema(CoreProfileSchema)` | The slots of the session's core profile, which tools update with `ToolOutput::with_profile_patch`. |
-| `notebook(NotebookConfig)`, `with_notebook()` | Enables the per-session store-backed UTF-8 text notebook (`read`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list`). Off by default. Pinned documents are frozen into each epoch's Layer 2 context. |
+| `notebook(NotebookConfig)`, `with_notebook()` | Enables the per-session store-backed UTF-8 text notebook (`read`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list`, `copy`, `move`, `delete` and optional `send_file`). Off by default. Pairs with `coding` or `sandbox` via `%/` paths, freezes pinned docs and an unpinned manifest into Layer 2, and optionally routes large text uploads and expands `%name` user macros. |
 
 ## Ports
 
@@ -204,6 +204,9 @@ let coach = AgentDef::new("coach")
 | --- | --- |
 | `ProactiveSettings::new(every, instructions)` | Checks every `every`, at least one hour. |
 | `ProactiveSettings::on_demand(instructions)` | Checks only when the host calls `check_proactive`. |
+| `ProactiveSettings::from_notebook(every, path)` | Checks every `every` against the notebook heartbeat document at `path`; skips with `ProactiveSkip::EmptyHeartbeat` and zero model calls when absent or blank. |
+| `ProactiveSettings::from_notebook_on_demand(path)` | On-demand proactive check gated on the notebook document at `path`. |
+| `.heartbeat_doc(path)` | Gates proactive checks on the notebook document at `path` when no event context is passed. |
 | `.active_hours(ActiveHours)` | Restricts wakes to local hours. `ActiveHours::parse("08:00", "21:00")`. An end before the start wraps past midnight. A wake due outside them is skipped and the next moves to their start. |
 | `.max_per_day(n)` | Most wakes that may start a turn per local day. 4 by default, at least 1. |
 

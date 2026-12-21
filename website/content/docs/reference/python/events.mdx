@@ -14,7 +14,7 @@ To render a stream, see [Stream a turn](/docs/guides/streaming). For how live an
 The union of every event class a `TurnStream` yields.
 
 ```python
-AgentEvent = typing.Union[borril.events.TextDelta, borril.events.ReasoningDelta, borril.events.ToolArgsDelta, borril.events.ToolCall, borril.events.ToolProgress, borril.events.ToolResult, borril.events.CallUsage, borril.events.Compaction, borril.events.ToolJudged, borril.events.Retrying, borril.events.Suspended, borril.events.TurnCompleted, borril.events.TurnFailed, borril.events.Gap, borril.events.RawEvent]
+AgentEvent = typing.Union[borril.events.TextDelta, borril.events.ReasoningDelta, borril.events.ToolArgsDelta, borril.events.ToolCall, borril.events.ToolProgress, borril.events.ToolResult, borril.events.CallUsage, borril.events.Compaction, borril.events.ToolJudged, borril.events.Retrying, borril.events.Suspended, borril.events.TurnCompleted, borril.events.TurnFailed, borril.events.FileSent, borril.events.Gap, borril.events.RawEvent]
 ```
 
 ## Streaming text
@@ -294,6 +294,42 @@ Gap(
 | `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 | `turn_id` | `str` | `''` | The turn, if the gap belongs to one. |
 | `instance_id` | `str` | `''` | The agent instance. |
+
+### `FileSent`
+
+A file the model delivered through `send_file`, stored as a durable turn artifact. Fetch its contents with `Session.get_artifact(event.artifact_id)`.
+
+```python
+FileSent(
+    artifact_id: str,
+    path: str,
+    filename: str,
+    media_type: str,
+    byte_len: int,
+    sha256: str,
+    encoding: str = 'utf-8',
+    caption: Optional[str] = None,
+    call_id: str = '',
+    turn_id: str = '',
+    instance_id: str = '',
+    event_seq: int = 0,
+)
+```
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `artifact_id` | `str` | — | Artifact ID holding the delivered file content. |
+| `path` | `str` | — | Source path sent by the model, such as `"%/report.md"` or `"chart.png"`. |
+| `filename` | `str` | — | Display filename for the recipient. |
+| `media_type` | `str` | — | MIME media type of the file. |
+| `byte_len` | `int` | — | Raw byte length of the delivered file (before base64 encoding for binary files). |
+| `sha256` | `str` | — | Lowercase hex SHA-256 digest of the delivered bytes. |
+| `encoding` | `str` | `'utf-8'` | `"utf-8"` for text files or `"base64"` for binary files. |
+| `caption` | `Optional[str]` | `None` | Optional short caption describing the file. |
+| `call_id` | `str` | `''` | Tool call ID that delivered the file. |
+| `turn_id` | `str` | `''` | The turn. |
+| `instance_id` | `str` | `''` | The agent instance. |
+| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
 
 ### `RawEvent`
 
