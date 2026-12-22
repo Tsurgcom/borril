@@ -6,7 +6,7 @@ This describes the measurements in [results.md](results.md) and how to repeat th
 
 - **Machine.** Intel Core i7-14700F, 15.4 GiB RAM, Arch Linux. Each fleet ran in a cgroup with 3,584 MiB, no swap and two efficiency cores. That stands in for a server with 2 shared vCPUs and 4 GB, less what its system uses. A rented server may have slower vCPUs, and its disk certainly differs.
 - **Model.** [`sim_model`](../crates/borril-eval/examples/sim_model.rs) serves the OpenAI Responses API outside the cgroup, on other cores. No real model is called.
-- **Versions.** Codex 0.179.0, OpenCode 2.0.31, Pi and Pi Durable 1.11.0, fx 0.0.21, eve 1.24.0, microsandbox 0.8.7, Node.js 26.13.1, bubblewrap 0.13.1.
+- **Versions.** Codex 0.179.0, OpenCode 2.6.6, Pi and Pi Durable 1.11.0, fx 0.0.21, eve 1.24.0, microsandbox 0.8.7, Node.js 26.13.1, bubblewrap 0.13.1.
 
 ## Workload
 
@@ -127,7 +127,8 @@ The hibernation figures come from the [`scale_sweep`](../crates/borril-eval/exam
 
 ## Limits of the measurements
 
-- **Single runs.** Most rows with several agents are one run, and up to five rows ran at once on separate cores. The rows with 1,000 and 1,400 agents ran alone. Earlier runs at 800 agents gave medians of 15.3 and 17.1 s, against 15.6 s here.
+- **Single runs.** Most rows with several agents are one run, and up to five rows ran at once on separate cores. The rows with 200, 400, 1,000 and 1,400 agents ran alone. Earlier runs at 800 agents gave medians of 15.3 and 17.1 s, against 15.6 s here. The rows of other harnesses from 10 agents up, except at 100, all ran alone; Pi Durable at 400, 800 and 1,000 ran twice, and its peak memory at 800 differed by 20% between the runs.
+- **Where a harness stops.** A fleet counts as overloaded when its median turn is longer than the time its workload runs. Above that most agents cannot finish a turn, so the figures describe a queue rather than a fleet. Overloaded rows are recorded in [`measurements.json`](measurements.json) but not drawn as points, and no point is drawn between measured fleets. Above 100 agents the fleet sizes are 200, 400, 800, 1,000 and 1,400, and each harness ran upward until its first overloaded size.
 - **Few turns for one agent.** Those rows have four or five turns each. In the `fleet` suite they were repeated and are given as a range.
 - **Large messages.** Only Borril was measured with a history of small messages, which costs more to process.
 - **Earlier build.** The hibernation figures came from a build whose benchmark host differed.

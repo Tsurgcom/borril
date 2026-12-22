@@ -6722,6 +6722,1905 @@
      }
     }
    }
+  },
+  "20261222T122637Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "c630112d7349a0c606b7d0305d80eb40f3a0fd23",
+    "uncommitted": [
+     "M benchmark/rows.py",
+     " M website/src/components/benchmarks.tsx"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "pi-durable-10": {
+     "agents": 10,
+     "mode": "pi-durable",
+     "elapsed_s": 69,
+     "turns": 40,
+     "turns_per_s": 0.6,
+     "failures": {},
+     "turn_ms": {
+      "p50": 14513,
+      "p95": 20398,
+      "p99": 22151
+     },
+     "cgroup": {
+      "peak_anon_mib": 112.8,
+      "peak_kernel_mib": 5.5,
+      "peak_with_cache_mib": 132.9,
+      "median_anon_kernel_mib": 112.2,
+      "cpu_s": 6.3,
+      "steady_cpu_cores": 0.09
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 1967346,
+      "bytes_out": 5598457,
+      "completed": 160,
+      "connections": 14,
+      "dropped": 0,
+      "final_answers": 40,
+      "model_ms": 564203,
+      "peak_active": 10,
+      "rate_limited": 3,
+      "requests": 163,
+      "server_errors": 0,
+      "stalls": 0,
+      "tokens": 22948
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797942467138.7444,
+      "turns": 40,
+      "failed_turns": 0,
+      "peak_bytes": 124104704,
+      "bytes_per_agent": 12410470.4,
+      "cpu_ms_per_turn": 157.7486,
+      "turn_ms": {
+       "median": 14513.37841796875,
+       "min": 9653.176025390625,
+       "max": 22151.00537109375
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 3020,
+      "context_tokens_max": 6014,
+      "request_bytes_median": 12083
+     }
+    }
+   }
+  },
+  "20261222T122747Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "c630112d7349a0c606b7d0305d80eb40f3a0fd23",
+    "uncommitted": [
+     "M benchmark/rows.py",
+     " M website/DESIGN.md",
+     " M website/src/components/benchmarks.tsx",
+     " M website/src/components/diagrams.tsx",
+     " M website/src/components/home-animations.tsx",
+     " M website/src/routes/index.tsx",
+     " M website/src/styles/app.css",
+     "?? website/src/components/chart-tooltip.tsx",
+     "?? website/src/components/dots.tsx"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "codex-server-10": {
+     "agents": 10,
+     "mode": "codex-server",
+     "elapsed_s": 65,
+     "turns": 38,
+     "turns_per_s": 0.58,
+     "failures": {},
+     "turn_ms": {
+      "p50": 13905,
+      "p95": 22402,
+      "p99": 25869
+     },
+     "driver_mib": 13.2,
+     "cgroup": {
+      "peak_anon_mib": 125.7,
+      "peak_kernel_mib": 7.5,
+      "peak_with_cache_mib": 190.2,
+      "median_anon_kernel_mib": 72.2,
+      "cpu_s": 8.4,
+      "steady_cpu_cores": 0.14
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 9542384,
+      "bytes_out": 11649482,
+      "completed": 152,
+      "connections": 40,
+      "dropped": 0,
+      "final_answers": 38,
+      "model_ms": 546013,
+      "peak_active": 10,
+      "rate_limited": 1,
+      "requests": 153,
+      "server_errors": 0,
+      "stalls": 1,
+      "tokens": 22101
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797942532884.7588,
+      "turns": 38,
+      "failed_turns": 0,
+      "peak_bytes": 125828300.8,
+      "bytes_per_agent": 12582830.08,
+      "cpu_ms_per_turn": 221.89784210526318,
+      "turn_ms": {
+       "median": 13904.718017578125,
+       "min": 8644.23583984375,
+       "max": 25869.189208984375
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 15552,
+      "context_tokens_max": 18399,
+      "request_bytes_median": 62211
+     }
+    }
+   }
+  },
+  "20261222T122853Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "c630112d7349a0c606b7d0305d80eb40f3a0fd23",
+    "uncommitted": [
+     "M benchmark/rows.py",
+     " M website/DESIGN.md",
+     " M website/biome.json",
+     " M website/src/components/benchmarks.tsx",
+     " M website/src/components/diagrams.tsx",
+     " M website/src/components/home-animations.tsx",
+     " M website/src/routes/index.tsx",
+     " M website/src/styles/app.css",
+     "?? website/src/components/chart-tooltip.tsx",
+     "?? website/src/components/dots.tsx"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "fx-10": {
+     "agents": 10,
+     "mode": "fx",
+     "elapsed_s": 68,
+     "turns": 38,
+     "turns_per_s": 0.56,
+     "failures": {},
+     "turn_ms": {
+      "p50": 14712,
+      "p95": 20566,
+      "p99": 20669
+     },
+     "driver_mib": 13.3,
+     "cgroup": {
+      "peak_anon_mib": 35.3,
+      "peak_kernel_mib": 5.5,
+      "peak_with_cache_mib": 48.9,
+      "median_anon_kernel_mib": 37.2,
+      "cpu_s": 2.2,
+      "steady_cpu_cores": 0.03
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 4049096,
+      "bytes_out": 9123038,
+      "completed": 152,
+      "connections": 154,
+      "dropped": 0,
+      "final_answers": 38,
+      "model_ms": 555371,
+      "peak_active": 10,
+      "rate_limited": 1,
+      "requests": 153,
+      "server_errors": 0,
+      "stalls": 2,
+      "tokens": 22626
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797942601474.4326,
+      "turns": 38,
+      "failed_turns": 0,
+      "peak_bytes": 28799795.2,
+      "bytes_per_agent": 2879979.52,
+      "cpu_ms_per_turn": 57.149289473684206,
+      "turn_ms": {
+       "median": 14712.1708984375,
+       "min": 9363.326904296875,
+       "max": 20669.36572265625
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 6591,
+      "context_tokens_max": 9401,
+      "request_bytes_median": 26366
+     }
+    }
+   }
+  },
+  "20261222T123001Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "eve-10": {
+     "agents": 10,
+     "mode": "eve",
+     "elapsed_s": 67,
+     "turns": 37,
+     "turns_per_s": 0.55,
+     "failures": {},
+     "turn_ms": {
+      "p50": 14575,
+      "p95": 23343,
+      "p99": 34752
+     },
+     "driver_mib": 13.9,
+     "cgroup": {
+      "peak_anon_mib": 358.6,
+      "peak_kernel_mib": 16.2,
+      "peak_with_cache_mib": 490.9,
+      "median_anon_kernel_mib": 326.4,
+      "cpu_s": 16.3,
+      "steady_cpu_cores": 0.25
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 1432231,
+      "bytes_out": 6931218,
+      "completed": 148,
+      "connections": 11,
+      "dropped": 0,
+      "final_answers": 37,
+      "model_ms": 546706,
+      "peak_active": 10,
+      "rate_limited": 2,
+      "requests": 151,
+      "server_errors": 1,
+      "stalls": 0,
+      "tokens": 23522
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797942669308.2996,
+      "turns": 37,
+      "failed_turns": 0,
+      "peak_bytes": 378464665.6,
+      "bytes_per_agent": 37846466.56,
+      "cpu_ms_per_turn": 441.35264864864865,
+      "turn_ms": {
+       "median": 14574.5087890625,
+       "min": 9500.693115234375,
+       "max": 34752.22705078125
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 2684,
+      "context_tokens_max": 4080,
+      "request_bytes_median": 9537
+     }
+    }
+   }
+  },
+  "20261222T123109Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "pi-durable-200": {
+     "agents": 200,
+     "mode": "pi-durable",
+     "elapsed_s": 73,
+     "turns": 642,
+     "turns_per_s": 8.8,
+     "failures": {},
+     "turn_ms": {
+      "p50": 14072,
+      "p95": 20805,
+      "p99": 25487
+     },
+     "cgroup": {
+      "peak_anon_mib": 319.5,
+      "peak_kernel_mib": 13.3,
+      "peak_with_cache_mib": 348.0,
+      "median_anon_kernel_mib": 291.1,
+      "cpu_s": 47.6,
+      "steady_cpu_cores": 0.69
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 26666285,
+      "bytes_out": 89448997,
+      "completed": 2568,
+      "connections": 204,
+      "dropped": 0,
+      "final_answers": 642,
+      "model_ms": 9230576,
+      "peak_active": 200,
+      "rate_limited": 25,
+      "requests": 2599,
+      "server_errors": 6,
+      "stalls": 17,
+      "tokens": 373412
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797942743168.4868,
+      "turns": 642,
+      "failed_turns": 0,
+      "peak_bytes": 348954624,
+      "bytes_per_agent": 1744773.12,
+      "cpu_ms_per_turn": 74.12577570093458,
+      "turn_ms": {
+       "median": 14071.807373046875,
+       "min": 7239.02099609375,
+       "max": 30448.261962890625
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 2516,
+      "context_tokens_max": 5721,
+      "request_bytes_median": 10064
+     }
+    }
+   }
+  },
+  "20261222T123223Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "codex-server-200": {
+     "agents": 200,
+     "mode": "codex-server",
+     "elapsed_s": 72,
+     "turns": 531,
+     "turns_per_s": 7.41,
+     "failures": {},
+     "turn_ms": {
+      "p50": 16874,
+      "p95": 24524,
+      "p99": 28338
+     },
+     "driver_mib": 15.2,
+     "cgroup": {
+      "peak_anon_mib": 466.8,
+      "peak_kernel_mib": 20.2,
+      "peak_with_cache_mib": 718.6,
+      "median_anon_kernel_mib": 453.4,
+      "cpu_s": 98.9,
+      "steady_cpu_cores": 1.46
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 127595919,
+      "bytes_out": 163184519,
+      "completed": 2124,
+      "connections": 555,
+      "dropped": 3,
+      "final_answers": 531,
+      "model_ms": 7863328,
+      "peak_active": 199,
+      "rate_limited": 20,
+      "requests": 2154,
+      "server_errors": 7,
+      "stalls": 7,
+      "tokens": 311787
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797942815342.911,
+      "turns": 531,
+      "failed_turns": 0,
+      "peak_bytes": 494734540.8,
+      "bytes_per_agent": 2473672.704,
+      "cpu_ms_per_turn": 186.22639736346517,
+      "turn_ms": {
+       "median": 16873.68115234375,
+       "min": 10029.37890625,
+       "max": 40900.424560546875
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 14806,
+      "context_tokens_max": 17827,
+      "request_bytes_median": 59227
+     }
+    }
+   }
+  },
+  "20261222T123335Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "fx-200": {
+     "agents": 200,
+     "mode": "fx",
+     "elapsed_s": 74,
+     "turns": 630,
+     "turns_per_s": 8.46,
+     "failures": {},
+     "turn_ms": {
+      "p50": 14361,
+      "p95": 21132,
+      "p99": 26638
+     },
+     "driver_mib": 15.9,
+     "cgroup": {
+      "peak_anon_mib": 425.0,
+      "peak_kernel_mib": 148.8,
+      "peak_with_cache_mib": 601.3,
+      "median_anon_kernel_mib": 457.4,
+      "cpu_s": 33.7,
+      "steady_cpu_cores": 0.47
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 63591462,
+      "bytes_out": 152271390,
+      "completed": 2520,
+      "connections": 2551,
+      "dropped": 2,
+      "final_answers": 630,
+      "model_ms": 9140765,
+      "peak_active": 200,
+      "rate_limited": 24,
+      "requests": 2550,
+      "server_errors": 4,
+      "stalls": 16,
+      "tokens": 372033
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797942890431.5093,
+      "turns": 630,
+      "failed_turns": 0,
+      "peak_bytes": 584997273.6,
+      "bytes_per_agent": 2924986.3680000002,
+      "cpu_ms_per_turn": 53.45019841269841,
+      "turn_ms": {
+       "median": 14361.284423828125,
+       "min": 6900.41796875,
+       "max": 33690.03076171875
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 6196,
+      "context_tokens_max": 9342,
+      "request_bytes_median": 24786
+     }
+    }
+   }
+  },
+  "20261222T123450Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "eve-200": {
+     "agents": 200,
+     "mode": "eve",
+     "elapsed_s": 88,
+     "turns": 350,
+     "turns_per_s": 3.96,
+     "failures": {},
+     "turn_ms": {
+      "p50": 31757,
+      "p95": 46925,
+      "p99": 49646
+     },
+     "driver_mib": 18.7,
+     "cgroup": {
+      "peak_anon_mib": 968.8,
+      "peak_kernel_mib": 35.2,
+      "peak_with_cache_mib": 1084.6,
+      "median_anon_kernel_mib": 784.1,
+      "cpu_s": 90.5,
+      "steady_cpu_cores": 1.12
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 11524589,
+      "bytes_out": 62376182,
+      "completed": 1400,
+      "connections": 155,
+      "dropped": 0,
+      "final_answers": 350,
+      "model_ms": 5000623,
+      "peak_active": 90,
+      "rate_limited": 12,
+      "requests": 1417,
+      "server_errors": 5,
+      "stalls": 4,
+      "tokens": 203408
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797942979422.7112,
+      "turns": 350,
+      "failed_turns": 0,
+      "peak_bytes": 1033157836.8,
+      "bytes_per_agent": 5165789.183999999,
+      "cpu_ms_per_turn": 258.58554571428573,
+      "turn_ms": {
+       "median": 31756.864501953125,
+       "min": 10521.677490234375,
+       "max": 54226.00830078125
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 2005,
+      "context_tokens_max": 3274,
+      "request_bytes_median": 8021
+     }
+    }
+   }
+  },
+  "20261222T123743Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "pi-durable-400": {
+     "agents": 400,
+     "mode": "pi-durable",
+     "elapsed_s": 66,
+     "turns": 924,
+     "turns_per_s": 14.1,
+     "failures": {},
+     "turn_ms": {
+      "p50": 17381,
+      "p95": 25078,
+      "p99": 29579
+     },
+     "cgroup": {
+      "peak_anon_mib": 463.3,
+      "peak_kernel_mib": 18.3,
+      "peak_with_cache_mib": 507.2,
+      "median_anon_kernel_mib": 422.2,
+      "cpu_s": 59.6,
+      "steady_cpu_cores": 1.1
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 30573867,
+      "bytes_out": 129688615,
+      "completed": 3696,
+      "connections": 374,
+      "dropped": 3,
+      "final_answers": 924,
+      "model_ms": 13282212,
+      "peak_active": 364,
+      "rate_limited": 40,
+      "requests": 3754,
+      "server_errors": 15,
+      "stalls": 12,
+      "tokens": 543171
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797943129289.6218,
+      "turns": 924,
+      "failed_turns": 0,
+      "peak_bytes": 505077760,
+      "bytes_per_agent": 1262694.4,
+      "cpu_ms_per_turn": 64.45939285714286,
+      "turn_ms": {
+       "median": 17380.92138671875,
+       "min": 9461.452392578125,
+       "max": 43776.21337890625
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 2032,
+      "context_tokens_max": 4627,
+      "request_bytes_median": 8131
+     }
+    }
+   }
+  },
+  "20261222T123849Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "codex-server-400": {
+     "agents": 400,
+     "mode": "codex-server",
+     "elapsed_s": 62,
+     "turns": 465,
+     "turns_per_s": 7.48,
+     "failures": {},
+     "turn_ms": {
+      "p50": 35998,
+      "p95": 43447,
+      "p99": 45632
+     },
+     "driver_mib": 16.9,
+     "cgroup": {
+      "peak_anon_mib": 876.6,
+      "peak_kernel_mib": 15.3,
+      "peak_with_cache_mib": 1003.3,
+      "median_anon_kernel_mib": 721.0,
+      "cpu_s": 98.8,
+      "steady_cpu_cores": 1.85
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 103844884,
+      "bytes_out": 142571536,
+      "completed": 1860,
+      "connections": 482,
+      "dropped": 1,
+      "final_answers": 465,
+      "model_ms": 6746725,
+      "peak_active": 241,
+      "rate_limited": 15,
+      "requests": 1880,
+      "server_errors": 4,
+      "stalls": 7,
+      "tokens": 272052
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797943191927.2512,
+      "turns": 465,
+      "failed_turns": 0,
+      "peak_bytes": 917584281.6,
+      "bytes_per_agent": 2293960.704,
+      "cpu_ms_per_turn": 212.390511827957,
+      "turn_ms": {
+       "median": 35997.591796875,
+       "min": 14755.999267578125,
+       "max": 48411.009521484375
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 13731,
+      "context_tokens_max": 16025,
+      "request_bytes_median": 54925
+     }
+    }
+   }
+  },
+  "20261222T123952Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "fx-400": {
+     "agents": 400,
+     "mode": "fx",
+     "elapsed_s": 69,
+     "turns": 1003,
+     "turns_per_s": 14.62,
+     "failures": {},
+     "turn_ms": {
+      "p50": 15736,
+      "p95": 22909,
+      "p99": 26871
+     },
+     "driver_mib": 18.6,
+     "cgroup": {
+      "peak_anon_mib": 807.6,
+      "peak_kernel_mib": 332.8,
+      "peak_with_cache_mib": 1160.0,
+      "median_anon_kernel_mib": 766.3,
+      "cpu_s": 67.7,
+      "steady_cpu_cores": 1.07
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 95176911,
+      "bytes_out": 242534355,
+      "completed": 4012,
+      "connections": 4067,
+      "dropped": 4,
+      "final_answers": 1003,
+      "model_ms": 14611323,
+      "peak_active": 400,
+      "rate_limited": 40,
+      "requests": 4066,
+      "server_errors": 10,
+      "stalls": 24,
+      "tokens": 591260
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797943261131.8354,
+      "turns": 1003,
+      "failed_turns": 0,
+      "peak_bytes": 1176249958.4,
+      "bytes_per_agent": 2940624.896,
+      "cpu_ms_per_turn": 67.45103888334995,
+      "turn_ms": {
+       "median": 15736.255615234375,
+       "min": 8954.666259765625,
+       "max": 30983.3271484375
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 5847,
+      "context_tokens_max": 8779,
+      "request_bytes_median": 23389
+     }
+    }
+   }
+  },
+  "20261222T124101Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "eve-400": {
+     "agents": 400,
+     "mode": "eve",
+     "elapsed_s": 137,
+     "turns": 526,
+     "turns_per_s": 3.83,
+     "failures": {},
+     "turn_ms": {
+      "p50": 68603,
+      "p95": 84744,
+      "p99": 94358
+     },
+     "driver_mib": 18.7,
+     "cgroup": {
+      "peak_anon_mib": 1007.2,
+      "peak_kernel_mib": 38.1,
+      "peak_with_cache_mib": 1144.3,
+      "median_anon_kernel_mib": 933.5,
+      "cpu_s": 129.9,
+      "steady_cpu_cores": 1.05
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 16707327,
+      "bytes_out": 93673048,
+      "completed": 2104,
+      "connections": 189,
+      "dropped": 0,
+      "final_answers": 526,
+      "model_ms": 7500531,
+      "peak_active": 95,
+      "rate_limited": 27,
+      "requests": 2140,
+      "server_errors": 9,
+      "stalls": 9,
+      "tokens": 307726
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797943398955.9067,
+      "turns": 526,
+      "failed_turns": 0,
+      "peak_bytes": 1076468940.8,
+      "bytes_per_agent": 2691172.352,
+      "cpu_ms_per_turn": 246.90163498098858,
+      "turn_ms": {
+       "median": 68602.92504882812,
+       "min": 9324.434814453125,
+       "max": 103822.61767578125
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 1908,
+      "context_tokens_max": 3138,
+      "request_bytes_median": 7635
+     }
+    }
+   }
+  },
+  "20261222T124354Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "pi-durable-800": {
+     "agents": 800,
+     "mode": "pi-durable",
+     "elapsed_s": 68,
+     "turns": 1133,
+     "turns_per_s": 16.8,
+     "failures": {},
+     "turn_ms": {
+      "p50": 28346,
+      "p95": 37138,
+      "p99": 42013
+     },
+     "cgroup": {
+      "peak_anon_mib": 495.0,
+      "peak_kernel_mib": 23.4,
+      "peak_with_cache_mib": 553.3,
+      "median_anon_kernel_mib": 457.1,
+      "cpu_s": 68.2,
+      "steady_cpu_cores": 1.17
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 28146914,
+      "bytes_out": 158427485,
+      "completed": 4532,
+      "connections": 2097,
+      "dropped": 1,
+      "final_answers": 1133,
+      "model_ms": 16103567,
+      "peak_active": 776,
+      "rate_limited": 54,
+      "requests": 4597,
+      "server_errors": 10,
+      "stalls": 18,
+      "tokens": 660450
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797943502522.1,
+      "turns": 1133,
+      "failed_turns": 0,
+      "peak_bytes": 543567872,
+      "bytes_per_agent": 679459.84,
+      "cpu_ms_per_turn": 60.16196116504854,
+      "turn_ms": {
+       "median": 28346.38330078125,
+       "min": 8467.421142578125,
+       "max": 52898.809326171875
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 1364,
+      "context_tokens_max": 3509,
+      "request_bytes_median": 5456
+     }
+    }
+   }
+  },
+  "20261222T124502Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "codex-server-800": {
+     "agents": 800,
+     "mode": "codex-server",
+     "elapsed_s": 104,
+     "turns": 800,
+     "turns_per_s": 7.67,
+     "failures": {},
+     "turn_ms": {
+      "p50": 87975,
+      "p95": 96224,
+      "p99": 98260
+     },
+     "driver_mib": 20.6,
+     "cgroup": {
+      "peak_anon_mib": 1665.1,
+      "peak_kernel_mib": 27.0,
+      "peak_with_cache_mib": 1866.2,
+      "median_anon_kernel_mib": 1630.2,
+      "cpu_s": 198.4,
+      "steady_cpu_cores": 1.96
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 176823269,
+      "bytes_out": 244347687,
+      "completed": 3200,
+      "connections": 833,
+      "dropped": 2,
+      "final_answers": 800,
+      "model_ms": 11531695,
+      "peak_active": 521,
+      "rate_limited": 30,
+      "requests": 3245,
+      "server_errors": 13,
+      "stalls": 18,
+      "tokens": 465884
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797943607314.5015,
+      "turns": 800,
+      "failed_turns": 0,
+      "peak_bytes": 1752659558.4,
+      "bytes_per_agent": 2190824.4480000003,
+      "cpu_ms_per_turn": 247.9961925,
+      "turn_ms": {
+       "median": 87975.38745117188,
+       "min": 63702.1689453125,
+       "max": 99281.11010742188
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 13663,
+      "context_tokens_max": 14729,
+      "request_bytes_median": 54654
+     }
+    }
+   }
+  },
+  "20261222T124647Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "fx-800": {
+     "agents": 800,
+     "mode": "fx",
+     "elapsed_s": 84,
+     "turns": 775,
+     "turns_per_s": 9.23,
+     "failures": {},
+     "turn_ms": {
+      "p50": 49879,
+      "p95": 54960,
+      "p99": 56884
+     },
+     "driver_mib": 23.7,
+     "cgroup": {
+      "peak_anon_mib": 1120.0,
+      "peak_kernel_mib": 620.5,
+      "peak_with_cache_mib": 1665.5,
+      "median_anon_kernel_mib": 1064.0,
+      "cpu_s": 106.0,
+      "steady_cpu_cores": 1.45
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 60838483,
+      "bytes_out": 186852234,
+      "completed": 3100,
+      "connections": 3135,
+      "dropped": 1,
+      "final_answers": 775,
+      "model_ms": 11236897,
+      "peak_active": 587,
+      "rate_limited": 29,
+      "requests": 3134,
+      "server_errors": 4,
+      "stalls": 20,
+      "tokens": 453244
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797943691936.2883,
+      "turns": 775,
+      "failed_turns": 0,
+      "peak_bytes": 1800113356.8,
+      "bytes_per_agent": 2250141.696,
+      "cpu_ms_per_turn": 136.79615612903225,
+      "turn_ms": {
+       "median": 49879.18505859375,
+       "min": 39628.63330078125,
+       "max": 67191.22534179688
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 4886,
+      "context_tokens_max": 5786,
+      "request_bytes_median": 19544
+     }
+    }
+   }
+  },
+  "20261222T124916Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "pi-durable-1000": {
+     "agents": 1000,
+     "mode": "pi-durable",
+     "elapsed_s": 78,
+     "turns": 1277,
+     "turns_per_s": 16.4,
+     "failures": {},
+     "turn_ms": {
+      "p50": 34922,
+      "p95": 43656,
+      "p99": 49101
+     },
+     "cgroup": {
+      "peak_anon_mib": 634.2,
+      "peak_kernel_mib": 27.9,
+      "peak_with_cache_mib": 699.3,
+      "median_anon_kernel_mib": 522.6,
+      "cpu_s": 79.0,
+      "steady_cpu_cores": 1.11
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 29729948,
+      "bytes_out": 179036960,
+      "completed": 5108,
+      "connections": 2328,
+      "dropped": 2,
+      "final_answers": 1277,
+      "model_ms": 18155387,
+      "peak_active": 849,
+      "rate_limited": 62,
+      "requests": 5184,
+      "server_errors": 12,
+      "stalls": 17,
+      "tokens": 746337
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797943834573.6208,
+      "turns": 1277,
+      "failed_turns": 0,
+      "peak_bytes": 694214656,
+      "bytes_per_agent": 694214.656,
+      "cpu_ms_per_turn": 61.83510180109632,
+      "turn_ms": {
+       "median": 34921.811767578125,
+       "min": 8223.827880859375,
+       "max": 59790.448486328125
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 1297,
+      "context_tokens_max": 3225,
+      "request_bytes_median": 5188
+     }
+    }
+   }
+  },
+  "20261222T125034Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "pi-durable-1400": {
+     "agents": 1400,
+     "mode": "pi-durable",
+     "elapsed_s": 99,
+     "turns": 1650,
+     "turns_per_s": 16.7,
+     "failures": {},
+     "turn_ms": {
+      "p50": 47437,
+      "p95": 56896,
+      "p99": 61257
+     },
+     "cgroup": {
+      "peak_anon_mib": 645.0,
+      "peak_kernel_mib": 29.1,
+      "peak_with_cache_mib": 716.8,
+      "median_anon_kernel_mib": 547.9,
+      "cpu_s": 101.0,
+      "steady_cpu_cores": 1.1
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 36336377,
+      "bytes_out": 230182828,
+      "completed": 6600,
+      "connections": 2511,
+      "dropped": 5,
+      "final_answers": 1650,
+      "model_ms": 23490706,
+      "peak_active": 810,
+      "rate_limited": 70,
+      "requests": 6700,
+      "server_errors": 25,
+      "stalls": 37,
+      "tokens": 959313
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797943934283.4673,
+      "turns": 1650,
+      "failed_turns": 0,
+      "peak_bytes": 706887680,
+      "bytes_per_agent": 504919.77142857143,
+      "cpu_ms_per_turn": 61.23887696969697,
+      "turn_ms": {
+       "median": 47437.26318359375,
+       "min": 13992.182861328125,
+       "max": 71550.3447265625
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 1268,
+      "context_tokens_max": 3470,
+      "request_bytes_median": 5075
+     }
+    }
+   }
+  },
+  "20261222T125214Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "pi-durable-400": {
+     "agents": 400,
+     "mode": "pi-durable",
+     "elapsed_s": 65,
+     "turns": 932,
+     "turns_per_s": 14.4,
+     "failures": {},
+     "turn_ms": {
+      "p50": 17180,
+      "p95": 24280,
+      "p99": 28919
+     },
+     "cgroup": {
+      "peak_anon_mib": 450.8,
+      "peak_kernel_mib": 19.1,
+      "peak_with_cache_mib": 495.6,
+      "median_anon_kernel_mib": 398.7,
+      "cpu_s": 62.2,
+      "steady_cpu_cores": 1.12
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 31092253,
+      "bytes_out": 130228241,
+      "completed": 3728,
+      "connections": 405,
+      "dropped": 2,
+      "final_answers": 932,
+      "model_ms": 13362823,
+      "peak_active": 361,
+      "rate_limited": 54,
+      "requests": 3797,
+      "server_errors": 13,
+      "stalls": 11,
+      "tokens": 546574
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797943999795.3208,
+      "turns": 932,
+      "failed_turns": 0,
+      "peak_bytes": 492691456,
+      "bytes_per_agent": 1231728.64,
+      "cpu_ms_per_turn": 66.77906974248927,
+      "turn_ms": {
+       "median": 17180.407958984375,
+       "min": 7845.7216796875,
+       "max": 32464.613037109375
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 2051,
+      "context_tokens_max": 5079,
+      "request_bytes_median": 8206
+     }
+    }
+   }
+  },
+  "20261222T125319Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "pi-durable-800": {
+     "agents": 800,
+     "mode": "pi-durable",
+     "elapsed_s": 72,
+     "turns": 1118,
+     "turns_per_s": 15.6,
+     "failures": {},
+     "turn_ms": {
+      "p50": 29027,
+      "p95": 36960,
+      "p99": 41666
+     },
+     "cgroup": {
+      "peak_anon_mib": 592.8,
+      "peak_kernel_mib": 27.5,
+      "peak_with_cache_mib": 654.7,
+      "median_anon_kernel_mib": 549.9,
+      "cpu_s": 69.5,
+      "steady_cpu_cores": 1.06
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 27520188,
+      "bytes_out": 158964815,
+      "completed": 4472,
+      "connections": 1989,
+      "dropped": 2,
+      "final_answers": 1118,
+      "model_ms": 16183355,
+      "peak_active": 770,
+      "rate_limited": 48,
+      "requests": 4534,
+      "server_errors": 12,
+      "stalls": 19,
+      "tokens": 667881
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797944071989.9294,
+      "turns": 1118,
+      "failed_turns": 0,
+      "peak_bytes": 650399744,
+      "bytes_per_agent": 812999.68,
+      "cpu_ms_per_turn": 62.1500465116279,
+      "turn_ms": {
+       "median": 29026.7841796875,
+       "min": 9886.52099609375,
+       "max": 50045.588134765625
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 1356,
+      "context_tokens_max": 3305,
+      "request_bytes_median": 5424
+     }
+    }
+   }
+  },
+  "20261222T125521Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/rows.py"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "pi-durable-1000": {
+     "agents": 1000,
+     "mode": "pi-durable",
+     "elapsed_s": 84,
+     "turns": 1262,
+     "turns_per_s": 14.9,
+     "failures": {},
+     "turn_ms": {
+      "p50": 35153,
+      "p95": 43853,
+      "p99": 47823
+     },
+     "cgroup": {
+      "peak_anon_mib": 614.3,
+      "peak_kernel_mib": 27.0,
+      "peak_with_cache_mib": 674.9,
+      "median_anon_kernel_mib": 506.8,
+      "cpu_s": 78.0,
+      "steady_cpu_cores": 0.94
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 29097951,
+      "bytes_out": 177558551,
+      "completed": 5048,
+      "connections": 2673,
+      "dropped": 2,
+      "final_answers": 1262,
+      "model_ms": 18206827,
+      "peak_active": 888,
+      "rate_limited": 53,
+      "requests": 5122,
+      "server_errors": 19,
+      "stalls": 23,
+      "tokens": 741140
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797944206801.3796,
+      "turns": 1262,
+      "failed_turns": 0,
+      "peak_bytes": 672403456,
+      "bytes_per_agent": 672403.456,
+      "cpu_ms_per_turn": 61.789532488114105,
+      "turn_ms": {
+       "median": 35152.783203125,
+       "min": 11651.750244140625,
+       "max": 58354.449462890625
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 1291,
+      "context_tokens_max": 3265,
+      "request_bytes_median": 5165
+     }
+    }
+   }
+  },
+  "20261222T125842Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-5-omarchy",
+    "commit": "4555dc4e6ec72859b5cabb5c26e9043221479816",
+    "uncommitted": [
+     "M benchmark/measurements.json",
+     " M benchmark/methodology.md",
+     " M benchmark/results.md",
+     " M benchmark/rows.py",
+     " M website/src/lib/benchmarks.ts"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.7",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "borril-200": {
+     "agents": 200,
+     "elapsed_s": 69.0,
+     "failures": {},
+     "most_resident": 200,
+     "think_s": 0.0,
+     "tool_calls": 1920,
+     "turn_ms": {
+      "p50": 13943.0,
+      "p95": 21061.0,
+      "p99": 25021.0
+     },
+     "turns": 640,
+     "turns_per_s": 9.3,
+     "cgroup": {
+      "peak_anon_mib": 60.9,
+      "peak_kernel_mib": 7.6,
+      "peak_with_cache_mib": 84.0,
+      "median_anon_kernel_mib": 59.4,
+      "cpu_s": 26.0,
+      "steady_cpu_cores": 0.42
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 21770125,
+      "bytes_out": 128356413,
+      "completed": 2560,
+      "connections": 649,
+      "dropped": 1,
+      "final_answers": 640,
+      "model_ms": 9183902,
+      "peak_active": 200,
+      "rate_limited": 17,
+      "requests": 2583,
+      "server_errors": 5,
+      "stalls": 13,
+      "tokens": 374385
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797944391871.8357,
+      "turns": 640,
+      "failed_turns": 0,
+      "peak_bytes": 71798784,
+      "bytes_per_agent": 358993.92,
+      "cpu_ms_per_turn": 40.5822515625,
+      "turn_ms": {
+       "median": 13943.0859375,
+       "min": 6648.5048828125,
+       "max": 37212.52099609375
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 3103,
+      "context_tokens_max": 6240,
+      "request_bytes_median": 8344
+     }
+    },
+    "borril-400": {
+     "agents": 400,
+     "elapsed_s": 63.0,
+     "failures": {},
+     "most_resident": 400,
+     "think_s": 0.0,
+     "tool_calls": 3204,
+     "turn_ms": {
+      "p50": 14061.0,
+      "p95": 21295.0,
+      "p99": 26596.0
+     },
+     "turns": 1068,
+     "turns_per_s": 17.0,
+     "cgroup": {
+      "peak_anon_mib": 108.0,
+      "peak_kernel_mib": 10.8,
+      "peak_with_cache_mib": 142.0,
+      "median_anon_kernel_mib": 104.7,
+      "cpu_s": 42.0,
+      "steady_cpu_cores": 0.79
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 36638021,
+      "bytes_out": 216354764,
+      "completed": 4272,
+      "connections": 638,
+      "dropped": 2,
+      "final_answers": 1068,
+      "model_ms": 15406244,
+      "peak_active": 400,
+      "rate_limited": 54,
+      "requests": 4340,
+      "server_errors": 12,
+      "stalls": 22,
+      "tokens": 633499
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797944455018.093,
+      "turns": 1068,
+      "failed_turns": 0,
+      "peak_bytes": 124571648,
+      "bytes_per_agent": 311429.12,
+      "cpu_ms_per_turn": 39.33759456928839,
+      "turn_ms": {
+       "median": 14060.95751953125,
+       "min": 7739.248779296875,
+       "max": 38201.0498046875
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 2962,
+      "context_tokens_max": 5556,
+      "request_bytes_median": 8345
+     }
+    }
+   }
   }
  }
 }

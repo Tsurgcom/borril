@@ -7,16 +7,19 @@ description: How many agents fit on a small server, and what limits them.
 
 ## CPU limits
 
-CPU runs out before memory. On two cores, turns slow down from about 800 agents that never pause:
+CPU runs out before memory, for every harness. The chart shows each one up to the largest test it kept up with, where agents never pause:
 
-| Agents | Median turn |
-| --- | ---: |
-| 100 | 14.3 s |
-| 800 | 15.6 s |
-| 1,000 | 17.9 s |
-| 1,400 | 22.9 s |
+| Harness | Agents | Median turn |
+| --- | ---: | ---: |
+| Borril | 1,400 | 22.9 s |
+| Pi Durable | 1,000 | 35 s |
+| Codex app-server | 400 | 36 s |
+| `fx` | 400 | 15.7 s |
+| `eve` | 200 | 31.8 s |
 
-Users pause between messages, which leaves room for more. With pauses of about a minute, 2,000 agents took 14.4 s per turn.
+With few agents, a turn takes about 14 s. Borril was not tested beyond 1,400, and its turns slow down from about 800.
+
+Users pause between messages, which leaves room for more. With pauses of about a minute, 2,000 Borril agents took 14.4 s per turn.
 
 [Hibernated sessions](/docs/concepts/agents-and-sessions) use almost nothing: a runtime with 100,000 of them took 28 MiB.
 

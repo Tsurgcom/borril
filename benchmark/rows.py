@@ -4,11 +4,7 @@ Row = tuple[str, int, list[str]]
 
 FLEET: dict[str, Row] = {
     "borril-1": ("borril", 1, ["--seconds", "65", "--ramp-s", "0"]),
-    "borril-10": ("borril", 10, ["--seconds", "50", "--ramp-s", "3"]),
     "borril-100": ("borril", 100, ["--seconds", "45", "--ramp-s", "10"]),
-    "borril-800": ("borril", 800, ["--seconds", "35", "--ramp-s", "16"]),
-    "borril-1000": ("borril", 1000, ["--seconds", "35", "--ramp-s", "16"]),
-    "borril-1400": ("borril", 1400, ["--seconds", "40", "--ramp-s", "20"]),
     "interactive-2000": (
         "borril",
         2000,
@@ -34,6 +30,18 @@ FLEET: dict[str, Row] = {
     "eve-100": ("eve", 100, ["--seconds", "45", "--ramp-s", "10"]),
     "pi-durable-100": ("pi-durable", 100, ["--seconds", "45", "--ramp-s", "10"]),
     "codex-server-100": ("codex-server", 100, ["--seconds", "35", "--ramp-s", "10"]),
+    **{
+        f"{harness}-{agents}": (harness, agents, options)
+        for harness in ["borril", "pi-durable", "codex-server", "fx", "eve"]
+        for agents, options in [
+            (10, ["--seconds", "50", "--ramp-s", "3"]),
+            (200, ["--seconds", "45", "--ramp-s", "12"]),
+            (400, ["--seconds", "40", "--ramp-s", "16"]),
+            (800, ["--seconds", "35", "--ramp-s", "16"]),
+            (1000, ["--seconds", "35", "--ramp-s", "16"]),
+            (1400, ["--seconds", "40", "--ramp-s", "20"]),
+        ]
+    },
     "codex-microvm-1": ("codex-microvm", 1, ["--seconds", "60", "--ramp-s", "0"]),
     "codex-microvm-12": ("codex-microvm", 12, ["--seconds", "40", "--ramp-s", "8"]),
     "codex-microvm-13": ("codex-microvm", 13, ["--seconds", "40", "--ramp-s", "8"]),

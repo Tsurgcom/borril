@@ -185,7 +185,9 @@ export function LineChart({
   const plot = useRef<HTMLDivElement>(null);
   const measured = (point: (typeof points)[number]) =>
     series.flatMap((name): [string, string][] =>
-      point[name] === undefined ? [] : [[name, `${point[name]} ${unit}`]],
+      point[name] === undefined
+        ? []
+        : [[name, `${point[name].toLocaleString("en-US")} ${unit}`]],
     );
   const compact = (value: number) =>
     value >= 10_000 ? `${value / 1000}k` : value.toLocaleString("en-US");
@@ -225,10 +227,12 @@ export function LineChart({
             />
             <YAxis
               {...axis}
-              width={64}
+              width={78}
               domain={[0, ticks[ticks.length - 1]]}
               ticks={ticks}
-              tickFormatter={(value) => (value ? `${value}\u00a0${unit}` : "0")}
+              tickFormatter={(value) =>
+                value ? `${value.toLocaleString("en-US")}\u00a0${unit}` : "0"
+              }
             />
             <Tooltip
               cursor={{ stroke: muted, strokeDasharray: "2 4" }}
