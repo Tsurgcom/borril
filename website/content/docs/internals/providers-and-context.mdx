@@ -116,7 +116,9 @@ With an anchor, the estimate is the anchored count plus the rough size of newer 
 
 An undo that hides the anchored entries clears the anchor, so a stale count never survives a head move.
 
-The compaction threshold is the lower of `compact_at_tokens` and the context window minus a reserve (`compact_reserve_tokens`). The window is the lower of the model's window from the catalog and `max_context_tokens`. An agent stored before `compact_at_tokens` existed has none, and compacts by its window alone.
+The compaction threshold is the lower of `compact_at_tokens` and the context window minus a reserve (`compact_reserve_tokens`). The window is the lower of the model's window from the catalog and `max_context_tokens`.
+
+An agent stored before `compact_at_tokens` existed has none, and compacts by its window alone.
 
 ### Compaction stages
 

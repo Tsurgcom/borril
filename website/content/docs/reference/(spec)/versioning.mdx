@@ -28,15 +28,34 @@ Within 1.x, these stay compatible:
 
 ### Pinning a version
 
-Borril follows semantic versioning: a change that breaks the public API raises the major number. In Cargo, `borril-runtime = "1.0"` accepts every `1.y.z` release and never `2.0.0`.
+Borril follows semantic versioning: a change that breaks the public API raises the major number.
 
-In a uv project, pin the Python package to a release and commit the resulting lockfile. The package carries the daemon of the same release:
+<Language only="python">
 
-```sh
+Pin the package to a release and commit the lockfile. The package carries the daemon of the same release:
+
+```bash
 uv add borril==1.1.2
 ```
 
-In an npm project, the release files you [install](/docs/installation#typescript-sdk) are the pin: `package.json` names them by version. Keep the two files on the same release.
+</Language>
+
+<Language only="typescript">
+
+The release files you [install](/docs/installation#typescript-sdk) are the pin: `package.json` names them by version. Keep the package and the daemon's file on the same release, and commit the lockfile.
+
+</Language>
+
+<Language only="rust">
+
+The crates are not on crates.io, so pin a release by its tag, the same one for every Borril crate:
+
+```toml title="Cargo.toml"
+[dependencies]
+borril-runtime = { git = "https://github.com/Tsurgcom/borril.git", tag = "v1.1.2" }
+```
+
+</Language>
 
 ## Wire protocol
 

@@ -51,7 +51,7 @@ Limits are layered, lowest first:
 1. The built-in table of the active profile, listed under [Limits](#limits).
 2. The config file's `[development.limits]` or `[production.limits]`.
 3. `borrild` flags, such as `--max-steps-per-turn 80`, or the matching `RuntimeBuilder` setting.
-4. The agent's own setting: `max_steps_per_turn` on `Agent` in Python, `maxStepsPerTurn` in TypeScript or `AgentDef::max_steps` in Rust. An agent's own setting always wins.
+4. The agent's own setting, which always wins: <Language only="python">`max_steps_per_turn` on `Agent`</Language><Language only="typescript">`maxStepsPerTurn` on `Agent`</Language><Language only="rust">`AgentDef::max_steps`</Language>.
 
 Run `borril doctor` to print every effective limit and where it came from.
 
@@ -234,7 +234,7 @@ A server has exactly one of `command` and `url`. `headers` applies only to a `ur
 | `sandbox_network` | boolean | `true` | Whether sandboxed commands may use the network. |
 | `writable_paths` | list of strings | `[]` | More paths sandboxed commands may write, such as a build cache: absolute, or starting with `~/`. A path that doesn't exist is left out. |
 | `hooks` | list of tables | `[]` | Your own hooks, which run without asking. |
-| `notebook` | boolean or table | `false` | Opt-in session notebook (`%/...`). `true` uses the defaults; `[agent.notebook]` sets `enabled`, `max_files`, `max_file_bytes`, `max_total_bytes`, `max_pinned_bytes`, `route_uploads_over_bytes`, `expand_macros` or `send_file`. Flag: `--notebook`. |
+| `notebook` | boolean or table | `false` | Give each session a notebook of text documents, which the agent names as `%/...`. `true` uses the defaults; an `[agent.notebook]` table changes them. Flag: `--notebook`. |
 
 The default `secret_paths` are `**/.env*`, `**/*.pem`, `**/*.key`, `~/.ssh/**`, `~/.aws/**`, `~/.gnupg/**`, `~/.netrc`, `~/.pgpass`, `~/.docker/config.json` and `~/.config/gh/hosts.yml`.
 
@@ -253,6 +253,19 @@ event = "after_tool"
 matcher = "edit|write"
 command = "cargo fmt"
 ```
+
+The `[agent.notebook]` table takes:
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | boolean | `true` | `false` turns the notebook off and keeps the other settings. |
+| `max_files` | positive whole number | `200` | Documents one session may hold. |
+| `max_file_bytes` | positive whole number | `2097152` (2 MiB) | Size of one document. |
+| `max_total_bytes` | positive whole number | `16777216` (16 MiB) | Size of all documents of one session together. |
+| `max_pinned_bytes` | whole number | `32768` (32 KiB) | Size of the pinned documents, which the model always sees, together. |
+| `route_uploads_over_bytes` | whole number or `false` | `false` | Save text uploads of at least this size under `%/uploads/` and show the model a pointer instead. |
+| `expand_macros` | boolean | `false` | Replace `%name` in a message with the document of that name. |
+| `send_file` | boolean | `true` | Give the agent the `send_file` tool, which delivers a file to the user. |
 
 ## JSON form
 

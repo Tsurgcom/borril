@@ -14,7 +14,7 @@ All of it sits behind one trait, `BorrilStore` (`borril-runtime/src/store/mod.rs
 - a durable mailbox and pending steers
 - suspensions and schedules
 - durable events
-- the memory vault and artifacts
+- the memory vault, notebook documents and artifacts
 - traces with cost
 - subagent records
 
@@ -38,12 +38,8 @@ flowchart LR
   Q -- yes --> B[RecoveryRequired]
 ```
 
-A crash after claim or during the model call allows redelivery, so the model request may run again. An interrupted tool batch ends with `RecoveryRequired`; verify external effects before retrying.
-
 - **Cut off before any tool call was recorded:** the turn runs again from the start. The worst case is a repeated model call.
-- **Cut off after:** the turn is dead-lettered and ends as `Failed` with `RecoveryRequired` and the detail "An interrupted turn may already have run tools. Verify external outcomes before retrying."
-
-Borril cannot know whether an external action happened in the second case, so it never runs the tool a second time.
+- **Cut off after:** the turn is dead-lettered and ends as `Failed` with `RecoveryRequired`. Borril can't know whether an external action happened, so it never runs the tool a second time.
 - **Keeps crashing the process:** the message is dead-lettered after five attempts, and the turn fails with `PoisonMessage`.
 
 ### Leases and fencing
@@ -136,7 +132,9 @@ Under `FULL` the store commits in groups (`borril-runtime/src/store/sqlite/group
 2. A second thread syncs the WAL once for every commit made so far.
 3. No call returns before the commits it made, or could have read, are on disk.
 
-A thousand agents that finish a step together then share a few syncs instead of waiting for a thousand in a row. If a sync fails, every waiting call fails and the store refuses further work until it is reopened, because the disk no longer matches what the connection reads.
+A thousand agents that finish a step together then share a few syncs instead of waiting for a thousand in a row.
+
+If a sync fails, every waiting call fails and the store refuses further work until it is reopened, because the disk no longer matches what the connection reads.
 
 The memory vault is indexed with an FTS5 virtual table, `vault_fts`. Recall ranks matches by BM25, adjusted by how often an entry was cited.
 

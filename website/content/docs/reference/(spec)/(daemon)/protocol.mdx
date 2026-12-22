@@ -35,7 +35,7 @@ block-beta
 
 Test your framing against a daemon with this program, which uses no SDK:
 
-```python title="hello.py"
+```python tab="Python" title="hello.py"
 import json
 import struct
 import subprocess
@@ -67,6 +67,49 @@ print(receive()["result"]["status"])
 
 daemon.stdin.close()
 daemon.wait()
+```
+
+```ts tab="TypeScript" title="hello.ts"
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+
+const daemon = spawn(
+  "borrild",
+  ["--stdio", "--db", ":memory:", "--no-sandbox"],
+  { stdio: ["pipe", "pipe", "inherit"] },
+);
+
+function send(message: object) {
+  const body = Buffer.from(JSON.stringify(message));
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(body.length);
+  daemon.stdin.write(Buffer.concat([header, body]));
+}
+
+let buffer = Buffer.alloc(0);
+
+async function receive() {
+  while (buffer.length < 4 || buffer.length < 4 + buffer.readUInt32BE(0)) {
+    const [chunk] = await once(daemon.stdout, "data");
+    buffer = Buffer.concat([buffer, chunk]);
+  }
+  const end = 4 + buffer.readUInt32BE(0);
+  const message = JSON.parse(buffer.toString("utf8", 4, end));
+  buffer = buffer.subarray(end);
+  return message;
+}
+
+send({
+  jsonrpc: "2.0", id: 1, method: "host.hello",
+  params: { protocol_version: "0.18", host_id: "support-desk" },
+});
+console.log((await receive()).result.role);
+
+send({ jsonrpc: "2.0", id: 2, method: "daemon.health", params: {} });
+console.log((await receive()).result.status);
+
+daemon.stdin.end();
+await once(daemon, "exit");
 ```
 
 ```text title="Output"
@@ -219,7 +262,7 @@ The daemon handles a connection's requests concurrently, up to 64 at a time, so 
 
 ## Methods
 
-The table lists all 72 methods with the least role that may call them. "Before hello" marks methods allowed before the handshake.
+The table lists all 78 methods with the least role that may call them. "Before hello" marks methods allowed before the handshake.
 
 | Method | Least role | Purpose |
 | --- | --- | --- |
@@ -254,6 +297,12 @@ The table lists all 72 methods with the least role that may call them. "Before h
 | [`metrics.summary`](#metricssummary) | observer | Token, cost and latency totals. |
 | [`artifact.get`](#artifactget) | observer | Read an artifact, in chunks. |
 | [`artifact.list`](#artifactlist) | observer | List a session's artifacts. |
+| [`notebook.get`](#notebookget) | observer | Read a notebook document. |
+| [`notebook.put`](#notebookput) | client | Write a notebook document. |
+| [`notebook.delete`](#notebookdelete) | client | Delete a notebook document. |
+| [`notebook.list`](#notebooklist) | observer | List a session's notebook documents. |
+| [`notebook.pinned`](#notebookpinned) | observer | Read the pinned documents. |
+| [`notebook.usage`](#notebookusage) | observer | Count a notebook's documents and bytes. |
 | [`bus.send`](#bussend) | host | Send a message from one session to another. |
 | [`vault.insert`](#vaultinsert) | host | Store a memory entry. |
 | [`vault.recall`](#vaultrecall) | observer | Search memory entries. |
@@ -459,6 +508,7 @@ Strict. Registers an agent, or replaces it, from a flat description. This is wha
 | `judge_model` | string | — | The model that reviews calls under `auto`. |
 | `commands` | list | `[]` | Commands: `name`, `description`, `kind` (`ui`, `session`, `prompt`, `skill` or `handler`), and `prompt`, `tool`, `skill`, `args_schema`, `arg_hint` as the kind needs. |
 | `disabled_commands` | list | `[]` | Built-in commands to turn off. |
+| `notebook` | boolean or object | `false` | From `0.18`: give each session a [notebook](#notebooks). `true` uses the defaults. A strict object changes them: `max_files`, `max_file_bytes`, `max_total_bytes`, `max_pinned_bytes`, `route_uploads_over_bytes`, `expand_macros` and `send_file`, with the [defaults of the config file](/docs/reference/configuration#agent). |
 | `base_prompt`, `purpose`, `project_instructions`, `environment`, `surface` |  | — | Prompt settings. `purpose` is one line on who the agent serves. |
 
 Result: `{"ok": true, "id", "port_id", "provider", "model"}`.
@@ -467,7 +517,7 @@ Result: `{"ok": true, "id", "port_id", "provider", "model"}`.
 
 Strict. Registers an agent from the runtime's full template structure. Prefer `template.upsert`. Result: `{"ok": true, "id"}`.
 
-The structure has `id`, `version`, `persona`, `model_policy`, `ports` (required) and `pinned_skills`, `available_skills`, `allowed_tools`, `allowed_mounts`, `allowed_subagents`, `max_subagent_depth`, `manage_subagents`, `core_profile_schema`, `budget_policy`, `gate_timeout_ms` (default `30000`), `auto_recall_vault`, `auto_recall_limit` (default `5`), `background_review`, `time`, `plugins`, plus the permission, command and prompt fields of `template.upsert`.
+The structure has `id`, `version`, `persona`, `model_policy`, `ports` (required) and `pinned_skills`, `available_skills`, `allowed_tools`, `allowed_mounts`, `allowed_subagents`, `max_subagent_depth`, `manage_subagents`, `core_profile_schema`, `budget_policy`, `gate_timeout_ms` (default `30000`), `auto_recall_vault`, `auto_recall_limit` (default `5`), `background_review`, `time`, `plugins`, plus the permission, command, prompt and notebook fields of `template.upsert`.
 
 ### `registry.register_hooks`
 
@@ -616,7 +666,7 @@ On 0.16 each record uses the [turn notification](#turn-notifications) vocabulary
  "data": {"output": "Done.", "usage": {…}, "cost": {…}}}
 ```
 
-`type` is the notification's method and `data` its fields, less `instance_id`, `event_seq` and `stream_seq`, and less `turn_id` except in `interaction.answered`. Stored types are `turn.completed`, `turn.failed`, `turn.gate_failed`, `turn.suspended`, `turns.undone`, `turns.redone`, `proactive_check.failed` and `interaction.answered`.
+`type` is the notification's method and `data` its fields, less `instance_id`, `event_seq` and `stream_seq`, and less `turn_id` except in `interaction.answered`. Stored types are `turn.completed`, `turn.failed`, `turn.gate_failed`, `turn.suspended`, `turns.undone`, `turns.redone`, `proactive_check.failed`, `interaction.answered` and `file.sent`.
 
 A cursor that cannot be served is refused on 0.16, never echoed back.
 
@@ -648,7 +698,7 @@ Params `source_instance_id` and `target_instance_id`. Result: `{"ok": true}`. Fa
 
 ### `instance.export`
 
-Params `template_id` and `key`. Result: `{"instance_id", "export"}`, everything stored for the session.
+Params `template_id` and `key`. Result: `{"instance_id", "export"}`, what is stored for the session. Notebook documents are not in it: read them with [`notebook.list`](#notebooklist) and [`notebook.get`](#notebookget).
 
 For a client or observer, credentials in the user's messages, steers and text attachments are masked in the history of the session and of each subagent, as `instance.history` masks them.
 
@@ -669,6 +719,40 @@ Params `artifact_id`, `byte_offset` (default `0`) and `max_bytes` (default 1 MiB
 ### `artifact.list`
 
 Params `instance_id`, `turn_id` and `limit` (default `100`). Result: `{"artifacts": […]}`.
+
+## Notebooks
+
+A session's notebook holds text documents that the agent and your application both read and write. The agent uses it when its template sets `notebook`; these methods work for any registered agent. They are strict and came with `0.18`.
+
+A `path` may start with `%/`, as the agent writes it. Results give it without the prefix.
+
+A document is `{"instance_id", "path", "content", "byte_len", "rev", "pinned", "last_writer", "created_at_ms", "updated_at_ms"}`. `rev` identifies its content. The model sees `pinned` documents without opening them.
+
+### `notebook.get`
+
+Params `instance_id` and `path`. Result: `{"found", "doc"}`, with `doc: null` when there is none.
+
+### `notebook.put`
+
+Params `instance_id`, `path`, `content`, `pinned` (default `false`) and `expected_rev`. Creates or replaces the document. Result: `{"doc"}`.
+
+With `expected_rev`, the write happens only if the document still has that `rev`. Otherwise it fails with `-32002`, and the message names the current one.
+
+### `notebook.delete`
+
+Params `instance_id` and `path`. Result: `{"deleted"}`, `false` when there was no such document.
+
+### `notebook.list`
+
+Params `instance_id` and `prefix`. Result: `{"entries": […]}`: the documents whose path starts with `prefix`, or all of them, without `instance_id` and `content`.
+
+### `notebook.pinned`
+
+Param `instance_id`. Result: `{"docs": […]}`.
+
+### `notebook.usage`
+
+Param `instance_id`. Result: `{"file_count", "total_bytes"}`.
 
 ## Memory and messages
 
@@ -757,7 +841,7 @@ Params `template_id` and `key`. Result: `{"rules": […]}`.
 
 ### `instance.suggest_rule`
 
-Params `template_id`, `key`, `tool_name` and `args`. Result: `{"rule"}`, a rule that would allow such calls, or `null`.
+Params `template_id`, `key`, `tool_name`, `args` and `interaction_id`. Result: `{"rule"}`, a rule that would allow such calls, or `null`. Send the `interaction_id` of the approval, so that a subagent's question is matched against the subagent's tools.
 
 ## Models
 
@@ -899,6 +983,7 @@ These follow `instance.dispatch`, `instance.resume`, `instance.edit` and `instan
 | `tool.progress` | `turn_id`, `call_id`, `tool_name`, `message`, `data` | 0.8 |
 | `tool.finished` | `turn_id`, `call_id`, `tool_name`, `status` (`ok` or `error`), `is_error`, `details` | 0.1 |
 | `tool.judged` | `turn_id`, `call_id`, `tool_name`, `verdict`, `reason` | 0.1 |
+| `file.sent` | `turn_id`, `call_id`, `artifact_id`, `path`, `filename`, `media_type`, `encoding` (`utf-8` or `base64`), `byte_len`, `sha256`, and `caption` when there is one. The agent sent the user a file: read it with [`artifact.get`](#artifactget). | 0.18 |
 | `model.usage` | `turn_id`, `step_index`, `provider`, `model`, `usage`, `cost`, `turn_spend`, `context` | 0.8 |
 | `turn.retrying` | `turn_id`, `attempt`, `delay_ms`, `reason` | 0.8 |
 | `compaction.started` | `turn_id`, `reason` | 0.8 |
@@ -937,6 +1022,7 @@ Events that would show a judge's internal wait are not sent. Message text, label
 | `compaction` | `{"degraded":false,"new_checkpoint_seq":7,"reason":"manual","summary_chars":120,"turn_id":"t1","type":"compaction"}` |
 | `compaction_failed` | `{"detail":"declined","reason":"idle","turn_id":"","type":"compaction_failed"}` |
 | `compaction_started` | `{"reason":"threshold","turn_id":"t1","type":"compaction_started"}` |
+| `file_sent` | `{"artifact_id":"art_1","byte_len":42,"call_id":"c1","caption":"Summary report","encoding":"utf-8","filename":"report.md","media_type":"text/markdown; charset=utf-8","path":"%/report.md","sha256":"abc123","turn_id":"t1","type":"file_sent"}` |
 | `gap` | `{"channel":"events","missed":3,"type":"gap"}` |
 | `interaction_answered` | `{"approved":true,"by":"left terminal","interaction_id":"i1","principal":"alice","turn_id":"t1","type":"interaction_answered"}` |
 | `message_delta` | `{"delta":"Hel","item_id":"m1","stream_gen":0,"turn_id":"t1","type":"message_delta"}` |
