@@ -12,13 +12,95 @@ Borril is an open-source runtime for agents you embed in your application. You d
   <Card title="Install Borril" href="/docs/installation" description="Set up the CLI, Python SDK, TypeScript SDK or Rust crates." />
 </Cards>
 
+## Agents
+
+An agent is a model with instructions and tools. A tool is a function of yours that the model can call:
+
+```python tab="Python"
+from borril import Agent, tool
+
+
+@tool
+def order_status(order_id: str) -> str:
+    """Look up the delivery status of an order."""
+    return f"Order {order_id} arrives on Thursday."
+
+
+agent = Agent(
+    name="support",
+    model="openai/gpt-6.3-astra",
+    instructions="Help customers of a small online shop.",
+    tools=[order_status],
+    db="support.db",
+)
+
+print(agent.ask("Where is order 1042?", session="user-42"))
+```
+
+```ts tab="TypeScript"
+import { Agent, s, tool } from "borril";
+
+const orderStatus = tool({
+  name: "order_status",
+  description: "Look up the delivery status of an order.",
+  params: { order_id: s.string() },
+  run: ({ order_id }) => `Order ${order_id} arrives on Thursday.`,
+});
+
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  instructions: "Help customers of a small online shop.",
+  tools: [orderStatus],
+  db: "support.db",
+});
+
+console.log(await agent.ask("Where is order 1042?", { session: "user-42" }));
+```
+
+```rust tab="Rust"
+use borril_runtime::prelude::*;
+
+/// Look up the delivery status of an order.
+#[derive(serde::Deserialize, JsonSchema)]
+struct OrderArgs {
+    order_id: String,
+}
+
+async fn order_status(args: OrderArgs, _cx: ToolCx) -> Result<String, ToolError> {
+    Ok(format!("Order {} arrives on Thursday.", args.order_id))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
+        .sqlite_file("support.db")
+        .agent(
+            AgentDef::new("support")
+                .model("openai/gpt-6.3-astra")
+                .instructions("Help customers of a small online shop.")
+                .with_tool(tool_fn("order_status", order_status)),
+        )
+        .build()
+        .await?;
+
+    let reply = runtime.session("support", "user-42").run("Where is order 1042?").await?;
+    println!("{}", reply.text);
+    runtime.shutdown().await;
+    Ok(())
+}
+```
+
+The [quickstart](/docs/quickstart) starts from an empty folder and gets you to a running agent like this one.
+
 ## Sessions
 
-Use a customer or ticket ID as a [session key](/docs/concepts/agents-and-sessions). Reuse it to continue the conversation. Idle sessions hibernate until a message, approval or scheduled task wakes them.
+A session is one conversation, named by a [key](/docs/concepts/agents-and-sessions) you choose, such as a customer or ticket ID. Reuse the key to continue the conversation. Idle sessions hibernate until a message, approval or scheduled task wakes them.
 
 ## A turn
 
-A customer asks for a refund. In one [turn](/docs/concepts/turns), the agent can look up the order, propose a refund and wait for [staff approval](/docs/guides/approvals), even while your app is offline.
+A [turn](/docs/concepts/turns) is one message in and the agent's work on it. When a customer asks for a refund, the agent can look up the order, propose the refund and wait for [staff approval](/docs/guides/approvals), even while your app is offline.
 
 ## Restarts
 
@@ -26,7 +108,19 @@ Borril records each tool call before running it. If your app crashes before savi
 
 ## Architecture
 
-Python, TypeScript and JavaScript apps use an SDK to start or connect to `borrild`. Rust apps embed the runtime directly. In both cases your tools run in your application. [How Borril works](/docs/concepts/how-borril-works) follows a message through each component.
+<Language only="python typescript">
+
+The SDK runs your agents in `borrild`, a separate process that it starts for you. Several processes can also share one daemon. Your tools always run in your application.
+
+</Language>
+
+<Language only="rust">
+
+Your app embeds the runtime as a library, so agents and tools run in one process.
+
+</Language>
+
+[How Borril works](/docs/concepts/how-borril-works) follows a message through each component.
 
 ## Where Borril fits
 

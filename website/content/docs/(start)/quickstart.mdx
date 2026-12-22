@@ -9,10 +9,30 @@ If you use a coding assistant, [install the Borril skill](/docs/ai-agents#borril
 
 ## Requirements
 
-- Python users need Linux (x86-64 or ARM64), Python 3.10 or later and [uv](https://docs.astral.sh/uv/).
-- TypeScript and JavaScript users need Linux (x86-64 or ARM64) and Node.js 22.18 or later.
-- Rust users need a recent stable Rust toolchain.
-- An API key from a model provider, or a local model server.
+<Language only="python">
+
+- Linux on x86-64 or ARM64
+- Python 3.10 or later and [uv](https://docs.astral.sh/uv/)
+- An API key from a model provider, or a local model server
+
+</Language>
+
+<Language only="typescript">
+
+- Linux on x86-64 or ARM64
+- Node.js 22.18 or later
+- An API key from a model provider, or a local model server
+
+</Language>
+
+<Language only="rust">
+
+- A recent stable Rust toolchain
+- An API key from a model provider, or a local model server
+
+</Language>
+
+Without a key, you can still run the example with [scripted replies](#running-without-an-api-key).
 
 ## Choosing a model
 
@@ -56,7 +76,11 @@ cargo add serde --features derive
 cargo add tokio --features full
 ```
 
-For TypeScript, then add the [`borril` package](/docs/installation#typescript-sdk), which is not on npm yet.
+<Language only="typescript">
+
+Then install the `borril` package in this folder. It is not on npm yet, so [build it from a checkout or download it from a release](/docs/installation#typescript-sdk).
+
+</Language>
 
 ## Writing the agent
 
@@ -192,22 +216,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### Tools
+<Language only="python">
 
-- In Python, `@tool` turns the function into a tool. Borril builds its schema from the type hints, and the docstring becomes the description the model reads.
-- In TypeScript, `tool` takes the schema as `params`. The model reads it with the `description`, and `run` gets checked arguments with matching types. In a `.js` file, leave out the `Record<string, object>` annotation; the rest is JavaScript.
-- In Rust, `tool_fn` turns the async function into a tool. The `///` comments on `OrderArgs` and its fields become the tool and parameter descriptions the model reads.
+- **`@tool`** turns the function into a tool. Borril builds its schema from the type hints, and the docstring becomes the description the model reads.
+- **`db`** keeps every conversation in a SQLite file. Without it, everything stays in memory and is forgotten on exit.
+- **`name`** identifies the agent across restarts. Conversations are stored under it, so an agent with a database file must have one.
+- **`agent.ask`** starts Borril's daemon, `borrild`, sends one message and prints the reply as it streams. The session `customer-ana` is Ana's conversation: you choose the key, usually your own user ID.
 
-### Storage
+</Language>
 
-- `db` in Python and TypeScript, and `sqlite_file("support.db")` in Rust, keep every session in a SQLite file. Without it, everything stays in memory and is forgotten on exit.
-- The name `support` identifies the agent across restarts. Sessions are stored under this name, so an agent with a database file must have one.
+<Language only="typescript">
 
-### Providers and sessions
+- **`tool`** describes a function to the model. The model reads the `description` and the schema in `params`, and `run` gets checked arguments with matching types.
+- **`db`** keeps every conversation in a SQLite file. Without it, everything stays in memory and is forgotten on exit.
+- **`name`** identifies the agent across restarts. Conversations are stored under it, so an agent with a database file must have one.
+- **`agent.ask`** starts Borril's daemon, `borrild`, sends one message and prints the reply as it streams. The session `customer-ana` is Ana's conversation: you choose the key, usually your own user ID.
 
-- In Python and TypeScript, `agent.ask` starts a private `borrild`, sends one message to the session `customer-ana` and prints the reply as it streams. In TypeScript it returns a promise.
-- In Rust, `providers_from_catalog()` registers every catalog provider that has credentials in the environment. Without the provider's key, the run fails with `UnknownProvider`, naming the provider.
-- In Rust, `runtime.session("support", "customer-ana")` names the session by agent and key. `run` sends one message and waits for the reply.
+For plain JavaScript, name the file `support.js` and leave out `: Record<string, object>`. The rest stays the same.
+
+</Language>
+
+<Language only="rust">
+
+- **`tool_fn`** turns the async function into a tool. The `///` comments on `OrderArgs` and its fields become the tool and parameter descriptions the model reads.
+- **`sqlite_file`** keeps every conversation in a SQLite file. Without it, everything stays in memory and is forgotten on exit.
+- **`AgentDef::new("support")`** names the agent. Conversations are stored under this name, so keep it stable across restarts.
+- **`providers_from_catalog`** registers every built-in provider that has credentials in the environment. Without a key for the agent's provider, `build` fails with `UnknownProvider`.
+- **`runtime.session`** picks the agent and the conversation, here Ana's: you choose the key, usually your own user ID. `run` sends one message and waits for the reply.
+
+</Language>
 
 ## Talking to it
 
@@ -227,13 +264,13 @@ The agent calls the tool, then answers:
 
 ```text tab="Python" title="Output"
 → look_up_order(order_id="1042")
-  ← {"order_id": "1042", "found": true, "status": "shipped", "carrier": "DHL", "eta": "Thursday"}
+  ← {"carrier": "DHL", "eta": "Thursday", "found": true, "order_id": "1042", "status": "shipped"}
 Hi Ana, order 1042 shipped with DHL and should arrive on Thursday.
 ```
 
 ```text tab="TypeScript" title="Output"
 → look_up_order(order_id="1042")
-  ← {"order_id": "1042", "found": true, "status": "shipped", "carrier": "DHL", "eta": "Thursday"}
+  ← {"carrier": "DHL", "eta": "Thursday", "found": true, "order_id": "1042", "status": "shipped"}
 Hi Ana, order 1042 shipped with DHL and should arrive on Thursday.
 ```
 
@@ -267,7 +304,19 @@ The new process opened `support.db`, found the session `customer-ana` of the age
 
 ### Reading the history
 
-The `borril` command reads the same file without changing it. The Python package and the npm packages from a release include it. Otherwise use the [installer](/docs/installation#command-line).
+The `borril` command reads the same file without changing it.
+
+<Language only="typescript">
+
+If you installed the SDK from a checkout, run `/path/to/borril/target/release/borril` instead of `npx borril`.
+
+</Language>
+
+<Language only="rust">
+
+Get it with the [installer](/docs/installation#command-line).
+
+</Language>
 
 ```bash tab="Python"
 uv run borril agents history support --user customer-ana --db support.db
@@ -288,6 +337,54 @@ you: What was my name, and which order did I ask about?
 agent: You're Ana, and you asked about order 1042, which is on its way and due Thursday.
 ```
 
-<Callout type="info">
-  To run this example without an API key, give the agent a scripted model that plays back fixed replies: `ProviderSpec.scripted` in Python and TypeScript, or `ScriptedProvider` in Rust. Tools, sessions and the database stay real. [Test agents](/docs/guides/testing) shows how.
-</Callout>
+## Running without an API key
+
+A scripted model plays back fixed replies, while tools, sessions and the database stay real. Every run starts the script again, so it always answers the first question:
+
+<Language only="python typescript">
+
+Import `ProviderSpec` from `borril` and replace the agent's `model`:
+
+</Language>
+
+<Language only="rust">
+
+Add the crate with `cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-providers`, set the agent's model to `scripted/support`, and replace `.providers_from_catalog()`:
+
+</Language>
+
+```python tab="Python"
+    model="scripted/support",
+    provider=ProviderSpec.scripted(
+        "scripted",
+        [
+            [("look_up_order", {"order_id": "1042"})],
+            "Order 1042 shipped with DHL and should arrive on Thursday.",
+        ],
+    ),
+```
+
+```ts tab="TypeScript"
+  model: "scripted/support",
+  provider: ProviderSpec.scripted("scripted", [
+    [["look_up_order", { order_id: "1042" }]],
+    "Order 1042 shipped with DHL and should arrive on Thursday.",
+  ]),
+```
+
+```rust tab="Rust"
+        .provider(std::sync::Arc::new(borril_providers::ScriptedProvider::new(
+            "scripted",
+            vec![
+                borril_providers::ScriptedProvider::tool_calls([(
+                    "look_up_order",
+                    json!({ "order_id": "1042" }),
+                )]),
+                borril_providers::ScriptedProvider::text(
+                    "Order 1042 has shipped and should arrive on Thursday.",
+                ),
+            ],
+        )))
+```
+
+[Test agents](/docs/guides/testing) uses the same idea for automated tests.
