@@ -62,6 +62,10 @@ class TestMcpServerDefinition(unittest.TestCase):
         with self.assertRaises(ValueError):
             McpServer("docs", url="http://x", tools={"t": "write"})
 
+    def test_an_agent_takes_a_single_server_like_other_plugins(self) -> None:
+        server = fixture_server()
+        self.assertEqual(Agent(model="m/x", plugins=server).plugins, [server])  # type: ignore[arg-type]
+
 
 class TestMcpServerOverStdio(unittest.IsolatedAsyncioTestCase):
     async def test_mount_gives_the_agent_untrusted_tools(self) -> None:

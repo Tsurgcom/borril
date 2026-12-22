@@ -461,6 +461,65 @@ class TestTurnStreamCancelsOnlyItsTurn(unittest.IsolatedAsyncioTestCase):
             cancels, [{"instance_id": "a:u", "scope": "tree", "turn_id": "t-queued"}]
         )
 
+    def _slow_start(
+        self, calls: list[tuple[str, dict[str, Any]]]
+    ) -> tuple[TurnStream, asyncio.Event, asyncio.Event]:
+        client = self._client(calls)
+        rpc = client._rpc
+        sent, answer = asyncio.Event(), asyncio.Event()
+
+        async def slow_rpc(method: str, params: dict[str, Any], **kwargs: Any) -> Any:
+            reply = await rpc(method, params, **kwargs)
+            if method == "instance.dispatch":
+                sent.set()
+                await answer.wait()
+            return reply
+
+        client._rpc = slow_rpc  # type: ignore[method-assign]
+        stream = TurnStream(client, "a:u", port_id="chat", payload={"message": "hi"})
+        return stream, sent, answer
+
+    async def test_a_task_cancelled_while_its_turn_starts_cancels_the_turn(
+        self,
+    ) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+        stream, sent, answer = self._slow_start(calls)
+        task = asyncio.ensure_future(stream.__anext__())
+        await sent.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        answer.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        cancels = [params for name, params in calls if name == "instance.cancel"]
+        self.assertEqual(
+            cancels, [{"instance_id": "a:u", "scope": "tree", "turn_id": "t-queued"}]
+        )
+
+    async def test_cancel_and_aclose_while_the_turn_starts_cancel_the_turn(
+        self,
+    ) -> None:
+        for method, scope in (("cancel", "turn"), ("aclose", "tree")):
+            with self.subTest(method):
+                calls: list[tuple[str, dict[str, Any]]] = []
+                stream, sent, answer = self._slow_start(calls)
+                task = asyncio.ensure_future(stream._ensure_started())
+                await sent.wait()
+                if method == "cancel":
+                    await stream.cancel(scope="turn")
+                else:
+                    await stream.aclose()
+                answer.set()
+                await asyncio.wait_for(task, 5)
+                cancels = [p for name, p in calls if name == "instance.cancel"]
+                self.assertEqual(
+                    cancels,
+                    [{"instance_id": "a:u", "scope": scope, "turn_id": "t-queued"}],
+                )
+                if method == "aclose":
+                    self.assertEqual([event async for event in stream], [])
+
 
 class TestStartingAPrivateDaemon(unittest.IsolatedAsyncioTestCase):
     async def test_simultaneous_connects_share_one_daemon(self) -> None:

@@ -165,6 +165,7 @@ class TurnStream:
         self._closed = False
         self._terminal_seen = False
         self._cancelled = False
+        self._cancel_scope = "tree"
         self.turn_id: Optional[str] = None
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -194,63 +195,96 @@ class TurnStream:
         try:
             if self._prepare is not None:
                 await self._prepare()
-            if (
-                self._resume_interaction_id is not None
-                and self._resume_decision is not None
-            ):
-                resumed = await self._client.resume(
-                    self._instance_id,
-                    self._resume_interaction_id,
-                    self._resume_decision,
-                    subscribe_deltas=self._subscribe_deltas,
-                    stream_id=slot.stream_id,
-                )
-                self.turn_id = resumed.turn_id or None
-            elif self._parse_commands:
-                res = await self._client.dispatch_line(
-                    self._instance_id,
-                    self._port_id,
-                    str((self._payload or {}).get("message", "")),
-                    idempotency_key=self._idempotency_key,
-                    subscribe_deltas=self._subscribe_deltas,
-                    stream_id=slot.stream_id,
-                )
-                if res.get("command") is not None:
-                    self.command = res["command"]
-                    self._terminal_seen = True
-                    self._closed = True
-                    await self._cleanup_slot()
-                    return
-                self.turn_id = str(res.get("turn_id") or "") or None
-            elif self._edit_turn_id is not None:
-                res = await self._client.edit(
-                    self._instance_id,
-                    self._edit_turn_id,
-                    self._port_id,
-                    self._payload,
-                    attachments=self._attachments,
-                    host_truth=self._host_truth,
-                    subscribe_deltas=self._subscribe_deltas,
-                    stream_id=slot.stream_id,
-                )
-                self.turn_id = str(res["turn_id"])
-                self.undone = res.get("undone")
-            else:
-                self.turn_id = await self._client.dispatch(
-                    self._instance_id,
-                    self._port_id,
-                    self._payload,
-                    attachments=self._attachments,
-                    host_truth=self._host_truth,
-                    idempotency_key=self._idempotency_key,
-                    subscribe_deltas=self._subscribe_deltas,
-                    stream_id=slot.stream_id,
-                )
+            if self._cancelled:
+                self._closed = True
+                await self._cleanup_slot()
+                return
+            starting = asyncio.ensure_future(self._start_turn(slot.stream_id))
+            try:
+                await asyncio.shield(starting)
+            except asyncio.CancelledError:
+                self._loop.create_task(self._cancel_when_started(starting))
+                raise
+            if self.command is not None:
+                self._terminal_seen = True
+                self._closed = True
+                await self._cleanup_slot()
+                return
             slot.turn_id = self.turn_id
+            if self._cancelled:
+                await self._send_cancel()
         except BaseException:
             await self._cleanup_slot()
             self._closed = True
             raise
+
+    async def _start_turn(self, stream_id: str) -> None:
+        if (
+            self._resume_interaction_id is not None
+            and self._resume_decision is not None
+        ):
+            resumed = await self._client.resume(
+                self._instance_id,
+                self._resume_interaction_id,
+                self._resume_decision,
+                subscribe_deltas=self._subscribe_deltas,
+                stream_id=stream_id,
+            )
+            self.turn_id = resumed.turn_id or None
+        elif self._parse_commands:
+            res = await self._client.dispatch_line(
+                self._instance_id,
+                self._port_id,
+                str((self._payload or {}).get("message", "")),
+                idempotency_key=self._idempotency_key,
+                subscribe_deltas=self._subscribe_deltas,
+                stream_id=stream_id,
+            )
+            self.command = res.get("command")
+            if self.command is None:
+                self.turn_id = str(res.get("turn_id") or "") or None
+        elif self._edit_turn_id is not None:
+            res = await self._client.edit(
+                self._instance_id,
+                self._edit_turn_id,
+                self._port_id,
+                self._payload,
+                attachments=self._attachments,
+                host_truth=self._host_truth,
+                subscribe_deltas=self._subscribe_deltas,
+                stream_id=stream_id,
+            )
+            self.turn_id = str(res["turn_id"])
+            self.undone = res.get("undone")
+        else:
+            self.turn_id = await self._client.dispatch(
+                self._instance_id,
+                self._port_id,
+                self._payload,
+                attachments=self._attachments,
+                host_truth=self._host_truth,
+                idempotency_key=self._idempotency_key,
+                subscribe_deltas=self._subscribe_deltas,
+                stream_id=stream_id,
+            )
+
+    async def _cancel_when_started(self, starting: "asyncio.Future[None]") -> None:
+        await asyncio.wait({starting})
+        if not starting.cancelled() and starting.exception() is None:
+            await self._send_cancel()
+
+    async def _send_cancel(self) -> None:
+        if (
+            self.turn_id is not None
+            and self._client._writer is not None
+            and not self._client._closing
+        ):
+            try:
+                await self._client.cancel(
+                    self._instance_id, scope=self._cancel_scope, turn_id=self.turn_id
+                )
+            except Exception:
+                pass
 
     async def _cleanup_slot(self) -> None:
         slot = self._slot
@@ -290,20 +324,11 @@ class TurnStream:
         if self._cancelled or self._terminal_seen:
             return
         self._cancelled = True
+        self._cancel_scope = scope
         if not self._started:
             self._closed = True
             return
-        if (
-            self.turn_id is not None
-            and self._client._writer is not None
-            and not self._client._closing
-        ):
-            try:
-                await self._client.cancel(
-                    self._instance_id, scope=scope, turn_id=self.turn_id
-                )
-            except Exception:
-                pass
+        await self._send_cancel()
 
     async def aclose(self) -> None:
         """Closes the stream, cancelling the turn if it has not finished."""
@@ -354,7 +379,7 @@ class TurnStream:
         if self._closed or self._terminal_seen:
             raise StopAsyncIteration
         await self._ensure_started()
-        if self.command is not None:
+        if self._closed:
             raise StopAsyncIteration
         assert self._slot is not None
         try:
@@ -999,10 +1024,12 @@ class Session:
     ) -> TurnReply | CommandResult:
         """Sends a line the user typed, running slash commands in it.
 
-        `/compact`, `/fork` and other session commands run on their own. Prompt and skill commands chain: `/review /tests fix this`
-        loads both, then sends `fix this` as the message. A loaded skill
-        stays loaded for the rest of the session. A line with no command is
-        sent as it is. Only text sent through `submit` is read as a command.
+        `/compact`, `/fork` and other session commands run on their own.
+        Prompt and skill commands chain: `/review /tests fix this` loads
+        both, then sends `fix this` as the message. A loaded skill stays
+        loaded for the rest of the session. A line with no command is sent
+        as it is. Only text sent through `submit` or `submit_stream` is read
+        as a command.
 
         Args:
             line: The line as typed.
@@ -1710,7 +1737,7 @@ def _source_list(entries: _Entry) -> list[_Entry]: ...
 
 
 def _source_list(entries: Any) -> list[Any]:
-    if isinstance(entries, (str, os.PathLike, Skill, Plugin, WasmPlugin)):
+    if isinstance(entries, (str, os.PathLike, Skill, Plugin, WasmPlugin, McpServer)):
         return [entries]
     return list(entries)
 
@@ -2694,8 +2721,7 @@ class Agent:
         loop = self._sync_loop
         if loop is None or loop.is_closed():
             loop = asyncio.new_event_loop()
-            if self._sync_loop is None:
-                atexit.register(self._shutdown_sync)
+            atexit.register(self._shutdown_sync)
             self._sync_loop = loop
         task = loop.create_task(coro)
         try:
@@ -2709,6 +2735,7 @@ class Agent:
             raise
 
     def _shutdown_sync(self) -> None:
+        atexit.unregister(self._shutdown_sync)
         loop = self._sync_loop
         if loop is None or loop.is_closed():
             return

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import io
 import json
 import subprocess
@@ -10,6 +11,7 @@ import tempfile
 import textwrap
 import threading
 import unittest
+import weakref
 from pathlib import Path
 from typing import Any, Optional
 
@@ -138,6 +140,18 @@ class TestAskSync(unittest.TestCase):
             "Bring a jacket.\n",
         )
         self.assertIn("Best picnic city?", json.dumps(mock.server.seen_bodies[1]))
+
+    def test_a_closed_agent_is_not_kept_alive(self) -> None:
+        with Agent(
+            model="offline/m",
+            provider=ProviderSpec.scripted("offline", ["Hi."]),
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            self.assertEqual(agent.ask("hello"), "Hi.")
+        closed = weakref.ref(agent)
+        del agent
+        gc.collect()
+        self.assertIsNone(closed())
 
     def test_failed_start_closes_the_daemon_without_pending_tasks(self) -> None:
         script = textwrap.dedent(
