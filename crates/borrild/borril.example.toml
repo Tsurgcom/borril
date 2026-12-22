@@ -198,7 +198,7 @@ rules = []
 # sandbox = false
 # sandbox_network = false
 # writable_paths = ["~/.cargo/registry"]   # absolute or ~/; missing paths are left out
-# notebook = false                     # true, false, or a [agent.notebook] table
+# notebook = true                      # true, false, or a [agent.notebook] table
 #
 # [agent.notebook]
 # enabled = true

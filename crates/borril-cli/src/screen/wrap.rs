@@ -144,6 +144,7 @@ pub(super) fn build_rows(
     cols: usize,
 ) -> Vec<WrappedRow> {
     let words = matches!(flow, Flow::Words { .. });
+    let back = pieces.last().map_or(Back::None, |(_, style)| style.back);
     let mut rows = Vec::with_capacity(ranges.len());
     let mut pieces = pieces.iter();
     let mut piece = pieces.next();
@@ -155,7 +156,7 @@ pub(super) fn build_rows(
             hang_of(flow, cols)
         };
         let mut spans = Row::new();
-        push_spaces(&mut spans, indent, Style::default());
+        push_spaces(&mut spans, indent, Style::default().on(back));
         while let Some((text, style)) = piece {
             let piece_end = piece_start + text.len();
             let from = range.start.max(piece_start);

@@ -9,10 +9,10 @@ use super::mode::Mode;
 use super::reports::restore_answer;
 use super::run::Errand;
 use crate::editor::Action;
-use crate::mention;
+use crate::link::Link;
+use crate::mention::{self, Mentions};
 use crate::sanitize::clean_line;
 use crate::screen::Tone;
-use crate::transcript::user_lines;
 use borril_kernel::ASK_USER_KIND;
 use borril_runtime::CommandKind;
 use serde_json::json;
@@ -25,7 +25,39 @@ continue the task.";
 
 impl<W: Write> Ui<W> {
     fn echo(&mut self, text: &str, names: &[String]) {
-        self.print(user_lines(text, names, None));
+        let lines = self.transcript.user(text, names, None);
+        self.print(lines);
+    }
+
+    /// Finds what `line` mentions: files after `@` and notebook documents after `%`.
+    async fn mentions(&mut self, session: &Link, line: &str) -> Mentions {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let mut found = mention::collect(line, &cwd, &self.opts.secrets);
+        let named = mention::notes_named(line);
+        if !named.is_empty()
+            && let Ok(entries) = session.notebook_list(None).await
+        {
+            let paths: Vec<String> = entries.into_iter().map(|entry| entry.path).collect();
+            for name in named {
+                let Some(path) = mention::note_path(&name, &paths) else {
+                    if name.contains('/') || name.contains('.') {
+                        found
+                            .problems
+                            .push(format!("%{name} names no notebook document"));
+                    }
+                    continue;
+                };
+                match session.notebook_get(path).await {
+                    Ok(Some(doc)) => found.attach_note(path, &doc.content),
+                    Ok(None) => {}
+                    Err(e) => found.problems.push(format!("%/{path} can't be read: {e}")),
+                }
+            }
+        }
+        for problem in &found.problems {
+            self.say(format!("⚠ {problem}"), Tone::Notice);
+        }
+        found
     }
 
     fn remember_input(&self, line: &str) {
@@ -71,7 +103,7 @@ impl<W: Write> Ui<W> {
                 self.say(
                     format!(
                         "/{name} is not available here: each agent keeps one conversation \
-                         per user; /clear empties it"
+                         per user; /clear starts it afresh"
                     ),
                     Tone::Notice,
                 );
@@ -126,11 +158,7 @@ impl<W: Write> Ui<W> {
                     return;
                 }
                 Some(CommandKind::Prompt | CommandKind::Skill) => {
-                    let cwd = std::env::current_dir().unwrap_or_default();
-                    let mentions = mention::collect(&rest, &cwd, &self.opts.secrets);
-                    for problem in &mentions.problems {
-                        self.say(format!("⚠ {problem}"), Tone::Notice);
-                    }
+                    let mentions = self.mentions(&session, &rest).await;
                     self.activity = format!("running /{name}");
                     self.queue_job(Job::Prompt(session, line, mentions.attachments));
                     return;
@@ -151,15 +179,14 @@ impl<W: Write> Ui<W> {
         if !remembered {
             self.remember_input(&line);
         }
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let mentions = mention::collect(&line, &cwd, &self.opts.secrets);
-        for problem in &mentions.problems {
-            self.say(format!("⚠ {problem}"), Tone::Notice);
-        }
+        let mentions = self.mentions(&session, &line).await;
         let attaching = !mentions.attachments.is_empty();
         if self.busy() && !queue && !attaching {
             match session.steer(line.clone()).await {
-                Ok(true) => self.say(format!("↳ {}", clean_line(&line)), Tone::Dim),
+                Ok(true) => {
+                    let lines = self.transcript.steer(&line, None);
+                    self.print(lines);
+                }
                 Ok(false) => {
                     self.editor.set_text(&line);
                     self.say(

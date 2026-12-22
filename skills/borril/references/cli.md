@@ -84,6 +84,8 @@ borril repl [OPTIONS] <FILE>
 
 Opens the agent, shows the last exchanges and continues the conversation. If a host process already owns the database, the terminal attaches to it (same Unix user, SQLite only). The interface is full screen: the conversation scrolls above an input box and status bar pinned to the bottom (wheel, PgUp/PgDn, Ctrl+Home/Ctrl+End; dragging copies text and a double click a word, with OSC 52 or through `tmux load-buffer` inside tmux; Shift or Option keeps the terminal's own selection), and on exit the session's conversation is printed into the normal screen. `NO_COLOR` or `TERM=dumb` gives plain appended text instead. When input is not a terminal, an agent defined in code runs in its SDK's line chat.
 
+In the input box, `/` at the start of a message lists commands, `@path` attaches a file and `%path` a notebook document; Tab completes all three. `/clear` starts a new chat and keeps the agent's memory and notebook; `/clear all` erases them too.
+
 ## JSON agent file
 
 ```json

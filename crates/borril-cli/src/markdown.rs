@@ -207,13 +207,22 @@ impl Markdown {
                 }
             }
         }
-        shown.extend(self.pending_lines());
+        let pending = self.pending_lines();
+        if self.blank_pending && self.started && !pending.is_empty() {
+            shown.push(Line::blank());
+        }
+        shown.extend(pending);
         shown
     }
 
     fn pending_lines(&self) -> Vec<Line> {
         let render = |text: &str| render_with(text, &self.defs).lines;
-        let partial = clean(&self.partial);
+        let mut partial = clean(&self.partial);
+        let marker = self.fence.as_ref().map_or('`', |fence| fence.marker);
+        let opens = self.fence.is_none() && fence_open(&partial).is_some();
+        if opens || !partial.is_empty() && partial.trim().chars().all(|c| c == marker) {
+            partial.clear();
+        }
         if let Some(fence) = &self.fence {
             if let Some(diff) = &fence.diff {
                 let mut lines = diff.clone();
@@ -331,7 +340,7 @@ impl Markdown {
         let line = &line[strip.min(indent)..];
         match (code, &self.highlighter) {
             (Some(state), Some(hl)) => Line::styled(hl.line(state, line)),
-            _ => Line::styled(vec![Span::new(line, Style::default())]),
+            _ => Line::styled(vec![Span::new(line, Style::hue(Hue::Code))]),
         }
     }
 
@@ -342,8 +351,7 @@ impl Markdown {
                     let rendered = crate::diff::render(&diff.join("\n"), usize::MAX);
                     self.emit(out, rendered);
                 }
-                let mark = Line::styled(vec![Span::new(line.trim(), Style::hue(Hue::Muted).dim())]);
-                self.emit(out, vec![mark]);
+                self.blank_pending = true;
                 return;
             }
             let indent = fence.indent;
@@ -362,7 +370,8 @@ impl Markdown {
             self.release_blank(out);
             self.flush_block(out);
             let is_diff = lang == "diff";
-            let code = if is_diff {
+            let plain = matches!(lang.as_str(), "" | "text" | "txt" | "plain" | "plaintext");
+            let code = if is_diff || plain {
                 None
             } else {
                 self.highlighter.as_ref().and_then(|hl| hl.start(&lang))
@@ -374,8 +383,7 @@ impl Markdown {
                 code,
                 diff: is_diff.then(Vec::new),
             });
-            let mark = Line::styled(vec![Span::new(line.trim(), Style::hue(Hue::Muted).dim())]);
-            self.emit(out, vec![mark]);
+            self.blank_pending = true;
             return;
         }
         if line.trim().is_empty() {
@@ -696,7 +704,7 @@ fn render_with(text: &str, known: &HashMap<String, String>) -> Rendered {
             Event::Start(tag) => w.start(tag),
             Event::End(tag) => w.end(tag),
             Event::Text(text) => w.text(&text),
-            Event::Code(code) => w.push(&code, Style::hue(Hue::Code)),
+            Event::Code(code) => w.push(&code, Style::hue(Hue::Code).bold()),
             Event::Html(html) | Event::InlineHtml(html) => w.text(html.trim_end_matches('\n')),
             Event::SoftBreak | Event::HardBreak => w.newline(true),
             Event::Rule => {
@@ -930,21 +938,17 @@ mod tests {
             "a    │ 1",
             "bee  │ 22",
             "",
-            "```rust",
             "fn main() {",
             "    println!(\"hi\");",
             "}",
-            "```",
             "",
             "────────────────────────────────────────",
             "",
             "• [x] done",
             "• list then fence:",
-            "```",
-            "indented code",
-            "```",
             "",
-            "```python",
+            "indented code",
+            "",
             "x = 1  # unclosed fence at the end",
         ];
         assert_eq!(lines, expected);
@@ -1019,12 +1023,9 @@ mod tests {
         assert_eq!(texts(&md.preview()), ["Hello **wor"]);
         assert!(md.push("ld**\nmore").is_empty());
         assert_eq!(texts(&md.preview()), ["Hello world", "more"]);
-        assert_eq!(
-            texts(&md.push("\n\n```sh\nls")),
-            ["Hello world", "more", "", "```sh"]
-        );
-        assert_eq!(texts(&md.preview()), ["ls"]);
-        assert_eq!(texts(&md.finish()), ["ls"]);
+        assert_eq!(texts(&md.push("\n\n```sh\nls")), ["Hello world", "more"]);
+        assert_eq!(texts(&md.preview()), ["", "ls"]);
+        assert_eq!(texts(&md.finish()), ["", "ls"]);
         assert!(md.is_empty());
     }
 
@@ -1094,42 +1095,36 @@ mod tests {
     }
 
     #[test]
-    fn unknown_and_missing_code_languages_use_the_default_hue() {
+    fn code_without_a_known_language_is_drawn_as_code_and_fences_are_not_shown() {
         let hl = Some(Arc::new(Highlighter::new()));
-        let lines = Markdown::render("```nosuchlang\nplain\n```\n\n```\nbare\n```\n", hl);
-        assert_eq!(
-            texts(&lines),
-            ["```nosuchlang", "plain", "```", "", "```", "bare", "```"]
-        );
+        let doc = "```nosuchlang\nplain\n```\n\n```text\nbare\n```\nafter\n";
+        let lines = Markdown::render(doc, hl);
+        assert_eq!(texts(&lines), ["plain", "", "bare", "", "after"]);
         for text in ["plain", "bare"] {
             let line = lines.iter().find(|l| l.text == text).unwrap();
             assert_eq!(line.spans.len(), 1);
-            assert_eq!(line.spans[0].text, text);
-            assert_eq!(line.spans[0].style, Style::default());
+            assert_eq!(line.spans[0].style, Style::hue(Hue::Code));
         }
-        for fence in lines.iter().filter(|l| l.text.starts_with("```")) {
-            assert_eq!(fence.spans[0].style, Style::hue(Hue::Muted).dim());
+        let mut md = Markdown::new(None);
+        for part in ["``", "`te", "xt"] {
+            assert!(md.push(part).is_empty());
         }
+        assert!(md.preview().is_empty());
+        md.push("\ncode\n``");
+        assert!(md.preview().is_empty());
     }
 
     #[test]
     fn diff_fences_colour_added_and_removed_lines() {
         let doc = "```diff\n@@ -1,2 +1,2 @@\n-old\n+new\n same\n```\n";
         let lines = Markdown::render(doc, None);
-        assert_eq!(
-            texts(&lines),
-            ["```diff", "1 - old", "1 + new", "2   same", "```"]
-        );
-        assert_eq!(lines[1].spans[1].style.hue, Hue::Removed);
-        assert_eq!(lines[2].spans[1].style.hue, Hue::Added);
-        assert_eq!(lines[1].spans[2].style.back, crate::theme::Back::Removed);
-        assert_eq!(lines[2].spans[2].style.back, crate::theme::Back::Added);
-        assert_eq!(lines[3].spans[2].style, Style::default());
-        assert_eq!(lines[0].spans[0].style, Style::hue(Hue::Muted).dim());
-        assert_eq!(lines[4].spans[0].style, Style::hue(Hue::Muted).dim());
+        assert_eq!(texts(&lines), ["1 - old", "1 + new", "2   same"]);
+        assert_eq!(lines[0].spans[2].style.back, crate::theme::Back::Removed);
+        assert_eq!(lines[1].spans[2].style.back, crate::theme::Back::Added);
+        assert_eq!(lines[2].spans[2].style, Style::default());
         assert_eq!(
             texts(&Markdown::render("```diff\n-old\n+new", None)),
-            ["```diff", "- old", "+ new"]
+            ["- old", "+ new"]
         );
         let hl: Option<Arc<Highlighter>> = None;
         for cut in (1..doc.len()).filter(|i| doc.is_char_boundary(*i)) {
@@ -1140,12 +1135,9 @@ mod tests {
     #[test]
     fn diff_fence_preview_shows_its_pending_lines() {
         let mut md = Markdown::new(None);
-        assert_eq!(
-            texts(&md.push("```diff\n@@ -1 +1 @@\n-old\n+ne")),
-            ["```diff"]
-        );
+        assert!(md.push("```diff\n@@ -1 +1 @@\n-old\n+ne").is_empty());
         assert_eq!(texts(&md.preview()), ["1 - old", "1 + ne"]);
-        assert_eq!(texts(&md.push("w\n```\n")), ["1 - old", "1 + new", "```"]);
+        assert_eq!(texts(&md.push("w\n```\n")), ["1 - old", "1 + new"]);
         assert!(md.preview().is_empty());
     }
 }

@@ -229,6 +229,49 @@ pub fn token_at(text: &[char], cursor: usize) -> Option<(usize, String)> {
     Some((start, word.strip_prefix('@').unwrap_or(&word).to_string()))
 }
 
+/// The `%` token the cursor ends: where it starts, in characters, and the notebook path it
+/// names so far.
+pub fn note_token_at(text: &[char], cursor: usize) -> Option<(usize, String)> {
+    let cursor = cursor.min(text.len());
+    if text.get(cursor).is_some_and(|c| !c.is_whitespace()) {
+        return None;
+    }
+    let start = text[..cursor]
+        .iter()
+        .rposition(|c| c.is_whitespace())
+        .map_or(0, |at| at + 1);
+    let word: String = text[start..cursor].iter().collect();
+    let path = word.strip_prefix('%')?;
+    Some((start, path.strip_prefix('/').unwrap_or(path).to_string()))
+}
+
+/// The notebook paths a message names with `%path` or `%/path`, each once.
+pub fn notes_named(line: &str) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for word in line.split_whitespace() {
+        let Some(path) = word.strip_prefix('%') else {
+            continue;
+        };
+        let path = path
+            .strip_prefix('/')
+            .unwrap_or(path)
+            .trim_end_matches([',', '.', ';', ':', ')', '!', '?']);
+        if !path.is_empty() && !names.iter().any(|name| name == path) {
+            names.push(path.to_string());
+        }
+    }
+    names
+}
+
+/// The document `name` stands for among `paths`: that path, or the one that adds `.md` to it.
+pub fn note_path<'a>(name: &str, paths: &'a [String]) -> Option<&'a str> {
+    let with_extension = format!("{name}.md");
+    [name, &with_extension]
+        .into_iter()
+        .find_map(|name| paths.iter().find(|path| *path == name))
+        .map(String::as_str)
+}
+
 fn score(query: &str, path: &str) -> Option<i64> {
     if query.is_empty() {
         return Some(-(path.len() as i64));
@@ -305,6 +348,26 @@ pub struct Mentions {
     pub names: Vec<String>,
     /// Why some mentions were not attached.
     pub problems: Vec<String>,
+}
+
+impl Mentions {
+    /// Attaches the notebook document at `path`, with secrets in it masked.
+    pub fn attach_note(&mut self, path: &str, content: &str) {
+        let name = format!("%/{path}");
+        let size = content.len() as u64;
+        if size > MAX_TEXT_BYTES {
+            self.problems.push(format!(
+                "{name} is too large to attach ({}, at most {})",
+                crate::status::size(size),
+                crate::status::size(MAX_TEXT_BYTES)
+            ));
+            return;
+        }
+        self.attachments.push(ContentPart::Text {
+            text: file_part(&name, &borril_kernel::mask_text(content)),
+        });
+        self.names.push(name);
+    }
 }
 
 fn resolve(token: &str, cwd: &Path) -> PathBuf {
@@ -649,6 +712,35 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_message_names_notebook_documents_with_a_percent_sign() {
+        assert_eq!(
+            notes_named("compare %poem, %/plans/q3.md and %poem! It rose 40% or 5%x"),
+            ["poem", "plans/q3.md"]
+        );
+        let stored = paths(&["plans/q3.md", "poem.md", "todo"]);
+        assert_eq!(note_path("poem", &stored), Some("poem.md"));
+        assert_eq!(note_path("todo", &stored), Some("todo"));
+        assert_eq!(note_path("q3.md", &stored), None);
+    }
+
+    #[test]
+    fn an_attached_document_is_masked_and_limited_in_size() {
+        let mut found = Mentions::default();
+        let secret = "sk-proj-ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890";
+        found.attach_note("keys.md", &format!("Token: {secret}\n"));
+        assert_eq!(found.names, ["%/keys.md"]);
+        let [ContentPart::Text { text }] = found.attachments.as_slice() else {
+            panic!("expected one text part, got {:?}", found.attachments);
+        };
+        assert!(text.starts_with("<file path=\"%/keys.md\">"), "{text}");
+        assert!(!text.contains(secret), "{text}");
+
+        found.attach_note("big.md", &"x".repeat(MAX_TEXT_BYTES as usize + 1));
+        assert_eq!(found.attachments.len(), 1);
+        assert!(found.problems[0].starts_with("%/big.md is too large"));
     }
 
     #[test]

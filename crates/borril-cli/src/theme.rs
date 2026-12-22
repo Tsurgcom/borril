@@ -60,8 +60,14 @@ pub enum Back {
     None,
     /// An added line.
     Added,
+    /// The number and sign of an added line.
+    AddedGutter,
     /// A removed line.
     Removed,
+    /// The number and sign of a removed line.
+    RemovedGutter,
+    /// A message the user sent.
+    User,
 }
 
 /// Whether a theme's colours were chosen for a dark or a light background.
@@ -432,6 +438,21 @@ impl Theme {
         }
     }
 
+    /// The colour of `hue` on the terminal's own background, which is `light` when known.
+    ///
+    /// The default theme draws code in a violet of its own where the terminal has more than
+    /// sixteen colours, since many palettes make cyan hard to tell from plain text.
+    pub fn ink(&self, hue: Hue, colors: Colors, light: Option<bool>) -> Option<Color> {
+        if self.shade == Shade::Terminal && hue == Hue::Code && colors != Colors::Basic {
+            return Some(Color::AnsiValue(match light {
+                Some(true) => 61,
+                Some(false) => 147,
+                None => 105,
+            }));
+        }
+        self.color(hue)
+    }
+
     /// Whether `hue` is drawn faint, as muted text and comments are.
     pub fn faint(&self, hue: Hue) -> bool {
         matches!(hue, Hue::Muted | Hue::Comment) || (hue == Hue::Border && self.border.is_none())
@@ -442,22 +463,28 @@ impl Theme {
     ///
     /// Sixteen-colour terminals get the basic green and red. Others get deep tones with a dark
     /// theme and pale ones with a light theme; the default theme takes the deep ones unless the
-    /// terminal is known to be light. The mono theme has none, so its rows rely on the `+` and
-    /// `-` markers.
+    /// terminal is known to be light. The mono theme has none, so its rows rely on the `+`, `-`
+    /// and `›` markers.
     pub fn background(&self, back: Back, colors: Colors, light: Option<bool>) -> Option<Color> {
-        if back == Back::None || self.shade == Shade::Mono {
+        if self.shade == Shade::Mono {
             return None;
         }
-        let added = back == Back::Added;
-        let (rgb, indexed) = match (self.pale(light), added) {
-            (false, true) => ((2, 40, 0), 22),
-            (false, false) => ((61, 1, 0), 52),
-            (true, true) => ((218, 251, 225), 194),
-            (true, false) => ((255, 235, 233), 224),
+        let pale = self.pale(light);
+        let (basic, rgb, indexed) = match (back, pale) {
+            (Back::None, _) => return None,
+            (Back::Added, false) => (Color::DarkGreen, (6, 58, 18), 22),
+            (Back::Added, true) => (Color::DarkGreen, (200, 247, 210), 194),
+            (Back::AddedGutter, false) => (Color::DarkGreen, (18, 98, 38), 28),
+            (Back::AddedGutter, true) => (Color::DarkGreen, (145, 226, 165), 157),
+            (Back::Removed, false) => (Color::DarkRed, (88, 14, 14), 52),
+            (Back::Removed, true) => (Color::DarkRed, (255, 220, 216), 224),
+            (Back::RemovedGutter, false) => (Color::DarkRed, (140, 28, 28), 88),
+            (Back::RemovedGutter, true) => (Color::DarkRed, (255, 176, 170), 217),
+            (Back::User, false) => (Color::DarkGrey, (50, 50, 50), 236),
+            (Back::User, true) => (Color::Grey, (232, 232, 232), 254),
         };
         Some(match colors {
-            Colors::Basic if added => Color::DarkGreen,
-            Colors::Basic => Color::DarkRed,
+            Colors::Basic => basic,
             Colors::Indexed => Color::AnsiValue(indexed),
             Colors::Rgb => Color::from(rgb),
         })
@@ -651,9 +678,9 @@ mod tests {
                 Some(true),
                 Some(Color::DarkRed),
             ),
-            (&ansi, added, Colors::Rgb, None, rgb(2, 40, 0)),
-            (&ansi, removed, Colors::Rgb, Some(false), rgb(61, 1, 0)),
-            (&ansi, added, Colors::Rgb, Some(true), rgb(218, 251, 225)),
+            (&ansi, added, Colors::Rgb, None, rgb(6, 58, 18)),
+            (&ansi, removed, Colors::Rgb, Some(false), rgb(88, 14, 14)),
+            (&ansi, added, Colors::Rgb, Some(true), rgb(200, 247, 210)),
             (&ansi, added, Colors::Indexed, None, indexed(22)),
             (&ansi, removed, Colors::Indexed, Some(true), indexed(224)),
             (&daylight(), added, Colors::Indexed, None, indexed(194)),
@@ -672,6 +699,20 @@ mod tests {
             assert_ne!(theme.border, Some(Color::White), "{name}");
             assert_ne!(theme.border, Some(Color::Black), "{name}");
         }
+    }
+
+    #[test]
+    fn code_has_a_colour_of_its_own_where_the_palette_allows_it() {
+        let ansi = Theme::default();
+        let ink = |colors, light| ansi.ink(Hue::Code, colors, light);
+        assert_eq!(ink(Colors::Rgb, Some(false)), Some(Color::AnsiValue(147)));
+        assert_eq!(ink(Colors::Indexed, Some(true)), Some(Color::AnsiValue(61)));
+        assert_eq!(ink(Colors::Basic, None), ansi.color(Hue::Code));
+        let named = daylight();
+        assert_eq!(
+            named.ink(Hue::Code, Colors::Rgb, Some(true)),
+            named.color(Hue::Code)
+        );
     }
 
     #[test]

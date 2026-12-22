@@ -694,6 +694,55 @@ fn undo_stops_at_the_summary_horizon_and_compaction_ends_redo() {
     assert_eq!(refusal(&redo(&mut s)), HeadMoveRefusal::NothingToRedo);
 }
 
+fn clear(s: &mut InstanceState, queued_messages: u32) -> Vec<Effect> {
+    step(
+        s,
+        KernelEvent::ClearRequested {
+            op_id: "clear".into(),
+            queued_messages,
+        },
+    )
+}
+
+#[test]
+fn clear_empties_the_request_and_becomes_the_undo_horizon() {
+    let (mut log, mut s, _) = three_turns();
+    s.compaction_summary = Some("an earlier summary".into());
+    let profile = s.core_profile.clone();
+    let last = s.frame.last_seq();
+
+    let effects = clear(&mut s, 0);
+    assert!(
+        matches!(effects.as_slice(), [Effect::PersistCheckpoint { .. }]),
+        "{effects:?}"
+    );
+    assert_eq!(s.checkpoint_seq, last);
+    assert_eq!(s.compaction_summary, None);
+    assert_eq!(s.core_profile, profile);
+    assert_eq!(s.host_truth_baseline, json!({"km": 7}));
+    assert!(boundary(&s).layer3_messages.is_empty());
+    assert!(clear(&mut s, 0).is_empty());
+
+    text_turn(&mut log, &mut s, "t4", 4_000, json!({"km": 7}));
+    let request = bytes(&boundary(&s));
+    assert!(request.contains("q t4") && !request.contains("q t3"));
+    report(&undo(&mut s, 1));
+    assert!(matches!(
+        undo(&mut s, 1).as_slice(),
+        [Effect::HeadMoveRefused { .. }]
+    ));
+}
+
+#[test]
+fn clear_is_refused_while_a_turn_runs_or_messages_wait() {
+    let (mut log, mut s, _) = three_turns();
+    let checkpoint = s.checkpoint_seq;
+    refusal(&clear(&mut s, 1));
+    log.step(&mut s, pop(envelope("t4", "q t4", 4_000, json!({}))));
+    refusal(&clear(&mut s, 0));
+    assert_eq!(s.checkpoint_seq, checkpoint);
+}
+
 fn prune_last_turn(s: &mut InstanceState) -> u64 {
     let target_seq = s.frame.last_seq();
     let floor = s.frame.last_seq();

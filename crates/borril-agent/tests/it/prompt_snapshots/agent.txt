@@ -60,6 +60,9 @@ Use `web_fetch` to read external web pages as markdown/text; pass `prompt` on lo
 <project_instructions source="AGENTS.md">
 Run `make check` before you finish.
 </project_instructions>
+<plugin name="notebook">
+You also have a durable session notebook stored per conversation. Address notebook documents with the `%/` path prefix (for example `%/heartbeat.md` or `%/notes/plan.md`) in `read`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, and `list`. Use `delete` to remove stale `%/` notebook documents (it never deletes files in the project directory), and `copy`/`move` to transfer UTF-8 text files between `%/` and the project directory (or within either root) without re-emitting their contents. Use `send_file` to deliver a file from `%/` or the project directory to the user as an artifact without pasting its contents.
+</plugin>
 </app_instructions>
 
 <environment>

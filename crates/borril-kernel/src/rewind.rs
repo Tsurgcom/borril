@@ -41,7 +41,7 @@ impl fmt::Display for HeadMoveRefusal {
             ),
             Self::Compacted { turn_id } => write!(
                 f,
-                "turn '{turn_id}' is part of a compaction summary and can't be undone"
+                "turn '{turn_id}' was summarized or cleared and can't be undone"
             ),
             Self::NothingToRedo => f.write_str("nothing to redo"),
             Self::UnknownTurn { turn_id } => {

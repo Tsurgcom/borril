@@ -497,6 +497,12 @@ pub struct HistorySnapshot {
     recalled_context: Vec<ContextFragment>,
     history_version: u64,
     background_compaction: Option<BackgroundCompaction>,
+    checkpoint_seq: u64,
+    compaction_summary: Option<String>,
+    host_truth_baseline: Value,
+    core_profile_baseline: Option<CoreProfile>,
+    thinking_floor_seq: u64,
+    summary_floor_seq: u64,
 }
 
 pub struct InstanceState {
@@ -624,7 +630,7 @@ impl InstanceState {
         self.last_message_at_ms = hydration.last_message_at_ms;
     }
 
-    /// Captures the history a head move may change, so a failed move can be rolled back.
+    /// Captures the history a head move or a clear may change, so a failed move can be rolled back.
     pub fn history_snapshot(&self) -> HistorySnapshot {
         HistorySnapshot {
             frame: self.frame.clone(),
@@ -633,6 +639,12 @@ impl InstanceState {
             recalled_context: self.recalled_context.clone(),
             history_version: self.history_version,
             background_compaction: self.background_compaction.clone(),
+            checkpoint_seq: self.checkpoint_seq,
+            compaction_summary: self.compaction_summary.clone(),
+            host_truth_baseline: self.host_truth_baseline.clone(),
+            core_profile_baseline: self.core_profile_baseline.clone(),
+            thinking_floor_seq: self.thinking_floor_seq,
+            summary_floor_seq: self.summary_floor_seq,
         }
     }
 
@@ -644,6 +656,12 @@ impl InstanceState {
         self.recalled_context = snapshot.recalled_context;
         self.history_version = snapshot.history_version;
         self.background_compaction = snapshot.background_compaction;
+        self.checkpoint_seq = snapshot.checkpoint_seq;
+        self.compaction_summary = snapshot.compaction_summary;
+        self.host_truth_baseline = snapshot.host_truth_baseline;
+        self.core_profile_baseline = snapshot.core_profile_baseline;
+        self.thinking_floor_seq = snapshot.thinking_floor_seq;
+        self.summary_floor_seq = snapshot.summary_floor_seq;
     }
 
     /// Replaces the template the instance runs on.

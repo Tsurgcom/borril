@@ -31,6 +31,7 @@ pub(super) enum OutcomeAction {
     Checkpoints,
     Model,
     Compact,
+    Fresh,
     Clear,
 }
 
@@ -154,11 +155,15 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         .offline()
         .action(LocalAction::Connect),
     CommandSpec::new("clear")
-        .menu("Clear this agent's conversation and memory", None)
+        .menu(
+            "Start a new chat and keep the memory; /clear all erases that too",
+            Some("[all]"),
+        )
         .added()
         .ui()
         .read_only()
-        .action(LocalAction::Clear),
+        .action(LocalAction::Clear)
+        .outcome(OutcomeAction::Fresh),
     CommandSpec::new("theme")
         .menu("Show or switch the terminal colour theme", Some("[NAME]"))
         .added()

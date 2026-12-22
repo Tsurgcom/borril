@@ -370,6 +370,21 @@ pub fn status_report(info: &Status, now_ms: u64) -> Vec<crate::screen::Line> {
     lines
 }
 
+/// The badge of a permission mode other than plain `ask`: plan mode and allow-all are
+/// highlighted. `accept_edits` says whether asking leaves file edits out.
+pub fn mode_badge(mode: Option<PermissionMode>, accept_edits: bool) -> Option<Span> {
+    let warn = Style::hue(Hue::Warn).bold();
+    let accent = Style::hue(Hue::Accent);
+    let (text, style) = match mode? {
+        PermissionMode::Plan => ("plan mode", warn),
+        PermissionMode::AllowAll => ("allow-all", warn),
+        PermissionMode::Auto => ("auto", accent),
+        PermissionMode::Ask if accept_edits => ("accept-edits", accent),
+        PermissionMode::Ask => return None,
+    };
+    Some(Span::new(text, style))
+}
+
 /// Renders the status bar in at most `width` columns, dropping less important parts to fit.
 ///
 /// Shows the model and effort, non-default permission modes with plan mode and allow-all
@@ -389,21 +404,8 @@ pub fn bar(info: &Bar, width: usize) -> Line {
         }
         parts.push((KEEP_MODEL, Span::new(clean_line(&name), Style::default())));
     }
-    match info.mode {
-        Some(PermissionMode::Plan) => parts.push((
-            KEEP_PINNED,
-            Span::new("plan mode", Style::hue(Hue::Warn).bold()),
-        )),
-        Some(PermissionMode::AllowAll) => {
-            parts.push((
-                KEEP_PINNED,
-                Span::new("allow-all", Style::hue(Hue::Warn).bold()),
-            ));
-        }
-        Some(PermissionMode::Auto) => {
-            parts.push((KEEP_PINNED, Span::new("auto", Style::hue(Hue::Accent))));
-        }
-        Some(PermissionMode::Ask) | None => {}
+    if let Some(badge) = mode_badge(info.mode, false) {
+        parts.push((KEEP_PINNED, badge));
     }
     if let Some(context) = &info.context {
         let window = context.context_window.max(1);

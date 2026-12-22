@@ -63,10 +63,10 @@ fn multi_line_drafts_grow_align_under_the_text_and_scroll_to_the_cursor() {
     assert_eq!(
         texts(&laid.rows),
         [
-            "┌─────┬────────────┐",
+            "┌──────────────────┐",
             "│ ada : one        │",
             "│       two        │",
-            "└─────┴────────────┘",
+            "└──────────────────┘",
         ]
     );
     assert_eq!((laid.cursor_row, laid.cursor_col), (2, 11));

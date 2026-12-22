@@ -489,6 +489,9 @@ pub(crate) type SteerReply = Arc<StdMutex<Option<oneshot::Sender<bool>>>>;
 pub(crate) type HeadMoveReply =
     Arc<StdMutex<Option<oneshot::Sender<Result<HeadMoveReport, crate::RuntimeError>>>>>;
 
+pub(crate) type ClearReply =
+    Arc<StdMutex<Option<oneshot::Sender<Result<bool, crate::RuntimeError>>>>>;
+
 #[derive(Clone)]
 pub enum HeadMoveRequest {
     Undo {
@@ -541,6 +544,10 @@ pub enum ActorCommand {
     Compact {
         instructions: Option<String>,
         reply: CompactReply,
+        _residency_guard: OwnedRwLockReadGuard<()>,
+    },
+    Clear {
+        reply: ClearReply,
         _residency_guard: OwnedRwLockReadGuard<()>,
     },
     HeadMove {
@@ -1398,6 +1405,10 @@ impl<'a> ActorDriver<'a> {
             | ActorCommand::Steer { .. }
             | ActorCommand::Notice { .. }
             | ActorCommand::NotebookDiff { .. } => self.handle_message_command(state, cmd).await,
+            ActorCommand::Clear { reply, .. } => {
+                let reply = reply.clone();
+                self.handle_clear_command(state, reply).await
+            }
             ActorCommand::HeadMove { .. } => self.handle_head_move_command(state, cmd).await,
             ActorCommand::Resume { .. } | ActorCommand::Cancel { .. } => {
                 self.handle_resume_command(state, cmd).await
@@ -1540,6 +1551,101 @@ impl<'a> ActorDriver<'a> {
             }
             _ => unreachable!(),
         }
+    }
+
+    async fn handle_clear_command(&mut self, state: &mut InstanceState, reply: ClearReply) -> bool {
+        let Some(sender) = take_reply(&reply) else {
+            return false;
+        };
+        let pending =
+            match retry_store_op(|| self.handles.store.pending_mailbox_count(&state.id)).await {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = sender.send(Err(err.into()));
+                    return false;
+                }
+            };
+        let snapshot = state.history_snapshot();
+        let mut effects = borril_kernel::step(
+            state,
+            KernelEvent::ClearRequested {
+                op_id: format!("clear_{}", uuid::Uuid::new_v4().simple()),
+                queued_messages: u32::try_from(pending).unwrap_or(u32::MAX),
+            },
+        );
+        if effects.is_empty() {
+            let _ = sender.send(Ok(false));
+            return false;
+        }
+        let (fence, checkpoint_seq, summary, profile, host_truth, thinking_floor_seq) =
+            match effects.remove(0) {
+                Effect::HeadMoveRefused { refusal, .. } => {
+                    let _ = sender.send(Err(crate::RuntimeError::HeadMoveRefused(refusal)));
+                    return false;
+                }
+                Effect::PersistCheckpoint {
+                    fence,
+                    checkpoint_seq,
+                    summary,
+                    core_profile_baseline,
+                    host_truth_baseline,
+                    thinking_floor_seq,
+                } => (
+                    fence,
+                    checkpoint_seq,
+                    summary,
+                    core_profile_baseline,
+                    host_truth_baseline,
+                    thinking_floor_seq,
+                ),
+                other => {
+                    state.restore_history(snapshot);
+                    let _ = sender.send(Err(crate::RuntimeError::Validation(format!(
+                        "unexpected kernel effect for a clear: {other:?}"
+                    ))));
+                    return false;
+                }
+            };
+        let saved = retry_store_op(|| {
+            self.handles.store.advance_checkpoint_fenced(
+                &state.id,
+                fence,
+                checkpoint_seq,
+                &summary,
+                &profile,
+                &host_truth,
+                thinking_floor_seq,
+                now_epoch_ms(),
+            )
+        })
+        .await;
+        match saved {
+            Ok(()) => {}
+            Err(StoreError::FenceLost {
+                instance_id,
+                expected,
+                observed,
+            }) => {
+                let _ = sender.send(Err(StoreError::FenceLost {
+                    instance_id,
+                    expected,
+                    observed,
+                }
+                .into()));
+                let effects =
+                    borril_kernel::step(state, KernelEvent::FenceLost { expected, observed });
+                return self.drive_effects(state, effects, false).await;
+            }
+            Err(err) => {
+                state.restore_history(snapshot);
+                let _ = sender.send(Err(err.into()));
+                return false;
+            }
+        }
+        reset_provider_sessions(&[self.provider_session, self.fallback_session], "cleared").await;
+        self.exec.cancel_background_review();
+        let _ = sender.send(Ok(true));
+        self.drive_effects(state, effects, false).await
     }
 
     async fn handle_head_move_command(

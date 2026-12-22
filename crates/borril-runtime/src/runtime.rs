@@ -3688,6 +3688,39 @@ impl BorrilRuntime {
         }
     }
 
+    /// Empties what the model sees of a conversation, so the next message starts afresh.
+    ///
+    /// Nothing is deleted: memories, the core profile, notebook documents, schedules and the
+    /// chosen model and mode stay, and the earlier messages stay in history and exports. The
+    /// cleared turns can't be undone. Returns `false` when there was nothing to clear.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::HeadMoveRefused`] when a turn is running or waiting for an
+    /// approval, messages are queued, or a compaction the host asked for is running.
+    pub async fn clear(&self, instance_id: &InstanceId) -> Result<bool, RuntimeError> {
+        if !self.is_resident(instance_id).await
+            && !self.inner.store.instance_exists(instance_id).await?
+        {
+            return Ok(false);
+        }
+        let (tx, rx) = oneshot::channel();
+        let reply: crate::actor::ClearReply = Arc::new(StdMutex::new(Some(tx)));
+        let _ = self
+            .inner
+            .send_command_with_retry(instance_id, move |guard| ActorCommand::Clear {
+                reply: reply.clone(),
+                _residency_guard: guard,
+            })
+            .await?;
+        rx.await.unwrap_or_else(|_| {
+            Err(RuntimeError::Validation(format!(
+                "instance '{}' was unloaded before it was cleared",
+                instance_id.canonical()
+            )))
+        })
+    }
+
     async fn head_move(
         &self,
         instance_id: &InstanceId,

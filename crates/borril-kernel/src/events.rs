@@ -379,6 +379,10 @@ pub enum KernelEvent {
         instructions: Option<String>,
     },
 
+    ClearRequested {
+        op_id: String,
+        queued_messages: u32,
+    },
     UndoRequested {
         op_id: String,
         turns: u32,

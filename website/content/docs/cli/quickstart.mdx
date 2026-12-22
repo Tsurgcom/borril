@@ -45,7 +45,7 @@ Open a personal assistant that needs no agent file:
 borril chat --model openai/gpt-6.3-astra
 ```
 
-Type a message and press Enter. Quit, come back tomorrow and run `borril chat` again: the conversation continues where you left it. Type `/clear` to start over.
+Type a message and press Enter. Quit, come back tomorrow and run `borril chat` again: the conversation continues where you left it. Type `/clear` for a new chat that keeps what the agent remembers, or `/clear all` to start over.
 
 Each user has one continuous conversation, kept in `~/.local/share/borril/chat.db`. It is `$BORRIL_HOME/chat.db` when `BORRIL_HOME` is set, or `$XDG_DATA_HOME/borril/chat.db` when `XDG_DATA_HOME` is set.
 

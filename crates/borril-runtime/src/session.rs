@@ -617,6 +617,20 @@ impl Session {
         self.runtime.compact(&self.instance_id, instructions).await
     }
 
+    /// Empties what the model sees of this conversation, keeping its memory and history.
+    ///
+    /// The next message starts afresh. Memories, the core profile, notebook documents and
+    /// schedules stay; [`delete`](Self::delete) removes those too. Returns `false` when there
+    /// was nothing to clear.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::HeadMoveRefused`] when a turn is running or waiting for an
+    /// approval, or messages are queued.
+    pub async fn clear(&self) -> Result<bool, RuntimeError> {
+        self.runtime.clear(&self.instance_id).await
+    }
+
     /// Lists the slash commands this session offers.
     ///
     /// # Errors

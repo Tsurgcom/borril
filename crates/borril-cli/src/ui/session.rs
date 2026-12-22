@@ -19,8 +19,7 @@ use std::time::Instant;
 
 const EXCHANGES_ON_OPEN: usize = 3;
 const REPLAY_LINES: usize = 400;
-const KEYS_HINT: &str =
-    "/ for commands · @ for files · /help for keys · Ctrl+G edits in $VISUAL or $EDITOR";
+const KEYS_HINT: &str = "/ for commands · @ for files · % for notebook documents · /help for keys";
 const TITLE_ROWS: usize = 1;
 const WELCOME_ROWS: usize = 1;
 /// The gap, the input box and the status bar.
@@ -81,23 +80,21 @@ impl<W: Write> Ui<W> {
         }
     }
 
-    async fn replay(&mut self, session: &Link, after: Option<u64>, turn_running: bool) -> bool {
-        let entries = history::read_all(0, |after, limit| {
+    /// Draws the last exchanges stored after entry `from`, and returns whether there are any.
+    async fn replay(&mut self, session: &Link, from: u64, turn_running: bool) -> bool {
+        let entries = history::read_all(from, |after, limit| {
             let session = session.clone();
             async move { session.entries(after, limit).await }
         })
         .await
         .unwrap_or_default();
-        let last = entries.last().map_or(0, |entry| entry.seq);
+        let last = entries.last().map_or(from, |entry| entry.seq);
         self.joined = turn_running.then_some(last);
         let messages = history::messages(&entries);
         let had_messages = !messages.is_empty();
         let recent = history::last_exchanges(&messages, EXCHANGES_ON_OPEN);
-        let from = match after {
-            Some(seq) => seq,
-            None => recent.first().map_or(u64::MAX, |m| m.seq),
-        };
-        if after.is_none() && recent.len() < messages.len() {
+        let from = recent.first().map_or(u64::MAX, |m| m.seq);
+        if recent.len() < messages.len() {
             self.say("┄ earlier messages not shown ┄", Tone::Dim);
         }
         let shown: Vec<_> = entries.into_iter().filter(|e| e.seq >= from).collect();
@@ -211,11 +208,13 @@ impl<W: Write> Ui<W> {
             self.track(turn.turn_id.clone());
             self.activity = "working".into();
         }
-        if info.compaction_summary.is_some() || info.checkpoint_seq > 0 {
+        let cleared = info.compaction_summary.is_none();
+        if !cleared {
             self.say("┄ earlier conversation summarized ┄", Tone::Dim);
         }
+        let from = if cleared { info.checkpoint_seq } else { 0 };
         let open = running || info.suspended_interaction.is_some();
-        let history = self.replay(&session, None, open).await;
+        let history = self.replay(&session, from, open).await;
         if let Some(interaction) = info.suspended_interaction {
             self.say("this agent is waiting for an answer:", Tone::Notice);
             self.await_answer(interaction);
@@ -448,7 +447,13 @@ impl<W: Write> Ui<W> {
         .await
         .unwrap_or_default();
         let messages = history::messages(&entries);
-        let from = history::last_exchanges(&messages, 1).first().map(|m| m.seq);
+        let cleared = info
+            .filter(|i| i.compaction_summary.is_none())
+            .map_or(0, |i| i.checkpoint_seq);
+        let from = history::last_exchanges(&messages, 1)
+            .first()
+            .map_or(0, |m| m.seq.saturating_sub(1))
+            .max(cleared);
         let suspended = info.and_then(|i| i.suspended_interaction.clone());
         self.replay(&session, from, running || suspended.is_some())
             .await;

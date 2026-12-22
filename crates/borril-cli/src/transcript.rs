@@ -16,7 +16,7 @@ use crate::markdown::Markdown;
 use crate::sanitize::{clean, clean_line, truncate};
 use crate::screen::{Line, Span, Tone};
 use crate::status::duration_ms;
-use crate::theme::{Hue, Style};
+use crate::theme::{Back, Hue, Style};
 use borril_kernel::frame::{FrameEntry, FrameEntryKind, HiddenRanges};
 use borril_kernel::{ContentPart, DenialSource};
 use serde_json::Value;
@@ -216,11 +216,11 @@ const fn muted() -> Style {
 /// The header line of a tool block: name, key argument and status.
 pub fn tool_header(block: &ToolBlock) -> Line {
     let (mark, hue) = match block.status {
-        ToolStatus::Streaming | ToolStatus::Running => ("⏺", Hue::Accent),
+        ToolStatus::Streaming | ToolStatus::Running => ("●", Hue::Accent),
         ToolStatus::Waiting => ("?", Hue::Warn),
-        ToolStatus::Done => ("⏺", Hue::Success),
+        ToolStatus::Done => ("●", Hue::Success),
         ToolStatus::Failed => ("✗", Hue::Error),
-        ToolStatus::Interrupted | ToolStatus::NoResult => ("⏺", Hue::Warn),
+        ToolStatus::Interrupted | ToolStatus::NoResult => ("●", Hue::Warn),
         ToolStatus::Refused => ("✗", Hue::Warn),
     };
     let mut spans = vec![
@@ -404,20 +404,87 @@ pub fn user_lines(text: &str, attachments: &[String], from: Option<&str>) -> Vec
         .map(|(i, part)| {
             let lead = if i == 0 { "› " } else { "  " };
             Line::styled(vec![
-                Span::new(lead, Style::hue(Hue::Accent).bold()),
-                Span::new(clean_line(part), Style::default().bold()),
+                Span::new(lead, Style::hue(Hue::Accent).bold().on(Back::User)),
+                Span::new(clean_line(part), Style::default().bold().on(Back::User)),
             ])
             .prose(2)
         })
         .collect();
+    let note = |text: String| Line::in_style(text, Style::hue(Hue::Muted).on(Back::User));
     if !attachments.is_empty() {
         let names: Vec<String> = attachments.iter().map(|a| clean_line(a)).collect();
-        lines.push(Line::new(format!("  + {}", names.join(", ")), Tone::Dim));
+        lines.push(note(format!("  + {}", names.join(", "))));
     }
     if let Some(from) = from {
-        lines.push(Line::new(format!("  from {}", clean_line(from)), Tone::Dim));
+        lines.push(note(format!("  from {}", clean_line(from))));
     }
     lines
+}
+
+fn steer_line(text: &str, from: Option<&str>) -> Line {
+    let mut spans = vec![
+        Span::new("↳ ", Style::hue(Hue::Accent).bold().on(Back::User)),
+        Span::new(clean_line(text), Style::default().on(Back::User)),
+    ];
+    if let Some(from) = from {
+        spans.push(Span::new(
+            format!(" (from {})", clean_line(from)),
+            Style::hue(Hue::Muted).on(Back::User),
+        ));
+    }
+    Line::styled(spans).prose(2)
+}
+
+/// What the transcript drew last, which decides whether an empty row comes before the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Drawn {
+    #[default]
+    Nothing,
+    User,
+    Reasoning,
+    Text,
+    EndedText,
+    /// A tool call of one line.
+    Call,
+    /// A tool call with output or a diff below its header.
+    TallCall,
+    Note,
+    Report,
+}
+
+impl Drawn {
+    fn parts_from(self, next: Self) -> bool {
+        match (self, next) {
+            (_, Drawn::User) => true,
+            (Drawn::Nothing, _) => false,
+            (Drawn::Call, Drawn::Call | Drawn::TallCall) => false,
+            (Drawn::Reasoning, Drawn::Reasoning)
+            | (Drawn::Text, Drawn::Text)
+            | (Drawn::Note, Drawn::Note) => false,
+            _ => true,
+        }
+    }
+
+    /// Adds `lines` of the kind `next` to `out`, after an empty row where one belongs.
+    fn draw(&mut self, next: Self, lines: Vec<Line>, out: &mut Vec<Line>) {
+        let Some(first) = lines.first() else {
+            return;
+        };
+        if self.parts_from(next) && !first.text.is_empty() {
+            out.push(Line::blank());
+        }
+        out.extend(lines);
+        *self = next;
+    }
+
+    fn draw_call(&mut self, lines: Vec<Line>, out: &mut Vec<Line>) {
+        let kind = if lines.len() > 1 {
+            Drawn::TallCall
+        } else {
+            Drawn::Call
+        };
+        self.draw(kind, lines, out);
+    }
 }
 
 /// The name an attachment is shown by: a mentioned file's path, a file name or its kind.
@@ -446,6 +513,7 @@ pub struct Transcript {
     open: Vec<ToolBlock>,
     done: VecDeque<ToolBlock>,
     replied: HashSet<String>,
+    last: Drawn,
 }
 
 impl Transcript {
@@ -459,6 +527,44 @@ impl Transcript {
             open: Vec::new(),
             done: VecDeque::new(),
             replied: HashSet::new(),
+            last: Drawn::Nothing,
+        }
+    }
+
+    /// Draws a message the user or another client sent, highlighted and set apart.
+    pub fn user(&mut self, text: &str, attachments: &[String], from: Option<&str>) -> Vec<Line> {
+        let mut out = Vec::new();
+        let lines = user_lines(text, attachments, from);
+        self.last.draw(Drawn::User, lines, &mut out);
+        out
+    }
+
+    /// Draws a message that joined the running turn.
+    pub fn steer(&mut self, text: &str, from: Option<&str>) -> Vec<Line> {
+        let mut out = Vec::new();
+        let lines = vec![steer_line(text, from)];
+        self.last.draw(Drawn::User, lines, &mut out);
+        out
+    }
+
+    /// Draws a line of the interface itself; such lines stay together.
+    pub fn note(&mut self, line: Line) -> Vec<Line> {
+        let mut out = Vec::new();
+        self.last.draw(Drawn::Note, vec![line], &mut out);
+        out
+    }
+
+    /// Draws lines of the interface that stand on their own, such as the answer to a command.
+    pub fn report(&mut self, lines: Vec<Line>) -> Vec<Line> {
+        let mut out = Vec::new();
+        self.last.draw(Drawn::Report, lines, &mut out);
+        out
+    }
+
+    fn draw_text(&mut self, lines: Vec<Line>, ended: bool, out: &mut Vec<Line>) {
+        self.last.draw(Drawn::Text, lines, out);
+        if ended && self.last == Drawn::Text {
+            self.last = Drawn::EndedText;
         }
     }
 
@@ -470,17 +576,17 @@ impl Transcript {
     /// Feeds a piece of the reply.
     pub fn message_delta(&mut self, delta: &str) -> Vec<Line> {
         let mut out = self.flush_reasoning();
-        out.extend(self.text.push(delta));
+        let lines = self.text.push(delta);
+        self.draw_text(lines, false, &mut out);
         out
     }
 
     /// Ends the reply, rendering `text` first when it did not stream.
     pub fn message_end(&mut self, text: Option<&str>) -> Vec<Line> {
         let mut out = self.flush_reasoning();
-        if let Some(text) = text {
-            out.extend(self.text.push(text));
-        }
-        out.extend(self.text.finish());
+        let mut lines = text.map_or_else(Vec::new, |text| self.text.push(text));
+        lines.extend(self.text.finish());
+        self.draw_text(lines, true, &mut out);
         out
     }
 
@@ -538,12 +644,14 @@ impl Transcript {
 
     /// Feeds a piece of the model's reasoning, drawn dimmed.
     pub fn reasoning_delta(&mut self, delta: &str) -> Vec<Line> {
-        let mut out = self.text.finish();
+        let mut out = Vec::new();
+        let text = self.text.finish();
+        self.draw_text(text, true, &mut out);
         self.reasoning.push_str(delta);
         while let Some(pos) = self.reasoning.find('\n') {
             let line: String = self.reasoning.drain(..=pos).collect();
-            let line = line.trim_end_matches(['\n', '\r']);
-            out.push(reasoning_line(line));
+            let line = reasoning_line(line.trim_end_matches(['\n', '\r']));
+            self.last.draw(Drawn::Reasoning, vec![line], &mut out);
         }
         out
     }
@@ -552,13 +660,17 @@ impl Transcript {
         if self.reasoning.is_empty() {
             return Vec::new();
         }
-        vec![reasoning_line(&std::mem::take(&mut self.reasoning))]
+        let line = reasoning_line(&std::mem::take(&mut self.reasoning));
+        let mut out = Vec::new();
+        self.last.draw(Drawn::Reasoning, vec![line], &mut out);
+        out
     }
 
     /// Ends any text still streaming.
     pub fn flush(&mut self) -> Vec<Line> {
         let mut out = self.flush_reasoning();
-        out.extend(self.text.finish());
+        let lines = self.text.finish();
+        self.draw_text(lines, true, &mut out);
         out
     }
 
@@ -679,7 +791,9 @@ impl Transcript {
         while self.done.len() > KEPT_BLOCKS {
             self.done.pop_front();
         }
-        lines
+        let mut out = Vec::new();
+        self.last.draw_call(lines, &mut out);
+        out
     }
 
     /// Ends the turn: text still streaming is printed and calls still open are printed as
@@ -704,6 +818,7 @@ impl Transcript {
         self.open.clear();
         self.done.clear();
         self.replied.clear();
+        self.last = Drawn::Nothing;
     }
 
     /// Drops the reply and calls that a restarted model stream replaces.
@@ -717,14 +832,16 @@ impl Transcript {
     /// one waiting for approval, which the approval shows itself.
     pub fn live(&self) -> Vec<Line> {
         let mut lines = Vec::new();
+        let mut last = self.last;
         if !self.reasoning.is_empty() {
-            lines.push(reasoning_line(&self.reasoning));
+            let line = reasoning_line(&self.reasoning);
+            last.draw(Drawn::Reasoning, vec![line], &mut lines);
         }
-        lines.extend(self.text.preview());
+        last.draw(Drawn::Text, self.text.preview(), &mut lines);
         if self.show_tools {
             for block in &self.open {
                 if block.status != ToolStatus::Waiting {
-                    lines.extend(tool_lines(block, false, self.highlighter()));
+                    last.draw_call(tool_lines(block, false, self.highlighter()), &mut lines);
                 }
             }
         }
@@ -746,8 +863,9 @@ impl Transcript {
     }
 
     /// Rebuilds the lines of stored entries, leaving out `from` lines whose sender matches
-    /// `own_label`, as the terminal that sent them leaves them out live, and naming other
-    /// senders as [`crate::identity::sender_name`] does.
+    /// `own_label`, as the terminal that sent them leaves them out live, or who is the same
+    /// person at an earlier terminal, and naming other senders as
+    /// [`crate::identity::sender_name`] does.
     pub fn replay_with_label(
         &mut self,
         entries: &[FrameEntry],
@@ -764,7 +882,8 @@ impl Transcript {
                 .map(str::trim)
                 .filter(|sender| !sender.is_empty())
                 .filter(|sender| Some(*sender) != own_label)
-                .map(|sender| crate::identity::sender_name(sender, own_label));
+                .map(|sender| crate::identity::sender_name(sender, own_label))
+                .filter(|name| name != crate::identity::SAME_USER);
             let sender = sender_name.as_deref();
             match &entry.kind {
                 FrameEntryKind::UserInput {
@@ -777,26 +896,14 @@ impl Transcript {
                         continue;
                     };
                     if entry.metadata.is_steer {
-                        let from = sender
-                            .map(|who| format!(" (from {})", clean_line(who)))
-                            .unwrap_or_default();
-                        out.push(Line::new(
-                            format!("↳ {}{from}", clean_line(&text)),
-                            Tone::Dim,
-                        ));
+                        out.extend(self.steer(&text, sender));
                         continue;
                     }
                     let names: Vec<String> = attachments.iter().map(attachment_name).collect();
-                    out.extend(user_lines(text.trim(), &names, sender));
+                    out.extend(self.user(text.trim(), &names, sender));
                 }
                 FrameEntryKind::SystemNotice { text } if entry.metadata.is_steer => {
-                    let from = sender
-                        .map(|who| format!(" (from {})", clean_line(who)))
-                        .unwrap_or_default();
-                    out.push(Line::new(
-                        format!("↳ {}{from}", clean_line(text)),
-                        Tone::Dim,
-                    ));
+                    out.extend(self.steer(text, sender));
                 }
                 FrameEntryKind::AssistantText { text, .. } => {
                     out.extend(self.message_end(Some(text.trim())));
@@ -888,7 +995,7 @@ mod tests {
         assert_eq!(
             texts(&tool_lines(&block, false)),
             [
-                "⏺ bash cargo test · exit 1 · 3.4s",
+                "● bash cargo test · exit 1 · 3.4s",
                 "  ⎿ l1",
                 "    l2",
                 "    l3",
@@ -915,7 +1022,7 @@ mod tests {
         assert_eq!(
             texts(&tool_lines(&block, false)),
             [
-                "⏺ edit src/lib.rs · +1 -1",
+                "● edit src/lib.rs · +1 -1",
                 "  ⎿ 1   fn a() {}",
                 "    2 - fn b() {}",
                 "    2 + fn b() -> u8 { 1 }",
@@ -925,14 +1032,14 @@ mod tests {
         running.args_text = "{\"path\":\"src/ma".into();
         assert_eq!(
             texts(&tool_lines(&running, false)),
-            ["⏺ write src/ma · writing 15 B"]
+            ["● write src/ma · writing 15 B"]
         );
         running.status = ToolStatus::Running;
         running.args = json!({ "path": "src/main.rs" });
         running.progress = VecDeque::from(vec!["compiling".to_string()]);
         assert_eq!(
             texts(&tool_lines(&running, false)),
-            ["⏺ write src/main.rs · running", "  ⎿ compiling"]
+            ["● write src/main.rs · running", "  ⎿ compiling"]
         );
     }
 
@@ -962,9 +1069,9 @@ mod tests {
         let both = t.tool_finished("a", "read", &json!("A"), false, Some(7), None);
         assert_eq!(
             texts(&both),
-            ["⏺ read a · 7ms", "  ⎿ A", "⏺ read b · 5ms", "  ⎿ B"]
+            ["● read a · 7ms", "  ⎿ A", "", "● read b · 5ms", "  ⎿ B"]
         );
-        assert_eq!(texts(&t.expand(2).unwrap())[0], "⏺ read a · 7ms");
+        assert_eq!(texts(&t.expand(2).unwrap())[0], "● read a · 7ms");
         assert!(t.expand(3).is_none());
         assert!(
             t.tool_finished("a", "read", &json!("A"), false, Some(7), None)
@@ -987,12 +1094,12 @@ mod tests {
         );
         assert_eq!(
             texts(&t.tool_refused("a")),
-            ["✗ rm x · refused", "⏺ read b", "  ⎿ B"]
+            ["✗ rm x · refused", "● read b", "  ⎿ B"]
         );
         t.tool_started("c", "bad", &json!({}));
         let next = t.tool_args("d", "read", "{");
-        assert_eq!(texts(&next), ["⏺ bad · no result"]);
-        assert_eq!(texts(&t.live()), ["⏺ read · writing 1 B"]);
+        assert_eq!(texts(&next), ["", "● bad · no result"]);
+        assert_eq!(texts(&t.live()), ["● read · writing 1 B"]);
     }
 
     #[test]
@@ -1004,13 +1111,13 @@ mod tests {
         t.reply_end();
         assert_eq!(
             texts(&t.next_step()),
-            ["⏺ read · no result", "⏺ read · no result"]
+            ["● read · no result", "● read · no result"]
         );
         assert!(texts(&t.live()).is_empty());
         t.tool_started("c", "read", &json!({ "path": "c" }));
         assert_eq!(
             texts(&t.tool_finished("c", "read", &json!("C"), false, None, None)),
-            ["⏺ read c", "  ⎿ C"]
+            ["● read c", "  ⎿ C"]
         );
     }
 
@@ -1021,7 +1128,7 @@ mod tests {
         t.reply_end();
         assert_eq!(
             texts(&t.tool_args("y", "read", "{")),
-            ["⏺ read · no result"]
+            ["● read · no result"]
         );
         t.message_delta("then text");
         assert!(t.next_step().is_empty());
@@ -1029,7 +1136,7 @@ mod tests {
         t.tool_started("y", "read", &json!({ "path": "y" }));
         assert_eq!(
             texts(&t.tool_finished("y", "read", &json!("Y"), false, None, None)),
-            ["⏺ read y", "  ⎿ Y"]
+            ["", "● read y", "  ⎿ Y"]
         );
     }
 
@@ -1046,7 +1153,7 @@ mod tests {
         t.tool_waiting("a", "edit", &json!({ "path": "x" }));
         assert!(texts(&t.live()).is_empty());
         t.tool_started("a", "edit", &json!({ "path": "x" }));
-        assert_eq!(texts(&t.live()), ["⏺ edit x · running"]);
+        assert_eq!(texts(&t.live()), ["● edit x · running"]);
     }
 
     fn entry(seq: u64, kind: FrameEntryKind, details: Option<Value>) -> FrameEntry {
@@ -1066,7 +1173,7 @@ mod tests {
         let (result, details) = edit_result();
         let args = json!({ "path": "src/lib.rs", "old_string": "x", "new_string": "y" });
         let mut live = Transcript::new(None, true);
-        let mut drawn = user_lines("fix it", &["notes.md".to_string()], None);
+        let mut drawn = live.user("fix it", &["notes.md".to_string()], None);
         drawn.extend(live.message_delta("I'll **fix** it.\n\n```rust\nfn"));
         drawn.extend(live.message_delta(" b() {}\n```"));
         drawn.extend(live.tool_args("c1", "edit", "{\"path\":"));
@@ -1137,7 +1244,7 @@ mod tests {
         let dangling = Transcript::new(None, true).replay(&entries[..2], false);
         assert_eq!(
             texts(&dangling).last().unwrap(),
-            "⏺ edit src/lib.rs · interrupted"
+            "● edit src/lib.rs · interrupted"
         );
     }
 
@@ -1182,7 +1289,44 @@ mod tests {
         );
         t.reset();
         assert_eq!(t.replay(&entries, true), live);
-        assert_eq!(texts(&t.live()), ["⏺ read b · running"]);
+        assert_eq!(texts(&t.live()), ["", "● read b · running"]);
+    }
+
+    #[test]
+    fn different_kinds_of_blocks_are_set_apart_and_the_same_kind_stays_together() {
+        let mut t = Transcript::new(None, true);
+        let mut shown = t.note(Line::new("model demo", Tone::Dim));
+        shown.extend(t.note(Line::new("mode auto", Tone::Dim)));
+        shown.extend(t.user("hi", &[], None));
+        shown.extend(t.message_delta("Hello.\n\nMore"));
+        shown.extend(t.message_end(None));
+        for call in ["a", "b"] {
+            t.tool_started(call, "read", &json!({ "path": call }));
+            shown.extend(t.tool_finished(call, "read", &Value::Null, false, None, None));
+        }
+        shown.extend(t.note(Line::new("session $0.01", Tone::Dim)));
+        shown.extend(t.report(vec![Line::new("Model  demo", Tone::Plain)]));
+        assert_eq!(
+            texts(&shown),
+            [
+                "model demo",
+                "mode auto",
+                "",
+                "› hi",
+                "",
+                "Hello.",
+                "",
+                "More",
+                "",
+                "● read a",
+                "● read b",
+                "",
+                "session $0.01",
+                "",
+                "Model  demo",
+            ]
+        );
+        assert!(shown[3].spans.iter().all(|s| s.style.back == Back::User));
     }
 
     #[test]
@@ -1338,7 +1482,7 @@ mod tests {
         edit.result = Some(result);
         edit.details = Some(details);
         let line = tool_header(&edit);
-        assert_eq!(line.text, "⏺ edit src/lib.rs · +1 -1");
+        assert_eq!(line.text, "● edit src/lib.rs · +1 -1");
         assert_eq!(
             line.spans
                 .iter()
@@ -1424,7 +1568,7 @@ mod tests {
         let entries = vec![entry(1, calls, None), entry(2, result, Some(details))];
         assert_eq!(
             texts(&Transcript::new(None, true).replay(&entries, false)),
-            ["⏺ bash cargo test · exit 1 · sandboxed · 2.5s", "  ⎿ out"]
+            ["● bash cargo test · exit 1 · sandboxed · 2.5s", "  ⎿ out"]
         );
 
         let mut block = ToolBlock::new("c2", "bash");
@@ -1443,7 +1587,7 @@ mod tests {
         }));
         assert_eq!(
             tool_header(&block).text,
-            "⏺ bash sleep 9 · timed out · cancelled · unsandboxed"
+            "● bash sleep 9 · timed out · cancelled · unsandboxed"
         );
         block.result = Some(json!({ "exit_code": 0, "sandboxed": true, "output": "" }));
         block.details = Some(json!({
@@ -1451,20 +1595,20 @@ mod tests {
             "command": "sleep 9",
             "exit_code": 0
         }));
-        assert_eq!(tool_header(&block).text, "⏺ bash sleep 9 · sandboxed");
+        assert_eq!(tool_header(&block).text, "● bash sleep 9 · sandboxed");
         block.result = Some(json!({ "exit_code": 7, "output": "" }));
         block.details = Some(json!({
             "type": "command",
             "command": "sleep 9"
         }));
-        assert_eq!(tool_header(&block).text, "⏺ bash sleep 9 · exit 7");
+        assert_eq!(tool_header(&block).text, "● bash sleep 9 · exit 7");
         block.result = Some(json!({ "output": "" }));
         block.details = Some(json!({
             "type": "command",
             "command": "sleep 9",
             "exit_code": 2
         }));
-        assert_eq!(tool_header(&block).text, "⏺ bash sleep 9 · exit 2");
+        assert_eq!(tool_header(&block).text, "● bash sleep 9 · exit 2");
     }
 
     #[test]
@@ -1479,13 +1623,13 @@ mod tests {
             "cancelled": true
         }));
         other.details = Some(json!([{ "type": "diff", "path": "a.rs", "diff": DIFF }]));
-        assert_eq!(tool_header(&other).text, "⏺ lookup Paris · +1 -1");
+        assert_eq!(tool_header(&other).text, "● lookup Paris · +1 -1");
 
         let mut plain_tool = ToolBlock::new("c2", "lookup");
         plain_tool.args = json!({ "city": "Paris" });
         plain_tool.status = ToolStatus::Done;
         plain_tool.result = Some(json!({ "sandboxed": false, "exit_code": 1 }));
-        assert_eq!(tool_header(&plain_tool).text, "⏺ lookup Paris");
+        assert_eq!(tool_header(&plain_tool).text, "● lookup Paris");
 
         let mut old = ToolBlock::new("c3", "bash");
         old.args = json!({ "command": "sleep 9" });
@@ -1501,7 +1645,7 @@ mod tests {
         }));
         assert_eq!(
             tool_header(&old).text,
-            "⏺ bash sleep 9 · exit 1 · timed out · cancelled · unsandboxed"
+            "● bash sleep 9 · exit 1 · timed out · cancelled · unsandboxed"
         );
 
         let mut bash = ToolBlock::new("c4", "bash");
@@ -1516,7 +1660,7 @@ mod tests {
         }));
         assert_eq!(
             tool_header(&bash).text,
-            "⏺ bash sleep 9 · timed out · cancelled · unsandboxed"
+            "● bash sleep 9 · timed out · cancelled · unsandboxed"
         );
     }
 
@@ -1537,7 +1681,7 @@ mod tests {
         block.result = Some(json!({}));
         block.details = Some(details);
         let lines = texts(&tool_lines(&block, false));
-        assert_eq!(lines[0], "⏺ edit a.rs · +31 -1");
+        assert_eq!(lines[0], "● edit a.rs · +31 -1");
         assert_eq!(lines[1], "  ⎿ a.rs");
         assert!(lines.iter().any(|l| l == "    b.rs"));
         assert!(lines.iter().all(|l| !l.trim().is_empty()));
@@ -1602,7 +1746,7 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "⏺ bash seq 4",
+                "● bash seq 4",
                 "  ⎿ l1",
                 "    l2",
                 "    l3",
@@ -1685,10 +1829,7 @@ mod tests {
             Some("ada in terminal 12"),
         ));
         assert!(lines.contains(&"  from bob".to_string()), "{lines:?}");
-        assert!(
-            lines.contains(&"↳ redirect now (from another terminal)".to_string()),
-            "{lines:?}"
-        );
+        assert!(lines.contains(&"↳ redirect now".to_string()), "{lines:?}");
         entries.clear();
     }
 
@@ -1786,7 +1927,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.starts_with("⏺ bash") && line.contains("interrupted")),
+                .any(|line| line.starts_with("● bash") && line.contains("interrupted")),
             "{lines:?}"
         );
         assert!(
@@ -1806,7 +1947,7 @@ mod tests {
             "{lines:?}"
         );
         assert!(
-            lines.iter().any(|line| line == "⏺ read x · 1.5s"),
+            lines.iter().any(|line| line == "● read x · 1.5s"),
             "{lines:?}"
         );
         assert!(

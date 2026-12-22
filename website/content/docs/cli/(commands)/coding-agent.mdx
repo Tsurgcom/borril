@@ -73,7 +73,9 @@ A read-only view of another user's agent opens without credentials. It shows the
 
 ### Clearing a conversation
 
-`/clear` asks for confirmation, then deletes your conversation, memory and persisted input history in this project. It also resets the terminal's mode and model. The agent continues empty.
+`/clear` starts a new chat: it empties the screen and the model's context, and the agent keeps its memory and notebook.
+
+`/clear all` asks for confirmation, then deletes your conversation, memory, notebook and persisted input history in this project. It also resets the terminal's mode and model. The agent continues empty.
 
 ### Where the conversation is stored
 
@@ -326,7 +328,7 @@ command = "cargo fmt"
 | `sandbox_network` | boolean | `true` | | Let sandboxed commands use the network. |
 | `writable_paths` | list of strings | `[]` | | More paths sandboxed commands may write, such as a build cache. Give absolute paths; a leading `~/` expands to your home folder, and any other relative path is an error. A path that doesn't exist yet is left out, and the banner names it. |
 | `hooks` | list of tables | `[]` | | Your own hooks. See [Hooks](/docs/cli/extensions#hooks). |
-| `notebook` | boolean or table | `false` | `--notebook` | Enable the per-session notebook (`%/...`), pairing `%/` paths with the project tools and adding `copy`, `move`, `delete` and `send_file`. [Its limits](/docs/reference/configuration#agent) go in an `[agent.notebook]` table. |
+| `notebook` | boolean or table | `true` | `--no-notebook` | Give each session a notebook (`%/...`), pairing `%/` paths with the project tools and adding `copy`, `move`, `delete` and `send_file`. [Its limits](/docs/reference/configuration#agent) go in an `[agent.notebook]` table. |
 
 <Callout type="warn">
 `secret_paths` replaces the default list. It does not add to it. To add a pattern, copy the defaults above into your list and append yours, or the files they cover stop being secret.
@@ -359,7 +361,7 @@ A read-only view of another user's agent refuses them too. Pass `--write` to cha
 | `--mode MODE` | The permission mode. |
 | `--plan` | Start in plan mode. |
 | `--no-sandbox` | Run `bash` without bubblewrap. |
-| `--notebook` | Enable the per-session notebook (`%/...`). |
+| `--no-notebook` | Run without the notebook (`%/...`). |
 | `--db PATH` | Keep the conversation in another database. |
 | `--json` | Print the result as one JSON object. |
 | `--jsonl` | Stream the turn as JSON lines. |

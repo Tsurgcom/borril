@@ -125,6 +125,9 @@ fn label_name(label: &str) -> Option<&str> {
     (!pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit())).then_some(name)
 }
 
+/// What [`sender_name`] calls the same user at another terminal.
+pub const SAME_USER: &str = "another terminal";
+
 /// The name to show for a message or answer that another client sent under `label`, seen by
 /// the terminal whose own label is `own`.
 ///
@@ -134,7 +137,7 @@ fn label_name(label: &str) -> Option<&str> {
 pub fn sender_name(label: &str, own: Option<&str>) -> String {
     let label = crate::sanitize::clean_line(label);
     match label_name(&label) {
-        Some(name) if own.and_then(label_name) == Some(name) => "another terminal".into(),
+        Some(name) if own.and_then(label_name) == Some(name) => SAME_USER.into(),
         Some(name) => name.to_string(),
         None => label,
     }

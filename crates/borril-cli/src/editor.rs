@@ -34,6 +34,8 @@ pub enum MenuKind {
     Command,
     /// Project files, after an `@`.
     File,
+    /// Notebook documents, after a `%`.
+    Note,
     /// Command argument values, after a `/command `.
     Argument,
 }
@@ -94,8 +96,8 @@ pub enum Action {
     Expand,
 }
 
-/// A multi-line editor with history, a `/` command menu and `@` file completion,
-/// independent of the terminal.
+/// A multi-line editor with history, a `/` command menu, and `@` file and `%` notebook
+/// completion, independent of the terminal.
 #[derive(Debug, Default)]
 pub struct Editor {
     buffer: Vec<char>,
@@ -107,6 +109,8 @@ pub struct Editor {
     arguments: HashMap<String, Vec<MenuItem>>,
     files: Option<Vec<String>>,
     files_stale: bool,
+    notes: Option<Vec<String>>,
+    notes_stale: bool,
     menu_selected: usize,
     menu_offset: usize,
     menu_rows: Option<usize>,
@@ -148,26 +152,6 @@ fn clean_input(text: &str) -> String {
         .map(crate::sanitize::clean)
         .collect::<Vec<_>>()
         .join("\t")
-}
-
-fn fuzzy_score(query: &str, name: &str) -> Option<i64> {
-    let chars: Vec<char> = name.chars().collect();
-    let mut score = 0i64;
-    let mut at = 0;
-    let mut previous: Option<usize> = None;
-    for q in query.chars() {
-        let found = chars[at..].iter().position(|c| *c == q)? + at;
-        score += 1;
-        if previous.is_some_and(|p| p + 1 == found) {
-            score += 5;
-        }
-        if found == 0 || matches!(chars[found - 1], ':' | '_' | '-' | '/') {
-            score += 3;
-        }
-        previous = Some(found);
-        at = found + 1;
-    }
-    Some(score)
 }
 
 impl Editor {
@@ -260,10 +244,31 @@ impl Editor {
         self.reset_menu();
     }
 
-    /// Marks the listed files as possibly out of date, such as after a turn whose tools may
-    /// have changed them, so the next `@` lists them again; the old list shows meanwhile.
+    /// Marks the listed files and notebook documents as possibly out of date, such as after a
+    /// turn whose tools may have changed them, so the next `@` or `%` lists them again; the
+    /// old list shows meanwhile.
     pub fn files_changed(&mut self) {
         self.files_stale = true;
+        self.notes_stale = true;
+    }
+
+    /// Gives the `%` menu the notebook's documents.
+    pub fn set_notes(&mut self, notes: Vec<String>) {
+        self.notes = Some(notes);
+        self.notes_stale = false;
+        self.reset_menu();
+    }
+
+    /// Whether a `%` is being typed and the notebook's documents are not listed yet, or may
+    /// have changed since they were.
+    pub fn wants_notes(&self) -> bool {
+        (self.notes.is_none() || self.notes_stale)
+            && mention::note_token_at(&self.buffer, self.cursor).is_some()
+    }
+
+    /// Moves the cursor to `at`, in characters, as a click in the text does.
+    pub fn click(&mut self, at: usize) {
+        self.move_to(at.min(self.buffer.len()));
     }
 
     /// Whether an `@` is being typed and the project's files are not listed yet, or may have
@@ -397,12 +402,21 @@ impl Editor {
         }
     }
 
+    fn names_command(&self, word: &str) -> bool {
+        word.strip_prefix('/')
+            .is_some_and(|name| self.commands.iter().any(|item| item.name == name))
+    }
+
     fn command_token(&self) -> Option<(usize, usize, String)> {
         let start = self.buffer[..self.cursor]
             .iter()
             .rposition(|c| c.is_whitespace())
             .map_or(0, |i| i + 1);
-        if self.buffer.get(start) != Some(&'/') {
+        let opens = self
+            .slice(0..start)
+            .split_whitespace()
+            .all(|word| self.names_command(word));
+        if !opens || self.buffer.get(start) != Some(&'/') {
             return None;
         }
         let end = self.buffer[start..]
@@ -428,14 +442,13 @@ impl Editor {
                 } else if name.starts_with(&query) {
                     5_000
                 } else if name
-                    .rsplit_once(':')
-                    .is_some_and(|(_, tail)| tail.starts_with(&query))
+                    .split([':', '_', '-'])
+                    .skip(1)
+                    .any(|part| part.starts_with(&query))
                 {
                     4_500
-                } else if let Some(score) = fuzzy_score(&query, &name) {
-                    1_000 + score
-                } else if item.description.to_lowercase().contains(&query) {
-                    100
+                } else if name.contains(&query) {
+                    1_000
                 } else {
                     return None;
                 };
@@ -490,9 +503,14 @@ impl Editor {
         if let Some(items) = self.argument_items() {
             return Some((MenuKind::Argument, items));
         }
-        let (_, query) = mention::token_at(&self.buffer, self.cursor)?;
-        let files = self.files.as_ref()?;
-        let items: Vec<MenuItem> = mention::rank(&query, files, MENU_ROWS * 4)
+        let (kind, query, paths) =
+            if let Some((_, query)) = mention::token_at(&self.buffer, self.cursor) {
+                (MenuKind::File, query, self.files.as_ref()?)
+            } else {
+                let (_, query) = mention::note_token_at(&self.buffer, self.cursor)?;
+                (MenuKind::Note, query, self.notes.as_ref()?)
+            };
+        let items: Vec<MenuItem> = mention::rank(&query, paths, MENU_ROWS * 4)
             .into_iter()
             .map(|path| MenuItem {
                 name: path.to_string(),
@@ -500,7 +518,7 @@ impl Editor {
                 description: String::new(),
             })
             .collect();
-        (!items.is_empty()).then_some((MenuKind::File, items))
+        (!items.is_empty()).then_some((kind, items))
     }
 
     fn widths(items: &[MenuItem]) -> (usize, usize) {
@@ -516,7 +534,7 @@ impl Editor {
                 .argument_context()
                 .and_then(|context| self.arguments.get(&context.key))
                 .map_or((0, 0), |items| Self::widths(items)),
-            MenuKind::File => (0, 0),
+            MenuKind::File | MenuKind::Note => (0, 0),
         }
     }
 
@@ -646,6 +664,8 @@ impl Editor {
             }),
             MenuKind::File => mention::token_at(&self.buffer, self.cursor)
                 .is_some_and(|(_, query)| query == item.name),
+            MenuKind::Note => mention::note_token_at(&self.buffer, self.cursor)
+                .is_some_and(|(_, query)| query == item.name),
         };
         Some((menu.kind, item.name.clone(), exact))
     }
@@ -685,14 +705,18 @@ impl Editor {
                 };
                 self.replace(context.at, &text);
             }
-            MenuKind::File => {
-                let Some((start, _)) = mention::token_at(&self.buffer, self.cursor) else {
+            MenuKind::File | MenuKind::Note => {
+                let (token, mention) = if kind == MenuKind::File {
+                    let token = mention::token_at(&self.buffer, self.cursor);
+                    (token, mention::mention_of(name))
+                } else {
+                    let token = mention::note_token_at(&self.buffer, self.cursor);
+                    (token, format!("%/{name}"))
+                };
+                let Some((start, _)) = token else {
                     return;
                 };
-                self.replace(
-                    start..self.cursor,
-                    &format!("{} ", mention::mention_of(name)),
-                );
+                self.replace(start..self.cursor, &format!("{mention} "));
                 if self.buffer.get(self.cursor) == Some(&' ') {
                     self.buffer.remove(self.cursor);
                 }
@@ -1687,8 +1711,8 @@ mod tests {
         assert_eq!(names(&e.menu().unwrap())[0], "git:checkout");
         e.set_text("/co");
         let menu = e.menu().unwrap();
-        assert_eq!(names(&menu), ["commit", "compact", "git:checkout"]);
-        assert_eq!(menu.total, 3);
+        assert_eq!(names(&menu), ["commit", "compact"]);
+        assert_eq!(menu.total, 2);
         e.handle(key(KeyCode::Enter));
         assert_eq!(e.text(), "/commit ");
         e.handle(with(KeyCode::Char('z'), KeyModifiers::CONTROL));
@@ -1794,6 +1818,51 @@ mod tests {
 
         e.set_text("word/sk");
         assert!(e.menu().is_none());
+    }
+
+    #[test]
+    fn hints_open_only_for_a_word_of_their_own_that_matches() {
+        let mut e = Editor::new();
+        e.set_commands(vec![item("compact"), item("clear")]);
+        e.set_files(vec!["src/lib.rs".into()]);
+        for text in ["/", "  /cl", "/clear /co"] {
+            e.set_text(text);
+            assert_eq!(e.menu().unwrap().kind, MenuKind::Command, "{text}");
+        }
+        for text in ["/nosuch", "/tmp/x", "see /cl", "a/cl", "/nosuch /cl"] {
+            e.set_text(text);
+            assert!(e.menu().is_none(), "{text}");
+        }
+
+        e.set_text("read %");
+        assert!(e.wants_notes() && e.menu().is_none());
+        e.set_notes(vec!["plans/poem.md".into(), "todo.md".into()]);
+        assert!(!e.wants_notes());
+        assert_eq!(e.menu().unwrap().total, 2);
+        for text in ["100%", "a%po", "%nosuch", "me@src"] {
+            e.set_text(text);
+            assert!(e.menu().is_none(), "{text}");
+        }
+        for text in ["read %po", "read %/po"] {
+            e.set_text(text);
+            assert_eq!(e.menu().unwrap().kind, MenuKind::Note);
+            assert_eq!(e.handle(key(KeyCode::Tab)), Action::None);
+            assert_eq!(e.text(), "read %/plans/poem.md ");
+        }
+        e.files_changed();
+        e.set_text("%");
+        assert!(e.wants_notes() && e.menu().is_some());
+    }
+
+    #[test]
+    fn a_click_moves_the_cursor_within_the_text() {
+        let mut e = Editor::new();
+        e.set_text("héllo");
+        e.click(2);
+        typed(&mut e, "X");
+        assert_eq!(e.text(), "héXllo");
+        e.click(99);
+        assert_eq!(e.cursor(), 6);
     }
 
     #[test]

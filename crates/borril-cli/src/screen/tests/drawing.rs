@@ -38,7 +38,7 @@ fn diff_rows_fill_their_background_and_write_it() {
     }
     let text = String::from_utf8_lossy(&out).into_owned();
     assert!(
-        text.contains("\u{1b}[48;2;2;40;0m\u{1b}[38;5;253mlet x"),
+        text.contains("\u{1b}[48;2;6;58;18m\u{1b}[38;5;253mlet x"),
         "{text:?}"
     );
     let mut out = Vec::new();

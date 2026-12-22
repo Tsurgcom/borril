@@ -246,8 +246,8 @@ impl<'a> DiffCode<'a> {
 
 /// Draws a unified diff, at most `max` lines of it with a note of how many more there are.
 ///
-/// Added and removed lines have an added or removed background that fills the row, with a `+`
-/// or `-` marker so colour is never the only sign, and, when the diff has hunk headers, the
+/// Added and removed lines have an added or removed background that fills the row, stronger
+/// behind the number and the `+` or `-` marker so colour is never the only sign, and, when the diff has hunk headers, the
 /// line number in the new file, or in the old one for a removal.
 pub fn render(diff: &str, max: usize) -> Vec<Line> {
     render_rows(parsed(diff), None, max, "")
@@ -273,8 +273,8 @@ pub fn render_rows<T: AsRef<str>>(
         .take(max)
         .map(|(number, sign, text)| {
             let (gutter, back) = match sign {
-                '+' => (Style::hue(Hue::Added), Back::Added),
-                '-' => (Style::hue(Hue::Removed), Back::Removed),
+                '+' => (Style::default().on(Back::AddedGutter), Back::Added),
+                '-' => (Style::default().on(Back::RemovedGutter), Back::Removed),
                 _ => (MUTED, Back::None),
             };
             let mut spans = Vec::new();
@@ -284,13 +284,17 @@ pub fn render_rows<T: AsRef<str>>(
             }
             spans.push(Span::new(format!("{sign} "), gutter.bold()));
             let text = clean_line(text.as_ref());
-            match &mut code {
-                Some(code) => spans.extend(code.line(sign, &text)),
-                None => spans.push(Span::new(text, Style::default())),
+            let mut text = match &mut code {
+                Some(code) => code.line(sign, &text),
+                None => vec![Span::new(text, Style::default())],
+            };
+            if text.is_empty() {
+                text.push(Span::new("", Style::default()));
             }
-            for span in &mut spans {
+            for span in &mut text {
                 span.style.back = back;
             }
+            spans.extend(text);
             Line::styled(spans)
         })
         .collect();
@@ -332,16 +336,17 @@ mod tests {
             ]
         );
         let lines = render(DIFF, 50);
-        assert_eq!(lines[1].spans[1].style.hue, Hue::Removed);
-        assert_eq!(lines[2].spans[1].style.hue, Hue::Added);
-        assert_eq!(lines[1].spans[2].style, Style::default().on(Back::Removed));
-        assert_eq!(lines[2].spans[2].style, Style::default().on(Back::Added));
-        assert!(
-            lines[2]
-                .spans
-                .iter()
-                .all(|span| span.style.back == Back::Added)
-        );
+        for (row, gutter, text) in [
+            (1, Back::RemovedGutter, Back::Removed),
+            (2, Back::AddedGutter, Back::Added),
+        ] {
+            assert!(
+                lines[row].spans[..2]
+                    .iter()
+                    .all(|span| span.style.back == gutter)
+            );
+            assert_eq!(lines[row].spans[2].style, Style::default().on(text));
+        }
         assert_eq!(lines[0].spans[2].style, Style::default());
         assert_eq!(lines[0].spans[0].style.back, Back::None);
         assert_eq!(stats(DIFF), (3, 2));

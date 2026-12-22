@@ -101,7 +101,9 @@ With `--write`, the terminal header warns that you are writing into someone else
 
 ### Starting over
 
-Type `/clear` to start over. After asking, it deletes the user's conversation, memory and persisted input history and resets the session's mode and model. The same agent continues empty.
+Type `/clear` for a new chat. It empties the screen and the model's context, and the agent keeps its memory and notebook.
+
+Type `/clear all` to reset the agent. After asking, it deletes the user's conversation, memory, notebook and persisted input history and resets the session's mode and model. The same agent continues empty.
 
 The CLI has no numbered sessions. The runtime's `/new` and `/fork` are hidden, and there is no `/sessions` or `/resume`.
 

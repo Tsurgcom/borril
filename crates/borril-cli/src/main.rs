@@ -623,7 +623,9 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
                 Started::Local(Box::new(launched), None).stop().await;
                 return Err(e);
             }
-            let agent = AgentDef::personal("chat").model(model);
+            let agent = AgentDef::personal("chat")
+                .model(model)
+                .notebook(borril_runtime::NotebookConfig::default());
             if let Err(e) = launched.runtime.register_agent(agent).await {
                 Started::Local(Box::new(launched), None).stop().await;
                 return Err(e.to_string());
@@ -873,8 +875,8 @@ fn coding_config(
     if args.no_sandbox {
         config.sandbox = false;
     }
-    if args.notebook && config.notebook.is_none() {
-        config.notebook = Some(borril_runtime::NotebookConfig::default());
+    if args.no_notebook {
+        config.notebook = None;
     }
     Ok(config)
 }
@@ -1835,7 +1837,7 @@ async fn turn(
                 }
                 let _ = writeln!(
                     err,
-                    "⏺ {}({})",
+                    "● {}({})",
                     clean_line(&tool_name),
                     truncate(&clean_line(&args.to_string()), 160)
                 );
@@ -2214,7 +2216,7 @@ fn left_behind(db: &Path, template: &str) -> Vec<String> {
         && dir.is_dir()
     {
         kept.push(format!(
-            "the coding agent's file checkpoints in {}; /clear in borril agent removes them",
+            "the coding agent's file checkpoints in {}; /clear all in borril agent removes them",
             dir.display()
         ));
     }

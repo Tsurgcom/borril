@@ -1,11 +1,14 @@
 //! The full-screen view: draws the transcript and what is pinned below it, in frames.
 
+use super::input_box::Places;
 use super::layout::chrome;
-use super::line::{Line, Row, Tone};
+use super::line::{Line, Row, Tone, push_spaces, row_width};
 use super::paint::Painter;
 use super::scrollback::Scrollback;
 use super::{Hit, Live};
+use crate::graphemes::width;
 use crate::terminal::{ScreenState, title_reset_sequence};
+use crate::theme::Style;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::queue;
 use crossterm::style::Print;
@@ -25,6 +28,8 @@ pub(super) struct Frame {
     transcript_rows: usize,
     menu_lines: Vec<usize>,
     menu_from: usize,
+    input_from: usize,
+    places: Places,
 }
 
 /// The view, and what the terminal shows of it.
@@ -72,10 +77,17 @@ impl FullScreen {
         }
     }
 
+    pub fn input_at(&self, row: usize, col: usize) -> Option<usize> {
+        let frame = self.drawn.as_ref()?;
+        frame
+            .places
+            .char_at(row.checked_sub(frame.input_from)?, col)
+    }
+
     pub fn compose(&mut self, live: &Live, cols: usize, rows: usize) -> Frame {
-        let width = text_cols(cols);
-        let mut chrome = chrome(live, width, rows);
-        self.scrollback.set_cols(width);
+        let text_cols = text_cols(cols);
+        let mut chrome = chrome(live, text_cols, rows);
+        self.scrollback.set_cols(text_cols);
         let mut shown = self.scrollback.view(chrome.transcript_rows);
         let below = self.scrollback.rows_below();
         if let Some(note) = &live.note {
@@ -88,6 +100,16 @@ impl FullScreen {
         let menu_from = shown.len();
         let (menu_lines, menu): (Vec<usize>, Vec<Row>) = chrome.menu.into_iter().unzip();
         shown.extend(menu);
+        if let Some(mode) = live.mode.as_ref().filter(|_| chrome.gap > 0)
+            && let Some(above) = shown.last_mut()
+        {
+            let taken = row_width(above) + width(&mode.text);
+            if taken < text_cols {
+                push_spaces(above, text_cols - taken, Style::default());
+                above.push(mode.clone());
+            }
+        }
+        let input_from = shown.len();
         let cursor = (
             shown.len() + chrome.input.cursor_row,
             chrome.input.cursor_col.min(cols - 1),
@@ -100,6 +122,8 @@ impl FullScreen {
             transcript_rows: chrome.transcript_rows,
             menu_lines,
             menu_from,
+            input_from,
+            places: chrome.input.places,
         }
     }
 

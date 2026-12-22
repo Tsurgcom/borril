@@ -180,6 +180,10 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
             use_fallback,
             instructions,
         } => handle_compact_requested(state, &port_id, use_fallback, instructions),
+        KernelEvent::ClearRequested {
+            op_id,
+            queued_messages,
+        } => handle_clear_requested(state, op_id, queued_messages),
         KernelEvent::UndoRequested {
             op_id,
             turns,
@@ -816,6 +820,35 @@ fn handle_compact_requested(
         summary: None,
     });
     vec![effect]
+}
+
+fn handle_clear_requested(
+    state: &mut InstanceState,
+    op_id: String,
+    queued_messages: u32,
+) -> Vec<Effect> {
+    if let Err(refusal) = rewind::check_idle(state, queued_messages) {
+        return vec![Effect::HeadMoveRefused { op_id, refusal }];
+    }
+    let last_seq = state.frame.last_seq();
+    if last_seq <= state.checkpoint_seq {
+        return Vec::new();
+    }
+    state.host_truth_baseline = state.effective_host_truth();
+    state.core_profile_baseline = Some(state.core_profile.clone());
+    state.recalled_context.clear();
+    state.thinking_floor_seq = state.thinking_floor_seq.max(last_seq);
+    state.summary_floor_seq = state.summary_floor_seq.max(last_seq);
+    state.checkpoint_seq = last_seq;
+    state.compaction_summary = None;
+    state.background_compaction_stalled = false;
+    state.frame.invalidate_usage_anchor();
+    state.frame.forget_before(last_seq);
+    let mut effects = vec![persist_checkpoint_effect(state)];
+    if state.background_compaction.take().is_some() {
+        effects.push(Effect::CancelBackgroundCompaction);
+    }
+    effects
 }
 
 fn is_background_reason(reason: CompactionReason) -> bool {

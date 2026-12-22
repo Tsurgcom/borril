@@ -226,8 +226,8 @@ pub struct AgentConfig {
     pub writable_paths: Vec<PathBuf>,
     /// The user's own hooks, which run without asking because the user wrote them.
     pub hooks: Vec<hooks::HookDef>,
-    /// Opt-in session notebook configuration (`%/...`), enabled via `agent.notebook` or
-    /// `--notebook`.
+    /// The session notebook (`%/...`), on unless `agent.notebook = false` or `--no-notebook`
+    /// turns it off.
     pub notebook: Option<NotebookConfig>,
 }
 
@@ -243,7 +243,7 @@ impl Default for AgentConfig {
             sandbox_network: true,
             writable_paths: Vec::new(),
             hooks: Vec::new(),
-            notebook: None,
+            notebook: Some(NotebookConfig::default()),
         }
     }
 }
@@ -699,6 +699,9 @@ mod tests {
 
     #[test]
     fn notebook_boolean_and_table_configure_agent_notebook() {
+        let unset = AgentConfig::from_table(&table(json!({}))).unwrap();
+        assert_eq!(unset.notebook, Some(NotebookConfig::default()));
+
         let off = AgentConfig::from_table(&table(json!({ "notebook": false }))).unwrap();
         assert!(off.notebook.is_none());
 

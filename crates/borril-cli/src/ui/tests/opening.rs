@@ -23,8 +23,8 @@ fn the_wordmark_opens_the_transcript_where_the_terminal_can_show_it() {
         ((80, 24), true),
         ((columns + 1, 24), true),
         ((columns, 24), false),
-        ((80, 15), true),
-        ((80, 14), false),
+        ((80, 14), true),
+        ((80, 13), false),
         ((80, 6), false),
     ] {
         let text = opened(Output::Full, size, Charset::Unicode);

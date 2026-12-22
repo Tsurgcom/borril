@@ -6,7 +6,7 @@ use super::line::{Line, Row};
 use super::wrap::wrap;
 
 const MIN_ROWS_FOR_STATUS: usize = 4;
-const MIN_ROWS_FOR_BORDERS: usize = 8;
+pub(super) const MIN_ROWS_FOR_BORDERS: usize = 8;
 
 /// Lines shown together, such as a dialog or a menu, and which of them stay visible when there
 /// are too few rows for all.

@@ -234,7 +234,7 @@ A server has exactly one of `command` and `url`. `headers` applies only to a `ur
 | `sandbox_network` | boolean | `true` | Whether sandboxed commands may use the network. |
 | `writable_paths` | list of strings | `[]` | More paths sandboxed commands may write, such as a build cache: absolute, or starting with `~/`. A path that doesn't exist is left out. |
 | `hooks` | list of tables | `[]` | Your own hooks, which run without asking. |
-| `notebook` | boolean or table | `false` | Give each session a notebook of text documents, which the agent names as `%/...`. `true` uses the defaults; an `[agent.notebook]` table changes them. Flag: `--notebook`. |
+| `notebook` | boolean or table | `true` | Give each session a notebook of text documents, which the agent names as `%/...`. `true` uses the defaults; an `[agent.notebook]` table changes them. Flag to turn it off: `--no-notebook`. |
 
 The default `secret_paths` are `**/.env*`, `**/*.pem`, `**/*.key`, `~/.ssh/**`, `~/.aws/**`, `~/.gnupg/**`, `~/.netrc`, `~/.pgpass`, `~/.docker/config.json` and `~/.config/gh/hosts.yml`.
 

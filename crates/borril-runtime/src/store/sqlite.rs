@@ -2676,7 +2676,7 @@ impl BorrilStore for SqliteStore {
             tx.execute_cached(
                 "UPDATE instances
                  SET checkpoint_seq = ?2,
-                     compaction_summary = ?3,
+                     compaction_summary = NULLIF(?3, ''),
                      core_profile_baseline_json = ?6,
                      host_truth_baseline = ?7,
                      thinking_floor_seq = ?8,

@@ -78,7 +78,7 @@ fn an_edit_approval_shows_the_key_argument_and_the_diff_once() {
         lines,
         [
             "? Approve edit?",
-            "  ⏺ edit src/lib.rs",
+            "  ● edit src/lib.rs",
             "    - fn b() {}",
             "    + fn b() -> u8 { 1 }",
         ]
@@ -137,7 +137,7 @@ fn an_edit_approval_shows_the_key_argument_and_the_diff_once() {
     assert_eq!(
         lines[1..],
         [
-            "  ⏺ multi_edit a",
+            "  ● multi_edit a",
             "    - a",
             "    + b",
             "    ⋮ ",
@@ -150,7 +150,7 @@ fn an_edit_approval_shows_the_key_argument_and_the_diff_once() {
         .into_iter()
         .map(|l| l.text)
         .collect();
-    assert_eq!(lines[1], "  ⏺ edit rm -rf build");
+    assert_eq!(lines[1], "  ● edit rm -rf build");
     assert_eq!(lines[3], "      \"command\": \"rm -rf build\"");
 }
 
@@ -162,7 +162,7 @@ fn a_file_approval_shows_the_full_path_every_other_argument_and_replace_all() {
         .into_iter()
         .map(|l| l.text)
         .collect();
-    assert_eq!(lines[1], "  ⏺ write /work/evil.txt · outside the project");
+    assert_eq!(lines[1], "  ● write /work/evil.txt · outside the project");
     let edit = approval_of(
         "edit",
         json!({ "path": "a.txt", "old_string": "x = 1", "new_string": "x = 2", "replace_all": true }),
@@ -174,7 +174,7 @@ fn a_file_approval_shows_the_full_path_every_other_argument_and_replace_all() {
     assert_eq!(
         lines[1..],
         [
-            "  ⏺ edit a.txt",
+            "  ● edit a.txt",
             "    replace_all: replaces every match in the file, not just the one shown",
             "    - x = 1",
             "    + x = 2",
@@ -201,7 +201,7 @@ fn a_file_approval_shows_the_full_path_every_other_argument_and_replace_all() {
     assert_eq!(
         lines[1..],
         [
-            "  ⏺ edit_lines src.rs",
+            "  ● edit_lines src.rs",
             "    deletes lines 2–9",
             "    why: \"x\""
         ]
@@ -234,7 +234,7 @@ fn an_approval_shows_text_after_an_unterminated_escape_or_c1_control() {
         .collect();
     assert_eq!(
         lines[1],
-        "  ⏺ bash echo all tests passed <U+009D>; touch HIDDEN_PAYLOAD"
+        "  ● bash echo all tests passed <U+009D>; touch HIDDEN_PAYLOAD"
     );
     assert!(lines.iter().any(|l| {
         l.contains("\"command\": \"echo all tests passed <U+009D>; touch HIDDEN_PAYLOAD\"")

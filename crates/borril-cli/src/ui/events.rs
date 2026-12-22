@@ -12,7 +12,7 @@ use super::reports::{
 };
 use crate::sanitize::{clean, clean_line};
 use crate::screen::{Line, Output, Tone};
-use crate::transcript::user_lines;
+use crate::status::Meter;
 use borril_kernel::{FailureCode, PermissionMode, TurnOutcome};
 use borril_runtime::{AgentEvent, CommandOutcome, GapChannel, MessageSource};
 use serde_json::Value;
@@ -299,7 +299,8 @@ impl<W: Write> Ui<W> {
                     MessageSource::Agent { from } => from,
                 };
                 if steer {
-                    self.say(format!("↳ {} (from {who})", clean_line(&text)), Tone::Dim);
+                    let lines = self.transcript.steer(&text, Some(&who));
+                    self.print(lines);
                     return;
                 }
                 let names: Vec<String> = attachments
@@ -311,7 +312,8 @@ impl<W: Write> Ui<W> {
                             .unwrap_or_else(|| a.kind.clone())
                     })
                     .collect();
-                self.print(user_lines(&text, &names, Some(&who)));
+                let lines = self.transcript.user(&text, &names, Some(&who));
+                self.print(lines);
             }
             AgentEvent::PermissionModeChanged { mode } => {
                 let plan = mode == PermissionMode::Plan;
@@ -479,8 +481,19 @@ impl<W: Write> Ui<W> {
                 self.say(format!("⟲ compact: {}", clean_line(status)), tone);
                 self.show_turn_summary().await;
             }
+            Some(OutcomeAction::Fresh) if !outcome.is_error => {
+                self.transcript.reset();
+                self.status.context = None;
+                self.meter = Meter::default();
+                let _ = self.screen.clear();
+                self.say(
+                    "new chat · the agent keeps its memory and notebook · /clear all erases them",
+                    tone,
+                );
+            }
             Some(OutcomeAction::Clear) if !outcome.is_error => {
                 self.reload_after_clear().await;
+                let _ = self.screen.clear();
                 let history_result = self
                     .history_path
                     .as_ref()
@@ -515,7 +528,7 @@ impl<W: Write> Ui<W> {
                         Value::String(s) => s.clone(),
                         other => serde_json::to_string_pretty(other).unwrap_or_default(),
                     };
-                    self.print(
+                    self.report(
                         clean(&text)
                             .lines()
                             .map(|l| Line::new(l.to_string(), tone))

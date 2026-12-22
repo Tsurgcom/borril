@@ -1800,7 +1800,7 @@ impl BorrilStore for PostgresStore {
         verify_active_fence(&tx, &id_str, expected_fence).await?;
         tx.execute(
             "UPDATE instances
-             SET checkpoint_seq = $2, compaction_summary = $3,
+             SET checkpoint_seq = $2, compaction_summary = NULLIF($3::text, ''),
                  core_profile_baseline_json = $6, host_truth_baseline = $7,
                  thinking_floor_seq = $8, updated_at_ms = $4
              WHERE instance_id = $1 AND fence = $5 AND lifecycle = 'active'",

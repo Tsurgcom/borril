@@ -73,6 +73,7 @@ pub async fn run<W: Write>(
     let (jobs_tx, mut jobs_rx) = mpsc::unbounded_channel::<Job>();
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
     let (files_tx, mut files_rx) = mpsc::unbounded_channel::<Vec<String>>();
+    let (notes_tx, mut notes_rx) = mpsc::unbounded_channel::<Vec<String>>();
     let worker = tokio::spawn(async move {
         while let Some(job) = jobs_rx.recv().await {
             if done_tx.send(run_job(job).await).is_err() {
@@ -83,7 +84,7 @@ pub async fn run<W: Write>(
     let mut screen = Screen::new(out, cols, rows, opts.output, opts.theme.clone());
     screen.set_state(state.clone());
     screen.set_capabilities(opts.capabilities.clone());
-    let mut ui = Ui::new(screen, opts, jobs_tx, files_tx);
+    let mut ui = Ui::new(screen, opts, jobs_tx, files_tx, notes_tx);
     ui.show_wordmark();
     ui.draw()?;
     let mut keys = EventStream::new();
@@ -150,6 +151,10 @@ pub async fn run<W: Write>(
             }
             Some(files) = files_rx.recv() => {
                 ui.files_listed(files);
+                true
+            }
+            Some(notes) = notes_rx.recv() => {
+                ui.notes_listed(notes);
                 true
             }
             messages = state.background_panics() => {
@@ -237,7 +242,7 @@ impl<W: Write> Ui<W> {
             self.screen.follow();
         }
         self.on_action(action).await;
-        self.list_files();
+        self.list_mentions();
     }
 
     /// Gives the terminal to an errand and takes it back when that ends.
@@ -260,7 +265,7 @@ impl<W: Write> Ui<W> {
             Outcome::Edited(Ok(text)) => {
                 self.editor.set_text(&text);
                 self.sync_completions();
-                self.list_files();
+                self.list_mentions();
             }
             Outcome::Edited(Err(e)) => {
                 self.say(format!("✗ editor: {}", clean_line(&e)), Tone::Error);

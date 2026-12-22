@@ -377,6 +377,59 @@ async fn undo_and_redo_are_session_commands_that_report_what_stays_done() {
     rt.shutdown().await;
 }
 
+#[tokio::test]
+async fn clear_starts_a_new_chat_and_keeps_memory_across_a_restart() {
+    let path = temp_db();
+    let id = InstanceId::new("assistant", "fresh");
+    let cleared = |outcome: SessionInput| match outcome {
+        SessionInput::Command(outcome) => outcome.result["cleared"].as_bool().unwrap(),
+        SessionInput::Turn(_) => panic!("/clear is a session command"),
+    };
+    {
+        let store: Arc<dyn BorrilStore> = Arc::new(SqliteStore::open_file(&path).unwrap());
+        let (rt, provider) = runtime(store, vec![text("first"), text("second")]).await;
+        let session = rt.session("assistant", "fresh");
+        assert!(!cleared(session.submit("/clear").await.unwrap()));
+        rt.vault_insert(&VaultEntry {
+            id: "mem_clear".into(),
+            namespace: format!("vault:{}", id.canonical()),
+            category: "fact".into(),
+            content: "likes pineapple".into(),
+            source_turn_id: "t0".into(),
+            confidence: 1.0,
+            citation_count: 0,
+            last_cited_at_ms: None,
+            created_at_ms: 1,
+        })
+        .await
+        .unwrap();
+        assert_eq!(turn(&session, "OLD-CHAT-MARKER").await, "first");
+        assert!(cleared(session.submit("/clear").await.unwrap()));
+        assert!(!cleared(session.submit("/clear").await.unwrap()));
+        assert!(matches!(
+            session.submit("/undo").await,
+            Err(RuntimeError::HeadMoveRefused(_))
+        ));
+        assert_eq!(turn(&session, "new chat").await, "second");
+        assert!(!request(&provider, 1).contains("OLD-CHAT-MARKER"));
+        assert!(format!("{:?}", frame(&rt, "fresh").await).contains("OLD-CHAT-MARKER"));
+        assert_eq!(rt.vault_recall(&id, "pineapple", 5).await.unwrap().len(), 1);
+        rt.shutdown().await;
+    }
+    let store: Arc<dyn BorrilStore> = Arc::new(SqliteStore::open_file(&path).unwrap());
+    let (rt, provider) = runtime(store, vec![text("third")]).await;
+    assert_eq!(
+        turn(&rt.session("assistant", "fresh"), "back").await,
+        "third"
+    );
+    let seen = request(&provider, 0);
+    assert!(
+        seen.contains("new chat") && !seen.contains("OLD-CHAT-MARKER"),
+        "{seen}"
+    );
+    rt.shutdown().await;
+}
+
 fn large_turns() -> Vec<Vec<ProviderEvent>> {
     vec![
         text("first"),

@@ -72,7 +72,7 @@ borril run support.ts -m "Where is order A-1001?"
 ```
 
 ```text title="Output"
-⏺ lookup_order({"order_id":"A-1001"})
+● lookup_order({"order_id":"A-1001"})
 Order A-1001 shipped with DHL.
 borril: created support.borril.db to keep the users of support.py; keep it out of git with a `*.borril.db*` line in .gitignore
 ```
@@ -263,7 +263,7 @@ borril run support.ts -m "Refund A-1001, it arrived damaged"
 
 ```text title="Output"
 ⏸ Approve tool 'refund_order'?
-  ⏺ refund_order A-1001
+  ● refund_order A-1001
     {
       "order_id": "A-1001",
       "reason": "damaged"
@@ -286,7 +286,7 @@ borril run support.ts --approve
 ```
 
 ```text title="Output"
-⏺ refund_order({"order_id":"A-1001","reason":"damaged"})
+● refund_order({"order_id":"A-1001","reason":"damaged"})
 Refunded A-1001.
 ```
 
@@ -446,11 +446,14 @@ borril repl [OPTIONS] FILE
 
 ```text title="Output"
 ● support.py · agent support · user ada (login name) · support.borril.db
-/ for commands · @ for files · /help for keys · Ctrl+G edits in $VISUAL or $EDITOR
+/ for commands · @ for files · % for notebook documents · /help for keys
 ┄ earlier messages not shown ┄
+
 › Refund A-1001, it arrived damaged
-⏺ refund_order A-1001
+
+● refund_order A-1001
   ⎿ refunded A-1001
+
 Refunded A-1001.
 ›
 ```

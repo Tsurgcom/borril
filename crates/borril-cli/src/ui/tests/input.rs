@@ -124,9 +124,29 @@ fn a_drag_that_starts_outside_the_transcript_selects_nothing() {
         (MouseEventKind::Drag(MouseButton::Left), 0),
         (MouseEventKind::Up(MouseButton::Left), 0),
     ] {
-        assert!(!ui.on_mouse(mouse(kind, row)).unwrap());
+        ui.on_mouse(mouse(kind, row)).unwrap();
+        assert!(!ui.screen.selecting());
     }
     assert!(!writer.text().contains("\u{1b}]52;"));
+}
+
+#[test]
+fn a_click_in_the_message_moves_the_cursor_there() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (mut ui, _writer) = test_ui(Output::Full, 16);
+    ui.editor.set_text("first\nsecond");
+    drawn(&mut ui);
+    let mut reached = std::collections::BTreeSet::new();
+    for row in 0..16 {
+        for column in 0..80 {
+            let mut click = mouse(MouseEventKind::Down(MouseButton::Left), row);
+            click.column = column;
+            if ui.on_mouse(click).unwrap() {
+                reached.insert(ui.editor.cursor());
+            }
+        }
+    }
+    assert_eq!(reached, (0..=12).collect());
 }
 
 #[test]

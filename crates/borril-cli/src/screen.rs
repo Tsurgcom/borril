@@ -50,6 +50,8 @@ pub struct Live {
     pub status: Option<Line>,
     /// A word or two in the top border of the input box, in place of how many rows are below.
     pub note: Option<String>,
+    /// The approval mode, drawn at the right just above the input box.
+    pub mode: Option<Span>,
 }
 
 /// How the screen writes to the terminal.
@@ -211,6 +213,21 @@ impl<W: Write> Screen<W> {
                 }
                 View::Plain(log) => log.push(line),
             }
+        }
+    }
+
+    /// Whether the terminal is high enough for a row between the transcript and the input box,
+    /// where the approval mode is drawn.
+    pub fn has_gap(&self) -> bool {
+        self.rows >= layout::MIN_ROWS_FOR_BORDERS
+    }
+
+    /// The position in the input, in characters, that a cell of the input box showed in the
+    /// last frame, or `None` outside its text rows.
+    pub fn input_at(&self, col: u16, row: u16) -> Option<usize> {
+        match &self.view {
+            View::Full(full) => full.input_at(row.into(), col.into()),
+            View::Plain(_) => None,
         }
     }
 

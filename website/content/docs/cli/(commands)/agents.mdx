@@ -259,7 +259,7 @@ borril agents delete support.py --user ada --yes --json
 | --- | --- |
 | `user` | The user, or `null` with `--all-users`. |
 | `sandbox_root` | Where the deleted sessions' sandbox workspaces were removed. Workspaces under a root the host chose elsewhere stay. |
-| `left_behind` | Data outside the database that was kept, such as the coding agent's file checkpoints, which `/clear` in `borril agent` removes. |
+| `left_behind` | Data outside the database that was kept, such as the coding agent's file checkpoints, which `/clear all` in `borril agent` removes. |
 | `leftover_history_removed` | Sessions whose input history an earlier, interrupted delete left behind. |
 | `error` | Present when the deletion stopped partway. |
 | `history_errors` | Each session whose input history could not be removed, with the error. |

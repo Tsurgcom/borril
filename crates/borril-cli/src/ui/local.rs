@@ -28,7 +28,7 @@ impl<W: Write> Ui<W> {
                 if self.plan {
                     status.mode = Some(PermissionMode::Plan);
                 }
-                self.print(status_report(&status, borril_runtime::time::now_epoch_ms()));
+                self.report(status_report(&status, borril_runtime::time::now_epoch_ms()));
             }
             Ok(None) => self.say(
                 format!("nothing stored for {} yet", clean_line(&self.user())),
@@ -66,7 +66,8 @@ impl<W: Write> Ui<W> {
         };
         if let Ok(Some(info)) = session.inspect().await {
             self.take_status(&info);
-            self.print(vec![self.turn_summary()]);
+            let lines = self.transcript.note(self.turn_summary());
+            self.print(lines);
         }
     }
 
@@ -74,7 +75,7 @@ impl<W: Write> Ui<W> {
         let cols = self.screen.cols().saturating_sub(1).max(20);
         let raw = rest.trim().trim_start_matches('/');
         if raw.is_empty() {
-            self.print(help_lines(&self.commands, cols));
+            self.report(help_lines(&self.commands, cols));
             return;
         }
         let name = match raw.to_ascii_lowercase() {
@@ -82,14 +83,14 @@ impl<W: Write> Ui<W> {
             name => name,
         };
         match self.commands.iter().find(|c| c.name == name) {
-            Some(command) => self.print(command_help(&[command], cols)),
+            Some(command) => self.report(command_help(&[command], cols)),
             None => self.say(format!("✗ unknown command /{raw}"), Tone::Error),
         }
     }
 
     pub(super) fn expand(&mut self, back: usize) {
         match self.transcript.expand(back) {
-            Some(lines) => self.print(lines),
+            Some(lines) => self.report(lines),
             None => self.say("no tool output to expand", Tone::Dim),
         }
     }
@@ -117,11 +118,27 @@ impl<W: Write> Ui<W> {
                 let refusal = self.refusal();
                 self.say(refusal, Tone::Notice);
             }
-            LocalAction::Clear if self.writable() => self.set_mode(Mode::ConfirmDelete),
-            LocalAction::Clear => {
+            LocalAction::Clear if !self.writable() => {
                 let refusal = self.refusal();
                 self.say(refusal, Tone::Notice);
             }
+            LocalAction::Clear => match rest.trim().to_ascii_lowercase().as_str() {
+                "" => {
+                    let Some(session) = self.session.clone() else {
+                        return true;
+                    };
+                    if self.busy() {
+                        self.say("/clear runs when the turn ends", Tone::Dim);
+                    }
+                    self.activity = "running /clear".into();
+                    self.queue_job(Job::AfterTurn(session, "/clear".into()));
+                }
+                "all" => self.set_mode(Mode::ConfirmDelete),
+                _ => self.say(
+                    "✗ /clear starts a new chat; /clear all also erases the agent's memory",
+                    Tone::Error,
+                ),
+            },
             LocalAction::Connect if !self.writable() => {
                 let refusal = self.refusal();
                 self.say(refusal, Tone::Notice);
@@ -186,7 +203,7 @@ impl<W: Write> Ui<W> {
                     "  /theme NAME switches this chat · set [ui] theme or BORRIL_THEME to keep it",
                     Tone::Dim,
                 ));
-                self.print(lines);
+                self.report(lines);
             }
             Ok(ThemeCommand::Select(theme)) => {
                 let name = theme.name;

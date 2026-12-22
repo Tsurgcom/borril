@@ -55,7 +55,7 @@ impl<W: Write> Ui<W> {
                                 ),
                             ]));
                         }
-                        self.print(lines);
+                        self.report(lines);
                     }
                     Err(e) => self.say(format!("✗ /notebook list: {}", clean_line(&e)), Tone::Error),
                 }
@@ -97,7 +97,7 @@ impl<W: Write> Ui<W> {
                                 ]));
                             }
                         }
-                        self.print(lines);
+                        self.report(lines);
                     }
                     Ok(None) => self.say(
                         format!("notebook document {} not found", clean_line(target)),
@@ -156,6 +156,7 @@ impl<W: Write> Ui<W> {
                 }
                 match session.notebook_delete(target).await {
                     Ok(true) => {
+                        self.editor.files_changed();
                         self.say(format!("deleted notebook document {}", clean_line(target)), Tone::Dim)
                     }
                     Ok(false) => self.say(

@@ -551,7 +551,7 @@ async fn lines_typed_before_ready_never_answer_a_dialog_they_did_not_see() {
         .await
         .unwrap();
     let (mut ui, writer, mut jobs_rx) = test_ui_with_jobs(Output::Plain, 24);
-    ui.pending.push_back(Action::Submit("/clear".into()));
+    ui.pending.push_back(Action::Submit("/clear all".into()));
     ui.pending.push_back(Action::Submit("y".into()));
     ui.pending.push_back(Action::Queue("later".into()));
     ui.on_ready(crate::ui::Ready {

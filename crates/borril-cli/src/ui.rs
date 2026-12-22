@@ -81,6 +81,8 @@ struct Ui<W: Write> {
     jobs: mpsc::UnboundedSender<Job>,
     files: mpsc::UnboundedSender<Vec<String>>,
     listing_files: bool,
+    notes: mpsc::UnboundedSender<Vec<String>>,
+    listing_notes: bool,
     last_interrupt: Option<Instant>,
     last_click: Option<(Instant, u16, u16)>,
     note: Option<(&'static str, Instant)>,
@@ -104,6 +106,7 @@ impl<W: Write> Ui<W> {
         opts: UiOptions,
         jobs: mpsc::UnboundedSender<Job>,
         files: mpsc::UnboundedSender<Vec<String>>,
+        notes: mpsc::UnboundedSender<Vec<String>>,
     ) -> Self {
         let mut editor = Editor::new();
         editor.set_completion(opts.output == Output::Full);
@@ -134,6 +137,8 @@ impl<W: Write> Ui<W> {
             jobs,
             files,
             listing_files: false,
+            notes,
+            listing_notes: false,
             last_interrupt: None,
             last_click: None,
             note: None,
@@ -152,7 +157,14 @@ impl<W: Write> Ui<W> {
     }
 
     fn say(&mut self, text: impl Into<String>, tone: Tone) {
-        self.screen.print([notice(&text.into(), tone)]);
+        let lines = self.transcript.note(notice(&text.into(), tone));
+        self.print(lines);
+    }
+
+    /// Prints lines that stand on their own, set apart from what comes before and after.
+    fn report(&mut self, lines: Vec<Line>) {
+        let lines = self.transcript.report(lines);
+        self.print(lines);
     }
 
     fn busy(&self) -> bool {

@@ -60,7 +60,7 @@ impl Painter {
             }
         }
         let color = match back {
-            None => self.theme.color(style.hue),
+            None => self.theme.ink(style.hue, colors, light),
             Some(_) if colors == Colors::Basic => None,
             Some(_) => self.theme.color_on_background(style.hue, light),
         };

@@ -84,12 +84,19 @@ impl<W: Write> Ui<W> {
             menu: menu.map_or_else(Block::default, |menu| menu_block(&menu, self.text_cols())),
             status: (full && self.session.is_some()).then(|| self.status_line()),
             note: self.note.map(|(note, _)| note.to_string()),
+            mode: self.mode_badge(),
         };
         self.screen.set_live(live);
     }
 
     fn text_cols(&self) -> usize {
         self.screen.cols().saturating_sub(1)
+    }
+
+    /// The approval mode drawn above the input box, on a terminal high enough for it.
+    fn mode_badge(&self) -> Option<Span> {
+        crate::status::mode_badge(self.status.mode, self.accept_edits_on() == Some(true))
+            .filter(|_| self.session.is_some() && self.screen.has_gap())
     }
 
     fn dock(&self, full: bool) -> Block {
@@ -126,13 +133,18 @@ impl<W: Write> Ui<W> {
             elapsed.as_secs(),
             self.order.len().saturating_sub(1),
             (elapsed.as_millis() / DOT_FRAME.as_millis()) as usize,
-            self.text_cols(),
+            self.mode_badge().map_or(self.text_cols(), |badge| {
+                self.text_cols().saturating_sub(width(&badge.text) + 2)
+            }),
         )
     }
 
     fn status_line(&self) -> Line {
         let mut status = self.status.clone();
         status.read_only = !self.writable();
+        if self.screen.has_gap() {
+            status.mode = None;
+        }
         if self.busy() {
             status.turn_usd = Some(self.meter.turn_cost_usd);
             status.context = self.meter.context.or(status.context);

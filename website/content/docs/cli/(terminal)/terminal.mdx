@@ -13,13 +13,16 @@ description: Keys, slash commands, file mentions, approvals, dialogs, undo and s
 ██████▀ ▀█████▀ ██     ██     ██ ██
 
 ● support.py · agent support · user ada (login name) · support.borril.db
-/ for commands · @ for files · /help for keys · Ctrl+G edits in $VISUAL or $EDITOR
+/ for commands · @ for files · % for notebook documents · /help for keys
 ┄ earlier messages not shown ┄
-› Refund A-1001, it arrived damaged
-⏺ refund_order A-1001
-  ⎿ refunded A-1001
-Refunded A-1001.
 
+› Refund A-1001, it arrived damaged
+
+● refund_order A-1001
+  ⎿ refunded A-1001
+
+Refunded A-1001.
+                                                                          auto
 ┌─────┬──────────────────────────────────────────────────────────────────────┐
 │ ada : Send a message to support                                            │
 └─────┴──────────────────────────────────────────────────────────────────────┘
@@ -33,11 +36,13 @@ Opening an agent shows:
 - The last few exchanges, with a marker when older messages are not shown. A new conversation shows a one-line welcome instead.
 - Any pending approval.
 
-One empty row separates the conversation from the box and from any menu, question or status line open above it. A terminal shorter than eight rows drops that row and the box's outline.
+Your messages have a background of their own, and an empty row sets apart messages, replies, tool calls with output and notes.
+
+One row separates the conversation from the box and from any menu, question or status line open above it. A permission mode other than `ask` shows at its right end, such as `auto` or `plan mode`. A terminal shorter than eight rows drops that row and the box's outline.
 
 The input box spans the terminal's width less one column and grows with a multi-line message up to about two fifths of the terminal's height, then scrolls inside so the cursor stays visible.
 
-Its first cell is your user name, shortened with `…` in the middle when it is longer than 24 columns. Messages and answers from another terminal show the same name, or `another terminal` when they are yours.
+Its first cell is your user name, shortened with `…` in the middle when it is longer than 24 columns. Messages and answers from another terminal show the same name, or `another terminal` when they are yours and arrive while you watch.
 
 While the agent works, a dot above the box alternates between `●` and `○`, followed by what the agent is doing and for how long.
 
@@ -77,7 +82,7 @@ set -s extended-keys-format csi-u
 | Ctrl+Z / Ctrl+Y | Undo / redo the input. |
 | Ctrl+P / Ctrl+N | Recall earlier / later messages. |
 
-Input history is kept between sessions per agent, user and database, except for `/connect` lines that carry keys. `/clear` removes it.
+Input history is kept between sessions per agent, user and database, except for `/connect` lines that carry keys. `/clear all` removes it.
 
 ### Scrolling
 
@@ -109,6 +114,7 @@ The text reaches the clipboard through your terminal (OSC 52). Some terminals as
 
 | Key | Action |
 | --- | --- |
+| Click in the message | Move the cursor there. |
 | ←, →, Ctrl+B, Ctrl+F | Move one character. |
 | Ctrl+←, Ctrl+→, Alt+B, Alt+F | Move one word. |
 | Home, End, Ctrl+A, Ctrl+E | Move to the start or end of the line. |
@@ -122,7 +128,9 @@ The text reaches the clipboard through your terminal (OSC 52). Some terminals as
 
 ### Menus and placeholders
 
-- Type `/` anywhere after whitespace to complete a slash command in place. Completion replaces only the token under the cursor, so several leading commands such as `/skill-a /skill-b ...` can each be completed on one line.
+- Type `/` at the start of a message to complete a slash command, `@` at the start of a word for a [file](#mentioning-files), and `%` for a [notebook document](#mentioning-notebook-documents). In the middle of a word they are plain text.
+- After a command, `/` completes the next one, so commands such as `/skill-a /skill-b ...` can each be completed on one line.
+- A menu closes when nothing matches, and a line that starts with an unknown command is sent as a message.
 - A command that takes arguments shows its argument hint as a placeholder until you type one.
 - Selectors show their choices in the argument menu, filtered by what you type without reordering. Each has its own order: alphabetical for themes and models, none to adaptive for effort, ask/auto/allow-all for approvals.
 - ↑/↓ move the highlighted row, and Tab or Enter fills it into the input. Enter submits instead when what you typed already matches the choice exactly.
@@ -137,7 +145,7 @@ Type `/` to open the command menu. `/help` groups the commands and keys in wrapp
 Commands
   /approvals [ask|auto|allow-all]
                       Choose what needs approval: ask, auto or allow-all
-  /clear              Clear this agent's conversation and memory
+  /clear [all]        Start a new chat and keep the memory; /clear all erases that too
   /compact [instructions]
                       Summarize older history now
   /connect            Store a model provider's API key and use it; the key is asked for,
@@ -167,12 +175,13 @@ Keys
 | `/undo [n]` | Take back the last `n` turns, 1 by default. Tool side effects stay done, and the terminal lists the calls that ran. |
 | `/redo` | Bring back what the last `/undo` took back. |
 | `/export` | Export everything stored for this conversation to a new `borril-export-USER-TIME.json` in the current directory, readable only by you, and print its full path. Writes nothing when nothing is stored yet. |
-| `/clear` | Ask for confirmation, then delete this user's conversation, memory and persisted input history. The same agent continues empty. |
+| `/clear` | Start a new chat: empty the screen and the model's context. The agent keeps its memory and notebook. Earlier turns stay in the database, but can't be undone. |
+| `/clear all` | Ask for confirmation, then delete this user's conversation, memory, notebook and persisted input history. The same agent continues empty. |
 | `/plan` | Toggle plan mode: the agent reads and proposes a plan and changes nothing until you approve it. |
 | `/notebook [subcommand]` | Manage the session notebook: `list [prefix]`, `read PATH`, `pin PATH`, `unpin PATH` or `delete PATH`. |
 | `/expand [n]` | Print the full output of a tool call; 1 is the latest. |
 
-Session commands such as `/compact`, `/undo`, `/redo` and `/export` typed during a turn wait until the agent has no running or queued turn, because you mean the conversation as it stands once the reply ends.
+Session commands such as `/clear`, `/compact`, `/undo`, `/redo` and `/export` typed during a turn wait until the agent has no running or queued turn, because you mean the conversation as it stands once the reply ends.
 
 ### `/model` and `/status`
 
@@ -202,7 +211,7 @@ An agent's own commands (prompt templates, skills and handlers registered by the
 Each agent keeps one conversation per user, so `/new`, `/fork`, `/sessions`, `/resume` and `/delete` are not available:
 
 ```text title="Output"
-/new is not available here: each agent keeps one conversation per user; /clear empties it
+/new is not available here: each agent keeps one conversation per user; /clear starts it afresh
 ```
 
 ### Read-only views
@@ -246,6 +255,18 @@ A file the coding agent's [secret files](/docs/cli/coding-agent#secret-files) co
 
 A file that is too large, unreadable, or neither text nor a supported image is skipped with a warning, and the message is sent without it.
 
+## Mentioning notebook documents
+
+`borril agent` and `borril chat` give the agent a notebook, where it keeps text documents of its own. Type `%` to attach one to your message:
+
+```text
+› Shorten the second verse of %/poem.md
+```
+
+- `%poem` works too, as the path or the path without `.md`.
+- The document is attached as a file is, with credentials masked. A word such as `%later` that names no document stays plain text.
+- `/notebook` lists, prints, pins and deletes documents.
+
 ## Approvals
 
 A tool call that needs a person's approval, under the session's [permission mode](/docs/concepts/permissions#permission-modes), suspends the turn.
@@ -254,7 +275,7 @@ The terminal shows the call and its arguments once, or its diff for an edit, the
 
 ```text
 ? Approve tool 'refund_order'?
-  ⏺ refund_order A-1001
+  ● refund_order A-1001
     {
       "order_id": "A-1001",
       "reason": "damaged"
@@ -263,7 +284,7 @@ The terminal shows the call and its arguments once, or its diff for an edit, the
     2. Approve and allow similar calls · Run it, and run matching calls in this conversation without asking.
   ▸ 3. Reject · Don't run it. Your words, if any, tell the model why.
 approve? y / n [reason] / a / e · 1-3 or ↑↓/Enter › y
-⏺ refund_order A-1001 · 2ms
+● refund_order A-1001 · 2ms
   ⎿ refunded A-1001
 Refunded A-1001.
 ```
@@ -344,10 +365,10 @@ In `borril agent`, when the turns you undid changed files, the terminal offers t
 
 ## Output
 
-Replies render as Markdown once each block is complete, with code highlighted line by line. Prose wraps between words. Code wraps at the terminal's edge, exactly as written.
+Replies render as Markdown once each block is complete, with code highlighted line by line. Prose wraps between words. Code wraps at the terminal's edge, exactly as written, and its ```` ``` ```` lines are left out.
 
 - Tool calls are compact blocks of a header, a few lines of output or a short diff. `/expand` or Ctrl+O prints one in full.
-- Diffs, in tool calls, approvals and ```` ```diff ```` blocks alike, mark added and removed lines with a dark or pale background across the row, as well as with `+` and `-`. Tool calls and approvals highlight the code by the file's name.
+- Diffs, in tool calls, approvals and ```` ```diff ```` blocks alike, mark added and removed lines with a green or red background across the row, stronger behind the line number and the `+` or `-`. Tool calls and approvals highlight the code by the file's name.
 - Links print their URL beside their text, reference-style links included. A paragraph whose `[text][label]` link is defined further down waits until the definition arrives.
 - The terminal strips control and escape sequences from all model, tool and host text, so that text can't move the cursor or rewrite the screen.
 
@@ -362,7 +383,7 @@ With `NO_COLOR` set, or `TERM=dumb`, the terminal prints plain appended text wit
 
 ## Themes
 
-The default theme uses your terminal's own sixteen ANSI colours. To switch to a named 256-colour preset during a session, use `/theme`:
+The default theme uses your terminal's own sixteen ANSI colours, with a violet for code and backgrounds for your messages and diffs where the terminal has more. To switch to a named 256-colour preset during a session, use `/theme`:
 
 - `/theme` opens a selector, or lists the presets in plain output.
 - `/theme NAME` switches directly.
@@ -383,7 +404,7 @@ An interactive session resolves the theme before asking for credentials or start
 The status bar is the bottom row, below the input box. A tall menu or dialog never pushes it or the box off screen. In order, it shows:
 
 1. The model and reasoning effort.
-2. A non-default permission mode: `plan mode`, `allow-all` or `auto`.
+2. A non-default permission mode, when there is no row above the box to show it.
 3. Context use, as `ctx N%`.
 4. The turn's and the session's cost, when nonzero.
 5. The `read-only` and `⇄ attached` badges.
@@ -393,7 +414,7 @@ When the bar does not fit, it drops the turn cost first, then the session cost, 
 
 ## Shell completions
 
-`borril completions SHELL` prints a completion script for `bash`, `elvish`, `fish`, `powershell` or `zsh`:
+The [installer](/docs/installation#command-line) sets up Tab completion for the `borril` command in bash and fish. For another shell, or after installing another way, `borril completions SHELL` prints a script for `bash`, `elvish`, `fish`, `powershell` or `zsh`:
 
 ```sh
 borril completions bash > ~/.local/share/bash-completion/completions/borril

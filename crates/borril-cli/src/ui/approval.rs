@@ -87,7 +87,7 @@ pub(super) fn approval_lines_inner(
         .cloned()
         .unwrap_or(Value::Null);
     let mut header = vec![
-        Span::new("  ⏺ ", Style::hue(Hue::Warn)),
+        Span::new("  ● ", Style::hue(Hue::Warn)),
         Span::new(clean_line(&name), Style::hue(Hue::Tool).bold()),
     ];
     if let Some(preview) = file_preview(&name, &args, root) {

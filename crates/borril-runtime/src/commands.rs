@@ -66,6 +66,7 @@ pub struct CommandInfo {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SessionAction {
+    Clear,
     Compact,
     New,
     Fork,
@@ -448,6 +449,12 @@ fn builtins() -> Vec<Command> {
     );
     effort.info.arg_hint = Some("<effort>".into());
     vec![
+        builtin(
+            "clear",
+            "Start afresh: the agent forgets this chat and keeps its memory",
+            Session,
+            CommandAction::Session(SessionAction::Clear),
+        ),
         compact,
         undo,
         builtin(
@@ -924,6 +931,10 @@ impl BorrilRuntime {
         outcome: &mut CommandOutcome,
     ) -> Result<(), RuntimeError> {
         match action {
+            SessionAction::Clear => {
+                let cleared = self.clear(instance_id).await?;
+                outcome.result = json!({ "cleared": cleared });
+            }
             SessionAction::Compact => {
                 let instructions = args
                     .get("instructions")

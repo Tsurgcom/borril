@@ -1,4 +1,5 @@
-//! Scrolling keys, the mouse, pastes and the project files `@` completes.
+//! Scrolling keys, the mouse, pastes, and the project files and notebook documents that `@`
+//! and `%` complete.
 
 use super::Ui;
 use crate::mention;
@@ -44,7 +45,8 @@ impl<W: Write> Ui<W> {
     /// Handles the mouse, and returns whether there may be something to draw.
     ///
     /// A selection being dragged keeps the mouse until the button is released, wherever the
-    /// pointer goes; otherwise the menu takes what happens over it.
+    /// pointer goes; otherwise the menu takes what happens over it, and a click in the input
+    /// box moves its cursor.
     pub(super) fn on_mouse(&mut self, mouse: MouseEvent) -> std::io::Result<bool> {
         if self.opts.output == Output::Plain {
             return Ok(false);
@@ -63,7 +65,18 @@ impl<W: Write> Ui<W> {
                 let word = self.is_double_click(mouse.column, mouse.row);
                 self.screen.select_start(mouse.column, mouse.row, word);
             }
-            (MouseEventKind::Down(_), _) if selecting => self.screen.clear_selection(),
+            (MouseEventKind::Down(button), _) => {
+                if selecting {
+                    self.screen.clear_selection();
+                }
+                let clicked = (button == MouseButton::Left)
+                    .then(|| self.screen.input_at(mouse.column, mouse.row))
+                    .flatten();
+                if let Some(at) = clicked {
+                    self.editor.click(at);
+                }
+                return Ok(selecting || clicked.is_some());
+            }
             _ => return Ok(false),
         }
         Ok(true)
@@ -111,7 +124,34 @@ impl<W: Write> Ui<W> {
     pub(super) fn on_paste(&mut self, text: &str) {
         self.editor.paste(text);
         self.sync_completions();
+        self.list_mentions();
+    }
+
+    /// Lists what the mention being typed completes from: files after `@`, notebook documents
+    /// after `%`.
+    pub(super) fn list_mentions(&mut self) {
         self.list_files();
+        self.list_notes();
+    }
+
+    pub(super) fn notes_listed(&mut self, notes: Vec<String>) {
+        self.listing_notes = false;
+        self.editor.set_notes(notes);
+    }
+
+    fn list_notes(&mut self) {
+        if self.listing_notes || !self.editor.wants_notes() {
+            return;
+        }
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        self.listing_notes = true;
+        let notes = self.notes.clone();
+        tokio::spawn(async move {
+            let entries = session.notebook_list(None).await.unwrap_or_default();
+            let _ = notes.send(entries.into_iter().map(|entry| entry.path).collect());
+        });
     }
 
     pub(super) fn files_listed(&mut self, files: Vec<String>) {
@@ -119,7 +159,7 @@ impl<W: Write> Ui<W> {
         self.editor.set_files(files);
     }
 
-    pub(super) fn list_files(&mut self) {
+    fn list_files(&mut self) {
         if self.listing_files || !self.editor.wants_files() {
             return;
         }

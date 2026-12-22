@@ -143,7 +143,7 @@ Conversations are SQLite databases. The CLI picks a data folder in this order:
 | `history/USER-HASH.jsonl` | Input history for one agent, user and database, so arrow keys recall earlier lines between sessions. |
 
 - Borril creates these folders private to your user. Each SQLite database has a `.lock` file and WAL files beside it.
-- History files never hold `/connect` lines with keys. `/clear` or `borril agents delete` removes the history of that conversation.
+- History files never hold `/connect` lines with keys. `/clear all` or `borril agents delete` removes the history of that conversation.
 
 ### Agents defined in a file
 

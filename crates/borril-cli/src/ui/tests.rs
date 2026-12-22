@@ -262,6 +262,7 @@ fn test_ui_with_jobs(
     let screen = Screen::new(writer.clone(), 80, rows, output, Theme::default());
     let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
     let (files, _) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
+    let (notes, _) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
     let opts = UiOptions {
         reasoning: false,
         tools: false,
@@ -278,7 +279,7 @@ fn test_ui_with_jobs(
         capabilities: crate::terminfo::Capabilities::default(),
         tmux: false,
     };
-    let mut ui = Ui::new(screen, opts, jobs, files);
+    let mut ui = Ui::new(screen, opts, jobs, files, notes);
     ui.editor.set_menu_rows(rows.saturating_sub(4));
     (ui, writer, jobs_rx)
 }

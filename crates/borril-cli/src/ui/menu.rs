@@ -48,11 +48,16 @@ fn item_line(menu: &Menu, item: &MenuItem, selected: bool, cols: usize) -> Line 
         (Span::new("  ", muted), Style::default().bold(), muted)
     };
     let name = clean_line(&item.name);
-    if menu.kind == MenuKind::File {
+    if matches!(menu.kind, MenuKind::File | MenuKind::Note) {
         let file = name.rfind('/').map_or(0, |slash| slash + 1);
+        let root = if menu.kind == MenuKind::Note {
+            "%/"
+        } else {
+            ""
+        };
         return Line::styled(vec![
             marker,
-            Span::new(&name[..file], muted),
+            Span::new(format!("{root}{}", &name[..file]), muted),
             Span::new(&name[file..], name_style),
         ]);
     }

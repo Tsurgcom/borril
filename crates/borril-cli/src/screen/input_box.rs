@@ -3,7 +3,7 @@
 use super::Live;
 use super::line::{Flow, Row, Span, push_spaces, row_width};
 use super::wrap::{build_rows, columns_between, row_ranges};
-use crate::graphemes::width;
+use crate::graphemes::{clusters, width};
 use crate::identity::shorten_middle;
 use crate::theme::{Hue, Style};
 use std::ops::Range;
@@ -21,7 +21,48 @@ pub(super) struct InputBox {
     pub cursor_row: usize,
     /// The cursor's column.
     pub cursor_col: usize,
+    /// Where each character of the draft is drawn.
+    pub places: Places,
     label_room: usize,
+}
+
+/// A row of the draft: the first character it shows, its text, and whether the same line goes
+/// on in the next row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Cell {
+    from: usize,
+    text: String,
+    goes_on: bool,
+}
+
+/// Where the characters of the draft are drawn, relative to the box.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Places {
+    first_row: usize,
+    left: usize,
+    cols: usize,
+    cells: Vec<Cell>,
+}
+
+impl Places {
+    /// The position in the draft, in characters, a click at a cell of the box puts the cursor
+    /// at, or `None` on its outline.
+    pub fn char_at(&self, row: usize, col: usize) -> Option<usize> {
+        let cell = self.cells.get(row.checked_sub(self.first_row)?)?;
+        let mut left = col.saturating_sub(self.left);
+        let mut at = cell.from;
+        let mut last = at;
+        for cluster in clusters(&cell.text) {
+            let columns = columns_between(cluster, 0..cluster.len(), self.cols);
+            if left < columns {
+                return Some(at);
+            }
+            left -= columns;
+            last = at;
+            at += cluster.chars().count();
+        }
+        Some(if cell.goes_on { last } else { at })
+    }
 }
 
 impl InputBox {
@@ -45,7 +86,8 @@ impl InputBox {
 /// Lays out the input box `cols` columns wide with at most `max_text` rows of text.
 ///
 /// With `borders` the box is the outline of a name cell and a text cell, joined where the `:`
-/// after the name sits; continuation rows line up under the text. A name that leaves no room
+/// after the name sits while the text takes one row, and a plain outline once it takes more;
+/// continuation rows line up under the text. A name that leaves no room
 /// for text is shortened, then dropped. The text scrolls inside the box to keep the cursor
 /// visible. Without borders the box is its text rows only, led by the name and `:`.
 pub(super) fn input_box(live: &Live, cols: usize, max_text: usize, borders: bool) -> InputBox {
@@ -66,9 +108,14 @@ pub(super) fn input_box(live: &Live, cols: usize, max_text: usize, borders: bool
             BORDER,
         )]
     };
+    let (above, below) = if draft.rows.len() > 1 {
+        ("─", "─")
+    } else {
+        ("┬", "┴")
+    };
     let mut rows = Vec::with_capacity(draft.rows.len() + 2);
     if borders {
-        rows.push(edge("┌", "┬", "┐"));
+        rows.push(edge("┌", above, "┐"));
     }
     for (index, text) in draft.rows.into_iter().enumerate() {
         let mut row = Row::new();
@@ -92,12 +139,18 @@ pub(super) fn input_box(live: &Live, cols: usize, max_text: usize, borders: bool
         rows.push(row);
     }
     if borders {
-        rows.push(edge("└", "┴", "┘"));
+        rows.push(edge("└", below, "┘"));
     }
     InputBox {
         rows,
         cursor_row: usize::from(borders) + draft.cursor.0,
         cursor_col: frame / 2 + lead + draft.cursor.1,
+        places: Places {
+            first_row: usize::from(borders),
+            left: frame / 2 + lead,
+            cols: text_cols,
+            cells: draft.cells,
+        },
         label_room: if borders { cols - 2 - lead } else { 0 },
     }
 }
@@ -116,11 +169,13 @@ fn fitting_name(name: &str, cols: usize) -> String {
 struct Draft {
     rows: Vec<Row>,
     cursor: (usize, usize),
+    cells: Vec<Cell>,
 }
 
 struct DraftRow {
     line: usize,
     range: Range<usize>,
+    typed: Range<usize>,
 }
 
 fn draft(live: &Live, cols: usize, max_rows: usize) -> Draft {
@@ -150,11 +205,11 @@ fn draft(live: &Live, cols: usize, max_rows: usize) -> Draft {
             let (row, column) = cursor_cell(line, &mut ranges, cursor - start, cols);
             cursor_at = (rows.len() + row, column);
         }
-        rows.extend(
-            ranges
-                .into_iter()
-                .map(|range| DraftRow { line: index, range }),
-        );
+        rows.extend(ranges.into_iter().map(|range| DraftRow {
+            line: index,
+            typed: start + range.start.min(typed.len())..start + range.end.min(typed.len()),
+            range,
+        }));
         start += typed.len() + 1;
     }
 
@@ -163,6 +218,17 @@ fn draft(live: &Live, cols: usize, max_rows: usize) -> Draft {
         .0
         .saturating_sub(visible - 1)
         .min(rows.len() - visible);
+    let cells = (first..first + visible)
+        .map(|index| {
+            let row = &rows[index];
+            let next = rows.get(index + 1).filter(|next| next.line == row.line);
+            Cell {
+                from: live.input[..row.typed.start].chars().count(),
+                text: live.input[row.typed.clone()].to_string(),
+                goes_on: next.is_some_and(|next| !next.typed.is_empty()),
+            }
+        })
+        .collect();
     let shown = rows[first..first + visible]
         .chunk_by(|a, b| a.line == b.line)
         .flat_map(|rows| {
@@ -179,6 +245,7 @@ fn draft(live: &Live, cols: usize, max_rows: usize) -> Draft {
     Draft {
         rows: shown,
         cursor: (cursor_at.0 - first, cursor_at.1),
+        cells,
     }
 }
 

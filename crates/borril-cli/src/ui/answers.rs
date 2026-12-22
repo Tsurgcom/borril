@@ -51,7 +51,7 @@ impl<W: Write> Ui<W> {
                 self.transcript.highlighter(),
             ),
         };
-        self.print(lines);
+        self.report(lines);
         if let Some(view) = &view {
             let approval = is_approval_kind(&interaction.kind);
             if !self.writable() {
