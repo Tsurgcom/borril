@@ -15,6 +15,7 @@ pub mod credentials;
 pub mod dialog;
 pub mod diff;
 pub mod editor;
+pub mod graphemes;
 pub mod highlight;
 pub mod history;
 pub mod host;

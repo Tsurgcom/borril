@@ -1,9 +1,9 @@
 //! What the terminal can draw: its character set for lines and marks, read from the locale and
 //! the compiled terminfo entry, and how many colours it has.
 
+use crate::graphemes::{clusters, columns};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use unicode_width::UnicodeWidthChar;
 
 const MAGIC_16: i16 = 0o432;
 const MAGIC_32: i16 = 0o1036;
@@ -198,31 +198,66 @@ pub struct Acs {
     map: HashMap<char, u8>,
 }
 
-fn vt100_name(c: char) -> Option<u8> {
-    Some(match c {
-        '┌' | '╭' => b'l',
-        '┐' | '╮' => b'k',
-        '└' | '╰' | '⎿' => b'm',
-        '┘' | '╯' => b'j',
-        '─' | '┄' | '╌' => b'q',
-        '│' | '┆' | '╎' => b'x',
-        '┬' => b'w',
-        '┴' => b'v',
-        '├' => b't',
-        '┤' => b'u',
-        '┼' => b'n',
-        '·' | '●' | '⏺' | '•' => b'~',
-        '◆' => b'`',
-        '≤' => b'y',
-        '≥' => b'z',
-        '≠' => b'|',
-        '←' => b',',
-        '→' => b'+',
-        '↓' => b'.',
-        '↑' => b'-',
-        _ => return None,
-    })
+struct Mark {
+    chars: &'static str,
+    vt100: Option<u8>,
+    ascii: u8,
 }
+
+const fn drawn(chars: &'static str, vt100: u8, ascii: u8) -> Mark {
+    Mark {
+        chars,
+        vt100: Some(vt100),
+        ascii,
+    }
+}
+
+const fn typed(chars: &'static str, ascii: u8) -> Mark {
+    Mark {
+        chars,
+        vt100: None,
+        ascii,
+    }
+}
+
+const MARKS: &[Mark] = &[
+    drawn("┌╭", b'l', b'+'),
+    drawn("┐╮", b'k', b'+'),
+    drawn("└╰", b'm', b'+'),
+    drawn("⎿", b'm', b'`'),
+    drawn("┘╯", b'j', b'+'),
+    drawn("─┄╌", b'q', b'-'),
+    drawn("│┆╎", b'x', b'|'),
+    drawn("┬", b'w', b'+'),
+    drawn("┴", b'v', b'+'),
+    drawn("├", b't', b'+'),
+    drawn("┤", b'u', b'+'),
+    drawn("┼", b'n', b'+'),
+    drawn("·", b'~', b'.'),
+    drawn("●⏺•", b'~', b'*'),
+    drawn("◆", b'`', b'*'),
+    drawn("≤", b'y', b'<'),
+    drawn("≥", b'z', b'>'),
+    drawn("≠", b'|', b'#'),
+    drawn("←", b',', b'<'),
+    drawn("→", b'+', b'>'),
+    drawn("↓", b'.', b'v'),
+    drawn("↑", b'-', b'^'),
+    typed("○", b'o'),
+    typed("›↳▸↷", b'>'),
+    typed("↶", b'<'),
+    typed("…↵␤", b'~'),
+    typed("✓", b'+'),
+    typed("✗×", b'x'),
+    typed("⚠", b'!'),
+    typed("⇄", b'='),
+    typed("⟲", b'@'),
+    typed("⋮", b':'),
+    typed("–—", b'-'),
+    typed("‘’", b'\''),
+    typed("“”", b'"'),
+    typed("\u{a0}", b' '),
+];
 
 impl Acs {
     /// Builds the character set from `smacs`, `rmacs`, `acsc` and `enacs`, or `None` when the
@@ -230,18 +265,16 @@ impl Acs {
     pub fn from_terminfo(info: &Terminfo) -> Option<Self> {
         let enter = info.smacs.clone()?;
         let exit = info.rmacs.clone()?;
-        let pairs = info.acsc.as_ref()?;
-        let mut drawn: HashMap<u8, u8> = HashMap::new();
-        for [shown, drawn_as] in pairs.as_chunks::<2>().0 {
-            drawn.insert(*shown, *drawn_as);
-        }
+        let pairs = info.acsc.as_ref()?.as_chunks::<2>().0;
         let mut map = HashMap::new();
-        for c in [
-            '┌', '╭', '┐', '╮', '└', '╰', '⎿', '┘', '╯', '─', '┄', '╌', '│', '┆', '╎', '┬', '┴',
-            '├', '┤', '┼', '·', '●', '⏺', '•', '◆', '≤', '≥', '≠', '←', '→', '↓', '↑',
-        ] {
-            if let Some(byte) = vt100_name(c).and_then(|name| drawn.get(&name)) {
-                map.insert(c, *byte);
+        for mark in MARKS {
+            let byte = pairs
+                .iter()
+                .rev()
+                .find(|[name, _]| Some(*name) == mark.vt100)
+                .map(|[_, byte]| *byte);
+            if let Some(byte) = byte {
+                map.extend(mark.chars.chars().map(|c| (c, byte)));
             }
         }
         if map.is_empty() {
@@ -253,6 +286,26 @@ impl Acs {
             enable: info.enacs.clone(),
             map,
         })
+    }
+
+    fn encode(&self, text: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(text.len());
+        let mut alternate = false;
+        for cluster in clusters(text) {
+            let line = cluster.chars().next().and_then(|c| self.map.get(&c));
+            if line.is_some() != alternate {
+                out.extend_from_slice(if alternate { &self.exit } else { &self.enter });
+                alternate = !alternate;
+            }
+            match line {
+                Some(byte) => out.push(*byte),
+                None => push_ascii(&mut out, cluster),
+            }
+        }
+        if alternate {
+            out.extend_from_slice(&self.exit);
+        }
+        out
     }
 }
 
@@ -268,34 +321,14 @@ pub enum Charset {
     Ascii,
 }
 
-fn ascii_for(c: char) -> Option<&'static str> {
-    Some(match c {
-        '┌' | '┐' | '└' | '┘' | '┬' | '┴' | '├' | '┤' | '┼' | '╭' | '╮' | '╰' | '╯' => {
-            "+"
-        }
-        '─' | '┄' | '╌' => "-",
-        '│' | '┆' | '╎' => "|",
-        '⎿' => "`",
-        '●' | '⏺' | '•' => "*",
-        '○' => "o",
-        '·' => ".",
-        '›' | '↳' | '→' => ">",
-        '←' => "<",
-        '…' => "~",
-        '✓' => "+",
-        '✗' => "x",
-        '⚠' => "!",
-        '⇄' => "=",
-        '↵' => "~",
-        '↓' => "v",
-        '↑' => "^",
-        '⋮' => ":",
-        '◆' => "*",
-        '≤' => "<",
-        '≥' => ">",
-        '≠' => "#",
-        _ => return None,
-    })
+fn ascii_for(c: char) -> Option<u8> {
+    if c.is_ascii() {
+        return Some(c as u8);
+    }
+    MARKS
+        .iter()
+        .find(|mark| mark.chars.contains(c))
+        .map(|mark| mark.ascii)
 }
 
 impl Charset {
@@ -319,61 +352,49 @@ impl Charset {
         }
     }
 
-    /// Encodes `text` with this set unless `current` is Unicode, for text such as a window
-    /// title where the alternate set cannot be switched on.
-    pub fn encode_unless(&self, current: &Charset, text: &str) -> Vec<u8> {
-        match current {
-            Self::Unicode => text.as_bytes().to_vec(),
-            _ => self.encode(text),
-        }
-    }
-
     /// Encodes `text` for the terminal, keeping every character's width.
     ///
     /// Unicode passes through. Otherwise line-drawing characters the alternate set has are
     /// wrapped in `smacs` and `rmacs`, other known marks become one ASCII character, any other
-    /// non-ASCII character becomes `?` for each column it takes, and zero-width characters
-    /// are dropped.
+    /// non-ASCII character becomes `?` for each column it takes, and marks that combine with a
+    /// character are dropped.
     pub fn encode(&self, text: &str) -> Vec<u8> {
-        if matches!(self, Self::Unicode) || text.is_ascii() {
-            return text.as_bytes().to_vec();
+        match self {
+            Self::Unicode => text.as_bytes().to_vec(),
+            Self::Acs(acs) => acs.encode(text),
+            Self::Ascii => encode_ascii(text),
         }
-        let acs = match self {
-            Self::Acs(acs) => Some(acs),
-            _ => None,
-        };
-        let mut out = Vec::with_capacity(text.len());
-        let mut alternate = false;
-        for c in text.chars() {
-            if let Some(byte) = acs.and_then(|acs| acs.map.get(&c)) {
-                if !alternate {
-                    out.extend_from_slice(&acs.expect("an alternate set").enter);
-                    alternate = true;
-                }
-                out.push(*byte);
-                continue;
-            }
-            if alternate {
-                out.extend_from_slice(&acs.expect("an alternate set").exit);
-                alternate = false;
-            }
-            if c.is_ascii() {
-                out.push(c as u8);
-                continue;
-            }
-            let width = c.width().unwrap_or(0);
-            if width == 0 {
-                continue;
-            }
-            match ascii_for(c) {
-                Some(text) if width == 1 => out.extend_from_slice(text.as_bytes()),
-                _ => out.extend(std::iter::repeat_n(b'?', width)),
-            }
+    }
+
+    /// Encodes text the alternate set cannot be switched on for, such as a window title.
+    pub fn encode_title(&self, text: &str) -> Vec<u8> {
+        match self {
+            Self::Unicode => text.as_bytes().to_vec(),
+            Self::Acs(_) | Self::Ascii => encode_ascii(text),
         }
-        if alternate && let Some(acs) = acs {
-            out.extend_from_slice(&acs.exit);
+    }
+}
+
+fn encode_ascii(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for cluster in clusters(text) {
+        push_ascii(&mut out, cluster);
+    }
+    out
+}
+
+fn push_ascii(out: &mut Vec<u8>, cluster: &str) {
+    if cluster.len() == 1 {
+        out.extend_from_slice(cluster.as_bytes());
+        return;
+    }
+    let columns = columns(cluster);
+    match cluster.chars().next().and_then(ascii_for) {
+        Some(byte) if columns > 0 => {
+            out.push(byte);
+            out.extend(std::iter::repeat_n(b' ', columns - 1));
         }
-        out
+        _ => out.extend(std::iter::repeat_n(b'?', columns)),
     }
 }
 
@@ -556,13 +577,20 @@ mod tests {
         assert_eq!(Charset::detect(false, None), Charset::Ascii);
         assert_eq!(Charset::detect(true, None).encode("┌─"), "┌─".as_bytes());
         let acs = Charset::detect(false, Some(&vt100()));
+        assert_eq!(acs.encode_title("a · b"), b"a . b".to_vec());
+        assert_eq!(Charset::Unicode.encode_title("a · b"), "a · b".as_bytes());
+    }
+
+    #[test]
+    fn every_charset_keeps_the_width_the_layout_measured() {
+        let text = "▸ “quoted” ⚠\u{fe0f} ❤\u{fe0f} 👨\u{200d}👩\u{200d}👧 cafe\u{301} 🇳🇴│";
         assert_eq!(
-            Charset::Ascii.encode_unless(&acs, "a · b"),
-            b"a . b".to_vec()
+            Charset::Ascii.encode(text),
+            b"> \"quoted\" !  ?? ?? cafe ??|".to_vec()
         );
         assert_eq!(
-            Charset::Ascii.encode_unless(&Charset::Unicode, "a · b"),
-            "a · b".as_bytes()
+            Charset::Ascii.encode(text).len(),
+            crate::graphemes::width(text)
         );
     }
 

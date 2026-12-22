@@ -1,5 +1,6 @@
 //! Which user's agent a command opens, and whether it may write to it.
 
+use crate::graphemes::{clusters, columns, width};
 use std::path::{Path, PathBuf};
 
 /// The user a command acts as, where that came from, and whether it may send.
@@ -75,83 +76,42 @@ impl Who {
 /// The widest a user name is shown, in terminal columns.
 pub const NAME_COLUMNS: usize = 24;
 
-fn is_regional(c: char) -> bool {
-    ('\u{1f1e6}'..='\u{1f1ff}').contains(&c)
-}
-
-fn joins(cluster: &str, c: char) -> bool {
-    let Some(previous) = cluster.chars().last() else {
-        return false;
-    };
-    if is_regional(c) {
-        return cluster.chars().count() == 1 && is_regional(previous);
-    }
-    unicode_width::UnicodeWidthChar::width(c) == Some(0)
-        || previous == '\u{200d}'
-        || ('\u{1f3fb}'..='\u{1f3ff}').contains(&c)
-}
-
-fn clusters(text: &str) -> Vec<(String, usize)> {
-    let mut out: Vec<(String, usize)> = Vec::new();
-    for c in text.chars() {
-        let width = if c == '\u{fe0f}' {
-            2
-        } else {
-            unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
-        };
-        match out.last_mut() {
-            Some((cluster, cluster_width)) if joins(cluster, c) => {
-                cluster.push(c);
-                *cluster_width = if is_regional(c) {
-                    *cluster_width + width
-                } else {
-                    (*cluster_width).max(width)
-                };
-            }
-            _ => out.push((c.to_string(), width)),
-        }
-    }
-    out
-}
-
-/// Shortens `name` to at most `columns` terminal columns by putting an ellipsis in its middle.
+/// Shortens `name` to at most `max` terminal columns by putting an ellipsis in its middle.
 ///
 /// Widths are measured in columns, not characters, and a character is never split from the
 /// combining marks, joiners and modifiers that follow it. A name that fits is returned
 /// unchanged.
-pub fn shorten_middle(name: &str, columns: usize) -> String {
-    let parts = clusters(name);
-    let total: usize = parts.iter().map(|(_, w)| w).sum();
-    if total <= columns {
+pub fn shorten_middle(name: &str, max: usize) -> String {
+    if width(name) <= max {
         return name.to_string();
     }
-    if columns == 0 {
+    if max == 0 {
         return String::new();
     }
-    let room = columns - 1;
-    let head_room = room.div_ceil(2);
-    let mut head = String::new();
-    let mut used = 0;
-    let mut taken = 0;
-    for (cluster, width) in &parts {
-        if used + width > head_room {
+    let mut room = max - 1;
+    let mut head_room = room.div_ceil(2);
+    let mut head = 0;
+    for cluster in clusters(name) {
+        let Some(left) = head_room.checked_sub(columns(cluster)) else {
             break;
-        }
-        head.push_str(cluster);
-        used += width;
-        taken += 1;
+        };
+        room -= head_room - left;
+        head_room = left;
+        head += cluster.len();
     }
-    let mut tail: Vec<&str> = Vec::new();
-    let mut tail_used = 0;
-    for (cluster, width) in parts[taken..].iter().rev() {
-        if used + tail_used + width > room {
+    let mut tail = name.len();
+    for cluster in clusters(&name[head..])
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        let Some(left) = room.checked_sub(columns(cluster)) else {
             break;
-        }
-        tail.push(cluster);
-        tail_used += width;
+        };
+        room = left;
+        tail -= cluster.len();
     }
-    tail.reverse();
-    format!("{head}…{}", tail.concat())
+    format!("{}…{}", &name[..head], &name[tail..])
 }
 
 /// The name a user is shown by: cleaned of control characters and shortened to

@@ -1,3 +1,5 @@
+use crate::graphemes::{clusters, columns, width};
+
 /// Removes terminal control sequences from text the model, a tool or the host wrote.
 ///
 /// Escape sequences, C0 and C1 control characters and bidirectional overrides are dropped,
@@ -89,25 +91,22 @@ pub fn truncate(text: &str, max: usize) -> String {
 /// Shortens `text` to fit in at most `cols` terminal columns, marking the cut with `…`.
 ///
 /// Wide characters such as CJK ideographs and emoji count as the columns they occupy, so
-/// the result never wraps on its own.
+/// the result never wraps on its own, and a character keeps its marks and joiners.
 pub fn truncate_width(text: &str, cols: usize) -> String {
-    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     if cols == 0 {
         return String::new();
     }
-    if text.width() <= cols {
+    if width(text) <= cols {
         return text.to_string();
     }
-    let limit = cols - 1;
+    let mut room = cols - 1;
     let mut out = String::new();
-    let mut width = 0;
-    for c in text.chars() {
-        let w = c.width().unwrap_or(0);
-        if width + w > limit {
+    for cluster in clusters(text) {
+        let Some(left) = room.checked_sub(columns(cluster)) else {
             break;
-        }
-        out.push(c);
-        width += w;
+        };
+        room = left;
+        out.push_str(cluster);
     }
     out.push('…');
     out
@@ -248,5 +247,11 @@ mod tests {
         assert_eq!(truncate_width("a日本", 4), "a日…");
         assert_eq!(truncate_width("anything", 0), "");
         assert_eq!(truncate_width("日本語", 1), "…");
+        assert_eq!(truncate_width("e\u{301}e\u{301}e\u{301}", 2), "e\u{301}…");
+        let family = "👨\u{200d}👩\u{200d}👧";
+        assert_eq!(
+            truncate_width(&family.repeat(3), 5),
+            format!("{}…", family.repeat(2))
+        );
     }
 }

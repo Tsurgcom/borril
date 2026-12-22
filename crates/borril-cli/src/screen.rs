@@ -11,7 +11,7 @@ mod wrap;
 
 pub use line::{Line, Row, Span, Tone};
 
-use crate::terminfo::{Capabilities, Charset};
+use crate::terminfo::Capabilities;
 use crate::theme::{Style, Theme};
 use base64::Engine;
 use crossterm::cursor::{MoveTo, Show};
@@ -737,7 +737,7 @@ impl<W: Write> Screen<W> {
         if let Some(title) = &self.title
             && !self.title_shown
         {
-            let bytes = Charset::Ascii.encode_unless(&self.caps.charset, title);
+            let bytes = self.caps.charset.encode_title(title);
             self.out.write_all(&bytes)?;
             self.title_shown = true;
             self.state.set_title(true);
