@@ -1,4 +1,3 @@
-import { readdirSync, readFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import {
   isClassDeclaration,
@@ -25,25 +24,13 @@ import {
   TypeFormatFlags,
 } from "typescript/async";
 import { createFileSystemLayer } from "typescript/fs";
+import type { Reference, ReferenceEntry } from "./sdk_reference";
 
 const ROOT = import.meta.dirname;
-const URL_BASE = "/docs/reference/typescript";
-const HEADING = /^(#{2,6}) `([\w.]+)(\(\))?`$/;
-
-export interface ReferencePaths {
-  /** The SDK's source directory, with an `index.ts`. */
-  source: string;
-  /** The directory of the reference pages. */
-  pages: string;
-}
-
-export const DEFAULT_PATHS: ReferencePaths = {
-  source: resolve(ROOT, "../sdk/typescript/src"),
-  pages: resolve(ROOT, "content/docs/reference/typescript"),
-};
 
 interface Doc {
   text: string;
+  deprecated: string | undefined;
   params: Map<string, string>;
   returns: string;
   throws: { type: string; text: string }[];
@@ -73,8 +60,18 @@ interface Overload {
   types: string[];
 }
 
+interface Definition {
+  /** The path in the repository, with the line. */
+  source: string;
+  module: string;
+  line: number;
+  /** The value of a constant that its declaration leaves out. */
+  value: string;
+}
+
 interface Entry {
   name: string;
+  kind: "class" | "constant" | "function" | "type";
   doc: Doc | undefined;
   code: string;
   extends: string | undefined;
@@ -86,15 +83,10 @@ interface Entry {
   methods: Map<string, Overload[]>;
 }
 
-export interface Surface {
+interface Surface {
   entries: Map<string, Entry>;
+  definitions: ReadonlyMap<string, Definition>;
   sharedFields: Field[];
-}
-
-interface Heading {
-  line: number;
-  key: string;
-  href: string;
 }
 
 function parseDoc(comment: string): Doc {
@@ -107,6 +99,7 @@ function parseDoc(comment: string): Doc {
   const [text = "", ...tags] = body.split(/^@(?=\w)/m);
   const doc: Doc = {
     text: text.trim(),
+    deprecated: undefined,
     params: new Map(),
     returns: "",
     throws: [],
@@ -128,6 +121,10 @@ function parseDoc(comment: string): Doc {
       doc.throws.push({ type, text: description });
     } else if (name === "example") {
       doc.examples.push(value);
+    } else if (name === "deprecated") {
+      doc.deprecated = value;
+    } else {
+      throw new Error(`The reference does not know the tag @${name}`);
     }
   }
   return doc;
@@ -140,6 +137,13 @@ function docOf(node: Node | undefined): Doc | undefined {
   const comments = holder.getFullText().match(/^(?:\s*\/\*\*[\s\S]*?\*\/)+/);
   const last = comments?.[0].match(/\/\*\*(?:(?!\*\/)[\s\S])*\*\/$/)?.[0];
   return last === undefined ? undefined : parseDoc(last);
+}
+
+function summaryOf(node: Node): string {
+  const { text = "", deprecated } = docOf(node) ?? {};
+  return deprecated === undefined
+    ? text
+    : `**Deprecated.** ${deprecated} ${text}`;
 }
 
 function stripComments(text: string): string {
@@ -174,6 +178,20 @@ function words(text: string): Set<string> {
   return new Set(text.replace(/"[^"]*"/g, "").match(/[A-Za-z_]\w*/g));
 }
 
+/** Splits `A<B | C> | D` at its outer `|` and `&`. */
+function typeParts(type: string): string[] {
+  const parts = [""];
+  let depth = 0;
+  for (const token of type.match(/"[^"]*"|=>| [|&] |[\s\S]/g) ?? []) {
+    if (token === "=>" && depth === 0) return [type];
+    if (/^[<({[]$/.test(token)) depth += 1;
+    if (/^[>)}\]]$/.test(token)) depth -= 1;
+    if (depth === 0 && /^ [|&] $/.test(token)) parts.push(token, "");
+    else parts[parts.length - 1] += token;
+  }
+  return parts;
+}
+
 function parameterList(
   before: string,
   parameters: string[],
@@ -189,19 +207,19 @@ class Reader {
   readonly project: Project;
   readonly checker: Checker;
   readonly directory: string;
-  readonly values: ReadonlyMap<string, string>;
+  readonly definitions: ReadonlyMap<string, Definition>;
   readonly exported = new Set<string>();
   readonly locals = new Map<string, Node>();
 
   constructor(
     project: Project,
     directory: string,
-    values: ReadonlyMap<string, string>,
+    definitions: ReadonlyMap<string, Definition>,
   ) {
     this.project = project;
     this.checker = project.checker;
     this.directory = directory;
-    this.values = values;
+    this.definitions = definitions;
   }
 
   async node(symbol: TsSymbol): Promise<Node | undefined> {
@@ -259,7 +277,7 @@ class Reader {
       name: symbol.name,
       optional,
       type: text,
-      doc: docOf(node)?.text ?? "",
+      doc: summaryOf(node),
     };
   }
 
@@ -453,7 +471,7 @@ class Reader {
     if (base && baseSymbol) {
       const known = this.exported.has(baseSymbol.name);
       const foreign = !(await this.node(baseSymbol));
-      if (known) entry.extends = baseSymbol.name;
+      if (known || foreign) entry.extends = baseSymbol.name;
       entry.shared = shared.has(baseSymbol.name);
       const own = await symbol.getMembers();
       for (const { name, escapedName } of await base.getProperties()) {
@@ -506,7 +524,7 @@ class Reader {
       : undefined;
     const declared = (node as { type?: Node } | undefined)?.type;
     if (!node || !declared?.getText().startsWith("{")) {
-      const value = this.values.get(entry.name);
+      const value = this.definitions.get(entry.name)?.value;
       const text = oneLine(node?.getText() ?? entry.name);
       entry.code = `const ${text}${value ? ` = ${value}` : ""}`;
       return;
@@ -535,6 +553,7 @@ class Reader {
     const node = await this.node(symbol);
     const entry: Entry = {
       name: exported.name,
+      kind: "type",
       doc: docOf(node),
       code: "",
       extends: undefined,
@@ -547,8 +566,10 @@ class Reader {
     };
     if (!entry.doc?.text) throw new Error(`${entry.name} has no doc comment`);
     if (symbol.flags & SymbolFlags.Class) {
+      entry.kind = "class";
       await this.readClass(symbol, entry, shared);
     } else if (symbol.flags & SymbolFlags.Function) {
+      entry.kind = "function";
       const type = await this.checker.getTypeOfSymbol(symbol);
       entry.overloads = await this.overloads(
         await type.getCallSignatures(),
@@ -556,6 +577,7 @@ class Reader {
         node,
       );
     } else if (symbol.flags & SymbolFlags.Variable) {
+      entry.kind = "constant";
       await this.readConstant(symbol, entry);
     } else if (node && isInterfaceDeclaration(node)) {
       const type = await this.checker.getDeclaredTypeOfSymbol(symbol);
@@ -616,15 +638,15 @@ class Reader {
     for (const symbol of symbols) {
       entries.set(symbol.name, await this.entry(symbol, shared));
     }
-    return { entries, sharedFields };
+    return { entries, sharedFields, definitions: this.definitions };
   }
 }
 
-async function setValues(
+async function readDefinitions(
   project: Project,
   entry: string,
-): Promise<Map<string, string>> {
-  const values = new Map<string, string>();
+): Promise<Map<string, Definition>> {
+  const found = new Map<string, Definition>();
   const { checker } = project;
   const module = await checker.getSymbolOfSourceFile(entry);
   for (const exported of module
@@ -634,18 +656,24 @@ async function setValues(
       exported.flags & SymbolFlags.Alias
         ? await checker.getAliasedSymbol(exported)
         : exported;
-    const node = await symbol.valueDeclaration?.resolve(project);
-    if (!node || !isVariableDeclaration(node)) continue;
-    const value = node.initializer?.getText() ?? "";
-    if (value.startsWith("new Set(")) {
-      values.set(exported.name, dedent(value));
-    }
+    const node = await symbol.declarations[0]?.resolve(project);
+    if (!node) continue;
+    const { fileName, text } = node.getSourceFile();
+    const line = text.slice(0, node.getStart()).split("\n").length;
+    const value = isVariableDeclaration(node)
+      ? (node.initializer?.getText() ?? "")
+      : "";
+    found.set(exported.name, {
+      source: `sdk/typescript/src/${basename(fileName)}#L${line}`,
+      module: basename(fileName),
+      line,
+      value: value.startsWith("new Set(") ? dedent(value) : "",
+    });
   }
-  return values;
+  return found;
 }
 
-/** Reads what the SDK exports from the declarations the compiler emits for it. */
-export async function readSurface(source: string): Promise<Surface> {
+async function readSurface(source: string): Promise<Surface> {
   const directory = resolve(ROOT, ".declarations");
   const compilerOptions: RawCompilerOptions = {
     target: ScriptTarget.ES2023,
@@ -702,8 +730,8 @@ export async function readSurface(source: string): Promise<Surface> {
       })
     ).getProjects();
     if (!output) throw new Error(`${entry} has no declarations`);
-    const values = await setValues(project, entry);
-    const reader = new Reader(output, directory, values);
+    const definitions = await readDefinitions(project, entry);
+    const reader = new Reader(output, directory, definitions);
     await reader.readLocals(files.map(([name]) => name));
     return await reader.read(declarations);
   } finally {
@@ -711,85 +739,37 @@ export async function readSurface(source: string): Promise<Surface> {
   }
 }
 
-function slugger(): (text: string) => string {
-  const seen = new Map<string, number>();
-  return (text) => {
-    const slug = text
-      .toLowerCase()
-      .replace(/[^\p{L}\p{N}\p{M}_\- ]/gu, "")
-      .replaceAll(" ", "-");
-    let unique = slug;
-    let count = seen.get(slug) ?? 0;
-    while (seen.has(unique)) {
-      count += 1;
-      unique = `${slug}-${count}`;
-    }
-    seen.set(slug, count);
-    seen.set(unique, 0);
-    return unique;
-  };
-}
-
-function findHeadings(
-  page: string,
-  text: string,
-  { entries }: Surface,
-): Heading[] {
-  const headings: Heading[] = [];
-  const slug = slugger();
-  let fenced = false;
-  let owner = { name: "", depth: 9 };
-  for (const [line, content] of text.split("\n").entries()) {
-    if (content.startsWith("```")) fenced = !fenced;
-    const [, marks = "", title = ""] = /^(#{1,6}) (.+)$/.exec(content) ?? [];
-    if (fenced || marks === "") continue;
-    const anchor = slug(title);
-    const [, , name = "", call = ""] = HEADING.exec(content) ?? [];
-    if (name === "") continue;
-    const isMember =
-      marks.length > owner.depth && entries.get(owner.name)?.methods.has(name);
-    const key = isMember ? `${owner.name}.${name}` : name;
-    const [root = "", member] = key.split(".");
-    const entry = entries.get(root);
-    const callable = member
-      ? entry?.methods.has(member)
-      : (entry?.overloads.length ?? 0) > 0;
-    if (!entry || (member && !callable)) {
-      throw new Error(`${page}: the heading ${title} names no public API`);
-    }
-    if (callable !== (call === "()")) {
-      throw new Error(
-        `${page}: write the heading ${title} ${callable ? "with" : "without"} ()`,
-      );
-    }
-    if (!member) owner = { name: key, depth: marks.length };
-    const path = page === "index" ? URL_BASE : `${URL_BASE}/${page}`;
-    headings.push({ line, key, href: `${path}#${anchor}` });
-  }
-  return headings;
-}
-
 class Renderer {
   readonly surface: Surface;
-  readonly links: ReadonlyMap<string, string>;
-  readonly inlined = new Set<string>();
+  readonly users = new Map<string, Set<string>>();
 
-  constructor(surface: Surface, links: ReadonlyMap<string, string>) {
+  constructor(surface: Surface) {
     this.surface = surface;
-    this.links = links;
-    for (const entry of surface.entries.values()) {
+    for (const [name, entry] of surface.entries) {
       const callables = [
-        ...entry.constructors,
-        ...entry.overloads,
-        ...[...entry.methods.values()].flat(),
+        ...[...entry.constructors, ...entry.overloads].map(
+          (overload) => [name, overload] as const,
+        ),
+        ...[...entry.methods].flatMap(([member, overloads]) =>
+          overloads.map((overload) => [`${name}.${member}`, overload] as const),
+        ),
       ];
-      for (const { parameters } of callables) {
+      for (const [user, { parameters }] of callables) {
         for (const { fields, type } of parameters) {
           if (fields.length === 0) continue;
-          for (const name of words(type)) this.inlined.add(name);
+          for (const option of words(type)) {
+            const users = this.users.get(option) ?? new Set();
+            this.users.set(option, users.add(user));
+          }
         }
       }
     }
+  }
+
+  has(key: string): boolean {
+    const [root = "", member] = key.split(".");
+    const entry = this.surface.entries.get(root);
+    return entry !== undefined && (!member || entry.methods.has(member));
   }
 
   prose(text: string): string {
@@ -804,8 +784,9 @@ class Renderer {
         }
         const [, target] = /^\{@link ([\w.]+)\}$/.exec(part) ?? [];
         if (target === undefined) return part;
-        const href = this.links.get(target);
-        return href ? `[\`${target}\`](${href})` : `\`${target}\``;
+        const [root = ""] = target.split(".");
+        const key = this.has(target) ? target : root;
+        return this.has(key) ? ref(target, key) : `\`${target}\``;
       })
       .join("");
   }
@@ -815,13 +796,22 @@ class Renderer {
   }
 
   typeLink(type: string, current: string): string {
-    const code = `\`${type}\``;
-    const names = [...words(type)].filter(
-      (name) => /^[A-Z]/.test(name) && this.links.has(name),
-    );
-    const [name = ""] = names;
-    if (names.length !== 1 || name === current) return code;
-    return `[${code}](${this.links.get(name)})`;
+    const parts = typeParts(type).map((text) => ({
+      text,
+      name: [...words(text)].find(
+        (name) => /^[A-Z]/.test(name) && name !== current && this.has(name),
+      ),
+    }));
+    const names = new Set(parts.flatMap(({ name }) => name ?? []));
+    const [only] = names;
+    if (only === undefined) return `\`${type}\``;
+    if (names.size === 1) return ref(type, only);
+    return parts
+      .map(({ text, name }) => {
+        if (name) return ref(text, name);
+        return /^ [|&] $/.test(text) ? text : `\`${text}\``;
+      })
+      .join("");
   }
 
   rows(label: string, fields: readonly Field[], current: string): string {
@@ -864,7 +854,8 @@ class Renderer {
   ending(overload: Overload, current: string): string[] {
     const { doc, returns, types } = overload;
     const output: string[] = [];
-    const link = this.typeLink(returns, current);
+    const settled = returns.replace(/^Promise<([\s\S]*)>$/, "$1");
+    const link = this.typeLink(settled, current);
     if (doc.returns) {
       const type = link.startsWith("[") ? `${link}: ` : "";
       output.push(`**Returns** ${type}${this.prose(doc.returns)}`);
@@ -900,6 +891,7 @@ class Renderer {
         return !repeated;
       });
       return [
+        this.notice(overload.doc),
         this.prose(overload.doc.text),
         fence(overload.signatures.join("\n")),
         this.rows("Parameter", rows, key),
@@ -911,12 +903,42 @@ class Renderer {
     );
   }
 
+  notice(doc: Doc | undefined): string {
+    return doc?.deprecated === undefined
+      ? ""
+      : `<Callout type="warn" title="Deprecated">\n${this.prose(doc.deprecated)}\n</Callout>`;
+  }
+
+  /** The classes a class extends, nearest first. */
+  ancestors(name: string): string[] {
+    const base = this.surface.entries.get(name)?.extends;
+    return base ? [base, ...this.ancestors(base)] : [];
+  }
+
+  inheritance(entry: Entry): string {
+    if (!entry.extends) return "";
+    const own = new Set([
+      ...entry.fields.map((field) => field.name),
+      ...entry.methods.keys(),
+    ]);
+    const inherited = this.ancestors(entry.name).flatMap((name) => {
+      const base = this.surface.entries.get(name);
+      return [
+        ...(base?.fields ?? []).map((field) => field.name),
+        ...[...(base?.methods.keys() ?? [])].map((method) => `${method}()`),
+      ].filter((member) => !own.has(member.replace("()", "")));
+    });
+    const list = inherited.map((member) => `\`${member}\``).join(", ");
+    return `Extends ${this.typeLink(entry.extends, entry.name)}${list && `, with its ${list}`}.`;
+  }
+
   classEntry(entry: Entry): string[] {
     const { name, doc, fields, constructors } = entry;
-    const output = [this.prose(doc?.text ?? "")];
-    if (entry.extends) {
-      output.push(`Extends ${this.typeLink(entry.extends, name)}.`);
-    }
+    const output = [
+      this.notice(doc),
+      this.prose(doc?.text ?? ""),
+      this.inheritance(entry),
+    ];
     const base = this.surface.entries.get(entry.extends ?? "")?.fields ?? [];
     const shared = entry.shared ? this.surface.sharedFields : [];
     const documented = new Map(
@@ -961,13 +983,13 @@ class Renderer {
         output.push(this.constants(entry));
       }
     } else {
-      const text = (entry.doc?.text ?? "").replace(
-        /`([A-Z]\w*\.\w+)`/g,
-        (code, name) => (this.links.has(name) ? `{@link ${name}}` : code),
-      );
-      output = [this.prose(text)];
-      if (entry.fields.length === 0 || this.inlined.has(root)) {
+      output = [this.notice(entry.doc), this.prose(entry.doc?.text ?? "")];
+      const users = [...(this.users.get(root) ?? [])];
+      if (entry.fields.length === 0) {
         output.push(fence(entry.code));
+      } else if (users.length > 0) {
+        const list = users.map((user) => ref(user, user)).join(", ");
+        output.push(fence(entry.code), `Described with ${list}.`);
       } else {
         output.push(this.rows("Property", entry.fields, root));
       }
@@ -993,70 +1015,51 @@ class Renderer {
   }
 }
 
+function ref(text: string, key: string): string {
+  return `[\`${text}\`](ref:${key})`;
+}
+
 function fence(code: string): string {
   return `\`\`\`ts\n${code}\n\`\`\``;
 }
 
-/**
- * Fills the reference pages from the SDK's declarations and doc comments.
- *
- * @returns The finished MDX of each page, by file name.
- */
-export async function buildReference(
-  paths: ReferencePaths = DEFAULT_PATHS,
-): Promise<Record<string, string>> {
-  const surface = await readSurface(paths.source);
-  const texts = new Map(
-    readdirSync(paths.pages)
-      .filter((file) => file.endsWith(".mdx"))
-      .sort()
-      .map((file) => [
-        basename(file, ".mdx"),
-        readFileSync(join(paths.pages, file), "utf8"),
-      ]),
+/** Reads the TypeScript SDK from its declarations and doc comments. */
+export async function readTypeScript(source: string): Promise<Reference> {
+  const surface = await readSurface(source);
+  const renderer = new Renderer(surface);
+  const position = (name: string) => {
+    const { module = "", line = 0 } = surface.definitions.get(name) ?? {};
+    return `${module} ${String(line).padStart(6, "0")}`;
+  };
+  const names = [...surface.entries.keys()].sort((a, b) =>
+    position(a) < position(b) ? -1 : 1,
   );
-  const links = new Map<string, string>();
-  const headings = new Map<string, Heading[]>();
-  for (const [page, text] of texts) {
-    const found = findHeadings(page, text, surface);
-    headings.set(page, found);
-    for (const { key, href } of found) {
-      if (links.has(key)) {
-        throw new Error(`${page}: ${key} already has a heading`);
-      }
-      links.set(key, href);
-    }
-  }
-  const missing = [...surface.entries].flatMap(([name, { methods }]) =>
-    [name, ...[...methods.keys()].map((method) => `${name}.${method}`)].filter(
-      (key) => !links.has(key),
-    ),
-  );
-  if (missing.length > 0) {
-    throw new Error(`Add headings for ${missing.sort().join(", ")}`);
-  }
-  const renderer = new Renderer(surface, links);
-  const pages: Record<string, string> = {};
-  const exports: string[] = [];
-  for (const [page, text] of texts) {
-    const lines = text.split("\n");
-    for (const { line, key } of headings.get(page) ?? []) {
-      lines[line] += `\n\n${renderer.render(key)}`;
-    }
-    pages[`${page}.mdx`] = lines
-      .join("\n")
-      .replace("<EventFields />", () =>
-        renderer.rows("Property", surface.sharedFields, ""),
-      );
-    if (page === "index") continue;
-    const names = (headings.get(page) ?? [])
-      .filter(({ key }) => !key.includes("."))
-      .map(({ key, href }) => `[\`${key}\`](${href})`);
-    const [, title = page] = /^title: (.+)$/m.exec(text) ?? [];
-    exports.push(`| [${title}](${URL_BASE}/${page}) | ${names.join(", ")} |`);
-  }
-  pages["index.mdx"] = pages["index.mdx"].replace("<TypeScriptExports />", () =>
-    exports.join("\n"),
-  );
-  return pages;
+  const entries = names.flatMap((name): ReferenceEntry[] => {
+    const { kind, overloads, methods } = surface.entries.get(name) as Entry;
+    const { module, source } = surface.definitions.get(name) as Definition;
+    const isError = renderer.ancestors(name).includes("Error");
+    return [
+      {
+        key: name,
+        group: isError ? "errors" : module,
+        kind,
+        callable: overloads.length > 0,
+        body: renderer.render(name),
+        source: kind === "type" ? undefined : source,
+      },
+      ...[...methods.keys()].map((method) => ({
+        key: `${name}.${method}`,
+        group: name,
+        kind: "method",
+        callable: true,
+        body: renderer.render(`${name}.${method}`),
+      })),
+    ];
+  });
+  return {
+    entries,
+    fragments: {
+      EventFields: renderer.rows("Property", surface.sharedFields, ""),
+    },
+  };
 }

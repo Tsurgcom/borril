@@ -35,11 +35,11 @@ from borril import Agent, ProviderSpec, tool
 
 | Page | Names |
 | --- | --- |
-<PythonExports />
+<Exports />
 
 ## Conventions
 
-- Signatures and descriptions come from the Python SDK. `Optional[X]` accepts `None`. Parameters after `*` are keyword-only.
-- `Limit` is an `int`, `UNLIMITED` or `None`; `MoneyLimit` is a dollar amount as `float`, `UNLIMITED` or `None`. `None` leaves the value to the daemon's profile.
-- Use `await` for coroutines and `async for` for async generators.
+- Parameters after `*` are keyword-only.
+- `Limit` is a number, `UNLIMITED` or `None`, and `MoneyLimit` is the same in dollars. `None` leaves the value to the daemon's profile.
+- `await` the methods marked `async def`, and read an `AsyncIterator` or a `TurnStream` with `async for`.
 - An instance ID is written `template_id:key`, such as `support:user-42`.

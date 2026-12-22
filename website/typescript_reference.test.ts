@@ -3,7 +3,10 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { buildReference, type ReferencePaths } from "./typescript_reference";
+import { buildPages, buildPython, buildTypeScript } from "./sdk_reference";
+import { readTypeScript } from "./typescript_reference";
+
+const URL = "/docs/reference/typescript";
 
 const SOURCE = `
 /** Options of \`Client.send\`. */
@@ -19,7 +22,13 @@ interface Receipt {
 }
 
 /** Thrown when sending fails. */
-export class SendError extends Error {}
+export class SendError extends Error {
+  /** The server's code. */
+  readonly code = 1;
+}
+
+/** Thrown when the server is busy. */
+export class BusyError extends SendError {}
 
 /** How loud a message is. */
 export const Volume = {
@@ -52,7 +61,7 @@ export class Client {
   private hidden(): void {}
 
   /**
-   * Sends {data} and a value < 10, unlike {@link Client.close}.
+   * Sends {data} and a value < 10, unlike {@link Client.close} or \`BusyError\`.
    *
    * @param message Text, or a \`string | object\` payload
    *   on two lines.
@@ -73,15 +82,22 @@ export class Client {
   close(): void {
     this.hidden();
   }
+
+  /** Returns the client or its volume, as \`BusyError\` or \`BusyError\` does. */
+  either(): Promise<Volume | SendError> {
+    return Promise.resolve(Volume.LOW);
+  }
 }
 `;
 
 const INDEX =
-  "---\ntitle: Overview\n---\n\n| Page | Names |\n| --- | --- |\n<TypeScriptExports />\n";
+  "---\ntitle: Overview\n---\n\n| Page | Names |\n| --- | --- |\n<Exports />\n";
 
 const CLIENT = `---
 title: Client
 ---
+
+Use \`Client\`.
 
 ## \`Client\`
 
@@ -89,11 +105,17 @@ title: Client
 
 #### \`send()\`
 
+Write to it often.
+
+### Ending
+
 #### \`Client.close()\`
 
 ## \`SendOptions\`
 
-## \`SendError\`
+## Errors
+
+### \`SendError\`
 
 ## \`Volume\`
 
@@ -102,35 +124,45 @@ title: Client
 
 async function build(source: string, client: string): Promise<string[]> {
   const root = mkdtempSync(join(tmpdir(), "borril-reference-"));
-  const paths: ReferencePaths = {
-    source: join(root, "src"),
-    pages: join(root, "pages"),
-  };
+  const sources = join(root, "src");
+  const pages = join(root, "pages");
   try {
-    mkdirSync(paths.source);
-    mkdirSync(paths.pages);
-    writeFileSync(join(paths.source, "client.ts"), source);
+    mkdirSync(sources);
+    mkdirSync(pages);
+    writeFileSync(join(sources, "client.ts"), source);
+    writeFileSync(join(sources, "index.ts"), 'export * from "./client.ts";\n');
     writeFileSync(
-      join(paths.source, "index.ts"),
-      'export { Client, NAMES, SendError, type SendOptions, Volume } from "./client.ts";\n',
+      join(pages, "meta.json"),
+      JSON.stringify({ pages: ["index", "client"] }),
     );
-    writeFileSync(join(paths.pages, "index.mdx"), INDEX);
-    writeFileSync(join(paths.pages, "client.mdx"), client);
-    const pages = await buildReference(paths);
-    return [pages["client.mdx"] ?? "", pages["index.mdx"] ?? ""];
+    writeFileSync(join(pages, "index.mdx"), INDEX);
+    writeFileSync(join(pages, "client.mdx"), client);
+    const built = buildPages(await readTypeScript(sources), pages, URL);
+    return [built["client.mdx"] ?? "", built["index.mdx"] ?? ""];
   } finally {
     rmSync(root, { recursive: true });
   }
 }
 
+function headings(page: string): string[] {
+  return page.split("\n").filter((line) => /^#+ /.test(line));
+}
+
+function includes(page: string, ...expected: string[]): void {
+  for (const text of expected) {
+    assert.ok(page.includes(text), `${text}\nis not in\n${page}`);
+  }
+}
+
 test("doc comments and signatures reach the reference", async () => {
   const [page = "", index = ""] = await build(SOURCE, CLIENT);
-  const base = "/docs/reference/typescript/client";
-  for (const expected of [
+  const base = `${URL}/client`;
+  includes(
+    page,
     "new Client(name: string)",
     "| `name` | `string` | Name of the server. |",
     "send(message: unknown, options?: SendOptions): Promise<Receipt>",
-    `Sends &#123;data&#125; and a value &lt; 10, unlike [\`Client.close\`](${base}#clientclose).`,
+    `Sends &#123;data&#125; and a value &lt; 10, unlike [\`Client.close\`](${base}#clientclose)`,
     "| `message` | `unknown` | Text, or a `string \\| object` payload on two lines. |",
     `| \`options?\` | [\`SendOptions\`](${base}#sendoptions) | How to send it. |`,
     "| `options.timeoutMs?` | `number \\| null` | Milliseconds to wait. |",
@@ -139,28 +171,96 @@ test("doc comments and signatures reach the reference", async () => {
     '```ts\nawait client.send({ text: "Hello" });\n```',
     "interface Receipt {\n  /** The message's id. */\n  readonly id: string;\n}",
     "interface SendOptions {\n  timeoutMs?: number | null;\n}",
+    `Described with [\`Client.send\`](${base}#send).`,
     '| `LOW` | `"low"` | Barely audible. |',
     'const NAMES: ReadonlySet<string> = new Set(["a", "b"])',
-  ]) {
-    assert.ok(page.includes(expected), `${expected}\nis not in\n${page}`);
-  }
+  );
   assert.doesNotMatch(page, /secret|hidden/);
-  assert.ok(
-    index.includes(`| [Client](${base}) | [\`Client\`](${base}#client`),
-  );
+  includes(index, `| [Client](${base}) | [\`Client\`](${base}#client`);
 });
 
-test("a public method without a heading stops the build", async () => {
-  await assert.rejects(
-    build(SOURCE, CLIENT.replace("#### `send()`", "")),
-    /Add headings for Client\.send/,
+test("names and types link to their entries", async () => {
+  const [page = ""] = await build(SOURCE, CLIENT);
+  const base = `${URL}/client`;
+  includes(
+    page,
+    `Use [\`Client\`](${base}#client).`,
+    `or [\`BusyError\`](${base}#busyerror).`,
+    `as [\`BusyError\`](${base}#busyerror) or \`BusyError\` does.`,
+    `**Returns** [\`Volume\`](${base}#volume) | [\`SendError\`](${base}#senderror)`,
+    `Extends [\`SendError\`](${base}#senderror), with its \`code\`.`,
+    "Extends `Error`.",
   );
+  const lines = SOURCE.split("\n");
+  const line = lines.indexOf("export class Client {") + 1;
+  includes(page, `/sdk/typescript/src/client.ts#L${line})`);
 });
 
-test("an export without a heading stops the build", async () => {
-  await assert.rejects(
-    build(SOURCE, CLIENT.replace("## `Volume`", "")),
-    /Add headings for Volume/,
+test("a name without a heading goes next to its neighbours", async () => {
+  const [page = ""] = await build(SOURCE, CLIENT);
+  assert.deepEqual(headings(page), [
+    "## `Client`",
+    "### Sending",
+    "#### `send()`",
+    "### Ending",
+    "#### `Client.close()`",
+    "#### `Client.either()`",
+    "## `SendOptions`",
+    "## Errors",
+    "### `SendError`",
+    "### `BusyError`",
+    "## `Volume`",
+    "## `NAMES`",
+  ]);
+  const [first = ""] = await build(
+    SOURCE,
+    CLIENT.replace("#### `send()`\n", ""),
+  );
+  assert.ok(headings(first).indexOf("#### `Client.send()`") > 2);
+});
+
+test("a page without headings gets every name", async () => {
+  const [page = ""] = await build(
+    SOURCE,
+    "---\ntitle: Client\n---\n\nHello.\n",
+  );
+  assert.deepEqual(headings(page), [
+    "## `SendOptions`",
+    "## `Volume`",
+    "## `NAMES`",
+    "## `Client`",
+    "### `Client.send()`",
+    "### `Client.close()`",
+    "### `Client.either()`",
+    "## `SendError`",
+    "## `BusyError`",
+  ]);
+  assert.ok(page.startsWith("---\ntitle: Client\n---\n\nHello.\n"));
+});
+
+test("a placed heading leaves the anchors of the others alone", async () => {
+  const [page = ""] = await build(
+    `${SOURCE}\n/** Makes a client. */\nexport function client(): void {}\n`,
+    CLIENT,
+  );
+  assert.ok(headings(page).includes("## `client()` [#client-1]"));
+});
+
+test("a deprecation is shown", async () => {
+  const [page = ""] = await build(
+    SOURCE.replace(
+      "/** Closes the client. */",
+      "/**\n   * Closes the client.\n   *\n   * @deprecated Use `Client.send`.\n   */",
+    ).replace(
+      "/** Milliseconds to wait. */",
+      "/**\n   * Milliseconds to wait.\n   *\n   * @deprecated No longer used.\n   */",
+    ),
+    CLIENT,
+  );
+  includes(
+    page,
+    '<Callout type="warn" title="Deprecated">',
+    "| **Deprecated.** No longer used. Milliseconds to wait. |",
   );
 });
 
@@ -189,22 +289,44 @@ test("a described parameter that was removed stops the build", async () => {
   );
 });
 
-test("an export without a doc comment stops the build", async () => {
+test("an unknown tag stops the build", async () => {
   await assert.rejects(
-    build(SOURCE.replace("/** Talks to a server. */", ""), CLIENT),
-    /Client has no doc comment/,
+    build(
+      SOURCE.replace("@returns The receipt", "@return The receipt"),
+      CLIENT,
+    ),
+    /does not know the tag @return/,
   );
 });
 
-test("every page of the SDK reference has resolved content", async () => {
-  const pages = await buildReference();
-  for (const [name, page] of Object.entries(pages)) {
-    assert.doesNotMatch(page, /<(?:TypeScriptExports|EventFields) \/>/, name);
-    const text = page.replace(/```[\s\S]*?```|`[^`\n]*`/g, "");
-    assert.doesNotMatch(text, /\{@|\bundefined\b/, name);
+test("a public name without a doc comment stops the build", async () => {
+  for (const [comment, name] of [
+    ["/** Talks to a server. */", "Client"],
+    ["/** Closes the client. */", "close"],
+    ["/** The server's name. */", "Client.name"],
+  ]) {
+    await assert.rejects(
+      build(SOURCE.replace(comment ?? "", ""), CLIENT),
+      new RegExp(`${name} has no doc comment`),
+    );
   }
-  const { "client.mdx": client = "", "events.mdx": events = "" } = pages;
-  assert.ok(client.includes("dispatch(\n  instanceId: string,"));
-  assert.ok(events.includes('| `type` | `"text_delta"` |'));
-  assert.match(events, /### Shared event fields\n\n\| Property/);
+});
+
+test("every page of the SDK references has resolved content", async () => {
+  const typescript = await buildTypeScript();
+  const python = await buildPython();
+  assert.deepEqual(Object.keys(python), Object.keys(typescript));
+  for (const pages of [typescript, python]) {
+    for (const [name, page] of Object.entries(pages)) {
+      assert.doesNotMatch(page, /<(?:Exports|EventFields) \/>|\]\(ref:/, name);
+      const text = page.replace(/```[\s\S]*?```|`[^`\n]*`/g, "");
+      assert.doesNotMatch(text, /\{@|\bundefined\b/, name);
+    }
+  }
+  includes(typescript["client.mdx"] ?? "", "dispatch(\n  instanceId: string,");
+  includes(typescript["events.mdx"] ?? "", '| `type` | `"text_delta"` |');
+  includes(python["client.mdx"] ?? "", "BorrilClient.tool(");
+  for (const { "events.mdx": events = "" } of [typescript, python]) {
+    assert.match(events, /### Shared event fields\n\n\S/);
+  }
 });

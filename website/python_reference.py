@@ -1,5 +1,6 @@
-"""Expand Python API headings before Fumadocs compiles the reference."""
+"""Describe the public names of the Python SDK as JSON for the reference."""
 
+import ast
 import dataclasses
 import enum
 import importlib
@@ -11,11 +12,46 @@ import textwrap
 import typing
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent
-PAGES = ROOT / "content/docs/reference/python"
-sys.path.insert(0, str(ROOT.parent / "sdk/python"))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "sdk/python"))
 sdk = importlib.import_module("borril")
 EMPTY = inspect.Parameter.empty
+UNCALLED = (sdk.Session, sdk.TurnStream, sdk.ToolContext, sdk.Unlimited)
+SECTIONS = ("Args", "Attributes", "Returns", "Yields", "Raises", "Note", "Examples")
+MODULES = {
+    path.name: ast.parse(path.read_text()).body
+    for path in sorted(Path(sdk.__file__).parent.glob("*.py"))
+}
+ALIASES = {
+    node.targets[0].id: node.value
+    for body in MODULES.values()
+    for node in body
+    if isinstance(node, ast.Assign)
+    and isinstance(node.value, ast.Subscript)
+    and isinstance(node.targets[0], ast.Name)
+}
+
+
+def members(obj):
+    """Maps each public method or property of a class to whether it is a method."""
+    if not inspect.isclass(obj):
+        return {}
+    return {
+        name: inspect.isroutine(member)
+        for name, member in vars(obj).items()
+        if not name.startswith("_")
+        and (inspect.isroutine(member) or isinstance(member, property))
+    }
+
+
+def public_names():
+    for name in sdk.__all__:
+        yield name
+        for member in members(getattr(sdk, name)):
+            yield f"{name}.{member}"
+
+
+NAMES = set(public_names())
 
 
 def prose(value):
@@ -27,31 +63,95 @@ def prose(value):
     return "".join(parts)
 
 
+class ModernTypes(ast.NodeTransformer):
+    """Rewrites `Optional[X]` as `X | None` and `Union[X, Y]` as `X | Y`."""
+
+    def visit_Subscript(self, node):
+        name = ast.unparse(node.value).removeprefix("typing.")
+        if name == "Literal":
+            return node
+        self.generic_visit(node)
+        if name not in ("Optional", "Union"):
+            return node
+        items = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        if name == "Optional":
+            items = [*items, ast.Constant(None)]
+        result = items[0]
+        for item in items[1:]:
+            result = ast.BinOp(result, ast.BitOr(), item)
+        return result
+
+    def visit_Constant(self, node):
+        if isinstance(node.value, str):
+            return self.visit(ast.parse(node.value, mode="eval").body)
+        return node
+
+
 def annotation(value):
     if value is EMPTY:
         return ""
     if isinstance(value, typing.ForwardRef):
-        return value.__forward_arg__
-    return (
-        value.strip("'") if isinstance(value, str) else inspect.formatannotation(value)
+        value = value.__forward_arg__
+    elif not isinstance(value, str):
+        value = inspect.formatannotation(value)
+    return ast.unparse(ModernTypes().visit(ast.parse(value, mode="eval")))
+
+
+def aliases(sig):
+    """Defines the type aliases in a signature that the package does not export."""
+    code = " ".join(annotation(p.annotation) for p in sig.parameters.values())
+    names = dict.fromkeys(re.findall(r"(?<![.\w])[A-Z]\w*", code))
+    lines = [
+        f"{name} = {annotation(ast.unparse(ALIASES[name]))}"
+        for name in names
+        if name in ALIASES and name not in NAMES
+    ]
+    return "```python\n" + "\n".join(lines) + "\n```" if lines else ""
+
+
+def split_union(value):
+    parts, depth = [""], 0
+    for token in re.findall(r"'[^']*'| \| |[\s\S]", value):
+        depth += (token in "[(") - (token in "])")
+        if token == " | " and depth == 0:
+            parts.append("")
+        else:
+            parts[-1] += token
+    return parts
+
+
+def type_link(value, current):
+    """Links each part of a union to the first public name in it."""
+    owner = current.partition(".")[0]
+    links = []
+    for part in split_union(value):
+        words = re.findall(r"\b[A-Z]\w*", part)
+        target = next((w for w in words if w in NAMES and w != owner), None)
+        links.append((part, target))
+    targets = {target for _, target in links if target}
+    if not targets:
+        return f"`{value}`"
+    if len(targets) == 1:
+        return f"[`{value}`](ref:{targets.pop()})"
+    return " | ".join(
+        f"[`{part}`](ref:{target})" if target else f"`{part}`" for part, target in links
     )
 
 
-def default(value):
+def literal(value):
     if isinstance(value, enum.Enum):
         return f"{type(value).__name__}.{value.name}"
     if inspect.isbuiltin(value):
         return value.__name__
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False)
     return repr(value)
 
 
 def signature(obj):
     if isinstance(obj, property) or typing.is_typeddict(obj):
         return None
-    if inspect.isclass(obj) and (
-        issubclass(obj, enum.Enum)
-        or obj in (sdk.Session, sdk.TurnStream, sdk.ToolContext, sdk.Unlimited)
-    ):
+    if inspect.isclass(obj) and (issubclass(obj, enum.Enum) or obj in UNCALLED):
         return None
     try:
         return inspect.signature(obj)
@@ -78,7 +178,7 @@ def declaration(name, obj, sig):
             if field and field.default_factory is not dataclasses.MISSING:
                 arg += f" = {field.default_factory.__name__}()"
             else:
-                arg += " = " + default(p.default)
+                arg += " = " + literal(p.default)
         args.append(arg)
     prefix = (
         "async def "
@@ -96,52 +196,89 @@ def declaration(name, obj, sig):
 def sections(obj):
     doc = inspect.cleandoc(obj.__doc__ or "")
     if not doc:
-        raise ValueError(f"Missing docstring for {obj}")
+        raise ValueError("no docstring")
     if inspect.isclass(obj) and "__init__" in vars(obj) and obj.__init__.__doc__:
         init = inspect.cleandoc(obj.__init__.__doc__)
         if "\n\n" in init:
             doc += "\n\n" + init.split("\n\n", 1)[1]
-    parts = re.split(
-        r"(?m)^(Args|Attributes|Returns|Raises|Yields|Examples|Note):[ \t]*\n", doc
-    )
-    return parts[0].strip(), [
-        (k, textwrap.dedent(v).strip()) for k, v in zip(parts[1::2], parts[2::2])
-    ]
+    parts = re.split(rf"(?m)^({'|'.join(SECTIONS)}):[ \t]*\n", doc)
+    blocks = [(k, textwrap.dedent(v).strip()) for k, v in zip(parts[1::2], parts[2::2])]
+    return parts[0].strip(), sorted(blocks, key=lambda pair: SECTIONS.index(pair[0]))
 
 
-def entries(body):
+def described(body):
     for item in re.split(r"\n(?=\*{0,2}\w+:)", body):
         key, sep, description = item.partition(":")
         if not sep or not re.fullmatch(r"\*{0,2}\w+", key):
-            raise ValueError(f"Expected a named entry in {item!r}")
+            raise ValueError(f"expected a named entry in {item!r}")
         yield key, prose(" ".join(description.split()))
 
 
-def table(obj, sig, section, body, parameters):
-    members = inspect.isclass(obj) and issubclass(obj, enum.Enum)
+def field_type(obj, name):
+    member = inspect.getattr_static(obj, name, None)
+    if isinstance(member, property):
+        return inspect.signature(member.fget).return_annotation
+    for cls in getattr(obj, "__mro__", ()):
+        found = inspect.get_annotations(cls).get(name)
+        if found is not None:
+            return found
+    return EMPTY
+
+
+def table(name, obj, sig, section, body, parameters):
+    is_enum = inspect.isclass(obj) and issubclass(obj, enum.Enum)
     label = "Parameter" if section == "Args" else "Field"
     rows = [
         "| Member | Value | Description |"
-        if members
+        if is_enum
         else f"| {label} | Type | Description |",
         "| --- | --- | --- |",
     ]
-    hints = getattr(obj, "__annotations__", {})
-    for key, description in entries(body):
+    for key, description in described(body):
         field = key.lstrip("*")
         if section == "Attributes" and field in parameters:
             continue
-        if section == "Args" and sig and field not in sig.parameters:
-            raise ValueError(f"Unknown parameter {key}")
-        if members:
-            value = repr(obj[field].value)
-        elif sig and field in sig.parameters:
-            value = annotation(sig.parameters[field].annotation)
+        in_signature = sig and field in sig.parameters
+        if section == "Args" and sig and not in_signature:
+            raise ValueError(f"unknown parameter {key}")
+        if is_enum:
+            cell = f"`{literal(obj[field].value)}`"
         else:
-            value = annotation(hints.get(field, EMPTY))
-        cells = [f"`{key}`", f"`{value}`" if value else "—", description]
+            value = annotation(
+                sig.parameters[field].annotation
+                if in_signature
+                else field_type(obj, field)
+            )
+            cell = type_link(value, name) if value else "—"
+        cells = [f"`{key}`", cell, description]
         rows.append("| " + " | ".join(c.replace("|", r"\|") for c in cells) + " |")
     return "\n".join(rows) if len(rows) > 2 else ""
+
+
+def attributes(cls):
+    for label, body in sections(cls)[1]:
+        if label == "Attributes":
+            yield from (key for key, _ in described(body))
+    for name, is_method in members(cls).items():
+        yield f"{name}()" if is_method else name
+
+
+def inheritance(obj):
+    if not inspect.isclass(obj) or issubclass(obj, enum.Enum):
+        return ""
+    base = obj.__base__
+    if base.__name__ not in NAMES and not issubclass(base, BaseException):
+        return ""
+    own = {*attributes(obj), *vars(obj)}
+    inherited = [
+        f"`{name}`"
+        for cls in obj.__mro__[1:]
+        if cls.__name__ in NAMES
+        for name in attributes(cls)
+        if name.removesuffix("()") not in own
+    ]
+    extra = ", with its " + ", ".join(inherited) if inherited else ""
+    return f"Extends {type_link(base.__name__, obj.__name__)}{extra}."
 
 
 def render(name):
@@ -156,88 +293,86 @@ def render(name):
     if isinstance(obj, frozenset):
         return ", ".join(f"`{item}`" for item in sorted(obj))
     if obj is sdk.UNLIMITED:
-        return "The singleton value of [`Unlimited`](#unlimited-1)."
+        return "The singleton value of `Unlimited`."
     if isinstance(obj, str):
-        return f"```python\n{name} = {obj!r}\n```"
+        return f"```python\n{name} = {literal(obj)}\n```"
     summary, blocks = sections(obj)
     sig = signature(obj)
-    output = [prose(summary)]
+    output = [prose(summary), inheritance(obj)]
     parameters = {
-        key for label, body in blocks if label == "Args" for key, _ in entries(body)
+        key for label, body in blocks if label == "Args" for key, _ in described(body)
     }
     if sig:
         output.append(declaration(name, obj, sig))
-    for label, body in sorted(blocks, key=lambda pair: pair[0] == "Examples"):
+    for label, body in blocks:
         if label in ("Args", "Attributes"):
-            output.append(table(obj, sig, label, body, parameters))
+            output.append(table(name, obj, sig, label, body, parameters))
         elif label == "Raises":
-            output.append(
-                "**Raises**\n\n" + "\n".join(f"- `{k}` — {v}" for k, v in entries(body))
-            )
-        elif label == "Examples":
-            output.append(prose(body))
+            errors = (f"- {type_link(k, name)}: {v}" for k, v in described(body))
+            output.append("**Raises**\n\n" + "\n".join(errors))
+        elif label in ("Note", "Examples"):
+            output.append(("**Note** " if label == "Note" else "") + prose(body))
         else:
-            output.append(f"**{label}** {prose(body)}")
+            link = type_link(annotation(sig.return_annotation), name) if sig else ""
+            start = f"{link}: " if "](ref:" in link else ""
+            output.append(f"**{label}** {start}{prose(body)}")
+    if sig:
+        output.append(aliases(sig))
     return "\n\n".join(filter(None, output))
 
 
-def expand_page(path, names, seen):
-    owner = None
+def definitions():
+    """Finds the module and line that define each public name, in source order."""
+    found = {}
+    for module, body in MODULES.items():
+        for node in body:
+            targets = getattr(node, "targets", [getattr(node, "target", node)])
+            for target in targets:
+                name = getattr(target, "id", getattr(target, "name", None))
+                if name in sdk.__all__:
+                    found.setdefault(name, (module, node.lineno))
+    return found
 
-    def expand(match):
-        nonlocal owner
-        key = match[1].removesuffix("()")
-        if path.stem == "client" and match[0].startswith("####"):
-            key = f"{owner}.{key}"
-        elif key in sdk.__all__:
-            names.append(key)
-            owner = key
-        elif "." not in key:
-            key = f"{owner}.{key}"
-        if key in seen:
-            raise ValueError(f"Duplicate API heading {key} in {path.name}")
-        seen.add(key)
-        try:
-            return match[0] + "\n\n" + render(key)
-        except Exception as exc:
-            raise ValueError(f"{path.name}: {key}: {exc}") from exc
 
-    text = path.read_text()
-    if path.stem == "events":
-        text = text.replace("<EventFields />", prose(inspect.getdoc(sdk.events)))
-    return re.sub(r"(?m)^#+ `([\w.]+(?:\(\))?)`$", expand, text)
+def kind_of(obj):
+    if inspect.isclass(obj):
+        return "enum" if issubclass(obj, enum.Enum) else "class"
+    return "function" if inspect.isroutine(obj) else "constant"
+
+
+def entry(key, group, kind, is_callable, source=None):
+    try:
+        body = render(key)
+    except Exception as exc:
+        raise ValueError(f"{key}: {exc}") from exc
+    return {
+        "key": key,
+        "group": group,
+        "kind": kind,
+        "callable": is_callable,
+        "body": body,
+        "source": source,
+    }
 
 
 def build():
-    pages = {}
-    seen = set()
-    rows = []
-    for path in sorted(PAGES.glob("*.mdx")):
-        if path.stem == "index":
-            continue
-        names = []
-        pages[path.name] = expand_page(path, names, seen)
-        title = re.search(r"(?m)^title: (.+)", pages[path.name])[1]
-        rows.append(
-            f"| [{title}](/docs/reference/python/{path.stem}) | "
-            + ", ".join(f"`{n}`" for n in names)
-            + " |"
-        )
-    expected = set(sdk.__all__)
-    for name in sdk.__all__:
-        cls = getattr(sdk, name)
-        if inspect.isclass(cls):
-            for key, member in vars(cls).items():
-                if not key.startswith("_") and (
-                    inspect.isroutine(member) or isinstance(member, property)
-                ):
-                    expected.add(f"{name}.{key}")
-    if expected - seen:
-        raise ValueError(f"Check Python API headings: {sorted(expected - seen)}")
-    pages["index.mdx"] = (
-        (PAGES / "index.mdx").read_text().replace("<PythonExports />", "\n".join(rows))
-    )
-    return pages
+    found = definitions()
+    if missing := set(sdk.__all__) - set(found):
+        raise ValueError(f"No definition of {sorted(missing)}")
+    entries = []
+    for name, (module, line) in found.items():
+        obj = getattr(sdk, name)
+        kind = kind_of(obj)
+        is_error = kind == "class" and issubclass(obj, BaseException)
+        group = "errors" if is_error else module
+        source = f"sdk/python/borril/{module}#L{line}"
+        entries.append(entry(name, group, kind, kind == "function", source))
+        for member, is_method in members(obj).items():
+            entries.append(entry(f"{name}.{member}", name, "member", is_method))
+    return {
+        "entries": entries,
+        "fragments": {"EventFields": prose(inspect.getdoc(sdk.events))},
+    }
 
 
 if __name__ == "__main__":
