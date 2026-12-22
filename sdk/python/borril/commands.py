@@ -205,16 +205,32 @@ def command(
         fn: The function, when used as `@command` without arguments.
         name: The name typed after `/`; defaults to the function name with
             `_` replaced by `-`.
-        description: Overrides the docstring summary.
+        description: Menu description to use instead of the docstring's first
+            line.
         arg_hint: Placeholder a menu shows after the name.
 
     Returns:
         A `Command`, or a decorator that makes one.
+
+    Raises:
+        ValueError: The name has characters outside the set `Command` allows.
+        TypeError: The annotation of a parameter names a type that cannot be
+            found.
+
+    Examples:
+        ```python
+        @command(arg_hint="<order>")
+        def refund_status(order_id: str) -> str:
+            '''Show the refund status of an order.'''
+            return lookup_refund(order_id)
+
+        agent = Agent(model=..., commands=[refund_status])
+        ```
     """
 
     def wrap(f: Callable[..., Any]) -> Command:
         command_name = name or f.__name__.replace("_", "-")
-        summary, _ = _parse_docstring(inspect.getdoc(f))
+        summary = _parse_docstring(inspect.getdoc(f))[0].partition("\n")[0]
         tool = Tool(
             f,
             name=HANDLER_TOOL_PREFIX + command_name.replace("-", "_").replace(".", "_"),

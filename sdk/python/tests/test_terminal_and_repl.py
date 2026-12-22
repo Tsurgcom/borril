@@ -35,6 +35,7 @@ from borril import (
     tool,
 )
 from borril._clihost import _find_agent, _UsageError
+from borril.terminal import strip_controls
 
 
 def _anthropic_tool_use(call_id: str, name: str, args: dict) -> str:
@@ -252,6 +253,20 @@ class TestTerminalPrinter(unittest.TestCase):
         colored = TerminalPrinter(io.StringIO(), color=True)
         self.assertEqual(plain.style("x", "\033[2m"), "x")
         self.assertEqual(colored.style("x", "\033[2m"), "\033[2mx\033[0m")
+
+    def test_color_changes_no_line_breaks_after_reasoning(self) -> None:
+        shown = []
+        for color in (False, True):
+            out = io.StringIO()
+            printer = TerminalPrinter(out, color=color)
+            printer.start_turn()
+            printer.handle(ReasoningDelta(text="Look it up.\n"))
+            printer.handle(ToolCall(name="t", args={}))
+            printer.handle(ReasoningDelta(text="Done.\n"))
+            printer.handle(TextDelta(text="Yes."))
+            shown.append(strip_controls(out.getvalue()))
+        self.assertEqual(shown[0], "Look it up.\n→ t()\nDone.\n\nYes.")
+        self.assertEqual(shown[1], shown[0])
 
 
 class TestLoadAgentFromFile(unittest.TestCase):

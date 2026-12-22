@@ -221,9 +221,11 @@ class TerminalPrinter:
                 lines. Events the printer does not display are ignored.
         """
         if isinstance(event, ReasoningDelta):
-            if self.reasoning and event.text:
+            text = strip_controls(event.text) if self.reasoning else ""
+            if text:
                 self._enter("reasoning")
-                self.write(self.style(strip_controls(event.text), _DIM, _ITALIC))
+                self.write(self.style(text, _DIM, _ITALIC))
+                self._at_line_start = text.endswith("\n")
         elif isinstance(event, TextDelta):
             if event.text:
                 self._enter("text")

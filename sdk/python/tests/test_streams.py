@@ -209,6 +209,8 @@ class TestCompactAndInspect(unittest.IsolatedAsyncioTestCase):
 def shout(text: str) -> str:
     """Repeat the text in capitals.
 
+    The result keeps its spaces.
+
     Args:
         text: What to repeat.
     """
@@ -230,6 +232,9 @@ class TestSlashCommands(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("compact", listed)
                 self.assertNotIn("export", listed)
                 self.assertEqual(listed["shout"]["kind"], "handler")
+                self.assertEqual(
+                    listed["shout"]["description"], "Repeat the text in capitals."
+                )
                 self.assertEqual(listed["shout"]["source"], "host")
                 self.assertEqual(listed["shout"]["arg_hint"], "<text>")
                 self.assertIn("text", listed["shout"]["args_schema"]["properties"])
