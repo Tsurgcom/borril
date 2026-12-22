@@ -3,13 +3,13 @@ title: Why Borril
 description: What Borril is good at, and where it is the wrong choice.
 ---
 
-Borril suits a product that gives each user a long-lived agent, such as a support assistant, a tutor or a coding agent, where a tool call can do something that must not happen twice.
+Use Borril when each of your users gets their own long-lived agent, such as a support assistant or a tutor, and its tools do things that must not happen twice, such as issuing a refund.
 
 ## What it does well
 
 - **One durable session per user.** A session is stored in SQLite or Postgres and survives restarts. An idle session [hibernates](/docs/concepts/agents-and-sessions) and leaves memory until its next message, so mostly idle users cost little. The [benchmarks](/docs/benchmarks) measure memory and CPU next to other harnesses.
 - **No silent repeats.** Each tool call is stored before it runs and never runs a second time. If a crash cuts one off, the turn ends with `RecoveryRequired` and your app checks what happened. See [Durability](/docs/concepts/durability).
-- **Waiting costs nothing.** A turn waiting for an [approval](/docs/guides/approvals) or an answer is suspended in the database. Any process that opens the same database can resume it, a minute or a week later.
+- **Approvals can take a week.** A turn waiting for an [approval](/docs/guides/approvals) or an answer is suspended in the database, so no process has to stay up for it.
 - **Safety controls included.** [Permission rules](/docs/concepts/permissions) by tool and argument, with an optional judge model; [spend caps](/docs/guides/production) per turn and per user per day; [credential masking](/docs/guides/secrets) in tool output; and a bubblewrap sandbox for shell tools.
 - **Tests without a model.** A scripted model plays back fixed replies while your tools, storage and approvals run for real, with the same result every run. See [Testing](/docs/guides/testing).
 
@@ -20,8 +20,7 @@ Borril suits a product that gives each user a long-lived agent, such as a suppor
 - **Interrupted tools should retry on their own.** Borril never retries an interrupted tool call, even one that is safe to repeat. Your app handles `RecoveryRequired`.
 - **Your agent is a workflow.** Borril runs one agent loop per session, with [subagents](/docs/guides/subagents) for delegation. It has no graph or workflow language for branching processes.
 - **You need channels or an HTTP API.** `borrild` listens only on stdio or a local Unix socket. Slack, web chat and any HTTP endpoint are yours to build.
-- **You need a large ecosystem.** Borril is young: fewer integrations, examples and production users than the established frameworks.
-
-[Schedules](/docs/guides/schedules) fire once or at a fixed interval. There are no cron expressions.
+- **You need cron.** [Schedules](/docs/guides/schedules) fire once or at a fixed interval.
+- **You need a large ecosystem.** Borril is young, with fewer integrations, examples and production users than the established frameworks.
 
 [Compare Borril with LangGraph, Temporal, eve and others](/docs/why/compared).
