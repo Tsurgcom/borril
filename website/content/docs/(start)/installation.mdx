@@ -73,6 +73,8 @@ npm install ./borril-VERSION.tgz ./borril-linux-x64-VERSION.tgz
 npm install ./borril-VERSION.tgz ./borril-linux-arm64-VERSION.tgz
 ```
 
+With these files, use `npm install` in CI and containers too. `npm ci` fails because the package for the other processor isn't on npm.
+
 ### Checking the installation
 
 This agent has a scripted model, so it needs no API key. Save it and run `node hello.ts`:
