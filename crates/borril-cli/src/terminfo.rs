@@ -1,0 +1,601 @@
+//! What the terminal can draw: its character set for lines and marks, read from the locale and
+//! the compiled terminfo entry, and how many colours it has.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use unicode_width::UnicodeWidthChar;
+
+const MAGIC_16: i16 = 0o432;
+const MAGIC_32: i16 = 0o1036;
+const MAX_COLORS: usize = 13;
+const ENTER_ALT_CHARSET: usize = 25;
+const EXIT_ALT_CHARSET: usize = 38;
+const ACS_CHARS: usize = 146;
+const ENA_ACS: usize = 155;
+
+/// The capabilities of a compiled terminfo entry that the interface reads.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Terminfo {
+    /// `colors`: how many colours the terminal has.
+    pub colors: Option<u32>,
+    /// `smacs`: enters the alternate character set.
+    pub smacs: Option<Vec<u8>>,
+    /// `rmacs`: leaves the alternate character set.
+    pub rmacs: Option<Vec<u8>>,
+    /// `acsc`: pairs of a VT100 line-drawing name and the character that draws it.
+    pub acsc: Option<Vec<u8>>,
+    /// `enacs`: enables the alternate character set, sent once.
+    pub enacs: Option<Vec<u8>>,
+}
+
+fn read_i16(bytes: &[u8], at: usize) -> Option<i16> {
+    Some(i16::from_le_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]))
+}
+
+fn read_i32(bytes: &[u8], at: usize) -> Option<i32> {
+    Some(i32::from_le_bytes([
+        *bytes.get(at)?,
+        *bytes.get(at + 1)?,
+        *bytes.get(at + 2)?,
+        *bytes.get(at + 3)?,
+    ]))
+}
+
+fn without_padding(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'$'
+            && raw.get(i + 1) == Some(&b'<')
+            && let Some(end) = raw[i..].iter().position(|b| *b == b'>')
+        {
+            i += end + 1;
+            continue;
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    out
+}
+
+impl Terminfo {
+    /// Parses a compiled terminfo entry in the legacy or the 32-bit number format.
+    ///
+    /// Returns `None` when the bytes are not a terminfo entry. Capabilities the entry does not
+    /// define, or cancels, are `None`; padding such as `$<2>` is removed from strings.
+    pub fn parse(bytes: &[u8]) -> Option<Self> {
+        let magic = read_i16(bytes, 0)?;
+        let number_size = match magic {
+            MAGIC_16 => 2,
+            MAGIC_32 => 4,
+            _ => return None,
+        };
+        let count = |at: usize| -> Option<usize> { usize::try_from(read_i16(bytes, at)?).ok() };
+        let names = count(2)?;
+        let bools = count(4)?;
+        let numbers = count(6)?;
+        let strings = count(8)?;
+        let table = count(10)?;
+        let mut at = 12 + names + bools;
+        if at % 2 == 1 {
+            at += 1;
+        }
+        let numbers_at = at;
+        let offsets_at = numbers_at + numbers * number_size;
+        let table_at = offsets_at + strings * 2;
+        if bytes.len() < table_at + table {
+            return None;
+        }
+        let colors = (MAX_COLORS < numbers)
+            .then(|| {
+                let at = numbers_at + MAX_COLORS * number_size;
+                let value = if number_size == 2 {
+                    i32::from(read_i16(bytes, at)?)
+                } else {
+                    read_i32(bytes, at)?
+                };
+                u32::try_from(value).ok()
+            })
+            .flatten();
+        let string = |index: usize| -> Option<Vec<u8>> {
+            if index >= strings {
+                return None;
+            }
+            let offset = usize::try_from(read_i16(bytes, offsets_at + index * 2)?).ok()?;
+            let start = table_at + offset;
+            let slice = bytes.get(start..table_at + table)?;
+            let end = slice.iter().position(|b| *b == 0)?;
+            Some(without_padding(&slice[..end])).filter(|s| !s.is_empty())
+        };
+        Some(Self {
+            colors,
+            smacs: string(ENTER_ALT_CHARSET),
+            rmacs: string(EXIT_ALT_CHARSET),
+            acsc: string(ACS_CHARS),
+            enacs: string(ENA_ACS),
+        })
+    }
+}
+
+/// The places a terminfo entry named `term` is looked for, most specific first.
+///
+/// Follows ncurses: `TERMINFO`, then `~/.terminfo`, then each entry of `TERMINFO_DIRS`, where
+/// an empty entry means the system directories, then the system directories. Each directory
+/// is tried with the first letter of the name as a subdirectory and with its hexadecimal code,
+/// as macOS stores them.
+pub fn search_paths(term: &str, var: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    const SYSTEM: [&str; 5] = [
+        "/etc/terminfo",
+        "/lib/terminfo",
+        "/usr/share/terminfo",
+        "/usr/lib/terminfo",
+        "/usr/share/lib/terminfo",
+    ];
+    let Some(first) = term.chars().next() else {
+        return Vec::new();
+    };
+    if term.contains('/') || term.starts_with('.') {
+        return Vec::new();
+    }
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = var("TERMINFO").filter(|d| !d.is_empty()) {
+        dirs.push(PathBuf::from(dir));
+    }
+    if let Some(home) = var("HOME").filter(|d| !d.is_empty()) {
+        dirs.push(Path::new(&home).join(".terminfo"));
+    }
+    if let Some(list) = var("TERMINFO_DIRS") {
+        for entry in list.split(':') {
+            if entry.is_empty() {
+                dirs.extend(SYSTEM.iter().map(PathBuf::from));
+            } else {
+                dirs.push(PathBuf::from(entry));
+            }
+        }
+    }
+    dirs.extend(SYSTEM.iter().map(PathBuf::from));
+    let mut paths = Vec::new();
+    for dir in dirs {
+        let letter = dir.join(first.to_string()).join(term);
+        let hex = dir.join(format!("{:02x}", u32::from(first))).join(term);
+        for path in [letter, hex] {
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+    }
+    paths
+}
+
+/// Reads the compiled terminfo entry for `term`, or `None` when none is found or readable.
+pub fn load(term: &str, var: impl Fn(&str) -> Option<String>) -> Option<Terminfo> {
+    search_paths(term, var)
+        .into_iter()
+        .filter_map(|path| std::fs::read(path).ok())
+        .find_map(|bytes| Terminfo::parse(&bytes))
+}
+
+/// Whether the locale in `LC_ALL`, `LC_CTYPE` or `LANG`, the first one set, uses UTF-8.
+pub fn locale_is_utf8(var: impl Fn(&str) -> Option<String>) -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .filter_map(&var)
+        .find(|value| !value.is_empty())
+        .is_some_and(|value| {
+            let value = value.to_ascii_lowercase();
+            value.contains("utf-8") || value.contains("utf8")
+        })
+}
+
+/// The terminal's alternate character set, as its terminfo entry describes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Acs {
+    enter: Vec<u8>,
+    exit: Vec<u8>,
+    enable: Option<Vec<u8>>,
+    map: HashMap<char, u8>,
+}
+
+fn vt100_name(c: char) -> Option<u8> {
+    Some(match c {
+        '┌' | '╭' => b'l',
+        '┐' | '╮' => b'k',
+        '└' | '╰' | '⎿' => b'm',
+        '┘' | '╯' => b'j',
+        '─' | '┄' | '╌' => b'q',
+        '│' | '┆' | '╎' => b'x',
+        '┬' => b'w',
+        '┴' => b'v',
+        '├' => b't',
+        '┤' => b'u',
+        '┼' => b'n',
+        '·' | '●' | '⏺' | '•' => b'~',
+        '◆' => b'`',
+        '≤' => b'y',
+        '≥' => b'z',
+        '≠' => b'|',
+        '←' => b',',
+        '→' => b'+',
+        '↓' => b'.',
+        '↑' => b'-',
+        _ => return None,
+    })
+}
+
+impl Acs {
+    /// Builds the character set from `smacs`, `rmacs`, `acsc` and `enacs`, or `None` when the
+    /// entry lacks any of the first three.
+    pub fn from_terminfo(info: &Terminfo) -> Option<Self> {
+        let enter = info.smacs.clone()?;
+        let exit = info.rmacs.clone()?;
+        let pairs = info.acsc.as_ref()?;
+        let mut drawn: HashMap<u8, u8> = HashMap::new();
+        for [shown, drawn_as] in pairs.as_chunks::<2>().0 {
+            drawn.insert(*shown, *drawn_as);
+        }
+        let mut map = HashMap::new();
+        for c in [
+            '┌', '╭', '┐', '╮', '└', '╰', '⎿', '┘', '╯', '─', '┄', '╌', '│', '┆', '╎', '┬', '┴',
+            '├', '┤', '┼', '·', '●', '⏺', '•', '◆', '≤', '≥', '≠', '←', '→', '↓', '↑',
+        ] {
+            if let Some(byte) = vt100_name(c).and_then(|name| drawn.get(&name)) {
+                map.insert(c, *byte);
+            }
+        }
+        if map.is_empty() {
+            return None;
+        }
+        Some(Self {
+            enter,
+            exit,
+            enable: info.enacs.clone(),
+            map,
+        })
+    }
+}
+
+/// How the interface draws lines, marks and text the terminal's locale cannot show.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Charset {
+    /// A UTF-8 locale: everything is drawn as it is.
+    #[default]
+    Unicode,
+    /// No UTF-8, but the terminal has an alternate character set for line drawing.
+    Acs(Acs),
+    /// Neither: lines become `+`, `-` and `|`, and other characters plain ASCII.
+    Ascii,
+}
+
+fn ascii_for(c: char) -> Option<&'static str> {
+    Some(match c {
+        '┌' | '┐' | '└' | '┘' | '┬' | '┴' | '├' | '┤' | '┼' | '╭' | '╮' | '╰' | '╯' => {
+            "+"
+        }
+        '─' | '┄' | '╌' => "-",
+        '│' | '┆' | '╎' => "|",
+        '⎿' => "`",
+        '●' | '⏺' | '•' => "*",
+        '○' => "o",
+        '·' => ".",
+        '›' | '↳' | '→' => ">",
+        '←' => "<",
+        '…' => "~",
+        '✓' => "+",
+        '✗' => "x",
+        '⚠' => "!",
+        '⇄' => "=",
+        '↵' => "~",
+        '↓' => "v",
+        '↑' => "^",
+        '⋮' => ":",
+        '◆' => "*",
+        '≤' => "<",
+        '≥' => ">",
+        '≠' => "#",
+        _ => return None,
+    })
+}
+
+impl Charset {
+    /// The character set for a terminal: Unicode in a UTF-8 locale, else its alternate
+    /// character set when terminfo describes one, else ASCII.
+    pub fn detect(utf8: bool, info: Option<&Terminfo>) -> Self {
+        if utf8 {
+            return Self::Unicode;
+        }
+        match info.and_then(Acs::from_terminfo) {
+            Some(acs) => Self::Acs(acs),
+            None => Self::Ascii,
+        }
+    }
+
+    /// The bytes to send once after entering the full-screen view, such as `enacs`.
+    pub fn setup(&self) -> Vec<u8> {
+        match self {
+            Self::Acs(acs) => acs.enable.clone().unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Encodes `text` with this set unless `current` is Unicode, for text such as a window
+    /// title where the alternate set cannot be switched on.
+    pub fn encode_unless(&self, current: &Charset, text: &str) -> Vec<u8> {
+        match current {
+            Self::Unicode => text.as_bytes().to_vec(),
+            _ => self.encode(text),
+        }
+    }
+
+    /// Encodes `text` for the terminal, keeping every character's width.
+    ///
+    /// Unicode passes through. Otherwise line-drawing characters the alternate set has are
+    /// wrapped in `smacs` and `rmacs`, other known marks become one ASCII character, any other
+    /// non-ASCII character becomes `?` for each column it takes, and zero-width characters
+    /// are dropped.
+    pub fn encode(&self, text: &str) -> Vec<u8> {
+        if matches!(self, Self::Unicode) || text.is_ascii() {
+            return text.as_bytes().to_vec();
+        }
+        let acs = match self {
+            Self::Acs(acs) => Some(acs),
+            _ => None,
+        };
+        let mut out = Vec::with_capacity(text.len());
+        let mut alternate = false;
+        for c in text.chars() {
+            if let Some(byte) = acs.and_then(|acs| acs.map.get(&c)) {
+                if !alternate {
+                    out.extend_from_slice(&acs.expect("an alternate set").enter);
+                    alternate = true;
+                }
+                out.push(*byte);
+                continue;
+            }
+            if alternate {
+                out.extend_from_slice(&acs.expect("an alternate set").exit);
+                alternate = false;
+            }
+            if c.is_ascii() {
+                out.push(c as u8);
+                continue;
+            }
+            let width = c.width().unwrap_or(0);
+            if width == 0 {
+                continue;
+            }
+            match ascii_for(c) {
+                Some(text) if width == 1 => out.extend_from_slice(text.as_bytes()),
+                _ => out.extend(std::iter::repeat_n(b'?', width)),
+            }
+        }
+        if alternate && let Some(acs) = acs {
+            out.extend_from_slice(&acs.exit);
+        }
+        out
+    }
+}
+
+/// What the terminal can show: its character set, its colour depth and its background.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Capabilities {
+    /// How lines and marks are drawn.
+    pub charset: Charset,
+    /// Whether the terminal has at least 256 colours.
+    pub colors_256: bool,
+    /// Whether the background is light, dark, or unknown, from `COLORFGBG`.
+    pub light: Option<bool>,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            charset: Charset::Unicode,
+            colors_256: true,
+            light: None,
+        }
+    }
+}
+
+fn light_background(colorfgbg: &str) -> Option<bool> {
+    let background: u8 = colorfgbg.rsplit(';').next()?.trim().parse().ok()?;
+    Some(matches!(background, 7 | 9..=15))
+}
+
+impl Capabilities {
+    /// Reads the capabilities through `var` and the terminfo entry `load` finds for `TERM`.
+    pub fn detect(
+        var: impl Fn(&str) -> Option<String>,
+        load: impl Fn(&str) -> Option<Terminfo>,
+    ) -> Self {
+        let term = var("TERM").unwrap_or_default();
+        let info = (!term.is_empty()).then(|| load(&term)).flatten();
+        let truecolor = var("COLORTERM")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "truecolor" | "24bit"));
+        let colors_256 = truecolor
+            || term.contains("256color")
+            || info
+                .as_ref()
+                .and_then(|i| i.colors)
+                .is_some_and(|n| n >= 256);
+        Self {
+            charset: Charset::detect(locale_is_utf8(&var), info.as_ref()),
+            colors_256,
+            light: var("COLORFGBG").as_deref().and_then(light_background),
+        }
+    }
+
+    /// The capabilities of this process's terminal.
+    pub fn current() -> Self {
+        let var = |name: &str| std::env::var(name).ok();
+        Self::detect(var, |term| load(term, var))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(magic: i16, colors: i32, strings: &[(usize, &[u8])]) -> Vec<u8> {
+        let names = b"vt100|test\0";
+        let bools = 3usize;
+        let numbers = 15usize;
+        let count = strings.iter().map(|(i, _)| i + 1).max().unwrap_or(0);
+        let mut table = Vec::new();
+        let mut offsets = vec![-1i16; count];
+        for (index, value) in strings {
+            offsets[*index] = table.len() as i16;
+            table.extend_from_slice(value);
+            table.push(0);
+        }
+        let mut out = Vec::new();
+        for v in [
+            magic,
+            names.len() as i16,
+            bools as i16,
+            numbers as i16,
+            count as i16,
+            table.len() as i16,
+        ] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(names);
+        out.extend(std::iter::repeat_n(1u8, bools));
+        if out.len() % 2 == 1 {
+            out.push(0);
+        }
+        for i in 0..numbers {
+            let value = if i == MAX_COLORS { colors } else { -1 };
+            if magic == MAGIC_16 {
+                out.extend_from_slice(&(value as i16).to_le_bytes());
+            } else {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        for offset in offsets {
+            out.extend_from_slice(&offset.to_le_bytes());
+        }
+        out.extend_from_slice(&table);
+        out
+    }
+
+    fn vt100() -> Terminfo {
+        Terminfo::parse(&entry(
+            MAGIC_16,
+            8,
+            &[
+                (ENTER_ALT_CHARSET, b"\x1b(0$<2>"),
+                (EXIT_ALT_CHARSET, b"\x1b(B"),
+                (
+                    ACS_CHARS,
+                    b"``aaffggjjkkllmmnnooppqqrrssttuuvvwwxxyyzz{{||}}~~",
+                ),
+                (ENA_ACS, b"\x1b)0"),
+            ],
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn both_entry_formats_parse_and_padding_is_removed() {
+        let info = vt100();
+        assert_eq!(info.colors, Some(8));
+        assert_eq!(info.smacs.as_deref(), Some(&b"\x1b(0"[..]));
+        assert_eq!(info.rmacs.as_deref(), Some(&b"\x1b(B"[..]));
+        assert_eq!(info.enacs.as_deref(), Some(&b"\x1b)0"[..]));
+        let wide = Terminfo::parse(&entry(MAGIC_32, 16_777_216, &[(EXIT_ALT_CHARSET, b"x")]));
+        let wide = wide.unwrap();
+        assert_eq!(wide.colors, Some(16_777_216));
+        assert_eq!(wide.smacs, None);
+        assert_eq!(wide.rmacs.as_deref(), Some(&b"x"[..]));
+        assert_eq!(Terminfo::parse(b"not terminfo"), None);
+        assert_eq!(Terminfo::parse(&entry(MAGIC_16, 8, &[])[..20]), None);
+    }
+
+    #[test]
+    fn the_system_entry_for_xterm_has_an_alternate_character_set() {
+        let var = |name: &str| std::env::var(name).ok();
+        let Some(info) = load("xterm", var) else {
+            return;
+        };
+        assert!(info.smacs.is_some() && info.rmacs.is_some() && info.acsc.is_some());
+        assert!(matches!(
+            Charset::detect(false, Some(&info)),
+            Charset::Acs(_)
+        ));
+    }
+
+    #[test]
+    fn acs_wraps_line_drawing_in_smacs_and_rmacs() {
+        let charset = Charset::detect(false, Some(&vt100()));
+        assert_eq!(charset.setup(), b"\x1b)0");
+        assert_eq!(
+            charset.encode("┌──┬─┐ ada"),
+            b"\x1b(0lqqwqk\x1b(B ada".to_vec()
+        );
+        assert_eq!(
+            charset.encode("│ a : b │"),
+            b"\x1b(0x\x1b(B a : b \x1b(0x\x1b(B".to_vec()
+        );
+        assert_eq!(
+            charset.encode("● ○ › … ✓ 日"),
+            b"\x1b(0~\x1b(B o > ~ + ??".to_vec()
+        );
+        assert_eq!(charset.encode("e\u{301}"), b"e".to_vec());
+    }
+
+    #[test]
+    fn without_acs_lines_fall_back_to_ascii() {
+        let mut info = vt100();
+        info.acsc = None;
+        let charset = Charset::detect(false, Some(&info));
+        assert_eq!(charset, Charset::Ascii);
+        assert_eq!(charset.encode("┌──┬─┐"), b"+--+-+".to_vec());
+        assert_eq!(charset.encode("│ ● ○ │"), b"| * o |".to_vec());
+        assert_eq!(Charset::detect(false, None), Charset::Ascii);
+        assert_eq!(Charset::detect(true, None).encode("┌─"), "┌─".as_bytes());
+        let acs = Charset::detect(false, Some(&vt100()));
+        assert_eq!(
+            Charset::Ascii.encode_unless(&acs, "a · b"),
+            b"a . b".to_vec()
+        );
+        assert_eq!(
+            Charset::Ascii.encode_unless(&Charset::Unicode, "a · b"),
+            "a · b".as_bytes()
+        );
+    }
+
+    #[test]
+    fn locale_colours_and_background_are_read_from_the_environment() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(locale_is_utf8(env(&[("LANG", "en_US.UTF-8")])));
+        assert!(locale_is_utf8(env(&[("LC_ALL", "C.utf8"), ("LANG", "C")])));
+        assert!(!locale_is_utf8(env(&[
+            ("LC_ALL", "C"),
+            ("LANG", "en_US.UTF-8")
+        ])));
+        assert!(!locale_is_utf8(env(&[])));
+        let none = |_: &str| None::<String>;
+        let caps = Capabilities::detect(
+            env(&[("TERM", "xterm-256color"), ("LANG", "en_US.UTF-8")]),
+            |_| None,
+        );
+        assert!(caps.colors_256 && caps.charset == Charset::Unicode && caps.light.is_none());
+        let caps = Capabilities::detect(env(&[("TERM", "vt100"), ("COLORFGBG", "0;15")]), |_| {
+            Some(vt100())
+        });
+        assert!(!caps.colors_256 && matches!(caps.charset, Charset::Acs(_)));
+        assert_eq!(caps.light, Some(true));
+        assert_eq!(light_background("15;default;0"), Some(false));
+        assert!(search_paths("../x", none).is_empty());
+        let paths = search_paths("xterm", env(&[("TERMINFO", "/t")]));
+        assert_eq!(paths[0], PathBuf::from("/t/x/xterm"));
+        assert_eq!(paths[1], PathBuf::from("/t/78/xterm"));
+    }
+}
