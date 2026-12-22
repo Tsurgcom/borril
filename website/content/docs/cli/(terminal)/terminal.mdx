@@ -6,6 +6,12 @@ description: Keys, slash commands, file mentions, approvals, dialogs, undo and s
 `borril chat`, `borril repl` and `borril agent` share one terminal interface. It takes the whole terminal: the conversation scrolls at the top, and the input box and status bar stay pinned to the bottom.
 
 ```text
+██████▄                       ██ ██
+██   ██ ▄█████▄ ██▄██▄ ██▄██▄ ▄▄ ██
+██████▄ ██   ██ ██▀ ▀  ██▀ ▀  ██ ██
+██   ██ ██   ██ ██     ██     ██ ██
+██████▀ ▀█████▀ ██     ██     ██ ██
+
 ● support.py · agent support · user ada (login name) · support.borril.db
 / for commands · @ for files · /help for keys · Ctrl+G edits in $VISUAL or $EDITOR
 ┄ earlier messages not shown ┄
@@ -22,17 +28,18 @@ claude-sonnet-5-5 · ctx 3% · $0.0021 total
 
 Opening an agent shows:
 
+- The Borril wordmark, in the theme's accent colour. A terminal without a UTF-8 locale, or one too narrow or too short for it, starts with the header.
 - A compact header naming the agent, the user, where the user came from and the database.
-- The last few exchanges, with a marker when older messages are not shown.
+- The last few exchanges, with a marker when older messages are not shown. A new conversation shows a one-line welcome instead.
 - Any pending approval.
 
-A new conversation starts with a short welcome instead.
+One empty row separates the conversation from the box and from any menu, question or status line open above it. A terminal shorter than eight rows drops that row and the box's outline.
 
 The input box spans the terminal's width less one column and grows with a multi-line message up to about two fifths of the terminal's height, then scrolls inside so the cursor stays visible. Its first cell is your user name, at most 24 columns wide: a longer name is shortened with `…` in the middle. Messages and answers from another terminal show the same name, or `another terminal` when they are yours.
 
 While the agent works, a dot above the box alternates between `●` and `○`, followed by what the agent is doing and for how long.
 
-When you exit, the terminal returns to its normal screen and prints the conversation shown in this session, up to its last 2000 lines, so it stays in your scrollback.
+When you exit, the terminal returns to its normal screen and prints the conversation shown in this session, up to its last 2000 lines and without the wordmark, so it stays in your scrollback.
 
 ## Keys
 
@@ -74,7 +81,18 @@ Input history is kept between sessions per agent, user and database, except for 
 
 Scrolling never touches what you are typing. While you are scrolled up, new output does not move what you are reading, and the top of the input box shows how many rows lie below, as `↓ 12 more`. Sending a message or scrolling back to the bottom follows new output again.
 
-Drag over the conversation to select text. Releasing the button copies it to the clipboard through your terminal (OSC 52); some terminals ask before they allow it, or need it turned on. Hold Shift, or Option on macOS, to use your terminal's own selection instead.
+### Copying
+
+| Action | Result |
+| --- | --- |
+| Drag over the conversation | Select text. Releasing the button copies it. |
+| Drag past the top or bottom | Scroll and keep selecting. |
+| Double click | Copy a word. |
+| Shift+drag, or Option+drag on macOS | Use your terminal's own selection. |
+
+The top of the input box shows `copied` for a moment. Long lines are copied whole, without the line breaks that fit them to the screen.
+
+The text reaches the clipboard through your terminal (OSC 52). Some terminals ask before they allow it, or need it turned on. Inside tmux it goes through `tmux load-buffer`, so it is also in tmux's paste buffer.
 
 ### Editing
 
@@ -315,7 +333,7 @@ In `borril agent`, when the turns you undid changed files, the terminal offers t
 
 ## Output
 
-Replies render as Markdown once each block is complete, with code highlighted line by line.
+Replies render as Markdown once each block is complete, with code highlighted line by line. Prose wraps between words. Code wraps at the terminal's edge, exactly as written.
 
 - Tool calls are compact blocks of a header, a few lines of output or a short diff. `/expand` or Ctrl+O prints one in full.
 - Diffs, in tool calls, approvals and ```` ```diff ```` blocks alike, keep the code in its normal colour and mark added and removed lines with a background across the row, as well as with `+` and `-`.

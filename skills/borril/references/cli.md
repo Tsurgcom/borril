@@ -78,7 +78,7 @@ borril repl [OPTIONS] <FILE>
       --user <ID> --write --temp --agent <NAME> --model <PROVIDER/MODEL> --db <PATH> --python <PATH> --no-reasoning --no-tools
 ```
 
-Opens the agent, shows the last exchanges and continues the conversation. If a host process already owns the database, the terminal attaches to it (same Unix user, SQLite only). The interface is full screen: the conversation scrolls above an input box and status bar pinned to the bottom (wheel, PgUp/PgDn, Ctrl+Home/Ctrl+End; dragging copies with OSC 52, Shift or Option keeps the terminal's own selection), and on exit the session's conversation is printed into the normal screen. `NO_COLOR` or `TERM=dumb` gives plain appended text instead.
+Opens the agent, shows the last exchanges and continues the conversation. If a host process already owns the database, the terminal attaches to it (same Unix user, SQLite only). The interface is full screen: the conversation scrolls above an input box and status bar pinned to the bottom (wheel, PgUp/PgDn, Ctrl+Home/Ctrl+End; dragging copies text and a double click a word, with OSC 52 or through `tmux load-buffer` inside tmux; Shift or Option keeps the terminal's own selection), and on exit the session's conversation is printed into the normal screen. `NO_COLOR` or `TERM=dumb` gives plain appended text instead.
 
 ## JSON agent file
 
