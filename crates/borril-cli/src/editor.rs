@@ -1,7 +1,11 @@
+//! The input line: editing, history, undo and the completion menu.
+
+use crate::graphemes::{clusters, columns, width};
 use crate::mention;
+use crate::sanitize::clean_line;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::collections::HashMap;
-use unicode_width::UnicodeWidthStr;
+use std::ops::Range;
 
 /// Typing this at the start of a line queues it as the next message instead of steering
 /// the running turn.
@@ -10,6 +14,7 @@ pub const QUEUE_PREFIX: &str = ">>";
 const MENU_ROWS: usize = 8;
 const HISTORY_LIMIT: usize = 500;
 const UNDO_LIMIT: usize = 100;
+const UNDO_CHARS: usize = 2_000_000;
 
 /// A slash command or a file as a menu shows it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,10 +57,17 @@ pub struct Menu {
     pub hint_width: usize,
 }
 
+/// A slash command followed by a space, and where each of its arguments is.
+struct CommandLine {
+    command: String,
+    from: usize,
+    arguments: Vec<Range<usize>>,
+}
+
+/// The argument at the cursor: which one it is, where, and what is typed of it.
 struct ArgumentContext {
     key: String,
-    start: usize,
-    end: usize,
+    at: Range<usize>,
     token: String,
 }
 
@@ -109,6 +121,13 @@ pub struct Editor {
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn widest<'a>(texts: impl Iterator<Item = &'a str>) -> usize {
+    texts
+        .map(|text| width(&clean_line(text)))
+        .max()
+        .unwrap_or(0)
 }
 
 fn clean_input(text: &str) -> String {
@@ -173,8 +192,7 @@ impl Editor {
     /// and it is not added to the history.
     pub fn set_modal(&mut self, on: bool) {
         self.modal = on;
-        self.menu_selected = 0;
-        self.menu_offset = 0;
+        self.reset_menu();
     }
 
     /// Replaces the commands the `/` menu offers.
@@ -186,8 +204,7 @@ impl Editor {
                 .then_with(|| a.name.cmp(&b.name))
         });
         self.commands = commands;
-        self.menu_selected = 0;
-        self.menu_offset = 0;
+        self.reset_menu();
     }
 
     /// Returns the commands the menu offers.
@@ -202,8 +219,7 @@ impl Editor {
             .into_iter()
             .filter(|(_, list)| !list.is_empty())
             .collect();
-        self.menu_selected = 0;
-        self.menu_offset = 0;
+        self.reset_menu();
     }
 
     /// Caps the number of rows the menu shows, such as for a short terminal.
@@ -241,8 +257,7 @@ impl Editor {
     pub fn set_files(&mut self, files: Vec<String>) {
         self.files = Some(files);
         self.files_stale = false;
-        self.menu_selected = 0;
-        self.menu_offset = 0;
+        self.reset_menu();
     }
 
     /// Marks the listed files as possibly out of date, such as after a turn whose tools may
@@ -271,32 +286,28 @@ impl Editor {
 
     /// Returns the hint for a known command with only whitespace after its name.
     pub fn placeholder(&self) -> Option<String> {
-        if self.buffer.contains(&'\n') || self.cursor != self.buffer.len() {
+        let line = self.command_line()?;
+        let begun = !line.arguments.is_empty() || self.cursor != self.buffer.len();
+        if begun || self.buffer.contains(&'\n') {
             return None;
         }
-        let lead = self.buffer.iter().take_while(|c| c.is_whitespace()).count();
-        if self.buffer.get(lead) != Some(&'/') {
-            return None;
-        }
-        let end = self.buffer[lead..]
-            .iter()
-            .position(|c| c.is_whitespace())
-            .map(|i| lead + i)?;
-        if end <= lead + 1 || !self.buffer[end..].iter().all(|c| c.is_whitespace()) {
-            return None;
-        }
-        let name: String = self.buffer[lead + 1..end].iter().collect();
         self.commands
             .iter()
-            .find(|item| item.name == name)
+            .find(|item| item.name == line.command)
             .and_then(|item| item.hint.as_deref())
-            .map(|hint| crate::sanitize::clean_line(hint).trim().to_string())
+            .map(|hint| clean_line(hint).trim().to_string())
             .filter(|hint| !hint.is_empty())
     }
 
     /// Returns the text being edited.
     pub fn text(&self) -> String {
         self.buffer.iter().collect()
+    }
+
+    /// The text being edited when it is a slash command.
+    pub(crate) fn command_text(&self) -> Option<String> {
+        let first = self.buffer.iter().find(|c| !c.is_whitespace())?;
+        (*first == '/').then(|| self.text())
     }
 
     /// Whether nothing is typed.
@@ -314,13 +325,8 @@ impl Editor {
         let clean = clean_input(text);
         self.buffer = clean.chars().collect();
         self.cursor = self.buffer.len();
-        self.menu_dismissed = false;
-        self.menu_selected = 0;
-        self.menu_offset = 0;
-        self.history_pos = None;
-        self.undo.clear();
-        self.redo.clear();
-        self.inserting = false;
+        self.edited();
+        self.forget_edits();
     }
 
     /// Adds lines loaded from an earlier session, oldest first.
@@ -343,32 +349,36 @@ impl Editor {
 
     /// Returns the argument at `index` of `command` on the current command line.
     pub(crate) fn command_argument(&self, command: &str, index: usize) -> Option<String> {
-        let line_start = self.line_start();
-        let line_end = self.line_end();
-        if self.buffer[..line_start].iter().any(|c| !c.is_whitespace()) {
+        let line = self.command_line()?;
+        (line.command == command).then_some(())?;
+        line.arguments.get(index).map(|at| self.slice(at.clone()))
+    }
+
+    /// The command the cursor's line gives arguments to, when nothing comes before that line.
+    fn command_line(&self) -> Option<CommandLine> {
+        let mut at = self.buffer.iter().position(|c| !c.is_whitespace())?;
+        let end = self.line_end();
+        if !(self.line_start()..end).contains(&at) || self.buffer[at] != '/' {
             return None;
         }
-        let line = &self.buffer[line_start..line_end];
-        let lead = line.iter().take_while(|c| c.is_whitespace()).count();
-        if line.get(lead) != Some(&'/') {
-            return None;
+        let mut words = Vec::new();
+        while at < end {
+            let word = self.buffer[at..end]
+                .iter()
+                .position(|c| c.is_whitespace())
+                .map_or(end, |len| at + len);
+            words.push(at..word);
+            at = self.buffer[word..end]
+                .iter()
+                .position(|c| !c.is_whitespace())
+                .map_or(end, |len| word + len);
         }
-        let ws = line[lead..]
-            .iter()
-            .position(|c| c.is_whitespace())
-            .map(|i| lead + i)?;
-        if ws <= lead + 1 {
-            return None;
-        }
-        let name: String = line[lead + 1..ws].iter().collect();
-        if name != command {
-            return None;
-        }
-        line[ws..]
-            .split(|c: &char| c.is_whitespace())
-            .filter(|token| !token.is_empty())
-            .nth(index)
-            .map(|token| token.iter().collect())
+        let command = words.remove(0);
+        (command.len() > 1 && command.end < end).then(|| CommandLine {
+            command: self.slice(command.start + 1..command.end),
+            from: command.end,
+            arguments: words,
+        })
     }
 
     /// Adds a line to the history that the arrow keys recall.
@@ -388,23 +398,18 @@ impl Editor {
     }
 
     fn command_token(&self) -> Option<(usize, usize, String)> {
-        let cursor = self.cursor.min(self.buffer.len());
-        let mut start = cursor;
-        while start > 0 && !self.buffer[start - 1].is_whitespace() {
-            start -= 1;
-        }
+        let start = self.buffer[..self.cursor]
+            .iter()
+            .rposition(|c| c.is_whitespace())
+            .map_or(0, |i| i + 1);
         if self.buffer.get(start) != Some(&'/') {
-            return None;
-        }
-        if start > 0 && !self.buffer[start - 1].is_whitespace() {
             return None;
         }
         let end = self.buffer[start..]
             .iter()
             .position(|c| c.is_whitespace())
             .map_or(self.buffer.len(), |i| start + i);
-        let token = self.buffer[start + 1..end].iter().collect();
-        Some((start, end, token))
+        Some((start, end, self.slice(start + 1..end)))
     }
 
     fn command_items(&self, token: &str) -> Vec<MenuItem> {
@@ -442,67 +447,24 @@ impl Editor {
     }
 
     fn argument_context(&self) -> Option<ArgumentContext> {
-        let line_start = self.line_start();
-        let line_end = self.line_end();
-        if self.buffer[..line_start].iter().any(|c| !c.is_whitespace()) {
-            return None;
-        }
-        let line = &self.buffer[line_start..line_end];
-        let lead = line.iter().take_while(|c| c.is_whitespace()).count();
-        if line.get(lead) != Some(&'/') {
-            return None;
-        }
-        let ws = line[lead..]
-            .iter()
-            .position(|c| c.is_whitespace())
-            .map(|i| lead + i)?;
-        if ws <= lead + 1 {
-            return None;
-        }
-        let command: String = line[lead + 1..ws].iter().collect();
-        let cursor = self.cursor - line_start;
-        let mut tokens: Vec<(usize, usize)> = Vec::new();
-        let mut at = ws;
-        while at < line.len() {
-            while at < line.len() && line[at].is_whitespace() {
-                at += 1;
+        let line = self.command_line()?;
+        let at_cursor = |word: &Range<usize>| (word.start..=word.end).contains(&self.cursor);
+        let (index, at) = match line.arguments.iter().position(at_cursor) {
+            Some(index) => (index, line.arguments[index].clone()),
+            None => {
+                let past_all = line
+                    .arguments
+                    .last()
+                    .is_none_or(|word| word.end < self.cursor);
+                (self.cursor > line.from && past_all).then_some(())?;
+                (line.arguments.len(), self.cursor..self.cursor)
             }
-            if at >= line.len() {
-                break;
-            }
-            let start = at;
-            while at < line.len() && !line[at].is_whitespace() {
-                at += 1;
-            }
-            tokens.push((start, at));
-        }
-        let current = tokens.iter().enumerate().find_map(|(index, span)| {
-            let (start, end) = *span;
-            (start <= cursor && cursor <= end).then_some((index, start, end))
-        });
-        if let Some((index, start, end)) = current {
-            let token = line[start..end].iter().collect();
-            return Some(ArgumentContext {
-                key: format!("{command}:{index}"),
-                start: line_start + start,
-                end: line_start + end,
-                token,
-            });
-        }
-        if cursor > ws
-            && line[cursor - 1].is_whitespace()
-            && line[cursor..].iter().all(|c| c.is_whitespace())
-        {
-            let index = tokens.iter().filter(|span| span.1 <= cursor).count();
-            let at = line_start + cursor;
-            return Some(ArgumentContext {
-                key: format!("{command}:{index}"),
-                start: at,
-                end: at,
-                token: String::new(),
-            });
-        }
-        None
+        };
+        Some(ArgumentContext {
+            key: format!("{}:{index}", line.command),
+            token: self.slice(at.clone()),
+            at,
+        })
     }
 
     fn argument_items(&self) -> Option<Vec<MenuItem>> {
@@ -542,18 +504,9 @@ impl Editor {
     }
 
     fn widths(items: &[MenuItem]) -> (usize, usize) {
-        let name_width = items
-            .iter()
-            .map(|item| crate::sanitize::clean_line(&item.name).width())
-            .max()
-            .unwrap_or(0);
-        let hint_width = items
-            .iter()
-            .filter_map(|item| item.hint.as_deref())
-            .map(|hint| crate::sanitize::clean_line(hint).width())
-            .max()
-            .unwrap_or(0);
-        (name_width, hint_width)
+        let names = items.iter().map(|item| item.name.as_str());
+        let hints = items.iter().filter_map(|item| item.hint.as_deref());
+        (widest(names), widest(hints))
     }
 
     fn menu_widths(&self, kind: MenuKind) -> (usize, usize) {
@@ -698,7 +651,7 @@ impl Editor {
     }
 
     fn accept_menu(&mut self, kind: MenuKind, raw_name: &str) {
-        let name = crate::sanitize::clean_line(raw_name);
+        let name = clean_line(raw_name);
         if name.trim().is_empty() {
             return;
         }
@@ -714,50 +667,39 @@ impl Editor {
                 } else {
                     format!("/{name} ")
                 };
-                let insert: Vec<char> = text.chars().collect();
-                let len = insert.len();
-                self.record_undo(false);
-                self.buffer.splice(start..end, insert);
-                self.cursor = start + len;
+                self.replace(start..end, &text);
             }
             MenuKind::Argument => {
                 let Some(context) = self.argument_context() else {
                     return;
                 };
-                let ends_line = context.end == self.line_end();
+                let ends_line = context.at.end == self.line_end();
                 let followed = self
                     .buffer
-                    .get(context.end)
+                    .get(context.at.end)
                     .is_some_and(|c| c.is_whitespace());
                 let text = if ends_line || !followed {
                     format!("{name} ")
                 } else {
                     name.to_string()
                 };
-                let insert: Vec<char> = text.chars().collect();
-                let len = insert.len();
-                self.record_undo(false);
-                self.buffer.splice(context.start..context.end, insert);
-                self.cursor = context.start + len;
+                self.replace(context.at, &text);
             }
             MenuKind::File => {
                 let Some((start, _)) = mention::token_at(&self.buffer, self.cursor) else {
                     return;
                 };
-                let end = self.cursor.min(self.buffer.len());
-                let insert: Vec<char> = format!("{} ", mention::mention_of(name)).chars().collect();
-                let len = insert.len();
-                self.record_undo(false);
-                self.buffer.splice(start..end, insert);
-                if self.buffer.get(start + len) == Some(&' ') {
-                    self.buffer.remove(start + len);
+                self.replace(
+                    start..self.cursor,
+                    &format!("{} ", mention::mention_of(name)),
+                );
+                if self.buffer.get(self.cursor) == Some(&' ') {
+                    self.buffer.remove(self.cursor);
                 }
-                self.cursor = start + len;
             }
         }
         self.menu_dismissed = true;
-        self.menu_selected = 0;
-        self.menu_offset = 0;
+        self.reset_menu();
         if matches!(kind, MenuKind::Command | MenuKind::Argument)
             && self.cursor == self.buffer.len()
             && self.buffer.last() == Some(&' ')
@@ -774,8 +716,7 @@ impl Editor {
 
     fn edited(&mut self) {
         self.menu_dismissed = false;
-        self.menu_selected = 0;
-        self.menu_offset = 0;
+        self.reset_menu();
         self.history_pos = None;
     }
 
@@ -785,22 +726,24 @@ impl Editor {
             return;
         }
         self.undo.push((self.buffer.clone(), self.cursor));
-        if self.undo.len() > UNDO_LIMIT {
-            let drop = self.undo.len() - UNDO_LIMIT;
-            self.undo.drain(..drop);
-        }
+        let mut kept = 0;
+        let steps = self.undo.iter().rev().take(UNDO_LIMIT);
+        let fitting = steps
+            .take_while(|(text, _)| {
+                kept += text.len();
+                kept <= UNDO_CHARS
+            })
+            .count();
+        self.undo.drain(..self.undo.len() - fitting.max(1));
         self.redo.clear();
         self.inserting = coalesce;
     }
 
     fn restore(&mut self, snapshot: (Vec<char>, usize)) {
         self.buffer = snapshot.0;
-        self.cursor = snapshot.1.min(self.buffer.len());
-        self.menu_dismissed = false;
-        self.menu_selected = 0;
-        self.menu_offset = 0;
-        self.history_pos = None;
+        self.cursor = snapshot.1;
         self.inserting = false;
+        self.edited();
     }
 
     fn undo(&mut self) {
@@ -808,7 +751,6 @@ impl Editor {
             self.redo
                 .push((std::mem::take(&mut self.buffer), self.cursor));
             self.restore(previous);
-            self.inserting = false;
         }
     }
 
@@ -817,8 +759,13 @@ impl Editor {
             self.undo
                 .push((std::mem::take(&mut self.buffer), self.cursor));
             self.restore(next);
-            self.inserting = false;
         }
+    }
+
+    fn forget_edits(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.inserting = false;
     }
 
     fn insert(&mut self, text: &str) {
@@ -828,23 +775,23 @@ impl Editor {
             return;
         }
         self.record_undo(clean.len() == 1);
-        for c in clean {
-            self.buffer.insert(self.cursor, c);
-            self.cursor += 1;
-        }
+        let end = self.cursor + clean.len();
+        self.buffer.splice(self.cursor..self.cursor, clean);
+        self.cursor = end;
         self.edited();
+    }
+
+    fn replace(&mut self, range: Range<usize>, text: &str) {
+        self.record_undo(false);
+        self.cursor = range.start + text.chars().count();
+        self.buffer.splice(range, text.chars());
     }
 
     fn take_line(&mut self) -> String {
         let line: String = self.buffer.drain(..).collect();
         self.cursor = 0;
-        self.history_pos = None;
-        self.menu_dismissed = false;
-        self.menu_selected = 0;
-        self.menu_offset = 0;
-        self.undo.clear();
-        self.redo.clear();
-        self.inserting = false;
+        self.edited();
+        self.forget_edits();
         if !self.modal {
             self.remember(&line);
         }
@@ -873,11 +820,8 @@ impl Editor {
         };
         self.cursor = self.buffer.len();
         self.menu_dismissed = true;
-        self.menu_selected = 0;
-        self.menu_offset = 0;
-        self.undo.clear();
-        self.redo.clear();
-        self.inserting = false;
+        self.reset_menu();
+        self.forget_edits();
     }
 
     fn line_start(&self) -> usize {
@@ -894,30 +838,61 @@ impl Editor {
             .map_or(self.buffer.len(), |i| self.cursor + i)
     }
 
-    fn move_line(&mut self, up: bool) -> bool {
-        let start = self.line_start();
-        let column = self.cursor - start;
-        if up {
-            if start == 0 {
-                return false;
-            }
-            let prev_start = self.buffer[..start - 1]
-                .iter()
-                .rposition(|c| *c == '\n')
-                .map_or(0, |i| i + 1);
-            self.cursor = (prev_start + column).min(start - 1);
-        } else {
-            let end = self.line_end();
-            if end == self.buffer.len() {
-                return false;
-            }
-            let next_end = self.buffer[end + 1..]
-                .iter()
-                .position(|c| *c == '\n')
-                .map_or(self.buffer.len(), |i| end + 1 + i);
-            self.cursor = (end + 1 + column).min(next_end);
+    fn slice(&self, range: Range<usize>) -> String {
+        self.buffer[range].iter().collect()
+    }
+
+    /// Where the character before the cursor begins.
+    fn previous(&self) -> usize {
+        let before = self.slice(self.line_start()..self.cursor);
+        match clusters(&before).last() {
+            Some(cluster) => self.cursor - cluster.chars().count(),
+            None => self.cursor.saturating_sub(1),
         }
-        true
+    }
+
+    /// Where the character at the cursor ends.
+    fn next(&self) -> usize {
+        let after = self.slice(self.cursor..self.line_end());
+        match clusters(&after).next() {
+            Some(cluster) => self.cursor + cluster.chars().count(),
+            None => (self.cursor + 1).min(self.buffer.len()),
+        }
+    }
+
+    /// The place in the line above or below nearest the cursor's column, if there is a line.
+    fn in_next_line(&self, up: bool) -> Option<usize> {
+        let (start, end) = (self.line_start(), self.line_end());
+        let line = if up {
+            let end = start.checked_sub(1)?;
+            let newline = self.buffer[..end].iter().rposition(|c| *c == '\n');
+            newline.map_or(0, |i| i + 1)..end
+        } else {
+            let start = end + 1;
+            let newline = self.buffer.get(start..)?.iter().position(|c| *c == '\n');
+            start..newline.map_or(self.buffer.len(), |i| start + i)
+        };
+        let mut left = width(&self.slice(start..self.cursor));
+        let mut at = line.start;
+        for cluster in clusters(&self.slice(line)) {
+            let Some(rest) = left.checked_sub(columns(cluster)).filter(|_| left > 0) else {
+                break;
+            };
+            left = rest;
+            at += cluster.chars().count();
+        }
+        Some(at)
+    }
+
+    fn move_to(&mut self, at: usize) {
+        self.cursor = at;
+        self.inserting = false;
+        self.reset_menu();
+    }
+
+    fn reset_menu(&mut self) {
+        self.menu_selected = 0;
+        self.menu_offset = 0;
     }
 
     fn word_left(&self) -> usize {
@@ -1013,7 +988,7 @@ impl Editor {
                 if self.buffer.is_empty() {
                     return Action::Exit;
                 }
-                self.delete(self.cursor, (self.cursor + 1).min(self.buffer.len()));
+                self.delete(self.cursor, self.next());
             }
             KeyCode::Char('l') if ctrl && !altgr => return Action::ClearScreen,
             KeyCode::Char('g') if ctrl && !altgr => return Action::ExternalEditor,
@@ -1029,42 +1004,12 @@ impl Editor {
                 self.inserting = false;
                 self.recall(false);
             }
-            KeyCode::Char('a') if ctrl && !altgr => {
-                self.inserting = false;
-                self.cursor = self.line_start();
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
-            KeyCode::Char('e') if ctrl && !altgr => {
-                self.inserting = false;
-                self.cursor = self.line_end();
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
-            KeyCode::Char('b') if ctrl && !altgr => {
-                self.inserting = false;
-                self.cursor = self.cursor.saturating_sub(1);
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
-            KeyCode::Char('f') if ctrl && !altgr => {
-                self.inserting = false;
-                self.cursor = (self.cursor + 1).min(self.buffer.len());
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
-            KeyCode::Char('b') if alt && !ctrl => {
-                self.inserting = false;
-                self.cursor = self.word_left();
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
-            KeyCode::Char('f') if alt && !ctrl => {
-                self.inserting = false;
-                self.cursor = self.word_right();
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
+            KeyCode::Char('a') if ctrl && !altgr => self.move_to(self.line_start()),
+            KeyCode::Char('e') if ctrl && !altgr => self.move_to(self.line_end()),
+            KeyCode::Char('b') if ctrl && !altgr => self.move_to(self.previous()),
+            KeyCode::Char('f') if ctrl && !altgr => self.move_to(self.next()),
+            KeyCode::Char('b') if alt && !ctrl => self.move_to(self.word_left()),
+            KeyCode::Char('f') if alt && !ctrl => self.move_to(self.word_right()),
             KeyCode::Char('d') if alt && !ctrl => self.delete(self.cursor, self.word_right()),
             KeyCode::Char('u') if ctrl && !altgr => self.delete(self.line_start(), self.cursor),
             KeyCode::Char('k') if ctrl && !altgr => {
@@ -1091,66 +1036,27 @@ impl Editor {
                 self.insert(&c.to_string());
             }
             KeyCode::Backspace if alt || ctrl => self.delete(self.word_left(), self.cursor),
-            KeyCode::Backspace => {
-                if self.cursor > 0 {
-                    self.delete(self.cursor - 1, self.cursor);
-                }
-            }
-            KeyCode::Delete => self.delete(self.cursor, (self.cursor + 1).min(self.buffer.len())),
-            KeyCode::Left if ctrl || alt => {
-                self.inserting = false;
-                self.cursor = self.word_left();
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
-            KeyCode::Right if ctrl || alt => {
-                self.inserting = false;
-                self.cursor = self.word_right();
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
-            KeyCode::Left => {
-                self.inserting = false;
-                self.cursor = self.cursor.saturating_sub(1);
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
-            KeyCode::Right => {
-                self.inserting = false;
-                self.cursor = (self.cursor + 1).min(self.buffer.len());
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
-            KeyCode::Home => {
-                self.inserting = false;
-                self.cursor = self.line_start();
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
-            KeyCode::End => {
-                self.inserting = false;
-                self.cursor = self.line_end();
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
+            KeyCode::Backspace => self.delete(self.previous(), self.cursor),
+            KeyCode::Delete => self.delete(self.cursor, self.next()),
+            KeyCode::Left if ctrl || alt => self.move_to(self.word_left()),
+            KeyCode::Right if ctrl || alt => self.move_to(self.word_right()),
+            KeyCode::Left => self.move_to(self.previous()),
+            KeyCode::Right => self.move_to(self.next()),
+            KeyCode::Home => self.move_to(self.line_start()),
+            KeyCode::End => self.move_to(self.line_end()),
             KeyCode::Up | KeyCode::Down if self.menu().is_some() => {
                 self.scroll_menu(key.code == KeyCode::Down);
             }
-            KeyCode::Up => {
-                self.inserting = false;
-                if !self.move_line(true) {
-                    self.recall(true);
+            KeyCode::Up | KeyCode::Down => {
+                let up = key.code == KeyCode::Up;
+                match self.in_next_line(up) {
+                    Some(at) => self.move_to(at),
+                    None => {
+                        self.inserting = false;
+                        self.reset_menu();
+                        self.recall(up);
+                    }
                 }
-                self.menu_selected = 0;
-                self.menu_offset = 0;
-            }
-            KeyCode::Down => {
-                self.inserting = false;
-                if !self.move_line(false) {
-                    self.recall(false);
-                }
-                self.menu_selected = 0;
-                self.menu_offset = 0;
             }
             KeyCode::Esc => {
                 if self.menu().is_some() {
@@ -1228,6 +1134,61 @@ mod tests {
 
     fn names(menu: &Menu) -> Vec<&str> {
         menu.items.iter().map(|i| &i.name[..]).collect()
+    }
+
+    #[test]
+    fn keys_move_over_and_delete_whole_characters() {
+        let family = "👨\u{200d}👩\u{200d}👧";
+        let mut e = editor();
+        e.set_text(&format!("e\u{301}{family}x"));
+        e.handle(key(KeyCode::Left));
+        e.handle(key(KeyCode::Backspace));
+        assert_eq!(e.text(), "e\u{301}x");
+        e.handle(key(KeyCode::Left));
+        assert_eq!(e.cursor(), 0);
+        e.handle(key(KeyCode::Right));
+        assert_eq!(e.cursor(), 2);
+        e.handle(key(KeyCode::Home));
+        e.handle(key(KeyCode::Delete));
+        assert_eq!(e.text(), "x");
+        e.set_text(&format!("a{family}"));
+        e.handle(key(KeyCode::Home));
+        e.handle(with(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        e.handle(with(KeyCode::Char('d'), KeyModifiers::CONTROL));
+        assert_eq!(e.text(), "a");
+    }
+
+    #[test]
+    fn moving_between_lines_keeps_the_screen_column() {
+        let mut e = editor();
+        e.set_text("日本語 text\ncafe\u{301} and more");
+        e.cursor = "日本語".chars().count();
+        e.handle(key(KeyCode::Down));
+        let moved: String = e.text().chars().skip(e.cursor()).collect();
+        assert_eq!(moved, "nd more");
+        e.handle(key(KeyCode::Up));
+        assert_eq!(e.cursor(), 3);
+        e.handle(key(KeyCode::Right));
+        e.handle(key(KeyCode::Left));
+        e.handle(key(KeyCode::Left));
+        e.handle(key(KeyCode::Down));
+        let moved: String = e.text().chars().skip(e.cursor()).collect();
+        assert_eq!(
+            moved, " and more",
+            "the accent is not split from its letter"
+        );
+    }
+
+    #[test]
+    fn undo_keeps_a_bounded_amount_of_text() {
+        let mut e = editor();
+        e.paste(&"x".repeat(UNDO_CHARS / 2));
+        for _ in 0..10 {
+            e.handle(key(KeyCode::Backspace));
+        }
+        assert!(e.undo.len() <= 3, "{}", e.undo.len());
+        e.handle(with(KeyCode::Char('z'), KeyModifiers::CONTROL));
+        assert_eq!(e.cursor(), UNDO_CHARS / 2 - 9);
     }
 
     #[test]

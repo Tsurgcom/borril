@@ -221,12 +221,13 @@ impl<W: Write> Ui<W> {
             return;
         }
         self.screen.clear_selection();
-        let before = self.editor.text();
+        let before = self.editor.command_text();
         let action = match self.dialog_key(key) {
             Some(action) => action,
             None => self.editor.handle(key),
         };
-        if self.editor.text() != before {
+        let command = self.editor.command_text();
+        if command.is_some() && command != before {
             self.sync_completions();
         }
         if matches!(action, Action::Submit(_) | Action::Queue(_)) {
