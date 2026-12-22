@@ -55,7 +55,7 @@ function surface(width: number, height: number) {
   return { canvas, ctx };
 }
 
-function drawRows(
+export function drawRows(
   ctx: CanvasRenderingContext2D,
   block: Pick<Block, "rows" | "font" | "line">,
   x: number,

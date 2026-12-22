@@ -9,13 +9,15 @@ import {
   type Vec,
 } from "@/components/chat-camera";
 import { rings } from "@/components/chat-land.json";
+import {
+  landHeight,
+  landWidth,
+  type Row,
+  rowsOf,
+} from "@/components/chat-rows";
 import type { Work } from "@/components/chat-work";
 
-export const landWidth = 2048;
-export const landHeight = 1024;
 const band = 64;
-
-export type Row = { cells: number; spots: Uint32Array };
 
 export type Land = {
   mask: Uint8Array;
@@ -105,24 +107,6 @@ export function* buildLand(): Work<Land> {
     return mask[y * landWidth + x] > 127;
   };
 
-  const rows: (Row | undefined)[] = [];
-  const row = (index: number) => {
-    const known = rows[index];
-    if (known) return known;
-    const cells = cellsInRow(index);
-    const line =
-      Math.floor(((2 * index + 1) * landHeight) / (2 * rowCount)) * landWidth;
-    const spots = new Uint32Array(cells);
-    let size = 0;
-    for (let col = 0; col < cells; col++) {
-      const x = Math.floor(((2 * col + 1) * landWidth) / (2 * cells));
-      if (mask[line + x] > 127) spots[size++] = index | (col << 16);
-    }
-    const made = { cells, spots: spots.slice(0, size) };
-    rows[index] = made;
-    return made;
-  };
-
   const nearest = (place: Place, limit = Math.PI) => {
     const middle = Math.floor((place.lat + Math.PI / 2) / rowAngle);
     const turn = place.lon / (2 * Math.PI);
@@ -187,5 +171,5 @@ export function* buildLand(): Work<Land> {
     return best;
   };
 
-  return { mask, standing, row, nearest, outlook };
+  return { mask, standing, row: rowsOf(mask), nearest, outlook };
 }

@@ -5,7 +5,8 @@ import {
   textBand,
 } from "@/components/chat-atlas";
 import { cellsInRow, rowCount } from "@/components/chat-camera";
-import { type Land, landHeight, landWidth } from "@/components/chat-land";
+import type { Land } from "@/components/chat-land";
+import { landHeight, landWidth } from "@/components/chat-rows";
 import type { Work } from "@/components/chat-work";
 
 export const textureNames = [

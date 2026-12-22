@@ -1,9 +1,9 @@
 const levels = [1, 0.9, 0.8, 0.71, 0.63, 0.56, 0.5, 0.45];
 const least = 0.45;
-const softwarePower = 22;
 
 export class Quality {
   sharpness = 1;
+  private most = Number.POSITIVE_INFINITY;
   private power = Number.POSITIVE_INFINITY;
   private pace = 1000 / 60;
   private slow = 0;
@@ -11,10 +11,11 @@ export class Quality {
   private patience = 90;
   private easy = 0;
 
-  start(software: boolean) {
-    if (!software) return;
+  start(power: number) {
+    if (power === Number.POSITIVE_INFINITY) return;
     this.pace = 1000 / 30;
-    this.power = Math.min(this.power, softwarePower);
+    this.most = power;
+    this.power = power;
   }
 
   suit(load: number) {
@@ -32,7 +33,7 @@ export class Quality {
       this.good += 1;
       if (this.good < this.patience) return;
       this.good = 0;
-      this.power *= 1.25;
+      this.power = Math.min(this.most, this.power * 1.25);
       return;
     }
     this.good = 0;

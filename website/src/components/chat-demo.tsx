@@ -23,13 +23,15 @@ export function ChatDemo() {
   const controls = useRef<StageControls>(null);
   const [phone, setPhone] = useState<OpenPhone | null>(firstPhone);
   const [visit, setVisit] = useState(0);
+  const [plain, setPlain] = useState(false);
   const [drawn, setDrawn] = useState(false);
   const [lineShown, setLineShown] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
 
   useEffect(() => {
     if (!stage.current || !canvas.current || !line.current) return;
-    const started = startStage(stage.current, canvas.current, line.current, {
+    const nodes = [stage.current, canvas.current, line.current] as const;
+    const started = startStage(...nodes, plain, {
       phone: setPhone,
       opened: () => {
         setVisit((n) => n + 1);
@@ -43,10 +45,16 @@ export function ChatDemo() {
       },
       line: setLineShown,
       grabbing: setGrabbing,
+      plain: () => {
+        setPlain(true);
+        setDrawn(false);
+        setLineShown(false);
+        setPhone(firstPhone);
+      },
     });
     controls.current = started;
     return () => started.dispose();
-  }, []);
+  }, [plain]);
 
   function keyDown(event: KeyboardEvent) {
     const steps: Record<string, () => void> = {
@@ -92,6 +100,7 @@ export function ChatDemo() {
       </p>
       {/* biome-ignore lint/a11y/noInteractiveElementToNoninteractiveRole: the canvas handles its own keys */}
       <canvas
+        key={plain ? "plain" : "webgl"}
         ref={canvas}
         role="application"
         aria-label="A globe covered in phones"

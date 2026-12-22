@@ -1,13 +1,14 @@
 import { type Cell, frame, phoneClock } from "@/components/chat-camera";
 import { listen } from "@/components/chat-input";
+import type { Kit } from "@/components/chat-kit";
 import { type PhoneState, phoneState } from "@/components/chat-layout";
 import { Motion } from "@/components/chat-motion";
 import { readPalette } from "@/components/chat-palette";
 import { usualPlace, visitorPlace } from "@/components/chat-place";
-import type { Planet } from "@/components/chat-planet";
 import { Quality } from "@/components/chat-quality";
 import { sideControls } from "@/components/chat-room";
-import { type Kit, setUp } from "@/components/chat-setup";
+import type { Globe } from "@/components/chat-scene";
+import { setUp } from "@/components/chat-setup";
 import { finish } from "@/components/chat-work";
 
 const mostPixels = 5_200_000;
@@ -27,6 +28,7 @@ export type StageEvents = {
   drawn: (on: boolean) => void;
   line: (on: boolean) => void;
   grabbing: (on: boolean) => void;
+  plain: () => void;
 };
 
 export type StageControls = {
@@ -43,6 +45,7 @@ export function startStage(
   node: HTMLElement,
   canvas: HTMLCanvasElement,
   line: HTMLElement,
+  plain: boolean,
   events: StageEvents,
 ): StageControls {
   const motion = new Motion(
@@ -56,7 +59,7 @@ export function startStage(
     () => events.phone(null),
   );
   const quality = new Quality();
-  let planet: Planet | null = null;
+  let globe: Globe | null = null;
   let kit: Kit | null = null;
   let attempt = 0;
   let lineShown = false;
@@ -89,21 +92,13 @@ export function startStage(
   };
 
   const syncLine = () => {
-    const on = !!planet && motion.line === "shown" && !!motion.room.line;
+    const on = !!globe && motion.line === "shown" && !!motion.room.line;
     if (on === lineShown) return;
     lineShown = on;
     events.line(on);
   };
 
-  const fit = () => {
-    const wanted = Math.min(window.devicePixelRatio || 1, 2);
-    const cap = Math.sqrt(mostPixels / (width * height));
-    ratio = Math.min(wanted, cap) * quality.sharpness;
-    const across = Math.max(1, Math.round(width * ratio));
-    const down = Math.max(1, Math.round(height * ratio));
-    if (canvas.width !== across) canvas.width = across;
-    if (canvas.height !== down) canvas.height = down;
-  };
+  const loadOf = ({ load }: Globe) => load * ratio ** 2;
 
   const resize = () => {
     const section = node.parentElement;
@@ -129,15 +124,16 @@ export function startStage(
   };
 
   const draw = () => {
-    if (!planet) return;
-    quality.suit(planet.load);
-    fit();
-    planet.draw({
+    if (!globe) return;
+    const cap = Math.sqrt(mostPixels / (width * height));
+    ratio = Math.min(window.devicePixelRatio || 1, 2, cap);
+    quality.suit(loadOf(globe));
+    return globe.draw({
       frame: frame(motion.view),
       stage: { width, height },
       middle: motion.middle,
       time: motion.time,
-      scale: ratio,
+      scale: ratio * quality.sharpness,
       home: motion.home,
       pop: motion.pop,
       front: motion.front,
@@ -148,17 +144,19 @@ export function startStage(
 
   const tick = (now: number) => {
     request = 0;
-    if (!planet || !visible || document.hidden || disposed) return;
+    if (!globe || !visible || document.hidden || disposed) return;
     const dt = Math.min(now - previous, 100);
     previous = now;
     motion.step(now, dt);
-    sync();
     syncLine();
     const active = dirty || motion.busy;
     const since = now - drawnAt;
-    const pace = !active || planet.software ? calmPace : busyPace;
-    if (since >= pace || (motion.dragging && !planet.software)) {
-      if (motion.busy || planet.software) quality.judge(since, planet.load);
+    const software = Number.isFinite(globe.power);
+    const pace = !active || software ? calmPace : busyPace;
+    const due = since >= pace || (motion.dragging && !software);
+    if (due || motion.busy) sync();
+    if (due && !globe.busy) {
+      if (motion.busy || software) quality.judge(since, loadOf(globe));
       drawnAt = now;
       dirty = false;
       draw();
@@ -178,7 +176,18 @@ export function startStage(
   };
 
   const begin = () => {
-    if (planet && watched) motion.begin(performance.now());
+    if (globe && watched) motion.begin(performance.now());
+  };
+
+  const fail = () => {
+    attempt += 1;
+    globe?.dispose?.();
+    globe = null;
+    events.drawn(false);
+    motion.openHome();
+    last = "";
+    sync();
+    wake();
   };
 
   const paint = async () => {
@@ -186,23 +195,26 @@ export function startStage(
     const mine = attempt;
     const wanted = () => !disposed && mine === attempt;
     try {
-      const made = await finish(setUp(node, canvas, kit), wanted);
+      const heard = { failed: () => wanted() && fail(), changed: wake };
+      const made = await finish(setUp(node, canvas, kit, plain, heard), wanted);
       if (!made) return;
+      if (!wanted()) {
+        made.globe.dispose?.();
+        return;
+      }
       if (!kit) motion.settleOn(made.kit.land);
-      ({ kit, planet } = made);
-      quality.start(planet.software);
-      draw();
+      ({ kit, globe } = made);
+      quality.start(globe.power);
+      await draw();
+      if (!wanted()) return;
       events.drawn(true);
       begin();
+      wake();
     } catch {
       if (!wanted()) return;
-      planet = null;
-      events.drawn(false);
-      motion.openHome();
-      last = "";
-      sync();
+      if (plain) fail();
+      else events.plain();
     }
-    wake();
   };
 
   resize();
@@ -239,21 +251,21 @@ export function startStage(
   );
   views.observe(node);
   const theme = new MutationObserver(() => {
-    planet?.setPalette(readPalette(node));
+    globe?.setPalette(readPalette(node));
     wake();
   });
   theme.observe(document.documentElement, { attributeFilter: ["class"] });
   const lost = (event: Event) => {
     event.preventDefault();
     attempt += 1;
-    planet = null;
+    globe = null;
   };
   document.addEventListener("visibilitychange", wake);
   canvas.addEventListener("webglcontextlost", lost);
   canvas.addEventListener("webglcontextrestored", paint);
 
   const act = (action: () => void) => {
-    if (!planet) return;
+    if (!globe) return;
     input.explore(true);
     action();
     wake();
@@ -291,6 +303,7 @@ export function startStage(
     dispose: () => {
       disposed = true;
       cancelAnimationFrame(request);
+      globe?.dispose?.();
       input.stop();
       sizes.disconnect();
       nearby.disconnect();

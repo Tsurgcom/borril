@@ -1,31 +1,26 @@
 import {
   type Atlas,
+  buildAtlas,
   lookupSeconds,
   lookupUnits,
   previewMargin,
 } from "@/components/chat-atlas";
 import {
-  type Cell,
   fromView,
-  inner,
   period,
   phoneHeight,
   phoneWidth,
   radius,
   rowAngle,
-  smooth,
   tanHalf,
   type Vec,
 } from "@/components/chat-camera";
-import {
-  gather,
-  Places,
-  phonesInView,
-  type Shot,
-} from "@/components/chat-crowd";
+import { gather, Places, phonesInView } from "@/components/chat-crowd";
+import type { Kit } from "@/components/chat-kit";
 import type { Land } from "@/components/chat-land";
 import { Mesh } from "@/components/chat-mesh";
 import { type Palette, tones } from "@/components/chat-palette";
+import { borderFade, fit, markOn, type Scene } from "@/components/chat-scene";
 import {
   edgeFragment,
   innerFragment,
@@ -44,14 +39,6 @@ import {
 import { loadTextures, textureNames } from "@/components/chat-textures";
 import { steps, Tiles } from "@/components/chat-tiles";
 import type { Work } from "@/components/chat-work";
-
-export type Scene = Shot & {
-  time: number;
-  scale: number;
-  pop: number;
-  focus: Cell;
-  dim: number;
-};
 
 const sources = {
   log: [phoneVertex(true), logFragment],
@@ -86,8 +73,6 @@ const cost = {
 
 type Layer = { places: Places; mesh: Mesh; programs: Name[] };
 
-const drawnInSoftware = /swiftshader|llvmpipe|softpipe|software|basic render/i;
-
 function compile(gl: WebGL2RenderingContext, name: Name) {
   const program = gl.createProgram();
   const [vertex, fragment] = sources[name];
@@ -105,30 +90,10 @@ function compile(gl: WebGL2RenderingContext, name: Name) {
   return program;
 }
 
-function markOn(
-  { frame, home, middle, scale, stage }: Scene,
-  height: number,
-): Vec {
-  const at = fromView(frame, home);
-  const way: Vec = [
-    at[0] * radius - frame.position[0],
-    at[1] * radius - frame.position[1],
-    at[2] * radius - frame.position[2],
-  ];
-  const pixel = (2 * tanHalf * inner(way, frame.forward)) / stage.height;
-  const facing = -inner(at, way) / Math.hypot(...way);
-  const tall = phoneHeight / pixel;
-  return [
-    (middle.x + inner(way, frame.right) / pixel) * scale,
-    height + (inner(way, frame.up) / pixel - middle.y) * scale,
-    smooth(0.02, 0.16, facing) * (1 - smooth(9, 24, tall)),
-  ];
-}
-
 export class Planet {
-  software = false;
+  readonly power = Number.POSITIVE_INFINITY;
   load = 25;
-  private gl: WebGL2RenderingContext;
+  readonly busy = false;
   private programs = new Map<Name, WebGLProgram>();
   private patient: KHR_parallel_shader_compile | null;
   private land: Land | null = null;
@@ -143,17 +108,9 @@ export class Planet {
   private paletteBuffer: WebGLBuffer;
 
   constructor(
-    readonly canvas: HTMLCanvasElement,
+    private readonly gl: WebGL2RenderingContext,
     palette: Palette,
   ) {
-    const gl = canvas.getContext("webgl2", {
-      antialias: false,
-      depth: false,
-      stencil: false,
-      powerPreference: "low-power",
-    });
-    if (!gl) throw new Error("WebGL2 is not available");
-    this.gl = gl;
     this.patient = gl.getExtension("KHR_parallel_shader_compile");
     this.sceneBuffer = this.uniforms(0, this.scene.byteLength);
     this.paletteBuffer = this.uniforms(1, tones.length * 16);
@@ -169,12 +126,15 @@ export class Planet {
     for (const name of names) this.programs.set(name, compile(this.gl, name));
   }
 
-  *fill(atlas: Atlas, land: Land): Work<void> {
-    yield* loadTextures(this.gl, atlas, land);
-    this.land = land;
+  *prepare(kit: Kit): Work<void> {
+    const atlas = yield* buildAtlas(kit.layouts, kit.pills, kit.fonts);
+    yield* loadTextures(this.gl, atlas, kit.land);
+    while (!this.compiled) yield 16;
+    yield* this.link(atlas);
+    this.land = kit.land;
   }
 
-  get compiled() {
+  private get compiled() {
     const { gl, patient } = this;
     if (!patient || gl.isContextLost()) return true;
     return [...this.programs.values()].every((program) =>
@@ -182,13 +142,8 @@ export class Planet {
     );
   }
 
-  *prepare(atlas: Atlas): Work<void> {
+  private *link(atlas: Atlas): Work<void> {
     const { gl } = this;
-    const about = gl.getExtension("WEBGL_debug_renderer_info");
-    const renderer = gl.getParameter(
-      about ? about.UNMASKED_RENDERER_WEBGL : gl.RENDERER,
-    );
-    this.software = drawnInSoftware.test(renderer);
     for (const [name, program] of this.programs) {
       if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
         const logs = (gl.getAttachedShaders(program) ?? []).map((shader) =>
@@ -242,19 +197,18 @@ export class Planet {
     const row = Math.floor(rowAt);
     const turn = lon / (2 * Math.PI) - Math.floor(lon / (2 * Math.PI));
     const coarse = Math.floor(turn * 4096) / 4096;
-    const { width, height } = this.canvas;
+    const { width, height } = gl.canvas;
     const eye: Vec = [
       position[0],
       position[1] - radius * Math.sin(lat),
       position[2] - radius * Math.cos(lat),
     ];
-    const fade = smooth(1, 1.4, radius / (Math.sqrt(reach) * tanHalf));
     this.scene.set([
       ...[...forward, (2 * tanHalf) / height],
       ...[...right, scale],
       ...[...up, time % period],
       ...[...position, reach],
-      ...[...eye, fade],
+      ...[...eye, borderFade(scene)],
       ...[lat, Math.sin(lat), Math.cos(lat), front],
       ...[...fromView(frame, home), pop],
       ...[...mark, dim],
@@ -316,10 +270,13 @@ export class Planet {
   }
 
   draw(scene: Scene) {
-    const { gl, canvas, tiles, land, grid, quad } = this;
+    const { gl, tiles, land, grid, quad } = this;
     if (!land || gl.isContextLost()) return;
-    const mark = markOn(scene, canvas.height);
-    this.setScene(scene, mark);
+    const canvas = gl.canvas as HTMLCanvasElement;
+    fit(canvas, scene);
+    const { x, y, shown } = markOn(scene);
+    const { scale } = scene;
+    this.setScene(scene, [x * scale, canvas.height - y * scale, shown]);
     tiles.lay(scene);
     this.crowd(scene, land);
 
@@ -346,7 +303,7 @@ export class Planet {
         gl.drawElements(gl.TRIANGLES, size, gl.UNSIGNED_INT, 0);
       }
     }
-    if (mark[2] > 0) {
+    if (shown > 0) {
       this.use("mark");
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     }
