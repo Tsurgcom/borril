@@ -159,9 +159,7 @@ impl DialogView {
         )];
         if !self.dialog.body.trim().is_empty() {
             for line in Markdown::render(&self.dialog.body, None) {
-                let mut spans = vec![Span::new("  ", Style::default())];
-                spans.extend(line.spans());
-                lines.push(Line::styled(spans));
+                lines.push(line.led_by(Span::new("  ", Style::default())));
             }
         }
         lines
@@ -531,7 +529,7 @@ mod tests {
     fn text(lines: &[Line]) -> Vec<String> {
         lines
             .iter()
-            .map(|l| l.spans().iter().map(|s| s.text.clone()).collect())
+            .map(|l| l.pieces().iter().map(|(text, _)| *text).collect())
             .collect()
     }
 

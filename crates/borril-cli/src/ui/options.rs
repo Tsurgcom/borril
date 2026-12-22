@@ -85,6 +85,9 @@ pub struct UiOptions {
     pub hand_off: HandOff,
     /// What the terminal can draw: its character set, colour depth and background.
     pub capabilities: crate::terminfo::Capabilities,
+    /// Whether the terminal is a tmux pane. tmux ignores the clipboard sequence programs
+    /// write unless its `set-clipboard` is `on`, so copied text goes through `tmux` itself.
+    pub tmux: bool,
 }
 
 const HAND_OFF_GRACE_MS: u64 = 1_000;

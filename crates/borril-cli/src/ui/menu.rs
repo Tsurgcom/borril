@@ -1,104 +1,86 @@
-//! Draws the completion and selector menu, and finds which item a menu row shows.
+//! Draws the completion and selector menu.
 
-use crate::editor::MenuKind;
+use crate::editor::{Menu, MenuItem, MenuKind};
+use crate::graphemes::width;
 use crate::sanitize::{clean_line, truncate_width};
-use crate::screen::{Line, Span, Tone};
+use crate::screen::{Block, Line, Span, Tone};
 use crate::theme::{Hue, Style};
-use unicode_width::UnicodeWidthStr;
 
-pub(super) fn hit_menu_row(below_row: Option<usize>, item_count: usize) -> Option<usize> {
-    below_row.filter(|row| *row < item_count)
-}
+const MIN_DESCRIPTION_COLUMNS: usize = 8;
 
-pub(super) fn menu_lines(menu: &crate::editor::Menu, cols: usize) -> Vec<Line> {
-    let width = cols.max(1);
-    let accent = Style::hue(Hue::Accent);
-    let muted = Style::hue(Hue::Muted).dim();
-    let name_width = menu.name_width;
-    let hint_width = menu.hint_width;
-    let mut lines = Vec::new();
-    for (i, item) in menu.items.iter().enumerate() {
-        let selected = i == menu.selected;
-        let marker = if selected { "▸ " } else { "  " };
-        let mut spans = vec![Span::new(marker, if selected { accent } else { muted })];
-        match menu.kind {
-            MenuKind::Command | MenuKind::Argument => {
-                let name = clean_line(&item.name);
-                let is_command = menu.kind == MenuKind::Command;
-                let label = if is_command {
-                    format!("/{name}")
-                } else {
-                    name.clone()
-                };
-                spans.push(Span::new(
-                    label,
-                    if selected {
-                        accent.bold()
-                    } else {
-                        Style::default().bold()
-                    },
-                ));
-                let pad = name_width.saturating_sub(name.width()) + 2;
-                let mut used = 2 + usize::from(is_command) + name.width() + pad;
-                spans.push(Span::new(" ".repeat(pad), Style::default()));
-                if hint_width > 0 {
-                    let hint = item.hint.as_deref().map(clean_line).unwrap_or_default();
-                    spans.push(Span::new(hint.clone(), muted));
-                    spans.push(Span::new(
-                        " ".repeat(hint_width.saturating_sub(hint.width()) + 2),
-                        Style::default(),
-                    ));
-                    used += hint_width + 2;
-                }
-                let desc = clean_line(&item.description);
-                let room = width.saturating_sub(used);
-                if room >= 8 && !desc.is_empty() {
-                    spans.push(Span::new(
-                        truncate_width(&desc, room),
-                        if selected { Style::default() } else { muted },
-                    ));
-                }
+/// The menu's items, one line each, and the line of key hints that stays below them.
+pub(super) fn menu_block(menu: &Menu, cols: usize) -> Block {
+    let cols = cols.max(1);
+    let mut lines: Vec<Line> = menu
+        .items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let line = item_line(menu, item, index == menu.selected, cols);
+            if width(&line.text) > cols {
+                Line::new(truncate_width(&line.text, cols), Tone::Plain)
+            } else {
+                line
             }
-            MenuKind::File => {
-                let path = clean_line(&item.name);
-                if let Some((dir, file)) = path.rsplit_once('/') {
-                    spans.push(Span::new(format!("{dir}/"), muted));
-                    spans.push(Span::new(
-                        file.to_string(),
-                        if selected {
-                            accent.bold()
-                        } else {
-                            Style::default().bold()
-                        },
-                    ));
-                } else {
-                    spans.push(Span::new(
-                        path,
-                        if selected {
-                            accent.bold()
-                        } else {
-                            Style::default().bold()
-                        },
-                    ));
-                }
-            }
-        }
-        let line = Line::styled(spans);
-        if line.text.width() > width {
-            lines.push(Line::new(truncate_width(&line.text, width), Tone::Plain));
-        } else {
-            lines.push(line);
-        }
-    }
-    let position = menu.offset + menu.selected + 1;
+        })
+        .collect();
     let footer = if menu.total > menu.items.len() {
-        format!(
-            "{position}/{} · ↑↓ move · Tab complete · Enter select · Esc",
-            menu.total
-        )
+        let position = menu.offset + menu.selected + 1;
+        let total = menu.total;
+        format!("{position}/{total} · ↑↓ move · Tab complete · Enter select · Esc")
     } else {
         "↑↓ move · Tab complete · Enter select · Esc close".to_string()
     };
-    lines.push(Line::new(truncate_width(&footer, width), Tone::Dim));
-    lines
+    lines.push(Line::new(truncate_width(&footer, cols), Tone::Dim));
+    Block {
+        focus: (!menu.items.is_empty()).then_some(menu.selected),
+        keep: Some(lines.len() - 1),
+        lines,
+    }
+}
+
+fn item_line(menu: &Menu, item: &MenuItem, selected: bool, cols: usize) -> Line {
+    let accent = Style::hue(Hue::Accent);
+    let muted = Style::hue(Hue::Muted).dim();
+    let (marker, name_style, description_style) = if selected {
+        (Span::new("▸ ", accent), accent.bold(), Style::default())
+    } else {
+        (Span::new("  ", muted), Style::default().bold(), muted)
+    };
+    let name = clean_line(&item.name);
+    if menu.kind == MenuKind::File {
+        let file = name.rfind('/').map_or(0, |slash| slash + 1);
+        return Line::styled(vec![
+            marker,
+            Span::new(&name[..file], muted),
+            Span::new(&name[file..], name_style),
+        ]);
+    }
+    let slash = if menu.kind == MenuKind::Command {
+        "/"
+    } else {
+        ""
+    };
+    let padded = |text: &str, column: usize| " ".repeat(column.saturating_sub(width(text)) + 2);
+    let mut spans = vec![
+        marker,
+        Span::new(format!("{slash}{name}"), name_style),
+        Span::new(padded(&name, menu.name_width), Style::default()),
+    ];
+    if menu.hint_width > 0 {
+        let hint = item.hint.as_deref().map(clean_line).unwrap_or_default();
+        let padding = padded(&hint, menu.hint_width);
+        spans.push(Span::new(hint, muted));
+        spans.push(Span::new(padding, Style::default()));
+    }
+    let used: usize = spans.iter().map(|span| width(&span.text)).sum();
+    let room = cols.saturating_sub(used);
+    let description = clean_line(&item.description);
+    if room >= MIN_DESCRIPTION_COLUMNS && !description.is_empty() {
+        spans.push(Span::new(
+            truncate_width(&description, room),
+            description_style,
+        ));
+    }
+    Line::styled(spans)
 }

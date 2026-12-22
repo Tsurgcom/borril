@@ -57,6 +57,87 @@ fn the_wheel_and_page_keys_scroll_the_transcript_and_leave_the_draft_alone() {
     assert!(!plain.on_mouse(mouse(MouseEventKind::ScrollUp, 1)).unwrap());
 }
 
+fn drawn(ui: &mut Ui<SharedWriter>) {
+    ui.refresh();
+    ui.screen.frame().unwrap();
+}
+
+fn item(name: &str) -> MenuItem {
+    MenuItem {
+        name: name.into(),
+        hint: None,
+        description: String::new(),
+    }
+}
+
+#[test]
+fn a_drag_that_ends_over_the_menu_still_copies_and_leaves_the_menu_alone() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (mut ui, writer) = test_ui(Output::Full, 16);
+    ui.print(vec![Line::new("some text", Tone::Plain)]);
+    ui.editor.set_commands(vec![item("help"), item("model")]);
+    ui.editor.set_text("/");
+    drawn(&mut ui);
+    let menu_row = (0..16)
+        .find(|row| ui.screen.hit(*row) == crate::screen::Hit::Menu(1))
+        .unwrap();
+    ui.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0))
+        .unwrap();
+    ui.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), menu_row))
+        .unwrap();
+    assert_eq!(ui.editor.menu().unwrap().selected, 0);
+    ui.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), menu_row))
+        .unwrap();
+    assert!(!ui.screen.selecting());
+    assert!(writer.text().contains("\u{1b}]52;c;"));
+    assert_eq!(ui.editor.text(), "/");
+
+    assert!(ui.on_mouse(mouse(MouseEventKind::Moved, menu_row)).unwrap());
+    assert_eq!(ui.editor.menu().unwrap().selected, 1);
+    for row in [menu_row, 0] {
+        assert!(!ui.on_mouse(mouse(MouseEventKind::Moved, row)).unwrap());
+    }
+}
+
+#[test]
+fn a_drag_that_starts_outside_the_transcript_selects_nothing() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (mut ui, writer) = test_ui(Output::Full, 16);
+    ui.print(vec![Line::new("some text", Tone::Plain)]);
+    drawn(&mut ui);
+    for (kind, row) in [
+        (MouseEventKind::Down(MouseButton::Left), 14),
+        (MouseEventKind::Drag(MouseButton::Left), 0),
+        (MouseEventKind::Up(MouseButton::Left), 0),
+    ] {
+        assert!(!ui.on_mouse(mouse(kind, row)).unwrap());
+    }
+    assert!(!writer.text().contains("\u{1b}]52;"));
+}
+
+#[test]
+fn a_double_click_copies_the_word_and_says_so_until_a_key_is_pressed() {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    let (mut ui, writer) = test_ui(Output::Full, 16);
+    ui.print(vec![Line::new("some text", Tone::Plain)]);
+    drawn(&mut ui);
+    let click = |ui: &mut Ui<SharedWriter>| {
+        ui.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0))
+            .unwrap();
+        ui.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 0))
+            .unwrap();
+    };
+    click(&mut ui);
+    assert!(!writer.text().contains("\u{1b}]52;"));
+    assert_eq!(ui.note, None);
+    click(&mut ui);
+    assert!(writer.text().contains("\u{1b}]52;c;c29tZQ==\u{7}"));
+    drawn(&mut ui);
+    assert!(writer.text().contains("─ copied ─┐"));
+    click(&mut ui);
+    assert_eq!(writer.text().matches("\u{1b}]52;").count(), 1);
+}
+
 #[test]
 fn the_box_names_the_user_and_invites_a_message_to_the_agent() {
     let (mut ui, _) = test_ui(Output::Full, 24);

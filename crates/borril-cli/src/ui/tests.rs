@@ -14,7 +14,7 @@ use super::help::help_lines;
 use super::input::{ScrollKey, scroll_key};
 use super::jobs::{Done, Job, repeat_of, run_job};
 use super::live::busy_line_for;
-use super::menu::{hit_menu_row, menu_lines};
+use super::menu::menu_block;
 use super::mode::Mode;
 use super::reports::{
     checkpoint_lines, effort_choices, head_move_lines, model_lines, restore_answer,
@@ -24,10 +24,7 @@ use super::{AcceptEdits, HandOff, TrustPrompt, Ui, UiOptions};
 use crate::dialog::{ApprovalSubmission, Step};
 use crate::editor::{Action, Editor, Menu, MenuItem, MenuKind};
 use crate::screen::{Line, Output, Screen, Tone};
-use crate::status::{Bar, Meter};
-use crate::theme::Style;
-use crate::theme::Theme;
-use crate::transcript::Transcript;
+use crate::theme::{Style, Theme};
 use borril_kernel::{
     ASK_USER_KIND, ApprovalChoice, Dialog, DialogAnswer, DialogOption, DialogQuestion,
     OnSteerPolicy, PendingInteraction, PermissionMode, approval_choice,
@@ -36,7 +33,7 @@ use borril_runtime::{
     CommandInfo, CommandKind, CommandOutcome, CommandSource, FileChangeKind, RestorePlan,
 };
 use serde_json::json;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use unicode_width::UnicodeWidthStr;
 
@@ -233,58 +230,23 @@ fn test_ui_with_jobs(
     let screen = Screen::new(writer.clone(), 80, rows, output, Theme::default());
     let (jobs, jobs_rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
     let (files, _) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
-    let mut editor = Editor::new();
-    editor.set_menu_rows(rows.saturating_sub(4));
-    if output == Output::Plain {
-        editor.set_completion(false);
-    }
-    let ui = Ui {
-        backend: None,
-        screen,
-        editor,
-        opts: UiOptions {
-            reasoning: false,
-            tools: false,
-            output,
-            theme: Theme::default(),
-            label: String::new(),
-            notices: Vec::new(),
-            mode_name: None,
-            trust: None,
-            project_root: None,
-            accept_edits: None,
-            secrets: crate::mention::SecretFiles::default(),
-            hand_off: HandOff::new(),
-            capabilities: crate::terminfo::Capabilities::default(),
-        },
-        template_id: None,
-        who: None,
-        session: None,
-        commands: Vec::new(),
-        model_status: None,
-        pending: VecDeque::new(),
-        mode: Mode::Normal,
-        events: None,
-        order: VecDeque::new(),
-        finished: HashSet::new(),
-        transcript: Transcript::new(None, false),
-        streamed: HashSet::new(),
-        waiting: HashMap::new(),
-        activity: String::new(),
-        busy_since: None,
-        meter: Meter::default(),
-        status: Bar::default(),
-        plan: false,
-        jobs,
-        files,
-        listing_files: false,
-        last_interrupt: None,
-        exit: false,
-        connect_requested: false,
-        history_path: None,
-        history_user: None,
-        dialog_draft: None,
-        pending_trust: None,
+    let opts = UiOptions {
+        reasoning: false,
+        tools: false,
+        output,
+        theme: Theme::default(),
+        label: String::new(),
+        notices: Vec::new(),
+        mode_name: None,
+        trust: None,
+        project_root: None,
+        accept_edits: None,
+        secrets: crate::mention::SecretFiles::default(),
+        hand_off: HandOff::new(),
+        capabilities: crate::terminfo::Capabilities::default(),
+        tmux: false,
     };
+    let mut ui = Ui::new(screen, opts, jobs, files);
+    ui.editor.set_menu_rows(rows.saturating_sub(4));
     (ui, writer, jobs_rx)
 }

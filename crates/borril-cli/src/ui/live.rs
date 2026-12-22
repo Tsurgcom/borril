@@ -2,101 +2,61 @@
 //! box and the status bar.
 
 use super::Ui;
-use super::menu::menu_lines;
+use super::menu::menu_block;
 use super::mode::Mode;
+use crate::graphemes::width;
 use crate::sanitize::{clean_line, truncate_width};
-use crate::screen::{Line, Live, Output, Span, Tone};
+use crate::screen::{Block, Line, Live, Output, Span, Tone};
 use crate::status::bar;
 use crate::theme::{Hue, Style};
 use borril_kernel::is_approval_kind;
 use std::io::Write;
-use std::time::Duration;
-use unicode_width::UnicodeWidthStr;
+use std::time::{Duration, Instant};
 
 pub(super) const DOT_FRAME: Duration = Duration::from_millis(600);
-const DOT: [&str; 2] = ["●", "○"];
+const DOT: [&str; 2] = ["● ", "○ "];
+const DOT_COLUMNS: usize = 2;
+const MIN_ACTIVITY_COLUMNS: usize = 8;
 
+/// The line shown while a turn runs: what it does, for how long, and as many of the hints as
+/// fit in `cols`.
 pub(super) fn busy_line_for(
     activity: &str,
     elapsed_secs: u64,
     queued: usize,
     frame: usize,
-    width: usize,
+    cols: usize,
 ) -> Line {
-    if width == 0 {
-        return Line::styled(Vec::new());
+    if cols <= DOT_COLUMNS {
+        return Line::blank();
     }
-    let muted = Style::hue(Hue::Muted).dim();
-    let spinner = format!("{} ", DOT[frame % DOT.len()]);
     let elapsed = format!(" · {}", crate::status::duration(elapsed_secs));
-    let queued_text = if queued > 0 {
-        format!(" · {queued} queued")
+    let numbers = if queued > 0 {
+        format!("{elapsed} · {queued} queued")
     } else {
-        String::new()
+        elapsed.clone()
     };
-    let full_hint = " · esc interrupts · enter steers · alt+enter queues";
-    let short_hint = " · esc interrupts";
-    let activity = clean_line(activity);
-    let spinner_width = spinner.width();
-    let choose_suffix = |suffix: &str| -> Option<String> {
-        let room = width.checked_sub(spinner_width + suffix.width())?;
-        if room >= 8 && spinner_width + 8 + suffix.width() <= width {
-            Some(suffix.to_string())
-        } else {
-            None
-        }
-    };
-    let mut suffix = String::new();
-    if let Some(candidate) = choose_suffix(&format!("{elapsed}{queued_text}{full_hint}")) {
-        suffix = candidate;
-    } else if let Some(candidate) = choose_suffix(&format!("{elapsed}{queued_text}{short_hint}")) {
-        suffix = candidate;
-    } else if let Some(candidate) = choose_suffix(&format!("{elapsed}{queued_text}")) {
-        suffix = candidate;
-    } else if let Some(candidate) = choose_suffix(&elapsed) {
-        suffix = candidate;
-    }
-    let room = width.saturating_sub(spinner_width + suffix.width()).max(1);
-    let activity = truncate_width(&activity, room);
-    let mut spans = vec![
-        Span::new(spinner, Style::default()),
-        Span::new(activity, Style::default().bold()),
-    ];
-    if !suffix.is_empty() {
-        if let Some(hints_at) = suffix.rfind(" · esc") {
-            let (numbers, hints) = suffix.split_at(hints_at);
-            if !numbers.is_empty() {
-                spans.push(Span::new(numbers.to_string(), muted));
-            }
-            spans.push(Span::new(hints.to_string(), muted));
-        } else {
-            spans.push(Span::new(suffix, muted));
-        }
-    }
-    let line = Line::styled(spans);
-    if line.text.width() > width {
-        Line::new(truncate_width(&line.text, width), Tone::Plain)
-    } else {
-        line
-    }
+    let notes = [
+        format!("{numbers} · esc interrupts · enter steers · alt+enter queues"),
+        format!("{numbers} · esc interrupts"),
+        numbers,
+        elapsed,
+    ]
+    .into_iter()
+    .find(|notes| DOT_COLUMNS + MIN_ACTIVITY_COLUMNS + width(notes) <= cols)
+    .unwrap_or_default();
+    let room = cols - DOT_COLUMNS - width(&notes);
+    Line::styled(vec![
+        Span::new(DOT[frame % DOT.len()], Style::default()),
+        Span::new(
+            truncate_width(&clean_line(activity), room),
+            Style::default().bold(),
+        ),
+        Span::new(notes, Style::hue(Hue::Muted).dim()),
+    ])
 }
 
 impl<W: Write> Ui<W> {
-    fn busy_line(&self) -> Line {
-        let elapsed = self.busy_since.map_or(0, |t| t.elapsed().as_secs());
-        let frame = self.busy_since.map_or(0, |t| {
-            (t.elapsed().as_millis() / DOT_FRAME.as_millis()) as usize
-        });
-        let queued = self.order.len().saturating_sub(1);
-        busy_line_for(
-            &self.activity,
-            elapsed,
-            queued,
-            frame,
-            self.screen.cols().saturating_sub(1),
-        )
-    }
-
     pub(super) fn refresh(&mut self) {
         if self.session.is_some()
             && matches!(self.mode, Mode::Normal)
@@ -105,101 +65,95 @@ impl<W: Write> Ui<W> {
         {
             self.show_trust(prompt);
         }
-        let rich = self.opts.output != Output::Plain;
-        let mut tail = Vec::new();
-        let mut above = Vec::new();
-        if self.session.is_none() {
-            above.push(Line::new(
-                format!("○ loading {}…", self.opts.label),
-                Tone::Dim,
-            ));
-        } else {
-            tail.extend(self.transcript.live());
-            if self.busy() {
-                above.push(self.busy_line());
-            }
-        }
-        let mut above_keep = Vec::new();
-        if rich && let Some(view) = self.dialog_view() {
-            let approval = matches!(
-                &self.mode,
-                Mode::Approve(interaction, Some(_)) if is_approval_kind(&interaction.kind)
-            );
-            let lines = if approval {
-                view.option_lines(true)
-            } else {
-                view.question_lines(true)
-            };
-            let base = above.len();
-            let selected = view.selected_option();
-            let option_count = if approval {
-                lines.len()
-            } else {
-                lines.len().saturating_sub(1)
-            };
-            let offset = usize::from(!approval);
-            let selected = selected.min(option_count.saturating_sub(1));
-            above_keep.push(base + offset + selected);
-            if !approval {
-                above_keep.push(base);
-            }
-            for distance in 1..option_count {
-                if selected + distance < option_count {
-                    above_keep.push(base + offset + selected + distance);
-                }
-                if selected >= distance {
-                    above_keep.push(base + offset + selected - distance);
-                }
-            }
-            above.extend(lines);
-        }
-        let mut menu = Vec::new();
-        let mut menu_selected = None;
-        let menu_rows = self.menu_rows();
-        if rich {
-            self.editor.set_menu_rows(menu_rows);
-            if menu_rows > 0
-                && let Some(open) = self.editor.menu()
-            {
-                if !open.items.is_empty() {
-                    menu_selected = Some(open.selected);
-                }
-                menu = menu_lines(&open, self.screen.cols().saturating_sub(1));
-            }
-        }
-        let status = (self.session.is_some() && rich).then(|| {
-            let mut status = self.status.clone();
-            status.read_only = !self.writable();
-            if self.busy() {
-                status.turn_usd = Some(self.meter.turn_cost_usd);
-                status.context = self.meter.context.or(status.context);
-            }
-            bar(&status, self.screen.cols().saturating_sub(1))
-        });
-        let input = self.editor.text();
-        let placeholder = match &self.mode {
-            _ if !input.is_empty() => matches!(self.mode, Mode::Normal | Mode::Recover)
-                .then(|| self.editor.placeholder())
-                .flatten(),
-            Mode::Normal if !self.writable() && self.who.is_some() => {
-                Some("Read-only view".to_string())
-            }
-            Mode::Normal => Some(format!("Send a message to {}", self.agent_name())),
-            _ => Some(self.prompt().trim_end_matches(['›', ' ']).to_string()),
+        let full = self.opts.output == Output::Full;
+        self.editor.set_menu_rows(self.menu_rows());
+        let tail = match self.session {
+            Some(_) => self.transcript.live(),
+            None => Vec::new(),
         };
-        self.screen.set_live(Live {
+        let menu = self.editor.menu().filter(|_| full && self.menu_rows() > 0);
+        let live = Live {
             tail,
-            dock: above,
-            dock_keep: above_keep,
+            dock: self.dock(full),
             prompt: self.prompt(),
             name: crate::identity::shown_name(&self.user()),
-            input,
+            input: self.editor.text(),
             cursor: self.editor.cursor(),
-            placeholder,
-            menu,
-            menu_selected,
-            status,
-        });
+            placeholder: self.placeholder(),
+            menu: menu.map_or_else(Block::default, |menu| menu_block(&menu, self.text_cols())),
+            status: (full && self.session.is_some()).then(|| self.status_line()),
+            note: self
+                .note
+                .filter(|(_, until)| Instant::now() < *until)
+                .map(|(note, _)| note.to_string()),
+        };
+        self.screen.set_live(live);
+    }
+
+    fn text_cols(&self) -> usize {
+        self.screen.cols().saturating_sub(1)
+    }
+
+    fn dock(&self, full: bool) -> Block {
+        let mut dock = Block::default();
+        if self.session.is_none() {
+            let loading = format!("○ loading {}…", self.opts.label);
+            dock.lines.push(Line::new(loading, Tone::Dim));
+        } else if self.busy() {
+            dock.lines.push(self.busy_line());
+        }
+        let Some(view) = self.dialog_view().filter(|_| full) else {
+            return dock;
+        };
+        let approval = matches!(
+            &self.mode,
+            Mode::Approve(interaction, Some(_)) if is_approval_kind(&interaction.kind)
+        );
+        let first = dock.lines.len();
+        if approval {
+            dock.focus = Some(first + view.selected_option());
+            dock.lines.extend(view.option_lines(true));
+        } else {
+            dock.keep = Some(first);
+            dock.focus = Some(first + 1 + view.selected_option());
+            dock.lines.extend(view.question_lines(true));
+        }
+        dock
+    }
+
+    fn busy_line(&self) -> Line {
+        let elapsed = self.busy_since.map_or(Duration::ZERO, |t| t.elapsed());
+        busy_line_for(
+            &self.activity,
+            elapsed.as_secs(),
+            self.order.len().saturating_sub(1),
+            (elapsed.as_millis() / DOT_FRAME.as_millis()) as usize,
+            self.text_cols(),
+        )
+    }
+
+    fn status_line(&self) -> Line {
+        let mut status = self.status.clone();
+        status.read_only = !self.writable();
+        if self.busy() {
+            status.turn_usd = Some(self.meter.turn_cost_usd);
+            status.context = self.meter.context.or(status.context);
+        }
+        bar(&status, self.text_cols())
+    }
+
+    fn placeholder(&self) -> Option<String> {
+        if !self.editor.is_empty() {
+            return match self.mode {
+                Mode::Normal | Mode::Recover => self.editor.placeholder(),
+                _ => None,
+            };
+        }
+        Some(match self.mode {
+            Mode::Normal if !self.writable() && self.who.is_some() => "Read-only view".to_string(),
+            Mode::Normal => format!("Send a message to {}", self.agent_name()),
+            _ => self.prompt().trim_end_matches(['›', ' ']).to_string(),
+        })
     }
 
     pub(super) fn menu_rows(&self) -> usize {

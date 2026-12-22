@@ -47,11 +47,7 @@ pub(super) fn tool_name(interaction: &PendingInteraction) -> Option<String> {
 fn indent(lines: Vec<Line>, by: &str) -> Vec<Line> {
     lines
         .into_iter()
-        .map(|line| {
-            let mut spans = vec![Span::new(by, Style::default())];
-            spans.extend(line.spans());
-            Line::styled(spans)
-        })
+        .map(|line| line.led_by(Span::new(by, Style::default())))
         .collect()
 }
 

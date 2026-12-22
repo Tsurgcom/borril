@@ -1420,6 +1420,7 @@ async fn interactive(
         secrets: banner.secrets,
         hand_off: hand_off.clone(),
         capabilities: borril_cli::terminfo::Capabilities::current(),
+        tmux: std::env::var_os("TMUX").is_some_and(|socket| !socket.is_empty()),
     };
     let signalled = stop_signals(Some(hand_off));
     let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;

@@ -7,6 +7,7 @@ use super::commands::command_spec;
 use super::jobs::Job;
 use super::mode::Mode;
 use super::reports::restore_answer;
+use super::run::Errand;
 use crate::editor::Action;
 use crate::mention;
 use crate::sanitize::clean_line;
@@ -208,7 +209,8 @@ impl<W: Write> Ui<W> {
 
     pub(super) async fn on_action(&mut self, action: Action) {
         match action {
-            Action::None | Action::ExternalEditor => {}
+            Action::None => {}
+            Action::ExternalEditor => self.errand = Some(Errand::Editor),
             Action::ClearScreen => {
                 let _ = self.screen.clear();
             }
@@ -223,7 +225,7 @@ impl<W: Write> Ui<W> {
             }
             Action::Interrupt if self.interrupt_turn() => {}
             Action::Interrupt => {
-                if !self.editor.text().is_empty() {
+                if !self.editor.is_empty() {
                     self.editor.set_text("");
                 } else if self
                     .last_interrupt

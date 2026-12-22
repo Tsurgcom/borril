@@ -2,22 +2,39 @@ use crate::sanitize::{clean_line, truncate};
 use crate::screen::Output;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::sync::Notify;
+
+/// Enters the alternate screen, turns off wrapping at the right edge, so a character the
+/// terminal draws wider than expected cannot spill onto the next row, and asks for key reports
+/// that tell Shift+Enter from Enter. Terminals keep those reports per screen, so they are asked
+/// for after entering.
+pub(crate) const ENTER_FULL_SCREEN: &str = "\u{1b}[?1049h\u{1b}[?7l\u{1b}[>1u";
+
+/// Undoes [`ENTER_FULL_SCREEN`].
+pub(crate) const LEAVE_FULL_SCREEN: &str = "\u{1b}[<1u\u{1b}[?7h\u{1b}[?1049l";
 
 type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
 
 /// Tracks whether the screen set the terminal title and is on the alternate screen, so
-/// restoring the terminal resets and leaves only what was changed.
+/// restoring the terminal resets and leaves only what was changed, and the panics of
+/// background tasks, which must not write over the screen.
 #[derive(Clone, Debug, Default)]
 pub struct ScreenState {
-    title: Arc<AtomicBool>,
-    alternate: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug, Default)]
+struct Shared {
+    title: AtomicBool,
+    alternate: AtomicBool,
+    panics: Mutex<Vec<String>>,
+    panicked: Notify,
 }
 
 impl ScreenState {
@@ -27,29 +44,51 @@ impl ScreenState {
     }
 
     pub(crate) fn set_title(&self, shown: bool) {
-        self.title.store(shown, Ordering::Relaxed);
+        self.shared.title.store(shown, Ordering::Relaxed);
     }
 
     pub(crate) fn set_alternate(&self, shown: bool) {
-        self.alternate.store(shown, Ordering::Relaxed);
+        self.shared.alternate.store(shown, Ordering::Relaxed);
     }
 
-    #[cfg(test)]
     pub(crate) fn is_title_set(&self) -> bool {
-        self.title.load(Ordering::Relaxed)
+        self.shared.title.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
     pub(crate) fn is_alternate(&self) -> bool {
-        self.alternate.load(Ordering::Relaxed)
+        self.shared.alternate.load(Ordering::Relaxed)
     }
 
     fn take_title(&self) -> bool {
-        self.title.swap(false, Ordering::Relaxed)
+        self.shared.title.swap(false, Ordering::Relaxed)
     }
 
     fn take_alternate(&self) -> bool {
-        self.alternate.swap(false, Ordering::Relaxed)
+        self.shared.alternate.swap(false, Ordering::Relaxed)
+    }
+
+    fn record_panic(&self, message: String) {
+        self.shared
+            .panics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(message);
+        self.shared.panicked.notify_one();
+    }
+
+    fn take_panics(&self) -> Vec<String> {
+        let mut panics = self
+            .shared
+            .panics
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut panics)
+    }
+
+    /// Waits for background tasks to panic and returns their messages.
+    pub(crate) async fn background_panics(&self) -> Vec<String> {
+        self.shared.panicked.notified().await;
+        self.take_panics()
     }
 }
 
@@ -58,10 +97,18 @@ struct HookGuard {
 }
 
 impl HookGuard {
-    fn install(restore: impl Fn() + Send + Sync + 'static) -> Self {
+    /// Restores the terminal when the thread that calls this panics, before the message is
+    /// printed. A panic of any other thread ends one task and not the interface, so it is
+    /// recorded in `state` instead of written over the screen.
+    fn install(state: ScreenState, restore: impl Fn() + Send + Sync + 'static) -> Self {
+        let interface = std::thread::current().id();
         let previous = Arc::new(Mutex::new(Some(std::panic::take_hook())));
         let hook_previous = Arc::clone(&previous);
         std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().id() != interface {
+                state.record_panic(info.to_string());
+                return;
+            }
             restore();
             let guard = match hook_previous.lock() {
                 Ok(guard) => guard,
@@ -106,9 +153,9 @@ pub struct RawTerminal {
 /// that skip destructors.
 ///
 /// Resets the title if it was set, ends any synchronized update, resets text attributes and
-/// shows the cursor, then turns off mouse capture, leaves the alternate screen if the screen
-/// is on it, and turns off paste, keyboard enhancement and raw mode. Plain output only turns
-/// off bracketed paste, so it gets no colours, cursor movement or title changes.
+/// shows the cursor, then turns off mouse capture, leaves the full-screen view if the screen
+/// is on it, and turns off paste and raw mode. Plain output only turns off bracketed paste, so
+/// it gets no colours, cursor movement or title changes.
 pub fn restore(output: Output, state: &ScreenState) {
     let mut stdout = std::io::stdout();
     restore_escapes(
@@ -123,10 +170,10 @@ pub fn restore(output: Output, state: &ScreenState) {
 /// Enters raw mode again after [`restore`], such as when an external editor exits.
 ///
 /// Bracketed paste is enabled for plain output too, so a pasted block arrives as one paste
-/// instead of keys that could answer a prompt line by line. Full output also enables keyboard
-/// enhancement flags and mouse capture, so the wheel scrolls the transcript and a drag selects
-/// it; holding Shift, or Option on macOS, still selects with the terminal's own selection.
-/// Plain output writes no other escape sequences.
+/// instead of keys that could answer a prompt line by line. Full output also captures the
+/// mouse, so the wheel scrolls the transcript and a drag selects it; holding Shift, or Option
+/// on macOS, still selects with the terminal's own selection. Plain output writes no other
+/// escape sequences.
 ///
 /// # Errors
 ///
@@ -148,10 +195,6 @@ fn enable_escapes<W: Write>(out: &mut W, output: Output) -> std::io::Result<()> 
     if output == Output::Plain {
         return Ok(());
     }
-    let _ = execute!(
-        &mut *out,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    );
     execute!(&mut *out, EnableMouseCapture)
 }
 
@@ -167,19 +210,17 @@ fn restore_escapes<W: Write>(out: &mut W, output: Output, title_shown: bool, alt
     let _ = out.flush();
     let _ = execute!(&mut *out, DisableMouseCapture);
     if alternate {
-        let _ = out.write_all(b"\x1b[?1049l");
+        let _ = out.write_all(LEAVE_FULL_SCREEN.as_bytes());
     }
-    let _ = execute!(
-        &mut *out,
-        DisableBracketedPaste,
-        PopKeyboardEnhancementFlags
-    );
+    let _ = execute!(&mut *out, DisableBracketedPaste);
 }
 
 impl RawTerminal {
-    /// Enters raw mode with bracketed paste for both outputs and keyboard enhancement and mouse
-    /// capture for full output, and makes a panic restore the terminal before its message is
-    /// printed.
+    /// Enters raw mode with bracketed paste for both outputs and mouse capture for full output.
+    ///
+    /// A panic on this thread restores the terminal before its message is printed. One on
+    /// another thread is kept for the interface to show, or printed when the terminal is
+    /// restored.
     ///
     /// # Errors
     ///
@@ -187,7 +228,7 @@ impl RawTerminal {
     pub fn enter(output: Output) -> std::io::Result<Self> {
         let state = ScreenState::new();
         let hook_state = state.clone();
-        let hooks = HookGuard::install(move || restore(output, &hook_state));
+        let hooks = HookGuard::install(state.clone(), move || restore(output, &hook_state));
         let guard = Self {
             output,
             state,
@@ -208,6 +249,9 @@ impl Drop for RawTerminal {
     fn drop(&mut self) {
         restore(self.output, &self.state);
         self.hooks.restore();
+        for message in self.state.take_panics() {
+            eprintln!("{message}");
+        }
     }
 }
 
@@ -320,13 +364,14 @@ mod tests {
         let setup = String::from_utf8(setup).unwrap();
         assert!(setup.contains("\x1b[?1000h"), "{setup:?}");
         assert!(setup.contains("\x1b[?2004h"), "{setup:?}");
-        assert!(setup.contains("\x1b[>1u"), "{setup:?}");
+        assert!(!setup.contains("\x1b[>1u"), "{setup:?}");
 
         let mut normal = Vec::new();
         restore_escapes(&mut normal, Output::Full, false, false);
         let normal = String::from_utf8(normal).unwrap();
         assert!(!normal.contains("\x1b]0;"), "{normal:?}");
         assert!(!normal.contains("\x1b[?1049l"), "{normal:?}");
+        assert!(!normal.contains("\x1b[<1u"), "{normal:?}");
 
         let mut full = Vec::new();
         restore_escapes(&mut full, Output::Full, true, true);
@@ -334,17 +379,19 @@ mod tests {
         let title = full.find(title_reset_sequence()).unwrap();
         let sync = full.find("\x1b[?2026l\x1b[0m\x1b[?25h").unwrap();
         let mouse = full.find("\x1b[?1000l").unwrap();
-        let alternate = full.find("\x1b[?1049l").unwrap();
+        let view = full.find(LEAVE_FULL_SCREEN).unwrap();
         let paste = full.find("\x1b[?2004l").unwrap();
-        let keyboard = full.find("\x1b[<1u").unwrap();
         assert!(
-            title < sync
-                && sync < mouse
-                && mouse < alternate
-                && alternate < paste
-                && paste < keyboard,
+            title < sync && sync < mouse && mouse < view && view < paste,
             "{full:?}"
         );
+    }
+
+    #[test]
+    fn keyboard_reports_are_asked_for_on_the_screen_that_uses_them() {
+        let at = |text: &str, part: &str| text.find(part).unwrap();
+        assert!(at(ENTER_FULL_SCREEN, "\x1b[?1049h") < at(ENTER_FULL_SCREEN, "\x1b[>1u"));
+        assert!(at(LEAVE_FULL_SCREEN, "\x1b[<1u") < at(LEAVE_FULL_SCREEN, "\x1b[?1049l"));
     }
 
     #[test]
@@ -367,9 +414,17 @@ mod tests {
             previous_calls.lock().unwrap().push("previous");
         }));
         let restore_calls = Arc::clone(&calls);
-        let guard = HookGuard::install(move || {
+        let state = ScreenState::new();
+        let guard = HookGuard::install(state.clone(), move || {
             restore_calls.lock().unwrap().push("restore");
         });
+        let _ = std::thread::spawn(|| panic!("a background task")).join();
+        assert_eq!(*calls.lock().unwrap(), Vec::<&str>::new());
+        let recorded = state.take_panics();
+        assert!(
+            recorded.iter().any(|m| m.contains("a background task")),
+            "{recorded:?}"
+        );
         let _ = std::panic::catch_unwind(|| {
             std::panic::panic_any("probe");
         });

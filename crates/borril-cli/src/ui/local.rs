@@ -140,7 +140,7 @@ impl<W: Write> Ui<W> {
                 Tone::Error,
             ),
             LocalAction::Connect => match &self.backend {
-                Some(Backend::Local(_)) => self.connect_requested = true,
+                Some(Backend::Local(_)) => self.errand = Some(super::run::Errand::Connect),
                 Some(Backend::Remote(_)) => self.say(
                     "/connect works only in the terminal that runs the agent: this one is \
                      attached to another process, and a key never crosses the attach socket. \

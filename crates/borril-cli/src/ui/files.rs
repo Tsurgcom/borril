@@ -1,6 +1,5 @@
 //! Files the interface writes for the user: an export, and a draft for an external editor.
 
-use crate::screen::Output;
 use serde_json::Value;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -30,11 +29,8 @@ pub(super) fn write_export(
     Ok(Some(path))
 }
 
-pub(super) async fn external_edit(
-    text: &str,
-    output: Output,
-    state: &crate::terminal::ScreenState,
-) -> Result<String, String> {
+/// Opens `text` in `$VISUAL`, `$EDITOR` or `vi`, and returns it as saved.
+pub(super) async fn external_edit(text: &str) -> Result<String, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let stamp = borril_runtime::time::now_epoch_ms();
     let path =
@@ -47,7 +43,6 @@ pub(super) async fn external_edit(
         .map_err(|e| e.to_string())?;
     file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     drop(file);
-    crate::terminal::restore(output, state);
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".to_string());
@@ -58,10 +53,8 @@ pub(super) async fn external_edit(
         .arg(&path)
         .status()
         .await;
-    let resumed = crate::terminal::resume(output);
     let edited = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);
-    resumed.map_err(|e| e.to_string())?;
     match status {
         Ok(status) if status.success() => edited
             .map(|t| t.trim_end_matches('\n').to_string())

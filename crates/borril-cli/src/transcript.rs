@@ -751,9 +751,7 @@ fn body(lines: Vec<Line>) -> Vec<Line> {
         .enumerate()
         .map(|(i, line)| {
             let lead = if i == 0 { "  ⎿ " } else { "    " };
-            let mut spans = vec![Span::new(lead, muted())];
-            spans.extend(line.spans());
-            Line::styled(spans)
+            line.led_by(Span::new(lead, muted()))
         })
         .collect()
 }
@@ -867,6 +865,10 @@ pub fn tool_lines(block: &ToolBlock, expanded: bool) -> Vec<Line> {
     lines
 }
 
+fn reasoning_line(text: &str) -> Line {
+    Line::new(clean_line(text), Tone::Dim).prose(0)
+}
+
 /// The lines of a user message: the prompt mark, its text, its attachments and, for a
 /// message another client sent, who sent it.
 pub fn user_lines(text: &str, attachments: &[String], from: Option<&str>) -> Vec<Line> {
@@ -879,6 +881,7 @@ pub fn user_lines(text: &str, attachments: &[String], from: Option<&str>) -> Vec
                 Span::new(lead, Style::hue(Hue::Accent).bold()),
                 Span::new(clean_line(part), Style::default().bold()),
             ])
+            .prose(2)
         })
         .collect();
     if !attachments.is_empty() {
@@ -1009,7 +1012,7 @@ impl Transcript {
         while let Some(pos) = self.reasoning.find('\n') {
             let line: String = self.reasoning.drain(..=pos).collect();
             let line = line.trim_end_matches(['\n', '\r']);
-            out.push(Line::new(clean_line(line), Tone::Dim));
+            out.push(reasoning_line(line));
         }
         out
     }
@@ -1018,8 +1021,7 @@ impl Transcript {
         if self.reasoning.is_empty() {
             return Vec::new();
         }
-        let line = std::mem::take(&mut self.reasoning);
-        vec![Line::new(clean_line(&line), Tone::Dim)]
+        vec![reasoning_line(&std::mem::take(&mut self.reasoning))]
     }
 
     /// Ends any text still streaming.
@@ -1185,7 +1187,7 @@ impl Transcript {
     pub fn live(&self) -> Vec<Line> {
         let mut lines = Vec::new();
         if !self.reasoning.is_empty() {
-            lines.push(Line::new(clean_line(&self.reasoning), Tone::Dim));
+            lines.push(reasoning_line(&self.reasoning));
         }
         lines.extend(self.text.preview());
         if self.show_tools {
@@ -2083,14 +2085,12 @@ mod tests {
             Some("\u{202e}x"),
         ));
         for line in lines {
-            for span in line.spans() {
-                assert!(
-                    !span.text.chars().any(|c| c.is_control()
-                        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
-                    "{:?}",
-                    span.text
-                );
-            }
+            assert!(
+                !line.text.chars().any(|c| c.is_control()
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+                "{:?}",
+                line.text
+            );
         }
     }
 

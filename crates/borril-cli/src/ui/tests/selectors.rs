@@ -22,7 +22,7 @@ fn menu_rows_are_styled_and_the_footer_shows_scroll_position() {
         name_width: 7,
         hint_width: 14,
     };
-    let lines = menu_lines(&menu, 50);
+    let lines = menu_block(&menu, 50).lines;
     assert!(lines[0].text.starts_with("  /compact"));
     assert!(lines[1].text.starts_with("▸ /help"));
     assert!(lines[1].text.contains("Show commands and keys"));
@@ -64,8 +64,8 @@ fn menu_columns_stay_fixed_when_scrolling_or_filtering() {
         name_width: 9,
         hint_width: 6,
     };
-    let first_lines = menu_lines(&first, 80);
-    let second_lines = menu_lines(&second, 80);
+    let first_lines = menu_block(&first, 80).lines;
+    let second_lines = menu_block(&second, 80).lines;
     let first_column = first_lines[0].text.find("Connect a provider").unwrap();
     let second_column = second_lines[0].text.find("Show or hide reasoning").unwrap();
     assert_eq!(first_column, second_column);
@@ -90,7 +90,7 @@ fn menu_columns_stay_fixed_when_scrolling_or_filtering() {
         name_width: 9,
         hint_width: 0,
     };
-    let lines = menu_lines(&argument, 80);
+    let lines = menu_block(&argument, 80).lines;
     assert!(lines[0].text.starts_with("  ask"));
     assert!(lines[1].text.starts_with("▸ allow-all"));
     assert!(!lines[1].text.contains("/allow-all"));
@@ -156,24 +156,18 @@ fn selector_menus_keep_approval_and_effort_order_through_the_editor() {
         let menu = editor.menu().unwrap();
         let names: Vec<&str> = menu.items.iter().map(|item| item.name.as_str()).collect();
         assert_eq!(names, ["ask", "auto", "allow-all"]);
-        let lines: Vec<String> = menu_lines(&menu, 80)
-            .into_iter()
-            .map(|line| line.text)
-            .collect();
-        assert!(lines[0].starts_with("▸ ask"));
-        assert!(lines[1].starts_with("  auto"));
-        assert!(lines[2].starts_with("  allow-all"));
+        let lines = menu_block(&menu, 80).lines;
+        assert!(lines[0].text.starts_with("▸ ask"));
+        assert!(lines[1].text.starts_with("  auto"));
+        assert!(lines[2].text.starts_with("  allow-all"));
 
         editor.set_text("/effort ");
         let menu = editor.menu().unwrap();
         let names: Vec<&str> = menu.items.iter().map(|item| item.name.as_str()).collect();
         assert_eq!(names, ["none", "low", "medium", "high", "max", "adaptive"]);
-        let lines: Vec<String> = menu_lines(&menu, 80)
-            .into_iter()
-            .map(|line| line.text)
-            .collect();
-        assert!(lines[0].starts_with("▸ none"));
-        assert!(lines[5].starts_with("  adaptive"));
+        let lines = menu_block(&menu, 80).lines;
+        assert!(lines[0].text.starts_with("▸ none"));
+        assert!(lines[5].text.starts_with("  adaptive"));
     }
 }
 
@@ -400,7 +394,7 @@ fn approval_selector_keeps_safety_order_and_marks_nothing_in_plan_mode() {
 }
 
 #[test]
-fn short_menus_hit_test_only_rendered_item_rows() {
+fn short_menus_take_only_the_rows_they_show() {
     let mut editor = Editor::new();
     editor.set_commands(
         (0..12)
@@ -415,12 +409,8 @@ fn short_menus_hit_test_only_rendered_item_rows() {
     editor.set_menu_rows(2);
     let menu = editor.menu().unwrap();
     assert_eq!(menu.items.len(), 2);
-    assert_eq!(hit_menu_row(Some(0), menu.items.len()), Some(0));
-    assert_eq!(hit_menu_row(Some(1), menu.items.len()), Some(1));
-    assert_eq!(hit_menu_row(Some(2), menu.items.len()), None);
-    assert_eq!(hit_menu_row(Some(3), menu.items.len()), None);
-    assert_eq!(hit_menu_row(None, menu.items.len()), None);
-
+    assert!(!editor.select_menu_row(2));
+    assert!(!editor.accept_menu_row(2));
     assert!(editor.select_menu_row(1));
     assert!(editor.accept_menu_row(1));
     assert_eq!(editor.text(), "/cmd01 ");

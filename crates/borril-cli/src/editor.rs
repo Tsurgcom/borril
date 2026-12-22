@@ -299,6 +299,11 @@ impl Editor {
         self.buffer.iter().collect()
     }
 
+    /// Whether nothing is typed.
+    pub fn is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
     /// Returns the cursor position, in characters.
     pub fn cursor(&self) -> usize {
         self.cursor

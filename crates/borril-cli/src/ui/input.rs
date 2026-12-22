@@ -1,11 +1,15 @@
 //! Scrolling keys, the mouse, pastes and the project files `@` completes.
 
 use super::Ui;
-use super::menu::hit_menu_row;
 use crate::mention;
 use crate::screen::{Hit, Output};
-use crossterm::event::{MouseButton, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+const NOTE_SHOWN: Duration = Duration::from_millis(1_500);
 
 /// How a key moves the transcript, when it is one of the scrolling keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,8 +20,7 @@ pub(super) enum ScrollKey {
     Bottom,
 }
 
-pub(super) fn scroll_key(key: &crossterm::event::KeyEvent) -> Option<ScrollKey> {
-    use crossterm::event::{KeyCode, KeyModifiers};
+pub(super) fn scroll_key(key: &KeyEvent) -> Option<ScrollKey> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     match key.code {
         KeyCode::PageUp => Some(ScrollKey::PageUp),
@@ -26,6 +29,21 @@ pub(super) fn scroll_key(key: &crossterm::event::KeyEvent) -> Option<ScrollKey> 
         KeyCode::End if ctrl => Some(ScrollKey::Bottom),
         _ => None,
     }
+}
+
+/// Puts `text` in a new tmux buffer and, where tmux may, on the terminal's clipboard.
+fn copy_with_tmux(text: &str) -> std::io::Result<bool> {
+    let mut tmux = Command::new("tmux")
+        .args(["load-buffer", "-w", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let written = match tmux.stdin.take() {
+        Some(mut stdin) => stdin.write_all(text.as_bytes()),
+        None => Ok(()),
+    };
+    Ok(tmux.wait()?.success() && written.is_ok())
 }
 
 impl<W: Write> Ui<W> {
@@ -38,67 +56,76 @@ impl<W: Write> Ui<W> {
         }
     }
 
-    pub(super) fn on_mouse(
-        &mut self,
-        mouse: crossterm::event::MouseEvent,
-    ) -> std::io::Result<bool> {
+    /// Handles the mouse, and returns whether there may be something to draw.
+    ///
+    /// A selection being dragged keeps the mouse until the button is released, wherever the
+    /// pointer goes; otherwise the menu takes what happens over it.
+    pub(super) fn on_mouse(&mut self, mouse: MouseEvent) -> std::io::Result<bool> {
         if self.opts.output == Output::Plain {
             return Ok(false);
         }
+        let selecting = self.screen.selecting();
         let hit = self.screen.hit(mouse.row);
-        if let Hit::Menu(row) = hit {
-            self.editor.set_menu_rows(self.menu_rows());
-            if let Some(menu) = self.editor.menu() {
-                let index = hit_menu_row(Some(row), menu.items.len());
-                match mouse.kind {
-                    MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left) => {
-                        return Ok(index.is_some_and(|i| self.editor.select_menu_row(i)));
-                    }
-                    MouseEventKind::Down(MouseButton::Left) => {
-                        let Some(index) = index else {
-                            return Ok(false);
-                        };
-                        let before = self.editor.text();
-                        if !self.editor.accept_menu_row(index) {
-                            return Ok(false);
-                        }
-                        if self.editor.text() != before {
-                            self.sync_completions();
-                        }
-                        return Ok(true);
-                    }
-                    MouseEventKind::ScrollDown => return Ok(self.editor.scroll_menu(true)),
-                    MouseEventKind::ScrollUp => return Ok(self.editor.scroll_menu(false)),
-                    _ => return Ok(false),
-                }
-            }
-        }
-        match mouse.kind {
-            MouseEventKind::ScrollUp => self.screen.wheel(false),
-            MouseEventKind::ScrollDown => self.screen.wheel(true),
-            MouseEventKind::Down(MouseButton::Left) if hit == Hit::Transcript => {
-                self.screen.select_start(mouse.column, mouse.row);
-            }
-            MouseEventKind::Down(_) => self.screen.clear_selection(),
-            MouseEventKind::Drag(MouseButton::Left) => {
+        match (mouse.kind, hit) {
+            (MouseEventKind::Drag(MouseButton::Left), _) if selecting => {
                 self.screen.select_extend(mouse.column, mouse.row);
             }
-            MouseEventKind::Up(MouseButton::Left) => {
-                if let Some(text) = self.screen.selected_text() {
-                    self.screen.copy(&text)?;
-                }
+            (MouseEventKind::Up(MouseButton::Left), _) if selecting => self.copy_selection()?,
+            (kind, Hit::Menu(row)) => return Ok(self.on_menu_mouse(kind, row)),
+            (MouseEventKind::ScrollUp, _) => self.screen.wheel(false),
+            (MouseEventKind::ScrollDown, _) => self.screen.wheel(true),
+            (MouseEventKind::Down(MouseButton::Left), Hit::Transcript) => {
+                let word = self.is_double_click(mouse.column, mouse.row);
+                self.screen.select_start(mouse.column, mouse.row, word);
             }
+            (MouseEventKind::Down(_), _) if selecting => self.screen.clear_selection(),
             _ => return Ok(false),
         }
         Ok(true)
     }
 
-    pub(super) fn on_paste(&mut self, text: &str) {
-        let before = self.editor.text();
-        self.editor.paste(text);
-        if self.editor.text() != before {
-            self.sync_completions();
+    fn is_double_click(&mut self, col: u16, row: u16) -> bool {
+        let now = Instant::now();
+        let again = self.last_click.take().is_some_and(|(at, c, r)| {
+            (c, r) == (col, row) && now.duration_since(at) < DOUBLE_CLICK
+        });
+        self.last_click = (!again).then_some((now, col, row));
+        again
+    }
+
+    fn copy_selection(&mut self) -> std::io::Result<()> {
+        let Some(text) = self.screen.selected_text() else {
+            return Ok(());
+        };
+        if !(self.opts.tmux && copy_with_tmux(&text).unwrap_or(false)) {
+            self.screen.copy(&text)?;
         }
+        self.note = Some(("copied", Instant::now() + NOTE_SHOWN));
+        Ok(())
+    }
+
+    fn on_menu_mouse(&mut self, kind: MouseEventKind, row: usize) -> bool {
+        match kind {
+            MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left) => {
+                let selected = self.editor.menu().map(|menu| menu.selected);
+                selected != Some(row) && self.editor.select_menu_row(row)
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let accepted = self.editor.accept_menu_row(row);
+                if accepted {
+                    self.sync_completions();
+                }
+                accepted
+            }
+            MouseEventKind::ScrollDown => self.editor.scroll_menu(true),
+            MouseEventKind::ScrollUp => self.editor.scroll_menu(false),
+            _ => false,
+        }
+    }
+
+    pub(super) fn on_paste(&mut self, text: &str) {
+        self.editor.paste(text);
+        self.sync_completions();
         self.list_files();
     }
 

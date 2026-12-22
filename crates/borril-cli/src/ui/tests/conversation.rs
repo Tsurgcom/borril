@@ -488,12 +488,12 @@ async fn read_only_connect_is_refused_without_mutation() {
         db: ":memory:".into(),
     })
     .await;
-    assert!(!ui.connect_requested);
+    assert_eq!(ui.errand, None);
     assert!(jobs_rx.try_recv().is_err());
     assert!(!history.exists());
     ui.submit("/CONNECT sk-secret-0123456789".into(), false)
         .await;
-    assert!(!ui.connect_requested);
+    assert_eq!(ui.errand, None);
     assert!(jobs_rx.try_recv().is_err());
     assert!(!history.exists());
     let providers_after: Vec<String> = runtime
@@ -536,7 +536,7 @@ async fn pending_connect_before_ready_requests_the_connect_flow() {
         db: ":memory:".into(),
     })
     .await;
-    assert!(ui.connect_requested);
+    assert_eq!(ui.errand, Some(super::super::run::Errand::Connect));
 }
 
 #[tokio::test]

@@ -5,6 +5,7 @@
 //! Because nothing depends on where the text was split, feeding it in pieces renders exactly
 //! what feeding it whole does, and the unfinished block is shown by [`Markdown::preview`].
 
+use crate::graphemes::width;
 use crate::highlight::{CodeState, Highlighter};
 use crate::sanitize::clean;
 use crate::screen::{Line, Span};
@@ -15,7 +16,6 @@ use pulldown_cmark::{
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
-use unicode_width::UnicodeWidthStr;
 
 const RULE_WIDTH: usize = 40;
 
@@ -410,6 +410,10 @@ impl Markdown {
     }
 }
 
+fn columns(spans: &[Span]) -> usize {
+    spans.iter().map(|span| width(&span.text)).sum()
+}
+
 #[derive(Default)]
 struct Table {
     rows: Vec<Vec<Vec<Span>>>,
@@ -490,6 +494,13 @@ impl Writer {
         if self.current.is_empty() && self.marker.is_none() && !force {
             return;
         }
+        let (line, lead) = self.take_line();
+        self.lines
+            .push(if self.code { line } else { line.prose(lead) });
+    }
+
+    /// The current line and the width of what leads it: quote bars, indent and list marker.
+    fn take_line(&mut self) -> (Line, usize) {
         let mut spans = Vec::new();
         if self.quote > 0 {
             spans.push(Span::new(
@@ -507,31 +518,38 @@ impl Writer {
         if let Some(marker) = self.marker.take() {
             spans.push(Span::new(marker, Style::hue(Hue::Accent)));
         }
+        let lead = columns(&spans);
         spans.append(&mut self.current);
-        self.lines.push(Line::styled(spans));
+        (Line::styled(spans), lead)
+    }
+
+    fn table_line(&mut self, spans: Vec<Span>) {
+        self.current = spans;
+        let (line, _) = self.take_line();
+        self.lines.push(line);
     }
 
     fn table_end(&mut self) {
         let Some(table) = self.table.take() else {
             return;
         };
-        let width = |cell: &Vec<Span>| cell.iter().map(|s| s.text.width()).sum::<usize>();
-        let columns = table.rows.iter().map(Vec::len).max().unwrap_or(0);
-        let mut widths = vec![0; columns];
+        let cells = table.rows.iter().map(Vec::len).max().unwrap_or(0);
+        let mut widths = vec![0; cells];
         for row in &table.rows {
-            for (i, cell) in row.iter().enumerate() {
-                widths[i] = widths[i].max(width(cell));
+            for (width, cell) in widths.iter_mut().zip(row) {
+                *width = (*width).max(columns(cell));
             }
         }
         let bar = Style::hue(Hue::Muted).dim();
-        for (r, row) in table.rows.iter().enumerate() {
+        for (r, row) in table.rows.into_iter().enumerate() {
+            let mut row = row.into_iter();
             let mut spans = Vec::new();
             for (i, w) in widths.iter().enumerate() {
                 if i > 0 {
                     spans.push(Span::new(" │ ", bar));
                 }
-                let cell = row.get(i).cloned().unwrap_or_default();
-                let pad = w - width(&cell);
+                let cell = row.next().unwrap_or_default();
+                let pad = w - columns(&cell);
                 for mut span in cell {
                     span.style.bold |= r < table.head;
                     spans.push(span);
@@ -540,12 +558,10 @@ impl Writer {
                     spans.push(Span::new(" ".repeat(pad), Style::default()));
                 }
             }
-            self.current = spans;
-            self.newline(true);
+            self.table_line(spans);
             if r + 1 == table.head {
                 let rule: Vec<String> = widths.iter().map(|w| "─".repeat(*w)).collect();
-                self.current = vec![Span::new(rule.join("─┼─"), bar)];
-                self.newline(true);
+                self.table_line(vec![Span::new(rule.join("─┼─"), bar)]);
             }
         }
     }
@@ -578,7 +594,7 @@ impl Writer {
                     }
                     _ => "• ".to_string(),
                 };
-                self.items.push(marker.width());
+                self.items.push(width(&marker));
                 self.marker = Some(marker);
             }
             Tag::Emphasis => self.italic += 1,
@@ -711,6 +727,7 @@ fn render_with(text: &str, known: &HashMap<String, String>) -> Rendered {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen::Flow;
 
     const DOC: &str = concat!(
         "# Title\r\n",
@@ -934,6 +951,33 @@ mod tests {
     }
 
     #[test]
+    fn prose_wraps_between_words_under_its_marker_and_code_stays_exact() {
+        let text = "Words.\n\n- item\n  1. nested\n\n> quote\n\n`span` text\n\n\
+                    | a |\n|---|\n| b |\n\n```\ncode\n```\n\n    indented\n";
+        let flow_of = |text: &str| {
+            let lines = Markdown::render(text, None);
+            lines
+                .into_iter()
+                .map(|line| (line.text, line.flow))
+                .collect::<HashMap<_, _>>()
+        };
+        let flows = flow_of(text);
+        for (line, flow) in [
+            ("Words.", Flow::Words { hang: 0 }),
+            ("• item", Flow::Words { hang: 2 }),
+            ("  1. nested", Flow::Words { hang: 5 }),
+            ("│ quote", Flow::Words { hang: 2 }),
+            ("span text", Flow::Words { hang: 0 }),
+            ("a", Flow::Exact),
+            ("b", Flow::Exact),
+            ("code", Flow::Exact),
+            ("indented", Flow::Exact),
+        ] {
+            assert_eq!(flows.get(line), Some(&flow), "{line}");
+        }
+    }
+
+    #[test]
     fn styles_follow_the_markup() {
         let lines = Markdown::render("A **b** *c* `d` [e](https://f)", None);
         let spans = &lines[0].spans;
@@ -954,14 +998,12 @@ mod tests {
 ```\u{1b}[31m\n\u{1b}]8;;http://evil\u{1b}\\code\n```\n";
         let hl = Some(Arc::new(Highlighter::new()));
         for line in Markdown::render(hostile, hl) {
-            for span in line.spans() {
-                assert!(
-                    !span.text.chars().any(|c| c.is_control()
-                        || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
-                    "{:?}",
-                    span.text
-                );
-            }
+            assert!(
+                !line.text.chars().any(|c| c.is_control()
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')),
+                "{:?}",
+                line.text
+            );
         }
         let mut md = Markdown::new(None);
         let mut lines = md.push("x\u{1b}");
