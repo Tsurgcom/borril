@@ -156,6 +156,10 @@ describe("building the packages", () => {
     assert.equal(linux.manifest.name, "@borril/linux-x64");
     assert.equal(linux.manifest.version, version);
     assert.equal(linux.manifest.license, "MIT");
+    for (const { manifest } of [linux, darwin, main]) {
+      const { url } = manifest.repository as { url: string };
+      assert.equal(url, "git+https://github.com/Tsurgcom/borril.git", String(manifest.name));
+    }
     assert.deepEqual(
       [linux.manifest.os, linux.manifest.cpu, linux.manifest.libc],
       [["linux"], ["x64"], ["glibc"]],

@@ -2,6 +2,20 @@
   "name": "borril",
   "version": "1.1.2",
   "description": "Thin async TypeScript and JavaScript SDK for the Borril embeddable AI agent core (stdio & local UDS)",
+  "keywords": [
+    "agent",
+    "ai",
+    "llm",
+    "mcp",
+    "tools"
+  ],
+  "homepage": "https://borril.com",
+  "bugs": "https://github.com/Tsurgcom/borril/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Tsurgcom/borril.git",
+    "directory": "sdk/typescript"
+  },
   "license": "MIT",
   "type": "module",
   "sideEffects": false,

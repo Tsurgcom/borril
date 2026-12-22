@@ -172,7 +172,7 @@ function writeJson(path: string, value: unknown): void {
 
 function writePlatformPackage(directory: string, binaries: string, platform: Platform): void {
   const name = packageName(platform);
-  const { version, license } = manifest();
+  const { version, license, homepage, bugs, repository } = manifest();
   const system = platform.os === "linux" ? "Linux" : "macOS";
   const needs = `${platform.os === "linux" ? "glibc" : "macOS"} ${platform.minimum.join(".")}`;
   mkdirSync(join(directory, "bin"), { recursive: true });
@@ -191,6 +191,9 @@ function writePlatformPackage(directory: string, binaries: string, platform: Pla
     name,
     version,
     description: `The borrild and borril binaries for ${system} ${platform.cpu} (${needs} or later)`,
+    homepage,
+    bugs,
+    repository,
     license,
     os: [platform.os],
     cpu: [platform.cpu],
