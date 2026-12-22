@@ -1,5 +1,5 @@
 use borril_kernel::InstanceId;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::time::Duration;
 use thiserror::Error;
@@ -39,6 +39,12 @@ pub const CURSOR_INVALID_CODE: i32 = -32015;
 pub const CURSOR_EXPIRED_CODE: i32 = -32016;
 
 const INITIAL_BODY_CAPACITY: usize = 8 * 1024;
+
+const INITIAL_FRAME_CAPACITY: usize = 512;
+
+const FRAME_HEADER_BYTES: usize = 4;
+
+const MAX_PROBED_FIELDS: usize = 256;
 
 pub const DEFAULT_FRAME_BODY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -539,15 +545,78 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: WireFrame,
 ) -> Result<(), WireError> {
-    let payload = serde_json::to_vec(&frame.into_rpc_message())?;
-    if payload.len() > MAX_FRAME_BYTES {
-        return Err(WireError::FrameTooLarge(payload.len()));
+    write_message(writer, &frame.into_rpc_message()).await
+}
+
+pub(crate) async fn write_message<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    message: &RpcMessage,
+) -> Result<(), WireError> {
+    let mut bytes = Vec::with_capacity(INITIAL_FRAME_CAPACITY);
+    bytes.extend_from_slice(&[0; FRAME_HEADER_BYTES]);
+    serde_json::to_writer(&mut bytes, message)?;
+    let len = bytes.len() - FRAME_HEADER_BYTES;
+    if len > MAX_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge(len));
     }
-    let len_bytes = (payload.len() as u32).to_be_bytes();
-    writer.write_all(&len_bytes).await?;
-    writer.write_all(&payload).await?;
+    bytes[..FRAME_HEADER_BYTES].copy_from_slice(&(len as u32).to_be_bytes());
+    writer.write_all(&bytes).await?;
     writer.flush().await?;
     Ok(())
+}
+
+/// Reads a request's params, naming the field when a value has the wrong type.
+pub(crate) fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, RpcError> {
+    T::deserialize(&params).map_err(|e| {
+        let message = e.to_string();
+        let field = mistyped_field::<T>(&params, &message);
+        RpcError::invalid_params(if field.is_empty() {
+            message
+        } else {
+            format!("{field}: {message}")
+        })
+    })
+}
+
+fn mistyped_field<T: DeserializeOwned>(params: &Value, message: &str) -> String {
+    let mut field = Vec::new();
+    if !["invalid type", "invalid value", "unknown variant"]
+        .iter()
+        .any(|kind| message.starts_with(kind))
+    {
+        return String::new();
+    }
+    let mut pointer = String::new();
+    loop {
+        let children: Vec<String> = match params.pointer(&pointer) {
+            Some(Value::Object(map)) => map.keys().cloned().collect(),
+            Some(Value::Array(items)) => (0..items.len()).map(|i| i.to_string()).collect(),
+            _ => break,
+        };
+        if children.len() > MAX_PROBED_FIELDS {
+            break;
+        }
+        let mut causes = children.into_iter().filter(|child| {
+            let mut without = params.clone();
+            match without.pointer_mut(&pointer) {
+                Some(Value::Object(map)) => {
+                    map.remove(child);
+                }
+                Some(Value::Array(items)) => {
+                    items.remove(child.parse().unwrap_or_default());
+                }
+                _ => {}
+            }
+            T::deserialize(&without).map_or_else(|e| e.to_string() != message, |_| true)
+        });
+        let (Some(cause), None) = (causes.next(), causes.next()) else {
+            break;
+        };
+        pointer.push('/');
+        pointer.push_str(&cause.replace('~', "~0").replace('/', "~1"));
+        field.push(cause);
+    }
+    field.join(".")
 }
 
 pub fn parse_instance_id(canonical: &str) -> Result<InstanceId, String> {
@@ -670,6 +739,52 @@ mod tests {
             assert_eq!(got, expected);
         }
         assert!(matches!(read_frame(&mut cursor).await, Err(WireError::Eof)));
+    }
+
+    struct CountingWriter {
+        writes: usize,
+        bytes: Vec<u8>,
+    }
+
+    impl AsyncWrite for CountingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frame_leaves_in_one_write() {
+        let frame = WireFrame::notification("stream.delta", json!({"text_delta": "hi"}));
+        let mut writer = CountingWriter {
+            writes: 0,
+            bytes: Vec::new(),
+        };
+        write_frame(&mut writer, frame.clone()).await.unwrap();
+        assert_eq!(writer.writes, 1);
+        assert_eq!(
+            read_frame(&mut writer.bytes.as_slice()).await.unwrap(),
+            frame
+        );
     }
 
     #[tokio::test]

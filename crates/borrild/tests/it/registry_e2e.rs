@@ -330,6 +330,46 @@ async fn a_host_tool_registered_again_with_review_asks_in_the_running_instance()
 }
 
 #[tokio::test]
+async fn a_mistyped_setting_is_named_when_an_agent_is_registered() {
+    let provider = Arc::new(ScriptedProvider::new("scripted", vec![]));
+    let (mut conn, shutdown, sock) = start(provider).await;
+    for (settings, expected) in [
+        (
+            json!({"instructions": ["Be brief."]}),
+            "instructions: invalid type: sequence, expected a string",
+        ),
+        (
+            json!({"instructions": ["Be brief."], "version": 3}),
+            "instructions: invalid type: sequence, expected a string",
+        ),
+        (
+            json!({"tools": ["search", {"name": "fetch"}]}),
+            "tools.1: invalid type: map, expected a string",
+        ),
+        (
+            json!({"idle_evict_ms": "soon"}),
+            "idle_evict_ms: invalid type: string \"soon\", expected u64",
+        ),
+    ] {
+        let mut template = json!({"id": "typo", "model": "scripted/m1"});
+        template
+            .as_object_mut()
+            .unwrap()
+            .extend(settings.as_object().unwrap().clone());
+        let refused = conn.rpc("template.upsert", template).await.unwrap_err();
+        assert_eq!(refused.code, -32602);
+        assert_eq!(refused.message, expected);
+    }
+    let refused = conn
+        .rpc("template.upsert", json!({"id": "typo"}))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.message, "missing field `model`");
+    shutdown.cancel();
+    let _ = std::fs::remove_file(sock);
+}
+
+#[tokio::test]
 async fn a_plugin_tool_runs_with_the_latest_registered_timeout() {
     let provider = Arc::new(ScriptedProvider::new(
         "scripted",

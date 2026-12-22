@@ -9,8 +9,8 @@ use crate::wire::{
     ALREADY_ANSWERED_CODE, DEFAULT_FRAME_BODY_TIMEOUT, IDEMPOTENCY_CONFLICT_CODE,
     INTERACTION_NOT_PENDING_CODE, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, OUT_OF_SCOPE_CODE,
     PROTOCOL_VERSION, ROLE_FORBIDDEN_CODE, RpcError, WireError, WireFrame,
-    negotiate_protocol_version, parse_instance_id, read_message_with_timeout, version_at_least,
-    write_frame,
+    negotiate_protocol_version, parse_instance_id, parse_params, read_message_with_timeout,
+    version_at_least, write_frame, write_message,
 };
 use borril_kernel::{
     ActiveHours, Answerer, BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart,
@@ -744,50 +744,52 @@ async fn write_frame_safe<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frame: WireFrame,
 ) -> Result<(), ()> {
-    match write_frame(writer, frame.clone()).await {
-        Ok(()) => Ok(()),
-        Err(WireError::FrameTooLarge(len)) => match frame {
-            WireFrame::Response { id, .. } => {
-                let fallback = WireFrame::err_response(
-                    id,
-                    RpcError::response_too_large(format!(
-                        "serialized response ({len} bytes) exceeds max frame size ({MAX_FRAME_BYTES} bytes)"
-                    )),
-                );
-                write_frame(writer, fallback).await.map_err(|_| ())
-            }
-            WireFrame::Notification { method, params } => {
-                let mut compact = serde_json::Map::new();
-                for key in [
-                    "instance_id",
-                    "turn_id",
-                    "event_seq",
-                    "stream_seq",
-                    "durable",
-                ] {
-                    if let Some(v) = params.get(key) {
-                        compact.insert(key.into(), v.clone());
-                    }
+    let message = frame.into_rpc_message();
+    let len = match write_message(writer, &message).await {
+        Ok(()) => return Ok(()),
+        Err(WireError::FrameTooLarge(len)) => len,
+        Err(_) => return Err(()),
+    };
+    let fallback = match (message.id, message.method) {
+        (Some(id), None) => WireFrame::err_response(
+            id,
+            RpcError::response_too_large(format!(
+                "serialized response ({len} bytes) exceeds max frame size ({MAX_FRAME_BYTES} bytes)"
+            )),
+        ),
+        (None, Some(method)) => {
+            let params = message.params.unwrap_or_default();
+            let mut compact = serde_json::Map::new();
+            for key in [
+                "instance_id",
+                "turn_id",
+                "event_seq",
+                "stream_seq",
+                "durable",
+            ] {
+                if let Some(v) = params.get(key) {
+                    compact.insert(key.into(), v.clone());
                 }
-                compact.insert("truncated".into(), json!(true));
-                compact.insert("original_bytes".into(), json!(len));
-                compact.insert(
-                    "error".into(),
-                    json!("notification payload exceeded max frame size; query artifacts or events_since"),
-                );
-                let fallback = WireFrame::notification(method, Value::Object(compact));
-                write_frame(writer, fallback).await.map_err(|_| ())
             }
-            WireFrame::Request { .. } => {
-                tracing::warn!(
-                    bytes = len,
-                    "outbound callback request exceeded the max frame size"
-                );
-                Ok(())
-            }
-        },
-        Err(_) => Err(()),
-    }
+            compact.insert("truncated".into(), json!(true));
+            compact.insert("original_bytes".into(), json!(len));
+            compact.insert(
+                "error".into(),
+                json!(
+                    "notification payload exceeded max frame size; query artifacts or events_since"
+                ),
+            );
+            WireFrame::notification(method, Value::Object(compact))
+        }
+        _ => {
+            tracing::warn!(
+                bytes = len,
+                "outbound callback request exceeded the max frame size"
+            );
+            return Ok(());
+        }
+    };
+    write_frame(writer, fallback).await.map_err(|_| ())
 }
 
 pub async fn serve_connection<R, W>(
@@ -1767,8 +1769,7 @@ fn builtin_provider_base_url(id: &str) -> Option<String> {
 }
 
 async fn handle_register_provider(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let mut p: RegisterProviderParams =
-        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let mut p: RegisterProviderParams = parse_params(params)?;
 
     let resolved_key = match (p.api_key, p.api_key_env) {
         (Some(k), _) => Some(k),
@@ -1913,8 +1914,7 @@ struct RegisterPricingParams {
 }
 
 fn handle_register_pricing(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let p: RegisterPricingParams =
-        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let p: RegisterPricingParams = parse_params(params)?;
     state
         .runtime
         .register_pricing(p.model_pattern.clone(), p.pricing);
@@ -1934,8 +1934,7 @@ struct RegisterSkillParams {
 }
 
 async fn handle_register_skill(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let p: RegisterSkillParams =
-        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let p: RegisterSkillParams = parse_params(params)?;
 
     let mut hasher = Sha256::new();
     hasher.update(p.body_md.as_bytes());
@@ -2052,8 +2051,7 @@ async fn handle_register_tool(
     session: &ConnSession,
     params: Value,
 ) -> Result<Value, RpcError> {
-    let p: RegisterToolParams =
-        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let p: RegisterToolParams = parse_params(params)?;
     let conn_id = session.conn_id;
 
     let spec = ToolSpec {
@@ -2222,8 +2220,7 @@ impl RegisterMountParams {
 }
 
 async fn handle_register_mount(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let p: RegisterMountParams =
-        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let p: RegisterMountParams = parse_params(params)?;
     let id = p.id.clone();
     let config = p.into_config()?;
     let mut mounts = state.mounts.write().await;
@@ -2448,8 +2445,7 @@ async fn handle_register_hooks(
     conn_id: u64,
     params: Value,
 ) -> Result<Value, RpcError> {
-    let p: RegisterHooksParams =
-        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let p: RegisterHooksParams = parse_params(params)?;
 
     for name in &p.hooks {
         if !VALID_HOOK_NAMES.contains(&name.as_str()) {
@@ -2641,8 +2637,7 @@ struct RegisterPluginParams {
 }
 
 async fn handle_register_plugin(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
-    let p: RegisterPluginParams =
-        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let p: RegisterPluginParams = parse_params(params)?;
     if let Some(reserved) = crate::reserved_plugin_error(&p.name) {
         return Err(RpcError::validation(reserved));
     }
@@ -2754,8 +2749,7 @@ async fn handle_register_template(
     params: Value,
 ) -> Result<Value, RpcError> {
     reject_top_level_time_fields(&params)?;
-    let p: RegisterTemplateParams =
-        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let p: RegisterTemplateParams = parse_params(params)?;
 
     let skills = resolve_skills(
         state,
@@ -3085,8 +3079,7 @@ async fn handle_upsert_template(
     params: Value,
 ) -> Result<Value, RpcError> {
     reject_top_level_time_fields(&params)?;
-    let p: UpsertTemplateParams =
-        serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    let p: UpsertTemplateParams = parse_params(params)?;
     borril_kernel::validate_agent_name(&p.id).map_err(RpcError::invalid_params)?;
 
     let primary = parse_provider_model(&p.model, p.reasoning_effort)?;
@@ -3675,7 +3668,8 @@ fn runtime_rpc_error(e: RuntimeError) -> RpcError {
         RuntimeError::NotFound(_)
         | RuntimeError::UnknownTemplate(_)
         | RuntimeError::UnknownProvider(_)
-        | RuntimeError::ProviderNotSetUp { .. }        | RuntimeError::Deleting(_)
+        | RuntimeError::ProviderNotSetUp { .. }
+        | RuntimeError::Deleting(_)
         | RuntimeError::Draining
         | RuntimeError::InvalidResume { .. }
         | RuntimeError::SubagentNotAllowed { .. }
@@ -7863,7 +7857,47 @@ async fn forward_live_proactive_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wire::read_frame;
     use borril_runtime::{OutputHygiene, SqliteStore};
+
+    #[tokio::test]
+    async fn a_frame_over_the_limit_is_replaced_by_a_small_one() {
+        let huge = "A".repeat(MAX_FRAME_BYTES + 16);
+        let mut wire = Vec::new();
+        for frame in [
+            WireFrame::ok_response(json!(7), json!({ "blob": huge })),
+            WireFrame::notification(
+                "stream.delta",
+                json!({ "instance_id": "a:b", "text": huge }),
+            ),
+            WireFrame::request(json!("cb"), "host.invoke_tool", json!({ "blob": huge })),
+            WireFrame::notification("stream.end", json!({})),
+        ] {
+            write_frame_safe(&mut wire, frame).await.unwrap();
+        }
+        let mut reader = wire.as_slice();
+        let WireFrame::Response { id, result } = read_frame(&mut reader).await.unwrap() else {
+            panic!("expected the response");
+        };
+        assert_eq!(id, json!(7));
+        assert_eq!(
+            result.unwrap_err().code,
+            RpcError::response_too_large("").code
+        );
+        let WireFrame::Notification { method, params } = read_frame(&mut reader).await.unwrap()
+        else {
+            panic!("expected the notification");
+        };
+        assert_eq!(method, "stream.delta");
+        assert_eq!(params["instance_id"], "a:b");
+        assert_eq!(params["truncated"], true);
+        assert!(params["original_bytes"].as_u64().unwrap() > MAX_FRAME_BYTES as u64);
+        assert_eq!(
+            read_frame(&mut reader).await.unwrap(),
+            WireFrame::notification("stream.end", json!({}))
+        );
+        assert!(reader.is_empty());
+    }
 
     fn host_session(conn_id: u64) -> ConnSession {
         let session = ConnSession::new(conn_id, PeerRole::Host);
