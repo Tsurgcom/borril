@@ -21,33 +21,33 @@ export type LineChartData = {
 
 const hundred: Record<string, Detail[]> = {
   Borril: [
-    ["Memory", "42 MiB"],
-    ["CPU per turn", "48 ms"],
-    ["Median turn", "14.3 s"],
+    ["Memory", "44 MiB"],
+    ["CPU per turn", "58 ms"],
+    ["Median turn", "13.9 s"],
     ["Runs as", "one process, sandboxed"],
   ],
   "Pi Durable": [
-    ["Memory", "226 MiB"],
-    ["CPU per turn", "83 ms"],
-    ["Median turn", "14.0 s"],
+    ["Memory", "188 MiB"],
+    ["CPU per turn", "82 ms"],
+    ["Median turn", "14.4 s"],
     ["Runs as", "one process"],
   ],
   Codex: [
-    ["Memory", "261 MiB"],
-    ["CPU per turn", "189 ms"],
+    ["Memory", "266 MiB"],
+    ["CPU per turn", "203 ms"],
     ["Median turn", "14.3 s"],
     ["Runs as", "one app-server"],
   ],
   fx: [
-    ["Memory", "266 MiB"],
+    ["Memory", "276 MiB"],
     ["CPU per turn", "52 ms"],
-    ["Median turn", "14.3 s"],
+    ["Median turn", "14.2 s"],
     ["Runs as", "a process per turn"],
   ],
   eve: [
-    ["Memory", "852 MiB"],
-    ["CPU per turn", "274 ms"],
-    ["Median turn", "19.4 s"],
+    ["Memory", "1,053 MiB"],
+    ["CPU per turn", "268 ms"],
+    ["Median turn", "19.9 s"],
     ["Runs as", "one server"],
   ],
 };
@@ -55,7 +55,7 @@ const hundred: Record<string, Detail[]> = {
 const at100 = (name: string, value: number, unit: string): Bar => ({
   name,
   value,
-  label: `${value}\u00a0${unit}`,
+  label: `${value.toLocaleString("en-US")}\u00a0${unit}`,
   details: hundred[name],
 });
 
@@ -82,35 +82,35 @@ const longHistory = (name: string, value: number, cpu: number) => ({
 export const memory: BarChartData = {
   title: "Memory for 100 agents",
   rows: [
-    at100("Borril", 42, "MiB"),
-    at100("Pi Durable", 226, "MiB"),
-    at100("Codex", 261, "MiB"),
-    at100("fx", 266, "MiB"),
-    at100("eve", 852, "MiB"),
+    at100("Borril", 44, "MiB"),
+    at100("Pi Durable", 188, "MiB"),
+    at100("Codex", 266, "MiB"),
+    at100("fx", 276, "MiB"),
+    at100("eve", 1053, "MiB"),
   ],
 };
 
 export const cpu: BarChartData = {
   title: "CPU time per turn with 100 agents",
   rows: [
-    at100("Borril", 48, "ms"),
     at100("fx", 52, "ms"),
-    at100("Pi Durable", 83, "ms"),
-    at100("Codex", 189, "ms"),
-    at100("eve", 274, "ms"),
+    at100("Borril", 58, "ms"),
+    at100("Pi Durable", 82, "ms"),
+    at100("Codex", 203, "ms"),
+    at100("eve", 268, "ms"),
   ],
 };
 
 export const single: BarChartData = {
   title: "Memory for one agent",
   rows: [
-    alone("fx", 5, "4–5", "82–106"),
-    alone("Borril", 6, "5–6", "67–80"),
-    alone("Codex", 47, "46–47", "500–1,120"),
-    alone("Pi", 61, "60–61", "646–820"),
-    alone("Pi Durable", 68, "67–68", "269–340"),
-    alone("eve", 212, "208–212", "1,007–1,398"),
-    alone("OpenCode", 274, "267–274", "2,644–3,175"),
+    alone("fx", 3, "3.2", "98"),
+    alone("Borril", 6, "6.0", "97"),
+    alone("Codex", 47, "47", "501"),
+    alone("Pi", 63, "63", "645"),
+    alone("Pi Durable", 67, "67", "337"),
+    alone("eve", 211, "211", "1,284"),
+    alone("OpenCode", 278, "278", "2,660"),
   ],
 };
 
@@ -151,39 +151,32 @@ export const history: BarChartData = {
 
 export const growth: LineChartData = {
   title: "Memory as you add agents",
-  x: { unit: "agents", ticks: [0, 500, 1000, 1400] },
+  x: { unit: "agents", ticks: [0, 500, 1000, 1500, 2000] },
   unit: "MiB",
-  ticks: [0, 400, 800, 1200],
+  ticks: [0, 500, 1000, 1500, 2000, 2500],
   series: ["eve", "fx", "Codex", "Pi Durable", "Borril"],
   points: [
     {
       x: 10,
-      eve: 360.9,
-      fx: 27.5,
-      Codex: 120,
-      "Pi Durable": 118.4,
-      Borril: 9.9,
+      eve: 372.3,
+      fx: 28.4,
+      Codex: 77,
+      "Pi Durable": 115.6,
+      Borril: 11.5,
     },
     {
       x: 100,
-      eve: 852.3,
-      fx: 266.1,
-      Codex: 260.5,
-      "Pi Durable": 226.3,
-      Borril: 41.6,
+      eve: 1053.1,
+      fx: 276,
+      Codex: 266.1,
+      "Pi Durable": 188.4,
+      Borril: 44,
     },
-    {
-      x: 200,
-      eve: 985.3,
-      fx: 557.9,
-      Codex: 471.8,
-      "Pi Durable": 332.8,
-      Borril: 68.5,
-    },
-    { x: 400, fx: 1121.8, Codex: 875.1, "Pi Durable": 481.7, Borril: 118.8 },
-    { x: 800, "Pi Durable": 518.4, Borril: 240.8 },
-    { x: 1000, "Pi Durable": 662.1, Borril: 292.4 },
-    { x: 1400, Borril: 391.1 },
+    { x: 200, fx: 577.2, Codex: 473.9, "Pi Durable": 361.6, Borril: 71.5 },
+    { x: 400, fx: 1313, Codex: 889.1, "Pi Durable": 516.9, Borril: 143.7 },
+    { x: 800, fx: 2302, Borril: 268.9 },
+    { x: 1400, Borril: 453.5 },
+    { x: 2000, Borril: 648.8 },
   ],
 };
 

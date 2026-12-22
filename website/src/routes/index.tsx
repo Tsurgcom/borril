@@ -202,10 +202,10 @@ function HomePage() {
         <div className="mx-auto w-full max-w-7xl px-6">
           <section className="py-16 md:py-28">
             <div className="mb-10 grid items-end gap-x-20 gap-y-5 lg:grid-cols-2">
-              <h2 className={heading}>1,400 agents in 391 MiB</h2>
+              <h2 className={heading}>2,000 agents in 649 MiB</h2>
               <p className="leading-relaxed">
-                They share one process, so each new agent adds about a quarter
-                of a MiB.{" "}
+                They share one process, so each new agent adds about a third of
+                a MiB.{" "}
                 <DocLink to="/docs/benchmarks/scaling" className={action}>
                   How Borril scales
                 </DocLink>

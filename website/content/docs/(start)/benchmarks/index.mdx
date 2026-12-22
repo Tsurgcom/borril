@@ -15,8 +15,9 @@ Codex, OpenCode and Pi are complete coding agents with more tools.
 
 - A turn makes four model calls and runs three shell commands. The simulated model has realistic delays and occasional errors.
 - Only Borril sandboxed its shell commands.
-- Memory was limited to 3.5 GB, on a desktop machine rather than a rented server.
-- Most tests with several agents ran once. Treat small differences as ties.
-- Versions: Codex 0.179.0, Pi and Pi Durable 1.11.0, OpenCode 2.6.6, `fx` 0.0.21 and `eve` 1.24.0.
+- Each test had four CPU cores and 3.5 GB of memory, on a desktop machine rather than a rented server.
+- Memory is the peak until each agent had finished three turns on average.
+- Each test ran once, on its own. Treat small differences as ties.
+- Versions: Codex 0.179.0, Pi 1.10.0, Pi Durable 1.11.0, OpenCode 2.6.7, `fx` 0.0.21 and `eve` 1.24.0.
 
 [Run the benchmarks yourself](/docs/internals/evaluation#fleet-benchmarks).

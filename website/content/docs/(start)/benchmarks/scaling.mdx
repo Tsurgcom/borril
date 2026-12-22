@@ -7,17 +7,19 @@ description: How many agents fit on a small server, and what limits them.
 
 ## CPU limits
 
-CPU runs out before memory, for every harness. The chart shows each one up to the largest test it kept up with, where agents never pause:
+On four CPU cores, CPU runs out before memory for every harness. The chart shows each one up to the largest test it kept up with, where agents never pause:
 
 | Harness | Agents | Median turn |
 | --- | ---: | ---: |
-| Borril | 1,400 | 22.9 s |
-| Pi Durable | 1,000 | 35 s |
-| Codex app-server | 400 | 36 s |
-| `fx` | 400 | 15.7 s |
-| `eve` | 200 | 31.8 s |
+| Borril | 2,000 | 22.4 s |
+| `fx` | 800 | 24.6 s |
+| Codex app-server | 400 | 22.3 s |
+| Pi Durable | 400 | 17.9 s |
+| `eve` | 100 | 19.9 s |
 
-With few agents, a turn takes about 14 s. Borril was not tested beyond 1,400, and its turns slow down from about 800.
+With few agents, a turn takes about 14 s. A harness keeps up while a typical turn takes at most 29 s. Borril just missed that at 2,600 agents, with 29.8 s.
+
+Pi Durable and `eve` each run in one Node.js process, which can use little more than one core.
 
 Users pause between messages, which leaves room for more. With pauses of about a minute, 2,000 Borril agents took 14.4 s per turn.
 
