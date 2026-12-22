@@ -50,9 +50,9 @@ def fake_binary(name: str, version: str) -> bytes:
     return f'#!/bin/sh\necho "{name} {version}"\n'.encode()
 
 
-def archive(tag: str, arch: str, files: dict[str, bytes]) -> bytes:
+def archive(tag: str, platform: str, files: dict[str, bytes]) -> bytes:
     buf = io.BytesIO()
-    top = f"borril-{tag}-linux-{arch}"
+    top = f"borril-{tag}-{platform}"
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for name, data in {**files, "LICENSE": b"license\n"}.items():
             path = f"{top}/{name}" if name == "LICENSE" else f"{top}/bin/{name}"
@@ -80,13 +80,13 @@ class FakeGitHub:
         wheel: bytes | None = None,
     ) -> None:
         assets = {}
-        for arch in ("amd64", "arm64"):
+        for platform in ("linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64"):
             files = {
                 "borril": fake_binary("borril", f"{version} {tag}"),
                 "borrild": fake_binary("borrild", version),
             }
             files.update(extra or {})
-            assets[f"borril-{tag}-linux-{arch}.tar.gz"] = archive(tag, arch, files)
+            assets[f"borril-{tag}-{platform}.tar.gz"] = archive(tag, platform, files)
         if wheel is not None:
             assets[f"borril-{version}-py3-none-any.whl"] = wheel
         sums = "".join(
@@ -198,7 +198,11 @@ class InstallScriptTests(unittest.TestCase):
         self.bin = self.tmp / "toolbin"
         self.bin.mkdir()
         for name in TOOLS:
-            (self.bin / name).symlink_to(shutil.which(name))
+            found = shutil.which(name)
+            if found is None and name == "sha256sum":
+                name, found = "shasum", shutil.which("shasum")
+            assert found is not None, f"{name} is not installed"
+            (self.bin / name).symlink_to(found)
         self.fake_uname("Linux", "x86_64")
         self.github = FakeGitHub()
         self.github.add_release("v0.1", prerelease=False, version="0.1.0")
@@ -500,11 +504,22 @@ class InstallScriptTests(unittest.TestCase):
         self.assertTrue((prefix / "borril").exists())
         self.assertIn("linux-arm64", result.stderr)
 
+    def test_macos_installs_the_darwin_archive(self) -> None:
+        for machine, platform in (
+            ("arm64", "darwin-arm64"),
+            ("x86_64", "darwin-amd64"),
+        ):
+            self.fake_uname("Darwin", machine)
+            result = self.install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(platform, result.stderr)
+            self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2")
+
     def test_unsupported_platforms_fail_clearly(self) -> None:
-        self.fake_uname("Darwin", "arm64")
+        self.fake_uname("FreeBSD", "amd64")
         result = self.install()
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Linux builds only", result.stderr)
+        self.assertIn("Linux and macOS builds only", result.stderr)
         self.fake_uname("Linux", "riscv64")
         result = self.install()
         self.assertNotEqual(result.returncode, 0)

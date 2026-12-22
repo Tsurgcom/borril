@@ -8,7 +8,8 @@ usage() {
 Usage: install.sh [--channel stable|main] [--version TAG] [--repo OWNER/NAME] [--prefix DIR]
                   [--python PATH | --project DIR]
 
-Installs borril and borrild for Linux on amd64 or arm64.
+Installs borril and borrild for Linux on amd64 or arm64, or for macOS on Apple silicon
+or Intel (experimental).
 
   --channel stable|main  stable is the newest release; main is the newest build of master
                          (env BORRIL_CHANNEL, default stable)
@@ -273,14 +274,19 @@ main() {
 	api=${api%/}
 
 	case $(uname -s) in
-	Linux) ;;
-	*) die "Borril publishes Linux builds only; build from source on $(uname -s)" ;;
+	Linux) os=linux ;;
+	Darwin) os=darwin ;;
+	*) die "Borril publishes Linux and macOS builds only; build from source on $(uname -s)" ;;
 	esac
 	case $(uname -m) in
 	x86_64 | amd64) arch=amd64 ;;
 	aarch64 | arm64) arch=arm64 ;;
-	*) die "no Borril build for $(uname -m); Linux builds exist for amd64 and arm64" ;;
+	*) die "no Borril build for $(uname -m); builds exist for amd64 and arm64" ;;
 	esac
+	if [ "$os" = darwin ] && [ "$arch" = amd64 ] &&
+		[ "$(sysctl -n sysctl.proc_translated 2>/dev/null || :)" = 1 ]; then
+		arch=arm64
+	fi
 
 	need curl
 	need tar
@@ -293,16 +299,18 @@ main() {
 
 	resolve_release
 	printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+(\.([0-9]+|[0-9a-f]{7}))?$' || die "invalid release tag"
-	archive=borril-$tag-linux-$arch.tar.gz
-	say "Installing Borril $tag for linux-$arch from $repo"
+	archive=borril-$tag-$os-$arch.tar.gz
+	say "Installing Borril $tag for $os-$arch from $repo"
 	download_asset SHA256SUMS "$tmp/SHA256SUMS"
+	[ -n "$(asset_id "$tmp/release.tsv" "$archive")" ] || [ "$os" = linux ] ||
+		die "release $tag has no macOS build; macOS builds start with a later release"
 	download_asset "$archive" "$tmp/$archive"
 
 	verify_asset "$archive"
 
 	mkdir "$tmp/x"
 	tar -xzf "$tmp/$archive" -C "$tmp/x"
-	bindir=$tmp/x/borril-$tag-linux-$arch/bin
+	bindir=$tmp/x/borril-$tag-$os-$arch/bin
 	[ -d "$bindir" ] || die "$archive has no bin directory"
 
 	mkdir -p "$prefix"
