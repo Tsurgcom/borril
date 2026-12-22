@@ -1,5 +1,4 @@
-import { inspect } from "node:util";
-import { brand, hasBrand, type JsonSchema, repr } from "./schema.ts";
+import { brand, hasBrand, type JsonSchema, repr, shown } from "./schema.ts";
 import {
   type AnyTool,
   type RawToolDefinition,
@@ -13,7 +12,7 @@ const NAME_RE = /^[a-z0-9][a-z0-9_.:-]{0,63}$/;
 
 function requireName(name: unknown): void {
   if (typeof name !== "string") {
-    throw new TypeError(`a command needs a name, got ${inspect(name, { depth: 0 })}`);
+    throw new TypeError(`a command needs a name, got ${shown(name)}`);
   }
   if (!NAME_RE.test(name)) {
     throw new BorrilValueError(
@@ -291,7 +290,7 @@ export function command<Result, P extends ToolParams = Record<never, never>>(
 ): Command;
 export function command(definition: CommandDefinition<ToolParams, unknown>): Command {
   if (!isObject(definition) || typeof definition.run !== "function") {
-    throw new TypeError(`a command needs a run function, got ${inspect(definition, { depth: 0 })}`);
+    throw new TypeError(`a command needs a run function, got ${shown(definition)}`);
   }
   const { name, description, argHint, params, paramsSchema, run } = definition;
   requireName(name);

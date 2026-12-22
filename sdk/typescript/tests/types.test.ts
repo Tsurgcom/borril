@@ -439,6 +439,10 @@ describe("models and providers", () => {
       () => ProviderSpec.scripted("s", [[]]),
       new BorrilValueError("a scripted reply needs text or tool calls"),
     );
+    assert.throws(() => ProviderSpec.scripted("s", "hi" as unknown as string[]), {
+      name: "TypeError",
+      message: "scripted replies must be an array, got 'hi'",
+    });
   });
 
   test("printing one shows neither its key nor its headers", () => {
@@ -814,10 +818,10 @@ describe("decisions and verdicts", () => {
       kind: "approve_plan",
       mode: "allow_all",
     });
-    assert.throws(
-      () => ResumeDecision.approvePlan("everything" as PermissionMode).toWire(),
-      new BorrilValueError("'everything' is not a valid PermissionMode"),
-    );
+    assert.throws(() => ResumeDecision.approvePlan("everything" as PermissionMode).toWire(), {
+      name: "BorrilValueError",
+      message: /^'everything' is not a valid PermissionMode; use one /,
+    });
     assert.deepEqual(
       ResumeDecision.answer([
         DialogAnswer.choose("q", "a", "b"),

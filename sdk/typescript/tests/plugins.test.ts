@@ -18,6 +18,7 @@ import {
 } from "../src/plugins.ts";
 import { s } from "../src/schema.ts";
 import { Skill } from "../src/skills.ts";
+import type { ToolSource } from "../src/tools.ts";
 
 const TOOLS = new URL("../src/tools.ts", import.meta.url).href;
 const SCHEMA = new URL("../src/schema.ts", import.meta.url).href;
@@ -301,6 +302,14 @@ test("a missing name or tool list is named", () => {
       message: /an MCP server needs tools/,
     });
   }
+});
+
+test("a plugin's tools must be a list", () => {
+  const tools = { now: () => 1 } as unknown as ToolSource[];
+  assert.throws(() => new Plugin("notes", { tools }), {
+    name: "TypeError",
+    message: "plugin tools must be an array, got { now: [Function: now] }",
+  });
 });
 
 test("printing an MCP server shows no headers or environment", () => {

@@ -337,6 +337,34 @@ test("a missing model and misshapen lists are named", () => {
     name: "TypeError",
     message: /commands takes what command\(\) or Command makes/,
   });
+  const wrong: [object, RegExp][] = [
+    [{ commands: borril.Command.ui("theme") }, /^commands must be .* got an instance of Command$/],
+    [{ providers: ProviderSpec.scripted("sp", []) }, /^providers must be an array, got an inst/],
+    [{ switchableModels: "m/y" }, /^switchableModels must be an array, got 'm\/y'$/],
+    [{ subagents: "writer" }, /^subagents must be an array, got 'writer'$/],
+    [{ disabledCommands: "undo" }, /^disabledCommands must be an array, got 'undo'$/],
+    [{ subagents: [null] }, /^subagents takes agents and their names, got null$/],
+    [{ time: { timezone: "UTC" } }, /^time must be a TimeSettings, got \{ timezone: 'UTC' \}$/],
+    [{ outputSchema: "city" }, /^outputSchema must be an s schema, .* got 'city'$/],
+    [{ outputSchema: [] }, /^outputSchema must be an s schema, .* got \[\]$/],
+  ];
+  for (const [options, message] of wrong) {
+    assert.throws(() => make({ model: "m/x", ...options }), { name: "TypeError", message });
+  }
+});
+
+test("a wrong option shows no secret in its error", () => {
+  const { apiKey, headers } = { apiKey: "hidden", headers: { Authorization: "hidden" } };
+  for (const options of [
+    { provider: { id: "openai", apiKey } },
+    { providers: [{ id: "openai", apiKey }] },
+    { plugins: [{ url: "https://x.test/mcp", headers }] },
+  ]) {
+    assert.throws(
+      () => offline(options as unknown as Partial<AgentOptions>),
+      (error) => error instanceof TypeError && !error.message.includes("hidden"),
+    );
+  }
 });
 
 test("printing an agent shows no provider key", () => {

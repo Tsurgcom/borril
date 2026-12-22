@@ -51,6 +51,7 @@ import {
   type Shape,
   type StandardSchema,
   s,
+  shown,
   standardJsonSchema,
 } from "./schema.ts";
 import { resolveSkills, type Skill, type SkillSource } from "./skills.ts";
@@ -1907,6 +1908,58 @@ function sourceList<Entry>(entries: Entry | readonly Entry[] | null | undefined)
   return Array.isArray(entries) ? [...entries] : [entries as Entry];
 }
 
+const LIST_OPTIONS = [
+  "tools",
+  "providers",
+  "switchableModels",
+  "subagents",
+  "commands",
+  "disabledCommands",
+] as const;
+
+function hasToWire(value: unknown): boolean {
+  return isObject(value) && typeof value.toWire === "function";
+}
+
+function checkOptions(options: AgentOptions): void {
+  for (const name of LIST_OPTIONS) {
+    const value: unknown = options[name] ?? [];
+    if (!Array.isArray(value)) {
+      throw new TypeError(`${name} must be an array, got ${shown(value)}`);
+    }
+  }
+  const command = (options.commands ?? []).findIndex((entry) => !isCommand(entry));
+  if (command >= 0) {
+    throw new TypeError(
+      "commands takes what command() or Command makes, " +
+        `got ${shown(options.commands?.[command])}`,
+    );
+  }
+  for (const agent of options.subagents ?? []) {
+    if (typeof agent !== "string" && typeof agent?.templateId !== "string") {
+      throw new TypeError(`subagents takes agents and their names, got ${shown(agent)}`);
+    }
+  }
+  const providers = [...(options.providers ?? []), options.provider ?? null];
+  if (providers.some((provider) => provider !== null && !hasToWire(provider))) {
+    throw new TypeError(
+      "a provider must be a ProviderSpec, such as " +
+        'new ProviderSpec({ id: "openai", kind: "openai", apiKey })',
+    );
+  }
+  const time: unknown = options.time ?? null;
+  if (time !== null && !hasToWire(time)) {
+    throw new TypeError(`time must be a TimeSettings, got ${shown(time)}`);
+  }
+  const outputSchema: unknown = options.outputSchema ?? null;
+  if (outputSchema !== null && !isObject(outputSchema) && !isStandardSchema(outputSchema)) {
+    throw new TypeError(
+      "outputSchema must be an s schema, another library's schema or a JSON Schema object, " +
+        `got ${shown(outputSchema)}`,
+    );
+  }
+}
+
 function pluginsWithoutDirectories(sources: readonly PluginSource[]): ResolvedPlugin[] {
   const known: ResolvedPlugin[] = [];
   for (const entry of sources) {
@@ -1916,7 +1969,7 @@ function pluginsWithoutDirectories(sources: readonly PluginSource[]): ResolvedPl
       if (entry.endsWith(".wasm")) known.push(new WasmPlugin(entry));
       else if (!/^[.~]|[/\\]/.test(entry)) known.push(entry);
     } else if (!(entry instanceof URL)) {
-      throw new TypeError(`expected a plugin name, path or Plugin, got ${inspect(entry)}`);
+      throw new TypeError(`expected a plugin name, path or Plugin, got ${shown(entry)}`);
     }
   }
   const names = known.map((entry) => (isWasmPlugin(entry) ? entry.path : pluginName(entry)));
@@ -2097,15 +2150,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
     if (typeof options?.model !== "string") {
       throw new TypeError('an agent needs a model, such as "anthropic/claude-sonnet-5-5"');
     }
-    if (!Array.isArray(options.tools ?? [])) {
-      throw new TypeError(`tools must be an array, got ${inspect(options.tools, { depth: 0 })}`);
-    }
-    const plain = (options.commands ?? []).find((entry) => !isCommand(entry));
-    if (plain !== undefined) {
-      throw new TypeError(
-        `commands takes what command() or Command makes, got ${inspect(plain, { depth: 0 })}`,
-      );
-    }
+    checkOptions(options);
     const db = options.db ?? ":memory:";
     const socket = options.socket ?? null;
     const client = options.client ?? null;

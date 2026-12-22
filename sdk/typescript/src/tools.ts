@@ -1,4 +1,3 @@
-import { inspect } from "node:util";
 import {
   brand,
   checkFields,
@@ -15,6 +14,7 @@ import {
   type Shape,
   type StandardIssue,
   type StandardSchema,
+  shown,
   standardJsonSchema,
   ToolArgumentError,
   type ToolParams,
@@ -208,16 +208,22 @@ export class Tool<Args = Record<string, unknown>, Result = unknown> {
    *
    * @param definition - The tool's name, parameters, function and options.
    * @throws {BorrilValueError} `permission` is not a known permission.
-   * @throws {TypeError} The name or function is missing, `params` is not a schema
-   *   of an object, or its library provides no JSON Schema and `paramsSchema` is
-   *   not given.
+   * @throws {TypeError} The name or function is missing, the description is not
+   *   text, `params` is not a schema of an object, or its library provides no JSON
+   *   Schema and `paramsSchema` is not given.
    */
   constructor(definition: AnyToolDefinition) {
     if (!isObject(definition) || typeof definition.run !== "function") {
-      throw new TypeError(`a tool needs a run function, got ${inspect(definition, { depth: 0 })}`);
+      throw new TypeError(`a tool needs a run function, got ${shown(definition)}`);
     }
     if (typeof definition.name !== "string" || definition.name === "") {
       throw new TypeError("a tool needs a name");
+    }
+    if (typeof (definition.description ?? "") !== "string") {
+      throw new TypeError(
+        `tool '${definition.name}': description must be a string, ` +
+          `got ${shown(definition.description)}`,
+      );
     }
     const { params, paramsSchema } = definition;
     refuseMisplacedSchema(definition);

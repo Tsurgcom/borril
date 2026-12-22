@@ -38,6 +38,27 @@ export function hasBrand(value: unknown, name: string): boolean {
   return version === BRAND_VERSION;
 }
 
+/**
+ * Shows a value on one line of an error message, without what is nested in it.
+ *
+ * @internal
+ */
+export function shown(value: unknown): string {
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    const maker: unknown = isPlainObject(value) ? null : value.constructor;
+    if (typeof maker === "function") {
+      return `an instance of ${maker.name}`;
+    }
+  }
+  return inspect(value, {
+    depth: 0,
+    breakLength: Number.POSITIVE_INFINITY,
+    compact: true,
+    maxArrayLength: 5,
+    maxStringLength: 80,
+  });
+}
+
 /** A JSON Schema document, as plain JSON. */
 export type JsonSchema = Record<string, unknown>;
 
@@ -343,6 +364,12 @@ const NULL: Rule = {
 };
 
 function literalRule(values: readonly unknown[]): Rule {
+  const nested = values.find((value) => typeof value === "object" && value !== null);
+  if (nested !== undefined) {
+    throw new TypeError(
+      `an allowed value must be a string, number or boolean, got ${shown(nested)}`,
+    );
+  }
   return {
     kind: "value",
     json: () => enumJson(values),
@@ -402,7 +429,9 @@ function arrayRule(item: Schema<unknown>): Rule {
   };
 }
 
-function tupleRule(items: readonly Schema<unknown>[]): Rule {
+function tupleRule(schemas: readonly Schema<unknown>[]): Rule {
+  requireSchemas(schemas, "s.tuple");
+  const items = [...schemas];
   items.forEach((item, index) => {
     requireSchema(item, `item ${index} of a tuple`);
   });
@@ -469,6 +498,7 @@ function objectRule(shape: Shape): Rule {
 }
 
 function unionOf<T>(schemas: readonly Schema<unknown>[], description?: string): Schema<T> {
+  requireSchemas(schemas, "s.union");
   const variants: Schema<unknown>[] = [];
   for (const [index, schema] of schemas.entries()) {
     requireSchema(schema, `variant ${index} of a union`);
@@ -531,6 +561,11 @@ function enumOf(
   values: readonly (string | number | boolean)[] | Readonly<Record<string, string | number>>,
   description?: string,
 ): Schema<unknown> {
+  if (!isObject(values) && !isList(values)) {
+    throw new TypeError(
+      `s.enum takes an array of values or an object of constants, got ${shown(values)}`,
+    );
+  }
   return make(isList(values) ? literalRule([...values]) : enumRule({ ...values }), description);
 }
 
@@ -624,7 +659,7 @@ export const s = {
   tuple: <const V extends readonly Schema<unknown>[]>(
     items: V,
     description?: string,
-  ): Schema<{ -readonly [K in keyof V]: Infer<V[K]> }> => make(tupleRule([...items]), description),
+  ): Schema<{ -readonly [K in keyof V]: Infer<V[K]> }> => make(tupleRule(items), description),
   /**
    * Accepts a value that matches at least one of the schemas; the first match wins.
    *
@@ -751,7 +786,16 @@ export function paramFields(
     }
     return fields;
   }
-  return isStandardSchema(params) ? null : shapeFields(params);
+  if (isStandardSchema(params)) {
+    return null;
+  }
+  if ((params as JsonSchema).type === "object") {
+    throw new TypeError(
+      "params takes an object of s schemas or a schema library's object; " +
+        "pass a plain JSON Schema as paramsSchema",
+    );
+  }
+  return shapeFields(params);
 }
 
 /** @internal */
@@ -861,13 +905,13 @@ function objectJson(
 
 function shapeFields(shape: unknown): ReadonlyMap<string, Schema<unknown, Presence>> {
   if (!isPlainObject(shape)) {
-    throw new TypeError(`expected an object of s schemas, got ${inspect(shape, { depth: 0 })}`);
+    throw new TypeError(`expected an object of s schemas, got ${shown(shape)}`);
   }
   const fields = new Map<string, Schema<unknown, Presence>>();
   for (const [key, field] of Object.entries(shape)) {
     if (!isSchema(field)) {
       throw new TypeError(
-        `field '${key}' is not an s schema; ` +
+        `field '${key}' is not an s schema such as s.string(), got ${shown(field)}; ` +
           "with another schema library, pass one schema of the whole object",
       );
     }
@@ -878,7 +922,13 @@ function shapeFields(shape: unknown): ReadonlyMap<string, Schema<unknown, Presen
 
 function requireSchema(schema: unknown, what: string): void {
   if (!isSchema(schema)) {
-    throw new TypeError(`${what} must be an s schema, got ${inspect(schema, { depth: 0 })}`);
+    throw new TypeError(`${what} must be an s schema, got ${shown(schema)}`);
+  }
+}
+
+function requireSchemas(schemas: unknown, name: string): void {
+  if (!Array.isArray(schemas)) {
+    throw new TypeError(`${name} takes an array of schemas, got ${shown(schemas)}`);
   }
 }
 

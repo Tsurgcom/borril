@@ -226,3 +226,10 @@ test("available and pinned skills are resolved together", (t) => {
   assert.throws(() => resolveSkills([root, clash]), /two different skills are named 'alpha'/);
   assert.throws(() => resolveSkills([3 as unknown as string]), TypeError);
 });
+
+test("a skill made from a path points to fromPath", () => {
+  const Bare = Skill as unknown as new (options?: unknown) => Skill;
+  for (const options of [undefined, "./skills/review"]) {
+    assert.throws(() => new Bare(options), { name: "TypeError", message: /Skill\.fromPath/ });
+  }
+});

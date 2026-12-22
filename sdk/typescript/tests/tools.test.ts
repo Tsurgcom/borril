@@ -331,6 +331,19 @@ test("a schema under the wrong key is refused instead of sent to the model", () 
       message: new RegExp(`^tool 't' has no params, but has ${key};`),
     });
   }
+  const params = { type: "object", properties: { a: { type: "string" } } };
+  assert.throws(() => make({ name: "t", params, run }), {
+    name: "TypeError",
+    message: /pass a plain JSON Schema as paramsSchema$/,
+  });
+  assert.deepEqual([...(tool({ name: "t", params: { type: s.string() }, run })._fields ?? [])][0], [
+    "type",
+    s.string(),
+  ]);
+  assert.throws(() => make({ name: "t", description: ["a"], run }), {
+    name: "TypeError",
+    message: "tool 't': description must be a string, got [ 'a' ]",
+  });
 });
 
 test("definitions are accepted wherever tools are, and mistakes are named", () => {

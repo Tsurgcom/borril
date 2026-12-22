@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
-import { brand, hasBrand, repr } from "./schema.ts";
+import { brand, hasBrand, repr, shown } from "./schema.ts";
 import {
   decodeUtf8,
   isDirectory,
@@ -110,7 +110,10 @@ export class Plugin {
    */
   constructor(name: string, options: PluginOptions = {}) {
     if (typeof name !== "string") {
-      throw new TypeError(`a plugin needs a name first, got ${inspect(name, { depth: 0 })}`);
+      throw new TypeError(`a plugin needs a name first, got ${shown(name)}`);
+    }
+    if (!Array.isArray(options.tools ?? [])) {
+      throw new TypeError(`plugin tools must be an array, got ${shown(options.tools)}`);
     }
     if (!NAME_RE.test(name)) {
       throw new BorrilValueError(
@@ -455,7 +458,7 @@ export class McpServer {
    */
   constructor(name: string, options: McpServerOptions) {
     if (typeof name !== "string") {
-      throw new TypeError(`an MCP server needs a name first, got ${inspect(name, { depth: 0 })}`);
+      throw new TypeError(`an MCP server needs a name first, got ${shown(name)}`);
     }
     if (!isObject(options?.tools)) {
       throw new TypeError(
@@ -654,7 +657,7 @@ async function resolvePlugin(entry: PluginSource): Promise<ResolvedPlugin> {
   }
   const isUrl = entry instanceof URL;
   if (!isUrl && typeof entry !== "string") {
-    throw new TypeError(`expected a plugin name, path or Plugin, got ${inspect(entry)}`);
+    throw new TypeError(`expected a plugin name, path or Plugin, got ${shown(entry)}`);
   }
   const path = pathString(entry);
   if (path.endsWith(".wasm")) {

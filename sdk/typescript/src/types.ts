@@ -14,7 +14,7 @@ import {
   wrapUpToWire,
 } from "./limits.ts";
 import { type PromptChoice, promptToWire } from "./prompts.ts";
-import { brand, hasBrand, jsonSchemaOf } from "./schema.ts";
+import { brand, hasBrand, jsonSchemaOf, shown } from "./schema.ts";
 import type { TimeSettings } from "./timekeeping.ts";
 import {
   BorrilError,
@@ -81,7 +81,8 @@ export function member<T extends string>(
 ): T {
   const found = Object.values(members).find((candidate) => candidate === value);
   if (found === undefined) {
-    throw new BorrilValueError(`'${String(value)}' is not a valid ${name}`);
+    const choices = Object.values(members).join(", ");
+    throw new BorrilValueError(`'${String(value)}' is not a valid ${name}; use one of ${choices}`);
   }
   return found;
 }
@@ -1752,6 +1753,7 @@ export class ProviderSpec {
    *   `[toolName, args]` pairs calls those tools.
    * @returns The provider, to pass as `new Agent({ provider })`.
    * @throws {BorrilValueError} A reply is an empty list.
+   * @throws {TypeError} `replies` is not an array.
    * @example
    * ```ts
    * const offline = ProviderSpec.scripted("anthropic", [
@@ -1765,6 +1767,10 @@ export class ProviderSpec {
     id: string,
     replies: readonly (string | readonly ScriptedToolCall[])[],
   ): ProviderSpec {
+    const given: unknown = replies;
+    if (!Array.isArray(given)) {
+      throw new TypeError(`scripted replies must be an array, got ${shown(given)}`);
+    }
     const wire = replies.map((reply) => {
       if (typeof reply === "string") return { text: reply };
       if (reply.length === 0) {

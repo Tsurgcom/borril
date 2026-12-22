@@ -254,6 +254,18 @@ test("mistakes in a schema fail when it is made", () => {
   const mixed = { city: z.string() } as unknown as Record<string, Schema<string>>;
   assert.throws(() => inferToolParamsSchema(mixed), /field 'city' is not an s schema/);
   assert.throws(() => s.array("string" as unknown as Schema<string>), TypeError);
+  const loose = s as unknown as Record<string, (...args: unknown[]) => unknown>;
+  const wrong: [string, unknown[], RegExp][] = [
+    ["enum", ["c", "f"], /^s\.enum takes an array of values or an object .* got 'c'$/],
+    ["enum", [], /^s\.enum takes an array of values or an object .* got undefined$/],
+    ["literal", [["c", "f"]], /^an allowed value must be .* got \[ 'c', 'f' \]$/],
+    ["union", [s.string(), s.number()], /^s\.union takes an array .* got an instance of Schema$/],
+    ["tuple", [s.string()], /^s\.tuple takes an array of schemas, got an instance of Schema$/],
+    ["object", [{ city: "string" }], /^field 'city' is not an s schema .* got 'string';/],
+  ];
+  for (const [name, args, message] of wrong) {
+    assert.throws(() => loose[name]?.(...args), { name: "TypeError", message });
+  }
 });
 
 test("an argument error is a value error", () => {

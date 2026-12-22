@@ -3,8 +3,8 @@ import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspect, isDeepStrictEqual } from "node:util";
-import { brand, hasBrand } from "./schema.ts";
-import { BorrilNotFoundError, BorrilValueError } from "./wire.ts";
+import { brand, hasBrand, shown } from "./schema.ts";
+import { BorrilNotFoundError, BorrilValueError, isObject } from "./wire.ts";
 
 /** A skill, or the path of a skill directory or of a directory of skill directories. */
 export type SkillSource = Skill | string | URL;
@@ -104,9 +104,15 @@ export class Skill {
    *
    * @param options - The skill's name, description, instructions and resources.
    * @throws {BorrilValueError} A field is empty, or the resources break the size limits.
-   * @throws {TypeError} A resource is not text.
+   * @throws {TypeError} The options are missing, or a resource is not text.
    */
   constructor(options: SkillOptions) {
+    if (!isObject(options)) {
+      throw new TypeError(
+        "a skill needs a name, a description and instructions; Skill.fromPath reads one from " +
+          `a directory, got ${shown(options)}`,
+      );
+    }
     for (const field of ["name", "description", "instructions"] as const) {
       if (!strip(String(options[field] ?? ""))) {
         throw new BorrilValueError(`skill ${field} must not be empty`);
@@ -291,7 +297,7 @@ function expand(sources: SkillSource | Iterable<SkillSource>): Skill[] {
     } else if (typeof source === "string" || (source as unknown) instanceof URL) {
       out.push(...Skill.discover(source));
     } else {
-      throw new TypeError(`expected a Skill or a path, got ${inspect(source)}`);
+      throw new TypeError(`expected a Skill or a path, got ${shown(source)}`);
     }
   }
   return out;
