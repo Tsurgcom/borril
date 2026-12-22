@@ -13,6 +13,26 @@ const csrfMiddleware = createCsrfMiddleware({
 
 const legacyRedirects: Record<string, string> = {
   "/docs/guides/skills-and-plugins": "/docs/guides/skills",
+  "/docs/why/alternatives": "/docs/why/compared",
+  "/docs/why/research": "/docs/why",
+  "/docs/why/vs": "/docs/why/compared",
+  ...Object.fromEntries(
+    [
+      "eve",
+      "langgraph",
+      "openai-agents-sdk",
+      "claude-agent-sdk",
+      "pydantic-ai",
+      "crewai",
+      "microsoft-agent-framework",
+      "mastra",
+      "letta",
+      "vercel-ai-sdk",
+      "temporal",
+      "restate",
+      "dbos",
+    ].map((tool) => [`/docs/why/vs/${tool}`, "/docs/why/compared"]),
+  ),
 };
 
 const requestMiddleware = createMiddleware().server(

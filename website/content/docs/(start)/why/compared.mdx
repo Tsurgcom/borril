@@ -1,0 +1,47 @@
+---
+title: Compared with other tools
+description: How Borril differs from agent frameworks, durable execution engines and eve, judged by what happens to a tool call cut off by a crash.
+---
+
+Most agent tools can save a conversation. They differ in what happens to a tool call that was running when the process died: run it again and risk a double refund, or stop and have someone check.
+
+| Tool | A tool call cut off by a crash |
+| --- | --- |
+| Borril | Not run again. The turn ends with `RecoveryRequired` and your app decides. |
+| eve | Not run again if its start was recorded. The model sees that the call may have taken effect and decides whether to repeat it. |
+| Temporal | The activity is retried under its retry policy. |
+| Pydantic AI on a durable engine | The step in flight is retried. |
+
+## LangGraph and the OpenAI Agents SDK
+
+These are libraries for the agent loop. LangGraph saves graph state with a checkpointer, including to SQLite or Postgres. An interrupt waits indefinitely for a person; on resume, the node restarts from its beginning.
+
+The OpenAI Agents SDK lets you serialize a paused run's state, store it, and resume it later in another process.
+
+Choose LangGraph when your agent is a graph of branching steps or cooperating agents. Choose Borril when you would otherwise build the session store, durable approvals, spend caps and recovery rules yourself.
+
+## Temporal and Pydantic AI on a durable engine
+
+Temporal retries a failed activity automatically and recommends idempotent activities, so retries cause no duplicate side effects.
+
+Pydantic AI runs its agents on Temporal, DBOS, Restate and other engines. After a crash, a run replays completed steps from the journal and retries the one in flight.
+
+Choose these when work must finish without a person and your tools are safe to repeat, or when the agent is one step of a larger workflow. Choose Borril when a repeated tool call costs more than a stopped turn.
+
+## eve
+
+eve, a framework for durable backend agents on Node.js, is the closest to Borril. Both keep sessions across restarts and don't rerun a started tool call blindly.
+
+The difference is who decides next. In eve, the model decides whether to call the tool again, and the docs state that recovery doesn't make external effects exactly-once. Borril stops the turn for your app.
+
+Choose eve for a Node.js backend or a Vercel deployment. Choose Borril for a Python or Rust backend, or when your code, not the model, should decide after a crash.
+
+## Sources
+
+Read on 22 December 2026.
+
+- LangGraph: [Persistence](https://docs.langchain.com/oss/python/langgraph/persistence), [Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)
+- OpenAI Agents SDK: [Human in the loop](https://openai.github.io/openai-agents-python/human_in_the_loop/)
+- Temporal: [Activities](https://docs.temporal.io/activities), [Activity execution](https://docs.temporal.io/activity-execution)
+- Pydantic AI: [Durable execution](https://pydantic.dev/docs/ai/integrations/durable_execution/overview/)
+- eve: [eve](https://eve.dev/), [Getting started](https://eve.dev/docs/getting-started), [Execution model and durability](https://eve.dev/docs/concepts/execution-model-and-durability)

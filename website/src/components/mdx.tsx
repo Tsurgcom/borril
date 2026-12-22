@@ -17,7 +17,6 @@ import type { MDXComponents } from "mdx/types";
 import type { ComponentProps } from "react";
 import { BarChart, LineChart } from "./benchmarks";
 import { ArchitectureDiagram } from "./diagrams";
-import { FeatureMatrix } from "./feature-matrix";
 import { Mermaid } from "./mermaid";
 import { ModelSetup, ModelSwapText } from "./model-picker";
 
@@ -82,7 +81,6 @@ export function getMDXComponents(components?: MDXComponents) {
     CodeBlockTab,
     CodeBlockTabs,
     CodeBlockTabsTrigger,
-    FeatureMatrix,
     LineChart: LineChartCard,
     Mermaid,
     ModelSetup,

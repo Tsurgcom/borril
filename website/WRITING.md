@@ -45,7 +45,7 @@ Besides the Fumadocs components, every page can use these:
 - `<Accordions>` and `<Accordion title>`
 - `<Files>`, `<Folder>` and `<File>`
 - `<TypeTable>`
-- `<ArchitectureDiagram />`, `<FeatureMatrix />`, `<BarChart chart />` and `<LineChart chart />`, from `src/components/`
+- `<ArchitectureDiagram />`, `<BarChart chart />` and `<LineChart chart />`, from `src/components/`
 
 ## Terms
 
