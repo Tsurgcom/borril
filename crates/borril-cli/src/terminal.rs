@@ -12,33 +12,44 @@ use std::sync::{Arc, Mutex};
 
 type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
 
-/// Tracks whether the terminal title was set, so restoring resets it only when it was.
-#[derive(Clone, Debug)]
-pub struct TitleState(Arc<AtomicBool>);
-
-impl Default for TitleState {
-    fn default() -> Self {
-        Self(Arc::new(AtomicBool::new(false)))
-    }
+/// Tracks whether the screen set the terminal title and is on the alternate screen, so
+/// restoring the terminal resets and leaves only what was changed.
+#[derive(Clone, Debug, Default)]
+pub struct ScreenState {
+    title: Arc<AtomicBool>,
+    alternate: Arc<AtomicBool>,
 }
 
-impl TitleState {
-    /// Makes a title state with no title set.
+impl ScreenState {
+    /// Makes a state with no title set and the normal screen shown.
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub(crate) fn set(&self, shown: bool) {
-        self.0.store(shown, Ordering::Relaxed);
+    pub(crate) fn set_title(&self, shown: bool) {
+        self.title.store(shown, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_alternate(&self, shown: bool) {
+        self.alternate.store(shown, Ordering::Relaxed);
     }
 
     #[cfg(test)]
-    pub(crate) fn is_set(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
+    pub(crate) fn is_title_set(&self) -> bool {
+        self.title.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn take(&self) -> bool {
-        self.0.swap(false, Ordering::Relaxed)
+    #[cfg(test)]
+    pub(crate) fn is_alternate(&self) -> bool {
+        self.alternate.load(Ordering::Relaxed)
+    }
+
+    fn take_title(&self) -> bool {
+        self.title.swap(false, Ordering::Relaxed)
+    }
+
+    fn take_alternate(&self) -> bool {
+        self.alternate.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -87,18 +98,25 @@ impl Drop for HookGuard {
 /// Puts the terminal in raw mode until dropped, restoring it on every exit path.
 pub struct RawTerminal {
     output: Output,
-    title: TitleState,
+    state: ScreenState,
     hooks: HookGuard,
 }
 
-/// Leaves raw mode, mouse capture and bracketed paste, for exit paths that skip destructors.
+/// Leaves raw mode, the alternate screen, mouse capture and bracketed paste, for exit paths
+/// that skip destructors.
 ///
-/// Ends any synchronized update, resets text attributes and resets the title if it was set
-/// before turning off mouse capture, paste, keyboard enhancement and raw mode. Plain output
-/// only turns off bracketed paste, so it gets no colours, cursor movement or title changes.
-pub fn restore(output: Output, title: &TitleState) {
+/// Resets the title if it was set, ends any synchronized update, resets text attributes and
+/// shows the cursor, then turns off mouse capture, leaves the alternate screen if the screen
+/// is on it, and turns off paste, keyboard enhancement and raw mode. Plain output only turns
+/// off bracketed paste, so it gets no colours, cursor movement or title changes.
+pub fn restore(output: Output, state: &ScreenState) {
     let mut stdout = std::io::stdout();
-    restore_escapes(&mut stdout, output, title.take());
+    restore_escapes(
+        &mut stdout,
+        output,
+        state.take_title(),
+        state.take_alternate(),
+    );
     let _ = disable_raw_mode();
 }
 
@@ -106,8 +124,9 @@ pub fn restore(output: Output, title: &TitleState) {
 ///
 /// Bracketed paste is enabled for plain output too, so a pasted block arrives as one paste
 /// instead of keys that could answer a prompt line by line. Rich output also enables keyboard
-/// enhancement flags, while mouse capture is turned on only while a menu needs it; plain output
-/// writes no other escape sequences.
+/// enhancement flags and mouse capture, so the wheel scrolls the transcript and a drag selects
+/// it; holding Shift, or Option on macOS, still selects with the terminal's own selection.
+/// Plain output writes no other escape sequences.
 ///
 /// # Errors
 ///
@@ -133,25 +152,10 @@ fn enable_escapes<W: Write>(out: &mut W, output: Output) -> std::io::Result<()> 
         &mut *out,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     );
-    Ok(())
+    execute!(&mut *out, EnableMouseCapture)
 }
 
-pub(crate) fn write_mouse_capture<W: Write>(
-    out: &mut W,
-    output: Output,
-    enabled: bool,
-) -> std::io::Result<()> {
-    if output == Output::Plain {
-        return Ok(());
-    }
-    if enabled {
-        execute!(&mut *out, EnableMouseCapture)
-    } else {
-        execute!(&mut *out, DisableMouseCapture)
-    }
-}
-
-fn restore_escapes<W: Write>(out: &mut W, output: Output, title_shown: bool) {
+fn restore_escapes<W: Write>(out: &mut W, output: Output, title_shown: bool, alternate: bool) {
     if output == Output::Plain {
         let _ = execute!(&mut *out, DisableBracketedPaste);
         return;
@@ -159,46 +163,50 @@ fn restore_escapes<W: Write>(out: &mut W, output: Output, title_shown: bool) {
     if title_shown {
         let _ = out.write_all(title_reset_sequence().as_bytes());
     }
-    let _ = out.write_all(b"\x1b[?2026l\x1b[0m");
+    let _ = out.write_all(b"\x1b[?2026l\x1b[0m\x1b[?25h");
     let _ = out.flush();
+    let _ = execute!(&mut *out, DisableMouseCapture);
+    if alternate {
+        let _ = out.write_all(b"\x1b[?1049l");
+    }
     let _ = execute!(
         &mut *out,
-        DisableMouseCapture,
         DisableBracketedPaste,
         PopKeyboardEnhancementFlags
     );
 }
 
 impl RawTerminal {
-    /// Enters raw mode with bracketed paste for both outputs and keyboard enhancement for rich
-    /// output, and makes a panic restore the terminal before its message is printed.
+    /// Enters raw mode with bracketed paste for both outputs and keyboard enhancement and mouse
+    /// capture for rich output, and makes a panic restore the terminal before its message is
+    /// printed.
     ///
     /// # Errors
     ///
     /// Returns an error if the terminal cannot be switched to raw mode.
     pub fn enter(output: Output) -> std::io::Result<Self> {
-        let title = TitleState::new();
-        let hook_title = title.clone();
-        let hooks = HookGuard::install(move || restore(output, &hook_title));
+        let state = ScreenState::new();
+        let hook_state = state.clone();
+        let hooks = HookGuard::install(move || restore(output, &hook_state));
         let guard = Self {
             output,
-            title,
+            state,
             hooks,
         };
         resume(output)?;
         Ok(guard)
     }
 
-    /// Returns the title state this guard restores on exit, shared with the screen that sets
-    /// the title.
-    pub fn title_state(&self) -> TitleState {
-        self.title.clone()
+    /// Returns the screen state this guard restores on exit, shared with the screen that sets
+    /// the title and enters the alternate screen.
+    pub fn screen_state(&self) -> ScreenState {
+        self.state.clone()
     }
 }
 
 impl Drop for RawTerminal {
     fn drop(&mut self) {
-        restore(self.output, &self.title);
+        restore(self.output, &self.state);
         self.hooks.restore();
     }
 }
@@ -207,7 +215,7 @@ impl Drop for RawTerminal {
 /// and `term` (the value of `TERM`).
 ///
 /// A `dumb` terminal or a set `NO_COLOR` gets plain appended text, with no colours and no
-/// cursor movement; any other terminal gets the live region redrawn in place, in colour.
+/// cursor movement; any other terminal gets the full-screen view, in colour.
 /// Both keep bracketed paste enabled so a pasted block is never taken for typed keys.
 pub fn output_for(no_color: Option<&str>, term: Option<&str>) -> Output {
     if no_color.is_some_and(|v| !v.is_empty()) || term == Some("dumb") {
@@ -298,13 +306,14 @@ mod tests {
         assert!(!setup.contains("\x1b[?1000h"), "{setup:?}");
         assert!(!setup.contains("\x1b[>1u"), "{setup:?}");
         let mut restore_buf = Vec::new();
-        restore_escapes(&mut restore_buf, Output::Plain, true);
+        restore_escapes(&mut restore_buf, Output::Plain, true, true);
         let restore_text = String::from_utf8(restore_buf).unwrap();
         assert!(restore_text.contains("\x1b[?2004l"), "{restore_text:?}");
         assert!(!restore_text.contains("\x1b]0;"), "{restore_text:?}");
         assert!(!restore_text.contains("\x1b[?2026l"), "{restore_text:?}");
         assert!(!restore_text.contains("\x1b[?1000l"), "{restore_text:?}");
         assert!(!restore_text.contains("\x1b[<1u"), "{restore_text:?}");
+        assert!(!restore_text.contains("\x1b[?1049l"), "{restore_text:?}");
     }
 
     #[test]
@@ -312,54 +321,44 @@ mod tests {
         let mut setup = Vec::new();
         enable_escapes(&mut setup, Output::Rich { color: true }).unwrap();
         let setup = String::from_utf8(setup).unwrap();
-        assert!(!setup.contains("\x1b[?1000h"), "{setup:?}");
+        assert!(setup.contains("\x1b[?1000h"), "{setup:?}");
         assert!(setup.contains("\x1b[?2004h"), "{setup:?}");
         assert!(setup.contains("\x1b[>1u"), "{setup:?}");
 
-        let mut without_title = Vec::new();
-        restore_escapes(&mut without_title, Output::Rich { color: true }, false);
-        let without_title = String::from_utf8(without_title).unwrap();
-        assert!(!without_title.contains("\x1b]0;"), "{without_title:?}");
+        let mut normal = Vec::new();
+        restore_escapes(&mut normal, Output::Rich { color: true }, false, false);
+        let normal = String::from_utf8(normal).unwrap();
+        assert!(!normal.contains("\x1b]0;"), "{normal:?}");
+        assert!(!normal.contains("\x1b[?1049l"), "{normal:?}");
 
-        let mut with_title = Vec::new();
-        restore_escapes(&mut with_title, Output::Rich { color: true }, true);
-        let with_title = String::from_utf8(with_title).unwrap();
-        let title = with_title.find(title_reset_sequence()).unwrap();
-        let sync = with_title.find("\x1b[?2026l\x1b[0m").unwrap();
-        let mouse = with_title.find("\x1b[?1000l").unwrap();
-        let paste = with_title.find("\x1b[?2004l").unwrap();
-        let keyboard = with_title.find("\x1b[<1u").unwrap();
+        let mut full = Vec::new();
+        restore_escapes(&mut full, Output::Rich { color: true }, true, true);
+        let full = String::from_utf8(full).unwrap();
+        let title = full.find(title_reset_sequence()).unwrap();
+        let sync = full.find("\x1b[?2026l\x1b[0m\x1b[?25h").unwrap();
+        let mouse = full.find("\x1b[?1000l").unwrap();
+        let alternate = full.find("\x1b[?1049l").unwrap();
+        let paste = full.find("\x1b[?2004l").unwrap();
+        let keyboard = full.find("\x1b[<1u").unwrap();
         assert!(
-            title < sync && sync < mouse && mouse < paste && paste < keyboard,
-            "{with_title:?}"
+            title < sync
+                && sync < mouse
+                && mouse < alternate
+                && alternate < paste
+                && paste < keyboard,
+            "{full:?}"
         );
     }
 
     #[test]
-    fn mouse_capture_is_toggled_only_for_rich_output() {
-        let mut plain = Vec::new();
-        write_mouse_capture(&mut plain, Output::Plain, true).unwrap();
-        write_mouse_capture(&mut plain, Output::Plain, false).unwrap();
-        assert!(plain.is_empty());
-
-        let mut rich = Vec::new();
-        write_mouse_capture(&mut rich, Output::Rich { color: true }, true).unwrap();
-        write_mouse_capture(&mut rich, Output::Rich { color: true }, false).unwrap();
-        let rich = String::from_utf8(rich).unwrap();
-        let enable = rich.find("\x1b[?1000h").unwrap();
-        let disable = rich.find("\x1b[?1000l").unwrap();
-        assert!(enable < disable, "{rich:?}");
-        assert_eq!(rich.matches("\x1b[?1000h").count(), 1);
-        assert_eq!(rich.matches("\x1b[?1000l").count(), 1);
-    }
-
-    #[test]
-    fn title_state_is_taken_once() {
-        let state = TitleState::new();
-        assert!(!state.take());
-        state.set(true);
-        assert!(state.take());
-        assert!(!state.take());
+    fn screen_state_is_taken_once() {
+        let state = ScreenState::new();
+        assert!(!state.take_title() && !state.take_alternate());
+        state.set_title(true);
+        state.set_alternate(true);
+        assert!(state.is_title_set() && state.is_alternate());
+        assert!(state.take_title() && state.take_alternate());
+        assert!(!state.take_title() && !state.take_alternate());
     }
 
     #[test]

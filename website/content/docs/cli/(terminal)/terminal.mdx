@@ -3,7 +3,7 @@ title: The interactive terminal
 description: Keys, slash commands, file mentions, approvals, dialogs, undo and shell completions in borril chat, repl and agent.
 ---
 
-`borril chat`, `borril repl` and `borril agent` share one terminal interface. It writes into your terminal's own scrollback, so search, selection, copy and scrollback work as they do for any other program, and the output stays after you exit.
+`borril chat`, `borril repl` and `borril agent` share one terminal interface. It takes the whole terminal: the conversation scrolls at the top, and the input box and status bar stay pinned to the bottom.
 
 ```text
 ● support.py · agent support · user ada (login name) · support.borril.db
@@ -13,7 +13,11 @@ description: Keys, slash commands, file mentions, approvals, dialogs, undo and s
 ⏺ refund_order A-1001
   ⎿ refunded A-1001
 Refunded A-1001.
-›
+
+┌─────┬──────────────────────────────────────────────────────────────────────┐
+│ ada : Send a message to support                                            │
+└─────┴──────────────────────────────────────────────────────────────────────┘
+claude-sonnet-5-5 · ctx 3% · $0.0021 total
 ```
 
 Opening an agent shows:
@@ -24,7 +28,11 @@ Opening an agent shows:
 
 A new conversation starts with a short welcome instead.
 
-Only a live region at the bottom is redrawn: the reply still streaming, running tool calls, the input, its completion menu and a status bar.
+The input box spans the terminal's width less one column and grows with a multi-line message up to about two fifths of the terminal's height, then scrolls inside so the cursor stays visible. Its first cell is your user name, at most 24 columns wide: a longer name is shortened with `…` in the middle. Messages and answers from another terminal show the same name, or `another terminal` when they are yours.
+
+While the agent works, a dot above the box alternates between `●` and `○`, followed by what the agent is doing and for how long.
+
+When you exit, the terminal returns to its normal screen and prints the conversation shown in this session, up to its last 2000 lines, so it stays in your scrollback.
 
 ## Keys
 
@@ -48,12 +56,25 @@ Only a live region at the bottom is redrawn: the reply still streaming, running 
 | Esc | Interrupt the running turn. In a question from the agent, decline it. Closes the completion menu first when it is open. |
 | Ctrl+C | Interrupt the running turn. When idle, clear the input. On an empty input, press it again within two seconds to exit. |
 | Ctrl+D | Exit when the input is empty. Otherwise delete the character under the cursor. |
-| Ctrl+L | Clear the screen. |
+| Ctrl+L | Clear the screen. Earlier output stays above, reachable by scrolling up. |
 | Ctrl+O | Print the latest tool call's full output. |
 | Ctrl+Z / Ctrl+Y | Undo / redo the input. |
 | Ctrl+P / Ctrl+N | Recall earlier / later messages. |
 
 Input history is kept between sessions per agent, user and database, except for `/connect` lines that carry keys. `/clear` removes it.
+
+### Scrolling
+
+| Key | Action |
+| --- | --- |
+| Mouse wheel | Scroll the conversation three rows. Over a menu, move its selection instead. |
+| PgUp, PgDn | Scroll the conversation one page. |
+| Ctrl+Home | Go to the start of the conversation. |
+| Ctrl+End | Go back to the bottom and follow new output. |
+
+Scrolling never touches what you are typing. While you are scrolled up, new output does not move what you are reading, and the top of the input box shows how many rows lie below, as `↓ 12 more`. Sending a message or scrolling back to the bottom follows new output again.
+
+Drag over the conversation to select text. Releasing the button copies it to the clipboard through your terminal (OSC 52); some terminals ask before they allow it, or need it turned on. Hold Shift, or Option on macOS, to use your terminal's own selection instead.
 
 ### Editing
 
@@ -73,13 +94,11 @@ Input history is kept between sessions per agent, user and database, except for 
 ### Menus and placeholders
 
 - Type `/` anywhere after whitespace to complete a slash command in place. Completion replaces only the token under the cursor, so several leading commands such as `/skill-a /skill-b ...` can each be completed on one line.
-- A command that takes arguments shows a dim placeholder with its argument hint until you type one.
+- A command that takes arguments shows its argument hint as a placeholder until you type one.
 - Selectors show their choices in the argument menu, filtered by what you type without reordering. Each has its own order: alphabetical for themes and models, none to adaptive for effort, ask/auto/allow-all for approvals.
 - ↑/↓ move the highlighted row, and Tab or Enter fills it into the input. Enter submits instead when what you typed already matches the choice exactly.
 
-The mouse works in a visible menu: hovering a row highlights it, scrolling moves the selection, and clicking a row fills it into the input without submitting.
-
-Mouse reporting is active only while a menu is shown, so outside menus your terminal's own wheel scrollback, selection and copy work normally.
+Menus open just above the input box. The mouse works in a visible menu: hovering a row highlights it, scrolling moves the selection, and clicking a row fills it into the input without submitting.
 
 ## Slash commands
 
@@ -299,6 +318,7 @@ In `borril agent`, when the turns you undid changed files, the terminal offers t
 Replies render as Markdown once each block is complete, with code highlighted line by line.
 
 - Tool calls are compact blocks of a header, a few lines of output or a short diff. `/expand` or Ctrl+O prints one in full.
+- Diffs, in tool calls, approvals and ```` ```diff ```` blocks alike, keep the code in its normal colour and mark added and removed lines with a background across the row, as well as with `+` and `-`.
 - Links print their URL beside their text, reference-style links included. A paragraph whose `[text][label]` link is defined further down waits until the definition arrives.
 - The terminal strips control and escape sequences from all model, tool and host text, so that text can't move the cursor or rewrite the screen.
 
@@ -306,7 +326,7 @@ Replies render as Markdown once each block is complete, with code highlighted li
 
 ### Plain output
 
-With `NO_COLOR` set, or `TERM=dumb`, the terminal prints plain appended text with no colours and no cursor movement.
+With `NO_COLOR` set, or `TERM=dumb`, the terminal prints plain appended text with no colours, no cursor movement and no full-screen view, so the output stays in your terminal's own scrollback.
 
 - Its live input stays on one row. A line wider than the terminal shows its end after `…` instead of wrapping, and redraws safely after a resize.
 - Bracketed paste stays enabled, so a multiline paste arrives as one block instead of submitting or answering prompts line by line.
@@ -319,7 +339,9 @@ The default theme uses your terminal's own sixteen ANSI colours. To switch to a 
 - `/theme NAME` switches directly.
 - `/theme list` prints the available presets.
 
-`/theme` changes the live region and future output immediately.
+`/theme` recolours the whole screen immediately, the conversation included.
+
+The input box's outline and placeholder use a muted colour from the theme, and typed text your terminal's own foreground. In a terminal whose locale is not UTF-8, lines are drawn with the terminal's alternate character set as its terminfo entry describes it, or with `+`, `-` and `|` when it has none, and other symbols such as `●` and `…` fall back to ASCII.
 
 To set the theme at startup, pass `--theme`, set `BORRIL_THEME`, or set `theme` in the `[ui]` table of `borril.toml`. Each overrides the next.
 
@@ -327,7 +349,7 @@ An interactive session resolves the theme before asking for credentials or start
 
 ## Status bar
 
-The status bar is one row at the bottom, below the input and any menu. A tall menu or dialog never pushes it off screen. In order, it shows:
+The status bar is the bottom row, below the input box. A tall menu or dialog never pushes it or the box off screen. In order, it shows:
 
 1. The model and reasoning effort.
 2. A non-default permission mode: `plan mode`, `allow-all` or `auto`.

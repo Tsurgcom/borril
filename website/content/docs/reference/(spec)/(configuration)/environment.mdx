@@ -86,7 +86,7 @@ Under the `borril` CLI, a registration that names one of the catalog's key varia
 | `PATH` | borril, Python SDK, sandbox and coding plugins | — | Finds `borril`, `bwrap` and Python, and `borrild` when the package has none bundled. |
 | `TMPDIR` | borrild | — | Temporary sandbox and checkpoint directories for an in-memory database. |
 | `VISUAL`, `EDITOR` | borril | — | The editor the terminal chat opens to write a message, `VISUAL` first, else `vi`. |
-| `NO_COLOR` | borril, Python SDK | — | Any non-empty value turns colour off. In `borril`, it also stops the live region from redrawing in place. |
+| `NO_COLOR` | borril, Python SDK | — | Any non-empty value turns colour off. In `borril`, it also replaces the full-screen view with plain appended text. |
 | `FORCE_COLOR` | Python SDK | — | Any non-empty value turns colour on even when output is not a terminal. `NO_COLOR` wins. |
 | `TERM` | borril | — | `dumb` gives plain appended text, as `NO_COLOR` does. |
 

@@ -1419,12 +1419,13 @@ async fn interactive(
         accept_edits: banner.accept_edits,
         secrets: banner.secrets,
         hand_off: hand_off.clone(),
+        capabilities: borril_cli::terminfo::Capabilities::current(),
     };
     let signalled = stop_signals(Some(hand_off));
     let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;
-    let title = guard.title_state();
+    let state = guard.screen_state();
     let result = tokio::select! {
-        result = ui::run(link, stdout, size, opts, title) => result,
+        result = ui::run(link, stdout, size, opts, state) => result,
         code = signalled => Ok(i32::from(code)),
     };
     drop(guard);

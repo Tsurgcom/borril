@@ -9,7 +9,7 @@ use crate::markdown::Markdown;
 use crate::mention;
 use crate::preview::file_preview;
 use crate::sanitize::{clean, clean_line, truncate, truncate_width, visible, visible_line};
-use crate::screen::{Line, Live, Output, Screen, Span, Tone};
+use crate::screen::{Hit, Line, Live, Output, Screen, Span, Tone};
 use crate::status::{Bar, Meter, Reach, Status, bar, dollars, mode_name, status_report};
 use crate::theme::{Hue, Style, Theme, ThemeCommand, parse_theme_command};
 use crate::transcript::{KEY_ARG_CHARS, Transcript, key_arg_text, user_lines};
@@ -39,8 +39,8 @@ use unicode_width::UnicodeWidthStr;
 const PROMPT: &str = "› ";
 const EXCHANGES_ON_OPEN: usize = 3;
 const FRAME: Duration = Duration::from_millis(16);
-const SPINNER_FRAME: Duration = Duration::from_millis(120);
-const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const DOT_FRAME: Duration = Duration::from_millis(600);
+const DOT: [&str; 2] = ["●", "○"];
 const APPROVAL_DIFF_LINES: usize = 40;
 const REPLAY_LINES: usize = 400;
 const APPROVAL_ARG_LINES: usize = 12;
@@ -362,6 +362,8 @@ pub struct UiOptions {
     pub secrets: mention::SecretFiles,
     /// Marks when the terminal is handed to `/connect` or an external editor.
     pub hand_off: HandOff,
+    /// What the terminal can draw: its character set, colour depth and background.
+    pub capabilities: crate::terminfo::Capabilities,
 }
 
 const HAND_OFF_GRACE_MS: u64 = 1_000;
@@ -1474,9 +1476,8 @@ fn busy_line_for(
     if width == 0 {
         return Line::styled(Vec::new());
     }
-    let accent = Style::hue(Hue::Accent);
     let muted = Style::hue(Hue::Muted).dim();
-    let spinner = format!("{} ", SPINNER[frame % SPINNER.len()]);
+    let spinner = format!("{} ", DOT[frame % DOT.len()]);
     let elapsed = format!(" · {}", crate::status::duration(elapsed_secs));
     let queued_text = if queued > 0 {
         format!(" · {queued} queued")
@@ -1508,7 +1509,7 @@ fn busy_line_for(
     let room = width.saturating_sub(spinner_width + suffix.width()).max(1);
     let activity = truncate_width(&activity, room);
     let mut spans = vec![
-        Span::new(spinner, accent),
+        Span::new(spinner, Style::default()),
         Span::new(activity, Style::default().bold()),
     ];
     if !suffix.is_empty() {
@@ -1570,6 +1571,9 @@ pub fn help_lines(commands: &[CommandInfo], cols: usize) -> Vec<Line> {
         ("Ctrl+Z / Ctrl+Y", "Undo / redo the input"),
         ("Ctrl+L", "Clear the screen"),
         ("↑/↓, Ctrl+P/N", "Move lines; recall earlier messages"),
+        ("PgUp/PgDn, wheel", "Scroll the conversation"),
+        ("Ctrl+Home/End", "Go to the start; follow the end"),
+        ("Drag", "Select and copy; Shift+drag for the terminal's own"),
         ("/, @", "Command menu; attach or complete a project file"),
         (">>", "Queue the message for after the running turn"),
     ];
@@ -1667,7 +1671,7 @@ impl<W: Write> Ui<W> {
     fn busy_line(&self) -> Line {
         let elapsed = self.busy_since.map_or(0, |t| t.elapsed().as_secs());
         let frame = self.busy_since.map_or(0, |t| {
-            (t.elapsed().as_millis() / SPINNER_FRAME.as_millis()) as usize
+            (t.elapsed().as_millis() / DOT_FRAME.as_millis()) as usize
         });
         let queued = self.order.len().saturating_sub(1);
         busy_line_for(
@@ -1720,22 +1724,22 @@ impl<W: Write> Ui<W> {
         {
             self.show_trust(prompt);
         }
+        let rich = self.opts.output != Output::Plain;
+        let mut tail = Vec::new();
         let mut above = Vec::new();
         if self.session.is_none() {
             above.push(Line::new(
-                format!("● loading {}…", self.opts.label),
+                format!("○ loading {}…", self.opts.label),
                 Tone::Dim,
             ));
         } else {
-            above.extend(self.transcript.live());
+            tail.extend(self.transcript.live());
             if self.busy() {
                 above.push(self.busy_line());
             }
         }
         let mut above_keep = Vec::new();
-        if self.opts.output != Output::Plain
-            && let Some(view) = self.dialog_view()
-        {
+        if rich && let Some(view) = self.dialog_view() {
             let approval = matches!(
                 &self.mode,
                 Mode::Approve(interaction, Some(_)) if is_approval_kind(&interaction.kind)
@@ -1768,39 +1772,61 @@ impl<W: Write> Ui<W> {
             }
             above.extend(lines);
         }
-        let mut below = Vec::new();
-        let mut below_selected = None;
-        let menu_rows = self.screen.rows().saturating_sub(4);
-        if self.opts.output != Output::Plain {
+        let mut menu = Vec::new();
+        let mut menu_selected = None;
+        let menu_rows = self.menu_rows();
+        if rich {
             self.editor.set_menu_rows(menu_rows);
             if menu_rows > 0
-                && let Some(menu) = self.editor.menu()
+                && let Some(open) = self.editor.menu()
             {
-                if !menu.items.is_empty() {
-                    below_selected = Some(menu.selected);
+                if !open.items.is_empty() {
+                    menu_selected = Some(open.selected);
                 }
-                below.extend(menu_lines(&menu, self.screen.cols().saturating_sub(1)));
+                menu = menu_lines(&open, self.screen.cols().saturating_sub(1));
             }
         }
-        if self.session.is_some() && self.opts.output != Output::Plain {
+        let status = (self.session.is_some() && rich).then(|| {
             let mut status = self.status.clone();
             status.read_only = !self.writable();
             if self.busy() {
                 status.turn_usd = Some(self.meter.turn_cost_usd);
                 status.context = self.meter.context.or(status.context);
             }
-            below.push(bar(&status, self.screen.cols().saturating_sub(1)));
-        }
-        self.screen.set_live(Live {
-            above,
-            above_keep,
-            prompt: self.prompt(),
-            input: self.editor.text(),
-            cursor: self.editor.cursor(),
-            placeholder: self.editor.placeholder(),
-            below,
-            below_selected,
+            bar(&status, self.screen.cols().saturating_sub(1))
         });
+        let input = self.editor.text();
+        let placeholder = match &self.mode {
+            _ if !input.is_empty() => matches!(self.mode, Mode::Normal | Mode::Recover)
+                .then(|| self.editor.placeholder())
+                .flatten(),
+            Mode::Normal if !self.writable() && self.who.is_some() => {
+                Some("Read-only view".to_string())
+            }
+            Mode::Normal => Some(format!("Send a message to {}", self.agent_name())),
+            _ => Some(self.prompt().trim_end_matches(['›', ' ']).to_string()),
+        };
+        self.screen.set_live(Live {
+            tail,
+            dock: above,
+            dock_keep: above_keep,
+            prompt: self.prompt(),
+            name: crate::identity::shown_name(&self.user()),
+            input,
+            cursor: self.editor.cursor(),
+            placeholder,
+            menu,
+            menu_selected,
+            status,
+        });
+    }
+
+    fn menu_rows(&self) -> usize {
+        self.screen.rows().saturating_sub(7).min(12)
+    }
+
+    fn agent_name(&self) -> String {
+        clean_line(self.template_id.as_deref().unwrap_or(&self.opts.label))
     }
 
     fn flush_text(&mut self) {
@@ -1889,8 +1915,7 @@ impl<W: Write> Ui<W> {
         if self.opts.output == Output::Plain {
             return false;
         }
-        self.editor
-            .set_menu_rows(self.screen.rows().saturating_sub(4));
+        self.editor.set_menu_rows(self.menu_rows());
         self.editor.open_selector(command, current)
     }
 
@@ -1904,24 +1929,6 @@ impl<W: Write> Ui<W> {
             return true;
         }
         false
-    }
-
-    fn wants_mouse_capture(&self) -> bool {
-        self.opts.output != Output::Plain && self.editor.menu().is_some()
-    }
-
-    fn sync_mouse_capture<O: Write>(
-        &self,
-        out: &mut O,
-        captured: &mut bool,
-    ) -> std::io::Result<()> {
-        let want = self.wants_mouse_capture();
-        if want == *captured {
-            return Ok(());
-        }
-        crate::terminal::write_mouse_capture(out, self.opts.output, want)?;
-        *captured = want;
-        Ok(())
     }
 
     fn current_model_name(&self) -> Option<String> {
@@ -3710,7 +3717,8 @@ impl<W: Write> Ui<W> {
                         (false, true) => "approved",
                         (false, false) => "refused",
                     };
-                    self.say(format!("✓ {verdict} by {}", clean_line(&by)), Tone::Notice);
+                    let by = crate::identity::sender_name(&by, self.own_label());
+                    self.say(format!("✓ {verdict} by {by}"), Tone::Notice);
                 }
             }
             AgentEvent::UserMessage {
@@ -3728,7 +3736,9 @@ impl<W: Write> Ui<W> {
                         return;
                     }
                     MessageSource::Host { by: Some(by), .. }
-                    | MessageSource::Client { by: Some(by), .. } => by,
+                    | MessageSource::Client { by: Some(by), .. } => {
+                        crate::identity::sender_name(&by, self.own_label())
+                    }
                     MessageSource::Host { by: None, .. } => "the host".into(),
                     MessageSource::Client { by: None, .. } => "a client".into(),
                     MessageSource::Schedule => "a schedule".into(),
@@ -4035,7 +4045,7 @@ fn write_export(
 async fn external_edit(
     text: &str,
     output: Output,
-    title: &crate::terminal::TitleState,
+    state: &crate::terminal::ScreenState,
 ) -> Result<String, String> {
     use std::os::unix::fs::OpenOptionsExt;
     let stamp = borril_runtime::time::now_epoch_ms();
@@ -4049,7 +4059,7 @@ async fn external_edit(
         .map_err(|e| e.to_string())?;
     file.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
     drop(file);
-    crate::terminal::restore(output, title);
+    crate::terminal::restore(output, state);
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".to_string());
@@ -4073,32 +4083,88 @@ async fn external_edit(
     }
 }
 
-/// Anchors the live region to the terminal's current cursor row so menu rows can be hit-tested
-/// from mouse events.
-fn anchor_screen<W: Write>(screen: &mut Screen<W>, output: Output) {
-    if output != Output::Plain
-        && let Ok((_, row)) = crossterm::cursor::position()
-    {
-        screen.anchor_cursor(row);
+/// How a key moves the transcript, when it is one of the scrolling keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScrollKey {
+    PageUp,
+    PageDown,
+    Top,
+    Bottom,
+}
+
+fn scroll_key(key: &crossterm::event::KeyEvent) -> Option<ScrollKey> {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::PageUp => Some(ScrollKey::PageUp),
+        KeyCode::PageDown => Some(ScrollKey::PageDown),
+        KeyCode::Home if ctrl => Some(ScrollKey::Top),
+        KeyCode::End if ctrl => Some(ScrollKey::Bottom),
+        _ => None,
     }
 }
 
-fn sync_mouse<W: Write>(ui: &Ui<W>, captured: &mut bool) -> std::io::Result<()> {
-    if ui.wants_mouse_capture() == *captured {
-        return Ok(());
+impl<W: Write> Ui<W> {
+    fn on_scroll_key(&mut self, key: ScrollKey) {
+        match key {
+            ScrollKey::PageUp => self.screen.page(false),
+            ScrollKey::PageDown => self.screen.page(true),
+            ScrollKey::Top => self.screen.scroll_to_top(),
+            ScrollKey::Bottom => self.screen.follow(),
+        }
     }
-    let mut stdout = std::io::stdout();
-    ui.sync_mouse_capture(&mut stdout, captured)
-}
 
-fn disable_mouse(output: Output, captured: &mut bool) -> std::io::Result<()> {
-    if !*captured {
-        return Ok(());
+    fn on_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> std::io::Result<bool> {
+        if self.opts.output == Output::Plain {
+            return Ok(false);
+        }
+        let hit = self.screen.hit(mouse.row);
+        if let Hit::Menu(row) = hit {
+            self.editor.set_menu_rows(self.menu_rows());
+            if let Some(menu) = self.editor.menu() {
+                let index = hit_menu_row(Some(row), menu.items.len());
+                match mouse.kind {
+                    MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left) => {
+                        return Ok(index.is_some_and(|i| self.editor.select_menu_row(i)));
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        let Some(index) = index else {
+                            return Ok(false);
+                        };
+                        let before = self.editor.text();
+                        if !self.editor.accept_menu_row(index) {
+                            return Ok(false);
+                        }
+                        if self.editor.text() != before {
+                            self.sync_completions();
+                        }
+                        return Ok(true);
+                    }
+                    MouseEventKind::ScrollDown => return Ok(self.editor.scroll_menu(true)),
+                    MouseEventKind::ScrollUp => return Ok(self.editor.scroll_menu(false)),
+                    _ => return Ok(false),
+                }
+            }
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.screen.wheel(false),
+            MouseEventKind::ScrollDown => self.screen.wheel(true),
+            MouseEventKind::Down(MouseButton::Left) if hit == Hit::Transcript => {
+                self.screen.select_start(mouse.column, mouse.row);
+            }
+            MouseEventKind::Down(_) => self.screen.clear_selection(),
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.screen.select_extend(mouse.column, mouse.row);
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(text) = self.screen.selected_text() {
+                    self.screen.copy(&text)?;
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
-    let mut stdout = std::io::stdout();
-    crate::terminal::write_mouse_capture(&mut stdout, output, false)?;
-    *captured = false;
-    Ok(())
 }
 
 /// Runs the interactive terminal interface until the user exits or the host goes away.
@@ -4106,8 +4172,8 @@ fn disable_mouse(output: Output, captured: &mut bool) -> std::io::Result<()> {
 /// Returns the process exit status: 0 when the user exited, 1 when the host failed or
 /// exited first, and [`OWNER_GONE`] when the process this terminal attached to went away.
 ///
-/// Output is coalesced into frames at most every 16 ms, so a fast stream redraws the live
-/// region at most about 60 times a second, and an idle interface draws nothing.
+/// Output is coalesced into frames at most every 16 ms, so a fast stream redraws the screen
+/// at most about 60 times a second, and an idle interface draws nothing.
 ///
 /// # Errors
 ///
@@ -4117,7 +4183,7 @@ pub async fn run<W: Write>(
     out: W,
     (cols, rows): (usize, usize),
     opts: UiOptions,
-    title: crate::terminal::TitleState,
+    state: crate::terminal::ScreenState,
 ) -> std::io::Result<i32> {
     let (jobs_tx, mut jobs_rx) = mpsc::unbounded_channel::<Job>();
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
@@ -4132,7 +4198,8 @@ pub async fn run<W: Write>(
     let highlighter = Arc::new(Highlighter::new());
     let output = opts.output;
     let mut screen = Screen::new(out, cols, rows, output, opts.theme.clone());
-    screen.set_title_state(title.clone());
+    screen.set_state(state.clone());
+    screen.set_capabilities(opts.capabilities.clone());
     let mut ui = Ui {
         backend: None,
         screen,
@@ -4169,12 +4236,8 @@ pub async fn run<W: Write>(
     };
     if output == Output::Plain {
         ui.editor.set_completion(false);
-    } else {
-        anchor_screen(&mut ui.screen, output);
     }
-    let mut mouse_captured = false;
     ui.refresh();
-    sync_mouse(&ui, &mut mouse_captured)?;
     ui.screen.frame()?;
     let mut keys = EventStream::new();
     let mut ready_pending = true;
@@ -4184,7 +4247,18 @@ pub async fn run<W: Write>(
         let mut now_frame = false;
         tokio::select! {
             event = keys.next() => match event {
+                Some(Ok(Event::Key(key)))
+                    if key.kind != KeyEventKind::Release
+                        && output != Output::Plain
+                        && scroll_key(&key).is_some() =>
+                {
+                    if let Some(scroll) = scroll_key(&key) {
+                        ui.on_scroll_key(scroll);
+                    }
+                    now_frame = true;
+                }
                 Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => {
+                    ui.screen.clear_selection();
                     let before = ui.editor.text();
                     let action = match ui.dialog_key(key) {
                         Some(action) => action,
@@ -4193,12 +4267,14 @@ pub async fn run<W: Write>(
                     if ui.editor.text() != before {
                         ui.sync_completions();
                     }
+                    if matches!(action, Action::Submit(_) | Action::Queue(_)) {
+                        ui.screen.follow();
+                    }
                     if action == Action::ExternalEditor {
-                        disable_mouse(output, &mut mouse_captured)?;
                         drop(keys);
-                        let _ = ui.screen.finish();
+                        let _ = ui.screen.suspend();
                         ui.opts.hand_off.begin();
-                        let edited = external_edit(&ui.editor.text(), output, &title).await;
+                        let edited = external_edit(&ui.editor.text(), output, &state).await;
                         ui.opts.hand_off.end();
                         let (cols, rows) = crate::terminal::terminal_size_or((
                             ui.screen.cols(),
@@ -4206,7 +4282,6 @@ pub async fn run<W: Write>(
                         ));
                         ui.screen.resize(cols, rows);
                         ui.screen.invalidate();
-                        anchor_screen(&mut ui.screen, output);
                         keys = EventStream::new();
                         match edited {
                             Ok(text) => {
@@ -4226,51 +4301,10 @@ pub async fn run<W: Write>(
                     now_frame = true;
                 }
                 Some(Ok(Event::Mouse(mouse))) => {
-                    if output != Output::Plain {
-                        ui.editor
-                            .set_menu_rows(ui.screen.rows().saturating_sub(4));
-                        if let Some(menu) = ui.editor.menu() {
-                            let row = ui.screen.below_row_at(mouse.row);
-                            let hit = hit_menu_row(row, menu.items.len());
-                            match mouse.kind {
-                                MouseEventKind::Moved | MouseEventKind::Drag(MouseButton::Left) => {
-                                    if let Some(index) = hit
-                                        && ui.editor.select_menu_row(index)
-                                    {
-                                        now_frame = true;
-                                    }
-                                }
-                                MouseEventKind::Down(MouseButton::Left) => {
-                                    if let Some(index) = hit {
-                                        let before = ui.editor.text();
-                                        if ui.editor.accept_menu_row(index) {
-                                            if ui.editor.text() != before {
-                                                ui.sync_completions();
-                                            }
-                                            now_frame = true;
-                                        }
-                                    }
-                                }
-                                MouseEventKind::ScrollDown
-                                    if hit.is_some() && ui.editor.scroll_menu(true) =>
-                                {
-                                    now_frame = true;
-                                }
-                                MouseEventKind::ScrollUp
-                                    if hit.is_some() && ui.editor.scroll_menu(false) =>
-                                {
-                                    now_frame = true;
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+                    now_frame = ui.on_mouse(mouse)?;
                 }
                 Some(Ok(Event::Resize(cols, rows))) => {
-                    drop(keys);
                     ui.screen.resize(cols as usize, rows as usize);
-                    anchor_screen(&mut ui.screen, output);
-                    keys = EventStream::new();
                     now_frame = true;
                 }
                 Some(Ok(_)) => {}
@@ -4328,10 +4362,9 @@ pub async fn run<W: Write>(
             }
         }
         if std::mem::take(&mut ui.connect_requested) {
-            disable_mouse(output, &mut mouse_captured)?;
             drop(keys);
-            let _ = ui.screen.finish();
-            crate::terminal::restore(output, &title);
+            let _ = ui.screen.suspend();
+            crate::terminal::restore(output, &state);
             let catalog = match &ui.backend {
                 Some(Backend::Local(runtime)) => runtime.catalog().clone(),
                 _ => borril_providers::ModelCatalog::builtin_shared(),
@@ -4352,7 +4385,6 @@ pub async fn run<W: Write>(
             ui.screen.resize(cols, rows);
             ui.screen.invalidate();
             resumed?;
-            anchor_screen(&mut ui.screen, output);
             keys = EventStream::new();
             match outcome {
                 Ok(Some(connected)) => ui.connected(connected).await,
@@ -4362,15 +4394,13 @@ pub async fn run<W: Write>(
             now_frame = true;
         }
         if ui.exit {
-            disable_mouse(output, &mut mouse_captured)?;
             break;
         }
         let now = tokio::time::Instant::now();
         if now_frame || due.is_some_and(|d| now >= d) {
             ui.refresh();
-            sync_mouse(&ui, &mut mouse_captured)?;
             ui.screen.frame()?;
-            due = ui.busy().then(|| now + SPINNER_FRAME);
+            due = ui.busy().then(|| now + DOT_FRAME);
         } else if due.is_none_or(|d| d > now + FRAME) {
             due = Some(now + FRAME);
         }
@@ -4393,8 +4423,9 @@ mod tests {
     };
     use crate::dialog::Step;
     use crate::editor::{Action, Editor, Menu, MenuItem, MenuKind};
-    use crate::screen::{Output, Screen};
+    use crate::screen::{Line, Output, Screen, Tone};
     use crate::status::{Bar, Meter};
+    use crate::theme::Style;
     use crate::theme::Theme;
     use crate::transcript::Transcript;
     use borril_kernel::{
@@ -5568,6 +5599,13 @@ mod tests {
         assert_eq!(tiny.text.width(), 12);
         assert!(tiny.text.ends_with('…'));
         assert_eq!(busy_line_for("thinking", 0, 0, 0, 0).text, "");
+        let filled = busy_line_for("thinking", 0, 0, 0, 40);
+        let outline = busy_line_for("thinking", 0, 0, 1, 40);
+        assert!(filled.text.starts_with("● thinking"), "{}", filled.text);
+        assert!(outline.text.starts_with("○ thinking"), "{}", outline.text);
+        assert_eq!(busy_line_for("thinking", 0, 0, 2, 40), filled);
+        assert_eq!(filled.spans[0].style, Style::default());
+        assert_eq!(outline.spans[0].style, Style::default());
     }
 
     #[derive(Clone, Default)]
@@ -5629,6 +5667,7 @@ mod tests {
                 accept_edits: None,
                 secrets: crate::mention::SecretFiles::default(),
                 hand_off: super::HandOff::new(),
+                capabilities: crate::terminfo::Capabilities::default(),
             },
             template_id: None,
             who: None,
@@ -6906,55 +6945,96 @@ mod tests {
         );
     }
 
+    fn mouse(kind: crossterm::event::MouseEventKind, row: u16) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind,
+            column: 2,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
     #[test]
-    fn mouse_capture_is_synced_to_a_visible_rich_menu() {
+    fn the_wheel_and_page_keys_scroll_the_transcript_and_leave_the_draft_alone() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+        let (mut ui, writer) = test_ui(Output::Rich { color: false }, 12);
+        ui.editor.set_text("half a thought");
+        ui.print(
+            (0..60)
+                .map(|i| Line::new(format!("line {i}"), Tone::Plain))
+                .collect(),
+        );
+        ui.refresh();
+        ui.screen.frame().unwrap();
+        assert!(ui.on_mouse(mouse(MouseEventKind::ScrollUp, 1)).unwrap());
+        assert!(!ui.screen.following());
+        ui.on_scroll_key(super::ScrollKey::Bottom);
+        assert!(ui.screen.following());
+        let page = KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE);
+        assert_eq!(super::scroll_key(&page), Some(super::ScrollKey::PageUp));
+        let top = KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL);
+        assert_eq!(super::scroll_key(&top), Some(super::ScrollKey::Top));
+        let home = KeyEvent::new(KeyCode::Home, KeyModifiers::NONE);
+        assert_eq!(super::scroll_key(&home), None);
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(super::scroll_key(&up), None);
+        ui.on_scroll_key(super::ScrollKey::PageUp);
+        assert!(!ui.screen.following());
+        assert_eq!(ui.editor.text(), "half a thought");
+        ui.refresh();
+        ui.screen.frame().unwrap();
+        assert!(writer.text().contains("more"), "{:?}", writer.text());
+
+        ui.on_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 0))
+            .unwrap();
+        ui.on_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 1))
+            .unwrap();
+        ui.on_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 1))
+            .unwrap();
+        assert!(
+            writer.text().contains("\u{1b}]52;c;"),
+            "{:?}",
+            writer.text()
+        );
+        assert_eq!(ui.editor.text(), "half a thought");
+
+        let (mut plain, _) = test_ui(Output::Plain, 12);
+        assert!(!plain.on_mouse(mouse(MouseEventKind::ScrollUp, 1)).unwrap());
+    }
+
+    #[test]
+    fn the_box_names_the_user_and_invites_a_message_to_the_agent() {
         let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
-        ui.editor.set_commands(vec![MenuItem {
-            name: "help".into(),
-            hint: None,
-            description: "Show commands and keys".into(),
-        }]);
-        let mut out = Vec::new();
-        let mut captured = false;
-        ui.sync_mouse_capture(&mut out, &mut captured).unwrap();
-        assert!(!captured);
-        assert!(out.is_empty());
-
-        ui.editor.set_text("/");
-        assert!(ui.editor.menu().is_some());
-        ui.sync_mouse_capture(&mut out, &mut captured).unwrap();
-        assert!(captured);
-        let text = String::from_utf8(out.clone()).unwrap();
-        assert_eq!(text.matches("\x1b[?1000h").count(), 1);
-
+        ui.who = Some(crate::identity::Who {
+            user: "a-very-long-user-name-that-needs-cutting".into(),
+            source: "--user".into(),
+            writable: true,
+            foreign: false,
+        });
+        ui.template_id = Some("coach".into());
+        ui.refresh();
+        let live = ui.screen.live().clone();
+        assert_eq!(live.name, "a-very-long-…eds-cutting");
+        assert_eq!(live.placeholder.as_deref(), Some("Send a message to coach"));
+        ui.editor.set_text("/he");
+        ui.refresh();
+        assert_eq!(ui.screen.live().clone().placeholder, None);
         ui.editor.set_text("");
-        assert!(ui.editor.menu().is_none());
-        ui.sync_mouse_capture(&mut out, &mut captured).unwrap();
-        assert!(!captured);
-        let text = String::from_utf8(out).unwrap();
-        assert_eq!(text.matches("\x1b[?1000l").count(), 1);
-
-        let (mut ui, _) = test_ui(Output::Plain, 24);
-        ui.editor.set_text("/");
-        let mut out = Vec::new();
-        let mut captured = false;
-        ui.sync_mouse_capture(&mut out, &mut captured).unwrap();
-        assert!(!captured);
-        assert!(out.is_empty());
-
-        let (mut ui, _) = test_ui(Output::Rich { color: false }, 4);
-        ui.editor.set_commands(vec![MenuItem {
-            name: "help".into(),
-            hint: None,
-            description: String::new(),
-        }]);
-        ui.editor.set_text("/");
-        assert!(ui.editor.menu().is_none());
-        let mut out = Vec::new();
-        let mut captured = false;
-        ui.sync_mouse_capture(&mut out, &mut captured).unwrap();
-        assert!(!captured);
-        assert!(out.is_empty());
+        ui.who.as_mut().unwrap().writable = false;
+        ui.refresh();
+        assert_eq!(
+            ui.screen.live().clone().placeholder.as_deref(),
+            Some("Read-only view")
+        );
+        ui.who.as_mut().unwrap().writable = true;
+        ui.set_mode(Mode::ConfirmDelete);
+        ui.refresh();
+        let placeholder = ui.screen.live().clone().placeholder.unwrap();
+        assert!(
+            placeholder.starts_with("clear this agent's"),
+            "{placeholder}"
+        );
+        assert!(placeholder.ends_with("[y/N]"), "{placeholder}");
     }
 
     #[tokio::test]

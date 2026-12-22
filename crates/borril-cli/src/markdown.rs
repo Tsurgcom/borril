@@ -1078,9 +1078,11 @@ mod tests {
             texts(&lines),
             ["```diff", "1 - old", "1 + new", "2   same", "```"]
         );
-        assert_eq!(lines[1].spans[2].style.hue, Hue::Removed);
-        assert_eq!(lines[2].spans[2].style.hue, Hue::Added);
-        assert_eq!(lines[3].spans[2].style.hue, Hue::Default);
+        assert_eq!(lines[1].spans[1].style.hue, Hue::Removed);
+        assert_eq!(lines[2].spans[1].style.hue, Hue::Added);
+        assert_eq!(lines[1].spans[2].style.back, crate::theme::Back::Removed);
+        assert_eq!(lines[2].spans[2].style.back, crate::theme::Back::Added);
+        assert_eq!(lines[3].spans[2].style, Style::default());
         assert_eq!(lines[0].spans[0].style, Style::hue(Hue::Muted).dim());
         assert_eq!(lines[4].spans[0].style, Style::hue(Hue::Muted).dim());
         assert_eq!(

@@ -209,12 +209,17 @@ class Pty:
                 start = at + len(anchor)
             else:
                 start = 0
-            return encoded in self.buffer[start:]
+            if encoded in self.buffer[start:]:
+                return True
+            return not anchor and needle in "".join(self.rows())
 
         while not seen():
             if time.monotonic() > deadline:
                 plain = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", self.text())
-                raise AssertionError(f"{needle!r} not seen; tail:\n{plain[-3000:]}")
+                screen = "\n".join(self.rows())
+                raise AssertionError(
+                    f"{needle!r} not seen; screen:\n{screen}\ntail:\n{plain[-3000:]}"
+                )
             await asyncio.to_thread(self._read, 0.05)
 
     def send(self, text: str) -> None:
@@ -222,6 +227,55 @@ class Pty:
 
     def text(self) -> str:
         return self.buffer.decode("utf-8", "replace")
+
+    async def settle(self, quiet: float = 0.3) -> None:
+        """Reads until the terminal has written nothing for `quiet` seconds."""
+        while True:
+            size = len(self.buffer)
+            await asyncio.to_thread(self._read, quiet)
+            if len(self.buffer) == size:
+                return
+
+    async def expect_screen(self, needle: str, timeout: float = 20.0) -> None:
+        """Waits until a whole frame of the full-screen view shows `needle`."""
+        deadline = time.monotonic() + timeout
+        while needle not in "\n".join(self.rows()):
+            if time.monotonic() > deadline:
+                screen = "\n".join(self.rows())
+                raise AssertionError(f"{needle!r} not on screen:\n{screen}")
+            await asyncio.to_thread(self._read, 0.05)
+
+    def rows(self) -> list[str]:
+        """The full-screen view's rows after its last whole frame."""
+        cells: dict[int, list[str]] = {}
+        row = col = 0
+        text = self.text()
+        text = text[: text.rfind("\x1b[?2026l") + 1 or len(text)]
+        start = text.rfind("\x1b[?1049h")
+        if start < 0:
+            return []
+        token = re.compile(
+            r"\x1b\[(\d*);(\d*)H|\x1b\[K|\x1b\[2J|\x1b\][^\x07]*\x07"
+            r"|\x1b\[[0-9;?<>=]*[A-Za-z~]|\x1b[()][0-9A-Z]|[\r\n]|([^\x1b\r\n]+)"
+        )
+        for match in token.finditer(text, start):
+            whole = match.group(0)
+            if match.group(1) is not None:
+                row, col = int(match.group(1) or 1) - 1, int(match.group(2) or 1) - 1
+            elif whole == "\x1b[K":
+                del cells.setdefault(row, [])[col:]
+            elif whole == "\x1b[2J":
+                cells.clear()
+            elif match.group(3):
+                line = cells.setdefault(row, [])
+                for ch in match.group(3):
+                    line.extend(" " * (col - len(line)))
+                    if col < len(line):
+                        line[col] = ch
+                    else:
+                        line.append(ch)
+                    col += 1
+        return ["".join(cells[r]) for r in sorted(cells)]
 
     def wait(self, timeout: float = 10.0) -> int:
         deadline = time.monotonic() + timeout
@@ -756,9 +810,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         term.send("2\r")
         await term.expect("/model cancelled")
         term.send("/model claude-opus-4-5\r")
-        await term.expect(
-            "Switch to anthropic_mock/claude-opus-4-5?", after="cancelled"
-        )
+        await term.expect_screen("choose 1-2")
         term.send("1\r")
         await term.expect("⇄ model anthropic_mock/claude-opus-4-5 from the next turn")
         term.send("again\r")
@@ -860,7 +912,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         a.send("hi\r")
         await a.idle("Hello from A.")
         await b.idle("Hello from A.")
-        self.assertIn("in terminal", b.text().split("Hello from A.")[0])
+        self.assertIn("from another terminal", b.text().split("Hello from A.")[0])
         self.assertNotIn("from ", a.text().split("Hello from A.")[0].split("hi")[-1])
 
         b.send("clean up\r")
@@ -1053,13 +1105,16 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await term.expect("⚠ lookup ran and is not undone")
         term.send("/redo\r")
         await term.expect("↷ redid 1 turn")
-        self.assertEqual(term.text().count("↶ undid"), 1, term.text())
+        await term.settle()
+        self.assertEqual("\n".join(term.rows()).count("↶ undid"), 1, term.rows())
         term.send("/redo\r")
         await term.expect("✗ nothing to redo")
         term.send("/undo\r")
         await term.expect("↶ undid 1 turn", after="nothing to redo")
         self.assertNotIn("turn(s)", term.text())
-        self.assertEqual(term.text().count("↷ redid"), 1, term.text())
+        await term.settle()
+        screen = "\n".join(term.rows())
+        self.assertEqual(screen.count("↷ redid"), 1, screen)
         term.send("new question\r")
         await term.idle("Starting over.")
         self.assertNotIn("Oslo", json.dumps(self.mock.seen_bodies[-1]["messages"]))

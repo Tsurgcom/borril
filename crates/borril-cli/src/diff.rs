@@ -2,7 +2,7 @@
 
 use crate::sanitize::clean_line;
 use crate::screen::{Line, Span};
-use crate::theme::{Hue, Style};
+use crate::theme::{Back, Hue, Style};
 
 fn is_metadata(line: &str) -> bool {
     const PREFIXES: [&str; 11] = [
@@ -283,8 +283,10 @@ pub fn stats(diff: &str) -> (usize, usize) {
 
 /// Draws a unified diff, at most `max` lines of it with a note of how many more there are.
 ///
-/// Added and removed lines get a `+` or `-` gutter in their colour and, when the diff has
-/// hunk headers, the line number in the new file, or in the old one for a removal.
+/// Added and removed lines keep their text in the default colour on an added or removed
+/// background that fills the row, with a `+` or `-` marker so colour is never the only sign,
+/// and, when the diff has hunk headers, the line number in the new file, or in the old one for
+/// a removal.
 pub fn render(diff: &str, max: usize) -> Vec<Line> {
     render_rows(parsed(diff), max)
 }
@@ -307,6 +309,11 @@ pub fn render_rows<T: AsRef<str>>(rows: Vec<(Option<u64>, char, T)>, max: usize)
                 '-' => Hue::Removed,
                 _ => Hue::Muted,
             };
+            let back = match sign {
+                '+' => Back::Added,
+                '-' => Back::Removed,
+                _ => Back::None,
+            };
             let mut spans = Vec::new();
             if width > 0 {
                 let n = number.map_or(String::new(), |n| n.to_string());
@@ -315,13 +322,14 @@ pub fn render_rows<T: AsRef<str>>(rows: Vec<(Option<u64>, char, T)>, max: usize)
                     Style::hue(Hue::Muted).dim(),
                 ));
             }
-            spans.push(Span::new(format!("{sign} "), Style::hue(hue).bold()));
-            let style = if sign == ' ' || sign == '⋮' {
-                Style::default()
-            } else {
-                Style::hue(hue)
-            };
-            spans.push(Span::new(clean_line(text.as_ref()), style));
+            spans.push(Span::new(
+                format!("{sign} "),
+                Style::hue(hue).bold().on(back),
+            ));
+            spans.push(Span::new(
+                clean_line(text.as_ref()),
+                Style::default().on(back),
+            ));
             Line::styled(spans)
         })
         .collect();
@@ -362,8 +370,13 @@ mod tests {
             ]
         );
         let lines = render(DIFF, 50);
-        assert_eq!(lines[1].spans[2].style.hue, Hue::Removed);
-        assert_eq!(lines[2].spans[2].style.hue, Hue::Added);
+        assert_eq!(lines[1].spans[1].style.hue, Hue::Removed);
+        assert_eq!(lines[2].spans[1].style.hue, Hue::Added);
+        assert_eq!(lines[1].spans[2].style, Style::default().on(Back::Removed));
+        assert_eq!(lines[2].spans[2].style, Style::default().on(Back::Added));
+        assert_eq!(lines[2].spans[1].style.back, Back::Added);
+        assert_eq!(lines[0].spans[2].style, Style::default());
+        assert_eq!(lines[0].spans[0].style.back, Back::None);
         assert_eq!(stats(DIFF), (3, 2));
     }
 
