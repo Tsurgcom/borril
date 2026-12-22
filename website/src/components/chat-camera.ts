@@ -68,7 +68,8 @@ export function phoneClock(cell: Cell, time: number) {
 
 export type Vec = [number, number, number];
 
-const dot = (a: Vec, b: Vec) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+export const inner = (a: Vec, b: Vec) =>
+  a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 const mix = (a: Vec, ka: number, b: Vec, kb: number): Vec => [
   a[0] * ka + b[0] * kb,
   a[1] * ka + b[1] * kb,
@@ -131,6 +132,12 @@ export function frame(view: View): Frame {
   };
 }
 
+export function fromView({ view }: Frame, { lat, lon }: Place): Vec {
+  const across = Math.cos(lat);
+  const turn = lon - view.lon;
+  return [across * Math.sin(turn), Math.sin(lat), across * Math.cos(turn)];
+}
+
 export type Stage = { width: number; height: number };
 
 export function placeAt(
@@ -144,7 +151,7 @@ export function placeAt(
   const sideways = mix(f.forward, 1, f.right, (x - stage.width / 2) * k);
   const ray = mix(sideways, 1, f.up, (stage.height / 2 - y) * k);
   const size = Math.hypot(...ray);
-  const b = dot(f.position, ray) / size;
+  const b = inner(f.position, ray) / size;
   const c = f.altitude * (2 * radius + f.altitude);
   const root = b * b - c;
   if (root < 0 || b >= 0) return null;

@@ -2,18 +2,25 @@ import {
   type Cell,
   cellCenter,
   cellsInRow,
+  inner,
   type Place,
   rowAngle,
   rowCount,
+  type Vec,
 } from "@/components/chat-camera";
 import { rings } from "@/components/chat-land.json";
+import type { Work } from "@/components/chat-work";
 
 export const landWidth = 2048;
 export const landHeight = 1024;
+const band = 64;
+
+export type Row = { cells: number; spots: Uint32Array };
 
 export type Land = {
   mask: Uint8Array;
   standing: (row: number, col: number) => boolean;
+  row: (row: number) => Row;
   nearest: (place: Place, limit?: number) => Cell | null;
   outlook: (place: Place) => Place;
 };
@@ -38,14 +45,14 @@ function corners(ring: string) {
   return points;
 }
 
-function drawMask() {
+function* drawMask(): Work<Uint8Array> {
   const mask = new Uint8Array(landWidth * landHeight);
   const canvas = document.createElement("canvas");
   canvas.width = landWidth;
-  canvas.height = landHeight;
+  canvas.height = band;
   const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) return mask;
-  ctx.beginPath();
+  const shape = new Path2D();
   for (const ring of rings) {
     for (const shift of [0, landWidth]) {
       const points = corners(ring).map(([lon, lat]) => [
@@ -55,18 +62,32 @@ function drawMask() {
       let [x, y] = points[points.length - 1];
       for (const [i, [nextX, nextY]] of [...points, points[0]].entries()) {
         const middle = [(x + nextX) / 2, (y + nextY) / 2] as const;
-        if (i === 0) ctx.moveTo(...middle);
-        else ctx.quadraticCurveTo(x, y, ...middle);
+        if (i === 0) shape.moveTo(...middle);
+        else shape.quadraticCurveTo(x, y, ...middle);
         [x, y] = [nextX, nextY];
       }
-      ctx.closePath();
+      shape.closePath();
     }
   }
-  ctx.fill("evenodd");
-  const { data } = ctx.getImageData(0, 0, landWidth, landHeight);
-  for (let i = 0; i < mask.length; i++) mask[i] = data[i * 4 + 3];
+  yield;
+  for (let top = 0; top < landHeight; top += band) {
+    ctx.setTransform(1, 0, 0, 1, 0, -top);
+    ctx.clearRect(0, top, landWidth, band);
+    ctx.fill(shape, "evenodd");
+    const { data } = ctx.getImageData(0, 0, landWidth, band);
+    const start = top * landWidth;
+    const size = Math.min(landWidth * band, mask.length - start);
+    for (let i = 0; i < size; i++) mask[start + i] = data[i * 4 + 3];
+    yield;
+  }
   return mask;
 }
+
+const around = ({ lat, lon }: Place): Vec => [
+  Math.cos(lat) * Math.sin(lon),
+  Math.sin(lat),
+  Math.cos(lat) * Math.cos(lon),
+];
 
 function apart(a: Place, b: Place) {
   const lat = Math.sin((a.lat - b.lat) / 2);
@@ -75,13 +96,31 @@ function apart(a: Place, b: Place) {
   return 2 * Math.asin(Math.min(1, Math.sqrt(chord)));
 }
 
-export function buildLand(): Land {
-  const mask = drawMask();
+export function* buildLand(): Work<Land> {
+  const mask = yield* drawMask();
 
   const standing = (row: number, col: number) => {
     const x = Math.floor(((2 * col + 1) * landWidth) / (2 * cellsInRow(row)));
     const y = Math.floor(((2 * row + 1) * landHeight) / (2 * rowCount));
     return mask[y * landWidth + x] > 127;
+  };
+
+  const rows: (Row | undefined)[] = [];
+  const row = (index: number) => {
+    const known = rows[index];
+    if (known) return known;
+    const cells = cellsInRow(index);
+    const line =
+      Math.floor(((2 * index + 1) * landHeight) / (2 * rowCount)) * landWidth;
+    const spots = new Uint32Array(cells);
+    let size = 0;
+    for (let col = 0; col < cells; col++) {
+      const x = Math.floor(((2 * col + 1) * landWidth) / (2 * cells));
+      if (mask[line + x] > 127) spots[size++] = index | (col << 16);
+    }
+    const made = { cells, spots: spots.slice(0, size) };
+    rows[index] = made;
+    return made;
   };
 
   const nearest = (place: Place, limit = Math.PI) => {
@@ -116,13 +155,13 @@ export function buildLand(): Land {
   };
 
   const outlook = (place: Place) => {
-    const samples: { place: Place; weight: number }[] = [];
+    const samples: { at: Vec; weight: number }[] = [];
     for (let row = 16; row < landHeight; row += 32) {
       const lat = (row / landHeight - 0.5) * Math.PI;
       for (let col = 16; col < landWidth; col += 32) {
         if (mask[row * landWidth + col] < 128) continue;
         const lon = (col / landWidth) * 2 * Math.PI;
-        samples.push({ place: { lat, lon }, weight: Math.cos(lat) });
+        samples.push({ at: around({ lat, lon }), weight: Math.cos(lat) });
       }
     }
     let best = place;
@@ -133,9 +172,10 @@ export function buildLand(): Land {
         const view = { lat, lon: place.lon + east };
         const turned = apart(place, view);
         if (turned > 0.75) continue;
+        const from = around(view);
         let seen = 0;
         for (const sample of samples) {
-          const facing = Math.cos(apart(view, sample.place));
+          const facing = inner(from, sample.at);
           if (facing > 0.2) seen += facing * sample.weight;
         }
         const value = seen * (1 - 0.6 * turned * turned) - 12 * lat * lat;
@@ -147,5 +187,5 @@ export function buildLand(): Land {
     return best;
   };
 
-  return { mask, standing, nearest, outlook };
+  return { mask, standing, row, nearest, outlook };
 }

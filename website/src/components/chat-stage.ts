@@ -1,22 +1,18 @@
-import { type Atlas, buildAtlas } from "@/components/chat-atlas";
 import { type Cell, frame, phoneClock } from "@/components/chat-camera";
 import { listen } from "@/components/chat-input";
-import { buildLand } from "@/components/chat-land";
-import {
-  type Layout,
-  layOut,
-  type PhoneState,
-  phoneFonts,
-  phoneState,
-  pillWidths,
-} from "@/components/chat-layout";
+import { type PhoneState, phoneState } from "@/components/chat-layout";
 import { Motion } from "@/components/chat-motion";
+import { readPalette } from "@/components/chat-palette";
 import { usualPlace, visitorPlace } from "@/components/chat-place";
-import { Planet, readPalette } from "@/components/chat-planet";
+import type { Planet } from "@/components/chat-planet";
+import { Quality } from "@/components/chat-quality";
 import { sideControls } from "@/components/chat-room";
+import { type Kit, setUp } from "@/components/chat-setup";
+import { finish } from "@/components/chat-work";
 
 const mostPixels = 5_200_000;
-const idleInterval = 30;
+const calmPace = 30;
+const busyPace = 10;
 
 export type OpenPhone = {
   transcript: number;
@@ -49,11 +45,9 @@ export function startStage(
   line: HTMLElement,
   events: StageEvents,
 ): StageControls {
-  const land = buildLand();
   const motion = new Motion(
     window.matchMedia("(prefers-reduced-motion: reduce)").matches,
     usualPlace,
-    land,
     () => {
       sync();
       delete node.dataset.tabbing;
@@ -61,33 +55,31 @@ export function startStage(
     },
     () => events.phone(null),
   );
+  const quality = new Quality();
   let planet: Planet | null = null;
-  let atlas: Atlas | null = null;
-  let layouts: Layout[] | null = null;
-  let pills: number[] = [];
+  let kit: Kit | null = null;
+  let attempt = 0;
   let lineShown = false;
   let request = 0;
   let previous = 0;
   let drawnAt = 0;
   let visible = false;
+  let watched = false;
   let dirty = true;
   let last = "";
   let width = 1;
   let height = 1;
-  let sharpness = 1;
   let ratio = 1;
-  let slow = 0;
-  let fast = 0;
   let disposed = false;
 
   const sync = () => {
     if (!motion.opened) return;
     const { transcript, seconds } = phoneClock(motion.opened, motion.time);
-    const state = phoneState(transcript, seconds, layouts);
+    const state = phoneState(transcript, seconds, kit?.layouts ?? null);
     const phone = {
       transcript,
       state,
-      pill: pills[transcript],
+      pill: kit?.pills[transcript],
       spot: motion.room.phone,
     };
     const next = JSON.stringify(phone);
@@ -106,10 +98,11 @@ export function startStage(
   const fit = () => {
     const wanted = Math.min(window.devicePixelRatio || 1, 2);
     const cap = Math.sqrt(mostPixels / (width * height));
-    ratio = Math.min(wanted, cap) * sharpness;
-    canvas.width = Math.max(1, Math.round(width * ratio));
-    canvas.height = Math.max(1, Math.round(height * ratio));
-    dirty = true;
+    ratio = Math.min(wanted, cap) * quality.sharpness;
+    const across = Math.max(1, Math.round(width * ratio));
+    const down = Math.max(1, Math.round(height * ratio));
+    if (canvas.width !== across) canvas.width = across;
+    if (canvas.height !== down) canvas.height = down;
   };
 
   const resize = () => {
@@ -130,54 +123,47 @@ export function startStage(
       line.style.left = `${Math.round(motion.room.line.left)}px`;
       line.style.top = `${Math.round(motion.room.line.top)}px`;
     }
-    fit();
     last = "";
     sync();
     wake();
   };
 
-  const adapt = (interval: number) => {
-    const late = interval > 45 ? 4 : 1;
-    slow = interval > 25 ? slow + late : Math.max(0, slow - 0.5);
-    fast = interval < 14 ? fast + 1 : 0;
-    if (slow > 10 && sharpness > 0.45) {
-      sharpness = Math.max(0.45, sharpness * 0.8);
-      slow = 0;
-      fit();
-    } else if (fast > 240 && sharpness < 1) {
-      sharpness = Math.min(1, sharpness * 1.2);
-      fast = 0;
-      fit();
-    }
+  const draw = () => {
+    if (!planet) return;
+    quality.suit(planet.load);
+    fit();
+    planet.draw({
+      frame: frame(motion.view),
+      stage: { width, height },
+      middle: motion.middle,
+      time: motion.time,
+      scale: ratio,
+      home: motion.home,
+      pop: motion.pop,
+      front: motion.front,
+      focus: motion.focus,
+      dim: motion.dim,
+    });
   };
 
   const tick = (now: number) => {
     request = 0;
-    if (!visible || document.hidden || disposed) return;
-    const gap = now - previous;
-    const dt = Math.min(gap, 100);
+    if (!planet || !visible || document.hidden || disposed) return;
+    const dt = Math.min(now - previous, 100);
     previous = now;
     motion.step(now, dt);
     sync();
     syncLine();
-    const { busy, running } = motion;
-    if (dirty || busy || now - drawnAt >= idleInterval) {
-      if (busy && gap < 200) adapt(gap);
+    const active = dirty || motion.busy;
+    const since = now - drawnAt;
+    const pace = !active || planet.software ? calmPace : busyPace;
+    if (since >= pace || (motion.dragging && !planet.software)) {
+      if (motion.busy || planet.software) quality.judge(since, planet.load);
       drawnAt = now;
       dirty = false;
-      planet?.draw({
-        frame: frame(motion.view),
-        middle: motion.middle,
-        time: motion.time,
-        scale: ratio,
-        home: motion.home,
-        pop: motion.pop,
-        front: motion.front,
-        focus: motion.focus,
-        dim: motion.dim,
-      });
+      draw();
     }
-    if (busy || running || motion.fading) schedule();
+    if (dirty || motion.busy || motion.running || motion.fading) schedule();
   };
 
   const schedule = () => {
@@ -187,24 +173,29 @@ export function startStage(
     dirty = true;
     if (request || disposed) return;
     previous = performance.now();
+    drawnAt = 0;
     schedule();
   };
 
-  const paint = () => {
+  const begin = () => {
+    if (planet && watched) motion.begin(performance.now());
+  };
+
+  const paint = async () => {
+    attempt += 1;
+    const mine = attempt;
+    const wanted = () => !disposed && mine === attempt;
     try {
-      const style = getComputedStyle(node);
-      const fonts = phoneFonts(
-        style.fontFamily,
-        style.getPropertyValue("--font-jetbrains").trim() || "monospace",
-      );
-      const ctx = document.createElement("canvas").getContext("2d");
-      if (!ctx) throw new Error("2d");
-      layouts ??= layOut(ctx, fonts);
-      pills = pillWidths(ctx, fonts);
-      atlas ??= buildAtlas(layouts, pills, fonts);
-      planet = new Planet(canvas, atlas, land, readPalette(node));
+      const made = await finish(setUp(node, canvas, kit), wanted);
+      if (!made) return;
+      if (!kit) motion.settleOn(made.kit.land);
+      ({ kit, planet } = made);
+      quality.start(planet.software);
+      draw();
       events.drawn(true);
+      begin();
     } catch {
+      if (!wanted()) return;
       planet = null;
       events.drawn(false);
       motion.openHome();
@@ -219,21 +210,29 @@ export function startStage(
     motion.arrive(place);
     wake();
   });
-  Promise.all([document.fonts.ready, motion.reduced && placed]).then(() => {
-    if (disposed) return;
-    resize();
-    paint();
-  });
 
   const input = listen(node, canvas, motion, wake, events.grabbing);
   const sizes = new ResizeObserver(resize);
   sizes.observe(node);
   sizes.observe(document.documentElement);
+  const nearby = new IntersectionObserver(
+    async ([entry]) => {
+      if (!entry.isIntersecting) return;
+      nearby.disconnect();
+      await Promise.all([document.fonts.ready, motion.reduced && placed]);
+      if (disposed) return;
+      resize();
+      paint();
+    },
+    { rootMargin: "75% 0px" },
+  );
+  nearby.observe(node);
   const views = new IntersectionObserver(
     ([entry]) => {
       visible = entry.isIntersecting;
-      if (entry.intersectionRatio >= 0.55) motion.begin(performance.now());
+      watched = entry.intersectionRatio >= 0.55;
       if (entry.intersectionRatio < 0.45) input.explore(false);
+      begin();
       wake();
     },
     { threshold: [0, 0.45, 0.55] },
@@ -246,13 +245,15 @@ export function startStage(
   theme.observe(document.documentElement, { attributeFilter: ["class"] });
   const lost = (event: Event) => {
     event.preventDefault();
+    attempt += 1;
     planet = null;
   };
   document.addEventListener("visibilitychange", wake);
   canvas.addEventListener("webglcontextlost", lost);
   canvas.addEventListener("webglcontextrestored", paint);
 
-  const act = (action: () => void) => () => {
+  const act = (action: () => void) => {
+    if (!planet) return;
     input.explore(true);
     action();
     wake();
@@ -264,14 +265,14 @@ export function startStage(
       act(() => {
         const { x, y } = motion.middle;
         motion.zoomBy(factor, x, y, true);
-      })(),
+      }),
     pan: (dx, dy) =>
       act(() => {
         const { x, y } = motion.middle;
         const place = motion.placeAt(x, y);
         motion.take();
         motion.drag(place, x + dx, y + dy, dx, dy);
-      })(),
+      }),
     openMiddle: () => {
       const { x, y } = motion.middle;
       openCell(motion.cellAt(x, y, Number.POSITIVE_INFINITY));
@@ -292,6 +293,7 @@ export function startStage(
       cancelAnimationFrame(request);
       input.stop();
       sizes.disconnect();
+      nearby.disconnect();
       views.disconnect();
       theme.disconnect();
       document.removeEventListener("visibilitychange", wake);

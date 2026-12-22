@@ -1,3 +1,4 @@
+import { phoneWidth } from "@/components/chat-camera";
 import {
   type Fonts,
   type Item,
@@ -7,8 +8,10 @@ import {
 } from "@/components/chat-layout";
 import { orbOf } from "@/components/chat-orb";
 import { slotSeconds, transcripts } from "@/components/chat-transcripts";
+import type { Work } from "@/components/chat-work";
 
-const atlasWidth = 2048;
+export const atlasWidth = 2048;
+export const textBand = 256;
 const atlasScale = 2;
 const pad = 6;
 const maxEvents = 17;
@@ -31,7 +34,8 @@ type Block = {
 };
 
 export type Atlas = {
-  text: HTMLCanvasElement;
+  text: (top: number) => HTMLCanvasElement;
+  textHeight: number;
   events: Float32Array;
   eventsWidth: number;
   lookup: Uint8Array;
@@ -46,7 +50,7 @@ function surface(width: number, height: number) {
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
-  const ctx = canvas.getContext("2d");
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
   if (!ctx) throw new Error("2d");
   return { canvas, ctx };
 }
@@ -98,11 +102,11 @@ function drawPreview(
   }
 }
 
-export function buildAtlas(
+export function* buildAtlas(
   layouts: Layout[],
   pills: number[],
   fonts: Fonts,
-): Atlas {
+): Work<Atlas> {
   const { ctx: ruler } = surface(1, 1);
   const blocks: Block[] = [];
   let x = 0;
@@ -139,6 +143,7 @@ export function buildAtlas(
   const lookup = new Uint8Array(lookupWidth * layouts.length * 4);
 
   for (const [row, layout] of layouts.entries()) {
+    yield;
     for (const [i, item] of layout.entries()) {
       const tool = item.kind === "tool";
       const text = place(
@@ -198,46 +203,52 @@ export function buildAtlas(
   }
   const placeholder = placeInput("Write a message");
 
-  const text = surface(atlasWidth, y + shelf);
-  text.ctx.fillRect(0, 0, atlasWidth, y + shelf);
-  text.ctx.fillStyle = "#fff";
-  for (const block of blocks) {
-    text.ctx.setTransform(atlasScale, 0, 0, atlasScale, block.x, block.y);
-    drawRows(text.ctx, block, 0, 0);
-  }
+  const textHeight = y + shelf;
+  const text = (top: number) => {
+    const { canvas, ctx } = surface(
+      atlasWidth,
+      Math.min(textBand, textHeight - top),
+    );
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#fff";
+    for (const block of blocks) {
+      const at = block.y - top;
+      const tall = block.rows.length * block.line * atlasScale;
+      if (at > canvas.height + pad || at + tall < -pad) continue;
+      ctx.setTransform(atlasScale, 0, 0, atlasScale, block.x, at);
+      drawRows(ctx, block, 0, 0);
+    }
+    return canvas;
+  };
 
   const previewHeight =
     Math.ceil(((tallest + 2 * previewMargin) * previewScale) / 16) * 16;
-  const previews = surface(previewWidth, previewHeight * layouts.length);
-  previews.ctx.fillStyle = "#000";
-  previews.ctx.fillRect(0, 0, previewWidth, previewHeight * layouts.length);
-  previews.ctx.globalCompositeOperation = "lighter";
+  const previewSize = previewWidth * previewHeight * 4;
+  const previews = new Uint8Array(previewSize * layouts.length);
+  const { ctx } = surface(previewWidth, previewHeight);
+  ctx.setTransform(
+    ...[previewScale, 0, 0, previewScale],
+    ...[0, previewMargin * previewScale],
+  );
   for (const [row, layout] of layouts.entries()) {
-    previews.ctx.setTransform(
-      previewScale,
-      0,
-      0,
-      previewScale,
-      0,
-      row * previewHeight + previewMargin * previewScale,
-    );
-    drawPreview(previews.ctx, layout, fonts);
+    ctx.globalCompositeOperation = "source-over";
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, -previewMargin, phoneWidth, tallest + 3 * previewMargin);
+    ctx.globalCompositeOperation = "lighter";
+    drawPreview(ctx, layout, fonts);
+    const { data } = ctx.getImageData(0, 0, previewWidth, previewHeight);
+    previews.set(data, row * previewSize);
+    yield;
   }
 
   return {
-    text: text.canvas,
+    text,
+    textHeight,
     events,
     eventsWidth,
     lookup,
     lookupWidth,
-    previews: new Uint8Array(
-      previews.ctx.getImageData(
-        0,
-        0,
-        previewWidth,
-        previewHeight * layouts.length,
-      ).data.buffer,
-    ),
+    previews,
     previewHeight,
     count: layouts.length,
     placeholder: [placeholder.x, placeholder.y, placeholder.width],

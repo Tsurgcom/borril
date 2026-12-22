@@ -25,6 +25,7 @@ const pullSeconds = 6;
 const landingSeconds = 0.42;
 const driftSpeed = 0.017;
 const everywhere = 40;
+const slowest = 0.008;
 
 type Flight = {
   from: View;
@@ -89,11 +90,11 @@ export class Motion {
   private quietSince = 0;
   private back = 0;
   private wanted: Cell | null = null;
+  private land: Land | null = null;
 
   constructor(
     readonly reduced: boolean,
-    place: Place,
-    private readonly land: Land,
+    private place: Place,
     private readonly onOpen: (cell: Cell) => void,
     private readonly onClose: () => void,
   ) {
@@ -113,19 +114,27 @@ export class Motion {
   private standAt(place: Place) {
     const lat = Math.max(-1.15, Math.min(1.15, place.lat));
     const near = { lat, lon: place.lon };
-    return this.land.nearest(near) ?? cellAt(near);
+    return this.land?.nearest(near) ?? cellAt(near);
+  }
+
+  settleOn(land: Land) {
+    this.land = land;
+    this.arrive(this.place);
   }
 
   arrive(place: Place) {
+    this.place = place;
     if (this.intro === "done" && !this.reduced) return;
     const { seconds } = phoneClock(this.home, this.time);
     this.home = this.standAt(place);
     this.focus = this.home;
     this.time = timeAt(this.home, seconds);
-    const { lat, lon } = this.reduced
-      ? this.land.outlook(this.home)
-      : this.home;
+    const { lat, lon } = this.reduced ? this.outlook : this.home;
     this.view = { ...this.view, lat, lon };
+  }
+
+  private get outlook(): Place {
+    return this.land?.outlook(this.home) ?? this.home;
   }
 
   get widest() {
@@ -160,7 +169,8 @@ export class Motion {
       !!this.zoom ||
       (this.intro === "done" && this.spread < everywhere) ||
       (this.line === "gone" && this.aside > 0) ||
-      Math.abs(this.velocity.lat) + Math.abs(this.velocity.lon) > 1e-8
+      Math.abs(this.velocity.lat) + Math.abs(this.velocity.lon) >
+        slowest * this.pixel
     );
   }
 
@@ -170,7 +180,7 @@ export class Motion {
   }
 
   get running() {
-    return !this.reduced && !this.paused;
+    return !this.reduced && !this.paused && this.intro !== "wait";
   }
 
   private get reading() {
@@ -377,7 +387,7 @@ export class Motion {
     this.intro = "done";
     this.flight = {
       from: { ...this.view },
-      to: { ...this.land.outlook(this.home), height: this.widest },
+      to: { ...this.outlook, height: this.widest },
       start: now,
       length: pullSeconds * 1000,
       lift: 0,
@@ -491,7 +501,7 @@ export class Motion {
 
   cellAt(x: number, y: number, reach = 16) {
     const place = this.placeAt(x, y);
-    if (!place) return null;
+    if (!place || !this.land) return null;
     const cell = cellAt(place);
     if (this.spread < 1) {
       const { row, col } = this.home;

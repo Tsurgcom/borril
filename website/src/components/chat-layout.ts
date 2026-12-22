@@ -6,6 +6,7 @@ import {
   timelines,
   transcripts,
 } from "@/components/chat-transcripts";
+import type { Work } from "@/components/chat-work";
 
 export const textLine = 21;
 export const toolLine = 20;
@@ -57,10 +58,15 @@ function wrapText(ctx: CanvasRenderingContext2D, text: string) {
   return [...rows, row];
 }
 
-export function layOut(ctx: CanvasRenderingContext2D, fonts: Fonts): Layout[] {
-  return timelines.map((events) => {
+export function* layOut(
+  ctx: CanvasRenderingContext2D,
+  fonts: Fonts,
+): Work<Layout[]> {
+  const layouts: Layout[] = [];
+  for (const events of timelines) {
+    yield;
     let top = 0;
-    return events.map((event) => {
+    const layout = events.map((event) => {
       const tool = event.kind === "tool";
       ctx.font = tool ? fonts.tool : fonts.bubble;
       const rows = tool ? [event.text] : wrapText(ctx, event.text);
@@ -74,7 +80,9 @@ export function layOut(ctx: CanvasRenderingContext2D, fonts: Fonts): Layout[] {
       top += height + messageGap;
       return item;
     });
-  });
+    layouts.push(layout);
+  }
+  return layouts;
 }
 
 export type Shown = {

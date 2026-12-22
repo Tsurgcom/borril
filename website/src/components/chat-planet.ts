@@ -3,88 +3,97 @@ import {
   lookupSeconds,
   lookupUnits,
   previewMargin,
-  previewWidth,
 } from "@/components/chat-atlas";
 import {
   type Cell,
-  cellsInRow,
-  type Frame,
+  fromView,
+  inner,
   period,
   phoneHeight,
   phoneWidth,
-  pitchX,
-  pitchY,
   radius,
   rowAngle,
-  rowCount,
   smooth,
   tanHalf,
   type Vec,
 } from "@/components/chat-camera";
-import { type Land, landHeight, landWidth } from "@/components/chat-land";
-import { fragmentSource, vertexSource } from "@/components/chat-shader";
-import { slotSeconds } from "@/components/chat-transcripts";
+import {
+  gather,
+  Places,
+  phonesInView,
+  type Shot,
+} from "@/components/chat-crowd";
+import type { Land } from "@/components/chat-land";
+import { Mesh } from "@/components/chat-mesh";
+import { type Palette, tones } from "@/components/chat-palette";
+import {
+  edgeFragment,
+  innerFragment,
+  markFragment,
+  markVertex,
+  surfaceVertex,
+} from "@/components/chat-shader";
+import {
+  bottomFragment,
+  farFragment,
+  logFragment,
+  near,
+  phoneVertex,
+  topFragment,
+} from "@/components/chat-shader-phone";
+import { loadTextures, textureNames } from "@/components/chat-textures";
+import { steps, Tiles } from "@/components/chat-tiles";
+import type { Work } from "@/components/chat-work";
 
-export type Palette = Record<
-  | "uBg"
-  | "uSea"
-  | "uGround"
-  | "uRim"
-  | "uShine"
-  | "uShade"
-  | "uCard"
-  | "uLine"
-  | "uPrimary"
-  | "uPrimaryFg"
-  | "uSecondary"
-  | "uSecondaryFg"
-  | "uMuted",
-  Vec
->;
+export type Scene = Shot & {
+  time: number;
+  scale: number;
+  pop: number;
+  focus: Cell;
+  dim: number;
+};
 
-export function readPalette(node: HTMLElement): Palette {
-  const style = getComputedStyle(node);
-  const canvas = document.createElement("canvas");
-  canvas.width = 1;
-  canvas.height = 1;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) throw new Error("2d");
-  const over = (names: string[], strength = 1): Vec => {
-    ctx.clearRect(0, 0, 1, 1);
-    for (const [i, name] of names.entries()) {
-      ctx.globalAlpha = i === 0 ? 1 : strength;
-      ctx.fillStyle = style.getPropertyValue(`--color-fd-${name}`).trim();
-      ctx.fillRect(0, 0, 1, 1);
-    }
-    const [r = 0, g = 0, b = 0] = ctx.getImageData(0, 0, 1, 1).data;
-    return [r / 255, g / 255, b / 255];
-  };
-  const [light, dark] = [["background"], ["foreground"]].map((name) =>
-    over(name),
-  );
-  const bright = light[1] > dark[1];
-  return {
-    uBg: over(["background"]),
-    uSea: over(["background", "primary"], 0.14),
-    uGround: over(["background", "primary"], 0.26),
-    uRim: over(["background", "primary"], 0.42),
-    uShine: bright ? light : dark,
-    uShade: bright ? dark : light,
-    uCard: over(["card"]),
-    uLine: over(["card", "border"]),
-    uPrimary: over(["primary"]),
-    uPrimaryFg: over(["primary-foreground"]),
-    uSecondary: over(["secondary"]),
-    uSecondaryFg: over(["secondary-foreground"]),
-    uMuted: over(["muted-foreground"]),
-  };
-}
+const sources = {
+  log: [phoneVertex(true), logFragment],
+  top: [phoneVertex(true), topFragment],
+  bottom: [phoneVertex(true), bottomFragment],
+  far: [phoneVertex(false), farFragment],
+  edge: [surfaceVertex(false), edgeFragment],
+  dotted: [surfaceVertex(true), innerFragment(true)],
+  plain: [surfaceVertex(true), innerFragment(false)],
+  mark: [markVertex, markFragment],
+} as const;
 
-function compile(gl: WebGL2RenderingContext) {
+type Name = keyof typeof sources;
+
+const names = Object.keys(sources) as Name[];
+
+const spans: Partial<Record<Name, [number, number]>> = {
+  far: [0, phoneHeight],
+  log: [60, 568],
+  top: [0, 70],
+  bottom: [568, phoneHeight],
+};
+
+const cost = {
+  shown: 1.9e-5,
+  edge: 0.052,
+  dotted: 0.03,
+  plain: 0.013,
+  far: 2.8e-5,
+  near: 1.5e-5,
+};
+
+type Layer = { places: Places; mesh: Mesh; programs: Name[] };
+
+const drawnInSoftware = /swiftshader|llvmpipe|softpipe|software|basic render/i;
+
+function compile(gl: WebGL2RenderingContext, name: Name) {
   const program = gl.createProgram();
+  const [vertex, fragment] = sources[name];
   for (const [type, source] of [
-    [gl.VERTEX_SHADER, vertexSource],
-    [gl.FRAGMENT_SHADER, fragmentSource],
+    [gl.VERTEX_SHADER, vertex],
+    [gl.FRAGMENT_SHADER, fragment],
   ] as const) {
     const shader = gl.createShader(type);
     if (!shader) throw new Error("shader");
@@ -92,47 +101,49 @@ function compile(gl: WebGL2RenderingContext) {
     gl.compileShader(shader);
     gl.attachShader(program, shader);
   }
-  gl.bindAttribLocation(program, 0, "corner");
   gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    const [, fragment] = gl.getAttachedShaders(program) ?? [];
-    throw new Error(
-      (fragment && gl.getShaderInfoLog(fragment)) || "Shader did not link",
-    );
-  }
   return program;
 }
 
-export type Scene = {
-  frame: Frame;
-  middle: { x: number; y: number };
-  time: number;
-  scale: number;
-  home: Cell;
-  pop: number;
-  front: number;
-  focus: Cell;
-  dim: number;
-};
-
-function fromView({ view }: Frame, { lat, lon }: Cell): Vec {
-  const across = Math.cos(lat);
-  const turn = lon - view.lon;
-  return [across * Math.sin(turn), Math.sin(lat), across * Math.cos(turn)];
+function markOn(
+  { frame, home, middle, scale, stage }: Scene,
+  height: number,
+): Vec {
+  const at = fromView(frame, home);
+  const way: Vec = [
+    at[0] * radius - frame.position[0],
+    at[1] * radius - frame.position[1],
+    at[2] * radius - frame.position[2],
+  ];
+  const pixel = (2 * tanHalf * inner(way, frame.forward)) / stage.height;
+  const facing = -inner(at, way) / Math.hypot(...way);
+  const tall = phoneHeight / pixel;
+  return [
+    (middle.x + inner(way, frame.right) / pixel) * scale,
+    height + (inner(way, frame.up) / pixel - middle.y) * scale,
+    smooth(0.02, 0.16, facing) * (1 - smooth(9, 24, tall)),
+  ];
 }
 
-const inner = (a: Vec, b: Vec) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-
 export class Planet {
+  software = false;
+  load = 25;
   private gl: WebGL2RenderingContext;
-  private program: WebGLProgram;
-  private places = new Map<string, WebGLUniformLocation | null>();
-  private units = 0;
+  private programs = new Map<Name, WebGLProgram>();
+  private patient: KHR_parallel_shader_compile | null;
+  private land: Land | null = null;
+  private tiles = new Tiles();
+  private far = new Places();
+  private near = new Places();
+  private sent = new Uint32Array(0);
+  private grid: Mesh;
+  private quad: Mesh;
+  private scene = new Float32Array(44);
+  private sceneBuffer: WebGLBuffer;
+  private paletteBuffer: WebGLBuffer;
 
   constructor(
     readonly canvas: HTMLCanvasElement,
-    atlas: Atlas,
-    land: Land,
     palette: Palette,
   ) {
     const gl = canvas.getContext("webgl2", {
@@ -143,196 +154,201 @@ export class Planet {
     });
     if (!gl) throw new Error("WebGL2 is not available");
     this.gl = gl;
-    this.program = compile(gl);
-    // biome-ignore lint/correctness/useHookAtTopLevel: a WebGL call
-    gl.useProgram(this.program);
+    this.patient = gl.getExtension("KHR_parallel_shader_compile");
+    this.sceneBuffer = this.uniforms(0, this.scene.byteLength);
+    this.paletteBuffer = this.uniforms(1, tones.length * 16);
+    this.grid = new Mesh(gl, steps);
+    this.quad = new Mesh(gl, 1);
     gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(
-      gl.ARRAY_BUFFER,
-      new Float32Array([-1, -1, 3, -1, -1, 3]),
-      gl.STATIC_DRAW,
-    );
     gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    this.upload(atlas, land);
-    gl.uniform1f(this.at("uR"), radius);
-    gl.uniform1f(this.at("uWidth"), 2 * Math.PI * radius);
-    gl.uniform1f(this.at("uRowAngle"), rowAngle);
-    gl.uniform1i(this.at("uRowCount"), rowCount);
-    gl.uniform2f(this.at("uPitch"), pitchX, pitchY);
-    gl.uniform2f(this.at("uPhone"), phoneWidth, phoneHeight);
-    gl.uniform1f(this.at("uSlot"), slotSeconds);
-    gl.uniform1f(this.at("uPeriod"), period);
-    gl.uniform1i(this.at("uChats"), atlas.count);
-    gl.uniform1f(this.at("uTanHalf"), tanHalf);
-    gl.uniform1f(this.at("uLookupSeconds"), lookupSeconds);
-    gl.uniform1f(this.at("uLookupUnits"), lookupUnits);
-    gl.uniform1f(this.at("uMargin"), previewMargin);
-    gl.uniform3f(this.at("uPlaceholder"), ...atlas.placeholder);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     this.setPalette(palette);
   }
 
-  private at(name: string) {
-    let place = this.places.get(name);
-    if (place === undefined) {
-      place = this.gl.getUniformLocation(this.program, name);
-      this.places.set(name, place);
+  compile() {
+    for (const name of names) this.programs.set(name, compile(this.gl, name));
+  }
+
+  *fill(atlas: Atlas, land: Land): Work<void> {
+    yield* loadTextures(this.gl, atlas, land);
+    this.land = land;
+  }
+
+  get compiled() {
+    const { gl, patient } = this;
+    if (!patient || gl.isContextLost()) return true;
+    return [...this.programs.values()].every((program) =>
+      gl.getProgramParameter(program, patient.COMPLETION_STATUS_KHR),
+    );
+  }
+
+  *prepare(atlas: Atlas): Work<void> {
+    const { gl } = this;
+    const about = gl.getExtension("WEBGL_debug_renderer_info");
+    const renderer = gl.getParameter(
+      about ? about.UNMASKED_RENDERER_WEBGL : gl.RENDERER,
+    );
+    this.software = drawnInSoftware.test(renderer);
+    for (const [name, program] of this.programs) {
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        const logs = (gl.getAttachedShaders(program) ?? []).map((shader) =>
+          gl.getShaderInfoLog(shader),
+        );
+        throw new Error(logs.join("\n") || "Shader did not link");
+      }
+      // biome-ignore lint/correctness/useHookAtTopLevel: a WebGL call
+      gl.useProgram(program);
+      for (const [i, block] of ["Scene", "Palette"].entries()) {
+        const index = gl.getUniformBlockIndex(program, block);
+        if (index !== gl.INVALID_INDEX) {
+          gl.uniformBlockBinding(program, index, i);
+        }
+      }
+      const at = (uniform: string) => gl.getUniformLocation(program, uniform);
+      for (const [unit, texture] of textureNames.entries()) {
+        gl.uniform1i(at(texture), unit);
+      }
+      gl.uniform2f(at("uSpan"), ...(spans[name] ?? [0, 0]));
+      gl.uniform1f(at("uLookupSeconds"), lookupSeconds);
+      gl.uniform1f(at("uLookupUnits"), lookupUnits);
+      gl.uniform1f(at("uMargin"), previewMargin);
+      gl.uniform3f(at("uPlaceholder"), ...atlas.placeholder);
+      yield;
     }
-    return place;
   }
 
-  private bind(name: string, target: number, smooth: boolean) {
-    const gl = this.gl;
-    gl.activeTexture(gl.TEXTURE0 + this.units);
-    gl.bindTexture(target, gl.createTexture());
-    gl.uniform1i(this.at(name), this.units);
-    this.units += 1;
-    const filter = smooth ? gl.LINEAR : gl.NEAREST;
-    gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, filter);
-    gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, filter);
-  }
-
-  private upload(atlas: Atlas, land: Land) {
-    const gl = this.gl;
-    const flat = gl.TEXTURE_2D;
-    const layers = gl.TEXTURE_2D_ARRAY;
-    const byte = gl.UNSIGNED_BYTE;
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-
-    this.bind("uText", flat, true);
-    gl.texImage2D(flat, 0, gl.R8, gl.RED, byte, atlas.text);
-    gl.generateMipmap(flat);
-    gl.texParameteri(flat, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-
-    this.bind("uPreviews", layers, true);
-    gl.texImage3D(
-      layers,
-      0,
-      gl.RGBA8,
-      previewWidth,
-      atlas.previewHeight,
-      atlas.count,
-      0,
-      gl.RGBA,
-      byte,
-      atlas.previews,
-    );
-    gl.generateMipmap(layers);
-    gl.texParameteri(layers, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-    const sharp = gl.getExtension("EXT_texture_filter_anisotropic");
-    if (sharp) {
-      const most = gl.getParameter(sharp.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
-      gl.texParameterf(
-        layers,
-        sharp.TEXTURE_MAX_ANISOTROPY_EXT,
-        Math.min(4, most),
-      );
-    }
-
-    const data = (
-      name: string,
-      format: [number, number, number],
-      width: number,
-      height: number,
-      pixels: ArrayBufferView,
-      smooth = false,
-    ) => {
-      this.bind(name, flat, smooth);
-      const [inside, outside, type] = format;
-      gl.texImage2D(flat, 0, inside, width, height, 0, outside, type, pixels);
-    };
-    const rows = Float32Array.from({ length: rowCount }, (_, row) =>
-      cellsInRow(row),
-    );
-    data(
-      "uEvents",
-      [gl.RGBA32F, gl.RGBA, gl.FLOAT],
-      atlas.eventsWidth,
-      atlas.count,
-      atlas.events,
-    );
-    data(
-      "uLookup",
-      [gl.RGBA8, gl.RGBA, byte],
-      atlas.lookupWidth,
-      atlas.count,
-      atlas.lookup,
-    );
-    data("uRows", [gl.R32F, gl.RED, gl.FLOAT], rowCount, 1, rows);
-    data(
-      "uLand",
-      [gl.R8, gl.RED, byte],
-      landWidth,
-      landHeight,
-      land.mask,
-      true,
-    );
-    gl.generateMipmap(flat);
-    gl.texParameteri(flat, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-    gl.texParameteri(flat, gl.TEXTURE_WRAP_S, gl.REPEAT);
-  }
-
-  private mark({ frame, home, middle, scale }: Scene): Vec {
-    const { height } = this.canvas;
-    const at = fromView(frame, home);
-    const way: Vec = [
-      at[0] * radius - frame.position[0],
-      at[1] * radius - frame.position[1],
-      at[2] * radius - frame.position[2],
-    ];
-    const depth = inner(way, frame.forward);
-    const pixel = (2 * tanHalf * depth) / height;
-    const facing = -inner(at, way) / Math.hypot(...way);
-    const tall = phoneHeight / pixel / scale;
-    return [
-      middle.x * scale + inner(way, frame.right) / pixel,
-      height - middle.y * scale + inner(way, frame.up) / pixel,
-      smooth(0.02, 0.16, facing) * (1 - smooth(9, 24, tall)),
-    ];
+  private uniforms(binding: number, size: number) {
+    const { gl } = this;
+    const buffer = gl.createBuffer();
+    gl.bindBufferBase(gl.UNIFORM_BUFFER, binding, buffer);
+    gl.bufferData(gl.UNIFORM_BUFFER, size, gl.DYNAMIC_DRAW);
+    return buffer;
   }
 
   setPalette(palette: Palette) {
-    for (const [name, color] of Object.entries(palette)) {
-      this.gl.uniform3f(this.at(name), ...color);
+    const { gl } = this;
+    const colors = tones.flatMap((tone) => [...palette[tone], 0]);
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.paletteBuffer);
+    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, new Float32Array(colors));
+  }
+
+  private setScene(scene: Scene, mark: Vec) {
+    const { gl } = this;
+    const { frame, middle, time, scale, home, pop, front, focus, dim } = scene;
+    const { position, altitude, forward, right, up } = frame;
+    const { lat, lon } = frame.view;
+    const reach = altitude * (2 * radius + altitude);
+    const rowAt = (lat + Math.PI / 2) / rowAngle;
+    const row = Math.floor(rowAt);
+    const turn = lon / (2 * Math.PI) - Math.floor(lon / (2 * Math.PI));
+    const coarse = Math.floor(turn * 4096) / 4096;
+    const { width, height } = this.canvas;
+    const eye: Vec = [
+      position[0],
+      position[1] - radius * Math.sin(lat),
+      position[2] - radius * Math.cos(lat),
+    ];
+    const fade = smooth(1, 1.4, radius / (Math.sqrt(reach) * tanHalf));
+    this.scene.set([
+      ...[...forward, (2 * tanHalf) / height],
+      ...[...right, scale],
+      ...[...up, time % period],
+      ...[...position, reach],
+      ...[...eye, fade],
+      ...[lat, Math.sin(lat), Math.cos(lat), front],
+      ...[...fromView(frame, home), pop],
+      ...[...mark, dim],
+      ...[row, rowAt - row, coarse, turn - coarse],
+      ...[middle.x * scale, height - middle.y * scale],
+      ...[width, height],
+      ...[home.row, home.col, focus.row, focus.col],
+    ]);
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.sceneBuffer);
+    gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.scene);
+  }
+
+  private use(name: Name) {
+    const program = this.programs.get(name);
+    // biome-ignore lint/correctness/useHookAtTopLevel: a WebGL call
+    if (program) this.gl.useProgram(program);
+  }
+
+  private send(layers: Layer[]) {
+    const { gl } = this;
+    const total = layers.reduce(
+      (sum, { places, mesh }) => sum + places.count * mesh.corners,
+      0,
+    );
+    if (total > this.sent.length) this.sent = new Uint32Array(total * 2);
+    const { sent } = this;
+    let at = 0;
+    for (const { places, mesh } of layers) {
+      const { spots, count } = places;
+      for (let i = 0; i < count; i++) {
+        for (let n = 0; n < mesh.corners; n++) sent[at++] = spots[i];
+      }
     }
+    gl.bufferData(gl.ARRAY_BUFFER, sent.subarray(0, total), gl.DYNAMIC_DRAW);
+  }
+
+  private crowd(scene: Scene, land: Land) {
+    const { far, near: close, tiles } = this;
+    const { scale, stage } = scene;
+    let covered = 0;
+    far.count = 0;
+    close.count = 0;
+    if (phonesInView(scene)) {
+      gather(scene, land, (spots, nearest, widest) => {
+        covered += (spots.length * phoneWidth * phoneHeight) / nearest / widest;
+        if (nearest * 0.9 * near.from < scale) close.add(spots);
+        if (widest * 1.8 * near.to > scale) far.add(spots);
+      });
+    }
+    const area = stage.width * stage.height;
+    const most = 0.76 * area;
+    const each = far.count > close.count ? cost.far : cost.near;
+    this.load =
+      area * cost.shown +
+      tiles.edge.count * cost.edge +
+      tiles.dotted.count * cost.dotted +
+      tiles.plain.count * cost.plain +
+      Math.min(most, covered) * each;
   }
 
   draw(scene: Scene) {
-    const { frame, middle, time, scale, home, pop, front, focus, dim } = scene;
-    const gl = this.gl;
-    if (gl.isContextLost()) return;
-    const { width, height } = this.canvas;
-    const { lat, lon } = frame.view;
-    gl.viewport(0, 0, width, height);
-    gl.uniform2f(this.at("uRes"), width, height);
-    gl.uniform1f(this.at("uScale"), scale);
-    gl.uniform3f(this.at("uPos"), ...frame.position);
-    gl.uniform1f(this.at("uAlt"), frame.altitude);
-    gl.uniform3f(this.at("uForward"), ...frame.forward);
-    gl.uniform3f(this.at("uRight"), ...frame.right);
-    gl.uniform3f(this.at("uUp"), ...frame.up);
-    gl.uniform3f(this.at("uLat"), lat, Math.sin(lat), Math.cos(lat));
-    const rowAt = (lat + Math.PI / 2) / rowAngle;
-    const row = Math.floor(rowAt);
-    gl.uniform2f(this.at("uRowAt"), row, rowAt - row);
-    const turn = lon / (2 * Math.PI) - Math.floor(lon / (2 * Math.PI));
-    const coarse = Math.floor(turn * 4096) / 4096;
-    gl.uniform2f(this.at("uTurn"), coarse, turn - coarse);
-    gl.uniform2f(
-      this.at("uMiddle"),
-      middle.x * scale,
-      height - middle.y * scale,
-    );
-    gl.uniform1f(this.at("uTime"), time % period);
-    gl.uniform2i(this.at("uHome"), home.row, home.col);
-    gl.uniform3f(this.at("uHomeAt"), ...fromView(frame, home));
-    gl.uniform1f(this.at("uPop"), pop);
-    gl.uniform1f(this.at("uFront"), front);
-    gl.uniform3f(this.at("uMark"), ...this.mark(scene));
-    gl.uniform2i(this.at("uFocus"), focus.row, focus.col);
-    gl.uniform1f(this.at("uDim"), dim);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const { gl, canvas, tiles, land, grid, quad } = this;
+    if (!land || gl.isContextLost()) return;
+    const mark = markOn(scene, canvas.height);
+    this.setScene(scene, mark);
+    tiles.lay(scene);
+    this.crowd(scene, land);
+
+    const layers: Layer[] = [
+      { places: tiles.edge, mesh: grid, programs: ["edge"] },
+      { places: tiles.plain, mesh: grid, programs: ["plain"] },
+      { places: tiles.dotted, mesh: grid, programs: ["dotted"] },
+      { places: this.far, mesh: quad, programs: ["far"] },
+      { places: this.near, mesh: quad, programs: ["log", "top", "bottom"] },
+    ];
+    this.send(layers);
+    gl.viewport(0, 0, canvas.width, canvas.height);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.disable(gl.BLEND);
+    let start = 0;
+    for (const { places, mesh, programs } of layers) {
+      if (mesh === quad) gl.enable(gl.BLEND);
+      if (!places.count) continue;
+      const size = mesh.hold(places.count);
+      gl.vertexAttribIPointer(0, 2, gl.UNSIGNED_SHORT, 0, start);
+      start += places.count * mesh.corners * 4;
+      for (const name of programs) {
+        this.use(name);
+        gl.drawElements(gl.TRIANGLES, size, gl.UNSIGNED_INT, 0);
+      }
+    }
+    if (mark[2] > 0) {
+      this.use("mark");
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    }
   }
 }
