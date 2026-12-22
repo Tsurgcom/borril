@@ -7,7 +7,7 @@ Python apps install [one package](#python-sdk). Rust apps add the [Rust crates](
 
 ## Python SDK
 
-You need Python 3.10 or later on Linux, x86-64 or ARM64 with glibc 2.35 or newer. On other Linux systems, use the [installer](#command-line) with `--python`.
+You need Python 3.10 or later on Linux, x86-64 or ARM64, with glibc 2.35 or newer. That includes Ubuntu 22.04 and Debian 12, but not Alpine.
 
 ```bash tab="uv"
 uv add borril
@@ -17,7 +17,7 @@ uv add borril
 python -m pip install borril
 ```
 
-That's all: the package also brings the daemon your agents run in and the `borril` command, at the same version.
+The package includes the daemon your agents run in and the `borril` command.
 
 To update, run `uv add --upgrade borril`.
 
