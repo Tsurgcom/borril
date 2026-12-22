@@ -211,9 +211,9 @@ def _default_socket_path() -> str:
 def attach_socket_path(db_path: str | Path) -> str:
     """Returns the attach socket of the process that holds a SQLite database.
 
-    The socket lives in ``$XDG_RUNTIME_DIR/borril``, else in ``/tmp/borril-UID``, and is
-    named after a hash of the database's canonical path, the same way ``borrild`` and the
-    ``borril`` CLI name it.
+    The socket lives in `$XDG_RUNTIME_DIR/borril`, else in `/tmp/borril-UID`, and is
+    named after a hash of the database's canonical path, the same way `borrild` and the
+    `borril` CLI name it.
 
     Args:
         db_path: The database file.
@@ -222,7 +222,7 @@ def attach_socket_path(db_path: str | Path) -> str:
         The socket's path.
 
     Raises:
-        FileNotFoundError: If the database does not exist.
+        FileNotFoundError: The database does not exist.
     """
     import hashlib
 
@@ -245,12 +245,12 @@ def attach(
     label: Optional[str] = None,
     rpc_timeout: float = 30.0,
 ) -> "BorrilClient":
-    """Returns a client of the process that holds a SQLite database, such as a running app or ``borril repl``.
+    """Returns a client of the process that holds a SQLite database, such as a running app or `borril repl`.
 
     The client joins that process's agents: it can send and steer messages, answer
     approvals, undo and redo, switch models and follow every event with
-    :meth:`BorrilClient.watch`, but never register tools, templates or plugins. Connect
-    it with ``async with``.
+    `BorrilClient.watch`, but never register tools, templates or plugins. Connect
+    it with `async with`.
 
     Args:
         db_path: The database the other process holds.
@@ -262,7 +262,7 @@ def attach(
         A client that is not connected yet.
 
     Raises:
-        FileNotFoundError: If the database does not exist.
+        FileNotFoundError: The database does not exist.
     """
     return BorrilClient(
         socket=attach_socket_path(db_path),
@@ -3122,17 +3122,18 @@ class BorrilClient:
 
         Turns started by any client, scheduled and proactive turns, compaction, answers to
         approvals and permission mode changes all arrive, as the runtime's events
-        with a ``type`` such as ``"message_delta"`` or ``"interaction_answered"``.
+        with a `type` such as `"message_delta"` or `"interaction_answered"`.
 
         Args:
-            instance_id: The instance to follow, as ``"template:key"``.
+            instance_id: The instance to follow, as `template_id:key`.
 
         Yields:
             A `WatchEvent` for each live update until the connection closes
             or you call `aclose()`.
 
         Raises:
-            BorrilRpcError: If the daemon refuses, such as when the instance id is malformed.
+            BorrilRpcError: The daemon refused, for example because the instance
+                id is malformed.
         """
         watch = _WatchSlot(queue=asyncio.Queue())
         self._watches.setdefault(instance_id, []).append(watch)
@@ -3753,8 +3754,8 @@ class BorrilClient:
             The created schedule.
 
         Raises:
-            ValueError: If both `at` and `delay` are given, or none of the three.
-            BorrilRpcError: If the daemon rejects the schedule, for example because the
+            ValueError: Both `at` and `delay` are given, or none of the three.
+            BorrilRpcError: The daemon rejected the schedule, for example because the
                 template is not registered or the interval is under one second.
         """
         params: dict[str, Any] = {
@@ -4400,7 +4401,7 @@ class BorrilClient:
 
         Args:
             key: The user's session key.
-            cap_usd: The cap in dollars, `UNLIMITED` to lift it, or None to
+            cap_usd: The cap in dollars, `UNLIMITED` to lift it, or `None` to
                 remove the override so the daemon's limit applies again.
 
         Returns:
@@ -4492,7 +4493,7 @@ class BorrilClient:
             `"suspended"` or `"disabled"`) or `"failed"` (with `error`).
 
         Raises:
-            BorrilRpcError: If the template is not registered or `context` is
+            BorrilRpcError: The template is not registered or `context` is
                 too long.
         """
         params: dict[str, Any] = {"template_id": template_id, "key": key}
@@ -4704,21 +4705,21 @@ class BorrilClient:
         pinned: bool = False,
         expected_rev: Optional[str] = None,
     ) -> NotebookDoc:
-        """Creates or replaces a document in a session's notebook as the user/host.
+        """Creates or replaces a document in a session's notebook as the user or host.
 
-        When the session is mid-epoch and this call edits, pins, or unpins a
-        pinned document, the daemon injects an append-only masked diff into
-        Layer 3 without mutating Layer 2.
+        When a loaded session edits, pins or unpins a pinned document, the model
+        sees the change as an appended diff, and the prompt it already has cached
+        stays as it is.
 
         Args:
             instance_id: Instance as `template_id:key`.
             path: Document path inside the notebook, with or without `%/`.
-            content: Full UTF-8 document text.
-            pinned: Whether to pin this document into Layer 2 epoch baselines.
-            expected_rev: Optional optimistic concurrency guard. Pass `""` for
-                create-only (fails if the document already exists), or the
-                8-character `rev` from a prior read to fail if the model or
-                another writer modified the document concurrently.
+            content: The whole document text.
+            pinned: Keep the document in the agent's context at all times.
+            expected_rev: Store only when the document is still at this
+                revision. `""` only creates and fails if the document exists;
+                the 8-character `rev` of an earlier read fails if the model or
+                another writer changed the document since.
 
         Returns:
             The stored `NotebookDoc`.
@@ -4766,11 +4767,11 @@ class BorrilClient:
         instance_id: str,
         prefix: Optional[str] = None,
     ) -> list[NotebookEntry]:
-        """Lists notebook document metadata for one session in path order.
+        """Lists the documents of a session's notebook in path order, without their text.
 
         Args:
             instance_id: Instance as `template_id:key`.
-            prefix: Optional directory or path prefix to filter by.
+            prefix: Only documents under this directory or path prefix.
 
         Returns:
             Matching `NotebookEntry` objects sorted by path.
@@ -4797,7 +4798,7 @@ class BorrilClient:
         return [NotebookDoc.from_wire(d) for d in res.get("docs", [])]
 
     async def notebook_usage(self, instance_id: str) -> NotebookUsage:
-        """Returns aggregate document count and byte usage for one session's notebook.
+        """Returns how many documents a session's notebook holds and how large they are.
 
         Args:
             instance_id: Instance as `template_id:key`.
