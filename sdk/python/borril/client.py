@@ -12,8 +12,8 @@ import signal
 import socket
 import stat
 import struct
-import sysconfig
 import sys
+import sysconfig
 import unicodedata
 import uuid
 from collections import deque
