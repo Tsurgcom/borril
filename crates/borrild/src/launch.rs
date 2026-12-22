@@ -751,6 +751,9 @@ async fn register_providers(
     let mut loaded = Vec::new();
     for mut info in catalog.providers() {
         if !credentials.registers(&info, builtin_provider_ids.contains(&info.id)) {
+            if let Some(remedy) = credentials.remedy(&info) {
+                runtime.explain_missing_provider(&info.id, remedy);
+            }
             continue;
         }
         if let crate::ProviderCredentials::Given(given) = credentials

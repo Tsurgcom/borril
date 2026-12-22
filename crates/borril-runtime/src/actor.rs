@@ -5647,7 +5647,10 @@ async fn resolve_provider_for_id(
 ) -> Result<Arc<dyn ModelProvider>, RuntimeError> {
     registered_provider_for_id(provider_id, handles)
         .await
-        .ok_or_else(|| RuntimeError::UnknownProvider(provider_id.to_string()))
+        .ok_or_else(|| match handles.runtime.upgrade() {
+            Some(rt) => rt.missing_provider(provider_id),
+            None => RuntimeError::UnknownProvider(provider_id.to_string()),
+        })
 }
 
 async fn registered_provider_for_id(

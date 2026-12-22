@@ -157,6 +157,26 @@ impl ProviderCredentials {
         key_present || self.has_base_url(info) || (!builtin && !info.base_url.trim().is_empty())
     }
 
+    /// What to do so that this source [registers](Self::registers) `info`: set a variable of
+    /// the process environment, or run `borril connect` when the host gives the credentials.
+    /// `None` when neither helps.
+    pub fn remedy(&self, info: &ProviderInfo) -> Option<String> {
+        let needs_key = requires_api_key(info);
+        let vars = if needs_key {
+            &info.api_key_env
+        } else {
+            &info.base_url_env
+        };
+        if vars.is_empty() {
+            return None;
+        }
+        Some(match self {
+            Self::Given(_) if needs_key => format!("run `borril connect {}`", info.id),
+            Self::Given(_) => format!("run `borril connect {} --base-url URL`", info.id),
+            Self::Environment => format!("set {}", vars.join(" or ")),
+        })
+    }
+
     /// Whether this source has a base URL for `info`.
     pub fn has_base_url(&self, info: &ProviderInfo) -> bool {
         self.present(info, &info.base_url_env)
@@ -255,6 +275,31 @@ mod tests {
             std::env::var("PATH").ok()
         );
         assert!(!format!("{source:?}").contains("secret-value"));
+    }
+
+    #[test]
+    fn the_remedy_names_what_each_source_reads() {
+        let catalog = ModelCatalog::with_builtin_defaults();
+        let openai = catalog.provider("openai").unwrap();
+        let vllm = catalog.provider("vllm").unwrap();
+        let ollama = catalog.provider("ollama").unwrap();
+        let mut given = GivenCredentials::new();
+        given.set_key("anthropic", "sk-ant-secret-value-123456");
+        let given = ProviderCredentials::Given(given);
+        let environment = ProviderCredentials::Environment;
+        for (source, info, remedy) in [
+            (&environment, &openai, "set OPENAI_API_KEY"),
+            (&environment, &vllm, "set VLLM_URL"),
+            (&environment, &ollama, "set OLLAMA_URL"),
+            (&given, &openai, "run `borril connect openai`"),
+            (
+                &given,
+                &ollama,
+                "run `borril connect ollama --base-url URL`",
+            ),
+        ] {
+            assert_eq!(source.remedy(info).as_deref(), Some(remedy));
+        }
     }
 
     #[test]

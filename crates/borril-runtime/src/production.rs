@@ -40,15 +40,17 @@ impl BorrilRuntime {
             .await
             .contains_key(&model.provider)
         {
-            let missing_key = catalog
-                .provider(&model.provider)
-                .map(|info| info.api_key_env)
-                .filter(|env| !env.is_empty());
-            return Err(refused(match missing_key {
-                Some(env) => format!(
-                    "agent '{agent}' uses provider '{}' for its {role}, which has no credentials: set {}",
+            let remedy = self.inner().provider_remedy(&model.provider).or_else(|| {
+                catalog
+                    .provider(&model.provider)
+                    .map(|info| info.api_key_env)
+                    .filter(|env| !env.is_empty())
+                    .map(|env| format!("set {}", env.join(" or ")))
+            });
+            return Err(refused(match remedy {
+                Some(remedy) => format!(
+                    "agent '{agent}' uses provider '{}' for its {role}, which has no credentials: {remedy}",
                     model.provider,
-                    env.join(" or ")
                 ),
                 None => format!(
                     "agent '{agent}' uses provider '{}' for its {role}, which is not registered",

@@ -2739,6 +2739,59 @@ async fn c3_and_m9_virtual_time_tool_timeout_and_cancel_scope_tree_vs_turn() {
     rt2.shutdown().await;
 }
 
+#[tokio::test]
+async fn a_catalog_provider_without_its_key_names_the_variable_to_set() {
+    let catalog = ModelCatalog::with_builtin_defaults();
+    catalog
+        .merge_json_str(
+            r#"{
+                "providers": {
+                    "keyed": {
+                        "api": "openai_chat",
+                        "base_url": "https://models.example.com/v1",
+                        "api_key_env": ["BORRIL_TEST_UNSET_KEY", "BORRIL_TEST_UNSET_TOKEN"]
+                    },
+                    "local": {
+                        "api": "openai_chat",
+                        "base_url": "http://127.0.0.1:9/v1",
+                        "base_url_env": ["BORRIL_TEST_UNSET_URL"]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+    let rt = BorrilRuntime::builder()
+        .catalog(catalog)
+        .providers_from_catalog()
+        .build()
+        .await
+        .unwrap();
+    for (model, expected) in [
+        (
+            "keyed/m1",
+            "provider 'keyed' is not set up: set BORRIL_TEST_UNSET_KEY or BORRIL_TEST_UNSET_TOKEN",
+        ),
+        (
+            "local/m1",
+            "provider 'local' is not set up: set BORRIL_TEST_UNSET_URL",
+        ),
+        ("nowhere/m1", "provider 'nowhere' is not registered"),
+    ] {
+        let refused = rt
+            .register_agent(AgentDef::new("a").model(model))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.to_string(), expected);
+    }
+
+    rt.register_provider(Arc::new(ScriptedProvider::new("keyed", vec![])))
+        .await;
+    rt.register_agent(AgentDef::new("a").model("keyed/m1"))
+        .await
+        .unwrap();
+    rt.shutdown().await;
+}
+
 fn failed_turn(result: Result<TurnResult, RuntimeError>) -> TurnResult {
     match result {
         Err(RuntimeError::TurnFailed(result)) => *result,

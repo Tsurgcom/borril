@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import os
 import unittest
+from unittest import mock
 
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer
 from test_tools_and_skills import text_reply
@@ -17,6 +19,22 @@ class TestProviderSpec(unittest.TestCase):
             extra_headers=[("Authorization", "Bearer sk-secret")],
         )
         self.assertNotIn("sk-secret", repr(spec))
+
+
+class TestMissingKeyAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
+    async def test_a_builtin_provider_without_its_key_names_the_variable(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "OPENAI_API_KEY"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            with self.assertRaises(BorrilRpcError) as refused:
+                async with Agent(
+                    model="openai/gpt-5", name="keyless", borrild_bin=BORRILD_BIN
+                ) as agent:
+                    await agent.run("Hello.")
+        self.assertEqual(refused.exception.code, -32002)
+        self.assertEqual(
+            refused.exception.message,
+            "provider 'openai' is not set up: set OPENAI_API_KEY",
+        )
 
 
 class TestModelSwitchingAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):

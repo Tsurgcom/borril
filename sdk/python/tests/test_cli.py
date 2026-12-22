@@ -679,6 +679,10 @@ class TestRun(unittest.TestCase):
     def test_usage_errors_exit_two(self) -> None:
         cases = [
             (["-m", "hi", "--model", "no_such_provider/x"], "is not registered"),
+            (
+                ["-m", "hi", "--model", "openai/gpt-5"],
+                "provider 'openai' is not set up: run `borril connect openai`",
+            ),
             (["-m", "hi", "--model", "plain"], "provider/model"),
             (
                 ["-m", "hi", "--db", str(self.dir / "missing" / "a.db")],

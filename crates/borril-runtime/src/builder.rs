@@ -415,6 +415,18 @@ impl RuntimeBuilder {
                 if should_register && let Ok(p) = build_provider_from_env(&info, &catalog) {
                     registered_provider_ids.push(p.id().to_string());
                     rt.register_provider(p).await;
+                } else if !should_register {
+                    let missing = if requires_api_key {
+                        &info.api_key_env
+                    } else {
+                        &info.base_url_env
+                    };
+                    if !missing.is_empty() {
+                        rt.explain_missing_provider(
+                            &info.id,
+                            format!("set {}", missing.join(" or ")),
+                        );
+                    }
                 }
             }
         }
@@ -492,8 +504,10 @@ impl BorrilRuntime {
     /// # Errors
     ///
     /// Returns [`RuntimeError::Validation`] if the agent names no model or provider, a tool it
-    /// carries conflicts with a registered one, or a plugin it enables is unknown, and
-    /// [`RuntimeError::UnknownProvider`] if its model names a provider that is not registered.
+    /// carries conflicts with a registered one, or a plugin it enables is unknown,
+    /// [`RuntimeError::ProviderNotSetUp`] if its model's provider lacks its API key, and
+    /// [`RuntimeError::UnknownProvider`] if its model names any other provider that is not
+    /// registered.
     ///
     /// # Examples
     ///

@@ -3674,7 +3674,8 @@ fn runtime_rpc_error(e: RuntimeError) -> RpcError {
         RuntimeError::Validation(message) => RpcError::validation(message.clone()),
         RuntimeError::NotFound(_)
         | RuntimeError::UnknownTemplate(_)
-        | RuntimeError::UnknownProvider(_)        | RuntimeError::Deleting(_)
+        | RuntimeError::UnknownProvider(_)
+        | RuntimeError::ProviderNotSetUp { .. }        | RuntimeError::Deleting(_)
         | RuntimeError::Draining
         | RuntimeError::InvalidResume { .. }
         | RuntimeError::SubagentNotAllowed { .. }

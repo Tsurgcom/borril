@@ -480,7 +480,8 @@ impl BorrilRuntime {
     /// `switch_confirm_context_tokens` limit, so the next turn would re-send it uncached; repeat
     /// with [`switch_model_confirmed`](Self::switch_model_confirmed). Returns
     /// [`RuntimeError::UnknownTemplate`] and
-    /// [`RuntimeError::UnknownProvider`] for unregistered templates and providers, and
+    /// [`RuntimeError::UnknownProvider`] for unregistered templates and providers,
+    /// [`RuntimeError::ProviderNotSetUp`] for a provider without its API key, and
     /// [`RuntimeError::Store`] if the store rejects the write.
     ///
     /// # Examples
@@ -752,7 +753,7 @@ impl BorrilRuntime {
             .inner()
             .get_provider(&choice.provider)
             .await
-            .ok_or_else(|| RuntimeError::UnknownProvider(choice.provider.clone()))?;
+            .ok_or_else(|| self.inner().missing_provider(&choice.provider))?;
         let stored = (choice != spec.model_policy.primary).then_some(choice.clone());
         if let Some(record) = self.store().subagent(&instance_id.key).await?
             && record.template_id == instance_id.template_id

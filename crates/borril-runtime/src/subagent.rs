@@ -748,7 +748,7 @@ impl RuntimeInner {
         let provider = self
             .get_provider(provider_id)
             .await
-            .ok_or_else(|| RuntimeError::UnknownProvider(provider_id.clone()))?;
+            .ok_or_else(|| self.missing_provider(provider_id))?;
         Ok(ChildRun {
             record,
             input,
@@ -1826,7 +1826,7 @@ impl ChildLoop {
         self.rt
             .get_provider(provider_id)
             .await
-            .ok_or_else(|| RuntimeError::UnknownProvider(provider_id.to_string()))
+            .ok_or_else(|| self.rt.missing_provider(provider_id))
     }
 
     fn brief_delivered(&self, state: &InstanceState) -> bool {

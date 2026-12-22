@@ -152,6 +152,15 @@ pub enum RuntimeError {
     UnknownTemplate(String),
     #[error("provider '{0}' is not registered")]
     UnknownProvider(String),
+    /// The provider is known but was not registered, because its API key or base URL is
+    /// missing.
+    #[error("provider '{provider}' is not set up: {remedy}")]
+    ProviderNotSetUp {
+        /// The provider's ID.
+        provider: String,
+        /// What to do about it, such as `set OPENAI_API_KEY`.
+        remedy: String,
+    },
     #[error("{0}")]
     Validation(String),
     #[error("template '{parent}' does not allow spawning subagent '{child}'")]
@@ -353,6 +362,7 @@ pub(crate) struct RuntimeInner {
     templates_changed: Notify,
     recovery_pass: Mutex<()>,
     pub(crate) providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
+    provider_remedies: StdMutex<HashMap<String, String>>,
     pub(crate) search_backend: RwLock<Option<Arc<dyn crate::search::SearchBackend>>>,
     pub(crate) tools: Arc<RwLock<GlobalTools>>,
     pub(crate) gates: RwLock<HashMap<String, Arc<dyn VerifierGateHandler>>>,
@@ -842,6 +852,22 @@ impl RuntimeInner {
         self.providers.read().await.get(provider_id).cloned()
     }
 
+    pub(crate) fn provider_remedy(&self, provider_id: &str) -> Option<String> {
+        self.provider_remedies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(provider_id)
+            .cloned()
+    }
+
+    pub(crate) fn missing_provider(&self, provider_id: &str) -> RuntimeError {
+        let provider = provider_id.to_string();
+        match self.provider_remedy(provider_id) {
+            Some(remedy) => RuntimeError::ProviderNotSetUp { provider, remedy },
+            None => RuntimeError::UnknownProvider(provider),
+        }
+    }
+
     pub(crate) fn spawn_background_task<F>(&self, fut: F)
     where
         F: std::future::Future<Output = ()> + Send + 'static,
@@ -1195,7 +1221,7 @@ impl RuntimeInner {
             .await
             .get(provider_id)
             .cloned()
-            .ok_or_else(|| RuntimeError::UnknownProvider(provider_id.clone()))?;
+            .ok_or_else(|| self.missing_provider(provider_id))?;
 
         let cfg = self.config_snapshot();
         let hydrated = match self
@@ -1478,6 +1504,7 @@ impl BorrilRuntime {
                     templates_changed: Notify::new(),
                     recovery_pass: Mutex::new(()),
                     providers: RwLock::new(HashMap::new()),
+                    provider_remedies: StdMutex::new(HashMap::new()),
                     search_backend: RwLock::new(None),
                     tools: Arc::new(RwLock::new(GlobalTools {
                         handlers: builtin_tools,
@@ -2054,6 +2081,27 @@ impl BorrilRuntime {
         self.inner.bump_registry_generation();
     }
 
+    /// Says how to set up a provider the host knows but did not register, such as one whose
+    /// API key is missing.
+    ///
+    /// Until `provider_id` is registered, what needs it fails with
+    /// [`RuntimeError::ProviderNotSetUp`] and this `remedy`, instead of
+    /// [`RuntimeError::UnknownProvider`]. `remedy` is an instruction, such as
+    /// `set OPENAI_API_KEY`, and is shown to users, so never put a key in it.
+    /// [`RuntimeBuilder::providers_from_catalog`](crate::RuntimeBuilder::providers_from_catalog)
+    /// calls this for each provider it skips.
+    pub fn explain_missing_provider(
+        &self,
+        provider_id: impl Into<String>,
+        remedy: impl Into<String>,
+    ) {
+        self.inner
+            .provider_remedies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(provider_id.into(), remedy.into());
+    }
+
     pub async fn list_providers(&self) -> Vec<ProviderSummary> {
         let map = self.inner.providers.read().await;
         let mut out: Vec<ProviderSummary> = map
@@ -2343,7 +2391,7 @@ impl BorrilRuntime {
         let provider_id = &template.model_policy.primary.provider;
         if !self.inner.providers.read().await.contains_key(provider_id) {
             self.check_production_template(&template).await?;
-            return Err(RuntimeError::UnknownProvider(provider_id.clone()));
+            return Err(self.inner.missing_provider(provider_id));
         }
         self.inner
             .config_snapshot()
