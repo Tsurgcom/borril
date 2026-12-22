@@ -119,33 +119,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The stream ends after its terminal event: a completed or failed turn, or a suspension.
 
-- **Python.** `session.stream(...)` returns a `TurnStream`. The turn starts when you begin iterating, and `async with` guarantees cleanup.
-- **TypeScript.** `session.stream(...)` returns a `TurnStream` too, and `for await` closes it when you leave the loop. Each event has a `type`, such as `"text_delta"`, that narrows it to its class; `instanceof TextDelta` works as well.
-- **Rust.** `Session::send` starts the turn and returns a `TurnStream`, a `futures::Stream` of `AgentEvent`. `TurnStream::collect_result()` drains it and returns the `TurnResult`, which is what `Session::run` does.
+<Language only="python">
 
-### Other ways to open a stream
+- The turn starts when you begin iterating, and `async with` closes the stream when you leave the block.
+- `agent.stream(message, session="user-42")` is a shortcut for `agent.session("user-42").stream(message)`.
+- `session.resume_stream(...)` streams a resumed turn, and `session.submit_stream(...)` a typed line that may hold slash commands.
 
-- `agent.stream(message, session="user-42")`, or `agent.stream(message, { session: "user-42" })` in TypeScript, is a shortcut for `agent.session("user-42").stream(message)`.
-- `session.resume_stream(...)` (`resumeStream`) streams a resumed turn.
-- `session.submit_stream(...)` (`submitStream`) streams a typed line that may hold slash commands.
+</Language>
+
+<Language only="typescript">
+
+- The turn starts when you begin iterating, and `for await` closes the stream when you leave the loop.
+- An event's `type`, such as `"text_delta"`, narrows it to its class. `instanceof TextDelta` works as well.
+- `agent.stream(message, { session: "user-42" })` is a shortcut for `agent.session("user-42").stream(message)`.
+- `session.resumeStream(...)` streams a resumed turn, and `session.submitStream(...)` a typed line that may hold slash commands.
+
+</Language>
+
+<Language only="rust">
+
+`Session::send` starts the turn and returns a `TurnStream`, a `futures::Stream` of `AgentEvent`. `TurnStream::collect_result()` drains it and returns the `TurnResult`, which is what `Session::run` does.
+
+</Language>
 
 ## Events
 
-Use the [event table](/docs/concepts/events#event-types) to match Python, TypeScript and Rust events and check which ones replay. For payloads, see the event classes in [Python](/docs/reference/python/events) and [TypeScript](/docs/reference/typescript/events), and the [Rust runtime](/docs/reference/rust/runtime).
+The [event table](/docs/concepts/events#event-types) lists every event and which ones replay, and the <Language only="python">[events reference](/docs/reference/python/events)</Language><Language only="typescript">[events reference](/docs/reference/typescript/events)</Language><Language only="rust">[runtime reference](/docs/reference/rust/runtime)</Language> their fields.
 
-Python and TypeScript wrap unrecognized events in `RawEvent`. Check the event's own name, `type` in Python and `eventType` in TypeScript, and its `data` before deciding what to display.
+<Language only="python typescript">
+
+An event your version of the SDK doesn't know arrives as a `RawEvent`, with its name in <Language only="python">`type`</Language><Language only="typescript">`eventType`</Language> and its `data`. Ignore the ones you don't handle.
+
+</Language>
 
 ### Rendering rules
 
-- **Treat the final text as the answer.** A failed model call may be retried after some text already streamed. In Python and TypeScript, `TextDelta.stream_gen` (`streamGen`) increases for the new attempt and a `Retrying` event arrives; discard the partial text when either happens. In Rust, `StreamReset` and `Retrying` mean the same. `TurnCompleted.text` (or `TurnResult.text`) is always the committed answer, so replace what you streamed with it at the end.
-- **Argument deltas are display data.** They let you show a long file write as the model writes it. They may stop short and are never used to run the call; the complete arguments arrive on `ToolCall` / `ToolCallStarted`.
-- **`ToolResult.content` in Python and TypeScript** holds the result the model read, with credentials masked as `***`, for every tool, whether your process ran it or it runs inside the daemon. For a failed call it is the error the model was shown, such as `{"error": "..."}`; check `is_error` (`isError`) to tell the two apart.
+- **Treat the final text as the answer.** A failed model call may be retried after some text already streamed, so replace what you streamed with the finished turn's text.
+- **Discard partial text on a retry.** <Language only="python typescript">A `Retrying` event arrives, and <Language only="python">`stream_gen`</Language><Language only="typescript">`streamGen`</Language> on the text deltas increases.</Language><Language only="rust">A `StreamReset` or `Retrying` event arrives.</Language>
+- **Argument deltas are display data.** They let you show a long file write as the model writes it, and are never used to run the call. The complete arguments arrive on <Language only="python typescript">`ToolCall`</Language><Language only="rust">`ToolCallStarted`</Language>.
+- **Tool results hold what the model read**, with credentials masked as `***`. For a failed call, that is the error the model was shown.
 - **`details` are for people.** A tool's display details, such as a diff, arrive on the finished event and never reach the model. See [Define tools](/docs/guides/tools#results).
-- **A cancelled turn** ends with `TurnFailed` whose `code` is `"Cancelled"` in Python and TypeScript, and with a failed `TurnOutcome` in Rust.
+- **A cancelled turn** ends with <Language only="python typescript">a `TurnFailed` whose `code` is `"Cancelled"`</Language><Language only="rust">a failed `TurnOutcome`</Language>.
+
+<Language only="python typescript">
 
 ## Terminal output
 
-In Python and TypeScript, use `TerminalPrinter` to render an event stream as a readable transcript: answer text, dimmed reasoning, tool calls with arrows, retries, failures and approvals.
+`TerminalPrinter` renders an event stream as a readable transcript: answer text, dimmed reasoning, tool calls with arrows, retries, failures and approvals.
 
 ```python tab="Python"
 from borril import TerminalPrinter
@@ -177,16 +197,13 @@ The Harbour mug is 14 EUR and comes in blue.
 1,204 in · 38 out · $0.0042
 ```
 
-To print a turn in one call:
-
-- `session.print(message)` and `agent.print(message, session=...)` print the turn and return the `TurnReply`.
-- `agent.ask(message, stream=True)` prints it from synchronous Python code. In TypeScript, `await agent.ask(message, { stream: true })` starts the agent if needed and lets the script exit when it is done.
+To print a turn in one call, use `await session.print(message)`, which returns the reply too. <Language only="python">`agent.ask(message, stream=True)` does it from synchronous code.</Language><Language only="typescript">`await agent.ask(message, { stream: true })` also starts the agent if needed, and lets the script exit when it is done.</Language>
 
 The printer uses color when the output is a terminal, honours `NO_COLOR` and `FORCE_COLOR`, and strips control characters from model text.
 
 ## Web pages
 
-Send a turn to the browser as server-sent events: one HTTP response, one event per line, read by the browser's `EventSource` or `fetch`. The examples use Starlette and `node:http`; any framework with a streaming response works the same way.
+Send a turn to the browser as server-sent events, one HTTP response that the page reads as it arrives. This example uses <Language only="python">Starlette</Language><Language only="typescript">Express</Language>; any framework with a streaming response works the same way.
 
 ```python tab="Python" title="app.py"
 import json
@@ -194,7 +211,7 @@ from contextlib import asynccontextmanager
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import StreamingResponse
+from starlette.responses import Response, StreamingResponse
 from starlette.routing import Route
 
 from borril import Agent, Suspended, TextDelta, ToolCall, ToolResult, TurnCompleted, TurnFailed
@@ -206,8 +223,10 @@ def sse(event: str, data: dict) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
-async def chat(request: Request) -> StreamingResponse:
-    user_id = request.headers["x-user-id"]
+async def chat(request: Request) -> Response:
+    user_id = request.headers.get("x-user-id")
+    if not user_id:
+        return Response(status_code=401)
     message = (await request.json())["message"]
 
     async def events():
@@ -239,8 +258,7 @@ app = Starlette(routes=[Route("/chat", chat, methods=["POST"])], lifespan=lifesp
 ```
 
 ```ts tab="TypeScript" title="app.ts"
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { json } from "node:stream/consumers";
+import express from "express";
 import { Agent, type AgentEvent } from "borril";
 
 const agent = await new Agent({
@@ -272,10 +290,16 @@ function frame(event: AgentEvent): string | null {
   }
 }
 
-async function chat(request: IncomingMessage, response: ServerResponse): Promise<void> {
-  const userId = String(request.headers["x-user-id"]);
-  const { message } = (await json(request)) as { message: string };
-  const stream = agent.stream(message, { session: userId });
+const app = express();
+app.use(express.json());
+
+app.post("/chat", async (request, response) => {
+  const userId = request.get("x-user-id");
+  if (!userId) {
+    response.sendStatus(401);
+    return;
+  }
+  const stream = agent.stream(request.body.message, { session: userId });
   response.on("close", () => stream.close());
   response.writeHead(200, { "content-type": "text/event-stream" });
   for await (const event of stream) {
@@ -283,14 +307,9 @@ async function chat(request: IncomingMessage, response: ServerResponse): Promise
     if (text) response.write(text);
   }
   response.end();
-}
+});
 
-createServer((request, response) => {
-  chat(request, response).catch((error) => {
-    console.error(error);
-    response.destroy();
-  });
-}).listen(8000);
+app.listen(8000);
 ```
 
 ```text title="Response"
@@ -312,12 +331,14 @@ One `Agent` serves every user: each request opens its own stream on its own sess
 Read the user id from your own authentication, not from a header the browser sets. It is the session key, so it decides whose conversation the message joins.
 
 <Callout type="warn">
-Leaving the `async with` block or the `for await` loop closes the stream, and closing a stream cancels its turn if it has not finished. When the browser disconnects mid-turn, the examples close the stream and the turn is cancelled. To let turns finish without a listener, run them with `session.run(...)` in the background and have the page follow them separately; [Build a web app](/docs/guides/web-apps) shows the patterns.
+Closing a stream cancels its turn if it has not finished, so the turn here stops when the browser disconnects. [Serve an agent from a web app](/docs/guides/web-apps#disconnects) shows how to let turns finish without a listener.
 </Callout>
 
 ### Approvals
 
-When the stream sends `approval`, the page shows the question and posts the answer to another route. That route calls `session.resume_stream(...)` (`resumeStream`) and streams the rest of the turn the same way. See [Ask a person before acting](/docs/guides/approvals).
+When the stream sends `approval`, the page shows the question and posts the answer to another route. That route calls <Language only="python">`session.resume_stream(...)`</Language><Language only="typescript">`session.resumeStream(...)`</Language> and streams the rest of the turn the same way. See [Ask a person before acting](/docs/guides/approvals).
+
+</Language>
 
 ## Steering
 
@@ -349,7 +370,11 @@ if !applied {
 }
 ```
 
-In Python and TypeScript, `session.steer(text)` does the same from code that doesn't hold the stream, such as another request handler.
+<Language only="python typescript">
+
+`session.steer(text)` does the same from code that doesn't hold the stream, such as another request handler.
+
+</Language>
 
 A steer is accepted only when the running turn will read it in another model call. If the model hasn't produced output yet, its call restarts with the steer; otherwise the steer joins the next call.
 
@@ -380,13 +405,13 @@ session.cancel().await;                                // the turn and its subag
 session.cancel_with_scope(CancelScope::Turn).await;    // the turn only
 ```
 
-Every SDK cancels the whole tree by default. A tool that is running when the turn is cancelled sees its task cancelled (Python), its `ctx.signal` abort (TypeScript) or its cancellation token fire (Rust).
+When a turn is cancelled, a tool that is running sees <Language only="python">its task cancelled</Language><Language only="typescript">its `ctx.signal` abort</Language><Language only="rust">its `cx.cancel` token fire</Language>. The turn's history up to the cancellation stays, so the next message continues from it.
 
-The turn's history up to the cancellation stays, so the next message continues from it.
+<Language only="typescript">
 
 ### Cancelling with an `AbortSignal`
 
-In TypeScript, `run`, `stream` and the other calls that start or resume a turn take a `signal`. When it aborts, the turn and its subagents are cancelled and the call rejects with the signal's `reason`:
+`run`, `stream` and the other calls that start or resume a turn take a `signal`. When it aborts, the turn and its subagents are cancelled and the call rejects with the signal's `reason`:
 
 ```ts
 const reply = await session.run("Compare every blue mug we sell.", {
@@ -394,13 +419,34 @@ const reply = await session.run("Compare every blue mug we sell.", {
 });
 ```
 
-## Sessions you didn't start
+</Language>
 
-A turn started by a schedule, a proactive wake or another process doesn't come with a stream in your hands.
+## Turns you didn't start
 
-Subscribe to the session instead: `BorrilClient.subscribe_stream(instance_id, ...)` in Python, `subscribeStream` in TypeScript and `Session::events()` in Rust deliver the same events for every turn of the session.
+A turn started by a schedule, a proactive wake or another process doesn't come with a stream in your hands. Subscribe to the session instead, to get the events of all its turns:
 
-- **Joining mid-turn.** Pass `snapshot=True` (`snapshot: true`) to the subscription. The first event, `instance.subscribed`, says which turn is running, which tool it is calling and the text the model has written so far, so the page can draw it before the next event arrives.
-- **Resuming.** Each event's `durable` says whether the store keeps it. Only stored events carry `event_seq` (`eventSeq`), the cursor to resume from.
+```python tab="Python"
+async for event in agent.client.subscribe_stream(session.instance_id, snapshot=True):
+    print(event.type, event.data)
+```
+
+```ts tab="TypeScript"
+for await (const event of agent.client.subscribeStream(session.instanceId, { snapshot: true })) {
+  console.log(event.type, event.data);
+}
+```
+
+```rust tab="Rust"
+let mut events = session.events();
+while let Some(event) = events.recv().await {
+    println!("{event:?}");
+}
+```
+
+<Language only="python typescript">
+
+With `snapshot`, the first event, `instance.subscribed`, says which turn is running, which tool it is calling and the text written so far. To resume after a disconnect, see [Following a session](/docs/guides/web-apps#following-a-session-from-any-request).
+
+</Language>
 
 [Events](/docs/concepts/events) and [Attach to a running app](/docs/cli/attach) cover following a session from elsewhere.

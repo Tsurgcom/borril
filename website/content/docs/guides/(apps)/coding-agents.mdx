@@ -3,15 +3,7 @@ title: Build a coding agent
 description: Give an agent file, search and shell tools on a project, run its commands in a sandbox, and restore files after an undo.
 ---
 
-A coding agent reads a project, edits files and runs builds and tests.
-
-Borril ships the tools for that as plugins: you choose a model, point the tools at a directory and decide how much the agent may do without asking.
-
-<Callout type="info">
-To code with Borril rather than build a product on it, use `borril agent`: a ready-made coding agent built on these tools, with a terminal UI, project settings and extensions. See [the coding agent](/docs/cli/coding-agent).
-</Callout>
-
-Point the `coding` plugin at a project and run the agent in a terminal. In Rust, add `borril-plugins` next to `borril-runtime`:
+To build a coding agent, point the `coding` plugin at a project and decide how much the agent may do without asking:
 
 ```python tab="Python" title="coder.py"
 import sys
@@ -127,7 +119,11 @@ OPENAI_API_KEY=sk-... cargo run -- ~/projects/support-desk
 
 The agent gets `read`, `view_image`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list` and `bash`, all bound to the project directory.
 
-In `ask` mode, each call that changes a file or runs a command waits for a person to approve it. The terminal that `repl` opens shows each one and asks.
+In `ask` mode, each call that changes a file or runs a command waits for a person to approve it.<Language only="python typescript"> The terminal that `repl` opens shows each one and asks.</Language><Language only="rust"> The example above runs in the default `auto` mode, where the judge model decides them; see [Approvals](/docs/guides/approvals) to ask a person.</Language>
+
+<Callout type="info">
+To code with Borril rather than build a product on it, use [`borril agent`](/docs/cli/coding-agent), a ready-made coding agent built on these tools.
+</Callout>
 
 ## Choosing where the agent works
 
@@ -141,7 +137,7 @@ Use `coding` for a developer's own assistant on the real files, and `sandbox` fo
 | Main safeguard | Permission rules and review of every change | Isolation: the workspace is all it can touch |
 | Bubblewrap | Optional second layer for `bash` | Required, but only when a command runs |
 | Network | On, unless the OS sandbox turns it off | Off, unless the operator offers `sandbox-net` |
-| Registered | Only when the operator names a project root, with `--coding-root DIR` on `borrild` or `CodingPlugin::new(root)` in Rust | By every daemon, unless it is started with `--no-sandbox` |
+| Registered | <Language only="python typescript">Only when you name a project root with `--coding-root DIR`</Language><Language only="rust">With `CodingPlugin::new(root)`</Language> | <Language only="python typescript">By every daemon, unless it is started with `--no-sandbox`</Language><Language only="rust">With `SandboxPlugin::new(root)`</Language> |
 
 ## Working on a project on the host
 
@@ -168,12 +164,17 @@ On top of the rules, the plugin enforces these:
 
 | Case | What happens |
 | --- | --- |
-| A write outside the project root | Asks for approval. `CodingPlugin::ask_outside_root(true)` makes reads outside it ask too. |
+| A write outside the project root | Asks for approval.<Language only="rust"> `CodingPlugin::ask_outside_root(true)` makes reads outside it ask too.</Language> |
 | A path inside the root that leads through a symbolic link to outside it | Refused. |
 | A path through a symbolic link inside the project, named by a file tool or read by a `bash` command | Also meets the rules on its real target. A deny rule there refuses the call. An ask rule there refuses it too, unless a person approved the call, and the model is told to name the real path so the person is asked. |
 | A write inside a `.git` directory | Refused by the file tools, because git runs the hooks kept there. |
-| A write under a path given to `CodingPlugin::protect_path(path)` | Refused, whatever the rules say. |
 | File contents and command output | Untrusted. The model sees them marked as data, and the judge never sees them. |
+
+<Language only="rust">
+
+To refuse writes under a path whatever the rules say, pass it to `CodingPlugin::protect_path`.
+
+</Language>
 
 The permission mode adds two command lists:
 
@@ -186,7 +187,7 @@ The [permissions and safety internals](/docs/internals/permissions-and-safety) l
 
 ### Run commands in a sandbox
 
-To run `bash` in [bubblewrap](https://github.com/containers/bubblewrap), pass `--coding-sandbox` to `borrild`, or use `OsSandbox::new()` in Rust. Inside it, the project is writable, the rest of the file system is read-only, and there is no network.
+<Language only="python typescript">`--coding-sandbox`</Language><Language only="rust">`OsSandbox::new()`</Language> runs `bash` in [bubblewrap](https://github.com/containers/bubblewrap). Inside it, the project is writable, the rest of the file system is read-only, and there is no network.
 
 Bubblewrap needs Linux with unprivileged user namespaces. Install the `bubblewrap` package from your distribution, then use `borril doctor` to check that it works:
 
@@ -194,17 +195,14 @@ Bubblewrap needs Linux with unprivileged user namespaces. Install the `bubblewra
 borril doctor
 ```
 
-| Setting | Python, TypeScript or `borrild` | Rust |
-| --- | --- | --- |
-| Hide secret files from commands nobody approved | `coding_secret_paths`, `codingSecretPaths`, `--coding-secret-path` | `CodingPlugin::secret_path` |
-| Turn the network back on | `--sandbox-network` | `OsSandbox::network(true)` |
-| Add a writable directory, such as a build cache | | `writable_path` |
+- To hide secret files from commands nobody approved, list them with <Language only="python">`coding_secret_paths`</Language><Language only="typescript">`codingSecretPaths`</Language><Language only="rust">`CodingPlugin::secret_path`</Language>.
+- To turn the network back on, <Language only="python typescript">add `--sandbox-network` to the daemon's arguments</Language><Language only="rust">call `OsSandbox::network(true)`. To add a writable directory, such as a build cache, call `writable_path`</Language>.
 
 The sandbox is a second layer behind the permission rules, never a replacement:
 
 | Case | What happens |
 | --- | --- |
-| Bubblewrap is missing or can't create a sandbox | Commands run without it, and each result says why. `OsSandbox::check().await` tells you up front. |
+| Bubblewrap is missing or can't create a sandbox | Commands run without it, and each result says why.<Language only="rust"> `OsSandbox::check().await` tells you up front.</Language> |
 | Plan mode, with a sandbox | `bash` runs only in the sandbox, with the project read-only. |
 | Plan mode, without a sandbox | `bash` asks before each command. |
 
@@ -217,7 +215,7 @@ The plugin loads `AGENTS.md` files into the agent's prompt, in this order:
 
 - Each file is cut at 32 KiB.
 - Files are read when the plugin is registered, so an edit reaches the agent on its next start.
-- To turn loading off, pass `--no-coding-instructions`, or `instruction_files(false)` in Rust.
+- To turn loading off, <Language only="python typescript">add `--no-coding-instructions` to the daemon's arguments</Language><Language only="rust">call `instruction_files(false)`</Language>.
 
 ## Restoring files after an undo
 
@@ -244,7 +242,23 @@ console.log(plan.changes, plan.conflicts);
 if (plan.conflicts.length === 0) await session.restoreFiles();
 ```
 
-A restore with no target makes the files match the conversation's head, which after an undo is the state before the undone turn. In Rust, `Session::checkpoints` and `Session::restore_files(RestoreRequest { .. })` do the same.
+```rust tab="Rust"
+use borril_runtime::RestoreRequest;
+
+let session = runtime.session("coder", "user-42");
+session.undo(1).await?;
+
+let plan = session
+    .restore_files(RestoreRequest { dry_run: true, ..Default::default() })
+    .await?;
+println!("{:?} {:?}", plan.changes, plan.conflicts);
+
+if plan.conflicts.is_empty() {
+    session.restore_files(RestoreRequest::default()).await?;
+}
+```
+
+A restore with no target makes the files match the conversation's head, which after an undo is the state before the undone turn.
 
 | Case | What happens |
 | --- | --- |
@@ -253,7 +267,7 @@ A restore with no target makes the files match the conversation's head, which af
 | A file the agent didn't create | Never deleted. If one sits in a directory that has to become a file again, the restore fails and changes nothing. |
 
 - To restore to an earlier turn, list the turns that can be restored, with the files each changed, with `session.checkpoints()`.
-- To restore before you edit an earlier message, pass `to={"turn_id": ..., "side": "before"}` first, or `to: { turnId, side: "before" }` in TypeScript, because an edit starts its new turn at once.
+- An edit of an earlier message starts its new turn at once, so restore the files first, with <Language only="python">`to={"turn_id": ..., "side": "before"}`</Language><Language only="typescript">`to: { turnId, side: "before" }`</Language><Language only="rust">`to: Some(CheckpointTarget::before(turn_id))`</Language>.
 
 ### How checkpoints are kept
 
@@ -261,13 +275,8 @@ The plugin snapshots the project's working tree before a turn first changes anyt
 
 Snapshots use `git` in a directory of their own, so they never touch the project's `.git`, and they catch changes made by `bash` as well as by the file tools.
 
-| Setting | Value |
-| --- | --- |
-| Location with `borrild` | Next to a SQLite database (`coder.db.checkpoints` for `coder.db`), or `--coding-checkpoints DIR` |
-| Location in Rust | `Checkpoints::new(dir)` |
-| Relative paths | Resolved against the working directory of the process |
-| Turns kept | The last 100, up to 2 GiB |
-| Files skipped | Over 10 MiB |
+- They are kept <Language only="python typescript">next to the SQLite database, in `coder.db.checkpoints` for `coder.db`, or in the directory you pass with `--coding-checkpoints DIR`</Language><Language only="rust">in the directory you pass to `Checkpoints::new`</Language>.
+- The last 100 turns are kept, up to 2 GiB. Files over 10 MiB are skipped.
 
 ## Giving each session a private workspace
 
@@ -318,8 +327,34 @@ if (process.argv[1] === import.meta.filename) {
 }
 ```
 
+```rust tab="Rust"
+use borril_plugins::SandboxPlugin;
+use std::time::Duration;
+
+let runtime = BorrilRuntime::builder()
+    .sqlite_file("coder.db")
+    .providers_from_catalog()
+    .plugin(SandboxPlugin::new("coder.db.sandbox").workspace_quota(500 * 1024 * 1024))
+    .agent(
+        AgentDef::new("coder")
+            .model("openai/gpt-6.3-astra")
+            .instructions(
+                "You are a careful software engineer working in your own Linux workspace. \
+                 Run your code and its tests before you call a task done.",
+            )
+            .plugin("sandbox")
+            .time(TimeSettings {
+                turn_budget: Some(Duration::from_secs(600)),
+                ..TimeSettings::default()
+            })
+            .max_steps(60),
+    )
+    .build()
+    .await?;
+```
+
 - Each session gets a workspace under `coder.db.sandbox/`, mounted at `/workspace`.
-- It is kept between turns and restarts, and removed after 7 days unused.
+- It is kept between turns and restarts. <Language only="python typescript">One unused for 7 days is removed.</Language><Language only="rust">Call `sweep_expired_workspaces` on a schedule to remove those unused for 7 days.</Language>
 - `bash` runs there in bubblewrap, offline, under limits on CPU time, memory, processes, file size and open files.
 - Its file tools and `bash` run without review, because all they can change is the session's own workspace.
 
@@ -344,40 +379,27 @@ await writeFile(join(workspace, "orders.csv"), exportOrders());
 await session.run("Summarise orders.csv by week");
 ```
 
-| To | Use |
-| --- | --- |
-| Mount host directories read-only, such as a project the agent may copy but not change | `Sandbox(read_only_paths=[...])`, or `new Sandbox({ readOnlyPaths: [...] })` in TypeScript. The Rust example in the repository, `crates/borril-plugins/examples/coding_agent.rs`, does this with `SandboxPlugin::new(root).read_only_path(project)`. |
-| Put some agents online | Start the daemon with `--sandbox-network`, `Sandbox(network=True)` in Python or `new Sandbox({ network: true })` in TypeScript, and enable `sandbox-net` on those agents. With the network on, `bash` is reviewed like any other mutating tool. The `sandbox` plugin itself never has the network. |
-| Cap memory and processes for a whole command instead of per process | A delegated cgroup v2 directory, the `cgroup` setting of `Sandbox`. |
-
-[Plugins](/docs/reference/rust/plugins) lists every limit and its default.
-
-## Running calculations without a shell
-
-To give the agent a Python interpreter for calculations, data processing and short scripts, enable the `python` plugin:
-
-```python tab="Python"
-agent = Agent(model="openai/gpt-6.3-astra", plugins=["python"])
+```rust tab="Rust"
+let sandbox = SandboxPlugin::new("coder.db.sandbox");
+let session = runtime.session("coder", "user-42");
+let lease = sandbox.lease_workspace(session.instance_id())?;
+std::fs::write(sandbox.workspace_dir(session.instance_id()).join("orders.csv"), export_orders())?;
+drop(lease);
+session.run("Summarise orders.csv by week").await?;
 ```
 
-```ts tab="TypeScript"
-const agent = new Agent({ model: "openai/gpt-6.3-astra", plugins: ["python"] });
-```
+[Plugins](/docs/guides/plugins#sandbox) shows how to mount host directories read-only, give the workspace a network and change every limit.
 
-It runs in an interpreter linked into the daemon, with no files, network or environment, and starts in microseconds. It needs no bubblewrap and no installed Python.
+## Calculations without a shell
 
-- Each call starts fresh, and nothing persists between calls.
-- Imports outside a built-in subset of the standard library (`math`, `statistics`, `json`, `re`, `datetime`, `collections` and others) fail.
-- A call stops after 5 seconds by default.
-
-Use `sandbox` when the code needs files, packages or process limits.
+To give the agent a Python interpreter for calculations and short scripts, with no files or network, enable the [`python` plugin](/docs/guides/plugins#python).
 
 ## Reading the web
 
-To let the agent read pages, enable the `web` plugin. It adds `web_fetch`, which reads a page as text. HTML becomes markdown with absolute links.
+To let the agent read pages, enable the [`web` plugin](/docs/guides/plugins#web), as the first example does.
 
-- **Untrusted output.** Fetched content is marked as data.
-- **Private addresses.** A request to a loopback, private or link-local address, such as a service on the developer's own machine, asks a person first in every mode, because a page can steer the model into reaching one.
-- **Rules by host.** Rules match the URL's host, so `web_fetch(docs.rs)` allows a site and `web_fetch(evil.example)=deny` blocks one.
+<Language only="rust">
 
-To let a Rust agent search the web, list the built-in `web_search` tool by name, `.tool("web_search")`. It uses the model provider's own search where the catalog says it has one, as Anthropic and OpenAI do.
+To let it search the web too, list the built-in `web_search` tool by name, `.tool("web_search")`. It uses the model provider's own search where the catalog says it has one, as Anthropic and OpenAI do.
+
+</Language>

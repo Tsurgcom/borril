@@ -64,14 +64,14 @@ async def chat_stream(message: Message, x_user_id: str = Header()):
                 if isinstance(event, TextDelta):
                     yield f"event: text\ndata: {json.dumps(event.text)}\n\n"
                 elif isinstance(event, (TurnCompleted, TurnFailed, Suspended)):
-                    yield f"event: end\ndata: {json.dumps(type(event).__name__)}\n\n"
+                    completed = isinstance(event, TurnCompleted)
+                    yield f"event: end\ndata: {json.dumps({'completed': completed})}\n\n"
 
     return StreamingResponse(events(), media_type="text/event-stream")
 ```
 
 ```ts tab="TypeScript" title="app.ts"
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { json } from "node:stream/consumers";
+import express from "express";
 import { Agent, s, tool } from "borril";
 
 const orderStatus = tool({
@@ -89,38 +89,36 @@ const agent = await new Agent({
   db: "support.db",
 }).start();
 
-async function handle(request: IncomingMessage, response: ServerResponse): Promise<void> {
-  const session = agent.session(String(request.headers["x-user-id"]));
-  const { text } = (await json(request)) as { text: string };
+const app = express();
+app.use(express.json());
+app.use((request, response, next) => {
+  response.locals.userId = request.get("x-user-id");
+  if (response.locals.userId) next();
+  else response.sendStatus(401);
+});
 
-  if (request.url === "/chat") {
-    const reply = await session.run(text);
-    response.setHeader("content-type", "application/json");
-    response.end(JSON.stringify({ text: reply.text, cost_usd: reply.cost.totalUsd }));
-  } else if (request.url === "/chat/stream") {
-    const stream = session.stream(text);
-    response.on("close", () => stream.close());
-    response.writeHead(200, { "content-type": "text/event-stream" });
-    for await (const event of stream) {
-      if (event.type === "text_delta") {
-        response.write(`event: text\ndata: ${JSON.stringify(event.text)}\n\n`);
-      } else if (["turn_completed", "turn_failed", "suspended"].includes(event.type)) {
-        response.write(`event: end\ndata: ${JSON.stringify(event.type)}\n\n`);
-      }
+app.post("/chat", async (request, response) => {
+  const reply = await agent.run(request.body.text, { session: response.locals.userId });
+  response.json({ text: reply.text, cost_usd: reply.cost.totalUsd });
+});
+
+app.post("/chat/stream", async (request, response) => {
+  const stream = agent.stream(request.body.text, { session: response.locals.userId });
+  response.on("close", () => stream.close());
+  response.writeHead(200, { "content-type": "text/event-stream" });
+  for await (const event of stream) {
+    if (event.type === "text_delta") {
+      response.write(`event: text\ndata: ${JSON.stringify(event.text)}\n\n`);
+    } else if (["turn_completed", "turn_failed", "suspended"].includes(event.type)) {
+      const completed = event.type === "turn_completed";
+      response.write(`event: end\ndata: ${JSON.stringify({ completed })}\n\n`);
     }
-    response.end();
-  } else {
-    response.writeHead(404).end();
   }
-}
+  response.end();
+});
 
-createServer((request, response) => {
-  handle(request, response).catch((error) => {
-    console.error(error);
-    if (response.headersSent) response.destroy();
-    else response.writeHead(500).end();
-  });
-}).listen(8000);
+const server = app.listen(8000);
+process.once("SIGTERM", () => server.close(() => agent.close()));
 ```
 
 ```rust tab="Rust" title="src/main.rs"
@@ -161,28 +159,82 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Start the app:
 
 ```bash tab="Python"
-OPENAI_API_KEY=sk-... uvicorn app:app
+pip install borril fastapi uvicorn
+export OPENAI_API_KEY=sk-...
+uvicorn app:app
 ```
 
 ```bash tab="TypeScript"
-OPENAI_API_KEY=sk-... node app.ts
+npm install borril express
+export OPENAI_API_KEY=sk-...
+node app.ts
 ```
 
 ```bash tab="Rust"
-OPENAI_API_KEY=sk-... cargo run
+export OPENAI_API_KEY=sk-...
+cargo run
 ```
 
-In Rust, `BorrilRuntime` and `Session` are cheap to clone. Build the runtime once, store it in your web framework's shared state, and call `runtime.session("support", user_id)` in each handler.
+<Language only="python typescript">
+
+Send it a message as one user:
+
+```bash
+curl -N http://localhost:8000/chat/stream \
+  -H "content-type: application/json" -H "x-user-id: user-42" \
+  -d '{"text": "Where is order A-1042?"}'
+```
+
+```text title="Response"
+event: text
+data: "Your order has shipped."
+
+event: end
+data: {"completed": true}
+```
+
+</Language>
+
+<Language only="rust">
+
+`BorrilRuntime` and `Session` are cheap to clone. Build the runtime once, store it in your web framework's shared state, and call `runtime.session("support", user_id)` in each handler.
+
+</Language>
 
 <Callout type="warn" title="Take the key from your authentication">
-The `X-User-Id` header keeps the example short. In a real app, take the key from your authenticated user, never from a value the browser chooses: the key is the only thing that separates one user's conversation from another's. Borril has no authentication of its own, because your app already knows who the user is.
+In a real app, take the session key from your authenticated user, never from a value the browser chooses. It is the only thing that separates one user's conversation from another's, and Borril has no authentication of its own.
 </Callout>
+
+<Language only="typescript">
+
+### Frameworks with web responses
+
+In a framework that returns a web `Response`, such as Hono, make the body a stream over the same events:
+
+```ts
+async function* frames(text: string, userId: string): AsyncGenerator<string> {
+  for await (const event of agent.stream(text, { session: userId })) {
+    if (event.type === "text_delta") {
+      yield `event: text\ndata: ${JSON.stringify(event.text)}\n\n`;
+    }
+  }
+}
+
+function chatResponse(text: string, userId: string): Response {
+  const body = ReadableStream.from(frames(text, userId)).pipeThrough(new TextEncoderStream());
+  return new Response(body, { headers: { "content-type": "text/event-stream" } });
+}
+```
+
+</Language>
 
 ## Agents and sessions
 
-Create the `Agent` once per process and start it when the app starts, as the examples do.
+<Language only="python typescript">
 
-Starting it launches a private `borrild` over stdio and registers the agent's tools, so starting one per request would start a daemon per request.
+Create the `Agent` once per process and start it when the app starts. Starting it launches a private `borrild` and registers the agent's tools, so starting one per request would start a daemon per request.
+
+</Language>
 
 Each distinct session key is its own durable conversation:
 
@@ -190,33 +242,29 @@ Each distinct session key is its own durable conversation:
 - Later messages, after a restart too, continue it.
 - An idle session hibernates and is loaded again when its next message arrives, so a million users who aren't talking cost only disk.
 
-Give the agent a `name` whenever it uses a database file or a shared daemon.
+Sessions are stored under the agent's `name`, so keep it the same between deploys. See [Agents and sessions](/docs/concepts/agents-and-sessions).
 
-Sessions are stored under that name, and the SDK refuses to guess one, because a name that changed between deploys would orphan every stored conversation. See [Agents and sessions](/docs/concepts/agents-and-sessions).
-
-Tools receive the session key in `ToolContext.session_key`, or `ctx.sessionKey` in TypeScript. Use it to scope database queries to the user, so a model can't ask for another customer's order by guessing its number.
+Tools receive the session key in <Language only="python">`ToolContext.session_key`</Language><Language only="typescript">`ctx.sessionKey`</Language><Language only="rust">`cx.session.key`</Language>. Use it to scope database queries to the user, so a model can't ask for another customer's order by guessing its number.
 
 ## Concurrent requests
 
-Different sessions run in parallel. One `Agent` serves any number of concurrent requests; each `await agent.run(...)` waits only for its own turn.
+Different sessions run in parallel, and each request waits only for its own turn. Within one session, turns run one at a time: a message that arrives during a turn is stored and becomes the next one.
 
-Within one session, turns run one at a time.
-
-A message that arrives while the agent is still working on the previous one is stored and becomes the next turn, so a user who sends twice quickly gets two answers in order.
-
-To add to the running turn instead, call `steer` on its `TurnStream`. [Turns](/docs/concepts/turns) explains when a steer is accepted.
+To add to the running turn instead, [steer it](/docs/guides/streaming#steering).
 
 ### Approvals
 
-A turn that needs a person, such as a tool approval, ends with a `Suspended` event in a stream and raises `BorrilSuspendedError` from `run`.
+A turn that needs a person ends with <Language only="python typescript">a `Suspended` event in a stream, or a `BorrilSuspendedError` from `run`</Language><Language only="rust">`TurnOutcome::Suspended`</Language>.
 
-Store the interaction ID, show the question in your UI and answer it from the next request with `Session.resume`. The turn waits durably, across restarts. See [Approvals](/docs/guides/approvals).
+Store the interaction ID, show the question in your UI and answer it from the next request. The turn waits durably, across restarts. See [Approvals](/docs/guides/approvals).
+
+<Language only="python typescript">
 
 ### Disconnects
 
-If the browser disconnects, the examples close the `TurnStream`, which cancels the turn. In Python, `async with` does that when the server stops iterating; in TypeScript, the response's `close` event does.
+If the browser disconnects, the example closes the stream, which cancels the turn. <Language only="python">`async with` does that when the server stops iterating.</Language><Language only="typescript">The response's `close` event does that.</Language>
 
-When a turn must finish even if nobody reads it, start it with the agent's client instead. Closing a `dispatch_stream` (`dispatchStream`) iterator only stops reading: the turn keeps running and its reply is stored in the session.
+When a turn must finish even if nobody reads it, start it with the agent's client instead. If you stop reading, the turn keeps running and its reply is stored in the session.
 
 ```python tab="Python"
 session = agent.session(x_user_id)
@@ -237,8 +285,7 @@ for await (const event of events) {
 }
 ```
 
-- `agent.client.dispatch` starts a turn without reading it at all and returns its turn ID.
-- `agent.client.wait_turn` (`waitTurn`) waits for that turn to finish or suspend.
+To start a turn without reading it at all, use `agent.client.dispatch`, which returns its turn ID. <Language only="python">`agent.client.wait_turn`</Language><Language only="typescript">`agent.client.waitTurn`</Language> waits for that turn to finish or suspend.
 
 ### Following a session from any request
 
@@ -271,13 +318,26 @@ for await (const event of events) {
 }
 ```
 
-- **Resume by cursor.** Send the page `event_seq` (`eventSeq`) of each stored event; live events such as text deltas have none. On reconnect, pass the last one back as `after_seq` (`afterSeq`) to replay what was missed, each event once and in order.
-- **Start with the snapshot.** With `snapshot` set, the first event carries `active_turn`: the running turn, its tool call and the text written so far, or nothing when idle.
-- **Handle a stale cursor.** A cursor past the end raises `BorrilRpcError` with `CURSOR_INVALID_CODE`. One into events that are gone, such as after the user's data was deleted, raises it with `CURSOR_EXPIRED_CODE`. Either way, reload the page from history and start again from `0`.
-- **A plain `dispatch` sends nothing back.** The subscription already shows the turn, so the reply holds only the turn ID. Pass a stream ID, or set `deliver` to `"caller"`, only when the same connection should also stream that turn by itself.
-- **Back off on overload.** One connection runs at most `max_inflight_requests` requests (`borrild --max-inflight-requests`), with as many again queued. Beyond that a request raises `BorrilRpcError` with `OVERLOADED_CODE`; retry after the `retry_after_ms` in its `data`.
+- **Resume by cursor.** Send the page the sequence number of each stored event; live events such as text deltas have none. On reconnect, pass the last one back to replay what was missed, each event once and in order.
+- **Start with the snapshot.** The first event carries `active_turn`: the running turn, its tool call and the text written so far, or nothing when idle.
+- **Handle a stale cursor.** It fails with a `BorrilRpcError` whose code is `CURSOR_INVALID_CODE`, or `CURSOR_EXPIRED_CODE` when its events are gone. Reload the page from history and start again from `0`.
+- **Back off on overload.** A connection with too many requests in flight fails with `OVERLOADED_CODE`. Retry after the `retry_after_ms` in the error's `data`, or raise `borrild --max-inflight-requests`.
 
-The repository has a complete HTTP gateway built this way, in [Python](https://github.com/Tsurgcom/borril/tree/master/sdk/python/examples/gateway) and in [TypeScript](https://github.com/Tsurgcom/borril/tree/master/sdk/typescript/examples/gateway) on `node:http`.
+The repository has a complete HTTP gateway built this way, <Language only="python">[in Python](https://github.com/Tsurgcom/borril/tree/master/sdk/python/examples/gateway)</Language><Language only="typescript">[in TypeScript](https://github.com/Tsurgcom/borril/tree/master/sdk/typescript/examples/gateway)</Language>.
+
+</Language>
+
+<Language only="rust">
+
+### Disconnects
+
+The runtime owns the turn. When a disconnect drops the handler, or the `TurnStream` it reads, the turn keeps running and its reply is stored in the session. To stop it instead, call `session.cancel()`.
+
+To follow every turn of a session, whatever started it, use [`Session::events`](/docs/reference/rust/runtime).
+
+</Language>
+
+<Language only="python typescript">
 
 ## Host process
 
@@ -289,8 +349,18 @@ Borril RPC error -32005: another host connection is already active; pass takeove
 
 Run the web app as a single process and let its event loop handle concurrency:
 
-- **Python:** an async server such as `uvicorn app:app` with its default single worker.
-- **TypeScript:** one Node.js process, without `node:cluster` or a process manager's cluster mode. A tool that works synchronously for a long time holds up every request, so make slow tools `async`.
+<Language only="python">
+
+- Use an async server such as `uvicorn app:app` with its default single worker.
+
+</Language>
+
+<Language only="typescript">
+
+- Use one Node.js process, without `node:cluster` or a process manager's cluster mode.
+- A tool that computes for a long time without awaiting holds up every request, so move such work to a `node:worker_threads` worker.
+
+</Language>
 
 A database file also belongs to one process at a time: a private daemon holds its lock for as long as the agent runs.
 
@@ -352,7 +422,7 @@ const agent = new Agent({
 
 With `socket`, the `db`, `sandbox` and `profile` settings belong to the daemon's command line instead.
 
-If the socket drops while a turn stream is open or an `on_reply` or `on_proactive` callback is registered, the client reconnects, registers the agent again and resubscribes.
+If the socket drops while a turn stream is open or <Language only="python">an `on_reply` or `on_proactive`</Language><Language only="typescript">an `onReply` or `onProactive`</Language> callback is registered, the client reconnects, registers the agent again and resubscribes.
 
 [Deploy borrild](/docs/guides/deployment) covers the service files, socket permissions and Docker image.
 
@@ -420,14 +490,12 @@ const pending = await alice.listInstances({
 });
 ```
 
-- **Scope.** A list of `keys`, or a `key_prefix` (`keyPrefix`). The daemon refuses every request that names a session outside the scope, and `list_instances` (`listInstances`) returns only sessions inside it. The client refuses to connect when the daemon does not confirm the scope.
-- **Principal.** `acting_as` (`actingAs`) names the end user on every request it sends. The daemon stores it with the messages and approval answers that request sends, and shows it in events and history beside the connection's `label`.
-- **Retries.** Give `resume` an `idempotency_key` (`idempotencyKey`) so a retried answer whose reply was lost applies once.
+- **Scope.** A key prefix, or a list of `keys`. The daemon refuses every request that names a session outside the scope, and lists only sessions inside it.
+- **Principal.** <Language only="python">`acting_as`</Language><Language only="typescript">`actingAs`</Language> names the end user on every request it sends. The daemon stores the name with the messages and approval answers, and shows it in events and history.
+- **Retries.** Give `resume` an <Language only="python">`idempotency_key`</Language><Language only="typescript">`idempotencyKey`</Language> so a retried answer whose reply was lost applies once.
 - **Cancelling.** `cancel` one turn by its ID to stop it and learn whether it stopped.
 
 The scope keeps the backend to its own keys; it does not keep one user from another. Derive each session key from the authenticated user, never from the request.
-
-The gateway example is a complete backend built this way, in [Python](https://github.com/Tsurgcom/borril/tree/master/sdk/python/examples/gateway) and [TypeScript](https://github.com/Tsurgcom/borril/tree/master/sdk/typescript/examples/gateway).
 
 ### Attaching to an app that owns its database
 
@@ -454,3 +522,13 @@ for await (const event of observer.watch("support:user-42")) {
 `watch` follows every event of a session, whatever started the turn: a web request, a schedule or another terminal.
 
 Unless it is read-only, the attached client can also send messages, answer approvals and undo turns, but it never registers tools. From a shell, `borril repl` and `borril agent` attach the same way; see [Attach terminals](/docs/cli/attach).
+
+</Language>
+
+<Language only="rust">
+
+## Other processes
+
+The runtime runs inside your app. To serve its agents to other processes, run [`borrild`](/docs/guides/deployment) and connect to it from Python or TypeScript.
+
+</Language>

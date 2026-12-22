@@ -47,7 +47,7 @@ class OrderStatusTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c.name for c in calls], ["order_status"])
         self.assertEqual(calls[0].args, {"order_id": "A-1042"})
         self.assertEqual(results[0].content["status"], "shipped")
-        self.assertIsInstance(done, TurnCompleted)
+        assert isinstance(done, TurnCompleted)
         self.assertIn("shipped", done.text)
 
 
@@ -181,16 +181,20 @@ node --test support.test.ts
 cargo test
 ```
 
-In Rust, add `borril-providers`, `tokio` (with `macros` and `rt-multi-thread`) and `serde` to `[dev-dependencies]` first.
+<Language only="rust">
+
+Add `borril-providers`, `tokio` (with `macros` and `rt-multi-thread`) and `serde` to `[dev-dependencies]` first.
+
+</Language>
 
 ## Scripts
 
 Each model call takes the next reply from the script. A reply either answers with text or calls one or more tools in parallel. When the script runs out, the model answers with nothing.
 
-| Python, `ProviderSpec.scripted` | TypeScript, `ProviderSpec.scripted` | Rust, `ScriptedProvider` | The model... |
-| --- | --- | --- | --- |
-| `"Some text."` | `"Some text."` | `ScriptedProvider::text("Some text.")` | answers and ends the turn |
-| `[("tool", {...}), ("other", {...})]` | `[["tool", {...}], ["other", {...}]]` | `ScriptedProvider::tool_calls([("tool", json!({...})), ...])` | calls these tools, then gets the results in the next call |
+| Reply | The model... |
+| --- | --- |
+| <Language only="python typescript">`"Some text."`</Language><Language only="rust">`ScriptedProvider::text("Some text.")`</Language> | answers and ends the turn |
+| <Language only="python">`[("tool", {...}), ("other", {...})]`</Language><Language only="typescript">`[["tool", {...}], ["other", {...}]]`</Language><Language only="rust">`ScriptedProvider::tool_calls([("tool", json!({...})), ...])`</Language> | calls these tools, then gets the results in the next call |
 
 A turn with one tool call takes two replies: one that calls the tool and one that answers with its result. Plan the script as one entry per [step](/docs/concepts/turns).
 
@@ -204,9 +208,19 @@ The script belongs to the process, not to the database.
 
 A test that restarts the agent on the same database, to check that a session or a suspended turn survives, gives the second agent a new scripted provider that holds only the replies still to come.
 
-### Rust builders
+<Language only="python typescript">
 
-The Rust `ScriptedProvider` also records what the runtime sent it. `seen_requests()` returns each request, so a test can check the system prompt, the tool list or the history the model received.
+### Permission checks
+
+A scripted provider has no judge. In the default `auto` mode, a tool that changes something therefore suspends the turn for a person. To let such tools run in a test, set the agent's permission mode to `allow_all`.
+
+</Language>
+
+<Language only="rust">
+
+### Provider settings
+
+`ScriptedProvider` also records what the runtime sent it. `seen_requests()` returns each request, so a test can check the system prompt, the tool list or the history the model received.
 
 | Builder | Use |
 | --- | --- |
@@ -217,16 +231,34 @@ The Rust `ScriptedProvider` also records what the runtime sent it. `seen_request
 
 See [providers](/docs/reference/rust/providers) for the full list.
 
+</Language>
+
 ## Assertions
 
 Test behaviour, not wording. The model's text comes from your script, so asserting on it only checks the script. Assert on what your code controls:
 
-- **Which tools ran, with which arguments.** Collect `ToolCall` and `ToolResult` events in Python and TypeScript, or `AgentEvent::ToolCallStarted` and `ToolCallFinished` in Rust.
-- **What your tool returned to the model.** `ToolResult.content` and `is_error` (`isError`) show whether a tool failed on the arguments the script gave it.
-- **How the turn ended.** The last event is `TurnCompleted`, `TurnFailed` or `Suspended` in Python and TypeScript. In Rust, `TurnResult::outcome` is a `TurnOutcome`.
-- **What was stored.** Open a second agent on the same `db` file and check that the session remembers, to test [durability](/docs/concepts/durability).
+- **Which tools ran, with which arguments**, from the <Language only="python typescript">`ToolCall`</Language><Language only="rust">`AgentEvent::ToolCallStarted`</Language> events.
+- **What your tool returned to the model**, and whether it failed on the arguments the script gave it, from the <Language only="python typescript">`ToolResult`</Language><Language only="rust">`AgentEvent::ToolCallFinished`</Language> events.
+- **How the turn ended.** <Language only="python typescript">The last event is `TurnCompleted`, `TurnFailed` or `Suspended`.</Language><Language only="rust">`TurnResult::outcome` is a `TurnOutcome`.</Language>
+- **What was stored.** Open a second agent on the same database file and check that the session remembers, to test [durability](/docs/concepts/durability).
 
-The [Python](/docs/reference/python/events) and [TypeScript](/docs/reference/typescript/events) references list every event class.
+<Language only="python typescript">
+
+### Testing a tool alone
+
+A tool stays callable, so you can test its logic without an agent:
+
+```python tab="Python"
+status = await order_status("A-1042")
+assert status["status"] == "shipped"
+```
+
+```ts tab="TypeScript"
+const status = await orderStatus.call({ order_id: "A-1042" });
+assert.equal(status.status, "shipped");
+```
+
+</Language>
 
 ## Approvals
 
@@ -374,10 +406,9 @@ async fn refund_waits_for_approval() {
 }
 ```
 
-- **Python and TypeScript.** `Session.run` raises `BorrilSuspendedError` when a turn suspends.
-- **Rust.** `Session::run` returns the suspension as `TurnOutcome::Suspended`, and only a failed turn is an error.
-
 [Approvals](/docs/guides/approvals) covers rejecting, dialogs and plan mode.
+
+<Language only="rust">
 
 ## Grading with `borril-eval`
 
@@ -464,7 +495,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `order_status` | PASS | `completed` | 1 | 7/7 | 0ms | Looks the order up once, then answers with its status |
 ```
 
-`"ask"` is the default input port of a Rust `AgentDef`; a Python or TypeScript `Agent`'s is `"chat"`.
+`"ask"` is the default input port of an `AgentDef`.
 
 ### `RecordingProvider`
 
@@ -497,10 +528,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `pass_pow_k(k)` reports how often a case passed all of `k` trials, for comparison runs against live models.
 - `exit_code()` returns non-zero when any case failed, so an eval binary fails the CI job directly.
 
+</Language>
+
 ## CI
 
-Run scripted tests in CI on every change. They need no API key and no network, and they fail the same way every time, which is what a gate needs.
+Run scripted tests in CI on every change. They need no API key and no network, and they fail the same way every time.<Language only="python typescript"> They need only the `borril` package, which carries the daemon.</Language>
 
 Keep live-model runs for comparing prompts and models, outside the gate. A gate built on a live model either flakes or gets ignored.
-
-Python and TypeScript tests need only the `borril` package installed, which carries the daemon.
