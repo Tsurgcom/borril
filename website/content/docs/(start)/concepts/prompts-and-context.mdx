@@ -153,7 +153,7 @@ A model that could write authoritative state would sooner or later write a hallu
 
 A session's context window is the smaller of the model's window from the catalog and the agent's `max_context_tokens` (400,000 by default). Everything counts against it: the system prompt, tool schemas, host truth and the conversation.
 
-Each turn compacts before a model call would pass the **compaction threshold**, which is 128,000 tokens by default. On a smaller window it is the window minus a reserve of 16,384 tokens for the reply, whichever is lower. The room above the threshold lets one large message or tool result through without cutting it.
+Borril compacts the conversation before a model call would pass the **compaction threshold**, 128,000 tokens by default. A model with a small window compacts 16,384 tokens before its window is full, which leaves room for the reply.
 
 Set `compact_at_tokens` on the agent to compact earlier or later. `None` waits until the window is almost full. A longer history costs more on every model call, so raise it only for agents that need the detail.
 
