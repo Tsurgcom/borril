@@ -1,0 +1,11 @@
+{
+  "name": "bench-eve",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@ai-sdk/openai": "4.0.143",
+    "ai": "7.1.17",
+    "eve": "1.24.0",
+    "zod": "4.6.7"
+  }
+}

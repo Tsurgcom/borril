@@ -6,7 +6,7 @@ This describes the measurements in [results.md](results.md) and how to repeat th
 
 - **Machine.** Intel Core i7-14700F, 15.4 GiB RAM, Arch Linux. Each fleet ran in a cgroup with 3,584 MiB, no swap and two efficiency cores. That stands in for a server with 2 shared vCPUs and 4 GB, less what its system uses. A rented server may have slower vCPUs, and its disk certainly differs.
 - **Model.** [`sim_model`](../crates/borril-eval/examples/sim_model.rs) serves the OpenAI Responses API outside the cgroup, on other cores. No real model is called.
-- **Versions.** Codex 0.179.0, OpenCode 2.0.31, Pi and Pi Durable 1.11.0, microsandbox 0.8.7, Node.js 26.13.1, bubblewrap 0.13.1.
+- **Versions.** Codex 0.179.0, OpenCode 2.0.31, Pi and Pi Durable 1.11.0, fx 0.0.21, eve 1.24.0, microsandbox 0.8.7, Node.js 26.13.1, bubblewrap 0.13.1.
 
 ## Workload
 
@@ -40,7 +40,9 @@ Every harness gets a raised context window, so that it holds the history instead
 | `borril-resend-*` | Sends the whole history with every call |
 | `borril-cold-*` | Resends, and hibernates between turns, with pauses of 5 s on average |
 | `borril-small-*` | Resends, with a history of 1,000-token messages instead of 25,000 |
-| `borril-default-*` | Default window and compaction |
+| `borril-default-*` | Default window and compaction. Measured when the default window was 128,000 tokens, which compacted at 111,616. |
+
+`eve` stores its messages with the provider, as the AI SDK does by default, and sends a reference to each one. The simulator looks the references up, so they count towards the context. `fx` sends the whole history.
 
 The simulator counts four bytes as a token. `requests.jsonl` shows the size of each call, which is how to check that a harness really held its history.
 
@@ -49,9 +51,10 @@ The simulator counts four bytes as a token. `requests.jsonl` shows the size of e
 | Rows | Setup | Isolation of commands |
 | --- | --- | --- |
 | `borril-*`, `interactive-*`, `chat-*` | One [`fleet_host`](../crates/borril-plugins/examples/fleet_host.rs) process with SQLite. `interactive` pauses 60 s on average between turns and `chat` uses no tools. | One bubblewrap sandbox per command, one workspace per agent |
-| `codex-1`, `opencode-1`, `pi-1` | One command-line process per turn, resuming the agent's session | None |
+| `codex-1`, `opencode-1`, `pi-1`, `fx-*` | One command-line process per turn, resuming the agent's session | None |
 | `codex-server-*` | One `codex app-server` shared by all agents | None |
 | `pi-durable-*` | One Node.js process with SQLite, shared by all agents | None |
+| `eve-*` | One production build served by `eve start`, shared by all agents, with its default SQLite storage | None: `HostSandbox`, with one directory per agent |
 | `codex-microvm-*` | One microsandbox VM per agent with 1 vCPU and 512 MiB, Codex inside | A VM per agent |
 
 This machine's `/etc/profile.d` adds about 17 ms to every login shell. `run.py` hides it from every harness outside a VM, which matches a plain Debian server. The VMs run Debian.
@@ -108,6 +111,8 @@ The other harnesses are expected here:
 
 - **Codex, OpenCode and Pi:** `/usr/lib/openai-codex/bin/codex`, `/usr/bin/opencode` and `/usr/bin/pi`. They get an empty home directory and a dummy key.
 - **Pi Durable:** `npm install --ignore-scripts @earendil-works/pi-durable@1.11.0 @earendil-works/pi-coding-agent@1.11.0` in `target/bench-js`.
+- **fx:** the `fx-linux-x86_64` archive of [release 0.0.21](https://github.com/vercel-labs/fx/releases/tag/v0.0.21), unpacked in `target/bench-fx/bin`. The npm package called `fx` is a different program.
+- **eve:** a copy of [`harness/eve_app`](harness/eve_app/) in `target/bench-eve`, then `npm install --ignore-scripts` and `node node_modules/eve/bin/eve.js build` there.
 - **Codex in microsandbox:** microsandbox installed in `target/bench-msb`, with an image named `borril-bench/codex:0.179.0`. Build the image from `python:3.12-slim-bookworm` with Codex at `/usr/local/bin/codex`, and `/root/.codex/config.toml` set like `CONFIG` in [`agent_fleet.py`](harness/agent_fleet.py). Load it with `docker save … | msb load`. Stopped VMs stay in `target/bench-msb` until you remove them.
 
 The daemon tests need `target/release/borrild`. They cover bursts and recovery after `SIGKILL`:

@@ -5433,6 +5433,1295 @@
      }
     }
    }
+  },
+  "20261222T105616Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-4-omarchy",
+    "commit": "a7bec0e6dfefadcfb9d863f14a5fbfe4e9284893",
+    "uncommitted": [
+     "M benchmark/environment.py",
+     " M benchmark/harness/agent_fleet.py",
+     " M benchmark/harnesses.py",
+     " M benchmark/rows.py",
+     " M crates/borril-eval/examples/sim_model.rs",
+     " M crates/borril-kernel/src/types.rs",
+     " M crates/borril-kernel/tests/it/kernel_invariants.rs",
+     " M crates/borril-plugins/examples/fleet_host.rs",
+     " M crates/borril-runtime/src/agent_def.rs",
+     " M crates/borrild/src/server.rs",
+     " M crates/borrild/src/wire.rs",
+     " M crates/borrild/tests/it/hardening_e2e.rs",
+     " M sdk/python/borril/agent.py",
+     " M sdk/python/borril/client.py",
+     " M sdk/python/borril/types.py",
+     " M sdk/python/borril/wire.py",
+     " M sdk/python/tests/test_cli.py",
+     " M sdk/python/tests/test_permissions.py",
+     "?? benchmark/harness/eve_app/"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "77a026876e94fc7da9da9b7cb8317d41a42baa92379d50af45e22bceaa9c7cbd"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.6",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "eve-1": {
+     "agents": 1,
+     "mode": "eve",
+     "elapsed_s": 69,
+     "turns": 5,
+     "turns_per_s": 0.07,
+     "failures": {},
+     "turn_ms": {
+      "p50": 13669,
+      "p95": 17389,
+      "p99": 17389
+     },
+     "driver_mib": 13.5,
+     "cgroup": {
+      "peak_anon_mib": 215.8,
+      "peak_kernel_mib": 9.2,
+      "peak_with_cache_mib": 237.0,
+      "median_anon_kernel_mib": 185.9,
+      "cpu_s": 5.1,
+      "steady_cpu_cores": 0.06
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 208884,
+      "bytes_out": 858264,
+      "completed": 20,
+      "connections": 2,
+      "dropped": 0,
+      "final_answers": 5,
+      "model_ms": 66902,
+      "peak_active": 1,
+      "rate_limited": 0,
+      "requests": 20,
+      "server_errors": 0,
+      "stalls": 0,
+      "tokens": 2749
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797937046250.898,
+      "turns": 5,
+      "failed_turns": 0,
+      "peak_bytes": 221749248.0,
+      "bytes_per_agent": 221749248.0,
+      "cpu_ms_per_turn": 1015.9147999999999,
+      "turn_ms": {
+       "median": 13668.56640625,
+       "min": 9247.8603515625,
+       "max": 17389.427001953125
+      },
+      "ms_outside_model_per_turn": 204.1330078125,
+      "context_tokens_median": 2664,
+      "context_tokens_max": 3517,
+      "request_bytes_median": 10656
+     }
+    },
+    "eve-100": {
+     "agents": 100,
+     "mode": "eve",
+     "elapsed_s": 71,
+     "turns": 250,
+     "turns_per_s": 3.5,
+     "failures": {},
+     "turn_ms": {
+      "p50": 19375,
+      "p95": 27356,
+      "p99": 30316
+     },
+     "driver_mib": 17.3,
+     "cgroup": {
+      "peak_anon_mib": 838.5,
+      "peak_kernel_mib": 31.1,
+      "peak_with_cache_mib": 927.8,
+      "median_anon_kernel_mib": 759.5,
+      "cpu_s": 68.4,
+      "steady_cpu_cores": 1.06
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 8748615,
+      "bytes_out": 45111583,
+      "completed": 1000,
+      "connections": 99,
+      "dropped": 0,
+      "final_answers": 250,
+      "model_ms": 3570436,
+      "peak_active": 84,
+      "rate_limited": 9,
+      "requests": 1014,
+      "server_errors": 5,
+      "stalls": 5,
+      "tokens": 147787
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797937048456.4495,
+      "turns": 250,
+      "failed_turns": 0,
+      "peak_bytes": 893719347.2,
+      "bytes_per_agent": 8937193.472000001,
+      "cpu_ms_per_turn": 273.76398,
+      "turn_ms": {
+       "median": 19375.0693359375,
+       "min": 8780.080078125,
+       "max": 35354.313720703125
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 2191,
+      "context_tokens_max": 2764,
+      "request_bytes_median": 8767
+     }
+    },
+    "fx-1": {
+     "agents": 1,
+     "mode": "fx",
+     "elapsed_s": 77,
+     "turns": 6,
+     "turns_per_s": 0.08,
+     "failures": {},
+     "turn_ms": {
+      "p50": 13418,
+      "p95": 15511,
+      "p99": 15511
+     },
+     "driver_mib": 13.1,
+     "cgroup": {
+      "peak_anon_mib": 16.1,
+      "peak_kernel_mib": 1.9,
+      "peak_with_cache_mib": 28.5,
+      "median_anon_kernel_mib": 16.1,
+      "cpu_s": 0.5,
+      "steady_cpu_cores": 0.01
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 755783,
+      "bytes_out": 1413616,
+      "completed": 24,
+      "connections": 25,
+      "dropped": 0,
+      "final_answers": 6,
+      "model_ms": 75695,
+      "peak_active": 1,
+      "rate_limited": 0,
+      "requests": 24,
+      "server_errors": 0,
+      "stalls": 0,
+      "tokens": 3363
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797937053669.9824,
+      "turns": 6,
+      "failed_turns": 0,
+      "peak_bytes": 5068390.4,
+      "bytes_per_agent": 5068390.4,
+      "cpu_ms_per_turn": 89.59249999999999,
+      "turn_ms": {
+       "median": 13418.3232421875,
+       "min": 9713.928955078125,
+       "max": 15510.623779296875
+      },
+      "ms_outside_model_per_turn": 143.70650227864584,
+      "context_tokens_median": 8164,
+      "context_tokens_max": 11035,
+      "request_bytes_median": 32658
+     }
+    },
+    "fx-1-500k": {
+     "agents": 1,
+     "mode": "fx",
+     "elapsed_s": 57,
+     "turns": 2,
+     "turns_per_s": 0.04,
+     "failures": {},
+     "turn_ms": {
+      "p50": 27826,
+      "p95": 27826,
+      "p99": 27826
+     },
+     "driver_mib": 13.1,
+     "cgroup": {
+      "peak_anon_mib": 24.4,
+      "peak_kernel_mib": 1.6,
+      "peak_with_cache_mib": 28.0,
+      "median_anon_kernel_mib": 22.2,
+      "cpu_s": 0.8,
+      "steady_cpu_cores": 0.01
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 37760760,
+      "bytes_out": 8431479,
+      "completed": 28,
+      "connections": 30,
+      "dropped": 0,
+      "final_answers": 22,
+      "model_ms": 54681,
+      "peak_active": 1,
+      "rate_limited": 1,
+      "requests": 29,
+      "server_errors": 0,
+      "stalls": 0,
+      "tokens": 501760
+     },
+     "derived": {
+      "measured_from_ms": 1797937059294.012,
+      "measured_to_ms": 1797937110900.3733,
+      "turns": 2,
+      "failed_turns": 0,
+      "peak_bytes": 13518438.4,
+      "bytes_per_agent": 13518438.4,
+      "cpu_ms_per_turn": 149.818,
+      "turn_ms": {
+       "median": 27826.429443359375,
+       "min": 23779.802490234375,
+       "max": 27826.429443359375
+      },
+      "ms_outside_model_per_turn": 717.1253662109375,
+      "context_tokens_median": 508390,
+      "context_tokens_max": 509197,
+      "request_bytes_median": 2033562
+     }
+    },
+    "fx-1-250k": {
+     "agents": 1,
+     "mode": "fx",
+     "elapsed_s": 58,
+     "turns": 3,
+     "turns_per_s": 0.05,
+     "failures": {},
+     "turn_ms": {
+      "p50": 18356,
+      "p95": 19383,
+      "p99": 19383
+     },
+     "driver_mib": 13.1,
+     "cgroup": {
+      "peak_anon_mib": 18.5,
+      "peak_kernel_mib": 1.0,
+      "peak_with_cache_mib": 21.8,
+      "median_anon_kernel_mib": 19.1,
+      "cpu_s": 0.6,
+      "steady_cpu_cores": 0.01
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 17062805,
+      "bytes_out": 4711437,
+      "completed": 22,
+      "connections": 23,
+      "dropped": 0,
+      "final_answers": 13,
+      "model_ms": 56738,
+      "peak_active": 1,
+      "rate_limited": 0,
+      "requests": 22,
+      "server_errors": 0,
+      "stalls": 0,
+      "tokens": 252012
+     },
+     "derived": {
+      "measured_from_ms": 1797937055934.057,
+      "measured_to_ms": 1797937111565.012,
+      "turns": 3,
+      "failed_turns": 0,
+      "peak_bytes": 6792806.4,
+      "bytes_per_agent": 6792806.4,
+      "cpu_ms_per_turn": 117.057,
+      "turn_ms": {
+       "median": 18355.59130859375,
+       "min": 17891.718505859375,
+       "max": 19383.458251953125
+      },
+      "ms_outside_model_per_turn": 175.18277994791666,
+      "context_tokens_median": 257573,
+      "context_tokens_max": 259063,
+      "request_bytes_median": 1030293
+     }
+    },
+    "fx-1-100k": {
+     "agents": 1,
+     "mode": "fx",
+     "elapsed_s": 62,
+     "turns": 4,
+     "turns_per_s": 0.06,
+     "failures": {},
+     "turn_ms": {
+      "p50": 16716,
+      "p95": 17212,
+      "p99": 17212
+     },
+     "driver_mib": 13.1,
+     "cgroup": {
+      "peak_anon_mib": 17.7,
+      "peak_kernel_mib": 1.3,
+      "peak_with_cache_mib": 20.4,
+      "median_anon_kernel_mib": 17.2,
+      "cpu_s": 0.4,
+      "steady_cpu_cores": 0.01
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 7979524,
+      "bytes_out": 2501893,
+      "completed": 20,
+      "connections": 22,
+      "dropped": 0,
+      "final_answers": 8,
+      "model_ms": 60480,
+      "peak_active": 1,
+      "rate_limited": 0,
+      "requests": 21,
+      "server_errors": 1,
+      "stalls": 0,
+      "tokens": 102370
+     },
+     "derived": {
+      "measured_from_ms": 1797937054691.9539,
+      "measured_to_ms": 1797937116012.8887,
+      "turns": 4,
+      "failed_turns": 0,
+      "peak_bytes": 6178406.4,
+      "bytes_per_agent": 6178406.4,
+      "cpu_ms_per_turn": 83.58,
+      "turn_ms": {
+       "median": 16716.0439453125,
+       "min": 13628.26806640625,
+       "max": 17212.367431640625
+      },
+      "ms_outside_model_per_turn": 361.75860595703125,
+      "context_tokens_median": 107658,
+      "context_tokens_max": 109578,
+      "request_bytes_median": 430632
+     }
+    }
+   }
+  },
+  "20261222T110124Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-4-omarchy",
+    "commit": "a7bec0e6dfefadcfb9d863f14a5fbfe4e9284893",
+    "uncommitted": [
+     "M benchmark/environment.py",
+     " M benchmark/harness/agent_fleet.py",
+     " M benchmark/harnesses.py",
+     " M benchmark/methodology.md",
+     " M benchmark/rows.py",
+     " M crates/borril-agent/src/lib.rs",
+     " M crates/borril-eval/examples/sim_model.rs",
+     " M crates/borril-kernel/src/types.rs",
+     " M crates/borril-kernel/tests/it/kernel_invariants.rs",
+     " M crates/borril-plugins/examples/fleet_host.rs",
+     " M crates/borril-runtime/src/agent_def.rs",
+     " M crates/borrild/src/server.rs",
+     " M crates/borrild/src/wire.rs",
+     " M crates/borrild/tests/it/hardening_e2e.rs",
+     " M docs/design/models-and-context.md",
+     " M sdk/python/borril/agent.py",
+     " M sdk/python/borril/client.py",
+     " M sdk/python/borril/types.py",
+     " M sdk/python/borril/wire.py",
+     " M sdk/python/tests/test_cli.py",
+     " M sdk/python/tests/test_permissions.py",
+     " M skills/borril/references/python.md",
+     " M skills/borril/references/rust.md",
+     " M website/DESIGN.md",
+     " M website/WRITING.md",
+     " M website/bun.lock",
+     " M website/content/docs/(start)/concepts/prompts-and-context.mdx",
+     " M website/content/docs/cli/(terminal)/terminal.mdx",
+     " M website/content/docs/internals/providers-and-context.mdx",
+     " M website/content/docs/reference/(spec)/(daemon)/protocol.mdx",
+     " M website/content/docs/reference/(spec)/versioning.mdx",
+     " M website/content/docs/reference/rust/agents.mdx",
+     " M website/package.json",
+     " M website/src/components/home.module.css",
+     " M website/src/routes/index.tsx",
+     " M website/src/styles/app.css",
+     "?? benchmark/harness/eve_app/",
+     "?? website/src/components/benchmark.module.css",
+     "?? website/src/components/benchmark.tsx"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.6",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "eve-1": {
+     "agents": 1,
+     "mode": "eve",
+     "elapsed_s": 77,
+     "turns": 5,
+     "turns_per_s": 0.07,
+     "failures": {},
+     "turn_ms": {
+      "p50": 15639,
+      "p95": 17697,
+      "p99": 17697
+     },
+     "driver_mib": 13.5,
+     "cgroup": {
+      "peak_anon_mib": 214.7,
+      "peak_kernel_mib": 9.3,
+      "peak_with_cache_mib": 236.1,
+      "median_anon_kernel_mib": 176.3,
+      "cpu_s": 5.0,
+      "steady_cpu_cores": 0.05
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 208979,
+      "bytes_out": 858975,
+      "completed": 20,
+      "connections": 2,
+      "dropped": 0,
+      "final_answers": 5,
+      "model_ms": 74469,
+      "peak_active": 1,
+      "rate_limited": 0,
+      "requests": 20,
+      "server_errors": 0,
+      "stalls": 0,
+      "tokens": 2755
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797937361440.37,
+      "turns": 5,
+      "failed_turns": 0,
+      "peak_bytes": 220676096.0,
+      "bytes_per_agent": 220676096.0,
+      "cpu_ms_per_turn": 1007.2238,
+      "turn_ms": {
+       "median": 15638.614501953125,
+       "min": 11111.96826171875,
+       "max": 17696.9873046875
+      },
+      "ms_outside_model_per_turn": 198.759912109375,
+      "context_tokens_median": 3077,
+      "context_tokens_max": 4208,
+      "request_bytes_median": 10661
+     }
+    },
+    "fx-1": {
+     "agents": 1,
+     "mode": "fx",
+     "elapsed_s": 77,
+     "turns": 5,
+     "turns_per_s": 0.06,
+     "failures": {},
+     "turn_ms": {
+      "p50": 15579,
+      "p95": 17876,
+      "p99": 17876
+     },
+     "driver_mib": 13.1,
+     "cgroup": {
+      "peak_anon_mib": 15.9,
+      "peak_kernel_mib": 1.9,
+      "peak_with_cache_mib": 19.4,
+      "median_anon_kernel_mib": 16.0,
+      "cpu_s": 0.4,
+      "steady_cpu_cores": 0.0
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 631646,
+      "bytes_out": 1181391,
+      "completed": 20,
+      "connections": 22,
+      "dropped": 0,
+      "final_answers": 5,
+      "model_ms": 75436,
+      "peak_active": 1,
+      "rate_limited": 0,
+      "requests": 21,
+      "server_errors": 1,
+      "stalls": 0,
+      "tokens": 2800
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797937361942.2654,
+      "turns": 5,
+      "failed_turns": 0,
+      "peak_bytes": 4970086.4,
+      "bytes_per_agent": 4970086.4,
+      "cpu_ms_per_turn": 81.6258,
+      "turn_ms": {
+       "median": 15579.17529296875,
+       "min": 12729.97119140625,
+       "max": 17876.05029296875
+      },
+      "ms_outside_model_per_turn": 350.9173828125,
+      "context_tokens_median": 7604,
+      "context_tokens_max": 10187,
+      "request_bytes_median": 30418
+     }
+    }
+   }
+  },
+  "20261222T110125Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-4-omarchy",
+    "commit": "a7bec0e6dfefadcfb9d863f14a5fbfe4e9284893",
+    "uncommitted": [
+     "M benchmark/environment.py",
+     " M benchmark/harness/agent_fleet.py",
+     " M benchmark/harnesses.py",
+     " M benchmark/methodology.md",
+     " M benchmark/rows.py",
+     " M crates/borril-agent/src/lib.rs",
+     " M crates/borril-eval/examples/sim_model.rs",
+     " M crates/borril-kernel/src/types.rs",
+     " M crates/borril-kernel/tests/it/kernel_invariants.rs",
+     " M crates/borril-plugins/examples/fleet_host.rs",
+     " M crates/borril-runtime/src/agent_def.rs",
+     " M crates/borrild/src/server.rs",
+     " M crates/borrild/src/wire.rs",
+     " M crates/borrild/tests/it/hardening_e2e.rs",
+     " M docs/design/models-and-context.md",
+     " M sdk/python/borril/agent.py",
+     " M sdk/python/borril/client.py",
+     " M sdk/python/borril/types.py",
+     " M sdk/python/borril/wire.py",
+     " M sdk/python/tests/test_cli.py",
+     " M sdk/python/tests/test_permissions.py",
+     " M skills/borril/references/python.md",
+     " M skills/borril/references/rust.md",
+     " M website/DESIGN.md",
+     " M website/WRITING.md",
+     " M website/bun.lock",
+     " M website/content/docs/(start)/concepts/prompts-and-context.mdx",
+     " M website/content/docs/cli/(terminal)/terminal.mdx",
+     " M website/content/docs/internals/providers-and-context.mdx",
+     " M website/content/docs/reference/(spec)/(daemon)/protocol.mdx",
+     " M website/content/docs/reference/(spec)/versioning.mdx",
+     " M website/content/docs/reference/rust/agents.mdx",
+     " M website/package.json",
+     " M website/src/components/home.module.css",
+     " M website/src/routes/index.tsx",
+     " M website/src/styles/app.css",
+     "?? benchmark/harness/eve_app/",
+     "?? website/src/components/benchmark.module.css",
+     "?? website/src/components/benchmark.tsx"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.6",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "fx-100": {
+     "agents": 100,
+     "mode": "fx",
+     "elapsed_s": 70,
+     "turns": 322,
+     "turns_per_s": 4.59,
+     "failures": {},
+     "turn_ms": {
+      "p50": 14312,
+      "p95": 21306,
+      "p99": 24458
+     },
+     "driver_mib": 14.5,
+     "cgroup": {
+      "peak_anon_mib": 222.6,
+      "peak_kernel_mib": 58.0,
+      "peak_with_cache_mib": 294.4,
+      "median_anon_kernel_mib": 253.5,
+      "cpu_s": 16.8,
+      "steady_cpu_cores": 0.26
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 32859520,
+      "bytes_out": 78681126,
+      "completed": 1288,
+      "connections": 1308,
+      "dropped": 0,
+      "final_answers": 322,
+      "model_ms": 4747005,
+      "peak_active": 100,
+      "rate_limited": 13,
+      "requests": 1307,
+      "server_errors": 6,
+      "stalls": 4,
+      "tokens": 194458
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797937355910.5276,
+      "turns": 322,
+      "failed_turns": 0,
+      "peak_bytes": 278990848.0,
+      "bytes_per_agent": 2789908.48,
+      "cpu_ms_per_turn": 52.29848136645963,
+      "turn_ms": {
+       "median": 14311.585205078125,
+       "min": 6800.350830078125,
+       "max": 34799.24755859375
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 6223,
+      "context_tokens_max": 9425,
+      "request_bytes_median": 24894
+     }
+    }
+   }
+  },
+  "20261222T110242Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-4-omarchy",
+    "commit": "a7bec0e6dfefadcfb9d863f14a5fbfe4e9284893",
+    "uncommitted": [
+     "M benchmark/environment.py",
+     " M benchmark/harness/agent_fleet.py",
+     " M benchmark/harnesses.py",
+     " M benchmark/methodology.md",
+     " M benchmark/rows.py",
+     " M crates/borril-agent/src/lib.rs",
+     " M crates/borril-eval/examples/sim_model.rs",
+     " M crates/borril-kernel/src/types.rs",
+     " M crates/borril-kernel/tests/it/kernel_invariants.rs",
+     " M crates/borril-plugins/examples/fleet_host.rs",
+     " M crates/borril-runtime/src/agent_def.rs",
+     " M crates/borrild/src/server.rs",
+     " M crates/borrild/src/wire.rs",
+     " M crates/borrild/tests/it/hardening_e2e.rs",
+     " M docs/design/models-and-context.md",
+     " M sdk/python/borril/agent.py",
+     " M sdk/python/borril/client.py",
+     " M sdk/python/borril/types.py",
+     " M sdk/python/borril/wire.py",
+     " M sdk/python/tests/test_cli.py",
+     " M sdk/python/tests/test_permissions.py",
+     " M skills/borril/references/python.md",
+     " M skills/borril/references/rust.md",
+     " M website/DESIGN.md",
+     " M website/WRITING.md",
+     " M website/bun.lock",
+     " M website/content/docs/(start)/concepts/prompts-and-context.mdx",
+     " M website/content/docs/cli/(terminal)/terminal.mdx",
+     " M website/content/docs/internals/providers-and-context.mdx",
+     " M website/content/docs/reference/(spec)/(daemon)/protocol.mdx",
+     " M website/content/docs/reference/(spec)/versioning.mdx",
+     " M website/content/docs/reference/rust/agents.mdx",
+     " M website/package.json",
+     " M website/src/components/home.module.css",
+     " M website/src/routes/index.tsx",
+     " M website/src/styles/app.css",
+     "?? benchmark/harness/eve_app/",
+     "?? website/src/components/benchmark.module.css",
+     "?? website/src/components/benchmark.tsx"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.6",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "fx-1": {
+     "agents": 1,
+     "mode": "fx",
+     "elapsed_s": 65,
+     "turns": 4,
+     "turns_per_s": 0.06,
+     "failures": {},
+     "turn_ms": {
+      "p50": 14972,
+      "p95": 23169,
+      "p99": 23169
+     },
+     "driver_mib": 13.1,
+     "cgroup": {
+      "peak_anon_mib": 15.9,
+      "peak_kernel_mib": 1.4,
+      "peak_with_cache_mib": 17.8,
+      "median_anon_kernel_mib": 16.0,
+      "cpu_s": 0.4,
+      "steady_cpu_cores": 0.0
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 431135,
+      "bytes_out": 904500,
+      "completed": 16,
+      "connections": 17,
+      "dropped": 0,
+      "final_answers": 4,
+      "model_ms": 64789,
+      "peak_active": 1,
+      "rate_limited": 0,
+      "requests": 16,
+      "server_errors": 0,
+      "stalls": 1,
+      "tokens": 2403
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797937427800.7695,
+      "turns": 4,
+      "failed_turns": 0,
+      "peak_bytes": 4331110.4,
+      "bytes_per_agent": 4331110.4,
+      "cpu_ms_per_turn": 106.224,
+      "turn_ms": {
+       "median": 14971.547607421875,
+       "min": 13133.167236328125,
+       "max": 23168.893798828125
+      },
+      "ms_outside_model_per_turn": 143.28802490234375,
+      "context_tokens_median": 6855,
+      "context_tokens_max": 9186,
+      "request_bytes_median": 27421
+     }
+    },
+    "eve-1": {
+     "agents": 1,
+     "mode": "eve",
+     "elapsed_s": 71,
+     "turns": 4,
+     "turns_per_s": 0.06,
+     "failures": {},
+     "turn_ms": {
+      "p50": 18422,
+      "p95": 24611,
+      "p99": 24611
+     },
+     "driver_mib": 13.5,
+     "cgroup": {
+      "peak_anon_mib": 213.4,
+      "peak_kernel_mib": 8.3,
+      "peak_with_cache_mib": 234.5,
+      "median_anon_kernel_mib": 175.1,
+      "cpu_s": 5.6,
+      "steady_cpu_cores": 0.06
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 166171,
+      "bytes_out": 874966,
+      "completed": 16,
+      "connections": 2,
+      "dropped": 0,
+      "final_answers": 4,
+      "model_ms": 67960,
+      "peak_active": 1,
+      "rate_limited": 1,
+      "requests": 17,
+      "server_errors": 0,
+      "stalls": 0,
+      "tokens": 2973
+     },
+     "derived": {
+      "measured_from_ms": 0,
+      "measured_to_ms": 1797937433519.971,
+      "turns": 4,
+      "failed_turns": 0,
+      "peak_bytes": 218378240.0,
+      "bytes_per_agent": 218378240.0,
+      "cpu_ms_per_turn": 1398.13075,
+      "turn_ms": {
+       "median": 18422.434814453125,
+       "min": 13215.302734375,
+       "max": 24611.207275390625
+      },
+      "ms_outside_model_per_turn": 457.78753662109375,
+      "context_tokens_median": 3697,
+      "context_tokens_max": 4592,
+      "request_bytes_median": 9798
+     }
+    }
+   }
+  },
+  "20261222T110354Z": {
+   "environment": {
+    "cpu": "Intel(R) Core(TM) i7-14700F",
+    "cpu_threads": 28,
+    "memory_bytes": 16492355584,
+    "kernel": "7.3.10-4-omarchy",
+    "commit": "a7bec0e6dfefadcfb9d863f14a5fbfe4e9284893",
+    "uncommitted": [
+     "M benchmark/environment.py",
+     " M benchmark/harness/agent_fleet.py",
+     " M benchmark/harnesses.py",
+     " M benchmark/methodology.md",
+     " M benchmark/rows.py",
+     " M crates/borril-agent/src/lib.rs",
+     " M crates/borril-eval/examples/sim_model.rs",
+     " M crates/borril-kernel/src/types.rs",
+     " M crates/borril-kernel/tests/it/kernel_invariants.rs",
+     " M crates/borril-plugins/examples/fleet_host.rs",
+     " M crates/borril-runtime/src/agent_def.rs",
+     " M crates/borrild/src/server.rs",
+     " M crates/borrild/src/wire.rs",
+     " M crates/borrild/tests/it/hardening_e2e.rs",
+     " M docs/design/models-and-context.md",
+     " M sdk/python/borril/agent.py",
+     " M sdk/python/borril/client.py",
+     " M sdk/python/borril/types.py",
+     " M sdk/python/borril/wire.py",
+     " M sdk/python/tests/test_cli.py",
+     " M sdk/python/tests/test_permissions.py",
+     " M skills/borril/references/python.md",
+     " M skills/borril/references/rust.md",
+     " M website/DESIGN.md",
+     " M website/WRITING.md",
+     " M website/bun.lock",
+     " M website/content/docs/(start)/concepts/prompts-and-context.mdx",
+     " M website/content/docs/cli/(terminal)/terminal.mdx",
+     " M website/content/docs/internals/providers-and-context.mdx",
+     " M website/content/docs/reference/(spec)/(daemon)/protocol.mdx",
+     " M website/content/docs/reference/(spec)/versioning.mdx",
+     " M website/content/docs/reference/rust/agents.mdx",
+     " M website/package.json",
+     " M website/src/components/home.module.css",
+     " M website/src/routes/index.tsx",
+     " M website/src/styles/app.css",
+     "?? benchmark/harness/eve_app/",
+     "?? website/src/components/benchmark.module.css",
+     "?? website/src/components/benchmark.tsx"
+    ],
+    "sha256": {
+     "fleet_host": "1e74b9b921596007dc78027f0754a280ebbeaa476867e84cb91893b3ffbefc07",
+     "sim_model": "5655db556b04860ac0a5980114c0e5049b10536940b92052cd5a82743bb37641"
+    },
+    "versions": {
+     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+     "node": "v26.13.1",
+     "bubblewrap": "bubblewrap 0.13.1",
+     "codex": "codex-cli 0.179.0",
+     "opencode": "opencode v2.6.6",
+     "pi": "1.11.0",
+     "pi-durable": "1.11.0",
+     "fx": "0.0.21",
+     "eve": "1.24.0",
+     "microsandbox": "msb 0.8.7"
+    }
+   },
+   "rows": {
+    "eve-1-100k": {
+     "agents": 1,
+     "mode": "eve",
+     "elapsed_s": 52,
+     "turns": 3,
+     "turns_per_s": 0.06,
+     "failures": {},
+     "turn_ms": {
+      "p50": 16626,
+      "p95": 17539,
+      "p99": 17539
+     },
+     "driver_mib": 13.9,
+     "cgroup": {
+      "peak_anon_mib": 242.7,
+      "peak_kernel_mib": 10.1,
+      "peak_with_cache_mib": 268.5,
+      "median_anon_kernel_mib": 249.1,
+      "cpu_s": 4.8,
+      "steady_cpu_cores": 0.06
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 146226,
+      "bytes_out": 2129543,
+      "completed": 16,
+      "connections": 2,
+      "dropped": 0,
+      "final_answers": 7,
+      "model_ms": 49894,
+      "peak_active": 1,
+      "rate_limited": 0,
+      "requests": 16,
+      "server_errors": 0,
+      "stalls": 0,
+      "tokens": 102115
+     },
+     "derived": {
+      "measured_from_ms": 1797937437013.2178,
+      "measured_to_ms": 1797937486883.863,
+      "turns": 3,
+      "failed_turns": 0,
+      "peak_bytes": 250522009.6,
+      "bytes_per_agent": 250522009.6,
+      "cpu_ms_per_turn": 982.6346666666667,
+      "turn_ms": {
+       "median": 16626.21240234375,
+       "min": 15705.638427734375,
+       "max": 17538.5546875
+      },
+      "ms_outside_model_per_turn": 149.77010091145834,
+      "context_tokens_median": 102951,
+      "context_tokens_max": 103833,
+      "request_bytes_median": 10043
+     }
+    },
+    "eve-1-500k": {
+     "agents": 1,
+     "mode": "eve",
+     "elapsed_s": 53,
+     "turns": 2,
+     "turns_per_s": 0.04,
+     "failures": {},
+     "turn_ms": {
+      "p50": 26724,
+      "p95": 26724,
+      "p99": 26724
+     },
+     "driver_mib": 14.1,
+     "cgroup": {
+      "peak_anon_mib": 390.9,
+      "peak_kernel_mib": 13.0,
+      "peak_with_cache_mib": 432.1,
+      "median_anon_kernel_mib": 355.6,
+      "cpu_s": 6.2,
+      "steady_cpu_cores": 0.05
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 291416,
+      "bytes_out": 8021318,
+      "completed": 28,
+      "connections": 2,
+      "dropped": 0,
+      "final_answers": 22,
+      "model_ms": 47566,
+      "peak_active": 1,
+      "rate_limited": 1,
+      "requests": 29,
+      "server_errors": 0,
+      "stalls": 0,
+      "tokens": 501724
+     },
+     "derived": {
+      "measured_from_ms": 1797937440607.5293,
+      "measured_to_ms": 1797937487411.6802,
+      "turns": 2,
+      "failed_turns": 0,
+      "peak_bytes": 408770150.4,
+      "bytes_per_agent": 408770150.4,
+      "cpu_ms_per_turn": 1142.0815,
+      "turn_ms": {
+       "median": 26724.34716796875,
+       "min": 20079.642578125,
+       "max": 26724.34716796875
+      },
+      "ms_outside_model_per_turn": 707.0802001953125,
+      "context_tokens_median": 503849,
+      "context_tokens_max": 504161,
+      "request_bytes_median": 12749
+     }
+    },
+    "eve-1-250k": {
+     "agents": 1,
+     "mode": "eve",
+     "elapsed_s": 70,
+     "turns": 3,
+     "turns_per_s": 0.04,
+     "failures": {},
+     "turn_ms": {
+      "p50": 21657,
+      "p95": 25240,
+      "p99": 25240
+     },
+     "driver_mib": 14.1,
+     "cgroup": {
+      "peak_anon_mib": 291.5,
+      "peak_kernel_mib": 11.2,
+      "peak_with_cache_mib": 322.2,
+      "median_anon_kernel_mib": 224.2,
+      "cpu_s": 6.0,
+      "steady_cpu_cores": 0.05
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 211330,
+      "bytes_out": 4473773,
+      "completed": 22,
+      "connections": 2,
+      "dropped": 0,
+      "final_answers": 13,
+      "model_ms": 66896,
+      "peak_active": 1,
+      "rate_limited": 0,
+      "requests": 22,
+      "server_errors": 0,
+      "stalls": 0,
+      "tokens": 252392
+     },
+     "derived": {
+      "measured_from_ms": 1797937438355.874,
+      "measured_to_ms": 1797937504695.0823,
+      "turns": 3,
+      "failed_turns": 0,
+      "peak_bytes": 302569062.4,
+      "bytes_per_agent": 302569062.4,
+      "cpu_ms_per_turn": 1101.346,
+      "turn_ms": {
+       "median": 21657.07861328125,
+       "min": 19441.622314453125,
+       "max": 25240.2109375
+      },
+      "ms_outside_model_per_turn": 177.68522135416666,
+      "context_tokens_median": 253643,
+      "context_tokens_max": 254295,
+      "request_bytes_median": 11380
+     }
+    },
+    "eve-20-100k": {
+     "agents": 20,
+     "mode": "eve",
+     "elapsed_s": 74,
+     "turns": 62,
+     "turns_per_s": 0.83,
+     "failures": {},
+     "turn_ms": {
+      "p50": 17007,
+      "p95": 22683,
+      "p99": 25655
+     },
+     "driver_mib": 14.8,
+     "cgroup": {
+      "peak_anon_mib": 608.5,
+      "peak_kernel_mib": 19.3,
+      "peak_with_cache_mib": 661.8,
+      "median_anon_kernel_mib": 533.3,
+      "cpu_s": 35.3,
+      "steady_cpu_cores": 0.44
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 3046646,
+      "bytes_out": 41673223,
+      "completed": 328,
+      "connections": 21,
+      "dropped": 0,
+      "final_answers": 142,
+      "model_ms": 1036322,
+      "peak_active": 20,
+      "rate_limited": 2,
+      "requests": 330,
+      "server_errors": 0,
+      "stalls": 1,
+      "tokens": 2038952
+     },
+     "derived": {
+      "measured_from_ms": 1797937498136.7856,
+      "measured_to_ms": 1797937561247.879,
+      "turns": 62,
+      "failed_turns": 0,
+      "peak_bytes": 642786099.2,
+      "bytes_per_agent": 32139304.96,
+      "cpu_ms_per_turn": 398.67585483870965,
+      "turn_ms": {
+       "median": 17007.2119140625,
+       "min": 9930.912841796875,
+       "max": 25655.022705078125
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 102828,
+      "context_tokens_max": 104168,
+      "request_bytes_median": 10047
+     }
+    },
+    "eve-20-250k": {
+     "agents": 20,
+     "mode": "eve",
+     "elapsed_s": 89,
+     "turns": 55,
+     "turns_per_s": 0.62,
+     "failures": {},
+     "turn_ms": {
+      "p50": 20427,
+      "p95": 29895,
+      "p99": 32030
+     },
+     "driver_mib": 15.1,
+     "cgroup": {
+      "peak_anon_mib": 776.5,
+      "peak_kernel_mib": 23.4,
+      "peak_with_cache_mib": 896.8,
+      "median_anon_kernel_mib": 584.0,
+      "cpu_s": 47.2,
+      "steady_cpu_cores": 0.42
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 4015354,
+      "bytes_out": 86258130,
+      "completed": 420,
+      "connections": 22,
+      "dropped": 0,
+      "final_answers": 255,
+      "model_ms": 1119758,
+      "peak_active": 20,
+      "rate_limited": 3,
+      "requests": 424,
+      "server_errors": 1,
+      "stalls": 0,
+      "tokens": 5038436
+     },
+     "derived": {
+      "measured_from_ms": 1797937512459.8625,
+      "measured_to_ms": 1797937576481.4646,
+      "turns": 55,
+      "failed_turns": 0,
+      "peak_bytes": 822879846.4,
+      "bytes_per_agent": 41143992.32,
+      "cpu_ms_per_turn": 428.1946363636364,
+      "turn_ms": {
+       "median": 20427.351318359375,
+       "min": 12772.367919921875,
+       "max": 32029.7734375
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 253210,
+      "context_tokens_max": 254411,
+      "request_bytes_median": 11014
+     }
+    },
+    "eve-20-500k": {
+     "agents": 20,
+     "mode": "eve",
+     "elapsed_s": 119,
+     "turns": 41,
+     "turns_per_s": 0.34,
+     "failures": {},
+     "turn_ms": {
+      "p50": 25097,
+      "p95": 30134,
+      "p99": 31294
+     },
+     "driver_mib": 14.9,
+     "cgroup": {
+      "peak_anon_mib": 1141.0,
+      "peak_kernel_mib": 29.5,
+      "peak_with_cache_mib": 1465.4,
+      "median_anon_kernel_mib": 751.7,
+      "cpu_s": 74.9,
+      "steady_cpu_cores": 0.48
+     },
+     "model": {
+      "aborted": 0,
+      "active": 0,
+      "bytes_in": 5694858,
+      "bytes_out": 159609696,
+      "completed": 564,
+      "connections": 32,
+      "dropped": 0,
+      "final_answers": 441,
+      "model_ms": 1052210,
+      "peak_active": 20,
+      "rate_limited": 5,
+      "requests": 571,
+      "server_errors": 2,
+      "stalls": 1,
+      "tokens": 10033647
+     },
+     "derived": {
+      "measured_from_ms": 1797937558051.5208,
+      "measured_to_ms": 1797937624203.8574,
+      "turns": 41,
+      "failed_turns": 0,
+      "peak_bytes": 957876633.6,
+      "bytes_per_agent": 47893831.68,
+      "cpu_ms_per_turn": 559.8086829268292,
+      "turn_ms": {
+       "median": 25096.573486328125,
+       "min": 19084.021484375,
+       "max": 31293.989501953125
+      },
+      "ms_outside_model_per_turn": null,
+      "context_tokens_median": 503847,
+      "context_tokens_max": 504578,
+      "request_bytes_median": 12756
+     }
+    }
+   }
   }
  }
 }

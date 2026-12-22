@@ -28,6 +28,10 @@ FLEET: dict[str, Row] = {
     "opencode-1": ("opencode", 1, ["--seconds", "65", "--ramp-s", "0"]),
     "pi-1": ("pi", 1, ["--seconds", "65", "--ramp-s", "0"]),
     "pi-durable-1": ("pi-durable", 1, ["--seconds", "65", "--ramp-s", "0"]),
+    "fx-1": ("fx", 1, ["--seconds", "65", "--ramp-s", "0"]),
+    "fx-100": ("fx", 100, ["--seconds", "45", "--ramp-s", "10"]),
+    "eve-1": ("eve", 1, ["--seconds", "65", "--ramp-s", "0"]),
+    "eve-100": ("eve", 100, ["--seconds", "45", "--ramp-s", "10"]),
     "pi-durable-100": ("pi-durable", 100, ["--seconds", "45", "--ramp-s", "10"]),
     "codex-server-100": ("codex-server", 100, ["--seconds", "35", "--ramp-s", "10"]),
     "codex-microvm-1": ("codex-microvm", 1, ["--seconds", "60", "--ramp-s", "0"]),
@@ -63,6 +67,8 @@ CONTEXT: dict[str, Row] = {
                 "opencode",
                 "pi",
                 "pi-durable",
+                "fx",
+                "eve",
             ],
         ),
         (
@@ -74,6 +80,7 @@ CONTEXT: dict[str, Row] = {
                 "borril-cold",
                 "codex-server",
                 "pi-durable",
+                "eve",
             ],
         ),
     ]

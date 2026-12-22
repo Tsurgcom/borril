@@ -9,6 +9,8 @@ HARNESS = ROOT / "benchmark/harness"
 HOST = ROOT / "target/release/examples/fleet_host"
 MODULES = ROOT / "target/bench-js"
 MSB_HOME = ROOT / "target/bench-msb"
+FX = ROOT / "target/bench-fx/bin/fx"
+EVE_APP = ROOT / "target/bench-eve"
 CODEX = "/usr/lib/openai-codex/bin/codex"
 PLAIN_PROFILE = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/etc/profile.d", "--"]
 
@@ -24,6 +26,8 @@ NEEDS = {
     "opencode": Path("/usr/bin/opencode"),
     "pi": Path("/usr/bin/pi"),
     "pi-durable": MODULES / "node_modules/@earendil-works/pi-durable",
+    "fx": FX,
+    "eve": EVE_APP / ".output/server/index.mjs",
     "codex-microvm": MSB_HOME / "bin/msb",
 }
 
@@ -68,4 +72,5 @@ def fleet_command(
     ]
     if harness == "codex-microvm":
         return [*driver, "--msb-home", str(MSB_HOME)]
-    return [*PLAIN_PROFILE, *driver, "--codex", CODEX]
+    installed = ["--codex", CODEX, "--fx", str(FX), "--eve-app", str(EVE_APP)]
+    return [*PLAIN_PROFILE, *driver, *installed]

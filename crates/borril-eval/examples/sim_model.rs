@@ -4,7 +4,8 @@
 //! Each request waits a lognormal time to first token, then streams reasoning, a tool call or a
 //! final answer one token per event at the stream's own speed. It echoes the request's
 //! instructions and tools as the real API does, reports cached tokens, follows
-//! `previous_response_id`, and injects rate limits, server errors, stalls and dropped streams.
+//! `previous_response_id` and item references, and injects rate limits, server errors, stalls
+//! and dropped streams.
 //! A user message `Write 25000 tokens of notes.` gets an answer of that size at once, to build
 //! up a long history. `--log` writes one JSON line per request.
 //!
@@ -171,6 +172,7 @@ struct Place {
 struct Record {
     log: Option<Mutex<File>>,
     responses: Mutex<HashMap<String, Place>>,
+    items: Mutex<HashMap<String, u64>>,
 }
 
 impl Record {
@@ -209,7 +211,8 @@ fn place_in_turn(request: &Value, body_len: usize, record: &Record) -> Place {
         .unwrap_or_default();
     let mut step = previous.step;
     let earlier = previous.item_tokens;
-    let sent = request["input"].to_string().len() as u64 / 4;
+    let mut sent = request["input"].to_string().len() as u64 / 4;
+    let mut referenced = 0;
     let mut notes_tokens = 0;
     for item in request["input"].as_array().into_iter().flatten() {
         if item["role"] == "user" {
@@ -217,11 +220,15 @@ fn place_in_turn(request: &Value, body_len: usize, record: &Record) -> Place {
             notes_tokens = notes_asked_for(item);
         } else if item["type"] == "function_call_output" {
             step += 1;
+        } else if item["type"] == "item_reference" {
+            let id = item["id"].as_str().unwrap_or("");
+            referenced += record.items.lock().unwrap().get(id).unwrap_or(&0);
         }
     }
+    sent += referenced;
     Place {
         step,
-        context_tokens: earlier + body_len as u64 / 4,
+        context_tokens: earlier + referenced + body_len as u64 / 4,
         item_tokens: earlier + sent,
         notes_tokens,
     }
@@ -300,9 +307,10 @@ async fn stream_response(
         sequence: 0,
         buffer: Vec::with_capacity(512),
     };
+    let created_at = epoch_ms() as u64 / 1000;
     let echo = |status: &str| {
         json!({ "response": {
-            "id": id, "object": "response", "status": status, "model": request["model"],
+            "id": id, "object": "response", "created_at": created_at, "status": status, "model": request["model"],
             "instructions": request["instructions"], "tools": request["tools"],
             "output": [], "parallel_tool_calls": true, "store": request["store"],
             "temperature": 1.0, "top_p": 1.0, "truncation": "disabled", "usage": null,
@@ -447,6 +455,7 @@ async fn stream_response(
         json!({ "output_index": 1, "item": output }),
     )
     .await?;
+    let output_id = output["id"].as_str().unwrap_or("").to_owned();
     let mut done = echo("completed");
     done["response"]["output"] = json!([reasoning_item, output]);
     done["response"]["usage"] = json!({
@@ -461,6 +470,11 @@ async fn stream_response(
         ..place
     };
     if request["store"] != false {
+        record
+            .items
+            .lock()
+            .unwrap()
+            .insert(output_id, tokens - reasoning);
         let mut responses = record.responses.lock().unwrap();
         responses.insert(id, answered);
     }

@@ -6,7 +6,7 @@ import platform
 import subprocess
 from pathlib import Path
 
-from harnesses import CODEX, HOST, MODULES, MSB_HOME, ROOT
+from harnesses import CODEX, EVE_APP, FX, HOST, MODULES, MSB_HOME, ROOT
 
 
 def output(*command: str) -> str | None:
@@ -23,8 +23,8 @@ def sha256(path: Path) -> str | None:
     return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
 
 
-def package_version(name: str) -> str | None:
-    manifest = MODULES / "node_modules/@earendil-works" / name / "package.json"
+def package_version(name: str, root: Path = MODULES) -> str | None:
+    manifest = root / "node_modules" / name / "package.json"
     return output("node", "-p", f"require({str(manifest)!r}).version")
 
 
@@ -51,8 +51,10 @@ def environment() -> dict[str, object]:
             "bubblewrap": output("bwrap", "--version"),
             "codex": output(CODEX, "--version"),
             "opencode": output("/usr/bin/opencode", "--version"),
-            "pi": package_version("pi-coding-agent"),
-            "pi-durable": package_version("pi-durable"),
+            "pi": package_version("@earendil-works/pi-coding-agent"),
+            "pi-durable": package_version("@earendil-works/pi-durable"),
+            "fx": output(str(FX), "--version"),
+            "eve": package_version("eve", EVE_APP),
             "microsandbox": output(str(MSB_HOME / "bin/msb"), "--version"),
         },
     }

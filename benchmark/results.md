@@ -9,13 +9,17 @@ Every harness ran the same task: four model calls and three shell commands per t
 | Harness | Isolation of commands | Memory | CPU per turn |
 | --- | --- | ---: | ---: |
 | Borril | bubblewrap | 5–6 MiB | 67–80 ms |
+| fx 0.0.21 | none | 4–5 MiB | 82–106 ms |
 | Codex 0.179.0 | none | 46–47 MiB | 500–1,120 ms |
 | Pi 1.11.0 | none | 60–61 MiB | 646–820 ms |
 | Pi Durable 1.11.0 | none | 67–68 MiB | 269–340 ms |
+| eve 1.24.0 | none | 208–212 MiB | 1,007–1,398 ms |
 | OpenCode 2.0.31 | none | 267–274 MiB | 2,644–3,175 ms |
 | Codex in microsandbox 0.8.7 | microVM | 298–366 MiB | 634–900 ms |
 
-Each run has only four or five turns, so the figures are the range over three or four runs. Codex, Pi and OpenCode start a process per turn, as their command lines do.
+Each run has only four or five turns, so the figures are the range over three or four runs. Codex, Pi, OpenCode and fx start a process per turn, as their command lines do.
+
+**For one agent, fx is as light as Borril.** It is a small native program, and its memory was slightly lower. The difference shows with many agents: every fx agent is a process of its own, while Borril agents share one.
 
 ## Many agents
 
@@ -30,10 +34,14 @@ Each run has only four or five turns, so the figures are the range over three or
 | 1,000 Borril, chat without tools | 193.2 MiB | 0.19 MiB | 6 ms | 5.8 s |
 | 100 on one Pi Durable process | 226.3 MiB | 2.26 MiB | 83 ms | 14.0 s |
 | 100 on one Codex app-server | 260.5 MiB | 2.60 MiB | 189 ms | 14.3 s |
+| 100 fx, a process per turn | 266.1 MiB | 2.66 MiB | 52 ms | 14.3 s |
+| 100 on one eve server | 852.3 MiB | 8.52 MiB | 274 ms | 19.4 s |
 | 12 Codex microVMs | 3,285.6 MiB | 274 MiB | 787 ms | 14.4 s |
 
 - **Against Codex with microVMs,** 1,000 Borril agents used 700 to 900 times less memory per agent, depending on the run, and about 20 times less CPU per turn. All 1,000 needed about as much memory as one Codex microVM.
 - **Against the two shared processes,** at 100 agents each, Borril used 5 to 7 times less memory. It used about 2 times less CPU than Pi Durable and 4 to 5 times less than the Codex app-server. That is less than tenfold, although Borril sandboxes its commands and they do not.
+- **Against fx,** 100 Borril agents used about 6 times less memory and about the same CPU, 48 against 52 ms per turn. fx did not sandbox its commands.
+- **Against eve,** 100 Borril agents used about 20 times less memory and 6 times less CPU per turn. Its turns took 5 s longer: the fleet used 1.1 of the 2 cores, which is about what one Node.js process can use.
 - **The limit for Borril is CPU.** Turns slow down from about 800 agents that never pause. Most of the CPU goes to the shell commands and their sandboxes.
 - **The limit for the microVMs is memory.** The 13th VM ran out of it. So did 14 VMs limited to 256 MiB each.
 - **Hibernated agents cost almost nothing.** An embedded runtime that reopened 100,000 stored agents used 28 MiB, wrote nothing to disk while idle and used 1.6% of one core.
@@ -52,6 +60,7 @@ Each run has only four or five turns, so the figures are the range over three or
 | Borril, resending a history of small messages | 2.6 MiB, 56 ms | 6.3 MiB, 64 ms | 10.3 MiB, 92 ms |
 | Codex app-server | 6.6 MiB, 88 ms | 7.9 MiB, 84 ms | 9.3 MiB, 86 ms |
 | Pi Durable | 14.4 MiB, 116 ms | 15.0 MiB, 137 ms | 21.1 MiB, 167 ms |
+| eve | 30.7 MiB, 399 ms | 39.2 MiB, 428 ms | 45.7 MiB, 560 ms |
 
 One agent alone:
 
@@ -60,14 +69,17 @@ One agent alone:
 | Borril, sending only what is new | 8.7 MiB, 75 ms | 12.0 MiB, 93 ms | 17.0 MiB, 95 ms |
 | Borril, resending everything | 9.1 MiB, 76 ms | 13.8 MiB, 95 ms | 22.9 MiB, 102 ms |
 | Borril, resending a history of small messages | 11.1 MiB, 74 ms | 18.4 MiB, 100 ms | 29.3 MiB, 101 ms |
+| fx | 5.9 MiB, 84 ms | 6.5 MiB, 117 ms | 12.9 MiB, 150 ms |
 | Codex | 55.4 MiB, 496 ms | 71.6 MiB, 507 ms | 82.6 MiB, 530 ms |
 | Pi | 63.2 MiB, 673 ms | 72.8 MiB, 719 ms | 86.7 MiB, 689 ms |
 | Pi Durable | 79.8 MiB, 276 ms | 95.6 MiB, 333 ms | 124.1 MiB, 358 ms |
+| eve | 238.9 MiB, 983 ms | 288.6 MiB, 1,101 ms | 389.8 MiB, 1,142 ms |
 | OpenCode | 275.1 MiB, 2,605 ms | 280.0 MiB, 2,930 ms | 287.2 MiB, 2,891 ms |
 
 Each cell is memory per agent and CPU per turn.
 
-- **By default Borril does not get this far.** It compacts a conversation at 111,616 tokens, and in the background from 98,816, because an agent's window is 128,000 tokens unless `max_context_tokens` is raised. With 500,000 tokens written, 20 agents on default settings sent about 54,000 per call and used 2.3 MiB each.
+- **By default Borril does not get this far.** It compacts a conversation at 128,000 tokens, and in the background from 115,200, unless `compact_at_tokens` is raised. The default was 111,616 when this was measured. With 500,000 tokens written, 20 agents on default settings sent about 54,000 per call and used 2.3 MiB each.
+- **A single fx agent holds a long history in less memory than Borril,** and uses more CPU per turn for it. fx was not measured with many long conversations.
 - **Many small messages cost more than a few large ones.** The histories consist of 25,000-token messages, except in the row with small messages, which has 1,000-token messages and up to 568,000 tokens. That is the closest to a real conversation. Adding a message did not get slower as the history grew.
 - **Resending is the case to watch.** Borril continues an OpenAI response, so each call carries only new messages. Providers without that feature get the whole history, about 2 MB per call at 500,000 tokens. That traffic, not Borril's CPU, is what a busy server will notice first.
 - **Waking up is fast.** An unloaded agent with 500,000 tokens reached its first model call in 31 ms, against 21 ms when it was still loaded. This was timed once.
