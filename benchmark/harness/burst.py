@@ -6,7 +6,7 @@ tool until all of them are there. `kill` finishes that many turns, blocks as man
 queues one more behind each, kills the daemon with SIGKILL and reads every turn back from a
 new daemon on the same database.
 
-    uv run --project sdk/python python benchmarks/harness/burst.py poll 1000 --cpus 0,2,4,6
+    uv run --project sdk/python python benchmark/harness/burst.py poll 1000 --cpus 0,2,4,6
 """
 
 import argparse

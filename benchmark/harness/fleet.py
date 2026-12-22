@@ -3,7 +3,7 @@
 The model simulator runs outside the cgroup, on other CPUs. Everything the fleet starts,
 sandboxes and virtual machines included, counts towards its limits.
 
-    python3 benchmarks/harness/fleet.py --memory 3584M --cpus 26,27 -- \\
+    python3 benchmark/harness/fleet.py --memory 3584M --cpus 26,27 -- \\
         target/release/examples/fleet_host --agents 1000 --seconds 40 --dir {dir} \\
         --base-url {url}
 
@@ -27,7 +27,8 @@ ROOT = Path(__file__).resolve().parents[2]
 def keyed(path: Path) -> dict[str, int]:
     try:
         return {
-            k: int(v) for k, v in (line.split() for line in path.read_text().splitlines())
+            k: int(v)
+            for k, v in (line.split() for line in path.read_text().splitlines())
         }
     except OSError:
         return {}

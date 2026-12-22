@@ -130,11 +130,11 @@ The test suites also enforce the write budget it measures. `borril-runtime/tests
 
 ## Fleet benchmarks
 
-`benchmarks/harness/` measures Borril against a model server that behaves like a real one, inside a memory and CPU limit the size of a small server:
+`benchmark/run.py` measures Borril against a model server that behaves like a real one, inside a memory and CPU limit the size of a small server:
 
 - `borril-eval/examples/sim_model.rs` serves the OpenAI Responses API with realistic delays, token streams, tool calls and faults such as rate limits and dropped connections.
 - `borril-plugins/examples/fleet_host.rs` hosts many sandboxed agents in one process.
-- `fleet.py` runs a fleet in its own cgroup, with the simulator outside it, and reports memory, CPU and turn times.
-- `burst.py` sends a burst of sessions through `borrild`, and checks what survives a `SIGKILL`.
+- `benchmark/harness/fleet.py` runs a fleet in its own cgroup, with the simulator outside it, and reports memory, CPU and turn times.
+- `benchmark/harness/burst.py` sends a burst of sessions through `borrild`, and checks what survives a `SIGKILL`.
 
-Results and their method are in the repository under `benchmarks/`.
+The results are in `benchmark/results.md`, and `benchmark/methodology.md` explains how to repeat them.

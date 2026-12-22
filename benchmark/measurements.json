@@ -1024,5 +1024,311 @@
   "settled_s": 0.39,
   "tool_calls": 100,
   "integrity": "ok"
+ },
+ "repeat-2": {
+  "chat-1000": {
+   "agents": 1000,
+   "elapsed_s": 51.0,
+   "failures": {},
+   "most_resident": 1000,
+   "think_s": 0.0,
+   "tool_calls": 0,
+   "turn_ms": {
+    "p50": 5769.0,
+    "p95": 11845.0,
+    "p99": 17358.0
+   },
+   "turns": 4027,
+   "turns_per_s": 78.5,
+   "cgroup": {
+    "peak_anon_mib": 188.8,
+    "peak_kernel_mib": 5.0,
+    "peak_with_cache_mib": 225.9,
+    "median_anon_kernel_mib": 192.0,
+    "cpu_s": 21.6,
+    "steady_cpu_cores": 0.34
+   },
+   "model": {
+    "aborted": 0,
+    "active": 0,
+    "bytes_in": 34211255,
+    "bytes_out": 347995111,
+    "completed": 4027,
+    "connections": 1002,
+    "dropped": 8,
+    "final_answers": 4027,
+    "model_ms": 25261118,
+    "peak_active": 995,
+    "rate_limited": 39,
+    "requests": 4092,
+    "server_errors": 18,
+    "stalls": 16,
+    "tokens": 1191032
+   },
+   "derived": {
+    "peak_mib": 193.8,
+    "mib_per_agent": 0.19,
+    "cpu_ms_per_turn": 5.4
+   }
+  },
+  "codex-server-100": {
+   "agents": 100,
+   "mode": "codex-server",
+   "elapsed_s": 56,
+   "turns": 251,
+   "turns_per_s": 4.46,
+   "failures": {},
+   "turn_ms": {
+    "p50": 14446,
+    "p95": 21081,
+    "p99": 25484
+   },
+   "driver_mib": 13.5,
+   "cgroup": {
+    "peak_anon_mib": 252.5,
+    "peak_kernel_mib": 16.7,
+    "peak_with_cache_mib": 441.8,
+    "median_anon_kernel_mib": 254.5,
+    "cpu_s": 47.0,
+    "steady_cpu_cores": 0.87
+   },
+   "model": {
+    "aborted": 0,
+    "active": 0,
+    "bytes_in": 59830574,
+    "bytes_out": 76011883,
+    "completed": 1004,
+    "connections": 261,
+    "dropped": 0,
+    "final_answers": 251,
+    "model_ms": 3681687,
+    "peak_active": 100,
+    "rate_limited": 9,
+    "requests": 1017,
+    "server_errors": 4,
+    "stalls": 5,
+    "tokens": 146933
+   },
+   "derived": {
+    "peak_mib": 255.7,
+    "mib_per_agent": 2.56,
+    "cpu_ms_per_turn": 187.3
+   }
+  },
+  "codex-microvm-1": {
+   "agents": 1,
+   "mode": "codex-microvm",
+   "elapsed_s": 61,
+   "turns": 4,
+   "turns_per_s": 0.07,
+   "failures": {},
+   "turn_ms": {
+    "p50": 15773,
+    "p95": 18402,
+    "p99": 18402
+   },
+   "driver_mib": 12.6,
+   "create_ms_p50": 611,
+   "cgroup": {
+    "peak_anon_mib": 372.1,
+    "peak_kernel_mib": 3.8,
+    "peak_with_cache_mib": 416.1,
+    "median_anon_kernel_mib": 362.0,
+    "cpu_s": 3.0,
+    "steady_cpu_cores": 0.05
+   },
+   "model": {
+    "aborted": 0,
+    "active": 0,
+    "bytes_in": 751446,
+    "bytes_out": 1187483,
+    "completed": 16,
+    "connections": 5,
+    "dropped": 0,
+    "final_answers": 4,
+    "model_ms": 58547,
+    "peak_active": 1,
+    "rate_limited": 0,
+    "requests": 16,
+    "server_errors": 0,
+    "stalls": 0,
+    "tokens": 2178
+   },
+   "derived": {
+    "peak_mib": 363.3,
+    "mib_per_agent": 363.3,
+    "cpu_ms_per_turn": 750.0
+   }
+  },
+  "codex-1": {
+   "agents": 1,
+   "mode": "codex",
+   "elapsed_s": 70,
+   "turns": 5,
+   "turns_per_s": 0.07,
+   "failures": {},
+   "turn_ms": {
+    "p50": 13566,
+    "p95": 19752,
+    "p99": 19752
+   },
+   "driver_mib": 12.6,
+   "cgroup": {
+    "peak_anon_mib": 44.1,
+    "peak_kernel_mib": 14.6,
+    "peak_with_cache_mib": 168.2,
+    "median_anon_kernel_mib": 50.3,
+    "cpu_s": 2.5,
+    "steady_cpu_cores": 0.02
+   },
+   "model": {
+    "aborted": 0,
+    "active": 0,
+    "bytes_in": 1306535,
+    "bytes_out": 1506301,
+    "completed": 20,
+    "connections": 6,
+    "dropped": 0,
+    "final_answers": 5,
+    "model_ms": 68661,
+    "peak_active": 1,
+    "rate_limited": 0,
+    "requests": 20,
+    "server_errors": 0,
+    "stalls": 0,
+    "tokens": 2622
+   },
+   "derived": {
+    "peak_mib": 46.1,
+    "mib_per_agent": 46.1,
+    "cpu_ms_per_turn": 500.0
+   }
+  },
+  "borril-1": {
+   "agents": 1,
+   "elapsed_s": 79.0,
+   "failures": {},
+   "most_resident": 1,
+   "think_s": 0.0,
+   "tool_calls": 18,
+   "turn_ms": {
+    "p50": 13178.0,
+    "p95": 15727.0,
+    "p99": 15727.0
+   },
+   "turns": 6,
+   "turns_per_s": 0.1,
+   "cgroup": {
+    "peak_anon_mib": 3.9,
+    "peak_kernel_mib": 1.3,
+    "peak_with_cache_mib": 7.3,
+    "median_anon_kernel_mib": 4.2,
+    "cpu_s": 0.4,
+    "steady_cpu_cores": 0.0
+   },
+   "model": {
+    "aborted": 0,
+    "active": 0,
+    "bytes_in": 219593,
+    "bytes_out": 1096789,
+    "completed": 24,
+    "connections": 2,
+    "dropped": 0,
+    "final_answers": 6,
+    "model_ms": 76763,
+    "peak_active": 1,
+    "rate_limited": 1,
+    "requests": 25,
+    "server_errors": 0,
+    "stalls": 0,
+    "tokens": 2923
+   },
+   "derived": {
+    "peak_mib": 5.2,
+    "mib_per_agent": 5.2,
+    "cpu_ms_per_turn": 66.7
+   }
+  },
+  "pi-durable-1": {
+   "agents": 1,
+   "mode": "pi-durable",
+   "elapsed_s": 80,
+   "turns": 5,
+   "turns_per_s": 0.1,
+   "failures": {},
+   "turn_ms": {
+    "p50": 12759,
+    "p95": 25869,
+    "p99": 25869
+   },
+   "cgroup": {
+    "peak_anon_mib": 63.7,
+    "peak_kernel_mib": 3.1,
+    "peak_with_cache_mib": 70.2,
+    "median_anon_kernel_mib": 44.8,
+    "cpu_s": 1.7,
+    "steady_cpu_cores": 0.02
+   },
+   "model": {
+    "aborted": 0,
+    "active": 0,
+    "bytes_in": 316402,
+    "bytes_out": 1025000,
+    "completed": 20,
+    "connections": 6,
+    "dropped": 0,
+    "final_answers": 5,
+    "model_ms": 79566,
+    "peak_active": 1,
+    "rate_limited": 0,
+    "requests": 20,
+    "server_errors": 0,
+    "stalls": 0,
+    "tokens": 4165
+   },
+   "derived": {
+    "peak_mib": 66.8,
+    "mib_per_agent": 66.8,
+    "cpu_ms_per_turn": 340.0
+   }
+  }
+ },
+ "repeat-1-table": {
+  "codex-microvm-1": [
+   363.3,
+   775.0
+  ],
+  "pi-durable-1": [
+   67.5,
+   300.0
+  ],
+  "pi-1": [
+   60.2,
+   700.0
+  ],
+  "codex-1": [
+   46.7,
+   520.0
+  ],
+  "borril-1": [
+   4.5,
+   80.0
+  ],
+  "opencode-1": [
+   267.2,
+   2775.0
+  ],
+  "chat-1000": [
+   192.6,
+   4.9
+  ],
+  "borril-100": [
+   38.8,
+   44.8
+  ],
+  "columns": [
+   "peak_mib",
+   "cpu_ms_per_turn"
+  ]
  }
 }

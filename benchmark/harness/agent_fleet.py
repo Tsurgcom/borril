@@ -5,8 +5,8 @@ agent's own session, with no isolation. `codex-microvm` gives every agent its ow
 VM with Codex inside. `codex-server` shares one `codex app-server` between all agents, also
 with no isolation between them.
 
-    python3 benchmarks/harness/fleet.py --host 0.0.0.0 -- \\
-        python3 benchmarks/harness/agent_fleet.py codex-microvm --agents 8 --dir {dir}
+    python3 benchmark/harness/fleet.py --host 0.0.0.0 -- \\
+        python3 benchmark/harness/agent_fleet.py codex-microvm --agents 8 --dir {dir}
 """
 
 import argparse
