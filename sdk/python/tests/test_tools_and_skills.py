@@ -7,7 +7,7 @@ import tempfile
 import threading
 import unittest
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Optional, Union
@@ -29,6 +29,12 @@ from borril import (
 
 if TYPE_CHECKING:
     from borril import ToolContext
+
+
+@dataclass
+class _Tree:
+    name: str
+    children: list[_Tree] = field(default_factory=list)
 
 
 def text_reply(text: str) -> str:
@@ -307,6 +313,100 @@ class TestToolDescriptions(unittest.TestCase):
         with self.assertRaisesRegex(ToolArgumentError, "did not match"):
             find.validate_and_coerce({"y": 1.5, "query": {"key": 1}, "tags": {}})
 
+    def test_bare_containers_are_arrays(self) -> None:
+        @tool
+        def keep(a: list, b: tuple, c: set) -> str:
+            """Keep."""
+            return ""
+
+        self.assertEqual(
+            keep.params_schema["properties"],
+            {name: {"type": "array"} for name in "abc"},
+        )
+        self.assertEqual(
+            keep.validate_and_coerce({"a": [1], "b": [1, "x"], "c": [1, 1]}),
+            {"a": [1], "b": (1, "x"), "c": {1}},
+        )
+        with self.assertRaisesRegex(ToolArgumentError, "'a' must be a list, got str"):
+            keep.validate_and_coerce({"a": "x", "b": [], "c": []})
+        with self.assertRaisesRegex(ToolArgumentError, "'c' is invalid: .*unhashable"):
+            keep.validate_and_coerce({"a": [], "b": [], "c": [{}]})
+
+    def test_dataclass_arguments_follow_the_constructor(self) -> None:
+        @dataclass
+        class Span:
+            start: int
+            end: int
+            length: int = field(init=False)
+
+            def __post_init__(self) -> None:
+                if self.end < self.start:
+                    raise ValueError("end is before start")
+                self.length = self.end - self.start
+
+        @tool
+        def cut(span: Union[Span, str]) -> str:
+            """Cut."""
+            return ""
+
+        span_schema = cut.params_schema["properties"]["span"]["anyOf"][0]
+        self.assertEqual(list(span_schema["properties"]), ["start", "end"])
+        cutting = cut.validate_and_coerce({"span": {"start": 1, "end": 3}})
+        self.assertEqual(cutting["span"].length, 2)
+        for span, problem in (
+            ({"start": 3, "end": 1}, "'span' is invalid: end is before start"),
+            ({"start": 1, "end": 3, "length": 9}, "unexpected field 'length'"),
+        ):
+            with self.assertRaisesRegex(ToolArgumentError, problem):
+                cut.validate_and_coerce({"span": span})
+
+    def test_a_dataclass_that_contains_itself_needs_a_params_schema(self) -> None:
+        def grow(tree: _Tree) -> str:
+            """Grow."""
+            return ""
+
+        with self.assertRaisesRegex(TypeError, "'tree'.*contains itself.*params_sch"):
+            tool(grow)
+        grown = tool(params_schema={"type": "object"})(grow).validate_and_coerce(
+            {"tree": {"name": "a", "children": [{"name": "b"}]}}
+        )
+        self.assertEqual(grown["tree"], _Tree("a", [_Tree("b")]))
+
+    def test_model_definitions_move_to_the_root_their_references_use(self) -> None:
+        def model(city: dict) -> type:
+            class Person:
+                @classmethod
+                def model_json_schema(cls) -> dict:
+                    return {
+                        "$defs": {"City": city},
+                        "type": "object",
+                        "properties": {"home": {"$ref": "#/$defs/City"}},
+                    }
+
+            return Person
+
+        old, new = {"type": "string"}, {"type": "object"}
+        first, second = model(old), model(new)
+
+        def move(a, b, c, d) -> str:
+            """Move."""
+            return ""
+
+        move.__annotations__.update(a=first, b=list[first], c=second, d=second)  # type: ignore[valid-type]
+        schema = tool(move).params_schema
+
+        def home(node: dict) -> dict:
+            self.assertNotIn("$defs", node)
+            ref = node["properties"]["home"]["$ref"]
+            return schema["$defs"][ref.removeprefix("#/$defs/")]
+
+        props = schema["properties"]
+        self.assertEqual(home(props["a"]), old)
+        self.assertEqual(home(props["b"]["items"]), old)
+        self.assertEqual(home(props["c"]), new)
+        self.assertEqual(home(props["d"]), new)
+        self.assertEqual(len(schema["$defs"]), 2)
+
     def test_an_unresolvable_annotation_fails_when_the_tool_is_made(self) -> None:
         with self.assertRaisesRegex(TypeError, "'Missing' of parameter 'item'"):
 
@@ -340,6 +440,15 @@ class TestToolInvocation(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen["ctx"], "CTX")
         self.assertNotEqual(seen["sync_thread"], loop_thread)
         self.assertEqual(seen["async_thread"], loop_thread)
+
+    async def test_a_sync_tool_that_raises_stop_iteration_fails_at_once(self) -> None:
+        @tool
+        def first(items: list[str]) -> str:
+            """Return the first item."""
+            return next(iter(items))
+
+        with self.assertRaisesRegex(RuntimeError, "'first' raised StopIteration"):
+            await asyncio.wait_for(first.invoke(None, {"items": []}), 5)
 
 
 class TestSkillFiles(unittest.TestCase):
