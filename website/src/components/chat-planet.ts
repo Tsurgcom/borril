@@ -1,10 +1,17 @@
-import type { Atlas } from "@/components/chat-atlas";
 import {
-  bandCells,
-  bandRows,
-  direction,
+  type Atlas,
+  buildMap,
+  lookupSeconds,
+  lookupUnits,
+  mapHeight,
+  mapWidth,
+  previewMargin,
+  previewWidth,
+} from "@/components/chat-atlas";
+import {
+  type Cell,
+  cellsInRow,
   type Frame,
-  fovY,
   period,
   phoneHeight,
   phoneWidth,
@@ -13,107 +20,109 @@ import {
   radius,
   rowAngle,
   rowCount,
-  transcriptCount,
+  tanHalf,
+  type Vec,
 } from "@/components/chat-camera";
 import { fragmentSource, vertexSource } from "@/components/chat-shader";
 import { slotSeconds } from "@/components/chat-transcripts";
 
 export type Palette = Record<
-  | "bg"
-  | "card"
-  | "border"
-  | "primary"
-  | "primaryFg"
-  | "secondary"
-  | "secondaryFg"
-  | "muted",
-  [number, number, number]
+  | "uBg"
+  | "uGround"
+  | "uCard"
+  | "uLine"
+  | "uPrimary"
+  | "uPrimaryFg"
+  | "uSecondary"
+  | "uSecondaryFg"
+  | "uMuted",
+  Vec
 >;
-
-function rgba(ctx: CanvasRenderingContext2D, value: string) {
-  ctx.clearRect(0, 0, 1, 1);
-  ctx.fillStyle = "#000";
-  ctx.fillStyle = value;
-  ctx.fillRect(0, 0, 1, 1);
-  const [r = 0, g = 0, b = 0, a = 255] = ctx.getImageData(0, 0, 1, 1).data;
-  return [r / 255, g / 255, b / 255, a / 255] as const;
-}
 
 export function readPalette(node: HTMLElement): Palette {
   const style = getComputedStyle(node);
-  const ctx = document
-    .createElement("canvas")
-    .getContext("2d", { willReadFrequently: true });
-  const token = (name: string) => {
-    const value = style.getPropertyValue(`--color-fd-${name}`).trim();
-    return ctx ? rgba(ctx, value) : ([0.5, 0.5, 0.5, 1] as const);
+  const canvas = document.createElement("canvas");
+  canvas.width = 1;
+  canvas.height = 1;
+  const ctx = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx) throw new Error("2d");
+  const over = (names: string[], strength = 1): Vec => {
+    ctx.clearRect(0, 0, 1, 1);
+    for (const [i, name] of names.entries()) {
+      ctx.globalAlpha = i === 0 ? 1 : strength;
+      ctx.fillStyle = style.getPropertyValue(`--color-fd-${name}`).trim();
+      ctx.fillRect(0, 0, 1, 1);
+    }
+    const [r = 0, g = 0, b = 0] = ctx.getImageData(0, 0, 1, 1).data;
+    return [r / 255, g / 255, b / 255];
   };
-  const solid = (name: string): [number, number, number] => {
-    const [r, g, b] = token(name);
-    return [r, g, b];
-  };
-  const card = solid("card");
-  const [br, bg, bb, ba] = token("border");
   return {
-    bg: solid("background"),
-    card,
-    border: [
-      card[0] + (br - card[0]) * ba,
-      card[1] + (bg - card[1]) * ba,
-      card[2] + (bb - card[2]) * ba,
-    ],
-    primary: solid("primary"),
-    primaryFg: solid("primary-foreground"),
-    secondary: solid("secondary"),
-    secondaryFg: solid("secondary-foreground"),
-    muted: solid("muted-foreground"),
+    uBg: over(["background"]),
+    uGround: over(["background", "primary"], 0.24),
+    uCard: over(["card"]),
+    uLine: over(["card", "border"]),
+    uPrimary: over(["primary"]),
+    uPrimaryFg: over(["primary-foreground"]),
+    uSecondary: over(["secondary"]),
+    uSecondaryFg: over(["secondary-foreground"]),
+    uMuted: over(["muted-foreground"]),
   };
 }
 
-function compile(gl: WebGL2RenderingContext, type: number, source: string) {
-  const shader = gl.createShader(type);
-  if (!shader) throw new Error("shader");
-  gl.shaderSource(shader, source);
-  gl.compileShader(shader);
-  if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    throw new Error(gl.getShaderInfoLog(shader) ?? "shader");
+function compile(gl: WebGL2RenderingContext) {
+  const program = gl.createProgram();
+  for (const [type, source] of [
+    [gl.VERTEX_SHADER, vertexSource],
+    [gl.FRAGMENT_SHADER, fragmentSource],
+  ] as const) {
+    const shader = gl.createShader(type);
+    if (!shader) throw new Error("shader");
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    gl.attachShader(program, shader);
   }
-  return shader;
+  gl.bindAttribLocation(program, 0, "corner");
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    const [, fragment] = gl.getAttachedShaders(program) ?? [];
+    throw new Error(
+      (fragment && gl.getShaderInfoLog(fragment)) || "Shader did not link",
+    );
+  }
+  return program;
 }
 
-export type Reveal = { lat: number; lon: number; angle: number };
+export type Scene = {
+  frame: Frame;
+  time: number;
+  scale: number;
+  focus: Cell;
+  dim: number;
+};
 
 export class Planet {
   private gl: WebGL2RenderingContext;
   private program: WebGLProgram;
-  private uniforms = new Map<string, WebGLUniformLocation | null>();
-  private atlasSize: [number, number] = [1, 1];
-  private placeholder: [number, number, number] = [0, 0, 0];
-  private palette: Palette | null = null;
+  private places = new Map<string, WebGLUniformLocation | null>();
+  private units = 0;
 
-  constructor(readonly canvas: HTMLCanvasElement) {
+  constructor(
+    readonly canvas: HTMLCanvasElement,
+    atlas: Atlas,
+    palette: Palette,
+  ) {
     const gl = canvas.getContext("webgl2", {
       antialias: false,
       depth: false,
       stencil: false,
-      premultipliedAlpha: true,
-      alpha: true,
       powerPreference: "low-power",
     });
-    if (!gl) throw new Error("webgl2");
+    if (!gl) throw new Error("WebGL2 is not available");
     this.gl = gl;
-    const program = gl.createProgram();
-    gl.attachShader(program, compile(gl, gl.VERTEX_SHADER, vertexSource));
-    gl.attachShader(program, compile(gl, gl.FRAGMENT_SHADER, fragmentSource));
-    gl.bindAttribLocation(program, 0, "corner");
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      throw new Error(gl.getProgramInfoLog(program) ?? "link");
-    }
-    this.program = program;
-    this.activate();
-    const buffer = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+    this.program = compile(gl);
+    // biome-ignore lint/correctness/useHookAtTopLevel: a WebGL call
+    gl.useProgram(this.program);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
     gl.bufferData(
       gl.ARRAY_BUFFER,
       new Float32Array([-1, -1, 3, -1, -1, 3]),
@@ -121,146 +130,143 @@ export class Planet {
     );
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-
-    const bands = new Float32Array(Math.ceil(rowCount / bandRows));
-    for (let i = 0; i < bands.length; i++) bands[i] = bandCells(i * bandRows);
-    this.texture(2, "uBands", () => {
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.R32F,
-        bands.length,
-        1,
-        0,
-        gl.RED,
-        gl.FLOAT,
-        bands,
-      );
-    });
+    this.upload(atlas);
     gl.uniform1f(this.at("uR"), radius);
+    gl.uniform1f(this.at("uWidth"), 2 * Math.PI * radius);
     gl.uniform1f(this.at("uRowAngle"), rowAngle);
-    gl.uniform1i(this.at("uRows"), rowCount);
-    gl.uniform1i(this.at("uBandRows"), bandRows);
+    gl.uniform1i(this.at("uRowCount"), rowCount);
     gl.uniform2f(this.at("uPitch"), pitchX, pitchY);
     gl.uniform2f(this.at("uPhone"), phoneWidth, phoneHeight);
     gl.uniform1f(this.at("uSlot"), slotSeconds);
     gl.uniform1f(this.at("uPeriod"), period);
-    gl.uniform1i(this.at("uCount"), transcriptCount);
-    gl.uniform1f(this.at("uTanHalf"), Math.tan(fovY / 2));
-  }
-
-  private activate() {
-    const select = "useProgram" as const;
-    this.gl[select](this.program);
+    gl.uniform1i(this.at("uChats"), atlas.count);
+    gl.uniform1f(this.at("uTanHalf"), tanHalf);
+    gl.uniform1f(this.at("uLookupSeconds"), lookupSeconds);
+    gl.uniform1f(this.at("uLookupUnits"), lookupUnits);
+    gl.uniform1f(this.at("uMargin"), previewMargin);
+    gl.uniform3f(this.at("uPlaceholder"), ...atlas.placeholder);
+    this.setPalette(palette);
   }
 
   private at(name: string) {
-    if (!this.uniforms.has(name)) {
-      this.uniforms.set(name, this.gl.getUniformLocation(this.program, name));
+    let place = this.places.get(name);
+    if (place === undefined) {
+      place = this.gl.getUniformLocation(this.program, name);
+      this.places.set(name, place);
     }
-    return this.uniforms.get(name) ?? null;
+    return place;
   }
 
-  private texture(unit: number, name: string, upload: () => void, mip = false) {
+  private bind(name: string, target: number, smooth: boolean) {
     const gl = this.gl;
-    gl.activeTexture(gl.TEXTURE0 + unit);
-    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    gl.activeTexture(gl.TEXTURE0 + this.units);
+    gl.bindTexture(target, gl.createTexture());
+    gl.uniform1i(this.at(name), this.units);
+    this.units += 1;
+    const filter = smooth ? gl.LINEAR : gl.NEAREST;
+    gl.texParameteri(target, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(target, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, filter);
+  }
+
+  private upload(atlas: Atlas) {
+    const gl = this.gl;
+    const flat = gl.TEXTURE_2D;
+    const layers = gl.TEXTURE_2D_ARRAY;
+    const byte = gl.UNSIGNED_BYTE;
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    upload();
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(
-      gl.TEXTURE_2D,
-      gl.TEXTURE_MIN_FILTER,
-      mip ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST,
-    );
-    gl.texParameteri(
-      gl.TEXTURE_2D,
-      gl.TEXTURE_MAG_FILTER,
-      mip ? gl.LINEAR : gl.NEAREST,
-    );
-    if (mip) gl.generateMipmap(gl.TEXTURE_2D);
-    gl.uniform1i(this.at(name), unit);
-  }
 
-  setAtlas(atlas: Atlas) {
-    const gl = this.gl;
-    this.texture(
+    this.bind("uText", flat, true);
+    gl.texImage2D(flat, 0, gl.R8, gl.RED, byte, atlas.text);
+    gl.generateMipmap(flat);
+    gl.texParameteri(flat, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+
+    this.bind("uPreviews", layers, true);
+    gl.texImage3D(
+      layers,
       0,
-      "uAtlas",
-      () => {
-        gl.texImage2D(
-          gl.TEXTURE_2D,
-          0,
-          gl.R8,
-          atlas.width,
-          atlas.height,
-          0,
-          gl.RED,
-          gl.UNSIGNED_BYTE,
-          atlas.pixels,
-        );
-      },
-      true,
+      gl.RGBA8,
+      previewWidth,
+      atlas.previewHeight,
+      atlas.count,
+      0,
+      gl.RGBA,
+      byte,
+      atlas.previews,
     );
-    this.texture(1, "uData", () => {
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA32F,
-        atlas.dataWidth,
-        atlas.dataHeight,
-        0,
-        gl.RGBA,
-        gl.FLOAT,
-        atlas.data,
+    gl.generateMipmap(layers);
+    gl.texParameteri(layers, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    const sharp = gl.getExtension("EXT_texture_filter_anisotropic");
+    if (sharp) {
+      const most = gl.getParameter(sharp.MAX_TEXTURE_MAX_ANISOTROPY_EXT);
+      gl.texParameterf(
+        layers,
+        sharp.TEXTURE_MAX_ANISOTROPY_EXT,
+        Math.min(4, most),
       );
-    });
-    this.atlasSize = [atlas.width, atlas.height];
-    this.placeholder = atlas.placeholder;
+    }
+
+    const data = (
+      name: string,
+      format: [number, number, number],
+      width: number,
+      height: number,
+      pixels: ArrayBufferView,
+      smooth = false,
+    ) => {
+      this.bind(name, flat, smooth);
+      const [inside, outside, type] = format;
+      gl.texImage2D(flat, 0, inside, width, height, 0, outside, type, pixels);
+    };
+    const rows = Float32Array.from({ length: rowCount }, (_, row) =>
+      cellsInRow(row),
+    );
+    data(
+      "uEvents",
+      [gl.RGBA32F, gl.RGBA, gl.FLOAT],
+      atlas.eventsWidth,
+      atlas.count,
+      atlas.events,
+    );
+    data(
+      "uLookup",
+      [gl.RGBA8, gl.RGBA, byte],
+      atlas.lookupWidth,
+      atlas.count,
+      atlas.lookup,
+    );
+    data("uRows", [gl.R32F, gl.RED, gl.FLOAT], rowCount, 1, rows);
+    data("uMap", [gl.R8, gl.RED, byte], mapWidth, mapHeight, buildMap(), true);
+    gl.texParameteri(flat, gl.TEXTURE_WRAP_S, gl.REPEAT);
   }
 
   setPalette(palette: Palette) {
-    this.palette = palette;
-  }
-
-  get lost() {
-    return this.gl.isContextLost();
-  }
-
-  draw(f: Frame, time: number, reveal: Reveal) {
-    const gl = this.gl;
-    const { width, height } = this.canvas;
-    gl.viewport(0, 0, width, height);
-    this.activate();
-    gl.uniform2f(this.at("uRes"), width, height);
-    gl.uniform1f(this.at("uAspect"), width / height);
-    gl.uniform3f(this.at("uPos"), ...f.position);
-    gl.uniform1f(this.at("uAlt"), f.altitude);
-    gl.uniform3f(this.at("uForward"), ...f.forward);
-    gl.uniform3f(this.at("uRight"), ...f.right);
-    gl.uniform3f(this.at("uUp"), ...f.up);
-    gl.uniform1f(this.at("uTime"), ((time % period) + period) % period);
-    gl.uniform4f(
-      this.at("uReveal"),
-      ...direction(reveal.lat, reveal.lon),
-      reveal.angle >= Math.PI ? 4 : 2 * Math.sin(reveal.angle / 2),
-    );
-    gl.uniform2f(this.at("uAtlasSize"), ...this.atlasSize);
-    gl.uniform3f(this.at("uPlaceholder"), ...this.placeholder);
-    const p = this.palette;
-    if (p) {
-      gl.uniform3f(this.at("uBg"), ...p.bg);
-      gl.uniform3f(this.at("uCard"), ...p.card);
-      gl.uniform3f(this.at("uBorder"), ...p.border);
-      gl.uniform3f(this.at("uPrimary"), ...p.primary);
-      gl.uniform3f(this.at("uPrimaryFg"), ...p.primaryFg);
-      gl.uniform3f(this.at("uSecondary"), ...p.secondary);
-      gl.uniform3f(this.at("uSecondaryFg"), ...p.secondaryFg);
-      gl.uniform3f(this.at("uMuted"), ...p.muted);
+    for (const [name, color] of Object.entries(palette)) {
+      this.gl.uniform3f(this.at(name), ...color);
     }
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+  }
+
+  draw({ frame, time, scale, focus, dim }: Scene) {
+    const gl = this.gl;
+    if (gl.isContextLost()) return;
+    const { width, height } = this.canvas;
+    const { lat, lon } = frame.view;
+    gl.viewport(0, 0, width, height);
+    gl.uniform2f(this.at("uRes"), width, height);
+    gl.uniform1f(this.at("uScale"), scale);
+    gl.uniform3f(this.at("uPos"), ...frame.position);
+    gl.uniform1f(this.at("uAlt"), frame.altitude);
+    gl.uniform3f(this.at("uForward"), ...frame.forward);
+    gl.uniform3f(this.at("uRight"), ...frame.right);
+    gl.uniform3f(this.at("uUp"), ...frame.up);
+    gl.uniform3f(this.at("uLat"), lat, Math.sin(lat), Math.cos(lat));
+    gl.uniform1f(this.at("uRowAt"), (lat + Math.PI / 2) / rowAngle);
+    const turn = lon / (2 * Math.PI);
+    gl.uniform1f(this.at("uTurn"), turn - Math.floor(turn));
+    gl.uniform1f(this.at("uTime"), time % period);
+    gl.uniform2i(this.at("uHome"), focus.row, focus.col);
+    gl.uniform1f(this.at("uDim"), dim);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 }

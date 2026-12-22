@@ -1,9 +1,10 @@
-export type Line =
-  | { kind: "user"; text: string }
-  | { kind: "tool"; text: string }
-  | { kind: "agent"; text: string };
+export type Line = { kind: "user" | "tool" | "agent"; text: string };
 
-export type Transcript = { title: string; lines: readonly Line[] };
+export type Transcript = {
+  title: string;
+  earlier: readonly Line[];
+  lines: readonly Line[];
+};
 
 const u = (text: string): Line => ({ kind: "user", text });
 const t = (text: string): Line => ({ kind: "tool", text });
@@ -12,6 +13,16 @@ const a = (text: string): Line => ({ kind: "agent", text });
 export const transcripts: readonly Transcript[] = [
   {
     title: "A shop",
+    earlier: [
+      u("Is the oak lamp still in stock?"),
+      a("Yes, 14 in black and 3 in white."),
+      u("Do you ship it to Belgium?"),
+      t("check_shipping"),
+      a("Yes, in two to three days. Shipping is free over €40."),
+      u("Then I’ll take one, in black"),
+      t("place_order"),
+      a("Ordered. Your order number is 1042 and the receipt is in your email."),
+    ],
     lines: [
       u("Where is order 1042?"),
       t("look_up_order"),
@@ -25,9 +36,17 @@ export const transcripts: readonly Transcript[] = [
   },
   {
     title: "Maths homework",
+    earlier: [
+      u("Can you check question 4?"),
+      t("read_photo"),
+      a("2/3 + 1/6 is 5/6, so yes, that’s right."),
+      u("And question 5?"),
+      t("read_photo"),
+      a("Nearly. You multiplied by 1/2, but the question divides by it."),
+    ],
     lines: [
       u("Why is 3/4 ÷ 1/2 bigger than 3/4?"),
-      t("explain_step"),
+      t("draw_fractions"),
       a(
         "Dividing by a half asks how many halves fit into 3/4. One and a half do.",
       ),
@@ -38,8 +57,17 @@ export const transcripts: readonly Transcript[] = [
   },
   {
     title: "Train travel",
+    earlier: [
+      u("I need to be in Turin next weekend"),
+      a("From Lyon? I can look at trains and buses."),
+      u("Train. How long does it take?"),
+      t("search_trains"),
+      a("About four and a half hours, with one change in Chambéry."),
+      u("Is there a direct one?"),
+      a("Not in the morning. There’s a direct train at 17:40."),
+    ],
     lines: [
-      u("Find a train from Lyon to Turin on Friday morning"),
+      u("Find me one on Friday morning"),
       t("search_trains"),
       a("The 7:02 via Chambéry arrives at 11:48. A seat is €39."),
       u("Book it, window seat please"),
@@ -51,9 +79,17 @@ export const transcripts: readonly Transcript[] = [
   },
   {
     title: "Release notes",
+    earlier: [
+      u("What did we merge since v2.3?"),
+      t("list_merged_prs"),
+      a("31 pull requests: 12 fixes, 4 features, the rest is upkeep."),
+      u("Anything that breaks existing setups?"),
+      t("read_diffs"),
+      a("One. Node 18 no longer works, because the new parser needs Node 20."),
+    ],
     lines: [
       u("Draft the release notes for v2.4"),
-      t("list_merged_prs"),
+      t("write_draft"),
       a(
         "v2.4 adds CSV export, fixes the timezone bug in reports and drops Node 18.",
       ),
@@ -66,6 +102,14 @@ export const transcripts: readonly Transcript[] = [
   },
   {
     title: "A bank",
+    earlier: [
+      u("Freeze my card, I can’t find it"),
+      t("freeze_card"),
+      a("Your card ending in 4417 is frozen. Nobody can pay with it."),
+      u("Found it! It was in my coat"),
+      t("unfreeze_card"),
+      a("Good news. The card works again."),
+    ],
     lines: [
       u("Has the refund for order 2291 gone through?"),
       t("get_refund"),
@@ -77,32 +121,62 @@ export const transcripts: readonly Transcript[] = [
   },
   {
     title: "A clinic",
+    earlier: [
+      u("My shoulder is a lot better"),
+      a("Glad to hear it. Keep doing the two morning exercises."),
+      u("Will do. When is my next appointment?"),
+      t("find_appointment"),
+      a("Physiotherapy with Dr Okafor, this Friday at 11:00."),
+      u("Do I need to bring anything?"),
+      a("Your referral letter, and shoes you can walk in."),
+    ],
     lines: [
-      u("Can I move my physio appointment to next week?"),
+      u("Can I move it to next week?"),
       t("find_slots"),
       a("Dr Okafor has Tuesday at 9:15 or Thursday at 16:40."),
       u("Thursday"),
       t("reschedule"),
-      a("Moved to Thursday 16:40. Bring your referral letter."),
+      a("Moved to Thursday 16:40. You’ll get a reminder the day before."),
     ],
   },
   {
     title: "A gym",
+    earlier: [
+      u("Is the pool open again?"),
+      a("Yes, since this morning. It’s quietest before 8."),
+      u("Too early! What’s on tonight?"),
+      t("list_classes"),
+      a("Yoga at 5, spin at 6 and boxing at 7:30."),
+      u("Who teaches spin?"),
+      a("Marta. It’s 45 minutes, mostly hills."),
+    ],
     lines: [
-      u("Is the 6pm spin class full?"),
+      u("Is it full?"),
       t("class_roster"),
       a("Two bikes are left. Shall I take one for you?"),
       u("Yes please"),
       t("book_class"),
       a("You’re on bike 14. Doors open at 5:50."),
+      u("Can I bring a friend?"),
+      t("book_class"),
+      a("Yes. I’ve kept bike 15 for them until 5 o’clock."),
     ],
   },
   {
     title: "A restaurant",
+    earlier: [
+      u("Are you open on Mondays?"),
+      a("Yes, from 17:30. The kitchen closes at 22:00."),
+      u("Can we bring the dog?"),
+      a("Of course. There’s a bowl of water by the door."),
+      u("Do you have tables outside?"),
+      t("check_terrace"),
+      a("Six, under a roof. They go first when it’s warm."),
+    ],
     lines: [
-      u("Book a table for four at 7:30 tomorrow"),
+      u("Book one for four at 7:30 tomorrow"),
       t("check_availability"),
-      a("Booked for four at 7:30. They hold the table for 15 minutes."),
+      a("Booked for four at 7:30. We hold the table for 15 minutes."),
       u("One of us is vegan"),
       t("add_booking_note"),
       a("Noted. The kitchen has three vegan mains tomorrow."),
@@ -110,8 +184,16 @@ export const transcripts: readonly Transcript[] = [
   },
   {
     title: "On call",
+    earlier: [
+      u("Is anything on fire?"),
+      t("list_alerts"),
+      a("One alert: checkout errors rose to 4% and came back down."),
+      u("Which region?"),
+      t("query_metrics"),
+      a("Only eu-west. The others stayed under 0.1%."),
+    ],
     lines: [
-      u("Why did checkout errors spike at 14:05?"),
+      u("Why did it spike at 14:05?"),
       t("query_logs"),
       a("Payments timed out for six minutes after deploy 8812."),
       u("Roll it back"),
@@ -121,16 +203,34 @@ export const transcripts: readonly Transcript[] = [
   },
   {
     title: "Language practice",
+    earlier: [
+      u("Let’s practise being late"),
+      a("Leuk! Start with an apology: ‘Sorry dat ik te laat ben.’"),
+      u("Sorry dat ik te laat ben"),
+      a("Perfect. ‘Dat’ sends the verb to the end, and you got it."),
+      u("What if I’m only a little late?"),
+      a("Say ‘een beetje te laat’. Now tell me why you’re late."),
+    ],
     lines: [
-      u("How do I say ‘I missed the bus’ in Dutch?"),
-      t("translate"),
+      u("How do I say ‘I missed the bus’?"),
+      t("look_up_phrase"),
       a("‘Ik heb de bus gemist.’ Gemist rhymes with kist."),
       u("And ‘I’ll be ten minutes late’?"),
       a("‘Ik ben tien minuten te laat.’"),
+      u("Ik ben tien minuten te laat"),
+      a("Heel goed. Next time we’ll order coffee."),
     ],
   },
   {
     title: "Home insurance",
+    earlier: [
+      u("What’s my policy number?"),
+      t("find_policy"),
+      a("HI-20877. It covers the house and what’s in it."),
+      u("Does that include the shed?"),
+      t("read_policy"),
+      a("Yes, up to €5,000, as long as it has a lock."),
+    ],
     lines: [
       u("A pipe burst in the kitchen. Am I covered?"),
       t("read_policy"),
@@ -142,6 +242,14 @@ export const transcripts: readonly Transcript[] = [
   },
   {
     title: "A library",
+    earlier: [
+      u("Do you have ‘Piranesi’?"),
+      t("search_catalogue"),
+      a("Two copies, both on the shelf at the Dock branch."),
+      u("Keep one for me"),
+      t("place_hold"),
+      a("It’s behind the desk under your name until Saturday."),
+    ],
     lines: [
       u("Renew everything I have out"),
       t("list_loans"),
@@ -155,6 +263,15 @@ export const transcripts: readonly Transcript[] = [
   },
   {
     title: "Recipes",
+    earlier: [
+      u("What can I do with stale bread?"),
+      t("search_recipes"),
+      a("Panzanella, French toast or croutons. Panzanella needs no oven."),
+      u("No tomatoes left though"),
+      a("Then French toast. You have eggs and milk on your list."),
+      u("How long does it keep?"),
+      a("Two days in the fridge. Toast it again before you eat it."),
+    ],
     lines: [
       u("I have leeks, eggs and feta. Dinner?"),
       t("search_recipes"),
@@ -166,124 +283,69 @@ export const transcripts: readonly Transcript[] = [
   },
   {
     title: "Support desk",
+    earlier: [
+      u("The app keeps asking for a code"),
+      t("find_account"),
+      a("That’s two-step sign-in. The code is in your authenticator app."),
+      u("I don’t have that app any more"),
+      a("No problem. Can you still read your email?"),
+      u("Yes, on my laptop"),
+      a("Good, that’s all we need. Did you change phones recently?"),
+    ],
     lines: [
-      u("I can’t log in since I changed my phone"),
+      u("Yes, last weekend"),
       t("check_2fa_devices"),
       a(
         "Your old phone still holds the code. I’ve sent a reset link to your email.",
       ),
       u("Got it, I’m in. Thanks"),
+      t("trust_device"),
       a("Good. Your new phone is now the only trusted device."),
     ],
   },
 ];
 
 export const slotSeconds = 24;
+export const fadeSeconds = 0.35;
+export const enterSeconds = 0.3;
 
-export type Event = {
-  kind: Line["kind"];
-  text: string;
-  start: number;
-  shown: number;
-  end: number;
-};
+export type Event = Line & { start: number; shown: number; end: number };
 
-export type Timeline = { events: Event[]; fadeAt: number };
+const holdSeconds = 2.8;
 
-function schedule(transcript: Transcript): Timeline {
+function schedule({ earlier, lines }: Transcript): Event[] {
   const events: Event[] = [];
-  let at = 0.5;
-  for (const line of transcript.lines) {
+  let at = 0.9;
+  for (const line of lines) {
+    let shown = at;
+    let end = at;
+    let next = at;
     if (line.kind === "user") {
-      const typed = at + Math.max(0.5, line.text.length * 0.04);
-      events.push({
-        kind: "user",
-        text: line.text,
-        start: at,
-        shown: typed + 0.2,
-        end: typed + 0.2,
-      });
-      at = typed + 0.5;
+      shown = at + Math.max(0.5, line.text.length * 0.04) + 0.2;
+      end = shown;
+      next = end + 0.3;
     } else if (line.kind === "tool") {
-      const done = at + 0.7 + line.text.length * 0.03;
-      events.push({
-        kind: "tool",
-        text: line.text,
-        start: at,
-        shown: at,
-        end: done,
-      });
-      at = done + 0.25;
+      end = at + 0.6 + line.text.length * 0.03;
+      next = end + 0.25;
     } else {
-      const end = at + 0.2 + line.text.length * 0.017;
-      events.push({
-        kind: "agent",
-        text: line.text,
-        start: at,
-        shown: at,
-        end,
-      });
-      at = end + 1.5;
+      end = at + 0.2 + line.text.length * 0.017;
+      next = end + 1.4;
     }
+    events.push({ ...line, start: at, shown, end });
+    at = next;
   }
-  const total = at + 2.5;
-  const scale = (slotSeconds - 0.6) / total;
-  for (const event of events) {
-    event.start = (event.start * scale) / slotSeconds;
-    event.shown = (event.shown * scale) / slotSeconds;
-    event.end = (event.end * scale) / slotSeconds;
-  }
-  return { events, fadeAt: (slotSeconds - 0.6) / slotSeconds };
+  const last = events.at(-1)?.end ?? 1;
+  const scale = (slotSeconds - fadeSeconds - holdSeconds) / last;
+  return [
+    ...earlier.map((line) => ({ ...line, start: -9, shown: -9, end: -9 })),
+    ...events.map((event) => ({
+      ...event,
+      start: event.start * scale,
+      shown: event.shown * scale,
+      end: event.end * scale,
+    })),
+  ];
 }
 
-export const timelines: readonly Timeline[] = transcripts.map(schedule);
-
-export type Shown = { id: number; text: string } & (
-  | { kind: "user" }
-  | { kind: "tool"; done: boolean }
-  | { kind: "agent"; done: boolean }
-);
-
-export type PhoneState = {
-  shown: Shown[];
-  typing: string;
-  opacity: number;
-};
-
-export function phoneState(index: number, phase: number): PhoneState {
-  const timeline = timelines[index] ?? timelines[0];
-  const shown: Shown[] = [];
-  let typing = "";
-  for (const [id, event] of (timeline?.events ?? []).entries()) {
-    if (phase < event.start) break;
-    if (event.kind === "user") {
-      if (phase < event.shown) {
-        const typedEnd = event.shown - 0.2 / slotSeconds;
-        const k = Math.min(1, (phase - event.start) / (typedEnd - event.start));
-        typing = event.text.slice(0, Math.ceil(event.text.length * k));
-        break;
-      }
-      shown.push({ id, kind: "user", text: event.text });
-    } else if (event.kind === "tool") {
-      shown.push({
-        id,
-        kind: "tool",
-        text: event.text,
-        done: phase >= event.end,
-      });
-    } else {
-      const k = Math.min(1, (phase - event.start) / (event.end - event.start));
-      const cut = event.text.length * k;
-      const space = event.text.indexOf(" ", Math.floor(cut));
-      const text =
-        k >= 1
-          ? event.text
-          : event.text.slice(0, space < 0 ? event.text.length : space);
-      shown.push({ id, kind: "agent", text, done: k >= 1 });
-    }
-  }
-  const fade = timeline?.fadeAt ?? 1;
-  const opacity =
-    phase < fade ? 1 : Math.max(0, 1 - (phase - fade) / (0.35 / slotSeconds));
-  return { shown, typing, opacity };
-}
+export const timelines: readonly (readonly Event[])[] =
+  transcripts.map(schedule);

@@ -1,177 +1,267 @@
-import { timelines } from "@/components/chat-transcripts";
-
-export const atlasScale = 2;
-export const lineHeight = 15 * 1.375;
-export const textMax = 0.85 * 302 - 26;
-export const eventTexels = 4;
-export const maxEvents = 10;
+import {
+  type Fonts,
+  type Item,
+  type Layout,
+  textLine,
+  toolLine,
+} from "@/components/chat-layout";
+import { slotSeconds } from "@/components/chat-transcripts";
 
 const atlasWidth = 2048;
+const atlasScale = 2;
 const pad = 6;
+const maxEvents = 17;
+const texels = 4;
+const buckets = 256;
+
+export const lookupSeconds = slotSeconds / buckets;
+export const lookupUnits = 8;
+export const previewScale = 0.5;
+export const previewWidth = 168;
+export const previewMargin = 16;
+export const mapWidth = 512;
+export const mapHeight = 256;
+
+type Block = {
+  rows: string[];
+  font: string;
+  line: number;
+  width: number;
+  x: number;
+  y: number;
+};
 
 export type Atlas = {
-  pixels: Uint8Array;
-  width: number;
-  height: number;
-  data: Float32Array;
-  dataWidth: number;
-  dataHeight: number;
+  text: HTMLCanvasElement;
+  events: Float32Array;
+  eventsWidth: number;
+  lookup: Uint8Array;
+  lookupWidth: number;
+  previews: Uint8Array;
+  previewHeight: number;
+  count: number;
   placeholder: [number, number, number];
 };
 
-type Block = { lines: string[]; font: string; lh: number; width: number };
-
-function wrap(ctx: CanvasRenderingContext2D, text: string, max: number) {
-  const words = text.split(" ");
-  const lines: string[] = [];
-  let line = "";
-  for (const word of words) {
-    const next = line ? `${line} ${word}` : word;
-    if (line && ctx.measureText(next).width > max) {
-      lines.push(line);
-      line = word;
-    } else {
-      line = next;
-    }
-  }
-  if (line) lines.push(line);
-  return lines;
+function surface(width: number, height: number) {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("2d");
+  return { canvas, ctx };
 }
 
-export function buildAtlas(sans: string, mono: string): Atlas {
-  const measure = document.createElement("canvas").getContext("2d");
-  if (!measure) throw new Error("2d");
-  const bubbleFont = `15px ${sans}`;
-  const toolFont = `13px ${mono}`;
-  const inputFont = `14px ${sans}`;
-  const width = (font: string, text: string) => {
-    measure.font = font;
-    return measure.measureText(text).width;
-  };
+function drawRows(
+  ctx: CanvasRenderingContext2D,
+  block: Pick<Block, "rows" | "font" | "line">,
+  x: number,
+  y: number,
+) {
+  ctx.font = block.font;
+  const metrics = ctx.measureText("Hg");
+  const ascent = Math.round(metrics.fontBoundingBoxAscent);
+  const descent = Math.round(metrics.fontBoundingBoxDescent);
+  const baseline = Math.floor((block.line - ascent - descent) / 2) + ascent;
+  for (const [i, row] of block.rows.entries()) {
+    ctx.fillText(row, x, y + i * block.line + baseline);
+  }
+}
+
+function drawPreview(
+  ctx: CanvasRenderingContext2D,
+  layout: Layout,
+  fonts: Fonts,
+) {
+  for (const item of layout) {
+    const tool = item.kind === "tool";
+    ctx.fillStyle = item.kind === "user" ? "#f00" : "#0f0";
+    if (!tool) {
+      ctx.beginPath();
+      ctx.roundRect(item.x, item.top, item.width, item.height, 12);
+      ctx.fill();
+    }
+    ctx.fillStyle = tool ? "#0000b0" : "#00f";
+    drawRows(
+      ctx,
+      {
+        rows: item.rows,
+        font: tool ? fonts.tool : fonts.bubble,
+        line: tool ? toolLine : textLine,
+      },
+      item.x + (tool ? 24 : 13),
+      item.top + (tool ? 0 : 9),
+    );
+    if (tool) {
+      ctx.fillStyle = "#c00";
+      ctx.fillRect(item.x + 3, item.top + 7, 10, 6);
+    }
+  }
+}
+
+export function buildAtlas(layouts: Layout[], fonts: Fonts): Atlas {
+  const { ctx: ruler } = surface(1, 1);
   const blocks: Block[] = [];
-  const place: [number, number][] = [];
   let x = 0;
   let y = 0;
   let shelf = 0;
-  const add = (block: Block) => {
-    const w = Math.ceil(block.width * atlasScale) + pad * 2;
-    const h = Math.ceil(block.lines.length * block.lh * atlasScale) + pad * 2;
+  const place = (rows: string[], font: string, line: number, width: number) => {
+    const w = Math.ceil(width * atlasScale) + pad * 2;
+    const h = Math.ceil(rows.length * line * atlasScale) + pad * 2;
     if (x + w > atlasWidth) {
       x = 0;
       y += shelf;
       shelf = 0;
     }
-    place.push([x + pad, y + pad]);
+    const block = { rows, font, line, width, x: x + pad, y: y + pad };
     blocks.push(block);
     x += w;
     shelf = Math.max(shelf, h);
-    return blocks.length - 1;
+    return block;
+  };
+  const placeInput = (text: string) => {
+    ruler.font = fonts.input;
+    return place([text], fonts.input, 20, ruler.measureText(text).width);
   };
 
-  const dataWidth = 1 + maxEvents * eventTexels;
-  const data = new Float32Array(dataWidth * timelines.length * 4);
-  const records: { index: number; input: number; texel: number }[] = [];
+  const eventsWidth = maxEvents * texels;
+  const events = new Float32Array(eventsWidth * layouts.length * 4);
+  const kinds: Item["kind"][] = ["user", "tool", "agent"];
+  const tallest = Math.max(
+    ...layouts.map((layout) =>
+      Math.max(...layout.map((i) => i.top + i.height)),
+    ),
+  );
+  const lookupWidth = Math.max(buckets, Math.ceil(tallest / lookupUnits) + 1);
+  const lookup = new Uint8Array(lookupWidth * layouts.length * 4);
 
-  timelines.forEach((timeline, row) => {
-    const base = row * dataWidth * 4;
-    const events = timeline.events.slice(0, maxEvents);
-    data.set([events.length, timeline.fadeAt, 0, 0], base);
-    let top = 0;
-    events.forEach((event, i) => {
-      const at = base + (1 + i * eventTexels) * 4;
-      const kind = event.kind === "user" ? 0 : event.kind === "tool" ? 1 : 2;
-      let block: Block;
-      let x0: number;
-      let w: number;
-      let h: number;
-      if (kind === 1) {
-        block = {
-          lines: [event.text],
-          font: toolFont,
-          lh: 20,
-          width: width(toolFont, event.text),
-        };
-        x0 = 21;
-        w = 24 + block.width;
-        h = 20;
-      } else {
-        measure.font = bubbleFont;
-        const lines = wrap(measure, event.text, textMax);
-        const tw = Math.max(
-          ...lines.map((line) => measure.measureText(line).width),
-        );
-        block = { lines, font: bubbleFont, lh: lineHeight, width: tw };
-        w = Math.ceil(tw) + 26;
-        h = lines.length * lineHeight + 18;
-        x0 = kind === 0 ? 319 - w : 17;
-      }
-      const index = add(block);
-      let input = -1;
-      if (kind === 0) {
-        input = add({
-          lines: [event.text],
-          font: inputFont,
-          lh: 20,
-          width: width(inputFont, event.text),
-        });
-      }
-      data.set([kind, event.start, event.shown, event.end], at);
-      data.set([x0, top, w, h], at + 4);
-      data.set([block.lines.length, 0, 0, block.width], at + 8);
-      records.push({ index, input, texel: at });
-      top += h + 16;
-    });
-  });
-  const placeholderIndex = add({
-    lines: ["Write a message"],
-    font: inputFont,
-    lh: 20,
-    width: width(inputFont, "Write a message"),
-  });
-  const height = y + shelf;
-
-  const canvas = document.createElement("canvas");
-  canvas.width = atlasWidth;
-  canvas.height = height;
-  const ctx = canvas.getContext("2d", { willReadFrequently: true });
-  if (!ctx) throw new Error("2d");
-  ctx.fillStyle = "#fff";
-  blocks.forEach((block, i) => {
-    const [bx, by] = place[i] ?? [0, 0];
-    ctx.font = block.font;
-    const m = ctx.measureText("Hg");
-    const ascent = m.fontBoundingBoxAscent;
-    const descent = m.fontBoundingBoxDescent;
-    const half = (block.lh - ascent - descent) / 2;
-    ctx.save();
-    ctx.translate(bx, by);
-    ctx.scale(atlasScale, atlasScale);
-    block.lines.forEach((line, n) => {
-      ctx.fillText(line, 0, n * block.lh + half + ascent);
-    });
-    ctx.restore();
-  });
-  const rgba = ctx.getImageData(0, 0, atlasWidth, height).data;
-  const pixels = new Uint8Array(atlasWidth * height);
-  for (let i = 0; i < pixels.length; i++) pixels[i] = rgba[i * 4 + 3] ?? 0;
-
-  for (const { index, input, texel } of records) {
-    const [ax, ay] = place[index] ?? [0, 0];
-    data[texel + 9] = ax;
-    data[texel + 10] = ay;
-    if (input >= 0) {
-      const [ix, iy] = place[input] ?? [0, 0];
-      data.set([ix, iy, blocks[input]?.width ?? 0, 0], texel + 12);
+  for (const [row, layout] of layouts.entries()) {
+    for (const [i, item] of layout.entries()) {
+      const tool = item.kind === "tool";
+      const text = place(
+        item.rows,
+        tool ? fonts.tool : fonts.bubble,
+        tool ? toolLine : textLine,
+        item.textWidth,
+      );
+      const input = item.kind === "user" ? placeInput(item.text) : null;
+      events.set(
+        [
+          kinds.indexOf(item.kind),
+          item.start,
+          item.shown,
+          item.end,
+          item.x,
+          item.top,
+          item.width,
+          item.height,
+          item.rows.length,
+          text.x,
+          text.y,
+          item.textWidth,
+          input?.x ?? 0,
+          input?.y ?? 0,
+          input?.width ?? 0,
+          0,
+        ],
+        (row * eventsWidth + i * texels) * 4,
+      );
+    }
+    events[(row * eventsWidth + layout.length * texels) * 4 + 1] = 1e6;
+    for (let b = 0; b < lookupWidth; b++) {
+      const at = (row * lookupWidth + b) * 4;
+      const current = layout.findLastIndex(
+        (item) => item.start <= b * lookupSeconds,
+      );
+      const below = layout.findIndex(
+        (item) => item.top + item.height + 1 > b * lookupUnits,
+      );
+      lookup[at] = Math.max(0, current);
+      lookup[at + 1] = below < 0 ? layout.length - 1 : below;
+      lookup[at + 2] = layout.length;
     }
   }
-  const [px, py] = place[placeholderIndex] ?? [0, 0];
+  const placeholder = placeInput("Write a message");
+
+  const text = surface(atlasWidth, y + shelf);
+  text.ctx.fillRect(0, 0, atlasWidth, y + shelf);
+  text.ctx.fillStyle = "#fff";
+  for (const block of blocks) {
+    text.ctx.setTransform(atlasScale, 0, 0, atlasScale, block.x, block.y);
+    drawRows(text.ctx, block, 0, 0);
+  }
+
+  const previewHeight =
+    Math.ceil(((tallest + 2 * previewMargin) * previewScale) / 16) * 16;
+  const previews = surface(previewWidth, previewHeight * layouts.length);
+  previews.ctx.fillStyle = "#000";
+  previews.ctx.fillRect(0, 0, previewWidth, previewHeight * layouts.length);
+  previews.ctx.globalCompositeOperation = "lighter";
+  for (const [row, layout] of layouts.entries()) {
+    previews.ctx.setTransform(
+      previewScale,
+      0,
+      0,
+      previewScale,
+      0,
+      row * previewHeight + previewMargin * previewScale,
+    );
+    drawPreview(previews.ctx, layout, fonts);
+  }
+
   return {
-    pixels,
-    width: atlasWidth,
-    height,
-    data,
-    dataWidth,
-    dataHeight: timelines.length,
-    placeholder: [px, py, blocks[placeholderIndex]?.width ?? 0],
+    text: text.canvas,
+    events,
+    eventsWidth,
+    lookup,
+    lookupWidth,
+    previews: new Uint8Array(
+      previews.ctx.getImageData(
+        0,
+        0,
+        previewWidth,
+        previewHeight * layouts.length,
+      ).data.buffer,
+    ),
+    previewHeight,
+    count: layouts.length,
+    placeholder: [placeholder.x, placeholder.y, placeholder.width],
   };
+}
+
+export function buildMap() {
+  const map = new Uint8Array(mapWidth * mapHeight);
+  const lattice = (x: number, y: number, z: number) => {
+    let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263);
+    h = Math.imul(h ^ Math.imul(z, 2147483647) ^ (h >>> 13), 1274126177);
+    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+  };
+  const noise = (x: number, y: number, z: number) => {
+    const [i, j, k] = [Math.floor(x), Math.floor(y), Math.floor(z)];
+    const ease = (t: number) => t * t * (3 - 2 * t);
+    const [u, v, w] = [ease(x - i), ease(y - j), ease(z - k)];
+    const line = (b: number, c: number) =>
+      lattice(i, b, c) * (1 - u) + lattice(i + 1, b, c) * u;
+    const near = line(j, k) * (1 - v) + line(j + 1, k) * v;
+    const far = line(j, k + 1) * (1 - v) + line(j + 1, k + 1) * v;
+    return near * (1 - w) + far * w;
+  };
+  for (let row = 0; row < mapHeight; row++) {
+    const lat = ((row + 0.5) / mapHeight - 0.5) * Math.PI;
+    for (let col = 0; col < mapWidth; col++) {
+      const lon = ((col + 0.5) / mapWidth) * 2 * Math.PI;
+      const x = Math.cos(lat) * Math.sin(lon) + 5;
+      const y = Math.sin(lat) + 5;
+      const z = Math.cos(lat) * Math.cos(lon) + 5;
+      const land =
+        noise(x * 2.1, y * 2.1, z * 2.1) * 0.6 +
+        noise(x * 4.7, y * 4.7, z * 4.7) * 0.4;
+      const ridge = 1 - Math.abs(2 * noise(x * 7, y * 7, z * 7) - 1);
+      const towns = noise(x * 23, y * 23, z * 23);
+      const base = Math.min(1, Math.max(0, (land - 0.32) / 0.28));
+      const value = base * (0.35 + 0.65 * ridge ** 3) * (0.45 + 1.1 * towns);
+      map[row * mapWidth + col] = Math.min(255, Math.max(0, value * 255));
+    }
+  }
+  return map;
 }

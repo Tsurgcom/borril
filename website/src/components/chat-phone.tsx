@@ -1,6 +1,6 @@
 import { ArrowUp, Check, LoaderCircle } from "lucide-react";
 import { type FormEvent, type Ref, useId, useState } from "react";
-import type { PhoneState } from "@/components/chat-transcripts";
+import type { PhoneState, Shown } from "@/components/chat-layout";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import {
   InputGroup,
@@ -12,33 +12,88 @@ import { Message, MessageContent } from "@/components/ui/message";
 import { cn } from "@/lib/cn";
 
 const maxLength = 280;
-const enter =
-  "transition-[opacity,translate] duration-300 ease-out starting:translate-y-1.5 starting:opacity-0 motion-reduce:transition-none";
+
+function ToolCall({ text, done }: Shown) {
+  const Icon = done ? Check : LoaderCircle;
+  return (
+    <div className="flex h-5 items-center gap-2 px-1">
+      <Icon
+        aria-label={done ? "Done" : "Running"}
+        className={cn(
+          "size-4",
+          done
+            ? "text-fd-primary"
+            : "animate-spin text-fd-muted-foreground motion-reduce:animate-none",
+        )}
+      />
+      <code className="font-mono text-[0.8125rem] leading-5 text-fd-muted-foreground">
+        {text}
+      </code>
+    </div>
+  );
+}
+
+function ChatMessage({ item }: { item: Shown }) {
+  const align = item.kind === "user" ? "end" : "start";
+  return (
+    <Message align={align} style={{ opacity: item.opacity }}>
+      <MessageContent>
+        {item.kind === "tool" ? (
+          <ToolCall {...item} />
+        ) : (
+          <Bubble
+            align={align}
+            variant={item.kind === "user" ? "primary" : "muted"}
+          >
+            <BubbleContent style={{ width: item.width, height: item.height }}>
+              {item.text}
+              {item.rest && <span className="invisible">{item.rest}</span>}
+            </BubbleContent>
+          </Bubble>
+        )}
+      </MessageContent>
+    </Message>
+  );
+}
+
+function finished(state: PhoneState): PhoneState {
+  const shown = state.shown.map((item) => ({
+    ...item,
+    text: item.text + item.rest,
+    rest: "",
+    done: true,
+    opacity: 1,
+    height: undefined,
+  }));
+  return { shown, typing: "", opacity: 1, shift: 0 };
+}
 
 export function ChatPhone({
-  state,
-  label,
-  sent,
-  onSend,
-  onFocus,
+  state: live,
+  title,
   ref,
 }: {
   state: PhoneState;
-  label: string;
-  sent: { id: number; text: string }[];
-  onSend: (text: string) => void;
-  onFocus?: () => void;
+  title: string;
   ref?: Ref<HTMLElement>;
 }) {
   const [draft, setDraft] = useState("");
+  const [sent, setSent] = useState<{ id: number; text: string }[]>([]);
+  const [held, setHeld] = useState<{ state: PhoneState; title: string }>();
   const inputId = useId();
-  const scripted = !draft && state.typing;
+  const state = held?.state ?? live;
+  const { typing } = state;
+
+  function write(text: string) {
+    setDraft(text);
+    if (text) setHeld((now) => now ?? { state: finished(live), title });
+  }
 
   function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const text = draft.trim();
     if (!text) return;
-    onSend(text);
+    setSent((list) => [...list, { id: list.length, text }]);
     setDraft("");
   }
 
@@ -46,62 +101,32 @@ export function ChatPhone({
     <section
       ref={ref}
       tabIndex={-1}
-      aria-label={label}
-      onFocusCapture={onFocus}
-      className="relative h-[709.333px] w-84 overflow-hidden rounded-[2rem] border bg-fd-card text-fd-card-foreground outline-none"
+      aria-label={held?.title ?? title}
+      className="relative h-[710px] w-84 overflow-hidden rounded-[2rem] border bg-fd-card text-base text-fd-card-foreground normal-nums outline-none"
     >
       <div
         role="log"
         aria-label="Conversation"
         style={{ opacity: state.opacity }}
-        className="absolute inset-x-0 top-[31px] bottom-[51px] flex flex-col justify-end overflow-hidden px-4 pb-3"
+        className="absolute inset-x-0 top-[7px] bottom-[51px] flex flex-col justify-end overflow-hidden px-4 pb-3 [mask-image:linear-gradient(to_bottom,transparent,black_2.5rem)]"
       >
-        <div className="flex flex-col gap-4 text-[0.9375rem]">
-          {state.shown.map((item) =>
-            item.kind === "tool" ? (
-              <Message key={`${label}-${item.id}`} className={enter}>
-                <MessageContent>
-                  <div className="flex h-5 items-center gap-2 px-1">
-                    {item.done ? (
-                      <Check
-                        aria-label="Done"
-                        className="size-4 text-fd-primary"
-                      />
-                    ) : (
-                      <LoaderCircle
-                        aria-label="Running"
-                        className="size-4 animate-spin text-fd-muted-foreground motion-reduce:animate-none"
-                      />
-                    )}
-                    <code className="font-mono text-[0.8125rem] leading-5 text-fd-muted-foreground">
-                      {item.text}
-                    </code>
-                  </div>
-                </MessageContent>
-              </Message>
-            ) : (
-              <Message
-                key={`${label}-${item.id}`}
-                align={item.kind === "user" ? "end" : "start"}
-                className={enter}
-              >
-                <MessageContent>
-                  <Bubble
-                    align={item.kind === "user" ? "end" : "start"}
-                    variant={item.kind === "user" ? "primary" : "muted"}
-                  >
-                    <BubbleContent>{item.text}</BubbleContent>
-                  </Bubble>
-                </MessageContent>
-              </Message>
-            ),
-          )}
-          {sent.map((message) => (
-            <Message key={message.id} align="end" className={enter}>
+        <div
+          style={{ transform: `translateY(${state.shift}px)` }}
+          className="flex flex-col gap-4 text-[0.9375rem]"
+        >
+          {state.shown.map((item) => (
+            <ChatMessage key={item.id} item={item} />
+          ))}
+          {sent.map(({ id, text }) => (
+            <Message
+              key={id}
+              align="end"
+              className="transition-[opacity,translate] duration-300 ease-out starting:translate-y-1.5 starting:opacity-0 motion-reduce:transition-none"
+            >
               <MessageContent>
                 <Bubble align="end">
                   <BubbleContent className="whitespace-pre-wrap">
-                    {message.text}
+                    {text}
                   </BubbleContent>
                 </Bubble>
               </MessageContent>
@@ -124,10 +149,11 @@ export function ChatPhone({
             value={draft}
             maxLength={maxLength}
             autoComplete="off"
-            placeholder={scripted ? state.typing : "Write a message"}
-            onChange={(event) => setDraft(event.target.value)}
+            placeholder={typing || "Write a message"}
+            onChange={(event) => write(event.target.value)}
             className={cn(
-              scripted && "placeholder:text-fd-secondary-foreground",
+              "rounded-[20px]",
+              typing && "placeholder:text-fd-secondary-foreground",
             )}
           />
           <InputGroupAddon className="pr-[3px]">
@@ -137,7 +163,7 @@ export function ChatPhone({
               disabled={!draft.trim()}
               className={cn(
                 "rounded-full bg-fd-primary text-fd-primary-foreground hover:bg-fd-primary/85 hover:text-fd-primary-foreground disabled:opacity-45",
-                scripted && "disabled:opacity-100",
+                typing && "disabled:opacity-100",
               )}
             >
               <ArrowUp aria-hidden />

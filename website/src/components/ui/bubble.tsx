@@ -37,7 +37,7 @@ function BubbleContent({ className, ...props }: ComponentProps<"div">) {
     <div
       data-slot="bubble-content"
       className={cn(
-        "w-fit max-w-full min-w-0 overflow-hidden rounded-xl border border-transparent px-3 py-2 leading-snug wrap-break-word group-data-[align=end]/bubble:self-end",
+        "w-fit max-w-full min-w-0 overflow-hidden rounded-xl border border-transparent px-3 py-2 leading-[1.4] wrap-break-word group-data-[align=end]/bubble:self-end",
         className,
       )}
       {...props}

@@ -5,66 +5,11 @@ void main() {
 }
 `;
 
-export const fragmentSource = `#version 300 es
-precision highp float;
-precision highp int;
-precision highp sampler2D;
-
-uniform vec2 uRes;
-uniform float uAspect;
-uniform float uTanHalf;
-uniform vec3 uPos;
-uniform float uAlt;
-uniform vec3 uForward;
-uniform vec3 uRight;
-uniform vec3 uUp;
-uniform float uR;
-uniform float uRowAngle;
-uniform int uRows;
-uniform int uBandRows;
-uniform vec2 uPitch;
-uniform vec2 uPhone;
-uniform float uTime;
-uniform float uSlot;
-uniform float uPeriod;
-uniform int uCount;
-uniform vec4 uReveal;
-uniform sampler2D uAtlas;
-uniform vec2 uAtlasSize;
-uniform sampler2D uData;
-uniform sampler2D uBands;
-uniform vec3 uPlaceholder;
-uniform vec3 uBg;
-uniform vec3 uCard;
-uniform vec3 uBorder;
-uniform vec3 uPrimary;
-uniform vec3 uPrimaryFg;
-uniform vec3 uSecondary;
-uniform vec3 uSecondaryFg;
-uniform vec3 uMuted;
-
-out vec4 outColor;
-
+const planet = `
 const float PI = 3.14159265358979;
-const float LH = 20.625;
-const float LOG_TOP = 32.0;
-const float LOG_BOTTOM = 645.3333;
-const float FIELD_Y = 677.3333;
 
-float box(vec2 p, vec2 b, float r) {
-  vec2 q = abs(p) - b + r;
-  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-}
-
-float cover(float d, float w) {
-  return clamp(0.5 - d / w, 0.0, 1.0);
-}
-
-float segment(vec2 p, vec2 a, vec2 b) {
-  vec2 pa = p - a;
-  vec2 ba = b - a;
-  float h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
-  return length(pa - ba * h);
+int cellsIn(int row) {
+  return int(texelFetch(uRows, ivec2(clamp(row, 0, uRowCount - 1), 0), 0).r + 0.5);
 }
 
 float hash(int row, int col) {
@@ -77,260 +22,318 @@ float hash(int row, int col) {
   return float(h >> 8) / 16777216.0;
 }
 
-float fieldOf(vec3 d) {
-  return 0.5 + 0.25 * sin(9.0 * d.x + 4.0 * d.y + 1.3) + 0.25 * sin(7.0 * d.z - 5.0 * d.y + 0.4);
+float beat(float cycles) {
+  return uTime * 2.0 * PI * cycles / uPeriod;
 }
 
-float wavePart(vec3 d, vec3 k, float cycles, float footprint) {
-  float fade = clamp(1.0 - footprint * length(k) * 0.6, 0.0, 1.0);
-  return fade * sin(dot(d, k) - uTime * 2.0 * PI * cycles / uPeriod);
+float activity(float lat, float turn) {
+  float land = textureLod(uMap, vec2(turn, lat / PI + 0.5), 0.0).r;
+  float lon = turn * 2.0 * PI;
+  float day = 0.5 + 0.5 * sin(lon - 1.1 * sin(lat) + 2.0 - beat(3.0));
+  float a = 0.5 + 0.5 * sin(3.0 * lon + 5.0 * lat + 4.0 * land - beat(29.0));
+  float b = 0.5 + 0.5 * sin(2.0 * lon - 8.0 * lat + 5.0 * land + 2.0 + beat(23.0));
+  float fronts = pow(a, 9.0) + pow(b, 9.0);
+  return clamp(0.08 + land * (0.5 + 0.55 * day) + fronts * (0.16 + 0.6 * land), 0.0, 1.0);
+}
+`;
+
+const chat = `
+const float LINE = 21.0;
+const float LOG_TOP = 8.0;
+const float LOG_BOTTOM = 646.0;
+const float FIELD_TOP = 658.0;
+const float FIELD_Y = 678.0;
+const float SEND_X = 304.0;
+
+vec4 item(int chat, int i, int part) {
+  return texelFetch(uEvents, ivec2(i * 4 + part, chat), 0);
 }
 
-float waveOf(vec3 d, float footprint) {
-  float a = wavePart(d, vec3(17.0, 8.0, -12.0), 40.0, footprint);
-  float b = wavePart(d, vec3(-9.0, 14.0, 21.0), -28.0, footprint);
-  float c = wavePart(d, vec3(37.0, -29.0, 11.0), 56.0, footprint);
-  return clamp(0.5 + 0.3 * a + 0.25 * b + 0.2 * c, 0.0, 1.0);
+float cover(vec2 p, vec2 b, float r, float inset, vec2 foot) {
+  vec2 q = abs(p) - b + r;
+  vec2 g = q.x > 0.0 && q.y > 0.0 ? normalize(q) : (q.x > q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+  return clamp(0.5 - (d + inset) / length(g * foot), 0.0, 1.0);
 }
 
-float blink(int seed, int col, float density) {
-  float h = hash(seed, col);
-  float k = uTime * 168.0 / uPeriod + h * 64.0;
-  float tick = floor(k);
-  float now = step(hash(seed + int(tick) * 131, col + 17), density);
-  float next = step(hash(seed + int(tick + 1.0) * 131, col + 17), density);
-  return mix(now, next, smoothstep(0.75, 1.0, fract(k)));
+float stroke(vec2 p, vec2 a, vec2 b, float px) {
+  vec2 pa = p - a;
+  vec2 ba = b - a;
+  float d = length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0));
+  return clamp(0.5 - (d - 0.67) / px, 0.0, 1.0);
 }
 
-float block(float rowCoord, float colCoord, float level, float cellPx, float density) {
-  float size = exp2(level);
-  vec2 g = vec2(colCoord, rowCoord) / size;
-  vec2 id = floor(g);
-  vec2 f = abs(fract(g) - 0.5);
-  float px = size * cellPx;
-  float cov = clamp(0.5 - (max(f.x, f.y) - 0.3) * px, 0.0, 1.0);
-  return blink(int(id.y) + int(level) * 7919, int(id.x), density) * cov;
+float inked(vec2 origin, vec2 at, float lod) {
+  return textureLod(uText, (origin + at * 2.0) / vec2(textureSize(uText, 0)), lod).r;
 }
 
-float speckle(float rowCoord, float colCoord, float cellPx, float density) {
-  float level = max(0.0, log2(3.0 / max(cellPx, 1e-4)));
-  float l0 = floor(level);
-  float a = block(rowCoord, colCoord, l0, cellPx, density);
-  float b = block(rowCoord, colCoord, l0 + 1.0, cellPx, density);
-  return mix(a, b, level - l0);
+float writtenHeight(float rows, float progress) {
+  float at = progress * rows;
+  float line = min(rows - 1.0, floor(at));
+  float grow = line + 1.0 < rows ? smoothstep(0.75, 1.0, at - line) : 0.0;
+  return 18.0 + LINE * (line + 1.0 + grow);
 }
 
-vec4 ev(int t, int i, int part) {
-  return texelFetch(uData, ivec2(1 + i * 4 + part, t), 0);
+float written(vec4 when, float s) {
+  return clamp((s - when.y) / max(when.w - when.y, 1e-3), 0.0, 1.0);
 }
 
-float easeOut(float x) {
-  float k = clamp(x, 0.0, 1.0);
-  return 1.0 - (1.0 - k) * (1.0 - k) * (1.0 - k);
-}
-
-float text(vec2 origin, vec2 at, float lod) {
-  vec2 uv = (origin + at * 2.0) / uAtlasSize;
-  return textureLod(uAtlas, uv, lod).r;
-}
-
-vec3 phone(vec2 q, int t, float phase, float pw, float content) {
-  float lod = max(0.0, log2(2.0 * pw));
-  vec2 c = uPhone * 0.5;
-  float outer = box(q - c, c, 32.0);
-  vec3 col = mix(uBorder, uCard, cover(outer + 1.0, pw));
-  if (content <= 0.0) return col;
-
-  vec4 head = texelFetch(uData, ivec2(0, t), 0);
-  int count = int(head.x);
-  float fade = head.y;
-  float op = phase < fade ? 1.0 : clamp(1.0 - (phase - fade) * uSlot / 0.35, 0.0, 1.0);
-  op *= content;
-
-  vec2 fq = q - vec2(168.0, FIELD_Y);
-  float fd = box(fq, vec2(156.0, 20.0), 20.0);
-  vec3 fieldCol = mix(uBorder, uBg, cover(fd + 1.0, pw));
-  col = mix(col, fieldCol, cover(fd, pw));
-
-  float typing = -1.0;
-  vec4 typed = vec4(0.0);
-  float bottom = 0.0;
-  float scroll = 0.0;
-  int last = -1;
-  for (int i = 0; i < 10; i++) {
-    if (i >= count) break;
-    vec4 e0 = ev(t, i, 0);
-    vec4 e1 = ev(t, i, 1);
-    if (phase < e0.y) break;
-    if (e0.x < 0.5 && phase < e0.z) {
-      typing = clamp((phase - e0.y) / max(e0.z - e0.y - 0.2 / uSlot, 1e-4), 0.0, 1.0);
-      typed = ev(t, i, 3);
-      break;
-    }
-    float appear = e0.x < 0.5 ? e0.z : e0.y;
-    float h = e1.w;
-    if (e0.x > 1.5) {
-      float lines = ev(t, i, 2).x;
-      float p = clamp((phase - e0.y) / max(e0.w - e0.y, 1e-4), 0.0, 1.0);
-      h = 18.0 + LH * clamp(lines * p, 1.0, lines);
-    }
-    float k = easeOut((phase - appear) * uSlot / 0.3);
-    float target = e1.y + h;
-    scroll = mix(bottom, target, k);
-    bottom = e1.y + e1.w + 16.0;
-    last = i;
+vec3 message(vec3 col, vec2 q, float y, int chat, int last, float s, float px, float lod) {
+  int i = int(texelFetch(uLookup, ivec2(int(max(y, 0.0) / uLookupUnits), chat), 0).g * 255.0 + 0.5);
+  vec4 where = item(chat, i, 1);
+  if (y > where.y + where.w + 1.0) {
+    i += 1;
+    where = item(chat, i, 1);
   }
-
-  float sendOn = typing >= 0.0 ? 1.0 : 0.45;
-  float sd = length(q - vec2(304.0, FIELD_Y)) - 16.0;
-  col = mix(col, mix(uBg, uPrimary, sendOn * op + (1.0 - op) * 0.45), cover(sd, pw));
-  vec2 aq = q - vec2(304.0, FIELD_Y);
-  float arrow = min(segment(aq, vec2(0.0, 5.5), vec2(0.0, -5.5)), min(segment(aq, vec2(0.0, -5.5), vec2(-4.5, -1.0)), segment(aq, vec2(0.0, -5.5), vec2(4.5, -1.0))));
-  col = mix(col, uPrimaryFg, cover(arrow - 1.0, pw) * cover(sd, pw));
-
-  vec2 tq = q - vec2(31.0, FIELD_Y - 10.0);
-  if (tq.y >= 0.0 && tq.y < 20.0 && tq.x >= 0.0 && tq.x < 255.0) {
-    if (typing >= 0.0 && op > 0.0) {
-      float shown = typed.z * typing;
-      float startX = max(0.0, shown - 252.0);
-      float x = tq.x + startX;
-      if (x < shown) col = mix(col, uSecondaryFg, text(typed.xy, vec2(x, tq.y), lod) * op);
-    } else if (tq.x < uPlaceholder.z) {
-      col = mix(col, uMuted, text(uPlaceholder.xy, tq, lod) * 0.9);
+  if (i > last) return col;
+  vec4 when = item(chat, i, 0);
+  vec4 ink = item(chat, i, 2);
+  vec2 p = vec2(q.x - where.x, y - where.y);
+  float a = clamp((s - when.z) / 0.3, 0.0, 1.0);
+  if (when.x > 0.5 && when.x < 1.5) {
+    vec2 c = p - vec2(8.0, 10.0);
+    if (s >= when.w) {
+      float tick = max(stroke(c, vec2(-5.33, 0.0), vec2(-2.0, 3.33), px), stroke(c, vec2(-2.0, 3.33), vec2(5.33, -4.0), px));
+      col = mix(col, uPrimary, tick * a);
+    } else {
+      float ring = clamp(0.5 - (abs(length(c) - 6.0) - 0.7) / px, 0.0, 1.0);
+      float turn = fract((atan(c.y, c.x) - s * 6.2832) / (2.0 * PI));
+      col = mix(col, uMuted, ring * step(0.22, turn) * a);
     }
+    vec2 at = p - vec2(24.0, 0.0);
+    if (at.x > -1.0 && at.x < ink.w + 1.0 && at.y > 0.0 && at.y < 20.0) {
+      col = mix(col, uMuted, inked(ink.yz, at, lod) * a);
+    }
+    return col;
   }
-
-  if (q.y < LOG_TOP || q.y > LOG_BOTTOM || last < 0 || op <= 0.0) return col;
-  float cy = scroll - (LOG_BOTTOM - q.y);
-  for (int i = 0; i < 10; i++) {
-    if (i > last) break;
-    vec4 e1 = ev(t, i, 1);
-    if (cy < e1.y - 2.0 || cy > e1.y + e1.w + 2.0) continue;
-    vec4 e0 = ev(t, i, 0);
-    vec4 e2 = ev(t, i, 2);
-    float appear = e0.x < 0.5 ? e0.z : e0.y;
-    float a = clamp((phase - appear) * uSlot / 0.25, 0.0, 1.0) * op;
-    vec2 local = vec2(q.x - e1.x, cy - e1.y);
-    if (e0.x > 0.5 && e0.x < 1.5) {
-      bool done = phase >= e0.w;
-      vec2 iq = local - vec2(8.0, 10.0);
-      float icon;
-      vec3 iconCol;
-      if (done) {
-        icon = min(segment(iq, vec2(-5.0, 0.5), vec2(-1.5, 4.0)), segment(iq, vec2(-1.5, 4.0), vec2(5.5, -4.0))) - 1.0;
-        iconCol = uPrimary;
-      } else {
-        float r = abs(length(iq) - 6.0) - 1.0;
-        float ang = atan(iq.y, iq.x) + phase * uSlot * 6.0;
-        float gap = step(fract(ang / (2.0 * PI)), 0.22);
-        icon = r + gap * 10.0;
-        iconCol = uMuted;
-      }
-      col = mix(col, iconCol, cover(icon, pw) * a);
-      vec2 tl = local - vec2(24.0, 0.0);
-      if (tl.x >= 0.0 && tl.x < e2.w && tl.y >= 0.0 && tl.y < 20.0) {
-        col = mix(col, uMuted, text(e2.yz, tl, lod) * a);
-      }
-      continue;
-    }
-    float h = e1.w;
-    float reveal = 1e6;
-    if (e0.x > 1.5) {
-      float p = clamp((phase - e0.y) / max(e0.w - e0.y, 1e-4), 0.0, 1.0);
-      float lines = e2.x * p;
-      h = 18.0 + LH * clamp(lines, 1.0, e2.x);
-      reveal = lines;
-    }
-    float bd = box(local - vec2(e1.z, h) * 0.5, vec2(e1.z, h) * 0.5, 12.0);
-    vec3 fill = e0.x < 0.5 ? uPrimary : uSecondary;
-    vec3 ink = e0.x < 0.5 ? uPrimaryFg : uSecondaryFg;
-    vec3 bubble = e0.x < 0.5 ? fill : mix(uBorder, fill, cover(bd + 1.0, pw));
-    col = mix(col, bubble, cover(bd, pw) * a);
-    vec2 tl = local - vec2(13.0, 9.0);
-    if (tl.x >= 0.0 && tl.x < e2.w + 1.0 && tl.y >= 0.0 && tl.y < h - 18.0) {
-      float line = floor(tl.y / LH);
-      float shown = 1.0;
-      if (line > floor(reveal)) shown = 0.0;
-      else if (line == floor(reveal)) shown = step(tl.x, fract(reveal) * (e2.w + 4.0));
-      col = mix(col, ink, text(e2.yz, tl, lod) * a * shown);
-    }
+  float progress = when.x > 1.5 ? written(when, s) : 1.0;
+  float h = when.x > 1.5 ? writtenHeight(ink.x, progress) : where.w;
+  vec2 b = vec2(where.z, h) * 0.5;
+  bool mine = when.x < 0.5;
+  vec3 fill = mine ? uPrimary : mix(uLine, uSecondary, cover(p - b, b, 12.0, 1.0, vec2(px)));
+  col = mix(col, fill, cover(p - b, b, 12.0, 0.0, vec2(px)) * a);
+  vec2 at = p - vec2(13.0, 9.0);
+  if (at.x > -1.0 && at.x < ink.w + 1.0 && at.y > 0.0 && at.y < h - 18.0) {
+    float row = floor(at.y / LINE);
+    float head = progress * ink.x;
+    float edge = (head - row) * (ink.w + 24.0);
+    float shown = progress >= 1.0 ? 1.0 : clamp((edge - at.x) / 24.0, 0.0, 1.0);
+    col = mix(col, mine ? uPrimaryFg : uSecondaryFg, inked(ink.yz, at, lod) * shown * a);
   }
   return col;
 }
 
+vec3 phone(vec2 q, int chat, float s, vec2 foot, vec4 grad, float px, out float busy) {
+  vec4 look = texelFetch(uLookup, ivec2(int(s / uLookupSeconds), chat), 0) * 255.0;
+  int now = int(look.r + 0.5);
+  int count = int(look.b + 0.5);
+  for (int n = 0; n < 2; n++) {
+    if (now + 1 < count && s >= item(chat, now + 1, 0).y) now += 1;
+  }
+  vec4 when = item(chat, now, 0);
+  vec4 where = item(chat, now, 1);
+  bool typing = when.x < 0.5 && s < when.z;
+  float open = clamp(min(s, uSlot - s) / 0.35, 0.0, 1.0);
+  float bottom = where.y + where.w;
+  if (when.x > 1.5) bottom = where.y + writtenHeight(item(chat, now, 2).x, written(when, s));
+  float enter = 1.0 - clamp((s - when.z) / 0.3, 0.0, 1.0);
+  float scroll = typing ? where.y - 16.0 : mix(bottom, where.y - 16.0, enter * enter * enter);
+  if (typing) bottom = where.y - 16.0;
+  busy = typing ? 0.2 : when.x > 0.5 && s < when.w ? 0.75 : exp(-(s - when.w) / 1.1);
+
+  float close = smoothstep(0.52, 0.64, 1.0 / px);
+  float lod = max(0.0, log2(2.0 * px));
+  vec3 col = uCard;
+
+  float y = scroll - (LOG_BOTTOM - q.y);
+  if (q.y > LOG_TOP && q.y < FIELD_TOP && y > -uMargin && y < bottom + foot.y) {
+    vec3 far = col;
+    vec3 near = col;
+    if (close < 1.0) {
+      vec2 size = vec2(336.0, float(textureSize(uPreviews, 0).y) * 2.0);
+      vec4 c = textureGrad(uPreviews, vec3(vec2(q.x, y + uMargin) / size, float(chat)), grad.xy / size, grad.zw / size);
+      c *= clamp((bottom - y) / foot.y + 0.5, 0.0, 1.0);
+      far = mix(far, uSecondary, c.g);
+      far = mix(far, uPrimary, c.r);
+      far = mix(far, c.r > c.g ? uPrimaryFg : uSecondaryFg, c.b);
+    }
+    if (close > 0.0) near = message(near, q, y, chat, typing ? now - 1 : now, s, px, lod);
+    col = mix(col, mix(far, near, close), open * clamp((q.y - LOG_TOP) / 40.0, 0.0, 1.0));
+  }
+
+  vec2 f = q - vec2(168.0, FIELD_Y);
+  float field = cover(f, vec2(156.0, 20.0), 20.0, 0.0, foot);
+  if (field > 0.0) {
+    col = mix(col, mix(uLine, uBg, cover(f, vec2(156.0, 20.0), 20.0, 1.0, foot)), field);
+    vec2 b = q - vec2(SEND_X, FIELD_Y);
+    float send = cover(b, vec2(16.0), 16.0, 0.0, foot);
+    col = mix(col, mix(uBg, uPrimary, typing ? 1.0 : 0.45), send);
+    if (close > 0.0) {
+      float arrow = max(stroke(b, vec2(0.0, 4.67), vec2(0.0, -4.67), px), max(stroke(b, vec2(0.0, -4.67), vec2(-4.67, 0.0), px), stroke(b, vec2(0.0, -4.67), vec2(4.67, 0.0), px)));
+      col = mix(col, mix(uBg, uPrimaryFg, typing ? 1.0 : 0.45), arrow * send * close);
+      vec2 at = q - vec2(31.0, FIELD_Y - 10.0);
+      if (at.y > 0.0 && at.y < 20.0 && at.x > -1.0 && at.x < 252.0) {
+        vec4 draft = item(chat, now, 3);
+        float typed = clamp((s - when.y) / max(when.z - when.y - 0.2, 1e-3), 0.0, 1.0) * draft.z;
+        float x = at.x + max(0.0, typed - 250.0);
+        if (!typing && at.x < uPlaceholder.z) col = mix(col, uMuted, inked(uPlaceholder.xy, at, lod) * close);
+        if (typing && x < typed) col = mix(col, uSecondaryFg, inked(draft.xy, vec2(x, at.y), lod) * close);
+      }
+    }
+  }
+  return col;
+}
+`;
+
+const main = `
+float dots(float rowAt, float turn, float lit, vec2 foot, vec4 grad, float cosI) {
+  float gap = 4.8 * uScale;
+  float row0 = clamp(floor(rowAt), 0.0, float(uRowCount - 1));
+  float arc0 = uWidth / float(cellsIn(int(row0)));
+  float levelX = clamp(log2(gap * foot.x / arc0), 0.0, 4.99);
+  float levelY = clamp(log2(gap * foot.y / uPitch.y), 0.0, 4.99);
+  vec2 size = exp2(floor(vec2(levelX, levelY)));
+  float j = max(0.0, floor((rowAt - 0.5) / size.y + 0.5));
+  int row = min(int(j * size.y), uRowCount - 1);
+  int cells = cellsIn(row);
+  float colAt = turn * float(cells);
+  float k = floor((colAt - 0.5) / size.x + 0.5);
+  int col = int(k * size.x);
+  col = col >= cells ? col - cells : col;
+  vec2 off = vec2((colAt - 0.5 - k * size.x) * uWidth / float(cells), -(rowAt - 0.5 - j * size.y) * uPitch.y);
+  float det = grad.x * grad.w - grad.y * grad.z;
+  vec2 px = vec2(off.x * grad.w - off.y * grad.z, off.y * grad.x - off.x * grad.y) / (abs(det) + 1e-6);
+  float keep = 1.0;
+  if (mod(k, 2.0) > 0.5) keep *= 1.0 - fract(levelX);
+  if (mod(j, 2.0) > 0.5) keep *= 1.0 - fract(levelY);
+  float h = hash(row, col);
+  float g = hash(col + 71, row);
+  float pulse = 0.5 + 0.5 * sin(beat(floor(24.0 + 90.0 * g)) + h * 40.0);
+  float on = smoothstep(h * 0.95, h * 0.95 + 0.22, lit);
+  float glow = on * (0.35 + 0.65 * pulse) * (0.5 + 0.5 * g);
+  float r = gap * (0.13 + 0.3 * glow) * sqrt(keep);
+  float spot = clamp(r - length(px) + 0.5, 0.0, 1.0) * min(1.0, r) * (0.3 + 0.7 * glow);
+  return mix(0.1 + lit * 0.4, spot, smoothstep(0.03, 0.09, cosI));
+}
+
 void main() {
-  vec2 ndc = gl_FragCoord.xy / uRes * 2.0 - 1.0;
-  vec3 d = normalize(uForward + uRight * (ndc.x * uTanHalf * uAspect) + uUp * (ndc.y * uTanHalf));
-  float pixelAngle = 2.0 * uTanHalf / uRes.y;
-  float dist = length(uPos);
-  float angle = acos(clamp(dot(d, -uPos / dist), -1.0, 1.0));
-  float limb = asin(clamp(uR / dist, 0.0, 1.0));
-  float alpha = clamp(0.5 - (angle - limb) / pixelAngle, 0.0, 1.0);
+  float unit = 2.0 * uTanHalf / uRes.y;
+  vec2 at = (gl_FragCoord.xy - 0.5 * uRes) * unit;
+  vec3 ray = uForward + uRight * at.x + uUp * at.y;
+  float stretch = length(ray);
+  vec3 d = ray / stretch;
+  float b = dot(uPos, d);
+  float c = uAlt * (2.0 * uR + uAlt);
+  float inside = (b * b - c) * stretch / (2.0 * uR * unit * max(-b, 1.0));
+  float alpha = b < 0.0 ? clamp(0.5 + inside, 0.0, 1.0) : 0.0;
   if (alpha <= 0.0) {
     outColor = vec4(0.0);
     return;
   }
-  float b = dot(uPos, d);
-  float c = uAlt * (2.0 * uR + uAlt);
-  float disc = max(b * b - c, 0.0);
-  float t = c / max(-b + sqrt(disc), 1e-3);
-  vec3 p = uPos + d * t;
-  vec3 n = normalize(p);
+  float t = c / max(sqrt(max(b * b - c, 0.0)) - b, 1e-3);
+  vec3 n = normalize(uPos + d * t);
   float cosI = clamp(-dot(d, n), 0.02, 1.0);
-  float pwMin = t * pixelAngle;
-  float pwMax = pwMin / cosI;
 
-  float lat = asin(clamp(n.y, -1.0, 1.0));
-  float lon = atan(n.x, n.z);
-  if (lon < 0.0) lon += 2.0 * PI;
-  float rowCoord = (lat + 0.5 * PI) / uRowAngle;
-  int row = clamp(int(floor(rowCoord)), 0, uRows - 1);
-  int cells = int(texelFetch(uBands, ivec2(row / uBandRows, 0), 0).r);
-  float colCoord = lon / (2.0 * PI) * float(cells);
-  int col = int(floor(colCoord)) % cells;
-  float arc = 2.0 * PI * uR * cos(lat) / float(cells);
-  vec2 q = vec2((fract(colCoord) - 0.5) * arc + uPhone.x * 0.5, (1.0 - fract(rowCoord)) * uPitch.y - (uPitch.y - uPhone.y) * 0.5);
+  vec3 east = normalize(vec3(n.z, 0.0, -n.x));
+  vec3 north = cross(n, east);
+  float reach = unit * t / stretch;
+  vec3 sx = uRight * reach;
+  vec3 sy = uUp * -reach;
+  sx += d * dot(sx, n) / cosI;
+  sy += d * dot(sy, n) / cosI;
+  vec4 grad = vec4(dot(sx, east), -dot(sx, north), dot(sy, east), -dot(sy, north));
+  vec2 foot = vec2(length(grad.xz), length(grad.yw));
 
-  float revealDist = distance(n, uReveal.xyz);
-  float lit = smoothstep(uReveal.w, uReveal.w * 0.7, revealDist);
-  float cellPx = uPitch.x / pwMax;
-  float fill = uPhone.x * uPhone.y / (uPitch.x * uPitch.y);
-  float wave = waveOf(n, pwMax / uR);
-  float density = (0.1 + 0.55 * wave * wave) * lit;
-  float speck = speckle(rowCoord, colCoord, cellPx, density);
-  vec3 tile = mix(mix(uCard, uBorder, 0.35), mix(uCard, uPrimary, 0.75), speck);
-  vec3 far = mix(uBg, tile, fill);
+  float ring = length(n.xz);
+  float lat = uLat.x + asin(clamp(n.y * uLat.z - ring * uLat.y, -1.0, 1.0));
+  float rowAt = uRowAt + (lat - uLat.x) / uRowAngle;
+  float turn = fract(atan(n.x, n.z) / (2.0 * PI) + uTurn);
+  int row = clamp(int(floor(rowAt)), 0, uRowCount - 1);
+  int cells = cellsIn(row);
+  float colAt = turn * float(cells);
+  int col = min(int(floor(colAt)), cells - 1);
+  float arc = uWidth * ring / float(cells);
+  vec2 q = vec2((colAt - float(col) - 0.5) * arc, (0.5 - fract(rowAt)) * uPitch.y) + uPhone * 0.5;
 
-  float detail = smoothstep(2.0, 6.0, cellPx);
-  vec3 color = far;
+  vec2 cellPx = vec2(arc, uPitch.y) / foot / uScale;
+  float size = min(cellPx.x, cellPx.y);
+  float lit = activity(lat, turn);
+  float deep = smoothstep(90.0, 14.0, cellPx.x);
+  float rim = pow(1.0 - cosI, 1.6);
+  vec3 ground = mix(uBg, uGround, deep * (0.3 + 0.7 * rim));
+  float detail = smoothstep(3.5, 8.0, size);
+  vec3 color = ground;
   if (detail > 0.0) {
-    float latC = -0.5 * PI + (float(row) + 0.5) * uRowAngle;
-    float lonC = (float(col) + 0.5) / float(cells) * 2.0 * PI;
-    vec3 dc = vec3(cos(latC) * sin(lonC), sin(latC), cos(latC) * cos(lonC));
-    float offset = uSlot * (0.6 * hash(row, col) + 0.4 * fieldOf(dc));
-    float total = (uTime + offset) / uSlot;
-    float slot = floor(total);
-    int base = (3 * col + 7 * row) % uCount;
-    int tr = (base + int(slot)) % uCount;
-    float phase = total - slot;
-    float aa = mix(pwMin, pwMax, 0.5);
-    float body = box(q - uPhone * 0.5, uPhone * 0.5, 32.0);
-    float bodyCov = cover(body, aa);
-    vec3 near = uBg;
-    if (bodyCov > 0.0) {
-      float cellLit = smoothstep(uReveal.w, uReveal.w * 0.9, distance(dc, uReveal.xyz));
-      float zoom = smoothstep(14.0, 30.0, cellPx);
-      vec3 ph = phone(q, tr, phase, aa, zoom * cellLit);
-      float busy = blink(row, col, density / max(lit, 1e-3) * cellLit);
-      ph = mix(ph, mix(uCard, uPrimary, 0.45), busy * (1.0 - zoom));
-      ph = mix(mix(uCard, uBorder, 0.25), ph, 0.35 + 0.65 * cellLit);
-      near = mix(uBg, ph, bodyCov);
+    float body = cover(q - uPhone * 0.5, uPhone * 0.5, 32.0, 0.0, foot);
+    if (body > 0.0) {
+      float clock = uTime + uSlot * hash(row, col);
+      float slot = floor(clock / uSlot);
+      int chat = (3 * col + 5 * row + int(slot)) % uChats;
+      float px = max(foot.x, foot.y);
+      float busy;
+      vec3 face = phone(q, chat, clock - slot * uSlot, foot, grad, px, busy);
+      float tint = smoothstep(150.0, 40.0, cellPx.x) * busy * (0.05 + 0.3 * lit);
+      face = mix(face, uPrimary, tint);
+      face = mix(uLine, face, cover(q - uPhone * 0.5, uPhone * 0.5, 32.0, 1.0, foot));
+      if (ivec2(row, col) != uHome) face = mix(face, uBg, uDim * smoothstep(40.0, 200.0, cellPx.x));
+      color = mix(ground, face, body * detail);
     }
-    color = mix(far, near, detail);
   }
-  color = mix(color, uBg, smoothstep(0.3, 0.0, cosI) * 0.3);
-  float edge = (limb - angle) / pixelAngle;
-  color = mix(color, uBorder, clamp(1.5 - edge, 0.0, 1.0) * 0.9);
+  float small = 1.0 - smoothstep(6.0, 15.0, size);
+  if (small > 0.0) color = mix(color, uPrimary, small * dots(rowAt, turn, min(1.0, lit + 0.4 * rim * rim), foot, grad, cosI));
+  color = mix(color, uLine, clamp(1.6 * uScale - inside, 0.0, 1.0) * deep);
   outColor = vec4(color * alpha, alpha);
 }
 `;
+
+export const fragmentSource = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision mediump sampler2DArray;
+
+uniform vec2 uRes;
+uniform float uScale;
+uniform float uTanHalf;
+uniform vec3 uPos;
+uniform float uAlt;
+uniform vec3 uForward;
+uniform vec3 uRight;
+uniform vec3 uUp;
+uniform vec3 uLat;
+uniform float uRowAt;
+uniform float uTurn;
+uniform float uR;
+uniform float uWidth;
+uniform float uRowAngle;
+uniform int uRowCount;
+uniform vec2 uPitch;
+uniform vec2 uPhone;
+uniform float uTime;
+uniform float uPeriod;
+uniform float uSlot;
+uniform int uChats;
+uniform float uLookupSeconds;
+uniform float uLookupUnits;
+uniform float uMargin;
+uniform ivec2 uHome;
+uniform float uDim;
+uniform vec3 uPlaceholder;
+uniform sampler2D uText;
+uniform sampler2D uEvents;
+uniform sampler2D uLookup;
+uniform sampler2D uRows;
+uniform sampler2D uMap;
+uniform sampler2DArray uPreviews;
+uniform vec3 uBg;
+uniform vec3 uGround;
+uniform vec3 uCard;
+uniform vec3 uLine;
+uniform vec3 uPrimary;
+uniform vec3 uPrimaryFg;
+uniform vec3 uSecondary;
+uniform vec3 uSecondaryFg;
+uniform vec3 uMuted;
+
+out vec4 outColor;
+${planet}${chat}${main}`;
