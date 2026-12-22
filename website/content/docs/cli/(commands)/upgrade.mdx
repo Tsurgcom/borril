@@ -52,6 +52,8 @@ Pass `--skip-databases` to defer migrations. Combine it with `--no-sdk` to repla
 
 ## Python SDK
 
+A project that installed the `borril` package from PyPI has its own daemon and CLI inside it. Upgrade the package instead, with `uv add --upgrade borril` or `pip install --upgrade borril`. The `borril` command inside the package refuses to replace itself and prints those commands; `borril upgrade` updates only a separate install, such as the one in `~/.local/bin`.
+
 ### In a uv project
 
 Run these commands at the project root:
@@ -61,7 +63,7 @@ borril upgrade --project .
 uv run borril doctor
 ```
 
-The upgrade pins the SDK download URL in `pyproject.toml`, updates `uv.lock` and syncs the project. Review and commit both files.
+The upgrade pins `borril==VERSION` from PyPI in `pyproject.toml`, updates `uv.lock` and syncs the project, so the project's daemon moves to the same release. Review and commit both files.
 
 ### In a virtual environment
 

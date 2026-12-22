@@ -3,17 +3,17 @@
 ## Install
 
 ```sh
-curl -fsSL https://borril.com/install.sh | sh -s -- --project .
+uv add borril                                                                            # Python: SDK, borrild and the borril CLI in one package (Linux x86-64/ARM64)
 cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime      # Rust; tests also want: cargo add --dev borril-providers
 ```
 
-Before writing code, check which version the project pins (`pyproject.toml`, `uv.lock`, `Cargo.toml`). Use the same version for every Borril crate, and keep the SDK and `borrild` on the same release.
+Before writing code, check which version the project pins (`pyproject.toml`, `uv.lock`, `Cargo.toml`). Use the same version for every Borril crate. The Python package carries its own `borrild`, so the SDK and daemon always match; only a daemon reached with `socket=` is versioned separately.
 
 ## Pick the path
 
 | The task is... | Use | Read |
 | --- | --- | --- |
-| A Python app (3.10+) | the `borril` package, plus the `borrild` daemon | [python.md](python.md) |
+| A Python app (3.10+) | the `borril` package, which bundles the `borrild` daemon | [python.md](python.md) |
 | A Rust app (Tokio) | `borril-runtime`; no daemon | [rust.md](rust.md) |
 | Running an agent without writing an app | `borril run` / `borril repl` on an agent file, `borril chat`, `borril agent` | [cli.md](cli.md) |
 | Deploying | `borrild` as a service or the `ghcr.io/tsurgcom/borrild` image | [operations.md](operations.md) |

@@ -9,13 +9,13 @@ Contents: install · tools · agent and sessions · streaming · approvals and r
 ## Install
 
 ```sh
-curl -fsSL https://borril.com/install.sh | sh -s -- --project .
+uv add borril                  # or: pip install borril; brings borrild and the borril CLI
 export OPENAI_API_KEY=sk-...   # the SDK and borrild read the environment
 ```
 
 The `borril` CLI (`borril run app.py`, `borril repl app.py`) ignores key variables; store keys for it with `borril connect openai`. See [cli.md](cli.md).
 
-`borrild` must be on the app process's `PATH`, or set `BORRILD_BIN=/path/to/borrild`, or pass `Agent(borrild_bin=...)`; inside a Borril checkout the SDK also finds `target/{release,debug}/borrild`. Otherwise: ``FileNotFoundError: Could not locate `borrild` binary; set BORRILD_BIN, add it to PATH, or run `cargo build --bin borrild`.``
+The SDK picks `borrild` in this order: `Agent(borrild_bin=...)`, `BORRILD_BIN`, the daemon bundled in the package (`borril/_bin/borrild`), `borrild` on `PATH`, then `target/{release,debug}/borrild` inside a Borril checkout. The bundled daemon wins over `PATH`, so an old `~/.local/bin/borrild` cannot affect a project. Packages exist for Linux x86-64 and ARM64 (glibc); elsewhere `pip install borril` finds no distribution. A source or release-download install without a bundled daemon and none on `PATH` raises ``FileNotFoundError: this borril package has no bundled `borrild` ...`` naming the installer command. Protocol mismatches with a `BORRILD_BIN` or `socket=` daemon raise `BorrilRpcError` saying which side is too old and the command that fixes it (`uv add --upgrade borril` when the SDK is behind).
 
 Runnable starting points: https://github.com/Tsurgcom/borril/tree/master/sdk/python/examples (minimal agent, release notes, personal assistant, coding agent, custom plugin, shared daemon, gateway).
 
@@ -376,7 +376,7 @@ if __name__ == "__main__":
 
 - Each script entry is one model call: `"text"` answers, `[("tool", {...}), ...]` calls tools in parallel. A tool call needs two entries (the call, then the answer). When the script runs out the model answers with nothing.
 - Use the agent's real provider id (`"openai"` for `openai/gpt-6.3-astra`). Keep the production agent definition and inject `provider=` (or `providers=[...]` with `socket=`).
-- Tests need `borrild` (PATH or `BORRILD_BIN`) and no network. Persistence test: use a temp `db`, a `name`, close the agent, open a second `Agent` on the same file, check `await session.history()` or resume a stored suspension.
+- Tests need only the installed package (it bundles `borrild`) and no network. Persistence test: use a temp `db`, a `name`, close the agent, open a second `Agent` on the same file, check `await session.history()` or resume a stored suspension.
 
 ## API map
 

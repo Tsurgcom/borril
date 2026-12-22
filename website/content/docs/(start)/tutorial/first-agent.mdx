@@ -5,18 +5,18 @@ description: Install Borril, define a support agent for the shop and stream its 
 
 ## Installing Borril
 
-The SDK starts `borrild` for you. Make sure `~/.local/bin` is on your `PATH` so the SDK can [find the daemon](/docs/installation#finding-borrild).
+The SDK starts `borrild` for you. The `borril` package brings the daemon and the `borril` command with it.
 
 <Steps>
 <Step>
 
-Create a project with Python 3.10 or later. On Linux, install the CLI and daemon in `~/.local/bin` and the matching SDK in your virtual environment.
+Create a project with Python 3.10 or later on Linux, and install the package into its virtual environment.
 
 ```bash
 mkdir fern-support && cd fern-support
 python3 -m venv .venv && . .venv/bin/activate
-curl -fsSL https://borril.com/install.sh | sh -s -- --python .venv/bin/python
-borrild --version
+python -m pip install borril
+borril --version
 ```
 
 </Step>

@@ -32,7 +32,7 @@ The **Read by** column names one of these components:
 | `BORRIL_PYTHON` | borril | — | Python interpreter for Python agent files. Ranks below `--python`, above the active virtual environment and `python3`. |
 | `BORRIL_CREDENTIAL_STORE` | borril | — | `keychain` or `file`: forces the CLI's credential store and wins over `[credentials] store`. |
 | `BORRIL_THEME` | borril | — | Colour theme for interactive sessions when `--theme` does not set one; wins over `[ui] theme`. One of `ansi`, `borril`, `daylight`, `nord`, `dracula`, `gruvbox`, `solarized-dark`, `solarized-light` or `mono`. A non-interactive one-turn run validates only an explicit `--theme`. |
-| `BORRILD_BIN` | Python SDK | — | The `borrild` binary the SDK starts. Ranks below the `borrild_bin=` argument and above `borrild` on `PATH`. When it is unset, `borril` sets it for the Python process it starts to the `borrild` installed beside itself. |
+| `BORRILD_BIN` | Python SDK | — | The `borrild` binary the SDK starts. Ranks below the `borrild_bin=` argument and above the daemon bundled with the package and `borrild` on `PATH`. When it is unset, `borril` sets it for the Python process it starts to the `borrild` installed beside itself. |
 | `BORRIL_CLI_BIN` | Python SDK | — | The native `borril` binary the SDK uses for the terminal chat. When it is set but not a native executable, the SDK uses its own line chat. |
 | `BORRIL_REPL` | Python SDK | — | `python` makes `Agent.repl()` use the SDK's own line chat instead of the native terminal chat. `borril` sets it for the Python process it starts. |
 
@@ -83,7 +83,7 @@ Under the `borril` CLI, a registration that names one of the catalog's key varia
 | `HOME` | borril, borrild, coding plugin, runtime | — | Data directory `~/.local/share/borril` when the two above are unset. Expands `~` in permission rules and secret paths. |
 | `USER`, `LOGNAME` | borril, Python SDK | — | The default user for `borril chat`, `run` and `repl`, first `USER`, then `LOGNAME`. With neither, pass `--user`. |
 | `VIRTUAL_ENV` | borril | — | The active virtual environment. Its Python runs Python agent files when `--python` and `BORRIL_PYTHON` are unset. |
-| `PATH` | borril, Python SDK, sandbox and coding plugins | — | Finds `borrild`, `borril`, `bwrap` and Python. |
+| `PATH` | borril, Python SDK, sandbox and coding plugins | — | Finds `borril`, `bwrap` and Python, and `borrild` when the package has none bundled. |
 | `TMPDIR` | borrild | — | Temporary sandbox and checkpoint directories for an in-memory database. |
 | `VISUAL`, `EDITOR` | borril | — | The editor the terminal chat opens to write a message, `VISUAL` first, else `vi`. |
 | `NO_COLOR` | borril, Python SDK | — | Any non-empty value turns colour off. In `borril`, it also stops the live region from redrawing in place. |

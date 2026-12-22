@@ -97,14 +97,30 @@ The sandbox hides the session bus, through which the keychain is reached, from c
 ### `borrild` not found
 
 ```text
-FileNotFoundError: Could not locate `borrild` binary; set BORRILD_BIN, add it to PATH, or run `cargo build --bin borrild`.
+FileNotFoundError: this borril package has no bundled `borrild` (no wheel is built for this platform, or it was installed from source) and none is on PATH; install the daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --version v1.1.2`, or set BORRILD_BIN
 ```
 
-The Python SDK starts `borrild` itself unless you pass `socket=`. To fix it, do one of these:
+The Python SDK starts `borrild` itself unless you pass `socket=`. The `borril` package from PyPI carries the daemon, so this error means the SDK came from somewhere else, such as a source checkout or a release download. To fix it, do one of these:
 
-- Install Borril (see [Installation](/docs/installation)) and make sure `borrild` is on the `PATH` of the process that runs your application, not only your shell's. A service manager often has a shorter `PATH`.
-- Set `BORRILD_BIN=/usr/local/bin/borrild`.
-- Pass `borrild_bin=` to `Agent`.
+- Install the package from PyPI with `uv add borril` or `pip install borril`.
+- Run the command in the error, and make sure `borrild` is on the `PATH` of the process that runs your application, not only your shell's. A service manager often has a shorter `PATH`.
+- Set `BORRILD_BIN=/usr/local/bin/borrild`, or pass `borrild_bin=` to `Agent`.
+
+### Daemon too old or too new
+
+```text
+BorrilRpcError: the borrild serving /run/user/1000/borril.sock (protocol 0.15..0.16) is too old for borril SDK 1.1.2 (protocol 0.16..0.18); restart it with borrild 1.1.2, installed by `curl -fsSL https://borril.com/install.sh | sh -s -- --version v1.1.2`
+```
+
+The SDK and the daemon share no protocol version. The error names the side that is behind and the command that updates it. A daemon newer than the SDK names `uv add --upgrade borril` instead. See [Mixing versions](/docs/installation#mixing-versions).
+
+### Daemon exits at startup
+
+```text
+RuntimeError: borrild at .../borril/_bin/borrild exited at startup: borrild: database error: the database has schema version 23, newer than this build's 22: ...; upgrade the SDK with `uv add --upgrade borril`
+```
+
+A newer Borril upgraded this database, and an older daemon never opens a newer one. Upgrade the package, or point `db=` at another file.
 
 ### No socket path
 

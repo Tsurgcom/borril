@@ -8,7 +8,9 @@ Docs: https://borril.com/docs/guides/troubleshooting
 
 | Symptom (search for this text) | Cause | Fix |
 | --- | --- | --- |
-| ``FileNotFoundError: Could not locate `borrild` binary; set BORRILD_BIN, add it to PATH, ...`` | The Python SDK starts `borrild` and can't find it. `pip install borril` doesn't ship it. | Install Borril; make sure the app process's `PATH` has `borrild` (service managers have short `PATH`s), or set `BORRILD_BIN`, or `Agent(borrild_bin=...)`. |
+| ``FileNotFoundError: this borril package has no bundled `borrild` ...`` | The SDK came from source or a release download, not a PyPI wheel, and no `borrild` is on `PATH`. | `uv add borril` / `pip install borril` from PyPI; or run the installer command in the message and make sure the app process's `PATH` has `borrild` (service managers have short `PATH`s); or set `BORRILD_BIN` / `Agent(borrild_bin=...)`. |
+| `BorrilRpcError: ... (protocol A..B) is too old for borril SDK X ...` / `... is newer than borril SDK X supports ...` | SDK and a `BORRILD_BIN` or `socket=` daemon share no protocol version. | Run the command the message names: unset `BORRILD_BIN`, restart the shared daemon at the SDK's version, or `uv add --upgrade borril`. |
+| `RuntimeError: borrild at ... exited at startup: ... newer than this build ...` | A newer Borril upgraded the database; older daemons never open it. | Upgrade the package (`uv add --upgrade borril`) or the daemon, as the message says. |
 | `ValueError: pass name= to an Agent with a database file, socket or client: ...` | `db`, `socket` or `client` without `name`. | Add a stable `name=`. Never rename it later: stored sessions live under it. |
 | `ValueError: db, borrild_bin, otel_file, sandbox, daemon_args, coding_secret_paths and profile configure the daemon the agent starts; ...` | Daemon options passed together with `socket=` or `client=`. | Set them on the running daemon (flags or config file). |
 | `No UDS socket path available (BORRIL_SOCKET and XDG_RUNTIME_DIR are unset). ...` | Connecting without a path where no default exists. | Pass `socket="/run/borril/borril.sock"` or set `BORRIL_SOCKET`. |
@@ -64,4 +66,4 @@ Docs: https://borril.com/docs/guides/troubleshooting
 | --- | --- |
 | Test hits the network or needs an API key | Inject `provider=ProviderSpec.scripted("openai", [...])` (Python) or `.provider(Arc::new(ScriptedProvider::new("openai", ...)))` (Rust) with the model's real provider id. |
 | Turn ends with an empty answer | The script ran out: a tool call needs two entries (the call, then the answer). |
-| Python tests fail to start | `borrild` not on `PATH`/`BORRILD_BIN` in CI. |
+| Python tests fail to start | The SDK in CI was not installed from PyPI (no bundled `borrild`) and none is on `PATH`/`BORRILD_BIN`. |
