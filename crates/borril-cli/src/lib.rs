@@ -32,5 +32,6 @@ pub mod status;
 pub mod terminal;
 pub mod terminfo;
 pub mod theme;
+pub mod tmux;
 pub mod transcript;
 pub mod ui;

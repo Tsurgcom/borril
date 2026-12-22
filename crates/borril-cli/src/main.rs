@@ -1406,6 +1406,7 @@ async fn interactive(
         None => resolve_cli_theme(display.theme.as_deref())?,
     };
     let hand_off = ui::HandOff::new();
+    let in_tmux = borril_cli::tmux::is_around();
     let opts = UiOptions {
         reasoning: display.reasoning,
         tools: display.tools,
@@ -1420,11 +1421,14 @@ async fn interactive(
         secrets: banner.secrets,
         hand_off: hand_off.clone(),
         capabilities: borril_cli::terminfo::Capabilities::current(),
-        tmux: std::env::var_os("TMUX").is_some_and(|socket| !socket.is_empty()),
+        tmux: in_tmux,
     };
     let signalled = stop_signals(Some(hand_off));
     let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;
     let state = guard.screen_state();
+    if in_tmux && borril_cli::tmux::writes_csi_u() {
+        state.ask_tmux_for_keys();
+    }
     let result = tokio::select! {
         result = ui::run(link, stdout, size, opts, state) => result,
         code = signalled => Ok(i32::from(code)),

@@ -5,7 +5,7 @@ use super::line::{Line, Row, Tone};
 use super::paint::Painter;
 use super::scrollback::Scrollback;
 use super::{Hit, Live};
-use crate::terminal::{ENTER_FULL_SCREEN, LEAVE_FULL_SCREEN, ScreenState, title_reset_sequence};
+use crate::terminal::{ScreenState, title_reset_sequence};
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::queue;
 use crossterm::style::Print;
@@ -129,7 +129,7 @@ impl FullScreen {
         }
         queue!(frame, Print(BEGIN_SYNC))?;
         if entering {
-            queue!(frame, Print(ENTER_FULL_SCREEN))?;
+            queue!(frame, Print(self.state.enter_sequence()))?;
             self.state.set_alternate(true);
             frame.extend(self.painter.caps.charset.setup());
             queue!(frame, Clear(ClearType::All))?;
@@ -153,7 +153,7 @@ impl FullScreen {
     /// Leaves the alternate screen; the next frame enters it again.
     pub fn leave(&mut self, out: &mut impl Write) -> std::io::Result<()> {
         if self.state.is_alternate() {
-            queue!(out, Print(LEAVE_FULL_SCREEN))?;
+            queue!(out, Print(self.state.leave_sequence()))?;
             self.state.set_alternate(false);
         }
         out.flush()

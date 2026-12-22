@@ -1,5 +1,8 @@
+//! Puts the terminal in the state the interface needs, and back on every way out.
+
 use crate::sanitize::{clean_line, truncate};
 use crate::screen::Output;
+use crate::tmux;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
 };
@@ -33,6 +36,7 @@ pub struct ScreenState {
 struct Shared {
     title: AtomicBool,
     alternate: AtomicBool,
+    tmux_keys: AtomicBool,
     panics: Mutex<Vec<String>>,
     panicked: Notify,
 }
@@ -41,6 +45,24 @@ impl ScreenState {
     /// Makes a state with no title set and the normal screen shown.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Asks tmux to report keys such as Shift+Enter while the full-screen view is shown.
+    pub fn ask_tmux_for_keys(&self) {
+        self.shared.tmux_keys.store(true, Ordering::Relaxed);
+    }
+
+    /// What enters the full-screen view.
+    pub(crate) fn enter_sequence(&self) -> String {
+        let keys = self.shared.tmux_keys.load(Ordering::Relaxed);
+        ENTER_FULL_SCREEN.to_string() + if keys { tmux::REPORT_KEYS } else { "" }
+    }
+
+    /// Undoes [`enter_sequence`](Self::enter_sequence).
+    pub(crate) fn leave_sequence(&self) -> String {
+        let keys = self.shared.tmux_keys.load(Ordering::Relaxed);
+        let stop = if keys { tmux::STOP_REPORTING_KEYS } else { "" };
+        stop.to_string() + LEAVE_FULL_SCREEN
     }
 
     pub(crate) fn set_title(&self, shown: bool) {
@@ -162,7 +184,7 @@ pub fn restore(output: Output, state: &ScreenState) {
         &mut stdout,
         output,
         state.take_title(),
-        state.take_alternate(),
+        state.take_alternate().then(|| state.leave_sequence()),
     );
     let _ = disable_raw_mode();
 }
@@ -198,7 +220,12 @@ fn enable_escapes<W: Write>(out: &mut W, output: Output) -> std::io::Result<()> 
     execute!(&mut *out, EnableMouseCapture)
 }
 
-fn restore_escapes<W: Write>(out: &mut W, output: Output, title_shown: bool, alternate: bool) {
+fn restore_escapes<W: Write>(
+    out: &mut W,
+    output: Output,
+    title_shown: bool,
+    leave: Option<String>,
+) {
     if output == Output::Plain {
         let _ = execute!(&mut *out, DisableBracketedPaste);
         return;
@@ -209,8 +236,8 @@ fn restore_escapes<W: Write>(out: &mut W, output: Output, title_shown: bool, alt
     let _ = out.write_all(b"\x1b[?2026l\x1b[0m\x1b[?25h");
     let _ = out.flush();
     let _ = execute!(&mut *out, DisableMouseCapture);
-    if alternate {
-        let _ = out.write_all(LEAVE_FULL_SCREEN.as_bytes());
+    if let Some(leave) = leave {
+        let _ = out.write_all(leave.as_bytes());
     }
     let _ = execute!(&mut *out, DisableBracketedPaste);
 }
@@ -347,7 +374,8 @@ mod tests {
         assert!(!setup.contains("\x1b[?1000h"), "{setup:?}");
         assert!(!setup.contains("\x1b[>1u"), "{setup:?}");
         let mut restore_buf = Vec::new();
-        restore_escapes(&mut restore_buf, Output::Plain, true, true);
+        let leave = || Some(ScreenState::new().leave_sequence());
+        restore_escapes(&mut restore_buf, Output::Plain, true, leave());
         let restore_text = String::from_utf8(restore_buf).unwrap();
         assert!(restore_text.contains("\x1b[?2004l"), "{restore_text:?}");
         assert!(!restore_text.contains("\x1b]0;"), "{restore_text:?}");
@@ -367,14 +395,15 @@ mod tests {
         assert!(!setup.contains("\x1b[>1u"), "{setup:?}");
 
         let mut normal = Vec::new();
-        restore_escapes(&mut normal, Output::Full, false, false);
+        restore_escapes(&mut normal, Output::Full, false, None);
         let normal = String::from_utf8(normal).unwrap();
         assert!(!normal.contains("\x1b]0;"), "{normal:?}");
         assert!(!normal.contains("\x1b[?1049l"), "{normal:?}");
         assert!(!normal.contains("\x1b[<1u"), "{normal:?}");
 
         let mut full = Vec::new();
-        restore_escapes(&mut full, Output::Full, true, true);
+        let leave = Some(ScreenState::new().leave_sequence());
+        restore_escapes(&mut full, Output::Full, true, leave);
         let full = String::from_utf8(full).unwrap();
         let title = full.find(title_reset_sequence()).unwrap();
         let sync = full.find("\x1b[?2026l\x1b[0m\x1b[?25h").unwrap();
@@ -392,6 +421,12 @@ mod tests {
         let at = |text: &str, part: &str| text.find(part).unwrap();
         assert!(at(ENTER_FULL_SCREEN, "\x1b[?1049h") < at(ENTER_FULL_SCREEN, "\x1b[>1u"));
         assert!(at(LEAVE_FULL_SCREEN, "\x1b[<1u") < at(LEAVE_FULL_SCREEN, "\x1b[?1049l"));
+        let state = ScreenState::new();
+        assert_eq!(state.enter_sequence(), ENTER_FULL_SCREEN);
+        assert_eq!(state.leave_sequence(), LEAVE_FULL_SCREEN);
+        state.ask_tmux_for_keys();
+        assert!(state.enter_sequence().ends_with("\x1b[>4;1m"));
+        assert!(state.leave_sequence().starts_with("\x1b[>4;0m"));
     }
 
     #[test]

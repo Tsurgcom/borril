@@ -3,9 +3,9 @@
 use super::Ui;
 use crate::mention;
 use crate::screen::{Hit, Output};
+use crate::tmux;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::io::Write;
-use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -29,21 +29,6 @@ pub(super) fn scroll_key(key: &KeyEvent) -> Option<ScrollKey> {
         KeyCode::End if ctrl => Some(ScrollKey::Bottom),
         _ => None,
     }
-}
-
-/// Puts `text` in a new tmux buffer and, where tmux may, on the terminal's clipboard.
-fn copy_with_tmux(text: &str) -> std::io::Result<bool> {
-    let mut tmux = Command::new("tmux")
-        .args(["load-buffer", "-w", "-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    let written = match tmux.stdin.take() {
-        Some(mut stdin) => stdin.write_all(text.as_bytes()),
-        None => Ok(()),
-    };
-    Ok(tmux.wait()?.success() && written.is_ok())
 }
 
 impl<W: Write> Ui<W> {
@@ -97,7 +82,7 @@ impl<W: Write> Ui<W> {
         let Some(text) = self.screen.selected_text() else {
             return Ok(());
         };
-        if !(self.opts.tmux && copy_with_tmux(&text).unwrap_or(false)) {
+        if !(self.opts.tmux && tmux::copy(&text).unwrap_or(false)) {
             self.screen.copy(&text)?;
         }
         self.note = Some(("copied", Instant::now() + NOTE_SHOWN));

@@ -54,6 +54,13 @@ When you exit, the terminal returns to its normal screen and prints the conversa
 | `\` at the end of the line | Enter adds a line instead of sending. |
 | Ctrl+G | Edit the message in `$VISUAL`, else `$EDITOR`, else `vi`. Ctrl+C while the editor runs goes to the editor and leaves the session running. |
 
+Shift+Enter needs a terminal that reports it apart from Enter, as Ghostty, kitty, WezTerm and foot do. Ctrl+J works in every terminal. tmux reports Shift+Enter with these lines in `~/.tmux.conf`:
+
+```text title="~/.tmux.conf"
+set -s extended-keys on
+set -s extended-keys-format csi-u
+```
+
 [Turns](/docs/concepts/turns) explains how steering and queued messages differ.
 
 ### Control
