@@ -344,6 +344,7 @@ export class TurnStream implements AsyncIterableIterator<AgentEvent, undefined>,
   private _slot: SubscriberSlot | null = null;
   private _events: AsyncGenerator<BorrilEvent, void, undefined> | null = null;
   private _starting: Promise<void> | null = null;
+  private _started = false;
   private _closed = false;
   private _aborted = false;
   private _terminalSeen = false;
@@ -394,6 +395,7 @@ export class TurnStream implements AsyncIterableIterator<AgentEvent, undefined>,
       this._starting = this._begin();
     }
     await until(this._starting, this._halt.signal);
+    this._started = true;
   }
 
   private async _begin(): Promise<void> {
@@ -547,7 +549,7 @@ export class TurnStream implements AsyncIterableIterator<AgentEvent, undefined>,
     this._throwIfAborted();
     if (this._closed || this._terminalSeen) return { done: true, value: undefined };
     try {
-      await this._ensureStarted();
+      if (!this._started) await this._ensureStarted();
       const slot = this._slot;
       if (this._closed || slot === null) return this._ended();
       this._events ??= this._client._consumeStream(slot, this._instanceId, {
@@ -561,7 +563,12 @@ export class TurnStream implements AsyncIterableIterator<AgentEvent, undefined>,
         await this._finish();
         return this._ended();
       }
-      const event = await until(this._parse(result.value), this._halt.signal);
+      const { type, data } = result.value;
+      if (type === "tool.started" && !isObject(data.args)) {
+        const named = [String(data.call_id ?? ""), String(data.tool_name ?? "")] as const;
+        await until(this._client._waitForToolArgs(...named), this._halt.signal);
+      }
+      const event = this._parse(result.value);
       if (result.value.isTerminal) {
         this._terminalSeen = true;
         await this._finish();
@@ -579,13 +586,7 @@ export class TurnStream implements AsyncIterableIterator<AgentEvent, undefined>,
     return { done: true, value: undefined };
   }
 
-  private async _parse(item: BorrilEvent): Promise<AgentEvent> {
-    if (item.type === "tool.started" && !isObject(item.data.args)) {
-      await this._client._waitForToolArgs(
-        String(item.data.call_id ?? ""),
-        String(item.data.tool_name ?? ""),
-      );
-    }
+  private _parse(item: BorrilEvent): AgentEvent {
     return parseWireEvent(item.type, item.instanceId, item.turnId ?? "", item.data, {
       toolArgsByCall: this._client._toolArgsCache,
     });
