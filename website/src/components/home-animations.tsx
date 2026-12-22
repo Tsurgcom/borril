@@ -7,6 +7,7 @@ function usePlayback(seconds: number, still: number) {
   const [visible, setVisible] = useState(false);
   const [paused, setPaused] = useState(true);
   const [time, setTime] = useState(still);
+  const [held, setHeld] = useState(false);
 
   useEffect(() => {
     const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
@@ -27,7 +28,7 @@ function usePlayback(seconds: number, still: number) {
   }, [still]);
 
   useEffect(() => {
-    if (!visible || paused) return;
+    if (!visible || paused || held) return;
     let last = performance.now();
     let frame: number;
     function tick(now: number) {
@@ -40,9 +41,51 @@ function usePlayback(seconds: number, still: number) {
     }
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [visible, paused, seconds]);
+  }, [visible, paused, held, seconds]);
 
-  return { ref, time, paused, toggle: () => setPaused((p) => !p) };
+  return {
+    ref,
+    time,
+    controls: { paused, toggle: () => setPaused((p) => !p) },
+    scrub: { seek: setTime, hold: setHeld },
+  };
+}
+
+function Scrubber({
+  label,
+  text,
+  value,
+  max,
+  inset,
+  seek,
+  hold,
+}: {
+  label: string;
+  text: string;
+  value: number;
+  max: number;
+  inset: number;
+  seek: (value: number) => void;
+  hold: (held: boolean) => void;
+}) {
+  const edge = `calc(${inset * 100}% - 1.5rem)`;
+  return (
+    <input
+      type="range"
+      aria-label={label}
+      aria-valuetext={text}
+      min={0}
+      max={max}
+      step="any"
+      value={value}
+      onChange={(event) => seek(Number(event.target.value))}
+      onPointerDown={() => hold(true)}
+      onPointerUp={() => hold(false)}
+      onPointerCancel={() => hold(false)}
+      className="absolute inset-y-0 m-0 cursor-ew-resize touch-pan-y appearance-none rounded-lg bg-transparent focus-visible:outline-2 focus-visible:outline-fd-ring [&::-moz-range-thumb]:h-full [&::-moz-range-thumb]:w-12 [&::-moz-range-thumb]:border-0 [&::-moz-range-thumb]:bg-transparent [&::-moz-range-track]:bg-transparent [&::-webkit-slider-runnable-track]:h-full [&::-webkit-slider-thumb]:h-full [&::-webkit-slider-thumb]:w-12 [&::-webkit-slider-thumb]:appearance-none"
+      style={{ left: edge, width: `calc(${(1 - 2 * inset) * 100}% + 3rem)` }}
+    />
+  );
 }
 
 function Playback({
@@ -134,7 +177,7 @@ const workflow = {
 const paths = workflow.traces.map(tracePath);
 export function WorkflowAnimation() {
   const scene = workflow;
-  const { ref, time, ...controls } = usePlayback(
+  const { ref, time, controls, scrub } = usePlayback(
     scene.duration,
     scene.duration * 0.44,
   );
@@ -147,58 +190,68 @@ export function WorkflowAnimation() {
       <div className="flex justify-end">
         <Playback {...controls} name={`${scene.name} animation`} />
       </div>
-      <svg
-        viewBox="0 0 496 266"
-        className="w-full text-fd-primary"
-        aria-hidden="true"
-      >
-        <defs>
-          <DotPattern id={id} />
-          <clipPath id={`${id}-past`}>
-            <rect width={x + 1} height="266" />
-          </clipPath>
-          <g id={`${id}-paths`}>
-            {paths.map((d) => (
-              <path
-                key={d}
-                d={d}
-                fill={`url(#${id})`}
-                stroke="currentColor"
-                strokeWidth="1.4"
-              />
+      <div className="relative">
+        <svg
+          viewBox="0 0 496 266"
+          className="w-full text-fd-primary"
+          aria-hidden="true"
+        >
+          <defs>
+            <DotPattern id={id} />
+            <clipPath id={`${id}-past`}>
+              <rect width={x + 1} height="266" />
+            </clipPath>
+            <g id={`${id}-paths`}>
+              {paths.map((d) => (
+                <path
+                  key={d}
+                  d={d}
+                  fill={`url(#${id})`}
+                  stroke="currentColor"
+                  strokeWidth="1.4"
+                />
+              ))}
+            </g>
+          </defs>
+          <use href={`#${id}-paths`} opacity=".24" />
+          <use href={`#${id}-paths`} clipPath={`url(#${id}-past)`} />
+          <path
+            d={`M${x} 34V232`}
+            stroke="currentColor"
+            strokeDasharray="2 4"
+            opacity=".4"
+          />
+          {heights.map(
+            (y, index) =>
+              heights.indexOf(y) === index && (
+                <g key={paths[index]} fill="currentColor">
+                  <circle cx={x} cy={y} r="10" opacity=".22" />
+                  <circle cx={x} cy={y} r="5" />
+                </g>
+              ),
+          )}
+          <g fontSize="20" fill="var(--color-fd-foreground)">
+            {scene.labels.map(([px, y, label]) => (
+              <text
+                key={`${px}-${y}`}
+                x={px}
+                y={y}
+                textAnchor={px === 12 ? "start" : px === 484 ? "end" : "middle"}
+              >
+                {label}
+              </text>
             ))}
           </g>
-        </defs>
-        <use href={`#${id}-paths`} opacity=".24" />
-        <use href={`#${id}-paths`} clipPath={`url(#${id}-past)`} />
-        <path
-          d={`M${x} 34V232`}
-          stroke="currentColor"
-          strokeDasharray="2 4"
-          opacity=".4"
+        </svg>
+        <Scrubber
+          {...scrub}
+          label="Progress"
+          text={`${Math.round(progress * 100)}%`}
+          value={time}
+          max={scene.duration - 0.001}
+          inset={12 / 496}
         />
-        {heights.map(
-          (y, index) =>
-            heights.indexOf(y) === index && (
-              <g key={paths[index]} fill="currentColor">
-                <circle cx={x} cy={y} r="10" opacity=".22" />
-                <circle cx={x} cy={y} r="5" />
-              </g>
-            ),
-        )}
-        <g fontSize="20" fill="var(--color-fd-foreground)">
-          {scene.labels.map(([px, y, label]) => (
-            <text
-              key={`${px}-${y}`}
-              x={px}
-              y={y}
-              textAnchor={px === 12 ? "start" : px === 484 ? "end" : "middle"}
-            >
-              {label}
-            </text>
-          ))}
-        </g>
-      </svg>
+      </div>
       <figcaption className="sr-only">{scene.summary}</figcaption>
     </figure>
   );
@@ -221,7 +274,7 @@ const curve = Array.from(
 ).join(" ");
 
 export function SessionComparison() {
-  const { ref, time, ...controls } = usePlayback(24, 10);
+  const { ref, time, controls, scrub } = usePlayback(24, 10);
   const id = useId();
   const hour = (time + 6) % 24;
   const x = hour * 20;
@@ -237,62 +290,73 @@ export function SessionComparison() {
         </span>
         <Playback {...controls} name="session comparison" />
       </div>
-      <svg
-        className="mt-3 w-full text-fd-primary"
-        viewBox="-8 0 496 297"
-        aria-hidden="true"
-      >
-        <defs>
-          <DotPattern id={id} />
-          <clipPath id={`${id}-past`}>
-            <rect width={x} height="260" />
-          </clipPath>
-          <g id={`${id}-day`}>
-            <path d="M0 40H480V120H0Z" fill={`url(#${id})`} />
-            <path d="M0 40H480" stroke="currentColor" strokeWidth="2" />
-            <path
-              d={`M0 254 ${curve} L480 254Z`}
-              fill={`url(#${id})`}
-              stroke="currentColor"
-              strokeWidth="2"
-            />
+      <div className="relative mt-3">
+        <svg
+          className="w-full text-fd-primary"
+          viewBox="-8 0 496 297"
+          aria-hidden="true"
+        >
+          <defs>
+            <DotPattern id={id} />
+            <clipPath id={`${id}-past`}>
+              <rect width={x} height="260" />
+            </clipPath>
+            <g id={`${id}-day`}>
+              <path d="M0 40H480V120H0Z" fill={`url(#${id})`} />
+              <path d="M0 40H480" stroke="currentColor" strokeWidth="2" />
+              <path
+                d={`M0 254 ${curve} L480 254Z`}
+                fill={`url(#${id})`}
+                stroke="currentColor"
+                strokeWidth="2"
+              />
+            </g>
+          </defs>
+          <use href={`#${id}-day`} opacity="0.23" />
+          <use href={`#${id}-day`} clipPath={`url(#${id}-past)`} />
+          <g stroke="currentColor" opacity=".45">
+            <path d="M0 120H480 M0 254H480" />
+            <path d={`M${x} 40V120 M${x} 154V254`} />
           </g>
-        </defs>
-        <use href={`#${id}-day`} opacity="0.23" />
-        <use href={`#${id}-day`} clipPath={`url(#${id}-past)`} />
-        <g stroke="currentColor" opacity=".45">
-          <path d="M0 120H480 M0 254H480" />
-          <path d={`M${x} 40V120 M${x} 154V254`} />
-        </g>
-        {[40, 254 - 0.82 * loaded(hour)].map((y, i) => (
-          <g key={i === 0 ? "fixed" : "shared"}>
-            <circle cx={x} cy={y} r="8" fill="currentColor" opacity=".2" />
-            <circle cx={x} cy={y} r="4" fill="currentColor" />
-          </g>
-        ))}
-        <g fontSize="19" fill="var(--color-fd-foreground)">
-          <text y="23">Always-on sandboxes</text>
-          <text x="480" y="23" textAnchor="end">
-            100 running
-          </text>
-          <text y="146">Borril sessions</text>
-          <text x="480" y="146" textAnchor="end">
-            {count} in memory
-          </text>
-        </g>
-        <g fontSize="16" fill="var(--color-fd-muted-foreground)">
-          {[0, 6, 12, 18, 24].map((h) => (
-            <text
-              key={h}
-              x={h * 20}
-              y="284"
-              textAnchor={h === 0 ? "start" : h === 24 ? "end" : "middle"}
-            >
-              {String(h).padStart(2, "0")}:00
-            </text>
+          {[40, 254 - 0.82 * loaded(hour)].map((y, i) => (
+            <g key={i === 0 ? "fixed" : "shared"}>
+              <circle cx={x} cy={y} r="8" fill="currentColor" opacity=".2" />
+              <circle cx={x} cy={y} r="4" fill="currentColor" />
+            </g>
           ))}
-        </g>
-      </svg>
+          <g fontSize="19" fill="var(--color-fd-foreground)">
+            <text y="23">Always-on sandboxes</text>
+            <text x="480" y="23" textAnchor="end">
+              100 running
+            </text>
+            <text y="146">Borril sessions</text>
+            <text x="480" y="146" textAnchor="end">
+              {count} in memory
+            </text>
+          </g>
+          <g fontSize="16" fill="var(--color-fd-muted-foreground)">
+            {[0, 6, 12, 18, 24].map((h) => (
+              <text
+                key={h}
+                x={h * 20}
+                y="284"
+                textAnchor={h === 0 ? "start" : h === 24 ? "end" : "middle"}
+              >
+                {String(h).padStart(2, "0")}:00
+              </text>
+            ))}
+          </g>
+        </svg>
+        <Scrubber
+          label="Time of day"
+          text={`${clock}, ${count} sessions in memory`}
+          value={hour}
+          max={23.999}
+          inset={8 / 496}
+          seek={(to) => scrub.seek((to + 18) % 24)}
+          hold={scrub.hold}
+        />
+      </div>
       <figcaption className="sr-only">
         In this illustration 100 dedicated sandboxes stay running all day.
         Borril loads up to 88 sessions during the day and lets all 100 hibernate

@@ -211,10 +211,7 @@ function HomePage() {
                 </DocLink>
               </p>
             </div>
-            <LineChart
-              chart="growth"
-              className="m-0 rounded-xl border bg-fd-card p-6"
-            />
+            <LineChart chart="growth" className="m-0" />
           </section>
           <section className={`${section} ${pair} lg:grid-cols-[4fr_5fr]`}>
             <div className="space-y-5 leading-relaxed">

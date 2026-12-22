@@ -5,12 +5,12 @@
   "root": true,
   "pages": [
     "index",
-    "benchmarks",
     "installation",
     "quickstart",
     "tutorial",
     "concepts",
     "why",
+    "benchmarks",
     "ai-agents"
   ]
 }

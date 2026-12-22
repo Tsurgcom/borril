@@ -11,7 +11,7 @@ export type BarChartData = { title: string; note?: string; rows: Bar[] };
 
 export type LineChartData = {
   title: string;
-  note: string;
+  note?: string;
   x: { unit: string; ticks: number[] };
   unit: string;
   ticks: number[];
@@ -151,7 +151,6 @@ export const history: BarChartData = {
 
 export const growth: LineChartData = {
   title: "Memory as you add agents",
-  note: "Shown as far as each kept up",
   x: { unit: "agents", ticks: [0, 500, 1000, 1400] },
   unit: "MiB",
   ticks: [0, 400, 800, 1200],

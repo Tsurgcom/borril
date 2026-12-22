@@ -68,7 +68,8 @@ Keep identifiers selectable and allow long names to wrap. Reserve fenced blocks 
 The introduction pairs the wordmark with a [tabbed panel](src/components/benchmarks.tsx) of measurements. The [Benchmarks docs](<content/docs/(start)/benchmarks/index.mdx>) use the same charts and explain them. Link the homepage there, not to GitHub.
 
 - Keep every figure in [benchmarks.ts](src/lib/benchmarks.ts) and take it from [the benchmark results](../benchmark/results.md).
-- Draw charts with [Recharts](https://recharts.github.io). Borril is solid teal, the others are dithered over a faint tint of the same grey.
+- Draw line charts with [Recharts](https://recharts.github.io). It draws nothing on the server, so bar charts are plain markup and are there on the first paint.
+- In bar charts Borril is solid teal, the others are dithered over a faint tint of the same grey.
 - Draw every dot from one definition: a 4px cell with a soft-edged dot about 1.4px in radius at 60% of the colour's strength. Use `bg-dots` (from `src/styles/app.css`) on HTML and `DotPattern` (from `src/components/dots.tsx`) in SVG; tint with `text-*` and dim with `opacity-*` on the existing tokens. Size dithered areas in whole cells so no dot is cut at an edge; `bg-dots` repeats whole cells only.
 - Show one number per bar and no labels inside a line chart. Everything else goes in the tooltip.
 - In the docs each chart sits in a card. Its title does the work of a heading, and the text around it never restates its figures.
@@ -93,6 +94,7 @@ Follow the [homepage animations](src/components/home-animations.tsx) for playbac
 
 - Start from a deterministic frame on the server and client. Read viewport and motion preferences after mount.
 - Play while visible. Provide a keyboard-accessible pause button and a meaningful still frame for reduced motion.
+- Let visitors drag a marker that moves through time. Use `Scrubber`, a native range input laid over the drawing, so keys and touch work and a finger can still scroll the page.
 - Keep labels fixed as values change. Provide a short text equivalent and hide individual moving marks from assistive technology.
 - Identify simulations and link measured results to their source.
 

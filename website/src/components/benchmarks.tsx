@@ -1,12 +1,9 @@
 import { Tabs } from "@base-ui/react/tabs";
 import { type ReactNode, useId, useRef, useState } from "react";
 import {
-  Bar,
   CartesianGrid,
-  LabelList,
   Legend,
   Line,
-  BarChart as RechartsBarChart,
   LineChart as RechartsLineChart,
   ResponsiveContainer,
   Tooltip,
@@ -14,7 +11,7 @@ import {
   YAxis,
 } from "recharts";
 import { ChartTooltip } from "@/components/chart-tooltip";
-import { DotPattern, dotCell } from "@/components/dots";
+import { DotPattern } from "@/components/dots";
 import * as data from "@/lib/benchmarks";
 import { cn } from "@/lib/cn";
 
@@ -52,9 +49,6 @@ const strokes: Record<string, { stroke: string; strokeDasharray?: string }> = {
 };
 const plain = "h-full [&_.recharts-surface]:outline-none";
 
-const onGrid = (length: number) =>
-  Math.max(dotCell, Math.round(length / dotCell) * dotCell);
-
 function Heading({ title, note }: { title: string; note?: string }) {
   return (
     <figcaption className="mb-4">
@@ -77,81 +71,60 @@ export function BarChart({
 }) {
   const { title, note, rows } = barCharts[chart];
   const dither = useId();
-  const plot = useRef<HTMLDivElement>(null);
+  const plot = useRef<HTMLUListElement>(null);
+  const [hovered, setHovered] = useState<{
+    row: data.Bar;
+    x: number;
+    y: number;
+  } | null>(null);
   const pitch = Math.min(56, 252 / rows.length);
-  const height = rows.length * pitch;
+  const longest = Math.max(...rows.map(({ value }) => value));
   return (
     <figure
       data-chart-frame
       className={cn("not-prose tabular-nums", className)}
     >
       <Heading title={title} note={hideNote ? undefined : note} />
-      <ul className="sr-only">
-        {rows.map(({ name, label }) => (
-          <li key={name}>
-            {name}: {label}
-          </li>
-        ))}
-      </ul>
-      <div ref={plot} aria-hidden="true" style={{ height }}>
-        <ResponsiveContainer initialDimension={{ width: 600, height }}>
-          <RechartsBarChart
-            data={rows}
-            layout="vertical"
-            accessibilityLayer={false}
-            barSize={pitch > 40 ? 32 : 24}
-            margin={{ top: 0, right: 80, bottom: 0, left: 0 }}
-            className={plain}
+      <ul ref={plot} className="text-base leading-none">
+        {rows.map((row, index) => (
+          <li
+            key={row.name}
+            className="flex items-center hover:bg-fd-accent"
+            style={{ height: pitch }}
+            onMouseMove={(event) => {
+              const box = plot.current?.getBoundingClientRect();
+              if (box)
+                setHovered({
+                  row,
+                  x: event.clientX - box.left,
+                  y: event.clientY - box.top,
+                });
+            }}
+            onMouseLeave={() => setHovered(null)}
           >
-            <defs>
-              <DotPattern id={dither} fill={muted} />
-            </defs>
-            <XAxis type="number" hide domain={[0, "dataMax"]} />
-            <YAxis
-              {...axis}
-              type="category"
-              dataKey="name"
-              width={92}
-              tick={({ y, payload }) => (
-                <text
-                  x={0}
-                  y={y}
-                  dy="0.35em"
-                  fontSize={16}
-                  fontWeight={payload.value === "Borril" ? 600 : 400}
-                  fill="var(--color-fd-foreground)"
-                >
-                  {payload.value}
-                </text>
+            <span
+              className={cn(
+                "w-23 shrink-0",
+                row.name === "Borril" && "font-semibold",
               )}
-            />
-            <Tooltip
-              cursor={{ fill: "var(--color-fd-accent)" }}
-              content={({ active, payload, coordinate }) => {
-                const row: data.Bar | undefined = payload?.[0]?.payload;
-                return active && row ? (
-                  <ChartTooltip
-                    plot={plot}
-                    x={coordinate?.x}
-                    y={coordinate?.y}
-                    title={row.name}
-                    rows={row.details}
-                  />
-                ) : null;
-              }}
-            />
-            <Bar
-              dataKey="value"
-              minPointSize={4}
-              animationDuration={500}
-              shape={({ x, y, width, height, payload }) => (
+            >
+              {row.name}
+            </span>
+            <span className="flex min-w-0 flex-1 items-center pe-20">
+              <span
+                className="min-w-1 shrink-0"
+                style={{ width: `${(row.value / longest) * 100}%` }}
+              >
                 <svg
                   aria-hidden="true"
-                  x={Math.round(x)}
-                  y={Math.round(y + (height - onGrid(height)) / 2)}
-                  width={onGrid(width)}
-                  height={onGrid(height)}
+                  className={cn(
+                    "block w-full min-w-1 supports-[width:round(1px,1px)]:w-[round(100%,4px)]",
+                    pitch > 40 ? "h-8" : "h-6",
+                  )}
                 >
+                  <defs>
+                    <DotPattern id={`${dither}-${index}`} fill={muted} />
+                  </defs>
                   <rect
                     width="100%"
                     height="100%"
@@ -161,22 +134,28 @@ export function BarChart({
                   <rect
                     width="100%"
                     height="100%"
-                    fill={payload.name === "Borril" ? teal : `url(#${dither})`}
+                    fill={
+                      row.name === "Borril" ? teal : `url(#${dither}-${index})`
+                    }
                   />
                 </svg>
-              )}
-            >
-              <LabelList
-                dataKey="label"
-                position="right"
-                offset={10}
-                fontSize={16}
-                fill="var(--color-fd-foreground)"
-              />
-            </Bar>
-          </RechartsBarChart>
-        </ResponsiveContainer>
-      </div>
+              </span>
+              <span className="ms-2.5 shrink-0 whitespace-nowrap">
+                {row.label}
+              </span>
+            </span>
+          </li>
+        ))}
+      </ul>
+      {hovered && (
+        <ChartTooltip
+          plot={plot}
+          x={hovered.x}
+          y={hovered.y}
+          title={hovered.row.name}
+          rows={hovered.row.details}
+        />
+      )}
     </figure>
   );
 }
@@ -324,7 +303,7 @@ export function BenchmarkPanel({ children }: { children: ReactNode }) {
             {barCharts[chart].note}
           </span>
         )}
-        {children}
+        <div className="ms-auto">{children}</div>
       </div>
     </Tabs.Root>
   );
