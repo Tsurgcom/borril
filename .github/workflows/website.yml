@@ -6,6 +6,12 @@ on:
       artifact:
         required: true
         type: string
+  workflow_dispatch:
+    inputs:
+      artifact:
+        description: Name of the uploaded site
+        default: website
+        type: string
 
 permissions:
   contents: read
