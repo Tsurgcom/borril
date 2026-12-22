@@ -57,7 +57,7 @@ Choose the component by the question the reader needs answered.
 | Reader’s question                 | Component                                               | Content                                             |
 | --------------------------------- | ------------------------------------------------------- | --------------------------------------------------- |
 | How do the parts connect?         | [ArchitectureDiagram](src/components/diagrams.tsx)      | The two ways into the runtime, and what it talks to |
-| What happens in a turn?           | [ChatDemo](src/components/chat-demo.tsx)                | A chat whose turn survives a restart; plays once    |
+| What happens in a turn?           | [ChatDemo](src/components/chat-demo.tsx)                | A chat whose turn survives a restart, then many     |
 | How does this flow or branch?     | [Mermaid](src/components/mermaid.tsx)                   | A diagram written in the page                       |
 | How much, next to something else? | [BarChart and LineChart](src/components/benchmarks.tsx) | Measured figures                                    |
 
@@ -97,6 +97,8 @@ Follow the [homepage animations](src/components/home-animations.tsx) for playbac
 - Let visitors drag a marker that moves through time. Use `Scrubber`, a native range input laid over the drawing, so keys and touch work and a finger can still scroll the page.
 - Keep labels fixed as values change. Provide a short text equivalent and hide individual moving marks from assistive technology.
 - Identify simulations and link measured results to their source.
+
+The chat under “What does Borril do?” is a phone-shaped panel (9:19, `rounded-[2.75rem]`) below the section’s text, with no status bar or device chrome. Its scripted turn fits without scrolling, and its log clips at the top rather than scrolling, so the page always scrolls under the pointer. Once the answer has been readable for a moment, the camera pulls back: the same phone shrinks into its place in a field of other chats, which fade in outward from it, and the field then drifts slowly sideways. The field is one canvas drawn by [ChatField](src/components/chat-field.ts) from the `fd-*` tokens: real text close up, bars further out, plain bubbles at the smallest size. Its conversations live in [chat-fleet.ts](src/components/chat-fleet.ts); keep them specific and varied. Focusing or sending in the phone, or clicking the field, brings the close-up back. Show no counts or captions over the field.
 
 ## Review a change
 

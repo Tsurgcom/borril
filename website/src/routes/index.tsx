@@ -213,20 +213,23 @@ function HomePage() {
             </div>
             <LineChart chart="growth" className="m-0" />
           </section>
-          <section className={`${section} ${pair} lg:grid-cols-[4fr_5fr]`}>
-            <div className="space-y-5 leading-relaxed">
+          <section className={section}>
+            <div className="grid items-end gap-x-20 gap-y-5 lg:grid-cols-2">
               <h2 className={heading}>What does Borril do?</h2>
-              <p>
-                It runs AI agents inside your app: it calls the model, runs your
-                tools and saves every step.
-              </p>
-              <p>
-                If your server restarts halfway through, the agent carries on
-                from the last saved step.
-              </p>
-              <DocLink to="/docs/concepts/how-borril-works" className={action}>
-                How Borril works
-              </DocLink>
+              <div className="space-y-5 leading-relaxed">
+                <p>
+                  It runs AI agents inside your app: it calls the model, runs
+                  your tools and saves every step. If your server restarts
+                  halfway through, the agent carries on from the last saved
+                  step.
+                </p>
+                <DocLink
+                  to="/docs/concepts/how-borril-works"
+                  className={action}
+                >
+                  How Borril works
+                </DocLink>
+              </div>
             </div>
             <ChatDemo />
           </section>
