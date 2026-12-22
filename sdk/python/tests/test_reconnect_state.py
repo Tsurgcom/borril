@@ -20,12 +20,10 @@ from borril.types import BorrilEvent, BorrilRpcError
 class TestReconnectState(unittest.IsolatedAsyncioTestCase):
     async def test_watch_only_client_attempts_reconnect(self) -> None:
         client = BorrilClient(auto_reconnect=True)
-        client._reader = object()  # type: ignore[assignment]
+        client._reader = asyncio.StreamReader()
+        client._reader.feed_eof()
         client._watches["a:u"] = [_WatchSlot(queue=asyncio.Queue())]
         reconnects = 0
-
-        async def fake_read_frame(_reader: Any) -> None:
-            return None
 
         async def fake_reconnect() -> bool:
             nonlocal reconnects
@@ -33,19 +31,16 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
             return True
 
         client._reconnect_and_resubscribe = fake_reconnect  # type: ignore[method-assign]
-        with mock.patch.object(client_module, "read_frame", fake_read_frame):
-            await client._reader_loop()
+        await client._reader_loop()
         self.assertEqual(reconnects, 1)
 
     async def test_idle_host_attempts_reconnect(self) -> None:
         client = BorrilClient(auto_reconnect=True)
         client.tool(_lookup)
         client.role = "host"
-        client._reader = object()  # type: ignore[assignment]
+        client._reader = asyncio.StreamReader()
+        client._reader.feed_eof()
         reconnects = 0
-
-        async def fake_read_frame(_reader: Any) -> None:
-            return None
 
         async def fake_reconnect() -> bool:
             nonlocal reconnects
@@ -53,8 +48,7 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
             return True
 
         client._reconnect_and_resubscribe = fake_reconnect  # type: ignore[method-assign]
-        with mock.patch.object(client_module, "read_frame", fake_read_frame):
-            await client._reader_loop()
+        await client._reader_loop()
         self.assertEqual(reconnects, 1)
 
     async def test_a_reconnect_does_not_adopt_the_requests_principal(self) -> None:
@@ -64,13 +58,13 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
         reading = asyncio.Event()
 
         async def fake_open() -> None:
-            client._reader = object()  # type: ignore[assignment]
+            client._reader = asyncio.StreamReader()
 
         async def fake_handshake(*, publish: bool = True) -> dict[str, Any]:
             seen["handshake"] = client_module._PRINCIPAL.get()
             return {}
 
-        async def fake_read_frame(_reader: Any) -> None:
+        async def fake_read(_frames: Any) -> None:
             seen["reader"] = client_module._PRINCIPAL.get()
             reading.set()
             await asyncio.Event().wait()
@@ -79,7 +73,7 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
         client._handshake_and_sync = fake_handshake  # type: ignore[method-assign]
         token = client_module._PRINCIPAL.set("alice")
         try:
-            with mock.patch.object(client_module, "read_frame", fake_read_frame):
+            with mock.patch.object(client_module.FrameReader, "read", fake_read):
                 await client._restore_connection()
                 await asyncio.wait_for(reading.wait(), 1)
             self.assertEqual(client_module._PRINCIPAL.get(), "alice")
@@ -297,7 +291,7 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
     async def test_resubscribe_unsubscribes_watch_closed_in_flight(self) -> None:
         client = BorrilClient()
         client._writer = object()  # type: ignore[assignment]
-        watch = _WatchSlot(queue=asyncio.Queue())
+        watch = _WatchSlot(queue=asyncio.Queue(), watch_id="watch-old")
         client._watches["a:u"] = [watch]
         calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -316,7 +310,7 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
                 ("instance.unsubscribe", {"subscription_id": "watch-new"}),
             ],
         )
-        self.assertIsNone(watch.watch_id)
+        self.assertEqual(watch.watch_id, "watch-old")
 
     async def test_dispatch_stream_unsubscribes_reconnected_subscription(
         self,

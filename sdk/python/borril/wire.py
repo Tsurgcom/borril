@@ -27,71 +27,109 @@ CURSOR_INVALID_CODE = -32015
 CURSOR_EXPIRED_CODE = -32016
 MAX_PRINCIPAL_CHARS = 256
 _HEADER_STRUCT = struct.Struct(">I")
+_READ_CHUNK_BYTES = 1024 * 1024
+_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False, allow_nan=False)
 
 
 class WireError(RuntimeError):
     """Raised when a wire frame is malformed, too large, or truncated."""
 
 
-async def read_frame(
-    reader: asyncio.StreamReader,
-    *,
-    body_timeout: Optional[float] = DEFAULT_FRAME_BODY_TIMEOUT,
-) -> Optional[dict[str, Any]]:
-    """Reads one length-prefixed JSON frame from a stream.
+class FrameReader:
+    """Reads length-prefixed JSON frames from a stream.
 
-    Args:
-        reader: Stream to read the frame header and body from.
-        body_timeout: Seconds allowed for the rest of the header and the body
-            once the first byte arrives, or `None` to wait indefinitely.
-
-    Returns:
-        The decoded payload, or `None` on a clean end of stream before a header.
-
-    Raises:
-        WireError: The stream ends mid-frame, reading the rest times out, the
-            length is zero or too large, or the body is not a UTF-8 JSON object.
+    Takes everything that has arrived in one read and serves the frames in it
+    without waiting again, so nothing else may read from the same stream.
     """
 
-    try:
-        first = await reader.readexactly(1)
-    except asyncio.IncompleteReadError as exc:
-        if not exc.partial:
-            return None
-        raise WireError("unexpected EOF reading frame length header") from exc
+    def __init__(
+        self,
+        reader: asyncio.StreamReader,
+        *,
+        body_timeout: Optional[float] = DEFAULT_FRAME_BODY_TIMEOUT,
+    ) -> None:
+        """Creates a reader over a stream.
 
-    async def read_rest() -> bytes:
-        try:
-            rest = await reader.readexactly(3)
-        except asyncio.IncompleteReadError as exc:
-            raise WireError("unexpected EOF reading frame length header") from exc
-        (length,) = _HEADER_STRUCT.unpack(first + rest)
+        Args:
+            reader: Stream to read the frames from.
+            body_timeout: Seconds allowed for the rest of a frame once its
+                first byte arrived, or `None` to wait indefinitely.
+        """
+        self._reader = reader
+        self._body_timeout = body_timeout
+        self._buffer = bytearray()
+        self._offset = 0
+
+    async def read(self) -> Optional[dict[str, Any]]:
+        """Reads the next frame.
+
+        Returns without suspending when the frame has already arrived.
+
+        Returns:
+            The decoded payload, or `None` on a clean end of stream before a
+            header.
+
+        Raises:
+            WireError: The stream ends mid-frame, reading the rest times out,
+                the length is zero or too large, or the body is not a UTF-8
+                JSON object.
+        """
+        if not self._buffer:
+            chunk = await self._reader.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                return None
+            self._buffer += chunk
+        end = self._frame_end()
+        if end is None or end > len(self._buffer):
+            end = await self._receive_rest()
+        body = self._buffer[self._offset + _HEADER_STRUCT.size : end]
+        if end == len(self._buffer):
+            self._buffer = bytearray()
+            self._offset = 0
+        else:
+            self._offset = end
+        return _decode_body(body)
+
+    def _frame_end(self) -> Optional[int]:
+        body = self._offset + _HEADER_STRUCT.size
+        if len(self._buffer) < body:
+            return None
+        (length,) = _HEADER_STRUCT.unpack_from(self._buffer, self._offset)
         if length == 0:
             raise WireError("received empty zero-length frame")
         if length > MAX_FRAME_BYTES:
             raise WireError(
                 f"frame length {length} exceeds max {MAX_FRAME_BYTES} bytes"
             )
-        try:
-            return await reader.readexactly(length)
-        except asyncio.IncompleteReadError as exc:
-            raise WireError("unexpected EOF reading frame body") from exc
+        return body + int(length)
 
-    if body_timeout is None:
-        body = await read_rest()
-    else:
-        task = asyncio.ensure_future(read_rest())
+    async def _fill(self) -> int:
+        del self._buffer[: self._offset]
+        self._offset = 0
+        while True:
+            end = self._frame_end()
+            if end is not None and end <= len(self._buffer):
+                return end
+            chunk = await self._reader.read(_READ_CHUNK_BYTES)
+            if not chunk:
+                part = "length header" if end is None else "body"
+                raise WireError(f"unexpected EOF reading frame {part}")
+            self._buffer += chunk
+
+    async def _receive_rest(self) -> int:
+        if self._body_timeout is None:
+            return await self._fill()
+        task = asyncio.ensure_future(self._fill())
         timed_out = False
-        loop = asyncio.get_running_loop()
 
         def on_timeout() -> None:
             nonlocal timed_out
             timed_out = True
             task.cancel()
 
-        handle = loop.call_later(body_timeout, on_timeout)
+        handle = asyncio.get_running_loop().call_later(self._body_timeout, on_timeout)
         try:
-            body = await task
+            return await task
         except asyncio.CancelledError:
             if not task.done():
                 task.cancel()
@@ -100,11 +138,15 @@ async def read_frame(
                 except asyncio.CancelledError:
                     pass
             if timed_out:
-                raise WireError("timed out reading frame body") from None
+                raise WireError(
+                    f"timed out reading frame body after {self._body_timeout:g} seconds"
+                ) from None
             raise
         finally:
             handle.cancel()
 
+
+def _decode_body(body: bytearray) -> dict[str, Any]:
     try:
         payload = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -126,14 +168,13 @@ def encode_frame(payload: dict[str, Any]) -> bytes:
         The four-byte big-endian length followed by the UTF-8 JSON body.
 
     Raises:
+        TypeError: The payload holds an object with no JSON form.
         WireError: The payload holds a value JSON cannot carry, such as a NaN
             or infinite float or a lone surrogate, or the encoded body exceeds
             `MAX_FRAME_BYTES`.
     """
     try:
-        raw = json.dumps(
-            payload, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-        ).encode("utf-8")
+        raw = _ENCODER.encode(payload).encode("utf-8")
     except ValueError as exc:
         raise WireError(f"payload cannot be sent as JSON: {exc}") from exc
     if len(raw) > MAX_FRAME_BYTES:
@@ -156,6 +197,7 @@ async def write_frame(
         payload: JSON-serializable dictionary to send.
 
     Raises:
+        TypeError: The payload holds an object with no JSON form.
         WireError: The payload cannot be encoded, as `encode_frame` describes.
     """
     encoded = encode_frame(payload)

@@ -47,7 +47,7 @@ from borril import (
     parse_wire_event,
     tool,
 )
-from borril.wire import OVERLOADED_CODE, WireError, encode_frame, read_frame
+from borril.wire import OVERLOADED_CODE, FrameReader, WireError, encode_frame
 
 
 class Units(str, Enum):
@@ -654,7 +654,7 @@ class TestWireFrames(unittest.IsolatedAsyncioTestCase):
             reader.feed_data(len(body).to_bytes(4, "big") + body)
             reader.feed_eof()
             with self.assertRaises(WireError):
-                await read_frame(reader)
+                await FrameReader(reader).read()
 
     def test_values_json_cannot_carry_raise_wire_error(self) -> None:
         for value in (float("nan"), float("inf"), float("-inf"), "file-\udcff.txt"):

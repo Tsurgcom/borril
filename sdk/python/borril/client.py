@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import importlib.metadata
 import inspect
 import json
 import logging
@@ -99,7 +98,7 @@ from .wire import (
     RPC_INTERNAL_ERROR,
     RPC_METHOD_NOT_FOUND,
     RPC_SERVER_ERROR,
-    read_frame,
+    FrameReader,
     write_frame,
 )
 
@@ -158,6 +157,8 @@ _REPLY_METHODS = frozenset(
 _EPHEMERAL_EVENT_TYPES: frozenset[str] = frozenset(
     {"stream.delta", "stream.reasoning_delta", "tool.args_delta", "tool.progress"}
 )
+_EVENT_BURST = 8
+_MAX_CACHED_TOOL_ARGS = 512
 
 
 @dataclass
@@ -337,6 +338,8 @@ BUNDLED_BORRILD = Path(__file__).resolve().parent / "_bin" / "borrild"
 
 
 def _sdk_version() -> str:
+    import importlib.metadata
+
     try:
         return importlib.metadata.version("borril")
     except importlib.metadata.PackageNotFoundError:
@@ -383,6 +386,19 @@ def _callback_failure(exc: BaseException) -> str:
     if isinstance(exc, SystemExit):
         return f"exited with status {exc.code}"
     return f"{type(exc).__name__}: {exc}" if str(exc) else type(exc).__name__
+
+
+async def _call_handler(handler: Callable[..., Any], *args: Any) -> Any:
+    def call() -> Any:
+        try:
+            return handler(*args)
+        except StopIteration as exc:
+            raise RuntimeError("callback raised StopIteration") from exc
+
+    if inspect.iscoroutinefunction(handler):
+        return await handler(*args)
+    result = await asyncio.to_thread(call)
+    return await result if inspect.isawaitable(result) else result
 
 
 def _normalize_tool(tool_or_fn: Tool | Callable[..., Any]) -> Tool:
@@ -599,8 +615,9 @@ class BorrilClient:
             auto_reconnect: Reconnect after a lost socket. A host, or a client
                 with subscribers or callbacks, reconnects at once; any other
                 client reconnects on its next request. A host registers its
-                definitions again on the new connection. When the connection
-                cannot be restored, requests raise `BorrilConnectionLost`.
+                definitions again on the new connection. Requests made
+                meanwhile wait for it; when the connection cannot be restored,
+                they raise `BorrilConnectionLost`.
             max_reconnect_attempts: Most connection attempts per reconnect, or
                 `None` to keep trying until `reconnect_timeout`. Values below 1
                 are raised to 1.
@@ -658,7 +675,9 @@ class BorrilClient:
         self._managed_args: list[str] = []
         self._managed_proc: Optional[asyncio.subprocess.Process] = None
         self._pipe_fds: Optional[tuple[int, int]] = None
-        self._reconnecting = False
+        self._reconnect_task: Optional[asyncio.Task[Any]] = None
+        self._reconnects_given_up = 0
+        self._awaited_streams: set[str] = set()
         self._lost = False
         self._restore_lock = asyncio.Lock()
 
@@ -1276,7 +1295,9 @@ class BorrilClient:
                     self._drain_stderr_loop(proc.stderr)
                 )
             ready = False
-            for _ in range(120):
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.rpc_timeout
+            while loop.time() < deadline:
                 try:
                     _, probe = await asyncio.open_unix_connection(self.socket_path)
                 except OSError:
@@ -1287,7 +1308,7 @@ class BorrilClient:
                     break
                 if proc.returncode is not None:
                     break
-                await asyncio.sleep(0.025)
+                await asyncio.sleep(0.005)
             if not ready:
                 await asyncio.sleep(0.05)
                 err = self._recent_stderr()
@@ -1583,7 +1604,7 @@ class BorrilClient:
 
         if self._closing or self._managed_stdio or not self.auto_reconnect:
             return False
-        self._reconnecting = True
+        self._reconnect_task = asyncio.current_task()
         principal = _PRINCIPAL.set(None)
         try:
             async with self._write_lock:
@@ -1611,6 +1632,7 @@ class BorrilClient:
                     and attempt > self.max_reconnect_attempts
                 ) or (attempt > 1 and loop.time() >= deadline):
                     self._lost = True
+                    self._reconnects_given_up += 1
                     return False
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2.0, 1.0)
@@ -1622,6 +1644,8 @@ class BorrilClient:
                     hello = await self._handshake_and_sync(publish=False)
                     self._adopt_event_log(hello.get("event_log"))
                     await self._resubscribe()
+                    if reader_task.done():
+                        raise BorrilConnectionLost("borrild closed connection")
                     self._apply_hello(hello)
                     self._lost = False
                     return True
@@ -1648,13 +1672,15 @@ class BorrilClient:
                     self._reader = None
         finally:
             _PRINCIPAL.reset(principal)
-            self._reconnecting = False
+            self._reconnect_task = None
 
     async def _resubscribe(self) -> None:
         token = _BYPASS_RPC_SEM.set(True)
         try:
             for inst_id, slots in list(self._subscribers.items()):
                 for slot in list(slots):
+                    if slot.stream_id in self._awaited_streams:
+                        continue
                     try:
                         reply = await self.subscribe(
                             inst_id,
@@ -1686,6 +1712,8 @@ class BorrilClient:
                     slot.subscription_id = str(sub_id) if sub_id is not None else None
             for inst_id, watches in list(self._watches.items()):
                 for watch in list(watches):
+                    if watch.watch_id is None:
+                        continue
                     reply = await self._rpc("instance.watch", {"instance_id": inst_id})
                     watch_id = reply.get("watch_id")
                     if watch not in self._watches.get(inst_id, []):
@@ -3273,7 +3301,7 @@ class BorrilClient:
         queue: asyncio.Queue[BorrilEvent | _StreamClosed],
         timeout: Optional[float],
     ) -> BorrilEvent | _StreamClosed:
-        if timeout is None:
+        if timeout is None or not queue.empty():
             return await queue.get()
         try:
             return await asyncio.wait_for(queue.get(), timeout=timeout)
@@ -4984,27 +5012,39 @@ class BorrilClient:
             None if effective_timeout is None else loop.time() + effective_timeout
         )
         overload_attempt = 0
-        while True:
-            if self._lost and not self._reconnecting:
-                await self._restore_connection()
-            try:
-                return await self._rpc_once(
-                    method, params, effective_timeout, deadline, wait
-                )
-            except BorrilRpcError as err:
-                if (
-                    err.code != OVERLOADED_CODE
-                    or overload_attempt >= self._max_overload_retries
-                    or self._closing
-                ):
-                    raise
-                delay = _overload_retry_delay(err, overload_attempt)
-                overload_attempt += 1
-                if deadline is not None and loop.time() + delay >= deadline:
-                    raise
-                await self._wait_overload_backoff(delay)
-                if self._closing:
-                    raise ConnectionError("BorrilClient closed") from err
+        reconnects = self._is_reconnect_task()
+        stream_id = None if reconnects else params.get("stream_id")
+        if stream_id is not None:
+            self._awaited_streams.add(stream_id)
+        try:
+            while True:
+                if (self._lost or self._reconnect_task is not None) and not reconnects:
+                    await self._restore_connection()
+                try:
+                    return await self._rpc_once(
+                        method, params, effective_timeout, deadline, wait
+                    )
+                except BorrilRpcError as err:
+                    if (
+                        err.code != OVERLOADED_CODE
+                        or overload_attempt >= self._max_overload_retries
+                        or self._closing
+                    ):
+                        raise
+                    delay = _overload_retry_delay(err, overload_attempt)
+                    overload_attempt += 1
+                    if deadline is not None and loop.time() + delay >= deadline:
+                        raise
+                    await self._wait_overload_backoff(delay)
+                    if self._closing:
+                        raise ConnectionError("BorrilClient closed") from err
+        finally:
+            if stream_id is not None:
+                self._awaited_streams.discard(stream_id)
+
+    def _is_reconnect_task(self) -> bool:
+        task = self._reconnect_task
+        return task is not None and task is asyncio.current_task()
 
     async def _rpc_once(
         self,
@@ -5019,7 +5059,7 @@ class BorrilClient:
                 method, params, effective_timeout, deadline, wait
             )
         except _Unsent as unsent:
-            if self._reconnecting:
+            if self._is_reconnect_task():
                 raise unsent.lost from unsent.__cause__
         await self._restore_connection()
         try:
@@ -5044,7 +5084,7 @@ class BorrilClient:
                 method, params, remaining, wait, timeout_label=effective_timeout
             )
         remaining = self._remaining_timeout(method, effective_timeout, deadline)
-        if remaining is None:
+        if remaining is None or not sem.locked():
             await sem.acquire()
         else:
             try:
@@ -5092,8 +5132,14 @@ class BorrilClient:
 
     async def _restore_connection(self) -> None:
         if self.auto_reconnect and not self._managed_stdio and not self._closing:
+            given_up = self._reconnects_given_up
             async with self._restore_lock:
-                if not self._lost or await self._reconnect_and_resubscribe():
+                if not self._lost and not self._closing:
+                    return
+                if (
+                    self._reconnects_given_up == given_up
+                    and await self._reconnect_and_resubscribe()
+                ):
                     return
         raise BorrilConnectionLost("borrild connection lost")
 
@@ -5193,9 +5239,8 @@ class BorrilClient:
     ) -> None:
         if not isinstance(args, dict):
             return
-        if len(self._tool_args_cache) > 512:
-            self._tool_args_cache.clear()
-            self._tool_args_events.clear()
+        while len(self._tool_args_cache) > _MAX_CACHED_TOOL_ARGS:
+            del self._tool_args_cache[next(iter(self._tool_args_cache))]
         copied = dict(args)
         self._tool_args_cache[call_id] = copied
         if ev := self._tool_args_events.pop(call_id, None):
@@ -5219,7 +5264,103 @@ class BorrilClient:
         try:
             await asyncio.wait_for(ev.wait(), timeout=0.05)
         except asyncio.TimeoutError:
+            pass
+        finally:
             self._tool_args_events.pop(call_id, None)
+
+    def _handle_frame(self, msg: dict[str, Any]) -> bool:
+        method = msg.get("method")
+        rpc_id = msg.get("id")
+        if method is None:
+            if rpc_id is not None:
+                self._handle_response(rpc_id, msg)
+            return False
+        params = msg.get("params") or {}
+        if rpc_id is not None:
+            if not self._closing:
+                self._start_callback(str(method), rpc_id, params)
+            return False
+        return self._handle_notification(str(method), params)
+
+    def _handle_response(self, rpc_id: Any, msg: dict[str, Any]) -> None:
+        fut = self._pending.pop(rpc_id, None)
+        if fut is None or fut.done():
+            return
+        err = msg.get("error")
+        if err is None:
+            fut.set_result(msg.get("result"))
+            return
+        fut.set_exception(
+            rpc_error(
+                err.get("code", RPC_INTERNAL_ERROR),
+                err.get("message", "unknown error"),
+                err.get("data"),
+            )
+        )
+
+    def _start_callback(self, method: str, rpc_id: Any, params: dict[str, Any]) -> None:
+        if method == "host.invoke_tool":
+            call_id = str(params.get("call_id", ""))
+            mc_id = params.get("model_call_id")
+            self._cache_tool_args(
+                call_id,
+                str(mc_id) if mc_id is not None else None,
+                params.get("args"),
+            )
+            task = asyncio.create_task(self._handle_invoke_tool(rpc_id, params))
+            self._active_tools[call_id] = task
+        elif method == "host.invoke_gate":
+            task = asyncio.create_task(self._handle_invoke_gate(rpc_id, params))
+            self._active_gates.add(task)
+            task.add_done_callback(self._active_gates.discard)
+        elif method == "host.invoke_hook":
+            task = asyncio.create_task(self._handle_invoke_hook(rpc_id, params))
+            self._active_hooks.add(task)
+            task.add_done_callback(self._active_hooks.discard)
+        else:
+            task = asyncio.create_task(
+                self._reply_err(
+                    rpc_id, RPC_METHOD_NOT_FOUND, f"unknown host callback '{method}'"
+                )
+            )
+        self._active_callbacks[rpc_id] = task
+        task.add_done_callback(partial(self._forget_callback, rpc_id))
+
+    def _handle_notification(self, method: str, params: dict[str, Any]) -> bool:
+        if method in ("host.cancel_tool", "host.cancel"):
+            if method == "host.cancel_tool":
+                tool_task = self._active_tools.pop(str(params.get("call_id", "")), None)
+                if tool_task is not None:
+                    tool_task.cancel()
+            callback = self._active_callbacks.pop(params.get("rpc_id"), None)
+            if callback is not None:
+                callback.cancel()
+            return False
+        if method.startswith("proactive.") or method in _REPLY_METHODS:
+            self._dispatch_proactive(method, params)
+            return False
+        inst = str(params.get("instance_id", ""))
+        if method == "agent.event":
+            for watch in self._watches.get(inst, ()):
+                watch.queue.put_nowait(params.get("event") or {})
+            return True
+        if method == "turn.suspended":
+            self._cache_asked_args(params.get("interaction"))
+        ev = BorrilEvent(
+            type=method,
+            instance_id=inst,
+            turn_id=str(params.get("turn_id", "")),
+            data=params,
+        )
+        stream_id = params.get("stream_id")
+        if stream_id is None:
+            slots = self._subscribers.get(inst, [])
+        else:
+            target = self._streams.get(str(stream_id))
+            slots = [] if target is None else [target]
+        for slot in slots:
+            self._enqueue_subscriber_event(slot, ev)
+        return all(slot.queue.qsize() < _EVENT_BURST for slot in slots)
 
     async def _reader_loop(self) -> None:
         assert self._reader is not None
@@ -5227,114 +5368,15 @@ class BorrilClient:
         close_error: BaseException = BorrilConnectionLost("borrild closed connection")
         reconnected = False
         try:
-            while True:
-                msg = await read_frame(self._reader)
-                if msg is None:
-                    break
-
-                has_id = "id" in msg and msg["id"] is not None
-                has_method = "method" in msg and msg["method"] is not None
-
-                if has_id and not has_method:
-                    fut = self._pending.pop(msg["id"], None)
-                    if fut is not None and not fut.done():
-                        if "error" in msg and msg["error"] is not None:
-                            err = msg["error"]
-                            fut.set_exception(
-                                rpc_error(
-                                    err.get("code", RPC_INTERNAL_ERROR),
-                                    err.get("message", "unknown error"),
-                                    err.get("data"),
-                                )
-                            )
-                        else:
-                            fut.set_result(msg.get("result"))
-                elif has_id and has_method:
-                    method = msg["method"]
-                    params = msg.get("params") or {}
-                    rpc_id = msg["id"]
-                    if self._closing:
-                        continue
-                    if method == "host.invoke_tool":
-                        call_id = str(params.get("call_id", ""))
-                        mc_id = params.get("model_call_id")
-                        self._cache_tool_args(
-                            call_id,
-                            str(mc_id) if mc_id is not None else None,
-                            params.get("args"),
-                        )
-                        task = asyncio.create_task(
-                            self._handle_invoke_tool(rpc_id, params)
-                        )
-                        self._active_tools[call_id] = task
-                        self._active_callbacks[rpc_id] = task
-                        task.add_done_callback(partial(self._forget_callback, rpc_id))
-                    elif method == "host.invoke_gate":
-                        gtask = asyncio.create_task(
-                            self._handle_invoke_gate(rpc_id, params)
-                        )
-                        self._active_gates.add(gtask)
-                        self._active_callbacks[rpc_id] = gtask
-                        gtask.add_done_callback(self._active_gates.discard)
-                        gtask.add_done_callback(partial(self._forget_callback, rpc_id))
-                    elif method == "host.invoke_hook":
-                        htask = asyncio.create_task(
-                            self._handle_invoke_hook(rpc_id, params)
-                        )
-                        self._active_hooks.add(htask)
-                        self._active_callbacks[rpc_id] = htask
-                        htask.add_done_callback(self._active_hooks.discard)
-                        htask.add_done_callback(partial(self._forget_callback, rpc_id))
-                    else:
-                        asyncio.create_task(
-                            self._reply_err(
-                                rpc_id,
-                                RPC_METHOD_NOT_FOUND,
-                                f"unknown host callback '{method}'",
-                            )
-                        )
-                elif has_method:
-                    method = str(msg["method"])
-                    params = msg.get("params") or {}
-                    if method == "host.cancel_tool":
-                        call_id = str(params.get("call_id", ""))
-                        tool_task = self._active_tools.get(call_id)
-                        if tool_task is not None:
-                            self._active_tools.pop(call_id, None)
-                            tool_task.cancel()
-                        rid = params.get("rpc_id")
-                        if rid is not None:
-                            cb_task = self._active_callbacks.pop(rid, None)
-                            if cb_task is not None:
-                                cb_task.cancel()
-                    elif method == "host.cancel":
-                        rid = params.get("rpc_id")
-                        if rid is not None:
-                            cb_task = self._active_callbacks.pop(rid, None)
-                            if cb_task is not None:
-                                cb_task.cancel()
-                    elif method.startswith("proactive.") or method in _REPLY_METHODS:
-                        self._dispatch_proactive(method, params)
-                    elif method == "agent.event":
-                        inst = str(params.get("instance_id", ""))
-                        for watch in self._watches.get(inst, []):
-                            watch.queue.put_nowait(params.get("event") or {})
-                    else:
-                        if method == "turn.suspended":
-                            self._cache_asked_args(params.get("interaction"))
-                        inst = str(params.get("instance_id", ""))
-                        turn_id = str(params.get("turn_id", ""))
-                        ev = BorrilEvent(
-                            type=method, instance_id=inst, turn_id=turn_id, data=params
-                        )
-                        stream_id = params.get("stream_id")
-                        if stream_id is None:
-                            for slot in list(self._subscribers.get(inst, [])):
-                                self._enqueue_subscriber_event(slot, ev)
-                        else:
-                            target = self._streams.get(str(stream_id))
-                            if target is not None:
-                                self._enqueue_subscriber_event(target, ev)
+            frames = FrameReader(self._reader)
+            burst = 0
+            while (msg := await frames.read()) is not None:
+                if self._handle_frame(msg) and burst < _EVENT_BURST:
+                    burst += 1
+                    continue
+                burst = 0
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -5343,7 +5385,7 @@ class BorrilClient:
                 close_error = BorrilConnectionLost(f"borrild connection lost: {exc}")
                 close_error.__cause__ = exc
         finally:
-            if self._reconnecting:
+            if self._reconnect_task is not None:
                 self._fail_pending(close_error)
             else:
                 if (
@@ -5358,7 +5400,8 @@ class BorrilClient:
                         or self.role == "host"
                     )
                 ):
-                    reconnected = await self._reconnect_and_resubscribe()
+                    async with self._restore_lock:
+                        reconnected = await self._reconnect_and_resubscribe()
                 if not reconnected:
                     if not self._closing:
                         self._lost = True
@@ -5479,12 +5522,7 @@ class BorrilClient:
             )
             draft = params.get("draft_output")
             try:
-                if inspect.iscoroutinefunction(handler):
-                    res = await handler(ctx, draft)
-                else:
-                    res = await asyncio.to_thread(handler, ctx, draft)
-                    if inspect.isawaitable(res):
-                        res = await res
+                res = await _call_handler(handler, ctx, draft)
 
                 if isinstance(res, GateResult):
                     await self._reply_ok(rpc_id, res.to_wire())
@@ -5536,12 +5574,7 @@ class BorrilClient:
                 return
 
             try:
-                if inspect.iscoroutinefunction(handler):
-                    res = await handler(hook_input)
-                else:
-                    res = await asyncio.to_thread(handler, hook_input)
-                    if inspect.isawaitable(res):
-                        res = await res
+                res = await _call_handler(handler, hook_input)
 
                 if isinstance(res, (ToolResult, SuspendResult)):
                     await self._reply_ok(rpc_id, res.to_wire())
