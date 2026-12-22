@@ -179,14 +179,14 @@ pub async fn run<W: Write>(
 }
 
 impl<W: Write> Ui<W> {
-    fn draw(&mut self) -> std::io::Result<()> {
+    pub(super) fn draw(&mut self) -> std::io::Result<()> {
         self.refresh();
         self.screen.frame()
     }
 
     /// How long after a frame something on it changes by itself: the dot of a running turn,
     /// a note that goes away or a selection dragged past an edge.
-    fn wait(&mut self) -> Option<Duration> {
+    pub(super) fn wait(&mut self) -> Option<Duration> {
         let note = self
             .note
             .map(|(_, until)| until.saturating_duration_since(std::time::Instant::now()));

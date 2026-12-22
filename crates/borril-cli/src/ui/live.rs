@@ -72,6 +72,7 @@ impl<W: Write> Ui<W> {
             None => Vec::new(),
         };
         let menu = self.editor.menu().filter(|_| full && self.menu_rows() > 0);
+        self.note = self.note.filter(|(_, until)| Instant::now() < *until);
         let live = Live {
             tail,
             dock: self.dock(full),
@@ -82,10 +83,7 @@ impl<W: Write> Ui<W> {
             placeholder: self.placeholder(),
             menu: menu.map_or_else(Block::default, |menu| menu_block(&menu, self.text_cols())),
             status: (full && self.session.is_some()).then(|| self.status_line()),
-            note: self
-                .note
-                .filter(|(_, until)| Instant::now() < *until)
-                .map(|(note, _)| note.to_string()),
+            note: self.note.map(|(note, _)| note.to_string()),
         };
         self.screen.set_live(live);
     }

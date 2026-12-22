@@ -10,6 +10,20 @@ fn mouse(kind: crossterm::event::MouseEventKind, row: u16) -> crossterm::event::
 }
 
 #[test]
+fn nothing_is_left_to_redraw_once_the_note_of_a_copy_is_gone() {
+    let (mut ui, _writer) = test_ui(Output::Full, 12);
+    let now = std::time::Instant::now();
+    ui.note = Some(("copied", now + std::time::Duration::from_secs(60)));
+    ui.draw().unwrap();
+    assert!(ui.wait().is_some());
+    assert_eq!(ui.screen.live().note.as_deref(), Some("copied"));
+    ui.note = Some(("copied", now));
+    ui.draw().unwrap();
+    assert_eq!(ui.screen.live().note, None);
+    assert_eq!(ui.wait(), None);
+}
+
+#[test]
 fn the_wheel_and_page_keys_scroll_the_transcript_and_leave_the_draft_alone() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
     let (mut ui, writer) = test_ui(Output::Full, 12);
