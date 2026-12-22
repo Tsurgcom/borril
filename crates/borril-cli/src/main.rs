@@ -7,6 +7,7 @@ use borril_cli::agents;
 use borril_cli::cli::{
     AgentArgs, AgentRef, AgentsCommand, AttachArgs, ChatArgs, Cli, CodingArgs, Command,
     DisplayArgs, DoctorArgs, HistoryArgs, ListArgs, ReplArgs, RunArgs, Source, TurnArgs, UserArgs,
+    WORDMARK,
 };
 use borril_cli::history;
 use borril_cli::host::{PythonHost, PythonTarget, attach, check_python_sdk, find_python};
@@ -22,7 +23,7 @@ use borril_cli::ui::{self, HostLink, Ready, UiOptions};
 use borril_kernel::{DenialSource, DialogAnswer, ResumeDecision, TurnOutcome};
 use borril_runtime::{AgentDef, AgentEvent, BorrilRuntime};
 use borrild::launch::{DaemonOptions, Launched};
-use clap::{CommandFactory, Parser};
+use clap::{CommandFactory, FromArgMatches};
 use futures::StreamExt;
 use serde_json::{Value, json};
 use std::io::{IsTerminal, Read, Write};
@@ -3483,7 +3484,14 @@ fn main() -> ExitCode {
     if let Some(code) = borrild::run_python_worker_if_requested() {
         return ExitCode::from(code);
     }
-    let cli = match Cli::try_parse() {
+    let mut command = Cli::command();
+    if std::io::stdout().is_terminal() && std::io::stderr().is_terminal() {
+        command = command.before_help(WORDMARK).before_long_help(WORDMARK);
+    }
+    let cli = match command
+        .try_get_matches()
+        .and_then(|matches| Cli::from_arg_matches(&matches))
+    {
         Ok(cli) => cli,
         Err(e) => {
             let _ = e.print();

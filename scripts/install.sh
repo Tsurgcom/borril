@@ -25,6 +25,18 @@ for uninstall.sh.
 EOF
 }
 
+wordmark() {
+	cat <<'EOF'
+
+██████▄                       ██ ██
+██   ██ ▄█████▄ ██▄██▄ ██▄██▄ ▄▄ ██
+██████▄ ██   ██ ██▀ ▀  ██▀ ▀  ██ ██
+██   ██ ██   ██ ██     ██     ██ ██
+██████▀ ▀█████▀ ██     ██     ██ ██
+
+EOF
+}
+
 say() {
 	printf '%s\n' "$*" >&2
 }
@@ -329,6 +341,9 @@ main() {
 	cp "$tmp/record" "$record.tmp.$$"
 	mv -f "$record.tmp.$$" "$record"
 
+	if [ -t 2 ]; then
+		wordmark >&2
+	fi
 	if [ -x "$prefix/borril" ]; then
 		say "$("$prefix/borril" --version 2>/dev/null || printf 'borril (could not run --version)')"
 	fi

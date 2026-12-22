@@ -4,6 +4,14 @@ use clap::{Args, Parser, Subcommand, ValueHint};
 use clap_complete::Shell;
 use std::path::PathBuf;
 
+/// The Borril wordmark, drawn from its typeface one pixel per half block.
+pub const WORDMARK: &str = "\
+██████▄                       ██ ██
+██   ██ ▄█████▄ ██▄██▄ ██▄██▄ ▄▄ ██
+██████▄ ██   ██ ██▀ ▀  ██▀ ▀  ██ ██
+██   ██ ██   ██ ██     ██     ██ ██
+██████▀ ▀█████▀ ██     ██     ██ ██";
+
 const LONG_ABOUT: &str = "\
 Run, chat with and inspect Borril agents.
 
