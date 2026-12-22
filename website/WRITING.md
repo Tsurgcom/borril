@@ -45,7 +45,7 @@ Besides the Fumadocs components, every page can use these:
 - `<Accordions>` and `<Accordion title>`
 - `<Files>`, `<Folder>` and `<File>`
 - `<TypeTable>`
-- `<ArchitectureDiagram />`, `<SessionLifecycleDiagram />`, `<DecisionSplitDiagram />`, `<Flow>`, `<Branches>`, `<PackedResult>`, `<WireFrame>` and `<FeatureMatrix />`, from `src/components/`
+- `<ArchitectureDiagram />`, `<FeatureMatrix />`, `<BarChart chart />` and `<LineChart chart />`, from `src/components/`
 
 ## Terms
 
@@ -73,4 +73,4 @@ Write "Borril" in prose, and `borril` and `borrild` in code formatting for the c
 
 - Anything not in the released code: future features, ideas and roadmaps.
 - Work in progress, internal branches and instructions for contributors, unless the page is about contributing.
-- Comparisons with other products by name, outside the Why Borril pages and the homepage benchmark.
+- Comparisons with other products by name, outside the Why Borril and Benchmarks pages and the homepage benchmark.

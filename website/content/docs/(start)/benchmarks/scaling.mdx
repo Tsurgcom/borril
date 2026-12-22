@@ -1,0 +1,43 @@
+---
+title: Scaling
+description: How many Borril agents fit on a small server, and what limits them.
+---
+
+On two CPU cores, 1,000 Borril agents ran without pausing in 292 MiB.
+
+<LineChart chart="growth" />
+
+The average falls as the fleet grows, from about 1 MiB per agent at 10 to 0.28 MiB at 1,400.
+
+## When a server is full
+
+You run out of CPU before memory. Turns took about 14 seconds up to 100 agents, most of it waiting for the model. From about 800 agents that never pause, they start to queue for CPU.
+
+| Agents | Memory | Median turn |
+| --- | ---: | ---: |
+| 10 | 10 MiB | 14.5 s |
+| 100 | 42 MiB | 14.3 s |
+| 800 | 241 MiB | 15.6 s |
+| 1,000 | 292 MiB | 17.9 s |
+| 1,400 | 391 MiB | 22.9 s |
+| 2,000, with pauses of about a minute | 287 MiB | 14.4 s |
+
+People pause to read and type, so the last row is closer to a real product. Agents that [hibernate](/docs/concepts/agents-and-sessions) between messages free their memory. A runtime holding 100,000 hibernated agents used 28 MiB.
+
+## With sandboxes
+
+Borril runs each shell command in a bubblewrap sandbox. Another approach is to give every agent a virtual machine of its own.
+
+<BarChart chart="sandboxed" />
+
+That is 0.29 MiB for each Borril agent and 274 MiB for each microVM.
+
+Choose by the isolation you need. For code you don't trust at all, a microVM is the stronger boundary, and you pay its memory cost with any harness.
+
+## Bursts
+
+When many sessions start together, the database is the bottleneck. Borril now saves waiting turns with one shared disk sync, and each turn is still on disk before it counts as finished.
+
+<BarChart chart="bursts" />
+
+Peak memory in the same burst fell from 485 to 87 MiB.

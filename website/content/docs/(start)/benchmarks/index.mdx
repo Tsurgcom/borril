@@ -1,0 +1,38 @@
+---
+title: Benchmarks
+description: How much memory and CPU Borril needs next to other agent harnesses, for one agent and for 100.
+---
+
+Borril ran 100 agents at once in 42 MiB. The next lightest harness we measured needed more than five times as much.
+
+<BarChart chart="memory" />
+
+Borril keeps all its agents in one process and shares what they have in common. `fx` starts a new process for each turn. The others also share a process, and use more memory for each agent.
+
+## CPU
+
+CPU decides how many busy agents fit on a server.
+
+<BarChart chart="cpu" />
+
+`fx` comes close here, without sandboxing its commands. `eve` turns took five seconds longer because its server used about all the CPU that one Node.js process can.
+
+## One agent
+
+<BarChart chart="single" />
+
+If you only ever run one agent, `fx` is just as light. Codex, OpenCode and Pi are complete coding agents with longer prompts and more tools, so some of their extra weight buys features.
+
+## How we measured
+
+- Every harness did the same task: four model calls and three shell commands per turn.
+- A simulated model answered with realistic delays, streaming and occasional errors. No real model was called.
+- Each test ran on two CPU cores with a 3.5 GB memory limit, on a desktop machine rather than a rented server.
+- The tests with 100 agents ran once, so treat small differences as ties.
+
+The versions were Codex 0.179.0, Pi and Pi Durable 1.11.0, OpenCode 2.0.31, `fx` 0.0.21 and `eve` 1.24.0. To run the tests yourself, see [Fleet benchmarks](/docs/internals/evaluation#fleet-benchmarks).
+
+<Cards>
+  <Card title="Scaling" href="/docs/benchmarks/scaling" description="From 10 agents to 2,000 on a small server." />
+  <Card title="Long conversations" href="/docs/benchmarks/long-conversations" description="What a history of 500,000 tokens costs." />
+</Cards>

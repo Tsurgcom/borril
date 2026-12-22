@@ -15,6 +15,7 @@ import { TypeTable } from "fumadocs-ui/components/type-table";
 import defaultMdxComponents from "fumadocs-ui/mdx";
 import type { MDXComponents } from "mdx/types";
 import type { ComponentProps } from "react";
+import { BarChart, LineChart } from "./benchmarks";
 import { ArchitectureDiagram } from "./diagrams";
 import { FeatureMatrix } from "./feature-matrix";
 import { Mermaid } from "./mermaid";
@@ -67,10 +68,12 @@ export function getMDXComponents(components?: MDXComponents) {
     Accordion,
     Accordions,
     ArchitectureDiagram,
+    BarChart,
     CodeBlockTab,
     CodeBlockTabs,
     CodeBlockTabsTrigger,
     FeatureMatrix,
+    LineChart,
     Mermaid,
     ModelSetup,
     ModelSwapText,

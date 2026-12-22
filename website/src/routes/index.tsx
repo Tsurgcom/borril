@@ -1,16 +1,15 @@
-import handwritten from "@fontsource/nothing-you-could-do/files/nothing-you-could-do-latin-400-normal.woff2?url";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { DynamicCodeBlock } from "fumadocs-ui/components/dynamic-codeblock";
 import { Tab, Tabs } from "fumadocs-ui/components/tabs";
 import { HomeLayout } from "fumadocs-ui/layouts/home";
 import type { ReactNode } from "react";
-import { FleetMemory } from "@/components/benchmark";
-import styles from "@/components/home.module.css";
+import { BenchmarkPanel, LineChart } from "@/components/benchmarks";
 import {
-  FleetAnimation,
   SessionComparison,
   WorkflowAnimation,
 } from "@/components/home-animations";
+import { Landscape } from "@/components/landscape";
+import { TurnTrace } from "@/components/turn-trace";
 import { baseOptions } from "@/lib/layout.shared";
 import {
   appName,
@@ -35,20 +34,9 @@ export const Route = createFileRoute("/")({
       { name: "twitter:title", content: siteTitle },
       { name: "twitter:description", content: siteDescription },
     ],
-    links: [
-      {
-        rel: "preload",
-        href: handwritten,
-        as: "font",
-        type: "font/woff2",
-        crossOrigin: "anonymous",
-      },
-    ],
   }),
   component: HomePage,
 });
-
-const benchmarkUrl = `${githubUrl}/blob/master/benchmark/results.md`;
 
 const python = `from borril import Agent
 
@@ -144,25 +132,39 @@ function HomePage() {
   return (
     <HomeLayout {...baseOptions()}>
       <div className="text-lg tabular-nums">
-        <section id="top" className={styles.hero}>
-          <div className="mx-auto max-w-6xl px-6">
-            <h1 className="font-display text-[clamp(3.25rem,8vw,6.25rem)] leading-[0.88]">
-              The world’s <span className={styles.lightest}>lightest</span>{" "}
-              harness
-              <span className="block text-fd-muted-foreground">
-                (that scales)
-              </span>
-            </h1>
-            <div className="mt-10 grid gap-x-16 gap-y-12 lg:grid-cols-2">
+        <section
+          id="top"
+          className="relative isolate flex min-h-[85svh] items-center border-b pt-[clamp(2.5rem,4vw,4rem)] pb-[clamp(6rem,9vw,9rem)]"
+        >
+          <div
+            aria-hidden="true"
+            className="absolute inset-0 -z-10 bg-[radial-gradient(var(--color-fd-primary)_0.65px,transparent_0.9px)] bg-size-[4px_4px] opacity-15 mask-[radial-gradient(ellipse_at_24%_30%,transparent_24%,black_78%)]"
+          />
+          <Landscape
+            scene="relay"
+            className="absolute inset-0 -z-10 -scale-x-100"
+          />
+          <div className="mx-auto w-full max-w-7xl px-6">
+            <div className="grid items-center gap-x-16 gap-y-12 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
               <div>
-                <p className="max-w-xl text-pretty text-xl leading-snug md:text-2xl">
-                  Borril runs durable AI agents inside your product, from Python
-                  or Rust. A thousand of them, each with a sandboxed shell, fit
-                  in 292 MiB.
+                <h1 className="flex items-start gap-[0.12em] font-display text-[clamp(min(25vw,6rem),11vw,10rem)] leading-[0.8]">
+                  Borril
+                  <span className="mt-[0.45em] font-(family-name:--font-finlandica) text-[clamp(1.125rem,2vw,1.75rem)] leading-none text-fd-muted-foreground">
+                    {appVersion}
+                  </span>
+                </h1>
+                <p className="mt-8 text-[clamp(1.75rem,2.5vw,2.2rem)] font-medium leading-[1.1]">
+                  The world’s{" "}
+                  <span className="font-display text-[1.3em] leading-[0.7] font-normal text-fd-primary">
+                    lightest
+                  </span>{" "}
+                  harness{" "}
+                  <span className="block text-fd-muted-foreground">
+                    (that scales)
+                  </span>
                 </p>
-                <p className="mt-4 max-w-xl text-pretty leading-relaxed">
-                  Give every user their own agent. When one goes idle, Borril
-                  frees its memory and keeps its progress in your database.
+                <p className="mt-6 max-w-xl text-balance leading-relaxed">
+                  Durable AI agents inside your product, from Python or Rust.
                 </p>
                 <div className="mt-7 flex flex-wrap items-center gap-6">
                   <DocLink
@@ -174,24 +176,36 @@ function HomePage() {
                   <Link to="/docs" className={action}>
                     Documentation
                   </Link>
-                  <span className="text-base text-fd-muted-foreground">
-                    {appVersion}
-                  </span>
                 </div>
               </div>
-              <FleetMemory>
-                Peak memory on 2 CPU cores, with every agent running shell
-                commands for the same simulated model. Borril also sandboxes
-                them.{" "}
-                <a href={benchmarkUrl} className={action}>
-                  Results and method
-                </a>
-              </FleetMemory>
+              <BenchmarkPanel>
+                <DocLink to="/docs/benchmarks" className={action}>
+                  Explore the benchmarks
+                </DocLink>
+              </BenchmarkPanel>
             </div>
           </div>
         </section>
-        <div className="mx-auto w-full max-w-6xl px-6">
+        <div className="mx-auto w-full max-w-7xl px-6">
           <section className={row}>
+            <div className="space-y-5 leading-relaxed">
+              <h2 className={heading}>1,400 agents in 391 MiB</h2>
+              <p>
+                The first Borril agent takes about 6 MiB. By the thousandth,
+                each one adds roughly a quarter of a MiB, because they share one
+                process.
+              </p>
+              <p>
+                All 1,400 together use less than half of what eve needed for
+                100.
+              </p>
+              <DocLink to="/docs/benchmarks/scaling" className={action}>
+                How Borril scales
+              </DocLink>
+            </div>
+            <LineChart chart="growth" className="m-0" />
+          </section>
+          <section className={`border-t ${row}`}>
             <div className="space-y-5">
               <h2 className={heading}>What does Borril do?</h2>
               <p className="leading-relaxed">
@@ -208,7 +222,7 @@ function HomePage() {
                 How Borril works
               </DocLink>
             </div>
-            <FleetAnimation />
+            <TurnTrace />
           </section>
           <section className={`border-t ${row}`}>
             <div className="space-y-5 leading-relaxed">
@@ -282,8 +296,8 @@ function HomePage() {
             </div>
           </section>
         </div>
-        <div className={styles.signal} aria-hidden="true" />
-        <div className="mx-auto w-full max-w-6xl px-6">
+        <Landscape scene="signal" className="h-[clamp(9rem,17vw,19rem)]" />
+        <div className="mx-auto w-full max-w-7xl px-6">
           <section className={row}>
             <h2 className={heading}>What wakes an agent?</h2>
             <div className="space-y-5 leading-relaxed">
@@ -328,8 +342,12 @@ borril agents list release.py`}
             </div>
           </section>
         </div>
-        <footer className={styles.footer}>
-          <div className="mx-auto grid max-w-6xl grid-cols-2 gap-x-5 gap-y-10 px-6 md:grid-cols-[1.4fr_1fr_1fr_1fr]">
+        <footer className="relative isolate border-t pt-[clamp(3rem,6vw,6rem)] pb-[clamp(13rem,24vw,26rem)]">
+          <Landscape
+            scene="tide"
+            className="absolute inset-0 -z-10 opacity-[0.24]"
+          />
+          <div className="mx-auto grid max-w-7xl grid-cols-2 gap-x-5 gap-y-10 px-6 md:grid-cols-[1.4fr_1fr_1fr_1fr]">
             <div>
               <a
                 href="#top"

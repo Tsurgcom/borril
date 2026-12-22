@@ -1,0 +1,5 @@
+{
+  "title": "Benchmarks",
+  "icon": "Gauge",
+  "pages": ["scaling", "long-conversations"]
+}
