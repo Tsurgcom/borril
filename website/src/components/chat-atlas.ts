@@ -14,13 +14,13 @@ export const atlasWidth = 2048;
 export const textBand = 256;
 const atlasScale = 2;
 const pad = 6;
-const maxEvents = 17;
+const maxEvents = 20;
 const texels = 4;
 const buckets = 256;
 
 export const lookupSeconds = slotSeconds / buckets;
 export const lookupUnits = 8;
-export const previewScale = 0.5;
+const previewScale = 0.5;
 export const previewWidth = 168;
 export const previewMargin = 16;
 

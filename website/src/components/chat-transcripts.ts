@@ -26,7 +26,11 @@ export const transcripts: readonly Transcript[] = [
     lines: [
       u("Where is order 1042?"),
       t("look_up_order"),
-      a("It’s on its way. DHL will deliver it on Thursday."),
+      a("It left our warehouse yesterday. I’ll ask DHL where it is now."),
+      t("track_parcel"),
+      a(
+        "It’s in Ghent and arrives on Thursday. I’ll tell you if that changes.",
+      ),
       u("Can it go to my office instead?"),
       t("update_address"),
       a("Done. It now goes to Veldstraat 12, reception desk."),
