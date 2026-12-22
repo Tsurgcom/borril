@@ -10,3 +10,4 @@ __pycache__/
 *.db-wal
 *.db.sandbox/
 /coder-workspaces/
+/benchmark/.results/

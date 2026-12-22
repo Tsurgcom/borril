@@ -25,6 +25,25 @@ The simulator behaves like a hosted model:
 
 Each harness handles these faults with its own retries. A turn counts as failed only when the harness gives up.
 
+## Long conversations
+
+The `context` suite gives every agent a history of 100,000, 250,000 or 500,000 tokens and then measures normal turns.
+
+1. The driver asks for `Write 25000 tokens of notes.` and the simulator answers with a text of that size at once. This repeats until the history has the wanted size. Asking for one huge message instead would hit command-line limits.
+2. Then the usual workload runs for 45 seconds. Only those turns count.
+
+Every harness gets a raised context window, so that it holds the history instead of compacting it: 1,050,000 tokens, or 872,000 for Codex, which caps it. Codex uses `gpt-6.2-sol` here because `gpt-5.3-codex` does not allow more than 272,000. That model has a shorter prompt, so its CPU figures are not comparable with the Codex rows of the `fleet` suite.
+
+| Borril rows | Setting |
+| --- | --- |
+| `borril-*` | Continues the previous response, so a call sends only what is new. The default with OpenAI. |
+| `borril-resend-*` | Sends the whole history with every call |
+| `borril-cold-*` | Resends, and hibernates between turns, with pauses of 5 s on average |
+| `borril-small-*` | Resends, with a history of 1,000-token messages instead of 25,000 |
+| `borril-default-*` | Default window and compaction |
+
+The simulator counts four bytes as a token. `requests.jsonl` shows the size of each call, which is how to check that a harness really held its history.
+
 ## How each harness ran
 
 | Rows | Setup | Isolation of commands |
@@ -36,6 +55,23 @@ Each harness handles these faults with its own retries. A turn counts as failed 
 | `codex-microvm-*` | One microsandbox VM per agent with 1 vCPU and 512 MiB, Codex inside | A VM per agent |
 
 This machine's `/etc/profile.d` adds about 17 ms to every login shell. `run.py` hides it from every harness outside a VM, which matches a plain Debian server. The VMs run Debian.
+
+## What is recorded
+
+Each run of `run.py` writes a new folder, `benchmark/.results/<UTC time>/`, which Git ignores. Values are not rounded. Times are Unix time in milliseconds and memory is in bytes.
+
+| File | Holds |
+| --- | --- |
+| `environment.json` | Processor, memory, kernel, commit, uncommitted files, checksums of the binaries, versions, arguments |
+| `summary.json` | The results and derived figures of every row |
+| `tables.md` | The printed tables |
+| `<row>/run.json` | The exact command, limits and start time |
+| `<row>/samples.jsonl` | Memory by kind and CPU counters of the cgroup, every 0.1 s |
+| `<row>/turns.jsonl` | Every turn: agent, start, end and failure |
+| `<row>/requests.jsonl` | Every model call: start, end, bytes, context size and outcome |
+| `<row>/result.json`, `stdout.txt`, `stderr.txt` | What the fleet reported |
+
+`report.py` works the figures out from these files.
 
 ## What is measured
 
@@ -52,6 +88,7 @@ This machine's `/etc/profile.d` adds about 17 ms to every login shell. `run.py` 
 | [`harnesses.py`](harnesses.py) | Where each harness is installed and how a fleet of it starts |
 | [`measure.py`](measure.py) | One row's run in its own cgroup |
 | [`report.py`](report.py) | The derived figures and the table |
+| [`environment.py`](environment.py) | The machine, commit, checksums and versions |
 | [`harness/`](harness/) | The cgroup runner, the drivers of the other harnesses and the daemon tests |
 
 ## Run it
@@ -63,7 +100,9 @@ python3 benchmark/run.py --rows borril-1 borril-10 borril-100 borril-1000
 python3 benchmark/run.py
 ```
 
-The first command runs only Borril. The second runs every row, one at a time, in about 25 minutes, and skips harnesses that are not installed. By default a fleet gets the last two CPUs and the simulator the rest. Set `--slots` and `--sim-cpus` to choose others.
+The first command runs only Borril. The second runs every row of both suites, one at a time, in about an hour and a half, and skips harnesses that are not installed. By default a fleet gets the last two CPUs and the simulator the rest. Set `--slots` and `--sim-cpus` to choose others. `--suite context` or `--suite fleet` runs one suite.
+
+Run rows of 800 agents or more alone. Two fleets of over 1,000 agents side by side slowed each other from 18 to 33 s per turn, although they had separate cores.
 
 The other harnesses are expected here:
 
@@ -83,8 +122,9 @@ The hibernation figures come from the [`scale_sweep`](../crates/borril-eval/exam
 
 ## Limits of the measurements
 
-- **Single runs.** Each fleet row is one run, and up to four fleets ran at once on separate cores. Two runs at 800 agents gave medians of 15.3 and 17.1 s. A repeat of 100 agents on the Codex app-server used 187 ms of CPU per turn instead of 261.
-- **Few turns for one agent.** Those rows have four or five turns each. They were repeated once or twice, and their CPU is given as a range.
-- **Earlier builds.** The 1,400-agent row and the hibernation figures came just before the final build, which changed only the benchmark host.
+- **Single runs.** Most rows with several agents are one run, and up to five rows ran at once on separate cores. The rows with 1,000 and 1,400 agents ran alone. Earlier runs at 800 agents gave medians of 15.3 and 17.1 s, against 15.6 s here.
+- **Few turns for one agent.** Those rows have four or five turns each. In the `fleet` suite they were repeated and are given as a range.
+- **Large messages.** Only Borril was measured with a history of small messages, which costs more to process.
+- **Earlier build.** The hibernation figures came from a build whose benchmark host differed.
 - **No TLS.** The simulator speaks plain HTTP. Real providers add encryption cost to every harness.
 - **Different products.** Isolation, features and durability are not equal. See [What the comparison leaves out](results.md#what-the-comparison-leaves-out).

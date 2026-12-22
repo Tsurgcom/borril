@@ -7,7 +7,9 @@ sandboxes and virtual machines included, counts towards its limits.
         target/release/examples/fleet_host --agents 1000 --seconds 40 --dir {dir} \\
         --base-url {url}
 
-`{dir}` is an empty scratch directory and `{url}` the simulator's base URL.
+`{dir}` is an empty scratch directory, `{url}` the simulator's base URL and `{record}` the
+directory given with `--record`. That directory receives every memory and CPU sample, every
+model request, the fleet's output and the command, unrounded.
 """
 
 import argparse
@@ -22,6 +24,16 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+MEMORY = (
+    "anon",
+    "kernel",
+    "file",
+    "shmem",
+    "kernel_stack",
+    "pagetables",
+    "slab",
+    "sock",
+)
 
 
 def keyed(path: Path) -> dict[str, int]:
@@ -55,6 +67,7 @@ def main() -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--scratch", default=str(ROOT / "target/tmp"))
     parser.add_argument("--timeout", type=float, default=150)
+    parser.add_argument("--record", type=Path)
     parser.add_argument("command", nargs="+")
     args = parser.parse_args()
     count = sum(
@@ -62,6 +75,8 @@ def main() -> None:
     )
     os.makedirs(args.scratch, exist_ok=True)
     scratch = Path(tempfile.mkdtemp(prefix="fleet-", dir=args.scratch))
+    record = args.record or scratch / "record"
+    record.mkdir(parents=True, exist_ok=True)
     sim = subprocess.Popen(
         [
             "taskset",
@@ -69,7 +84,8 @@ def main() -> None:
             args.sim_cpus,
             str(ROOT / "target/release/examples/sim_model"),
         ]
-        + ["--port", str(args.port), "--host", args.host, *args.sim_args.split()],
+        + ["--port", str(args.port), "--host", args.host, *args.sim_args.split()]
+        + ["--log", str(record / "requests.jsonl")],
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -80,15 +96,24 @@ def main() -> None:
     stopped = None
     try:
         assert sim.stdout is not None
-        sim.stdout.readline()
+        if not sim.stdout.readline():
+            sys.exit("the simulated model could not start")
         base = f"http://{args.host}:{args.port}"
         fill = {"dir": str(scratch), "url": f"{base}/v1"}
         command = [
-            part.replace("{dir}", fill["dir"]).replace("{url}", fill["url"])
+            part.replace("{dir}", fill["dir"])
+            .replace("{url}", fill["url"])
+            .replace("{record}", str(record))
             for part in args.command
         ]
         started = time.monotonic()
-        with open(scratch / "stderr", "w") as errors:
+        settings = {
+            k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
+        }
+        settings["command"] = command
+        settings["started_ms"] = time.time() * 1000
+        (record / "run.json").write_text(json.dumps(settings, indent=1) + "\n")
+        with open(record / "stderr.txt", "w") as errors:
             fleet = subprocess.Popen(
                 ["systemd-run", "--user", "--scope", "-q", "--unit", unit]
                 + ["-p", f"MemoryMax={args.memory}", "-p", "MemorySwapMax=0"]
@@ -100,8 +125,9 @@ def main() -> None:
             )
         group = None
         cpu = {}
+        sample_log = open(record / "samples.jsonl", "w", buffering=1)  # noqa: SIM115
         while fleet.poll() is None:
-            time.sleep(0.25)
+            time.sleep(0.1)
             if group is None:
                 show = [
                     "systemctl",
@@ -127,6 +153,14 @@ def main() -> None:
                 "current": int((group / "memory.current").read_text()),
             }
             peak = {k: max(peak[k], now[k]) for k in peak}
+            sample = {
+                "at_ms": time.time() * 1000,
+                "current": now["current"],
+                "peak": int((group / "memory.peak").read_text()),
+                **{k: stat[k] for k in MEMORY if k in stat},
+                **cpu,
+            }
+            sample_log.write(json.dumps(sample) + "\n")
             samples.append(
                 (
                     time.monotonic() - started,
@@ -149,6 +183,7 @@ def main() -> None:
                 break
         assert fleet.stdout is not None
         output = fleet.stdout.read()
+        (record / "stdout.txt").write_text(output)
         fleet.wait()
         for line in output.splitlines():
             if line.startswith("{"):
@@ -158,7 +193,7 @@ def main() -> None:
         elif fleet.returncode:
             result["exit"] = fleet.returncode
         if not output or stopped or fleet.returncode:
-            result["stderr"] = (scratch / "stderr").read_text()[-600:]
+            result["stderr"] = (record / "stderr.txt").read_text()[-600:]
         used = sorted(s[1] for s in samples)
         elapsed = samples[-1][0] if samples else 0
         middle = [s for s in samples if elapsed * 0.4 <= s[0] <= elapsed * 0.85]
@@ -181,6 +216,8 @@ def main() -> None:
     finally:
         sim.terminate()
         shutil.rmtree(scratch, ignore_errors=True)
+    if args.record:
+        (record / "result.json").write_text(json.dumps(result, indent=1) + "\n")
     json.dump(result, sys.stdout)
     print()
 

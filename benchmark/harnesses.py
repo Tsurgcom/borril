@@ -15,6 +15,10 @@ PLAIN_PROFILE = ["bwrap", "--dev-bind", "/", "/", "--tmpfs", "/etc/profile.d", "
 NEEDS = {
     "borril": HOST,
     "borril-chat": HOST,
+    "borril-default": HOST,
+    "borril-cold": HOST,
+    "borril-small": HOST,
+    "borril-resend": HOST,
     "codex": Path(CODEX),
     "codex-server": Path(CODEX),
     "opencode": Path("/usr/bin/opencode"),
@@ -46,6 +50,9 @@ def fleet_command(
     harness: str, agents: int, options: list[str], port: int
 ) -> list[str]:
     common = ["--agents", str(agents), "--dir", "{dir}", *options]
+    common += ["--turns-log", "{record}/turns.jsonl"]
+    if harness in ("borril-resend", "borril-cold", "borril-small"):
+        common += ["--resend-history", "1"]
     if harness.startswith("borril"):
         return [*PLAIN_PROFILE, str(HOST), *common, "--base-url", "{url}"]
     if harness == "pi-durable":

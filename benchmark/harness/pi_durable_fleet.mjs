@@ -6,7 +6,7 @@
 //   npm install --ignore-scripts @earendil-works/pi-durable@1.11.0
 //   node pi_durable_fleet.mjs --agents 100 --dir <dir> --base-url <url>
 
-import { mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -21,11 +21,17 @@ for (let i = 2; i < process.argv.length; i += 2) options[process.argv[i].slice(2
 const agents = Number(options.agents ?? 1);
 const seconds = Number(options.seconds ?? 30);
 const ramp = Number(options["ramp-s"] ?? 5);
+const fillTurns = Number(options["fill-turns"] ?? 0);
+const contextWindow = Number(options.window ?? 0);
 
 process.env.OPENAI_API_KEY = "x";
 const provider = openaiProvider();
 const listed = provider.getModels.bind(provider);
-provider.getModels = (...args) => listed(...args).map((model) => ({ ...model, baseUrl: options["base-url"] }));
+provider.getModels = (...args) => listed(...args).map((model) => ({
+	...model,
+	baseUrl: options["base-url"],
+	contextWindow: contextWindow || model.contextWindow,
+}));
 const models = createModels();
 models.setProvider(provider);
 const registry = createRegistry();
@@ -36,6 +42,7 @@ const harness = await Harness.open(
 	{ models, registry, env: ({ cwd }) => new NodeExecutionEnv({ cwd: cwd ?? options.dir }) },
 	context,
 );
+const FILL_MESSAGE = "Write 25000 tokens of notes.";
 const MESSAGE = "Add the notes file, list the open todos in it and check the total.";
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const started = performance.now();
@@ -51,12 +58,23 @@ async function user(n) {
 		{ ownership: { kind: "ownerless" }, agent: { model: { provider: "openai", modelId: "gpt-5.5" }, cwd } },
 		context,
 	);
-	while (performance.now() < until) {
+	let deadline = until;
+	for (let turn = 0; turn < fillTurns || performance.now() < deadline; turn++) {
+		const fill = turn < fillTurns;
 		const sent = performance.now();
-		const submission = await conversation.submit({ type: "input", content: MESSAGE }, context);
+		const submission = await conversation.submit({ type: "input", content: fill ? FILL_MESSAGE : MESSAGE }, context);
 		const settled = await submission.wait(context);
-		if (settled.status === "done") latencies.push(performance.now() - sent);
-		else {
+		const ended = performance.now();
+		if (options["turns-log"]) {
+			const failure = settled.status === "done" ? null : settled;
+			const at = (time) => performance.timeOrigin + time;
+			const line = { agent: n, turn, fill, sent_ms: at(sent), ended_ms: at(ended), failure };
+			appendFileSync(options["turns-log"], `${JSON.stringify(line)}\n`);
+		}
+		if (turn + 1 === fillTurns) deadline = ended + seconds * 1000;
+		if (settled.status === "done") {
+			if (!fill) latencies.push(ended - sent);
+		} else {
 			const why = JSON.stringify(settled).slice(0, 200);
 			failures[why] = (failures[why] ?? 0) + 1;
 		}

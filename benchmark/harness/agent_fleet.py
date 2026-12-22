@@ -12,11 +12,14 @@ with no isolation between them.
 import argparse
 import asyncio
 import collections
+import itertools
 import json
 import os
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
+FILL_MESSAGE = "Write 25000 tokens of notes."
 MESSAGE = "Add the notes file, list the open todos in it and check the total."
 CONFIG = """model = "gpt-5.3-codex"
 model_provider = "sim"
@@ -33,10 +36,39 @@ env_key = "SIM_KEY"
 """
 
 
-MODELS = """{"providers": {"openai": {"baseUrl": "http://127.0.0.1:%d/v1"}}}"""
-OPENCODE = """{"$schema": "https://opencode.ai/config.json", "autoupdate": false,
-"share": "disabled",
-"provider": {"openai": {"options": {"baseURL": "http://127.0.0.1:%d/v1", "apiKey": "x"}}}}"""
+OUTPUT_TOKENS = 128_000
+CODEX_LONG_MODEL = "gpt-6.2-sol"
+CODEX_LONG_WINDOW = 872_000
+
+
+def codex_config(port: int, window: int) -> str:
+    if not window:
+        return CONFIG % port
+    window = min(window, CODEX_LONG_WINDOW)
+    limit = window - OUTPUT_TOKENS
+    sizes = (
+        f"model_context_window = {window}\nmodel_auto_compact_token_limit = {limit}\n"
+    )
+    return sizes + (CONFIG % port).replace("gpt-5.3-codex", CODEX_LONG_MODEL)
+
+
+def pi_models(port: int, window: int) -> str:
+    provider: dict[str, object] = {"baseUrl": f"http://127.0.0.1:{port}/v1"}
+    if window:
+        provider["modelOverrides"] = {"gpt-5.5": {"contextWindow": window}}
+    return json.dumps({"providers": {"openai": provider}})
+
+
+def opencode_config(port: int, window: int) -> str:
+    options = {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "x"}
+    provider: dict[str, object] = {"options": options}
+    if window:
+        limit = {"context": window, "input": window - OUTPUT_TOKENS}
+        limit["output"] = OUTPUT_TOKENS
+        provider["models"] = {"gpt-5.5": {"limit": limit}}
+    return json.dumps(
+        {"autoupdate": False, "share": "disabled", "provider": {"openai": provider}}
+    )
 
 
 class Fleet:
@@ -50,11 +82,12 @@ class Fleet:
     def env(self, n: int) -> dict[str, str]:
         home = self.dir / f"home-{n}"
         home.mkdir(exist_ok=True)
-        (home / "config.toml").write_text(CONFIG % self.args.port)
-        (home / "models.json").write_text(MODELS % self.args.port)
+        port, window = self.args.port, self.args.window
+        (home / "config.toml").write_text(codex_config(port, window))
+        (home / "models.json").write_text(pi_models(port, window))
         opencode = home / ".config/opencode/opencode.json"
         opencode.parent.mkdir(parents=True, exist_ok=True)
-        opencode.write_text(OPENCODE % self.args.port)
+        opencode.write_text(opencode_config(port, window))
         return {
             "PATH": "/usr/bin",
             "HOME": str(home),
@@ -67,15 +100,19 @@ class Fleet:
             "OPENCODE_DISABLE_MODELS_FETCH": "1",
         }
 
+    def message(self, turn: int) -> str:
+        return FILL_MESSAGE if turn < self.args.fill_turns else MESSAGE
+
     def turn_command(self, turn: int) -> list[str]:
+        message = self.message(turn)
         resume = ["-c"] if turn else []
         model = "openai/gpt-5.5"
         match self.args.mode:
             case "pi":
-                return ["/usr/bin/pi", "-p", *resume, "--model", model, MESSAGE]
+                return ["/usr/bin/pi", "-p", *resume, "--model", model, message]
             case "opencode":
                 run = ["/usr/bin/opencode", "run", "--standalone", "--auto"]
-                return [*run, *resume, "-m", model, MESSAGE]
+                return [*run, *resume, "-m", model, message]
             case _:
                 return [self.args.codex, *self.exec_command(turn)]
 
@@ -95,25 +132,49 @@ class Fleet:
 
     def exec_command(self, turn: int) -> list[str]:
         resume = ["resume", "--last"] if turn else []
-        return ["exec", "--skip-git-repo-check", *resume, MESSAGE]
+        return ["exec", "--skip-git-repo-check", *resume, self.message(turn)]
 
-    async def record(self, sent: float, code: int, tail: str) -> None:
+    async def record(
+        self, agent: int, turn: int, sent: float, code: int, tail: str
+    ) -> None:
+        now = time.monotonic()
+        fill = turn < self.args.fill_turns
+        if self.args.turns_log:
+            ended_ms = time.time() * 1000
+            line = {
+                "agent": agent,
+                "turn": turn,
+                "fill": fill,
+                "sent_ms": ended_ms - (now - sent) * 1000,
+                "ended_ms": ended_ms,
+                "failure": tail if code else None,
+            }
+            with open(self.args.turns_log, "a") as log:
+                log.write(json.dumps(line) + "\n")
         if code:
             self.failures[tail] += 1
             await asyncio.sleep(1)
-        else:
-            self.latencies.append((time.monotonic() - sent) * 1000)
+        elif not fill:
+            self.latencies.append((now - sent) * 1000)
+
+    def turns(self, until: float) -> Iterator[int]:
+        for turn in itertools.count():
+            if turn and turn == self.args.fill_turns:
+                until = time.monotonic() + self.args.seconds
+            if turn >= self.args.fill_turns and time.monotonic() >= until:
+                return
+            yield turn
 
     async def process_user(self, n: int, until: float) -> None:
         work = self.dir / f"work-{n}"
         work.mkdir(exist_ok=True)
         env = self.env(n)
-        turn = 0
-        while time.monotonic() < until:
+        for turn in self.turns(until):
             sent = time.monotonic()
             command = self.turn_command(turn)
-            await self.record(sent, *await self.run(*command, env=env, cwd=work))
-            turn += 1
+            await self.record(
+                n, turn, sent, *await self.run(*command, env=env, cwd=work)
+            )
 
     def msb_env(self) -> dict[str, str]:
         home = str(Path(self.args.msb_home).resolve())
@@ -133,15 +194,13 @@ class Fleet:
             self.failures[f"create: {tail}"] += 1
             return
         self.create_ms.append((time.monotonic() - started) * 1000)
-        turn = 0
-        while time.monotonic() < until:
+        for turn in self.turns(until):
             sent = time.monotonic()
             url = f"http://host.microsandbox.internal:{self.args.port}/v1"
             command = [msb, "exec", name, "--env", "SIM_KEY=x", "--", "codex"]
             command += ["-c", f'model_providers.sim.base_url="{url}"']
             command += self.exec_command(turn)
-            await self.record(sent, *await self.run(*command, env=env))
-            turn += 1
+            await self.record(n, turn, sent, *await self.run(*command, env=env))
         await self.run(msb, "stop", name, env=env)
 
     async def server(self, until: float) -> None:
@@ -189,14 +248,15 @@ class Fleet:
             work.mkdir(exist_ok=True)
             started = await call("thread/start", {"cwd": str(work)})
             thread = started["thread"]["id"]
-            while time.monotonic() < until:
+            for turn in self.turns(until):
                 sent = time.monotonic()
                 done = asyncio.get_running_loop().create_future()
                 ended[thread] = done
-                text = [{"type": "text", "text": MESSAGE}]
+                text = [{"type": "text", "text": self.message(turn)}]
                 await call("turn/start", {"threadId": thread, "input": text})
                 status = await done
-                await self.record(sent, int(status != "completed"), status)
+                code = int(status != "completed")
+                await self.record(n, turn, sent, code, status)
 
         reader = asyncio.create_task(read())
         info = {"name": "bench", "version": "1", "title": "bench"}
@@ -260,6 +320,9 @@ if __name__ == "__main__":
     parser.add_argument("--agents", type=int, default=4)
     parser.add_argument("--seconds", type=float, default=30)
     parser.add_argument("--ramp-s", type=float, default=5)
+    parser.add_argument("--fill-turns", type=int, default=0)
+    parser.add_argument("--window", type=int, default=0)
+    parser.add_argument("--turns-log")
     parser.add_argument("--dir", required=True)
     parser.add_argument("--port", type=int, default=8100)
     parser.add_argument("--codex", default="/usr/lib/openai-codex/bin/codex")

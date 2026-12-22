@@ -5,6 +5,8 @@
 //! final answer one token per event at the stream's own speed. It echoes the request's
 //! instructions and tools as the real API does, reports cached tokens, follows
 //! `previous_response_id`, and injects rate limits, server errors, stalls and dropped streams.
+//! A user message `Write 25000 tokens of notes.` gets an answer of that size at once, to build
+//! up a long history. `--log` writes one JSON line per request.
 //!
 //! ```sh
 //! cargo run --release -p borril-eval --example sim_model -- --port 8100 --steps 3
@@ -13,11 +15,13 @@
 
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
-use std::sync::Arc;
+use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
@@ -155,23 +159,62 @@ fn shell_call(tools: &Value, command: &str) -> Option<(&'static str, Value)> {
     Some((name, args))
 }
 
+#[derive(Clone, Copy, Default)]
 struct Place {
     step: u64,
     context_tokens: u64,
+    item_tokens: u64,
+    notes_tokens: u64,
 }
 
-fn place_in_turn(request: &Value, body_len: usize) -> Place {
-    let mut previous = request["previous_response_id"]
+#[derive(Default)]
+struct Record {
+    log: Option<Mutex<File>>,
+    responses: Mutex<HashMap<String, Place>>,
+}
+
+impl Record {
+    fn write(&self, line: &Value) {
+        if let Some(log) = &self.log {
+            let mut log = log.lock().unwrap();
+            let _ = log.write_all(format!("{line}\n").as_bytes());
+        }
+    }
+}
+
+fn epoch_ms() -> f64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH);
+    since.map_or(0.0, |since| since.as_secs_f64() * 1000.0)
+}
+
+fn notes_asked_for(item: &Value) -> u64 {
+    let text = item["content"]
         .as_str()
+        .or_else(|| item["content"].as_array()?.last()?["text"].as_str())
         .unwrap_or("")
-        .split('_')
-        .skip(1)
-        .map(|part| part.parse::<u64>().unwrap_or(0));
-    let mut step = previous.next().unwrap_or(0);
-    let earlier = previous.next().unwrap_or(0);
+        .trim()
+        .trim_matches('"');
+    let last_line = text.lines().last().unwrap_or("");
+    last_line
+        .strip_prefix("Write ")
+        .and_then(|rest| rest.strip_suffix(" tokens of notes."))
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(0)
+}
+
+fn place_in_turn(request: &Value, body_len: usize, record: &Record) -> Place {
+    let previous = request["previous_response_id"]
+        .as_str()
+        .and_then(|id| record.responses.lock().unwrap().get(id).copied())
+        .unwrap_or_default();
+    let mut step = previous.step;
+    let earlier = previous.item_tokens;
+    let sent = request["input"].to_string().len() as u64 / 4;
+    let mut notes_tokens = 0;
     for item in request["input"].as_array().into_iter().flatten() {
         if item["role"] == "user" {
             step = 0;
+            notes_tokens = notes_asked_for(item);
         } else if item["type"] == "function_call_output" {
             step += 1;
         }
@@ -179,6 +222,8 @@ fn place_in_turn(request: &Value, body_len: usize) -> Place {
     Place {
         step,
         context_tokens: earlier + body_len as u64 / 4,
+        item_tokens: earlier + sent,
+        notes_tokens,
     }
 }
 
@@ -225,17 +270,20 @@ async fn stream_response(
     place: Place,
     config: &Config,
     stats: &Stats,
+    record: &Record,
     rng: &mut Rng,
 ) -> io::Result<bool> {
     let _active = ActiveStream::enter(stats);
     let id = format!(
-        "resp_{}_{}_{:x}",
-        place.step,
-        place.context_tokens,
+        "resp_{:x}{:x}",
+        (rng.unit() * 1e15) as u64,
         (rng.unit() * 1e15) as u64
     );
-    let thinking =
-        rng.lognormal(config.ttft_ms, config.ttft_sigma) + place.context_tokens as f64 / 200.0;
+    let thinking = if place.notes_tokens > 0 {
+        100.0
+    } else {
+        rng.lognormal(config.ttft_ms, config.ttft_sigma) + place.context_tokens as f64 / 200.0
+    };
     let respond_after = Instant::now() + Duration::from_micros((thinking * 1000.0) as u64);
     sleep(Duration::from_millis(60)).await;
     out.write_all(
@@ -272,7 +320,12 @@ async fn stream_response(
     };
     let mut tokens = 0u64;
     let reasoning_id = format!("rs_{id}");
-    let reasoning = rng.lognormal(config.reasoning_tokens, 0.6) as u64;
+    let writes_notes = place.notes_tokens > 0;
+    let reasoning = if writes_notes {
+        0
+    } else {
+        rng.lognormal(config.reasoning_tokens, 0.6) as u64
+    };
     sse.send(
         "response.output_item.added",
         json!({ "output_index": 0, "item": { "id": reasoning_id, "type": "reasoning", "summary": [] } }),
@@ -303,14 +356,14 @@ async fn stream_response(
     )
     .await?;
 
-    if rng.chance(config.stalled) {
+    if !writes_notes && rng.chance(config.stalled) {
         stats.stalls.fetch_add(1, Relaxed);
         sleep(Duration::from_secs_f64(2.0 + 4.0 * rng.unit())).await;
         pace.next = Instant::now();
     }
-    let drop_here = rng.chance(config.dropped);
+    let drop_here = !writes_notes && rng.chance(config.dropped);
     let command = COMMANDS[place.step as usize % COMMANDS.len()];
-    let call = (place.step < config.steps)
+    let call = (!writes_notes && place.step < config.steps)
         .then(|| shell_call(&request["tools"], command))
         .flatten();
     let output = if let Some((name, args)) = &call {
@@ -350,8 +403,26 @@ async fn stream_response(
                     "status": "in_progress", "role": "assistant", "content": [] } }),
         )
         .await?;
-        let count = (rng.lognormal(config.text_tokens, 0.5) as u64).max(1);
         let mut text = String::new();
+        while (text.len() as u64) < place.notes_tokens * 4 {
+            let mut piece = String::new();
+            while piece.len() < 400 {
+                piece.push_str(WORDS[(rng.unit() * WORDS.len() as f64) as usize]);
+            }
+            sse.send(
+                "response.output_text.delta",
+                json!({ "item_id": item_id, "output_index": 1, "content_index": 0,
+                        "delta": piece, "logprobs": [], "obfuscation": "kQ3vT9" }),
+            )
+            .await?;
+            text.push_str(&piece);
+        }
+        tokens += text.len() as u64 / 4;
+        let count = if writes_notes {
+            0
+        } else {
+            (rng.lognormal(config.text_tokens, 0.5) as u64).max(1)
+        };
         for n in 0..count {
             pace.token(rng).await;
             tokens += 1;
@@ -385,6 +456,14 @@ async fn stream_response(
         "output_tokens_details": { "reasoning_tokens": reasoning },
         "total_tokens": place.context_tokens + tokens,
     });
+    let answered = Place {
+        item_tokens: place.item_tokens + tokens,
+        ..place
+    };
+    if request["store"] != false {
+        let mut responses = record.responses.lock().unwrap();
+        responses.insert(id, answered);
+    }
     sse.send("response.completed", done).await?;
     out.write_all(b"0\r\n\r\n").await?;
     stats.tokens.fetch_add(tokens, Relaxed);
@@ -438,7 +517,12 @@ async fn read_request(input: &mut BufReader<OwnedReadHalf>) -> io::Result<Option
     Ok(Some(Request { line, body }))
 }
 
-async fn serve(stream: TcpStream, config: Arc<Config>, stats: Arc<Stats>) -> io::Result<()> {
+async fn serve(
+    stream: TcpStream,
+    config: Arc<Config>,
+    stats: Arc<Stats>,
+    record: Arc<Record>,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let (input, mut out) = stream.into_split();
     let mut input = BufReader::new(input);
@@ -463,9 +547,21 @@ async fn serve(stream: TcpStream, config: Arc<Config>, stats: Arc<Stats>) -> io:
         body.hash(&mut hasher);
         stats.requests.load(Relaxed).hash(&mut hasher);
         let mut rng = Rng(hasher.finish());
-        let place = place_in_turn(&request, body.len());
+        let place = place_in_turn(&request, body.len(), &record);
+        let bytes_in = body.len();
         drop(body);
+        let received = epoch_ms();
+        let log = |outcome: &str| {
+            record.write(&json!({
+                "received_ms": received, "finished_ms": epoch_ms(), "outcome": outcome,
+                "bytes_in": bytes_in, "context_tokens": place.context_tokens, "step": place.step,
+                "notes_tokens": place.notes_tokens,
+                "continues": request["previous_response_id"].is_string(),
+                "tools": request["tools"].as_array().map_or(0, Vec::len),
+            }));
+        };
         if rng.chance(config.rate_limited) {
+            log("rate_limited");
             stats.rate_limited.fetch_add(1, Relaxed);
             let limited = json!({ "error": { "message": "Rate limit reached",
                 "type": "requests", "code": "rate_limit_exceeded" } });
@@ -479,16 +575,25 @@ async fn serve(stream: TcpStream, config: Arc<Config>, stats: Arc<Stats>) -> io:
             continue;
         }
         if rng.chance(config.server_error) {
+            log("server_error");
             stats.server_errors.fetch_add(1, Relaxed);
             let failed = json!({ "error": { "message": "The server had an error",
                 "type": "server_error" } });
             reply(&mut out, "503 Service Unavailable", "", &failed).await?;
             continue;
         }
-        match stream_response(&mut out, &request, place, &config, &stats, &mut rng).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
+        match stream_response(
+            &mut out, &request, place, &config, &stats, &record, &mut rng,
+        )
+        .await
+        {
+            Ok(true) => log("completed"),
+            Ok(false) => {
+                log("dropped");
+                return Ok(());
+            }
             Err(error) => {
+                log("aborted");
                 stats.aborted.fetch_add(1, Relaxed);
                 return Err(error);
             }
@@ -522,6 +627,13 @@ async fn main() -> io::Result<()> {
         dropped: number("dropped", 0.002),
     });
     let stats = Arc::new(Stats::default());
+    let record = Arc::new(Record {
+        log: options
+            .get("log")
+            .map(|path| File::create(path).map(Mutex::new))
+            .transpose()?,
+        ..Record::default()
+    });
     let port = number("port", 8100.0) as u16;
     let host = options.get("host").copied().unwrap_or("127.0.0.1");
     let listener = TcpListener::bind((host, port)).await?;
@@ -529,9 +641,9 @@ async fn main() -> io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         stats.connections.fetch_add(1, Relaxed);
-        let (config, stats) = (config.clone(), stats.clone());
+        let (config, stats, record) = (config.clone(), stats.clone(), record.clone());
         tokio::spawn(async move {
-            let _ = serve(stream, config, stats).await;
+            let _ = serve(stream, config, stats, record).await;
         });
     }
 }

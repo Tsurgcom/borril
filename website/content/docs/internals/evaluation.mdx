@@ -137,4 +137,6 @@ The test suites also enforce the write budget it measures. `borril-runtime/tests
 - `benchmark/harness/fleet.py` runs a fleet in its own cgroup, with the simulator outside it, and reports memory, CPU and turn times.
 - `benchmark/harness/burst.py` sends a burst of sessions through `borrild`, and checks what survives a `SIGKILL`.
 
+One suite grows the number of agents. The other gives each agent a history of 100,000 to 500,000 tokens. Every run records its raw samples in `benchmark/.results/`, which Git ignores.
+
 The results are in `benchmark/results.md`, and `benchmark/methodology.md` explains how to repeat them.

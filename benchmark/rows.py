@@ -1,6 +1,8 @@
-"""The rows of the comparison: which harness, how many agents, and for how long."""
+"""The rows of each suite: which harness, how many agents, and for how long."""
 
-ROWS: dict[str, tuple[str, int, list[str]]] = {
+Row = tuple[str, int, list[str]]
+
+FLEET: dict[str, Row] = {
     "borril-1": ("borril", 1, ["--seconds", "65", "--ramp-s", "0"]),
     "borril-10": ("borril", 10, ["--seconds", "50", "--ramp-s", "3"]),
     "borril-100": ("borril", 100, ["--seconds", "45", "--ramp-s", "10"]),
@@ -32,3 +34,65 @@ ROWS: dict[str, tuple[str, int, list[str]]] = {
     "codex-microvm-12": ("codex-microvm", 12, ["--seconds", "40", "--ramp-s", "8"]),
     "codex-microvm-13": ("codex-microvm", 13, ["--seconds", "40", "--ramp-s", "8"]),
 }
+
+FILL_TOKENS = 25_000
+RAISED_WINDOW = 1_050_000
+
+
+def context_row(harness: str, agents: int, tokens: int) -> Row:
+    options = ["--seconds", "45", "--ramp-s", "0"]
+    options += ["--fill-turns", str(tokens // FILL_TOKENS)]
+    if harness == "borril-default":
+        return harness, agents, options
+    if harness == "borril-cold":
+        options += ["--think-s", "5", "--idle-evict-s", "0.5"]
+    return harness, agents, [*options, "--window", str(RAISED_WINDOW)]
+
+
+CONTEXT: dict[str, Row] = {
+    f"{harness}-{agents}-{tokens // 1000}k": context_row(harness, agents, tokens)
+    for agents, harnesses in [
+        (
+            1,
+            [
+                "borril",
+                "borril-resend",
+                "borril-default",
+                "borril-cold",
+                "codex",
+                "opencode",
+                "pi",
+                "pi-durable",
+            ],
+        ),
+        (
+            20,
+            [
+                "borril",
+                "borril-resend",
+                "borril-default",
+                "borril-cold",
+                "codex-server",
+                "pi-durable",
+            ],
+        ),
+    ]
+    for harness in harnesses
+    for tokens in (100_000, 250_000, 500_000)
+}
+
+for harness in ("borril", "borril-resend"):
+    CONTEXT[f"{harness}-100-500k"] = context_row(harness, 100, 500_000)
+
+for agents in (1, 20):
+    for tokens in (100_000, 250_000, 500_000):
+        small = ["--seconds", "45", "--ramp-s", "0", "--window", str(RAISED_WINDOW)]
+        small += ["--fill-tokens", "1000", "--fill-turns", str(tokens // 1000)]
+        CONTEXT[f"borril-small-{agents}-{tokens // 1000}k"] = (
+            "borril-small",
+            agents,
+            small,
+        )
+
+ROWS = {**FLEET, **CONTEXT}
+SUITES = {"fleet": list(FLEET), "context": list(CONTEXT), "all": list(ROWS)}
