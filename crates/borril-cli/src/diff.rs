@@ -21,60 +21,102 @@ fn is_metadata(line: &str) -> bool {
     PREFIXES.iter().any(|prefix| line.starts_with(prefix))
 }
 
+/// A line of a diff: its number, its sign and its text.
+type Row<'a> = (Option<u64>, char, &'a str);
+
+/// One version of the file within a hunk: the number of its next line, and how many of its
+/// lines the hunk still has.
+#[derive(Clone, Copy)]
+struct Side {
+    next: u64,
+    left: u64,
+}
+
+impl Side {
+    fn parse(range: &str) -> Option<Self> {
+        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+        Some(Self {
+            next: start.parse().ok()?,
+            left: count.parse().ok()?,
+        })
+    }
+
+    fn advance(&mut self) {
+        self.next = self.next.saturating_add(1);
+        self.left = self.left.saturating_sub(1);
+    }
+}
+
+/// A hunk being read. A combined diff, of a merge, has an old version for each parent.
 struct Hunk {
-    old_starts: Vec<u64>,
-    old_counts: Vec<u64>,
-    new_start: u64,
-    new_count: u64,
+    old: Vec<Side>,
+    new: Side,
 }
 
-fn parse_range(text: &str) -> Option<(u64, u64)> {
-    let mut parts = text.trim().split(',');
-    let start = parts.next()?.trim().parse::<u64>().ok()?;
-    let count = match parts.next() {
-        Some(raw) => raw.trim().parse::<u64>().ok()?,
-        None => 1,
-    };
-    Some((start, count))
-}
-
-fn hunk_start(line: &str) -> Option<Hunk> {
-    let ats = line.chars().take_while(|c| *c == '@').count();
-    if ats < 2 {
-        return None;
-    }
-    let opening: String = std::iter::repeat_n('@', ats).collect();
-    let body = line.get(ats..)?;
-    let end = body.find(&opening)?;
-    let ranges = &body[..end];
-    let mut old_starts = Vec::new();
-    let mut old_counts = Vec::new();
-    let mut new_start = None;
-    let mut new_count = None;
-    for token in ranges.split_whitespace() {
-        if let Some(rest) = token.strip_prefix('-') {
-            let (start, count) = parse_range(rest)?;
-            old_starts.push(start);
-            old_counts.push(count);
-        } else {
-            let rest = token.strip_prefix('+')?;
-            let (start, count) = parse_range(rest)?;
-            new_start = Some(start);
-            new_count = Some(count);
+impl Hunk {
+    fn parse(line: &str) -> Option<Self> {
+        let (ats, body) = line.split_at(line.len() - line.trim_start_matches('@').len());
+        if ats.len() < 2 {
+            return None;
         }
+        let mut old = Vec::new();
+        let mut new = None;
+        for range in body[..body.find(ats)?].split_whitespace() {
+            match range.strip_prefix('-') {
+                Some(range) => old.push(Side::parse(range)?),
+                None => new = Some(Side::parse(range.strip_prefix('+')?)?),
+            }
+        }
+        let known = old.len() == 1 || ats.len() > 2 && !old.is_empty();
+        known.then_some(Self { old, new: new? })
     }
-    if old_counts.is_empty() || new_start.is_none() || new_count.is_none() {
-        return None;
+
+    fn is_over(&self) -> bool {
+        self.old
+            .iter()
+            .chain([&self.new])
+            .all(|side| side.left == 0)
     }
-    if ats == 2 && old_counts.len() != 1 {
-        return None;
+
+    /// Reads the next line, which has a mark for each parent: a line of the result is new to
+    /// the parents marked `+`, and one that is gone was in the parents marked `-`.
+    fn row<'a>(&mut self, raw: &'a str) -> Row<'a> {
+        let (marks, text) = split_marks(raw, self.old.len());
+        let sign = sign_of(marks);
+        let had = if sign == '-' { '-' } else { ' ' };
+        let old = self.old.iter_mut().zip(marks.chars());
+        let old: Vec<&mut Side> = old
+            .filter_map(|(side, mark)| (mark == had).then_some(side))
+            .collect();
+        let number = if sign == '-' {
+            old[0].next
+        } else {
+            self.new.next
+        };
+        old.into_iter().for_each(Side::advance);
+        if sign != '-' {
+            self.new.advance();
+        }
+        (Some(number), sign, text)
     }
-    Some(Hunk {
-        old_starts,
-        old_counts,
-        new_start: new_start?,
-        new_count: new_count?,
-    })
+}
+
+/// Splits a line into its marks, one for each parent, and its text. A line without them is
+/// text that did not change.
+fn split_marks(raw: &str, parents: usize) -> (&str, &str) {
+    let is_mark = |c: char| matches!(c, '+' | '-' | ' ');
+    [parents, 1]
+        .into_iter()
+        .filter_map(|count| raw.split_at_checked(count))
+        .find(|(marks, _)| marks.chars().all(is_mark))
+        .unwrap_or((" ", raw))
+}
+
+fn sign_of(marks: &str) -> char {
+    ['-', '+']
+        .into_iter()
+        .find(|sign| marks.contains(*sign))
+        .unwrap_or(' ')
 }
 
 fn is_git_diff_start(line: &str) -> bool {
@@ -91,178 +133,59 @@ fn git_header_path(line: &str, prefix: &str, side: &str) -> bool {
     path == "/dev/null" || path.starts_with(side)
 }
 
-fn parsed(diff: &str) -> Vec<(Option<u64>, char, &str)> {
+/// Whether `lines` begin with the `---` and `+++` lines that name a file, rather than with a
+/// removed and an added line that look like them.
+fn is_file_header(lines: &[&str], in_header: bool) -> bool {
+    let [old, new, rest @ ..] = lines else {
+        return false;
+    };
+    let named = git_header_path(old, "--- ", "a/") && git_header_path(new, "+++ ", "b/");
+    let followed = || rest.first().is_some_and(|line| Hunk::parse(line).is_some());
+    old.starts_with("--- ") && new.starts_with("+++ ") && (in_header || named || followed())
+}
+
+fn parsed(diff: &str) -> Vec<Row<'_>> {
     let lines: Vec<&str> = diff.lines().collect();
     let mut rows = Vec::new();
-    let mut old_numbers: Vec<u64> = Vec::new();
-    let mut new_number = 0u64;
-    let mut remaining_old: Vec<u64> = Vec::new();
-    let mut remaining_new = 0u64;
-    let mut in_hunk = false;
-    let mut had_hunk = false;
-    let mut in_git_header = false;
-    let mut i = 0;
-    while i < lines.len() {
-        let raw = lines[i];
-        let hunk = hunk_start(raw);
-        if in_hunk
-            && ((remaining_new == 0 && remaining_old.iter().all(|count| *count == 0))
-                || hunk.is_some())
-        {
-            in_hunk = false;
-        }
-        if !in_hunk {
-            if is_git_diff_start(raw) {
-                in_git_header = true;
-                i += 1;
-                continue;
-            }
-            if in_git_header && (is_metadata(raw) || raw.starts_with("\\ ")) {
-                i += 1;
-                continue;
-            }
-            if raw.starts_with("--- ") && i + 1 < lines.len() && lines[i + 1].starts_with("+++ ") {
-                let next = lines[i + 1];
-                let looks_git =
-                    git_header_path(raw, "--- ", "a/") && git_header_path(next, "+++ ", "b/");
-                let followed_by_hunk = lines
-                    .get(i + 2)
-                    .is_some_and(|line| hunk_start(line).is_some());
-                if in_git_header || looks_git || followed_by_hunk {
-                    in_git_header = true;
-                    i += 2;
-                    continue;
-                }
-            }
-            if let Some(hunk) = hunk {
-                if had_hunk {
-                    rows.push((None, '⋮', ""));
-                }
-                had_hunk = true;
-                in_git_header = false;
-                in_hunk = true;
-                old_numbers = hunk.old_starts;
-                new_number = hunk.new_start;
-                remaining_old = hunk.old_counts;
-                remaining_new = hunk.new_count;
-                i += 1;
-                continue;
-            }
-            if raw.starts_with("\\ ") {
-                i += 1;
-                continue;
-            }
-            in_git_header = false;
-        } else if raw.starts_with("\\ ") {
-            i += 1;
+    let mut hunk: Option<Hunk> = None;
+    let mut in_header = false;
+    let mut at = 0;
+    while let Some(raw) = lines.get(at) {
+        let rest = &lines[at..];
+        at += 1;
+        if raw.starts_with("\\ ") {
             continue;
         }
-        let parents = remaining_old.len();
-        if parents > 1 {
-            let chars: Vec<char> = raw.chars().collect();
-            if chars.len() >= parents
-                && chars[..parents]
-                    .iter()
-                    .all(|c| matches!(c, ' ' | '+' | '-'))
-            {
-                let prefix: Vec<char> = chars[..parents].to_vec();
-                let offset = raw
-                    .char_indices()
-                    .nth(parents)
-                    .map_or(raw.len(), |(index, _)| index);
-                let text = &raw[offset..];
-                let sign = if prefix.iter().all(|c| *c == '+') {
-                    '+'
-                } else if prefix.iter().all(|c| *c == '-') {
-                    '-'
-                } else if prefix.contains(&'+') && !prefix.contains(&'-') {
-                    '+'
-                } else if prefix.contains(&'-') && !prefix.contains(&'+') {
-                    '-'
-                } else if prefix.iter().all(|c| *c == ' ') {
-                    ' '
-                } else {
-                    '+'
-                };
-                let number = if sign == '-' {
-                    old_numbers.first().copied()
-                } else {
-                    Some(new_number)
-                };
-                if sign != '+'
-                    && let Some(old) = old_numbers.first_mut()
-                {
-                    *old = old.saturating_add(1);
+        let next = Hunk::parse(raw);
+        if next.is_some() || hunk.as_ref().is_none_or(Hunk::is_over) {
+            if is_git_diff_start(raw) {
+                in_header = true;
+                continue;
+            }
+            if in_header && is_metadata(raw) {
+                continue;
+            }
+            if is_file_header(rest, in_header) {
+                in_header = true;
+                at += 1;
+                continue;
+            }
+            in_header = false;
+            if next.is_some() {
+                if hunk.is_some() {
+                    rows.push((None, '⋮', ""));
                 }
-                if sign != '-' {
-                    new_number = new_number.saturating_add(1);
-                }
-                for (index, c) in prefix.iter().enumerate() {
-                    if *c != '+'
-                        && let Some(count) = remaining_old.get_mut(index)
-                    {
-                        *count = count.saturating_sub(1);
-                    }
-                }
-                if !prefix.iter().all(|c| *c == '-') {
-                    remaining_new = remaining_new.saturating_sub(1);
-                }
-                rows.push((number, sign, text));
-                i += 1;
+                hunk = next;
                 continue;
             }
         }
-        let (sign, text) = match raw.chars().next() {
-            Some(c @ ('+' | '-' | ' ')) => (c, &raw[1..]),
-            _ => (' ', raw),
-        };
-        let number = if !old_numbers.is_empty() || new_number > 0 {
-            if sign == '-' {
-                old_numbers.first().copied()
-            } else {
-                Some(new_number)
+        rows.push(match &mut hunk {
+            Some(hunk) => hunk.row(raw),
+            None => {
+                let (marks, text) = split_marks(raw, 1);
+                (None, sign_of(marks), text)
             }
-        } else {
-            None
-        };
-        if !old_numbers.is_empty() || new_number > 0 {
-            match sign {
-                '+' => {
-                    new_number = new_number.saturating_add(1);
-                }
-                '-' => {
-                    if let Some(old) = old_numbers.first_mut() {
-                        *old = old.saturating_add(1);
-                    }
-                }
-                _ => {
-                    if let Some(old) = old_numbers.first_mut() {
-                        *old = old.saturating_add(1);
-                    }
-                    new_number = new_number.saturating_add(1);
-                }
-            }
-        }
-        if in_hunk {
-            match sign {
-                '+' => {
-                    remaining_new = remaining_new.saturating_sub(1);
-                }
-                '-' => {
-                    if let Some(count) = remaining_old.first_mut() {
-                        *count = count.saturating_sub(1);
-                    }
-                }
-                _ => {
-                    if let Some(count) = remaining_old.first_mut() {
-                        *count = count.saturating_sub(1);
-                    }
-                    remaining_new = remaining_new.saturating_sub(1);
-                }
-            }
-        }
-        rows.push((number, sign, text));
-        i += 1;
+        });
     }
     rows
 }
@@ -501,6 +424,20 @@ mod tests {
             !rendered
                 .iter()
                 .any(|line| line.chars().any(|c| c.is_control()))
+        );
+    }
+
+    #[test]
+    fn a_combined_hunk_lasts_until_every_parent_is_read() {
+        let diff = "diff --cc x\n@@@ -4,2 -7,2 +4,1 @@@\n- one\n -two\n--- a/y\n+++ b/y\n";
+        assert_eq!(
+            texts(&render(diff, 20)),
+            ["4 - one", "7 - two", "5 - - a/y", "4 + + b/y"]
+        );
+        let merged = "@@@ -4,2 -7,1 +4,2 @@@\n +mine\n- theirs\n++both\n";
+        assert_eq!(
+            texts(&render(merged, 20)),
+            ["4 + mine", "5 - theirs", "5 + both"]
         );
     }
 
