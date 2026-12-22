@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import importlib.metadata
 import inspect
 import json
 import logging
 import os
+import re
 import shutil
 import signal
 import socket
@@ -330,11 +332,29 @@ def _daemon_args(
     return [*args, *extra]
 
 
+BUNDLED_BORRILD = Path(__file__).resolve().parent / "_bin" / "borrild"
+
+
+def _sdk_version() -> str:
+    try:
+        return importlib.metadata.version("borril")
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def _sdk_upgrade_command() -> str:
+    if os.environ.get("UV"):
+        return "uv add --upgrade borril"
+    return "python -m pip install --upgrade borril"
+
+
 def _find_borrild_bin(explicit: Optional[str | Path] = None) -> Path:
     if explicit is not None:
         return Path(explicit)
     if env := os.environ.get("BORRILD_BIN"):
         return Path(env)
+    if BUNDLED_BORRILD.is_file():
+        return BUNDLED_BORRILD
     if found := shutil.which("borrild"):
         return Path(found)
 
@@ -344,7 +364,10 @@ def _find_borrild_bin(explicit: Optional[str | Path] = None) -> Path:
         if cand.exists():
             return cand
     raise FileNotFoundError(
-        "Could not locate `borrild` binary; set BORRILD_BIN, add it to PATH, or run `cargo build --bin borrild`."
+        "this borril package has no bundled `borrild` (no wheel is built for this "
+        "platform, or it was installed from source) and none is on PATH; install the "
+        f"daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --version "
+        f"v{_sdk_version()}`, or set BORRILD_BIN"
     )
 
 
@@ -699,8 +722,9 @@ class BorrilClient:
         Args:
             db: SQLite path for the daemon, or `:memory:`.
             socket: Serve on this Unix socket instead of over stdio.
-            borrild_bin: Path to the `borrild` binary. Found on `PATH`,
-                through `BORRILD_BIN` or in a Borril checkout by default.
+            borrild_bin: Path to the `borrild` binary. By default
+                `BORRILD_BIN`, then the daemon bundled with the SDK, then
+                `PATH`, then a build in a Borril checkout.
             otel_file: File the daemon appends OpenTelemetry spans to.
             host_id: Name the client gives the daemon.
             rpc_timeout: Seconds to wait for a daemon reply.
@@ -1335,6 +1359,40 @@ class BorrilClient:
             self._rpc_sem = None
             self._rpc_sem_limit = None
 
+    def _version_mismatch(self, exc: BorrilRpcError) -> BorrilRpcError:
+        found = re.search(
+            r"daemon supports '(\d+)\.(\d+)'\.\.='(\d+)\.(\d+)'", exc.message
+        )
+        if found is None or "unsupported protocol_version" not in exc.message:
+            return exc
+        lo, hi = found.group(1, 2), found.group(3, 4)
+        daemon_max = (int(hi[0]), int(hi[1]))
+        ours = tuple(int(p) for p in MIN_PROTOCOL_VERSION.split("."))
+        version = _sdk_version()
+        install = (
+            f"curl -fsSL https://borril.com/install.sh | sh -s -- --version v{version}"
+        )
+        if self._managed_bin is not None:
+            where = f"borrild at {self._managed_bin}"
+        else:
+            where = f"the borrild serving {self.socket_path}"
+        span = f"protocol {'.'.join(lo)}..{'.'.join(hi)}"
+        need = f"borril SDK {version} (protocol {MIN_PROTOCOL_VERSION}..{PROTOCOL_VERSION})"
+        if daemon_max < ours:
+            if self._managed_bin is not None and os.environ.get("BORRILD_BIN"):
+                fix = "unset BORRILD_BIN to use the daemon bundled with the SDK"
+            elif self._managed_bin is not None:
+                fix = f"install the matching daemon with `{install}`"
+            else:
+                fix = f"restart it with borrild {version}, installed by `{install}`"
+            message = f"{where} ({span}) is too old for {need}; {fix}"
+        else:
+            message = (
+                f"{where} ({span}) is newer than {need} supports; upgrade the SDK "
+                f"with `{_sdk_upgrade_command()}`"
+            )
+        return BorrilRpcError(exc.code, message, exc.data)
+
     def _apply_hello(self, hello: dict[str, Any]) -> None:
         self._adopt_event_log(hello.get("event_log"))
         self.daemon_boot_id = hello.get("daemon_boot_id")
@@ -1372,7 +1430,10 @@ class BorrilClient:
             if self.role == "host" and self._proactive_cursors:
                 hello_params["proactive_cursors"] = dict(self._proactive_cursors)
                 hello_params["event_log"] = self._event_log
-            hello = await self._rpc("host.hello", hello_params)
+            try:
+                hello = await self._rpc("host.hello", hello_params)
+            except BorrilRpcError as exc:
+                raise self._version_mismatch(exc) from exc
             if self.scope is not None and hello.get("scope") != self.scope:
                 raise ConnectionError(
                     f"borrild did not confirm the scope {self.scope!r}; refusing to "
@@ -1445,9 +1506,38 @@ class BorrilClient:
 
         try:
             return await self._handshake_and_sync()
+        except BorrilConnectionLost as exc:
+            failure = await self._startup_failure()
+            await self.close()
+            if failure is None:
+                raise
+            raise failure from exc
         except Exception:
             await self.close()
             raise
+
+    async def _startup_failure(self) -> Optional[RuntimeError]:
+        proc = self._managed_proc
+        if proc is None:
+            return None
+        try:
+            await asyncio.wait_for(proc.wait(), 2)
+            if self._stderr_task is not None:
+                await asyncio.wait_for(asyncio.shield(self._stderr_task), 2)
+        except asyncio.TimeoutError:
+            return None
+        reason = self._stderr_tail[-1] if self._stderr_tail else "no error output"
+        message = f"borrild at {self._managed_bin} exited at startup: {reason}"
+        if "newer than this build" in reason:
+            if self._managed_bin == BUNDLED_BORRILD:
+                fix = f"upgrade the SDK with `{_sdk_upgrade_command()}`"
+            else:
+                fix = (
+                    "upgrade borrild with "
+                    "`curl -fsSL https://borril.com/install.sh | sh`"
+                )
+            message = f"{message}; {fix}"
+        return RuntimeError(message)
 
     async def _reconnect_and_resubscribe(self) -> bool:
 

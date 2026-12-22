@@ -140,7 +140,7 @@ jobs:
 
   github-release:
     name: GitHub release
-    needs: [gate, binaries, image-manifest, website, python-build]
+    needs: [gate, binaries, image-manifest, website, python-build, python-wheels]
     runs-on: [self-hosted, linux, x64, sheath, borril]
     environment: release
     permissions:
@@ -162,12 +162,18 @@ jobs:
           name: python-dist
           path: ${{ runner.temp }}/assets
 
+      - name: Download the platform wheels
+        uses: actions/download-artifact@v8
+        with:
+          name: python-wheels
+          path: ${{ runner.temp }}/assets
+
       - name: Checksum the Python SDK
         working-directory: ${{ runner.temp }}/assets
         env:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
-          sha256sum "borril-$VERSION-py3-none-any.whl" "borril-$VERSION.tar.gz" >> SHA256SUMS
+          sha256sum "borril-$VERSION"-*.whl "borril-$VERSION.tar.gz" >> SHA256SUMS
           sha256sum --check SHA256SUMS
 
       - name: Publish the release
@@ -202,27 +208,89 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  # pypi:
-  #   name: Publish to PyPI
-  #   needs: [gate, python-build, github-release]
-  #   runs-on: [self-hosted, linux, x64, sheath, borril]
-  #   environment:
-  #     name: release
-  #     url: https://pypi.org/project/borril/${{ needs.gate.outputs.version }}/
-  #   permissions:
-  #     id-token: write
-  #   steps:
-  #     - name: Clear distributions from earlier runs
-  #       run: rm -rf dist
+  python-wheels:
+    name: Python platform wheels
+    needs: [gate, binaries, python-build]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-  #     - name: Download the distributions
-  #       uses: actions/download-artifact@v8
-  #       with:
-  #         name: python-dist
-  #         path: dist
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.12.5"
 
-  #     - name: Publish with trusted publishing
-  #       uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Clear files from earlier runs
+        run: rm -rf "$RUNNER_TEMP/wheel-in" "$RUNNER_TEMP/wheel-bin" "$RUNNER_TEMP/wheels"
+
+      - name: Download the binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/wheel-in
+
+      - name: Download the pure wheel
+        uses: actions/download-artifact@v8
+        with:
+          name: python-dist
+          path: ${{ runner.temp }}/wheel-in
+
+      - name: Build a wheel for each platform
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          pure="$RUNNER_TEMP/wheel-in/borril-$VERSION-py3-none-any.whl"
+          test -f "$pure"
+          for archive in "$RUNNER_TEMP/wheel-in/borril-$TAG"-*.tar.gz; do
+            name="$(basename "$archive" .tar.gz)"
+            mkdir -p "$RUNNER_TEMP/wheel-bin"
+            tar -xzf "$archive" -C "$RUNNER_TEMP/wheel-bin"
+            python3 -I sdk/python/scripts/platform_wheel.py "$pure" \
+              --borrild "$RUNNER_TEMP/wheel-bin/$name/bin/borrild" \
+              --borril "$RUNNER_TEMP/wheel-bin/$name/bin/borril" \
+              --out "$RUNNER_TEMP/wheels"
+          done
+          ls -l "$RUNNER_TEMP/wheels"
+          test "$(find "$RUNNER_TEMP/wheels" -name '*manylinux*_x86_64.whl' | wc -l)" = 1
+          test "$(find "$RUNNER_TEMP/wheels" -name '*manylinux*_aarch64.whl' | wc -l)" = 1
+
+      - name: Install the x86-64 wheel in a clean environment and run an agent turn
+        run: |
+          wheel="$(find "$RUNNER_TEMP/wheels" -name '*manylinux*_x86_64.whl')"
+          BORRIL_TEST_WHEEL="$wheel" uv run --locked --project sdk/python \
+            python -m unittest discover -s sdk/python/tests -p test_platform_wheel.py -v
+
+      - name: Upload the platform wheels
+        uses: actions/upload-artifact@v7
+        with:
+          name: python-wheels
+          path: ${{ runner.temp }}/wheels/*
+          if-no-files-found: error
+
+  pypi:
+    name: Publish to PyPI
+    needs: [gate, python-wheels, github-release]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    environment:
+      name: release
+      url: https://pypi.org/project/borril/${{ needs.gate.outputs.version }}/
+    permissions:
+      id-token: write
+    steps:
+      - name: Clear distributions from earlier runs
+        run: rm -rf dist
+
+      - name: Download the platform wheels
+        uses: actions/download-artifact@v8
+        with:
+          name: python-wheels
+          path: dist
+
+      - name: Publish with trusted publishing
+        uses: pypa/gh-action-pypi-publish@release/v1
 
   # crates:
   #   name: Publish to crates.io

@@ -17,6 +17,7 @@ import os
 import runpy
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
@@ -189,6 +190,7 @@ def find_cli_bin() -> Optional[Path]:
     """Finds the native `borril` binary, never a script of that name.
 
     Looks at `BORRIL_CLI_BIN`, then next to the `borrild` binary the SDK would use,
+    then in this environment's scripts directory, where a platform wheel installs it,
     then at each `borril` on `PATH` that is a native executable.
 
     Returns:
@@ -206,6 +208,9 @@ def find_cli_bin() -> Optional[Path]:
         sibling = None
     if sibling is not None and sibling.is_file() and _is_native(sibling):
         return sibling
+    bundled = Path(sysconfig.get_path("scripts")) / "borril"
+    if bundled.is_file() and _is_native(bundled):
+        return bundled
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         candidate = Path(entry or ".") / "borril"
         if (

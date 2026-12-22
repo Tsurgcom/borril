@@ -1952,8 +1952,8 @@ class Agent:
                 daemon process must belong to, for a daemon that runs as
                 another user and lets this one connect with `--allow-uid`.
                 `None` trusts only the current effective uid.
-            borrild_bin: Path to the `borrild` binary; `None` finds the binary
-                on `PATH` or uses `BORRILD_BIN`.
+            borrild_bin: Path to the `borrild` binary; `None` uses
+                `BORRILD_BIN`, then the daemon bundled with the SDK, then `PATH`.
             otel_file: File the private daemon writes OpenTelemetry spans to.
             client: An existing `BorrilClient` to use instead of starting a
                 daemon, for sharing one connection between agents. Tools on

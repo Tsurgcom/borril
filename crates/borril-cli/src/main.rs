@@ -3410,6 +3410,7 @@ fn restart_candidates(current: std::io::Result<PathBuf>) -> Vec<PathBuf> {
 mod upgrade;
 
 fn cmd_upgrade(args: borril_cli::cli::UpgradeArgs) -> ExitCode {
+    let beside_self = args.prefix.is_none();
     let prefix = match args.prefix {
         Some(path) => path,
         None => match std::env::current_exe() {
@@ -3419,6 +3420,16 @@ fn cmd_upgrade(args: borril_cli::cli::UpgradeArgs) -> ExitCode {
             _ => return usage_error("cannot locate borril, pass --prefix DIR"),
         },
     };
+    if let Some(env) = prefix
+        .parent()
+        .filter(|env| beside_self && env.join("pyvenv.cfg").is_file())
+    {
+        eprintln!(
+            "borril: this borril came with the borril Python package in {}; upgrade the package with `uv add --upgrade borril` or `pip install --upgrade borril`, or pass --prefix DIR to upgrade a separate install",
+            env.display()
+        );
+        return ExitCode::FAILURE;
+    }
     let daemon = prefix.join("borrild");
     if args.databases_only {
         return upgrade::projects(&daemon);

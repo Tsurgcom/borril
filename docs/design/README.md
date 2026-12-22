@@ -116,6 +116,7 @@ One owner with many terminals, the JSON-RPC protocol and live versus durable eve
 
 - [One owner, many terminals](protocol.md#one-owner-many-terminals)
 - [One protocol, thin SDKs](protocol.md#one-protocol-thin-sdks)
+- [The Python package carries its own daemon](protocol.md#the-python-package-carries-its-own-daemon)
 - [SDKs share defaults, except the default port name](protocol.md#sdks-share-defaults-except-the-default-port-name)
 - [Live events are ephemeral; outcomes replay](protocol.md#live-events-are-ephemeral-outcomes-replay)
 

@@ -174,6 +174,10 @@ install_sdk() {
 	if [ -n "$project" ]; then
 		need uv
 		[ -f "$project/pyproject.toml" ] || die "no pyproject.toml in $project"
+		if [ "$repo" = "$DEFAULT_REPO" ] && [ "$(json_get "$tmp/release.tsv" .prerelease)" != true ]; then
+			uv add --project "$project" "borril==${tag#v}" && return
+			say "borril ${tag#v} is not on PyPI. Pinning the release download instead."
+		fi
 		uv add --project "$project" "$source_spec" ||
 			die "could not update the uv project"
 		return

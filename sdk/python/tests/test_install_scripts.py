@@ -146,8 +146,9 @@ class FakeGitHub:
             def do_GET(self) -> None:
                 auth = self.headers.get("Authorization")
                 github.requests.append((self.path, auth))
-                base = f"/repos/{REPO}/releases"
                 path = self.path
+                official = path.startswith("/repos/Tsurgcom/borril/")
+                base = f"/repos/{'Tsurgcom/borril' if official else REPO}/releases"
                 if path.startswith("/blob/"):
                     self.send(
                         200, github.blobs[int(path[6:])], "application/octet-stream"
@@ -443,6 +444,39 @@ class InstallScriptTests(unittest.TestCase):
             ],
         )
         self.assertTrue(all(auth is None for _, auth in self.github.requests))
+
+    def test_uv_project_prefers_pypi_for_official_stable_releases(self) -> None:
+        self.github.add_release("v1.2.0", False, "1.2.0", wheel=b"wheel")
+        project = self.tmp / "app"
+        project.mkdir()
+        (project / "pyproject.toml").touch()
+        uv = self.bin / "uv"
+        uv.write_text(
+            '#!/bin/sh\nprintf "%s\\n" "$@" >> "$HOME/uv-args"\n'
+            'case "$*" in *borril==*) [ -z "${NO_PYPI:-}" ] ;; esac\n'
+        )
+        uv.chmod(0o755)
+        wheel_url = (
+            "borril @ https://github.com/Tsurgcom/borril/releases/download/v1.2.0/"
+            "borril-1.2.0-py3-none-any.whl"
+        )
+        for no_pypi, expected in [
+            ("", ["borril==1.2.0"]),
+            ("1", ["borril==1.2.0", wheel_url]),
+        ]:
+            args_file = self.home / "uv-args"
+            args_file.unlink(missing_ok=True)
+            result = self.install(
+                "--project",
+                str(project),
+                BORRIL_REPO="Tsurgcom/borril",
+                NO_PYPI=no_pypi,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            lines = args_file.read_text().splitlines()
+            self.assertEqual(
+                [line for line in lines if line.startswith("borril")], expected
+            )
 
     def test_corrupt_sdk_preserves_installed_binaries(self) -> None:
         self.assertEqual(self.install().returncode, 0)
