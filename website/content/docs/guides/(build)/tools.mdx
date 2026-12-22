@@ -1,11 +1,9 @@
 ---
 title: Define tools
-description: Give an agent typed functions to call, in Python, TypeScript or Rust, and control how each call runs, reports progress and fails.
+description: Give an agent typed functions to call, and control how each call runs, reports progress and fails.
 ---
 
-A tool is a function in your application that the model can call.
-
-Write it with typed arguments, or a schema in TypeScript, and Borril turns the types and docs into the JSON Schema the model sees. It checks the model's arguments against that schema, and stores each call before it runs.
+A tool is a function in your application that the model can call. This one looks up an order:
 
 ```python tab="Python" title="support.py"
 from typing import Annotated
@@ -104,11 +102,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The model sees a tool named `look_up_order`, described as "Look up an order's status, total and items.", with one required string parameter `order_id`.
 
-When it calls the tool, your function runs in your process, and its return value goes back to the model as the result.
+When it calls the tool, Borril checks the arguments and stores the call. Your function then runs in your process, and its return value goes back to the model as the result.
 
 ## Descriptions and parameters
 
-The description and the parameter descriptions are the only documentation the model gets. They come from the code you already write. [Write agents that work well](/docs/guides/writing-agents#tools-the-model-uses-well) covers what makes a good name, description and parameter.
+The description and the parameter descriptions are the only documentation the model gets. [Write agents that work well](/docs/guides/writing-agents#tools-the-model-uses-well) covers what makes good ones.
 
 ```python tab="Python"
 from typing import Literal
@@ -161,7 +159,7 @@ enum InvoiceFormat {
 }
 ```
 
-### In Python
+<Language only="python">
 
 - The tool's name is the function's name. Pass `name=` to change it.
 - The description is the docstring up to its first section (`Args:`, `Returns:` and so on). Pass `description=` to replace it.
@@ -170,6 +168,22 @@ enum InvoiceFormat {
 - Plain functions in `tools=[...]` are wrapped with `tool` for you. Use the decorator when you want to set options.
 
 `export_invoice.params_schema` is the schema the model receives:
+
+</Language>
+
+<Language only="typescript">
+
+Types don't exist at run time, so a tool states its parameters as a schema in `params`, and the types of `run`'s arguments follow from it.
+
+- `name` is required. Leave `params` out for a tool without parameters.
+- `.optional()` lets the model leave a parameter out, and `.default(value)` fills it in. Every other parameter is required.
+- Before `run` is called, the SDK checks the model's arguments against the schema and refuses ones it doesn't know.
+
+`exportInvoice.paramsSchema` is the schema the model receives:
+
+</Language>
+
+<Language only="python typescript">
 
 ```json title="Output"
 {
@@ -182,23 +196,27 @@ enum InvoiceFormat {
 }
 ```
 
+</Language>
+
+<Language only="python">
+
+### Parameter types
+
 These annotations map to JSON Schema: `str`, `int`, `float`, `bool`, `list[T]`, `tuple`, `set`, `dict[str, T]`, `Optional[T]`, unions, `Literal[...]`, `Enum` subclasses, dataclasses and Pydantic models. Pass `params_schema=` to supply your own schema instead.
 
 - Before your function runs, the SDK checks the model's arguments against the signature. It builds enums, dataclasses, Pydantic models, tuples and sets for you.
 - Types are resolved once, when the tool is made. Types local to a factory function work, and the `ctx` annotation can be a `TYPE_CHECKING`-only import.
 - An annotation that names a type the SDK cannot find raises `TypeError` when the tool is made.
 
-### In TypeScript
+</Language>
 
-Types don't exist at run time, so a tool states its parameters as a schema in `params`. The types of `run`'s arguments follow from it, in TypeScript and in JavaScript editors.
+<Language only="typescript">
 
-- `s` builds schemas: `s.string`, `s.number`, `s.integer`, `s.boolean`, `s.enum`, `s.literal`, `s.array`, `s.object`, `s.record`, `s.tuple`, `s.union`, `s.nullable` and `s.unknown`. The last argument of each, except `s.literal`, is the description.
-- `.optional()` lets the model leave a parameter out, and `.default(value)` fills it in. Every other parameter is required.
-- `name` is required. Leave `params` out for a tool without parameters.
-- `exportInvoice.paramsSchema` is the schema the model receives, the same as the output above.
-- Before `run` is called, the SDK checks the model's arguments against the schema.
+### Parameter schemas
 
-A Zod, Valibot or ArkType object works as `params` too:
+`s` has a builder for each kind of value: `s.string`, `s.number`, `s.integer`, `s.boolean`, `s.enum`, `s.literal`, `s.array`, `s.object`, `s.record`, `s.tuple`, `s.union`, `s.nullable` and `s.unknown`. The last argument of each, except `s.literal`, is the description.
+
+If you already use Zod, Valibot or ArkType, pass one of its objects as `params` instead:
 
 ```ts
 import { tool } from "borril";
@@ -219,7 +237,9 @@ Any [Standard Schema](https://standardschema.dev) library does. If its version c
 
 To use a JSON Schema you already have, pass `paramsSchema` without `params`. The arguments then reach `run` unchecked, so check them yourself.
 
-### In Rust
+</Language>
+
+<Language only="rust">
 
 - The arguments type derives `serde::Deserialize` and `JsonSchema`.
 - Its `///` doc comment is the tool description, and each field's `///` comment describes that parameter. `.description(...)` on the tool replaces the type's comment.
@@ -227,15 +247,33 @@ To use a JSON Schema you already have, pass `paramsSchema` without `params`. The
 
 To see what the model sees, call `borril_runtime::args_schema::<InvoiceArgs>()` in a unit test. It returns the schema and description the providers receive, with `$schema`, `title` and the top-level `description` removed.
 
+</Language>
+
 ## Results
 
-Whatever the function returns is the content the model reads.
+<Language only="python">
 
-- **Python:** return any JSON-serializable value: a string, a number, a list or a dict.
-- **TypeScript:** return any JSON-serializable value, or a promise of one.
-- **Rust:** the function returns `Result<T, ToolError>`. `T` can be any `Serialize` value, which becomes JSON content, a `String`, which becomes text, or a `ToolOutput`.
+Return any JSON-serializable value: a string, a number, a list or a dict. The model reads it as the result.
 
-Return a `ToolResult` in Python or TypeScript, or a `ToolOutput` in Rust, to add display `details` for your interface, which the model never sees, or multimodal attachments for the model:
+Return a `ToolResult` to add display `details` for your interface, which the model never sees, or attachments for the model:
+
+</Language>
+
+<Language only="typescript">
+
+Return any JSON-serializable value, or a promise of one. The model reads it as the result.
+
+Return a `ToolResult` to add display `details` for your interface, which the model never sees, or attachments for the model:
+
+</Language>
+
+<Language only="rust">
+
+A tool returns `Result<T, ToolError>`. `T` can be any `Serialize` value, which becomes JSON content, a `String`, which becomes text, or a `ToolOutput`. The model reads it as the result.
+
+Return a `ToolOutput` to add display `details` for your interface, which the model never sees, or attachments for the model:
+
+</Language>
 
 ```python tab="Python"
 from borril import ContentPart, ToolResult, tool
@@ -301,16 +339,25 @@ async fn update_address(args: AddressArgs, _cx: ToolCx) -> Result<ToolOutput, To
 
 Attachments are images, documents or audio the model sees alongside `content`.
 
-- **Python and TypeScript:** pass `ContentPart` values as `attachments`, or return a `ContentPart` directly.
-- **Rust:** use `with_image(media_type, data_or_url)`, `with_document(media_type, data_or_url, filename)`, `with_audio(media_type, data_or_url)` or `with_attachment(ContentPart)`.
+<Language only="python typescript">
 
-MCP tool results that return `image`, `audio` or binary `resource` items are turned into attachments automatically.
+Pass `ContentPart` values as `attachments`, or return a `ContentPart` directly.
+
+</Language>
+
+<Language only="rust">
+
+Add them to a `ToolOutput` with `with_image(media_type, data_or_url)`, `with_document(media_type, data_or_url, filename)`, `with_audio(media_type, data_or_url)` or `with_attachment(ContentPart)`.
+
+</Language>
+
+An MCP tool's `image`, `audio` and binary `resource` items become attachments automatically.
 
 ### Details
 
-Details never reach the model. They travel on the tool's finished event and are stored with the result, so a client that reloads the history shows them again.
+Details travel on the tool's finished event and are stored with the result, so a client that reloads the history shows them again.
 
-Every Borril interface understands four detail types. In Rust, `ToolOutput::with_detail(ToolDetail::Diff { .. })` adds one of them instead of free JSON.
+Every Borril interface understands four detail types:
 
 | Detail | Fields |
 | --- | --- |
@@ -318,6 +365,18 @@ Every Borril interface understands four detail types. In Rust, `ToolOutput::with
 | `file` | `path`, optional `start_line` and `end_line` |
 | `command` | optional `command`, `exit_code`, `duration_ms` |
 | `truncated` | names the artifact that holds the full details |
+
+<Language only="python typescript">
+
+Use one by its name in `type`, such as `{"type": "diff", "path": ..., "diff": ...}`.
+
+</Language>
+
+<Language only="rust">
+
+Add one with `ToolOutput::with_detail(ToolDetail::Diff { .. })`.
+
+</Language>
 
 Anything else is free JSON for your own interface. Details over 64 KiB are stored as an artifact and replaced by a `truncated` detail that names it.
 
@@ -372,36 +431,52 @@ async fn reschedule_delivery(args: RescheduleArgs, _cx: ToolCx) -> Result<String
 }
 ```
 
-### In Python
-
-Raise an exception. Its message, `str(exc)`, becomes the tool's error result, which the model reads.
+<Language only="python">
 
 - Raise `ToolArgumentError` for a mistake in the arguments. The SDK raises it itself when the arguments don't match the signature, such as a missing argument or a string where an integer belongs.
-- Any other exception reaches the model the same way, so keep secrets and stack details out of exception messages.
+- The message of any other exception, `str(exc)`, reaches the model the same way, so keep secrets and stack details out of it.
 - A tool that calls `sys.exit()`, as `argparse` does on bad arguments, fails with "tool exited with status 2", and your application keeps running.
 
-### In TypeScript
+</Language>
 
-Throw an error. Its `message` becomes the tool's error result, which the model reads.
+<Language only="typescript">
 
 - Throw `ToolArgumentError` for a mistake in the arguments. The SDK throws it itself when the arguments don't match the schema.
-- Any other error reaches the model the same way, so keep secrets and stack details out of error messages.
+- The `message` of any other error reaches the model the same way, so keep secrets and stack details out of it.
 - A tool that calls `process.exit()` ends your application.
 
-### In Rust
+</Language>
+
+<Language only="rust">
 
 - Return `Err(ToolError::model(..))` for a mistake the model can fix: it sees the message as the tool result and can retry. `?` works on a `String`, `&str`, `std::io::Error` or `serde_json::Error`. Use `.map_err(ToolError::model)?` for other error types.
 - Return `Err(ToolError::fatal(..))` when retrying can't help, for example when a configuration is missing. A fatal error ends the turn instead of going to the model.
 
 Arguments that don't deserialize into the arguments type go back to the model as an error, without calling your function.
 
+</Language>
+
 ## Call context
 
 Use the context when a tool needs to know whose conversation it serves, or to report progress while it works.
 
-- **Python:** name the first parameter `ctx` (or `context`). It receives a `ToolContext` and is left out of the schema the model sees.
-- **TypeScript:** `run` receives a `ToolContext` as its second argument.
-- **Rust:** every tool function receives a `ToolCx` as its second argument.
+<Language only="python">
+
+Name the first parameter `ctx` (or `context`). It receives a `ToolContext` and is left out of the schema the model sees.
+
+</Language>
+
+<Language only="typescript">
+
+`run` receives a `ToolContext` as its second argument.
+
+</Language>
+
+<Language only="rust">
+
+Every tool function receives a `ToolCx` as its second argument.
+
+</Language>
 
 ```python tab="Python"
 import asyncio
@@ -449,7 +524,7 @@ async fn export_order_history(args: ExportArgs, cx: ToolCx) -> Result<String, To
 }
 ```
 
-### In Python
+<Language only="python">
 
 - `ctx.session_key` is the key the session was opened with, such as `"user-42"`. Use it to find the user whose data the tool should read. A subagent's call carries the key of the session that started it.
 - `await ctx.heartbeat(text)` tells the daemon the tool is still working, which resets its timeout, and shows `text` to clients as progress.
@@ -458,20 +533,23 @@ async fn export_order_history(args: ExportArgs, cx: ToolCx) -> Result<String, To
 
 Both sync and async functions work. Async functions run on the event loop. Sync functions run in a worker thread, so a blocking call doesn't stall other tools.
 
-### In TypeScript
+</Language>
 
-- `ctx.sessionKey`, `ctx.heartbeat(text)`, `ctx.approved`, `ctx.callId`, `ctx.turnId` and `ctx.depth` work as in Python.
+<Language only="typescript">
+
+- `ctx.sessionKey` is the key the session was opened with, such as `"user-42"`. Use it to find the user whose data the tool should read. A subagent's call carries the key of the session that started it.
+- `await ctx.heartbeat(text)` tells the daemon the tool is still working, which resets its timeout, and shows `text` to clients as progress.
 - `ctx.signal` is an `AbortSignal`, aborted when the turn is cancelled or the call times out. Pass it to `fetch` and to whatever else the tool waits on. The call has already failed by then, so what the tool returns afterwards is dropped.
+- `ctx.approved` says whether a person approved this call.
+- `ctx.callId`, `ctx.turnId`, `ctx.depth` and the other fields are in the [TypeScript tools reference](/docs/reference/typescript/tools).
 
 <Callout type="warn">
-There are no worker threads for synchronous functions: while a synchronous `run` works, it blocks the event loop, and with it every other tool, stream and heartbeat of your app. Make slow work async, or move heavy computation to a `node:worker_threads` worker.
+A synchronous `run` blocks the event loop while it works, and with it every other tool, stream and heartbeat of your app. Use async I/O, and move heavy computation to a `node:worker_threads` worker.
 </Callout>
 
-If npm installs two copies of `borril`, for example one for your app and one for a package that exports tools, tools from one copy work with an agent from the other.
+</Language>
 
-Copies that are too far apart fail with `two incompatible copies of the borril package are loaded`: `npm ls borril` lists them, and one shared version fixes it.
-
-### In Rust
+<Language only="rust">
 
 - `cx.session` is the session the call belongs to, and `cx.session.key` is its key, such as `"user-42"`. For a subagent's call it is the session that started the subagent.
 - `cx.cancel` is a cancellation token, cancelled when the turn is cancelled or the call times out.
@@ -489,11 +567,15 @@ let lookup = tool_fn("look_up_order", move |args: LookupArgs, _cx| {
 });
 ```
 
+</Language>
+
 ## Call settings
 
 Each tool declares how its calls run alongside others, whether they need approval, how long they may take and how far their output is trusted. [Tools](/docs/concepts/tools) explains these rules and their reasons.
 
 ```python tab="Python"
+from urllib.request import urlopen
+
 from borril import Concurrency, Permission, Trust, tool
 
 
@@ -510,7 +592,8 @@ def refund_order(order_id: str, amount_eur: float) -> str:
 @tool(trust=Trust.UNTRUSTED_EXTERNAL)
 def read_review(url: str) -> str:
     """Fetch a product review page."""
-    ...
+    with urlopen(url) as response:
+        return response.read().decode()
 ```
 
 ```ts tab="TypeScript"
@@ -574,9 +657,9 @@ Defer tools to keep a large tool set out of every request.
 
 The model sees only their names in the system prompt, finds one with the built-in `search_tools` tool, and runs it through `call_tool` under the deferred tool's own permission and trust.
 
-### Python and TypeScript options
+### All settings
 
-TypeScript spells `timeout_ms` as `timeoutMs`, `Concurrency.resource_keyed` as `Concurrency.resourceKeyed`, and `True` as `true`.
+<Language only="python">
 
 | Option | Values | Default |
 | --- | --- | --- |
@@ -586,7 +669,21 @@ TypeScript spells `timeout_ms` as `timeoutMs`, `Concurrency.resource_keyed` as `
 | `trust` | `Trust.TRUSTED` or `Trust.UNTRUSTED_EXTERNAL` | `TRUSTED` |
 | `deferred` | `True` hides the tool until the model finds it with `search_tools` | `False` |
 
-### Rust modifiers
+</Language>
+
+<Language only="typescript">
+
+| Option | Values | Default |
+| --- | --- | --- |
+| `concurrency` | `Concurrency.READ_ONLY_PARALLEL` runs alongside other read-only calls. `Concurrency.EXCLUSIVE` runs alone. `Concurrency.resourceKeyed("orders")` runs one at a time with calls that share the key. | `READ_ONLY_PARALLEL` |
+| `permission` | `Permission.ALLOW`, `Permission.ASK_IF_MUTATING`, `Permission.ASK`, or their values `"allow"`, `"ask_if_mutating"`, `"ask"` | `ASK_IF_MUTATING` |
+| `timeoutMs` | Milliseconds a call may run without a heartbeat before it fails. However often it heartbeats, a call ends after 10 minutes, or after `timeoutMs` when that is longer. | `60_000` |
+| `trust` | `Trust.TRUSTED` or `Trust.UNTRUSTED_EXTERNAL` | `TRUSTED` |
+| `deferred` | `true` hides the tool until the model finds it with `search_tools` | `false` |
+
+</Language>
+
+<Language only="rust">
 
 | Modifier | Effect |
 | --- | --- |
@@ -601,7 +698,7 @@ TypeScript spells `timeout_ms` as `timeoutMs`, `Concurrency.resource_keyed` as `
 | `.sends_data()` | A call can send data off the machine; one that carries a secret the conversation read asks a person first. |
 | `.runs_in_plan_mode()` | The tool keeps plan mode's promise itself and checks `cx.plan_mode`. |
 
-## The `Tool` trait in Rust
+### The `Tool` trait
 
 `tool_fn` covers most tools. Implement the `Tool` trait when the tool is a type with its own fields, or computes its name, schema or policies at runtime:
 
@@ -648,11 +745,24 @@ let agent = AgentDef::new("support")
 
 The description defaults to the doc comment on `Args`. Override `description()` to compute it. Every policy in the modifier table has a trait method with the same default.
 
+</Language>
+
 ## Sharing tools between agents
 
-`Agent(tools=[...])` in Python, `new Agent({ tools: [...] })` in TypeScript and `AgentDef::with_tool` in Rust register a tool and enable it for that agent. To share one tool:
+<Language only="python typescript">
 
-- **Python and TypeScript:** pass the same `Tool` object to each agent, or bundle tools with instructions in a [plugin](/docs/guides/plugins).
-- **Rust:** register it once with `RuntimeBuilder::tool`, and enable it by name with `AgentDef::tool("look_up_order")`.
+Pass the same `Tool` object to each agent, or bundle tools with instructions in a [plugin](/docs/guides/plugins).
 
-The [Python](/docs/reference/python/tools), [TypeScript](/docs/reference/typescript/tools) and [Rust](/docs/reference/rust/tools) tools references list every option.
+</Language>
+
+<Language only="typescript">
+
+A tool can come from a package that has its own copy of `borril`. If the two copies are too far apart, the agent fails with `two incompatible copies of the borril package are loaded`: find them with `npm ls borril` and install one shared version.
+
+</Language>
+
+<Language only="rust">
+
+`AgentDef::with_tool` registers a tool for one agent. To share it, register it once with `RuntimeBuilder::tool` and enable it by name with `AgentDef::tool("look_up_order")`, or bundle tools with instructions in a [plugin](/docs/guides/plugins).
+
+</Language>
