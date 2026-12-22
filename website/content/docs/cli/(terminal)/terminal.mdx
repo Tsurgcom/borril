@@ -35,7 +35,9 @@ Opening an agent shows:
 
 One empty row separates the conversation from the box and from any menu, question or status line open above it. A terminal shorter than eight rows drops that row and the box's outline.
 
-The input box spans the terminal's width less one column and grows with a multi-line message up to about two fifths of the terminal's height, then scrolls inside so the cursor stays visible. Its first cell is your user name, at most 24 columns wide: a longer name is shortened with `…` in the middle. Messages and answers from another terminal show the same name, or `another terminal` when they are yours.
+The input box spans the terminal's width less one column and grows with a multi-line message up to about two fifths of the terminal's height, then scrolls inside so the cursor stays visible.
+
+Its first cell is your user name, shortened with `…` in the middle when it is longer than 24 columns. Messages and answers from another terminal show the same name, or `another terminal` when they are yours.
 
 While the agent works, a dot above the box alternates between `●` and `○`, followed by what the agent is doing and for how long.
 
@@ -86,7 +88,9 @@ Input history is kept between sessions per agent, user and database, except for 
 | Ctrl+Home | Go to the start of the conversation. |
 | Ctrl+End | Go back to the bottom and follow new output. |
 
-Scrolling never touches what you are typing. While you are scrolled up, new output does not move what you are reading, and the top of the input box shows how many rows lie below, as `↓ 12 more`. Sending a message or scrolling back to the bottom follows new output again.
+Scrolling never touches what you are typing. While you are scrolled up, new output does not move what you are reading, and the top of the input box shows how many rows lie below, as `↓ 12 more`.
+
+Sending a message or scrolling back to the bottom follows new output again.
 
 ### Copying
 
@@ -185,7 +189,7 @@ The agent's own model is marked `default` and current until the conversation is 
 › /status
 Model     anthropic/claude-sonnet-5-5
 Mode      ask
-Context   ctx 0% of 200.0k window · 0% of 128.0k compaction threshold
+Context   ctx 0% of 400.0k window · 0% of 128.0k compaction threshold
 Session   $0.0000 total
 ```
 
@@ -366,7 +370,9 @@ The default theme uses your terminal's own sixteen ANSI colours. To switch to a 
 
 `/theme` recolours the whole screen immediately, the conversation included.
 
-The input box's outline and placeholder use a muted colour from the theme, and typed text your terminal's own foreground. With a locale set to something other than UTF-8, lines are drawn with the terminal's alternate character set as its terminfo entry describes it, or with `+`, `-` and `|` when it has none, and other symbols such as `●` and `…` fall back to ASCII.
+The input box's outline and placeholder use a muted colour from the theme, and typed text your terminal's own foreground.
+
+With a locale other than UTF-8, lines are drawn with the terminal's alternate character set, or with `+`, `-` and `|` when it has none. Other symbols such as `●` and `…` fall back to ASCII.
 
 To set the theme at startup, pass `--theme`, set `BORRIL_THEME`, or set `theme` in the `[ui]` table of `borril.toml`. Each overrides the next.
 

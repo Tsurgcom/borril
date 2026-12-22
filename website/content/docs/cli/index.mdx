@@ -6,7 +6,8 @@ sidebarTitle: Overview
 
 Use `borril` to work with Borril agents from a terminal. It is one native binary that links the Borril [runtime](/docs/internals/runtime) directly, so it needs no separate daemon.
 
-```bash
+```bash tab="Python"
+borril connect openai                # store your provider's key, once
 borril chat                          # talk to the built-in personal agent
 borril repl support.py               # chat with an agent defined in a file
 borril run support.py -m "Where is order A-1001?"
@@ -14,12 +15,28 @@ borril agents list support.py        # what that agent's database holds
 borril doctor                        # check the SDKs, providers, database and sandbox
 ```
 
-`support.ts` works in place of `support.py` everywhere.
+```bash tab="TypeScript"
+borril connect openai                # store your provider's key, once
+borril chat                          # talk to the built-in personal agent
+borril repl support.ts               # chat with an agent defined in a file
+borril run support.ts -m "Where is order A-1001?"
+borril agents list support.ts        # what that agent's database holds
+borril doctor                        # check the SDKs, providers, database and sandbox
+```
+
+An agent file is Python, TypeScript, JavaScript or [JSON](/docs/reference/agent-file), and works the same in every command.
+
+<Language only="rust">
+
+An agent written in Rust runs in your own binary, not from a file. `borril agents` can still read its SQLite database.
+
+</Language>
 
 ## Subcommands
 
 | Command | What it does | Page |
 | --- | --- | --- |
+| `borril connect PROVIDER` | Store a model provider's API key for the CLI. | [connect](/docs/cli/connect) |
 | `borril chat` | Talk to the built-in personal agent, which needs no file. | [chat](/docs/cli/chat) |
 | `borril repl FILE` | Chat with an agent defined in a Python, TypeScript, JavaScript or JSON file. | [run and repl](/docs/cli/run-and-repl) |
 | `borril run FILE` | Run one turn of a file agent and exit, for scripts and CI. | [run and repl](/docs/cli/run-and-repl) |

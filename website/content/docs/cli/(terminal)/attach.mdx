@@ -35,8 +35,12 @@ const agent = new Agent({
 });
 ```
 
-```sh
+```sh tab="Python"
 borril repl support.py --db shop.db
+```
+
+```sh tab="TypeScript"
+borril repl support.ts --db shop.db
 ```
 
 ```text title="Output"
@@ -49,7 +53,17 @@ Hello from the app.
 
 The terminal shows the conversation the app had with `ada` and can continue it. Its own Python or Node.js child exits once it attaches, because the app already serves the tools.
 
-From code, `attach` returns a client of the owner. See the [Python](/docs/reference/python/client) and [TypeScript](/docs/reference/typescript/client) client references.
+<Language only="python">
+
+From code, [`attach`](/docs/reference/python/client) returns a client of the owner.
+
+</Language>
+
+<Language only="typescript">
+
+From code, [`attach`](/docs/reference/typescript/client) returns a client of the owner.
+
+</Language>
 
 ### The owner
 
@@ -121,7 +135,7 @@ Attaching is for one user's own terminals. To share an agent between people, go 
 
 - The owner serves an attach socket in a directory only its user can enter: `$XDG_RUNTIME_DIR/borril`, else `/tmp/borril-UID`. It must be a real directory owned by that user with mode `0700`.
 - The socket's name is a hash of the database's canonical path, so every spelling of the path finds the same socket.
-- The owner checks each peer's user ID and accepts only its own, and the client checks that the owner runs as its own user. Node.js can't read the user behind a socket, so the TypeScript SDK checks who owns the socket file instead.
+- The owner checks each peer's user ID and accepts only its own, and the client checks that the owner runs as its own user.<Language only="typescript"> Node.js can't read the user behind a socket, so the SDK's `attach` checks who owns the socket file instead.</Language>
 
 `borrild --no-attach` turns the socket off, and `--attach-dir DIR` moves it. See the [borrild reference](/docs/reference/borrild).
 
@@ -137,7 +151,7 @@ A Postgres database has no attach socket. See [Postgres](/docs/guides/postgres).
 - the agent has not started and starts its own daemon, and
 - the `borril` binary is installed. It must be of the same release as the SDK.
 
-Otherwise, or with `BORRIL_REPL=python` (`BORRIL_REPL=line` in TypeScript), it runs the SDK's line-by-line chat.
+Otherwise, or with `BORRIL_REPL` set to <Language only="python">`python`</Language><Language only="typescript rust">`line`</Language>, it runs the SDK's line-by-line chat.
 
 | Option | Description |
 | --- | --- |

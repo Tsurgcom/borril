@@ -213,6 +213,12 @@ if grep -q PROD_DATABASE_URL; then
 fi
 ```
 
+Make the script executable. A hook that can't start only warns you, and the call goes on:
+
+```bash
+chmod +x ~/.config/borril/hooks/no-prod.sh
+```
+
 | Exit | `before_tool` | `after_tool` | `after_turn` |
 | --- | --- | --- | --- |
 | `0` | The call goes on. | Standard output, if any, is added to the result the model sees. | Nothing. |
@@ -257,7 +263,9 @@ Keep a project's hook scripts in `.borril`, such as `sh .borril/hooks/check.sh`.
 - A shell command that writes there asks you in every mode but `allow-all`, where the sandbox, when it runs, still keeps the folder read-only.
 
 <Callout type="warn">
-Trust covers the commands and the files they name, not what those files run in turn. A hook that runs `make check` is trusted together with nothing in the `Makefile`, package manifests or the scripts they call, and the agent can edit those. The trust dialog marks such hooks with ⚠. Read those files before you trust the hook, or move the script under `.borril/`.
+Trust covers the commands and the files they name, not what those files run in turn. The agent can still edit the `Makefile` behind a hook that runs `make check`, and the scripts it calls.
+
+The trust dialog marks such hooks with ⚠. Read those files before you trust the hook, or move the script under `.borril/`.
 </Callout>
 
 <Accordions>

@@ -243,7 +243,9 @@ Each command then runs without the sandbox and says so in its result, and builds
 Pass `--no-sandbox` or set `sandbox = false`. Commands can then read and write whatever you can.
 
 <Callout type="warn">
-Without the sandbox, a command the agent runs has your access to your files and network. Commands that no person approved still run without the environment variables that hold credentials, and the floor still asks, but the sandbox is what keeps a command from writing outside the project.
+Without the sandbox, a command the agent runs has your access to your files and network, and nothing keeps it from writing outside the project.
+
+The floor still asks, and commands no person approved still run without the environment variables that hold credentials.
 </Callout>
 
 ## Secret files
@@ -324,7 +326,7 @@ command = "cargo fmt"
 | `sandbox_network` | boolean | `true` | | Let sandboxed commands use the network. |
 | `writable_paths` | list of strings | `[]` | | More paths sandboxed commands may write, such as a build cache. Give absolute paths; a leading `~/` expands to your home folder, and any other relative path is an error. A path that doesn't exist yet is left out, and the banner names it. |
 | `hooks` | list of tables | `[]` | | Your own hooks. See [Hooks](/docs/cli/extensions#hooks). |
-| `notebook` | boolean or table | `false` | `--notebook` | Enable the per-session notebook (`%/...`), pairing `%/` paths with the project tools and adding `copy`, `move`, `delete` and `send_file`. |
+| `notebook` | boolean or table | `false` | `--notebook` | Enable the per-session notebook (`%/...`), pairing `%/` paths with the project tools and adding `copy`, `move`, `delete` and `send_file`. [Its limits](/docs/reference/configuration#agent) go in an `[agent.notebook]` table. |
 
 <Callout type="warn">
 `secret_paths` replaces the default list. It does not add to it. To add a pattern, copy the defaults above into your list and append yours, or the files they cover stop being secret.
@@ -333,7 +335,7 @@ command = "cargo fmt"
 An unknown key, a wrong type or an unknown value stops the agent with a message that names the key. An ignored typo in `mode` or `secret_paths` would change what runs without asking.
 
 ```text
-borril: ~/.config/borril/borril.toml: unknown key 'agent.mood'; expected one of model, effort, mode, secret_paths, secret_reads, sandbox, sandbox_network, writable_paths, hooks
+borril: ~/.config/borril/borril.toml: unknown key 'agent.mood'; expected one of model, effort, mode, secret_paths, secret_reads, sandbox, sandbox_network, writable_paths, hooks, notebook
 ```
 
 ### Flags of the running process

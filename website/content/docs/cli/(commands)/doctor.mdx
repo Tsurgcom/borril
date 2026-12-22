@@ -16,7 +16,7 @@ borril 1.1.2 (protocol 0.18)
   profile    development (from default)
   config     -
   db         ~/.local/share/borril/chat.db (from chat)
-  schema     no database yet (created at v20)
+  schema     no database yet (created at v22)
   sandbox    bwrap at /usr/bin/bwrap
   agent bash sandboxed by bubblewrap: borril agent's commands can write only the project
   agent config none
@@ -185,7 +185,7 @@ Each problem is a `fail` or a `warn`, with the name of the check:
   "db": {
     "path": "~/.local/share/borril/chat.db",
     "source": "chat",
-    "schema": { "exists": false, "build": 20 }
+    "schema": { "exists": false, "build": 22 }
   },
   "sandbox": { "bwrap": "/usr/bin/bwrap" },
   "agent_bash": { "sandboxed": true },

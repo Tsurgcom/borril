@@ -50,6 +50,8 @@ borril upgrade --databases-only
 
 Pass `--skip-databases` to defer migrations. Combine it with `--no-sdk` to replace only the CLI and daemon.
 
+<Language only="python">
+
 ## Python SDK
 
 In a project that installed the `borril` package, upgrade the package instead: `uv add --upgrade borril`.
@@ -75,6 +77,10 @@ For releases without a wheel, the installer uses the matching source archive.
 
 This path leaves project pins unchanged, so a later sync can restore an older version.
 
+</Language>
+
+<Language only="typescript">
+
 ## TypeScript SDK
 
 `borril upgrade` never changes a project's npm packages. Install the newer version as you [installed the first](/docs/installation#typescript-sdk).
@@ -84,6 +90,8 @@ The `borril` that came with the npm package refuses to upgrade itself and exits 
 ```text title="Output"
 borril: this borril came with the borril npm package …; upgrade the package with `npm install borril@latest`, or pass --prefix DIR to upgrade a separate install
 ```
+
+</Language>
 
 ## Options
 

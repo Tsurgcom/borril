@@ -61,10 +61,14 @@ export const agent = new Agent({
 });
 ```
 
-Then send it a message. With `support.ts`, only the file name changes, here and in the commands below:
+Then send it a message:
 
-```sh
+```sh tab="Python"
 borril run support.py -m "Where is order A-1001?"
+```
+
+```sh tab="TypeScript"
+borril run support.ts -m "Where is order A-1001?"
 ```
 
 ```text title="Output"
@@ -92,6 +96,8 @@ A file with any other extension, `.tsx` included, is loaded as Python.
 
 `borril` starts Python or Node.js as a child process: the child loads the file, registers the agent and serves its tools, while the native binary runs the runtime and draws the output.
 
+<Language only="python">
+
 ### Python files
 
 If the file defines several agents, name one:
@@ -105,6 +111,10 @@ Give each agent an explicit `name`, so the name stays the same when you rename t
 The file is loaded as a module, not as `__main__`, so an `if __name__ == "__main__":` block doesn't run.
 
 The interpreter is `--python PATH`, else `$BORRIL_PYTHON`, else the active virtual environment, else `python3`. It must be able to import the `borril` package. `borril doctor` checks this.
+
+</Language>
+
+<Language only="typescript">
 
 ### TypeScript and JavaScript files
 
@@ -120,7 +130,7 @@ If it exports several, name one. An agent exported both by name and as `default`
 borril: support.ts exports several agents (agent, triage); pick one with --agent NAME or support.ts:<name>
 ```
 
-As in Python, an agent without a `name` gets one made from the file stem and the export, such as `support_agent`.
+Give each agent an explicit `name`, so the name stays the same when you rename the file. Without one, it gets a name made from the file stem and the export, such as `support_agent`.
 
 Code that should run only when you start the file yourself goes behind this check, which is false under `borril`:
 
@@ -137,6 +147,8 @@ Node.js is `--node PATH`, else `$BORRIL_NODE`, else `node` on your `PATH`. It mu
 | `cannot start node: ...; agents in .ts and .js files need Node.js 22.18 or later, on PATH or named with --node or BORRIL_NODE` | Install Node.js, or name the one you have with `--node`. |
 | `node is Node.js 20.11.0, and agents in .ts and .js files need 22.18 or later; ...` | Upgrade Node.js, or name a newer one with `--node`. |
 | `the borril npm package is not installed for support.ts; ...` | [Install the package](/docs/installation#typescript-sdk) in the project that holds the file. |
+
+</Language>
 
 ### JSON files
 
@@ -241,8 +253,12 @@ These options belong to `borril run`, and to `borril chat` and `borril agent` wh
 
 A tool with `permission="ask"` [suspends](/docs/concepts/permissions) the turn until a person decides. `run` prints the request, the call and its arguments on stderr and exits with status 3:
 
-```sh
+```sh tab="Python"
 borril run support.py -m "Refund A-1001, it arrived damaged"
+```
+
+```sh tab="TypeScript"
+borril run support.ts -m "Refund A-1001, it arrived damaged"
 ```
 
 ```text title="Output"
@@ -261,8 +277,12 @@ Longer output ends with a `… N more lines` note, and `--json` keeps every argu
 
 The turn stays suspended in the database, and nothing runs until you answer, even across restarts. Resume it with `--approve`:
 
-```sh
+```sh tab="Python"
 borril run support.py --approve
+```
+
+```sh tab="TypeScript"
+borril run support.ts --approve
 ```
 
 ```text title="Output"
@@ -272,8 +292,12 @@ Refunded A-1001.
 
 Or refuse it with a reason the model reads:
 
-```sh
+```sh tab="Python"
 borril run support.py --reject "Ask a manager first"
+```
+
+```sh tab="TypeScript"
+borril run support.ts --reject "Ask a manager first"
 ```
 
 - `--approve` and `--reject` act on the pending request of that user's agent. On an agent with nothing pending they fail with status 2.
@@ -290,8 +314,12 @@ borril: turn waits for an answer (interaction ask_…); answer it with --answer 
 
 Answer with option IDs, in your own words, or both:
 
-```sh
+```sh tab="Python"
 borril run support.py --answer colour=blue --answer-text colour=navy
+```
+
+```sh tab="TypeScript"
+borril run support.ts --answer colour=blue --answer-text colour=navy
 ```
 
 Repeat `--answer` for each question. Separate several options for one question with commas: `--answer toppings=cheese,olives`. [Approvals](/docs/guides/approvals) explains dialogs from the agent's side.
@@ -429,7 +457,17 @@ Refunded A-1001.
 
 You can type before Python or Node.js has finished loading the agent. What you type is kept until the agent is registered.
 
-To open the same terminal from your own script, call `agent.repl()`. See the [Python](/docs/reference/python/agent) and [TypeScript](/docs/reference/typescript/agent) references.
+<Language only="python">
+
+To open the same terminal from your own script, call [`agent.repl()`](/docs/reference/python/agent).
+
+</Language>
+
+<Language only="typescript">
+
+To open the same terminal from your own script, call [`agent.repl()`](/docs/reference/typescript/agent).
+
+</Language>
 
 ### Held databases and other users
 

@@ -110,8 +110,19 @@ borril run support.py -m "Is order 1043 shipped yet?"
 borril run support.ts -m "Is order 1043 shipped yet?"
 ```
 
-- **Python** must be able to import `borril`. The CLI uses `--python`, `BORRIL_PYTHON`, the active virtual environment or `python3`, in that order. With a uv project, run `source .venv/bin/activate` first, or pass `--python .venv/bin/python`.
-- **Node.js** must be 22.18 or later, and the file's project must have the [`borril` package](/docs/installation#typescript-sdk) installed. The CLI uses `--node`, `BORRIL_NODE` or `node`, in that order.
+<Language only="python">
+
+The CLI needs a Python that can import `borril`. In a uv project, run `source .venv/bin/activate` first, or pass `--python .venv/bin/python`.
+
+</Language>
+
+<Language only="typescript">
+
+The CLI needs Node.js 22.18 or later, and the [`borril` package](/docs/installation#typescript-sdk) installed in the file's project.
+
+</Language>
+
+[Agent files](/docs/cli/run-and-repl#agent-files) says which interpreter it picks.
 
 The file names its own database, so `borril run` uses `support.db`.
 
@@ -119,8 +130,12 @@ The file names its own database, so `borril run` uses `support.db`.
 
 The CLI acts as your login name, so the turn above goes to your own session. To continue another user's conversation, name them and pass `--write`:
 
-```bash
+```bash tab="Python"
 borril run support.py --user customer-ana --write -m "Can you change the delivery address?"
+```
+
+```bash tab="TypeScript"
+borril run support.ts --user customer-ana --write -m "Can you change the delivery address?"
 ```
 
 Without `--write`, another user's session is read-only. That protects a real customer's conversation from a stray command.
@@ -129,8 +144,12 @@ Without `--write`, another user's session is read-only. That protects a real cus
 
 Use `borril agents` to see what a database holds. It reads without changing anything, even while another process serves the database:
 
-```bash
+```bash tab="Python"
 borril agents list support.py
+```
+
+```bash tab="TypeScript"
+borril agents list support.ts
 ```
 
 ```text title="Output"
