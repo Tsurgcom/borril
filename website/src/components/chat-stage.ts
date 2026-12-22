@@ -27,6 +27,7 @@ export type StageEvents = {
   opened: () => void;
   drawn: (on: boolean) => void;
   line: (on: boolean) => void;
+  finished: (on: boolean) => void;
   grabbing: (on: boolean) => void;
   plain: () => void;
 };
@@ -37,6 +38,7 @@ export type StageControls = {
   openMiddle: () => void;
   close: () => void;
   pause: (on: boolean) => void;
+  replay: () => void;
   leave: () => void;
   dispose: () => void;
 };
@@ -63,6 +65,7 @@ export function startStage(
   let kit: Kit | null = null;
   let attempt = 0;
   let lineShown = false;
+  let finished = false;
   let request = 0;
   let previous = 0;
   let drawnAt = 0;
@@ -96,6 +99,13 @@ export function startStage(
     if (on === lineShown) return;
     lineShown = on;
     events.line(on);
+  };
+
+  const syncFinished = () => {
+    const on = !motion.reduced && !motion.opening;
+    if (on === finished) return;
+    finished = on;
+    events.finished(on);
   };
 
   const loadOf = ({ load }: Globe) => load * ratio ** 2;
@@ -149,6 +159,7 @@ export function startStage(
     previous = now;
     motion.step(now, dt);
     syncLine();
+    syncFinished();
     const active = dirty || motion.busy;
     const since = now - drawnAt;
     const software = Number.isFinite(globe.power);
@@ -183,6 +194,7 @@ export function startStage(
     attempt += 1;
     globe?.dispose?.();
     globe = null;
+    input.stop();
     events.drawn(false);
     motion.openHome();
     last = "";
@@ -298,6 +310,20 @@ export function startStage(
     pause: (on) => {
       motion.pause(on);
       wake();
+    },
+    replay: async () => {
+      if (!globe) return;
+      input.explore(false);
+      const away = canvas.animate(
+        { opacity: [1, 0] },
+        { duration: 250, fill: "forwards" },
+      );
+      await away.finished;
+      if (disposed) return;
+      motion.replay(performance.now());
+      wake();
+      canvas.animate({ opacity: [0, 1] }, { duration: 400 });
+      away.cancel();
     },
     leave: () => input.explore(false),
     dispose: () => {

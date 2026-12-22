@@ -26,6 +26,7 @@ export function ChatDemo() {
   const [plain, setPlain] = useState(false);
   const [drawn, setDrawn] = useState(false);
   const [lineShown, setLineShown] = useState(false);
+  const [finished, setFinished] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
 
   useEffect(() => {
@@ -44,11 +45,13 @@ export function ChatDemo() {
         if (on) setPhone(null);
       },
       line: setLineShown,
+      finished: setFinished,
       grabbing: setGrabbing,
       plain: () => {
         setPlain(true);
         setDrawn(false);
         setLineShown(false);
+        setFinished(false);
         setPhone(firstPhone);
       },
     });
@@ -150,7 +153,9 @@ export function ChatDemo() {
         </div>
       )}
       <ContinueButton onClick={goOn} />
-      {drawn && <ViewButtons stage={() => controls.current} />}
+      {drawn && (
+        <ViewButtons stage={() => controls.current} finished={finished} />
+      )}
     </div>
   );
 }

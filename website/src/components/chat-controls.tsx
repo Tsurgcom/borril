@@ -1,4 +1,4 @@
-import { ArrowDown, Minus, Pause, Play, Plus } from "lucide-react";
+import { ArrowDown, Minus, Pause, Play, Plus, RotateCcw } from "lucide-react";
 import { useState } from "react";
 import type { StageControls } from "@/components/chat-stage";
 import { cn } from "@/lib/cn";
@@ -23,8 +23,22 @@ export function ContinueButton({ onClick }: { onClick: () => void }) {
   );
 }
 
-export function ViewButtons({ stage }: { stage: () => StageControls | null }) {
+const actions = {
+  play: ["Play the chats", Play],
+  pause: ["Pause the chats", Pause],
+  replay: ["Replay the animation", RotateCcw],
+} as const;
+
+export function ViewButtons({
+  stage,
+  finished,
+}: {
+  stage: () => StageControls | null;
+  finished: boolean;
+}) {
   const [paused, setPaused] = useState(false);
+  const action = paused ? "play" : finished ? "replay" : "pause";
+  const [label, Icon] = actions[action];
   return (
     <div className="absolute right-4 bottom-3 flex h-10 items-center rounded-lg border bg-fd-background px-px">
       <button
@@ -45,18 +59,18 @@ export function ViewButtons({ stage }: { stage: () => StageControls | null }) {
       </button>
       <button
         type="button"
-        aria-label={paused ? "Play the chats" : "Pause the chats"}
+        aria-label={label}
         onClick={() => {
+          if (action === "replay") return stage()?.replay();
           stage()?.pause(!paused);
           setPaused(!paused);
         }}
         className={control}
       >
-        {paused ? (
-          <Play aria-hidden className="size-3 fill-current" />
-        ) : (
-          <Pause aria-hidden className="size-3 fill-current" />
-        )}
+        <Icon
+          aria-hidden
+          className={action === "replay" ? "size-4" : "size-3 fill-current"}
+        />
       </button>
     </div>
   );

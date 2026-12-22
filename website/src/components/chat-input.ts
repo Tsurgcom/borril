@@ -178,10 +178,8 @@ export function listen(
     if (now - gesture.t > gestureGap || (modifier && !gesture.modifier)) {
       const over = stage.contains(event.target as Node);
       const outwards = event.deltaY > 0;
-      const zoom =
-        over &&
-        (modifier ||
-          (exploring && !event.shiftKey && !(outwards && motion.atWidest)));
+      const free = motion.atWidest ? exploring && !outwards : !motion.opening;
+      const zoom = over && (modifier || (free && !event.shiftKey));
       if (over && !zoom) explore(false);
       gesture = { zoom, modifier, t: now };
       window.removeEventListener("wheel", guard);
