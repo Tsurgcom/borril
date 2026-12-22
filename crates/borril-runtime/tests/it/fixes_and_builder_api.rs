@@ -2661,6 +2661,7 @@ async fn c3_and_m9_virtual_time_tool_timeout_and_cancel_scope_tree_vs_turn() {
     let res = rt.session("vtime", "u1").run("run slow").await.unwrap();
     assert_eq!(res.text, "timed out in virtual time");
     rt.shutdown().await;
+    tokio::time::resume();
 
     let rt2 = BorrilRuntime::builder()
         .provider(Arc::new(HangingProvider))
