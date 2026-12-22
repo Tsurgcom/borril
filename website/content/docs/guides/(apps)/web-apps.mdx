@@ -280,10 +280,20 @@ response.on("close", () => gone.abort());
 const events = agent.client.dispatchStream(session.instanceId, "chat", text, {
   signal: gone.signal,
 });
-for await (const event of events) {
-  if (event.textDelta) response.write(`event: text\ndata: ${JSON.stringify(event.textDelta)}\n\n`);
+try {
+  for await (const event of events) {
+    if (event.textDelta) response.write(`event: text\ndata: ${JSON.stringify(event.textDelta)}\n\n`);
+  }
+} catch (error) {
+  if (!gone.signal.aborted) throw error;
 }
 ```
+
+<Language only="typescript">
+
+Aborting the signal ends the loop with an `AbortError`, which the example ignores.
+
+</Language>
 
 To start a turn without reading it at all, use `agent.client.dispatch`, which returns its turn ID. <Language only="python">`agent.client.wait_turn`</Language><Language only="typescript">`agent.client.waitTurn`</Language> waits for that turn to finish or suspend.
 
@@ -306,7 +316,7 @@ async for event in agent.client.subscribe_stream(
 const events = agent.client.subscribeStream(session.instanceId, {
   afterSeq: cursor,
   snapshot: true,
-  signal: gone.signal,
+  signal: gone.signal, // aborted when the page closes, as above
 });
 for await (const event of events) {
   if (event.type === "instance.subscribed") {
