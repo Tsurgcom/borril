@@ -604,8 +604,9 @@ export interface RegisterHooksOptions {
 /** Options of `client.close`. */
 export interface CloseOptions {
   /**
-   * Milliseconds to wait for running handlers and callbacks before closing the transport. Defaults
-   * to 2000. One that ignores its abort signal keeps running after this.
+   * Milliseconds to wait for running handlers and callbacks, and then again for a shared daemon to
+   * let go of this host. Defaults to 2000. A handler that ignores its abort signal keeps running
+   * after this.
    */
   drainTimeoutMs?: number;
 }
@@ -2076,9 +2077,10 @@ export abstract class BorrilConnection {
    *
    * Aborts the signal of every running tool, gate and hook handler, waits for handlers and
    * callbacks to finish, fails pending requests and subscribers, and stops a private `borrild`
-   * process started by `local()`. Safe to call more than once.
+   * process started by `local()`. On a shared daemon it resolves once the daemon has let go of this
+   * host, so the application can connect again at once. Safe to call more than once.
    *
-   * @param options How long to wait for running handlers.
+   * @param options How long to wait for running handlers and for a shared daemon.
    */
   async close(options: CloseOptions = {}): Promise<void> {
     this.#opening = null;
@@ -2102,10 +2104,10 @@ export abstract class BorrilConnection {
         this.#activeTools.clear();
         this.#activeCallbacks.clear();
 
-        await this.#finishLink();
+        await this.#finishLink(drainTimeoutMs);
         this._failPendingAndCloseSubscribers(new BorrilError("BorrilClient closed"));
         await this.#restoring;
-        await this.#finishLink();
+        await this.#finishLink(drainTimeoutMs);
         this._disconnected = null;
         await this.#stopProcess();
         await this.#readerDone;
@@ -2823,12 +2825,15 @@ export abstract class BorrilConnection {
     }
   }
 
-  async #finishLink(): Promise<void> {
+  async #finishLink(drainTimeoutMs: number): Promise<void> {
     const link = this.#link;
     this.#link = null;
     this._writer = null;
     if (link === null) return;
     await link.finish();
+    if (this._managedProcess === null && !link.ended) {
+      await settledWithin(this.#readerDone, drainTimeoutMs);
+    }
     if (this._managedProcess === null || !this._managed.stdio) link.destroy();
   }
 

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, writeFileSync } from "node:fs";
+import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { type TestContext, test } from "node:test";
@@ -25,6 +26,7 @@ import {
   ResumeDecision,
   s,
   Template,
+  tool,
 } from "../src/index.ts";
 import {
   BORRILD_BIN,
@@ -376,6 +378,31 @@ test("a socket left by a killed daemon does not block a new one", async (t) => {
   const client = localClient(t, { socket });
   await client.connect();
   assert.equal((await client.daemonStats()).status, "ok");
+});
+
+test("close waits until the daemon lets go of the host", async (t) => {
+  const daemon = await spawnBorrild(t);
+  const slow = join(tempDir(t), "slow.sock");
+  const relay = createServer({ allowHalfOpen: true }, (client) => {
+    const upstream = connect({ path: daemon.socket, allowHalfOpen: true });
+    client.on("data", (chunk) => upstream.write(chunk));
+    client.on("end", () => setTimeout(() => upstream.end(), 300));
+    for (const socket of [client, upstream]) socket.on("error", () => undefined);
+    upstream.pipe(client);
+  });
+  relay.listen(slow);
+  await once(relay, "listening");
+  t.after(() => relay.close());
+  for (let round = 0; round < 2; round += 1) {
+    const client = BorrilClient.connectUds(slow, { hostId: "app" });
+    client.addTool(tool({ name: "t", description: "t", params: {}, run: () => "ok" }));
+    try {
+      await client.connect();
+      assert.equal((await client.daemonStats()).status, "ok");
+    } finally {
+      await client.close();
+    }
+  }
 });
 
 test("printing a provider hides its credentials", () => {

@@ -442,7 +442,7 @@ async function serveStdio(agent: Agent, readFd: number, writeFd: number): Promis
   const writable = new Socket({ fd: writeFd, readable: false, writable: true });
   let gone = false;
   const leave = () => {
-    gone = true;
+    if (!writable.writableEnded) gone = true;
   };
   const interrupt = () => {
     gone = true;
