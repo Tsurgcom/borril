@@ -1708,12 +1708,13 @@ class BorrilClient:
         Cancels in-flight host callbacks and tool, gate and hook handlers,
         waits up to `drain_timeout` seconds for them to finish, stops the
         reader, fails pending requests and subscribers with `ConnectionError`,
-        and stops a private `borrild` process started by `local()`. Safe to
-        call more than once.
+        and stops a private `borrild` process started by `local()`. On a shared
+        daemon it returns once the daemon has let go of this host, so the
+        application can connect again at once. Safe to call more than once.
 
         Args:
-            drain_timeout: Seconds to wait for cancelled callbacks before
-                closing the transport.
+            drain_timeout: Seconds to wait for cancelled callbacks, and then
+                again for a shared daemon to let go of this host.
         """
         async with self._close_lock:
             self._closing = True
@@ -1758,6 +1759,10 @@ class BorrilClient:
                     try:
                         if self._writer.can_write_eof():
                             self._writer.write_eof()
+                            if self._managed_proc is None and self._reader is not None:
+                                await asyncio.wait_for(
+                                    self._read_to_end(self._reader), drain_timeout
+                                )
                     except Exception:
                         pass
                     self._writer.close()
@@ -1802,6 +1807,11 @@ class BorrilClient:
                 except asyncio.CancelledError:
                     pass
                 self._stderr_task = None
+
+    @staticmethod
+    async def _read_to_end(reader: asyncio.StreamReader) -> None:
+        while await reader.read(65536):
+            pass
 
     async def register_provider(self, spec: ProviderSpec) -> dict[str, Any]:
         """Registers a provider with the connected daemon and keeps it for reconnects.

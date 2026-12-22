@@ -550,6 +550,48 @@ class TestSdkHardeningAndAgentDxE2E(unittest.IsolatedAsyncioTestCase):
             proc.send_signal(signal.SIGTERM)
             await asyncio.wait_for(proc.wait(), timeout=5.0)
 
+    async def test_close_waits_until_the_daemon_lets_go_of_the_host(self) -> None:
+        name = f"borril_py_close_{uuid.uuid4().hex}"
+        sock = Path(tempfile.gettempdir()) / f"{name}.sock"
+        slow = Path(tempfile.gettempdir()) / f"{name}_slow.sock"
+        proc = await spawn_borrild(sock)
+
+        async def copy(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter, delay: float
+        ) -> None:
+            while data := await reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+            await asyncio.sleep(delay)
+            writer.write_eof()
+
+        async def relay(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            up_reader, up_writer = await asyncio.open_unix_connection(sock)
+            await asyncio.gather(
+                copy(reader, up_writer, 0.3), copy(up_reader, writer, 0.0)
+            )
+            up_writer.close()
+            writer.close()
+
+        server = await asyncio.start_unix_server(relay, slow)
+        try:
+            for _ in range(2):
+                client = BorrilClient.connect_uds(slow, host_id="app")
+
+                @client.tool(description="t")
+                async def t(x: str) -> dict:
+                    return {"ok": x}
+
+                async with client:
+                    await client.daemon_stats()
+        finally:
+            server.close()
+            slow.unlink(missing_ok=True)
+            proc.send_signal(signal.SIGTERM)
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+
     async def test_uds_subscribe_stream_and_rpc_timeout(self) -> None:
         step1_sse = (
             "event: message_start\n"
