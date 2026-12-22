@@ -747,10 +747,10 @@ pub enum PreparedAudio {
 
 fn audio_format_for_media_type(media_type: &str) -> Option<&'static str> {
     match media_type.trim().to_ascii_lowercase().as_str() {
-        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+        "audio/wav" | "audio/x-wav" | "audio/wave" | "audio/vnd.wave" => Some("wav"),
         "audio/mpeg" | "audio/mp3" => Some("mp3"),
         "audio/ogg" => Some("ogg"),
-        "audio/flac" => Some("flac"),
+        "audio/flac" | "audio/x-flac" => Some("flac"),
         "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some("mp4"),
         "audio/webm" => Some("webm"),
         _ => None,
@@ -2135,6 +2135,22 @@ pub(crate) fn lowest_reasoning_effort(supported: &[String]) -> &'static str {
 mod tests {
     use super::*;
     use reqwest::StatusCode;
+
+    #[test]
+    fn audio_types_that_python_guesses_from_file_names_are_sent() {
+        for (media_type, expected) in [
+            ("audio/x-flac", "flac"),
+            ("audio/x-wav", "wav"),
+            ("audio/vnd.wave", "wav"),
+        ] {
+            let PreparedAudio::Ready { format, .. } =
+                prepare_audio_block(media_type, "UklGRg==", 1024)
+            else {
+                panic!("{media_type} was omitted");
+            };
+            assert_eq!(format, expected);
+        }
+    }
 
     #[test]
     fn strict_json_schema_rejects_optional_params_and_normalizes_nested_combinators() {
