@@ -213,7 +213,7 @@ function HomePage() {
             </div>
             <LineChart chart="growth" className="m-0" />
           </section>
-          <section className={section}>
+          <section className="border-t pt-16 md:pt-28">
             <div className="grid items-end gap-x-20 gap-y-5 lg:grid-cols-2">
               <h2 className={heading}>What does Borril do?</h2>
               <div className="space-y-5 leading-relaxed">
@@ -233,7 +233,7 @@ function HomePage() {
             </div>
             <ChatDemo />
           </section>
-          <section className={`${section} ${pair} lg:grid-cols-[5fr_4fr]`}>
+          <section className={`py-16 md:py-28 ${pair} lg:grid-cols-[5fr_4fr]`}>
             <div className="space-y-5 leading-relaxed lg:order-last">
               <h2 className={heading}>One runtime, 100 users</h2>
               <p>
