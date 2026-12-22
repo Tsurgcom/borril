@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { inspect } from "node:util";
+import { type ConstructorOptions, type OptionNames, refuseUnknownOptions } from "./options.ts";
 import { brand, hasBrand } from "./schema.ts";
 import { BorrilValueError } from "./wire.ts";
 
@@ -20,6 +21,21 @@ const PATHS = {
   root: "--sandbox-root",
   bwrap: "--sandbox-bwrap",
 } as const;
+
+const OPTION_NAMES: OptionNames<ConstructorOptions<typeof Sandbox>> = {
+  network: true,
+  cpuSecs: true,
+  memoryMib: true,
+  maxProcs: true,
+  maxFileMib: true,
+  maxOpenFiles: true,
+  quotaMib: true,
+  expireDays: true,
+  cgroup: true,
+  root: true,
+  bwrap: true,
+  readOnlyPaths: true,
+};
 
 const OWNED_PATHS = ["/proc", "/dev", "/workspace"];
 
@@ -167,6 +183,7 @@ export class Sandbox {
       readOnlyPaths?: readonly (string | URL)[];
     } = {},
   ) {
+    refuseUnknownOptions("Sandbox", options, OPTION_NAMES);
     const readOnlyPaths: unknown = options.readOnlyPaths ?? [];
     if (!Array.isArray(readOnlyPaths)) {
       throw new TypeError("readOnlyPaths must be a list of paths");

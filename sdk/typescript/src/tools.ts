@@ -1,3 +1,4 @@
+import { type OptionNames, refuseUnknownOptions } from "./options.ts";
 import {
   brand,
   checkFields,
@@ -138,6 +139,23 @@ export interface AnyToolDefinition extends ToolOptions {
 /** A tool, or a definition as `tool` takes it. */
 export type ToolSource = AnyTool | AnyToolDefinition;
 
+const OPTION_NAMES: OptionNames<ToolOptions> = {
+  name: true,
+  description: true,
+  paramsSchema: true,
+  concurrency: true,
+  trust: true,
+  deferred: true,
+  timeoutMs: true,
+  permission: true,
+  approval: true,
+};
+const DEFINITION_NAMES: OptionNames<AnyToolDefinition> = {
+  ...OPTION_NAMES,
+  params: true,
+  run: true,
+};
+
 const PERMISSION_ALIASES: ReadonlyMap<string, Permission> = new Map([
   ["never", Permission.ALLOW],
   ["on_request", Permission.ASK_IF_MUTATING],
@@ -227,6 +245,7 @@ export class Tool<Args = Record<string, unknown>, Result = unknown> {
     }
     const { params, paramsSchema } = definition;
     refuseMisplacedSchema(definition);
+    refuseUnknownOptions(`tool '${definition.name}'`, definition, DEFINITION_NAMES);
     const raw = (params === undefined || params === null) && isObject(paramsSchema);
     this.name = definition.name;
     this.description = (definition.description || definition.name).trim();
@@ -448,6 +467,7 @@ export function tool(source: ToolSource, options: ToolOptions = {}): AnyTool {
   if (!isTool(source)) {
     return new Tool<unknown, unknown>(source);
   }
+  refuseUnknownOptions("tool", options, OPTION_NAMES);
   const changed = Object.fromEntries(
     Object.entries(options).filter(([, value]) => value !== undefined && value !== null),
   ) as ToolOptions;

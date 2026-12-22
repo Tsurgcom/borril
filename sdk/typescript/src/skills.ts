@@ -3,6 +3,7 @@ import { lstatSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { inspect, isDeepStrictEqual } from "node:util";
+import { type OptionNames, refuseUnknownOptions } from "./options.ts";
 import { brand, hasBrand, shown } from "./schema.ts";
 import { BorrilNotFoundError, BorrilValueError, isObject } from "./wire.ts";
 
@@ -47,6 +48,14 @@ export interface SkillOptions {
    */
   readonly resources?: Readonly<Record<string, string>> | null;
 }
+
+const OPTION_NAMES: OptionNames<SkillOptions> = {
+  name: true,
+  description: true,
+  instructions: true,
+  version: true,
+  resources: true,
+};
 
 /**
  * Instructions the agent can follow for one kind of task.
@@ -113,6 +122,7 @@ export class Skill {
           `a directory, got ${shown(options)}`,
       );
     }
+    refuseUnknownOptions("Skill", options, OPTION_NAMES);
     for (const field of ["name", "description", "instructions"] as const) {
       if (!strip(String(options[field] ?? ""))) {
         throw new BorrilValueError(`skill ${field} must not be empty`);

@@ -1,3 +1,4 @@
+import { type OptionNames, refuseUnknownOptions } from "./options.ts";
 import { brand, hasBrand, type JsonSchema, repr, shown } from "./schema.ts";
 import {
   type AnyTool,
@@ -79,6 +80,23 @@ export interface CommandOptions {
   readonly argHint?: string | null;
 }
 
+const OPTION_NAMES: OptionNames<CommandOptions> = {
+  kind: true,
+  description: true,
+  prompt: true,
+  skill: true,
+  handler: true,
+  argHint: true,
+};
+const PROMPT_NAMES: OptionNames<Parameters<typeof Command.prompt>[2] & object> = {
+  description: true,
+  argHint: true,
+};
+const SKILL_NAMES: OptionNames<Parameters<typeof Command.skill>[2] & object> = {
+  description: true,
+};
+const UI_NAMES: OptionNames<Parameters<typeof Command.ui>[1] & object> = { description: true };
+
 /**
  * A slash command users can type in a chat interface.
  *
@@ -124,6 +142,7 @@ export class Command {
           "Command.prompt, Command.skill, Command.ui and command() set it",
       );
     }
+    refuseUnknownOptions(`command '${name}'`, options, OPTION_NAMES);
     this.name = name;
     this.kind = options.kind;
     this.description = options.description ?? "";
@@ -148,6 +167,7 @@ export class Command {
     instructions: string,
     options: { readonly description?: string | null; readonly argHint?: string | null } = {},
   ): Command {
+    refuseUnknownOptions("Command.prompt", options, PROMPT_NAMES);
     const { description, argHint = "[message]" } = options;
     return new Command(name, { kind: "prompt", description, prompt: instructions, argHint });
   }
@@ -167,6 +187,7 @@ export class Command {
     skill: string,
     options: { readonly description?: string | null } = {},
   ): Command {
+    refuseUnknownOptions("Command.skill", options, SKILL_NAMES);
     return new Command(name, { kind: "skill", description: options.description, skill });
   }
 
@@ -178,6 +199,7 @@ export class Command {
    * @returns The command.
    */
   static ui(name: string, options: { readonly description?: string | null } = {}): Command {
+    refuseUnknownOptions("Command.ui", options, UI_NAMES);
     return new Command(name, { kind: "ui", description: options.description });
   }
 
@@ -235,6 +257,15 @@ export interface RawCommandDefinition<Result>
   /** Placeholder a menu shows after the name. */
   readonly argHint?: string | null;
 }
+
+const DEFINITION_NAMES: OptionNames<CommandDefinition<ToolParams, unknown>> = {
+  name: true,
+  description: true,
+  params: true,
+  paramsSchema: true,
+  argHint: true,
+  run: true,
+};
 
 /**
  * Makes a slash command that runs a function when the user types it.
@@ -294,6 +325,7 @@ export function command(definition: CommandDefinition<ToolParams, unknown>): Com
   }
   const { name, description, argHint, params, paramsSchema, run } = definition;
   requireName(name);
+  refuseUnknownOptions(`command '${name}'`, definition, DEFINITION_NAMES);
   const handler = new Tool<unknown, unknown>({
     name: HANDLER_TOOL_PREFIX + name.replace(/[-.]/g, "_"),
     description: description || name,

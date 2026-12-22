@@ -10,6 +10,7 @@ import {
   REJECT_OPTION,
 } from "./dialogs.ts";
 import { Cost, Suspended, type TurnReply, Usage } from "./events.ts";
+import { type OptionNames, refuseUnknownOptions } from "./options.ts";
 import {
   formatUsage,
   printHistory,
@@ -71,6 +72,15 @@ export interface ReplOptions {
   /** Reads one input line. By default lines come from standard input. */
   inputFn?: InputFunction | null | undefined;
 }
+
+const OPTION_NAMES: OptionNames<ReplOptions> = {
+  session: true,
+  reasoning: true,
+  tools: true,
+  usage: true,
+  out: true,
+  inputFn: true,
+};
 
 class StandardInput {
   #lines: string[] = [];
@@ -226,6 +236,7 @@ export class Repl {
    * @param options The session, what to show, and where input and output go.
    */
   constructor(agent: Agent, options: ReplOptions = {}) {
+    refuseUnknownOptions("Repl", options, OPTION_NAMES);
     this.agent = agent;
     this.session = agent.session(options.session || freshKey());
     this.printer = new TerminalPrinter(options.out, {

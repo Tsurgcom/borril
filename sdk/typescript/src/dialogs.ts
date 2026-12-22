@@ -1,3 +1,4 @@
+import { type ConstructorOptions, type OptionNames, refuseUnknownOptions } from "./options.ts";
 import { isObject, wireOptionalText, wireText } from "./wire.ts";
 
 export { CONFIRMATION_REQUIRED_CODE } from "./wire.ts";
@@ -32,6 +33,31 @@ export const MAX_BODY_CHARS = 8_000;
 /** @internal */
 export const MAX_QUESTION_CHARS = 500;
 
+const OPTION_NAMES: OptionNames<ConstructorOptions<typeof DialogOption>> = {
+  id: true,
+  label: true,
+  description: true,
+};
+const QUESTION_NAMES: OptionNames<ConstructorOptions<typeof DialogQuestion>> = {
+  id: true,
+  text: true,
+  options: true,
+  multiSelect: true,
+  allowFreeText: true,
+  recommended: true,
+};
+const DIALOG_NAMES: OptionNames<ConstructorOptions<typeof Dialog>> = {
+  id: true,
+  title: true,
+  body: true,
+  questions: true,
+};
+const ANSWER_NAMES: OptionNames<ConstructorOptions<typeof DialogAnswer>> = {
+  questionId: true,
+  selected: true,
+  text: true,
+};
+
 function list(value: unknown): readonly unknown[] {
   return Array.isArray(value) ? value : [];
 }
@@ -57,6 +83,7 @@ export class DialogOption {
    * @param fields.description What choosing it means.
    */
   constructor(fields: { id: string; label: string; description?: string | null }) {
+    refuseUnknownOptions("DialogOption", fields, OPTION_NAMES);
     this.id = fields.id;
     this.label = fields.label;
     this.description = fields.description ?? null;
@@ -110,6 +137,7 @@ export class DialogQuestion {
     allowFreeText?: boolean;
     recommended?: string | null;
   }) {
+    refuseUnknownOptions("DialogQuestion", fields, QUESTION_NAMES);
     this.id = fields.id;
     this.text = fields.text;
     this.options = [...fields.options];
@@ -167,6 +195,7 @@ export class Dialog {
     body?: string;
     questions?: readonly DialogQuestion[];
   }) {
+    refuseUnknownOptions("Dialog", fields, DIALOG_NAMES);
     this.id = fields.id;
     this.title = fields.title;
     this.body = fields.body ?? "";
@@ -216,6 +245,7 @@ export class DialogAnswer {
    * @param fields.text The person's own words, when the question allows them.
    */
   constructor(fields: { questionId: string; selected?: readonly string[]; text?: string | null }) {
+    refuseUnknownOptions("DialogAnswer", fields, ANSWER_NAMES);
     this.questionId = fields.questionId;
     this.selected = [...(fields.selected ?? [])];
     this.text = fields.text ?? null;

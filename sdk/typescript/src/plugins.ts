@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
+import { type OptionNames, refuseUnknownOptions } from "./options.ts";
 import { brand, hasBrand, repr, shown } from "./schema.ts";
 import {
   decodeUtf8,
@@ -51,6 +52,14 @@ export interface PluginOptions {
   /** One-line description shown in `registryList`. */
   readonly description?: string | null;
 }
+
+const PLUGIN_NAMES: OptionNames<PluginOptions> = {
+  tools: true,
+  skills: true,
+  pinnedSkills: true,
+  instructions: true,
+  description: true,
+};
 
 /**
  * A named bundle of tools, skills and instructions that agents enable.
@@ -112,6 +121,7 @@ export class Plugin {
     if (typeof name !== "string") {
       throw new TypeError(`a plugin needs a name first, got ${shown(name)}`);
     }
+    refuseUnknownOptions("Plugin", options, PLUGIN_NAMES);
     if (!Array.isArray(options.tools ?? [])) {
       throw new TypeError(`plugin tools must be an array, got ${shown(options.tools)}`);
     }
@@ -271,6 +281,14 @@ export interface WasmPluginOptions {
   readonly maxConcurrency?: number | null;
 }
 
+const WASM_NAMES: OptionNames<WasmPluginOptions> = {
+  fuel: true,
+  memoryMb: true,
+  timeoutMs: true,
+  maxOutputBytes: true,
+  maxConcurrency: true,
+};
+
 /**
  * A plugin compiled to WebAssembly, loaded and run by the daemon.
  *
@@ -323,6 +341,7 @@ export class WasmPlugin {
    *   checked by the daemon, which makes the load fail with `BorrilRpcError`.
    */
   constructor(path: string | URL, options: WasmPluginOptions = {}) {
+    refuseUnknownOptions("WasmPlugin", options, WASM_NAMES);
     this.path = resolve(expandUser(pathString(path)));
     const limits: Record<string, number> = {};
     for (const [key, name, unit] of [
@@ -393,6 +412,18 @@ export interface McpServerOptions {
   readonly timeoutMs?: number | null;
 }
 
+const MCP_NAMES: OptionNames<McpServerOptions> = {
+  tools: true,
+  command: true,
+  args: true,
+  env: true,
+  cwd: true,
+  url: true,
+  headers: true,
+  trusted: true,
+  timeoutMs: true,
+};
+
 /**
  * An MCP server the daemon connects to, whose tools agents can use.
  *
@@ -460,6 +491,7 @@ export class McpServer {
     if (typeof name !== "string") {
       throw new TypeError(`an MCP server needs a name first, got ${shown(name)}`);
     }
+    refuseUnknownOptions("McpServer", options, MCP_NAMES);
     if (!isObject(options?.tools)) {
       throw new TypeError(
         'an MCP server needs tools, an object such as { search: "read", create: "ask" }',

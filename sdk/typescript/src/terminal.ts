@@ -1,5 +1,6 @@
 import { isToolApproval } from "./dialogs.ts";
 import type { AgentEvent, Cost, Suspended, Usage } from "./events.ts";
+import { type OptionNames, refuseUnknownOptions } from "./options.ts";
 import { isObject } from "./wire.ts";
 
 const RESET = "\u001b[0m";
@@ -50,6 +51,13 @@ export interface TerminalPrinterOptions {
    */
   color?: boolean | null | undefined;
 }
+
+const OPTION_NAMES: OptionNames<TerminalPrinterOptions> = {
+  reasoning: true,
+  tools: true,
+  usage: true,
+  color: true,
+};
 
 /**
  * Removes terminal escape sequences and control characters from text.
@@ -168,6 +176,7 @@ export class TerminalPrinter {
    * @param options What to show.
    */
   constructor(out: TextOutput | null = null, options: TerminalPrinterOptions = {}) {
+    refuseUnknownOptions("TerminalPrinter", options, OPTION_NAMES);
     this.out = out ?? process.stdout;
     this.reasoning = options.reasoning ?? true;
     this.tools = options.tools ?? true;

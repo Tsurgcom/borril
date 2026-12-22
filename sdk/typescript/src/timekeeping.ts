@@ -1,4 +1,5 @@
 import { roundHalfEven } from "./limits.ts";
+import { type ConstructorOptions, type OptionNames, refuseUnknownOptions } from "./options.ts";
 import { BorrilValueError } from "./wire.ts";
 
 /**
@@ -6,6 +7,21 @@ import { BorrilValueError } from "./wire.ts";
  * or `"1d"`.
  */
 export type Duration = number | `${number}${"ms" | "s" | "m" | "h" | "d"}`;
+
+const PROACTIVE_NAMES: OptionNames<ConstructorOptions<typeof Proactive>> = {
+  instructions: true,
+  every: true,
+  activeHours: true,
+  maxPerDay: true,
+  heartbeatDoc: true,
+};
+const TIME_NAMES: OptionNames<ConstructorOptions<typeof TimeSettings>> = {
+  scheduling: true,
+  timestamps: true,
+  timezone: true,
+  turnBudget: true,
+  proactive: true,
+};
 
 const UNIT_MS: Readonly<Record<string, number>> = {
   ms: 1,
@@ -103,6 +119,7 @@ export class Proactive {
       heartbeatDoc?: string | null;
     } = {},
   ) {
+    refuseUnknownOptions("Proactive", options, PROACTIVE_NAMES);
     this.instructions = options.instructions ?? "";
     this.every = options.every ?? null;
     this.activeHours = options.activeHours ?? null;
@@ -208,6 +225,7 @@ export class TimeSettings {
       proactive?: Proactive | null;
     } = {},
   ) {
+    refuseUnknownOptions("TimeSettings", options, TIME_NAMES);
     this.scheduling = options.scheduling ?? false;
     this.timestamps = options.timestamps ?? true;
     this.timezone = options.timezone ?? null;

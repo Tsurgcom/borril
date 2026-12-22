@@ -13,6 +13,7 @@ import {
   usdToWire,
   wrapUpToWire,
 } from "./limits.ts";
+import { type ConstructorOptions, type OptionNames, refuseUnknownOptions } from "./options.ts";
 import { type PromptChoice, promptToWire } from "./prompts.ts";
 import { brand, hasBrand, jsonSchemaOf, shown } from "./schema.ts";
 import type { TimeSettings } from "./timekeeping.ts";
@@ -40,6 +41,145 @@ export type Init<T, Required extends keyof T, Optional extends keyof T = never> 
   Required
 > & {
   [K in keyof Pick<T, Optional>]?: T[K] | null;
+};
+
+const PART_NAMES: OptionNames<ConstructorOptions<typeof ContentPart>> = {
+  type: true,
+  text: true,
+  mediaType: true,
+  dataOrUrl: true,
+  filename: true,
+};
+const MEDIA_NAMES: OptionNames<MediaOptions> = { mediaType: true };
+const DOCUMENT_NAMES: OptionNames<DocumentOptions> = { mediaType: true, filename: true };
+const MODEL_NAMES: OptionNames<ConstructorOptions<typeof ModelRef>> = {
+  provider: true,
+  model: true,
+  reasoningEffort: true,
+};
+const POLICY_NAMES: OptionNames<ConstructorOptions<typeof ModelPolicy>> = {
+  primary: true,
+  utility: true,
+  fallback: true,
+};
+const PRICING_NAMES: OptionNames<ConstructorOptions<typeof ModelPricing>> = {
+  inputPerMtokUsd: true,
+  cachedReadPerMtokUsd: true,
+  cacheWritePerMtokUsd: true,
+  outputPerMtokUsd: true,
+  reasoningPerMtokUsd: true,
+};
+const PROVIDER_NAMES: OptionNames<ConstructorOptions<typeof ProviderSpec>> = {
+  id: true,
+  kind: true,
+  baseUrl: true,
+  apiKey: true,
+  apiKeyEnv: true,
+  maxTokens: true,
+  extraHeaders: true,
+  extraBody: true,
+  pricing: true,
+  replies: true,
+};
+const PORT_NAMES: OptionNames<ConstructorOptions<typeof Port>> = {
+  id: true,
+  streamMode: true,
+  outputSchema: true,
+  hasVerifierGate: true,
+  maxGateRetries: true,
+  reasoningEffort: true,
+};
+const BUDGET_NAMES: OptionNames<ConstructorOptions<typeof BudgetPolicy>> = {
+  maxStepsPerTurn: true,
+  maxTurnSpendUsd: true,
+  maxTurnModelCalls: true,
+  wrapUpWarningAt: true,
+  wrapUpAllowanceUsd: true,
+  wrapUpSteps: true,
+  wrapUpNoticeAmounts: true,
+  maxModelRetries: true,
+  maxContextTokens: true,
+  compactAtTokens: true,
+  idleEvictMs: true,
+  compactReserveTokens: true,
+  compactKeepRecentTokens: true,
+  compactionEnabled: true,
+  compactAheadPercent: true,
+  idleCompactionMinTokens: true,
+};
+const SLOT_NAMES: OptionNames<ConstructorOptions<typeof CoreProfileSlot>> = {
+  name: true,
+  maxEntries: true,
+  maxEntryChars: true,
+};
+const PROFILE_NAMES: OptionNames<ConstructorOptions<typeof CoreProfileSchema>> = {
+  maxTotalChars: true,
+  slots: true,
+};
+const NOTEBOOK_NAMES: OptionNames<ConstructorOptions<typeof NotebookConfig>> = {
+  maxFileBytes: true,
+  maxTotalBytes: true,
+  maxFiles: true,
+  maxPinnedBytes: true,
+  routeUploadsOverBytes: true,
+  expandMacros: true,
+  sendFile: true,
+};
+const TEMPLATE_NAMES: OptionNames<ConstructorOptions<typeof Template>> = {
+  id: true,
+  persona: true,
+  modelPolicy: true,
+  ports: true,
+  version: true,
+  pinnedSkills: true,
+  availableSkills: true,
+  allowedTools: true,
+  allowedMounts: true,
+  allowedSubagents: true,
+  maxSubagentDepth: true,
+  manageSubagents: true,
+  coreProfileSchema: true,
+  budgetPolicy: true,
+  gateTimeoutMs: true,
+  autoRecallVault: true,
+  autoRecallLimit: true,
+  backgroundReview: true,
+  time: true,
+  plugins: true,
+  purpose: true,
+  basePrompt: true,
+  projectInstructions: true,
+  environment: true,
+  surface: true,
+  notebook: true,
+};
+const SUSPEND_NAMES: OptionNames<SuspendOptions & ConstructorOptions<typeof SuspendResult>> = {
+  kind: true,
+  prompt: true,
+  payload: true,
+  interactionId: true,
+  onSteer: true,
+};
+const GATE_NAMES: OptionNames<ConstructorOptions<typeof GateResult>> = {
+  passed: true,
+  normalizedOutput: true,
+  diagnostics: true,
+  retryable: true,
+};
+const GATE_FAIL_NAMES: OptionNames<Parameters<typeof GateResult.fail>[1] & object> = {
+  retryable: true,
+};
+const DECISION_NAMES: OptionNames<ConstructorOptions<typeof ResumeDecision>> = {
+  kind: true,
+  editedArgs: true,
+  source: true,
+  reason: true,
+  mode: true,
+  answers: true,
+  forSession: true,
+};
+const REJECT_NAMES: OptionNames<Parameters<typeof ResumeDecision.reject>[1] & object> = {
+  source: true,
 };
 
 function int(value: unknown): number {
@@ -1344,6 +1484,7 @@ export class ContentPart {
    * @param options The part's kind and content.
    */
   constructor(options: Init<ContentPart, "type", "text" | "mediaType" | "dataOrUrl" | "filename">) {
+    refuseUnknownOptions("ContentPart", options, PART_NAMES);
     this.type = options.type;
     this.text = options.text ?? null;
     this.mediaType = options.mediaType ?? null;
@@ -1369,6 +1510,7 @@ export class ContentPart {
    * @returns An image `ContentPart`.
    */
   static imageUrl(url: string | URL, options: MediaOptions = {}): ContentPart {
+    refuseUnknownOptions("ContentPart.imageUrl", options, MEDIA_NAMES);
     return new ContentPart({
       type: "image",
       mediaType: options.mediaType ?? "image/png",
@@ -1386,6 +1528,7 @@ export class ContentPart {
    * @throws {BorrilNotFoundError} The file does not exist.
    */
   static imageFile(path: string | URL, options: MediaOptions = {}): ContentPart {
+    refuseUnknownOptions("ContentPart.imageFile", options, MEDIA_NAMES);
     const file = readPart(path);
     return new ContentPart({
       type: "image",
@@ -1402,6 +1545,7 @@ export class ContentPart {
    * @returns An image `ContentPart` holding the base64-encoded bytes.
    */
   static imageBytes(data: Uint8Array, options: MediaOptions = {}): ContentPart {
+    refuseUnknownOptions("ContentPart.imageBytes", options, MEDIA_NAMES);
     return new ContentPart({
       type: "image",
       mediaType: options.mediaType ?? "image/png",
@@ -1431,6 +1575,7 @@ export class ContentPart {
    * @throws {BorrilNotFoundError} The file does not exist.
    */
   static documentFile(path: string | URL, options: DocumentOptions = {}): ContentPart {
+    refuseUnknownOptions("ContentPart.documentFile", options, DOCUMENT_NAMES);
     const file = readPart(path);
     return new ContentPart({
       type: "document",
@@ -1449,6 +1594,7 @@ export class ContentPart {
    * @returns A document `ContentPart` holding the base64-encoded bytes.
    */
   static documentBytes(data: Uint8Array, options: DocumentOptions = {}): ContentPart {
+    refuseUnknownOptions("ContentPart.documentBytes", options, DOCUMENT_NAMES);
     return new ContentPart({
       type: "document",
       mediaType: options.mediaType ?? "application/pdf",
@@ -1467,6 +1613,7 @@ export class ContentPart {
    * @throws {BorrilNotFoundError} The file does not exist.
    */
   static audioFile(path: string | URL, options: MediaOptions = {}): ContentPart {
+    refuseUnknownOptions("ContentPart.audioFile", options, MEDIA_NAMES);
     const file = readPart(path);
     return new ContentPart({
       type: "audio",
@@ -1483,6 +1630,7 @@ export class ContentPart {
    * @returns An audio `ContentPart` holding the base64-encoded bytes.
    */
   static audioBytes(data: Uint8Array, options: MediaOptions = {}): ContentPart {
+    refuseUnknownOptions("ContentPart.audioBytes", options, MEDIA_NAMES);
     return new ContentPart({
       type: "audio",
       mediaType: options.mediaType ?? "audio/wav",
@@ -1545,6 +1693,7 @@ export class ModelRef {
    * @param options The provider, model and optional effort.
    */
   constructor(options: Init<ModelRef, "provider" | "model", "reasoningEffort">) {
+    refuseUnknownOptions("ModelRef", options, MODEL_NAMES);
     this.provider = options.provider;
     this.model = options.model;
     this.reasoningEffort = options.reasoningEffort ?? null;
@@ -1584,6 +1733,7 @@ export class ModelPolicy {
    * @param options The primary model and the optional utility and fallback models.
    */
   constructor(options: Init<ModelPolicy, "primary", "utility" | "fallback">) {
+    refuseUnknownOptions("ModelPolicy", options, POLICY_NAMES);
     this.primary = options.primary;
     this.utility = options.utility ?? null;
     this.fallback = options.fallback ?? null;
@@ -1631,6 +1781,7 @@ export class ModelPricing {
       "reasoningPerMtokUsd"
     >,
   ) {
+    refuseUnknownOptions("ModelPricing", options, PRICING_NAMES);
     this.inputPerMtokUsd = options.inputPerMtokUsd;
     this.cachedReadPerMtokUsd = options.cachedReadPerMtokUsd;
     this.cacheWritePerMtokUsd = options.cacheWritePerMtokUsd;
@@ -1728,6 +1879,7 @@ export class ProviderSpec {
       | "replies"
     >,
   ) {
+    refuseUnknownOptions("ProviderSpec", options, PROVIDER_NAMES);
     this.id = options.id;
     this.kind = options.kind;
     this.baseUrl = options.baseUrl ?? null;
@@ -1860,6 +2012,7 @@ export class Port {
       "streamMode" | "outputSchema" | "hasVerifierGate" | "maxGateRetries" | "reasoningEffort"
     >,
   ) {
+    refuseUnknownOptions("Port", options, PORT_NAMES);
     this.id = options.id;
     this.streamMode = options.streamMode ?? StreamMode.LIVE_TEXT;
     this.outputSchema = options.outputSchema ?? null;
@@ -1984,6 +2137,7 @@ export class BudgetPolicy {
       | "idleCompactionMinTokens"
     > = {},
   ) {
+    refuseUnknownOptions("BudgetPolicy", options, BUDGET_NAMES);
     this.maxStepsPerTurn = options.maxStepsPerTurn ?? null;
     this.maxTurnSpendUsd = options.maxTurnSpendUsd ?? null;
     this.maxTurnModelCalls = options.maxTurnModelCalls ?? null;
@@ -2052,6 +2206,7 @@ export class CoreProfileSlot {
    * @param options The slot's name and limits.
    */
   constructor(options: Init<CoreProfileSlot, "name", "maxEntries" | "maxEntryChars">) {
+    refuseUnknownOptions("CoreProfileSlot", options, SLOT_NAMES);
     this.name = options.name;
     this.maxEntries = options.maxEntries ?? 8;
     this.maxEntryChars = options.maxEntryChars ?? 240;
@@ -2080,6 +2235,7 @@ export class CoreProfileSchema {
    * @param options The slots and the total character budget.
    */
   constructor(options: Init<CoreProfileSchema, never, "maxTotalChars" | "slots"> = {}) {
+    refuseUnknownOptions("CoreProfileSchema", options, PROFILE_NAMES);
     this.maxTotalChars = options.maxTotalChars ?? 3200;
     this.slots = options.slots ?? [];
   }
@@ -2141,6 +2297,7 @@ export class NotebookConfig {
       | "sendFile"
     > = {},
   ) {
+    refuseUnknownOptions("NotebookConfig", options, NOTEBOOK_NAMES);
     this.maxFileBytes = options.maxFileBytes ?? null;
     this.maxTotalBytes = options.maxTotalBytes ?? null;
     this.maxFiles = options.maxFiles ?? null;
@@ -2451,6 +2608,7 @@ export class Template {
       | "notebook"
     >,
   ) {
+    refuseUnknownOptions("Template", options, TEMPLATE_NAMES);
     this.id = options.id;
     this.persona = options.persona;
     this.modelPolicy = options.modelPolicy;
@@ -2555,6 +2713,7 @@ export class SuspendResult {
   constructor(
     options: Init<SuspendResult, "interactionId" | "kind" | "prompt", "payload" | "onSteer">,
   ) {
+    refuseUnknownOptions("SuspendResult", options, SUSPEND_NAMES);
     this.interactionId = options.interactionId;
     this.kind = options.kind;
     this.prompt = options.prompt;
@@ -2618,6 +2777,7 @@ export class GateResult {
   constructor(
     options: Init<GateResult, "passed", "normalizedOutput" | "diagnostics" | "retryable">,
   ) {
+    refuseUnknownOptions("GateResult", options, GATE_NAMES);
     this.passed = options.passed;
     this.normalizedOutput = options.normalizedOutput ?? null;
     this.diagnostics = options.diagnostics ?? "";
@@ -2642,6 +2802,7 @@ export class GateResult {
    * @returns A failing `GateResult`.
    */
   static fail(diagnostics: string, options: { readonly retryable?: boolean } = {}): GateResult {
+    refuseUnknownOptions("GateResult.fail", options, GATE_FAIL_NAMES);
     return new GateResult({ passed: false, diagnostics, retryable: options.retryable });
   }
 
@@ -2710,6 +2871,7 @@ export class ResumeDecision {
       "editedArgs" | "source" | "reason" | "mode" | "answers" | "forSession"
     >,
   ) {
+    refuseUnknownOptions("ResumeDecision", options, DECISION_NAMES);
     this.kind = options.kind;
     this.editedArgs = options.editedArgs ?? null;
     this.source = options.source ?? "user";
@@ -2789,6 +2951,7 @@ export class ResumeDecision {
    * @returns The decision to pass to `Session.resume`.
    */
   static reject(reason: string, options: { readonly source?: string } = {}): ResumeDecision {
+    refuseUnknownOptions("ResumeDecision.reject", options, REJECT_NAMES);
     return new ResumeDecision({ kind: "reject", reason, source: options.source });
   }
 
@@ -2953,6 +3116,7 @@ export class ToolContext {
    * ```
    */
   suspend(options: SuspendOptions): SuspendResult {
+    refuseUnknownOptions("ToolContext.suspend", options, SUSPEND_NAMES);
     return new SuspendResult({
       interactionId: options.interactionId || `int_${randomUUID().replaceAll("-", "")}`,
       kind: options.kind,

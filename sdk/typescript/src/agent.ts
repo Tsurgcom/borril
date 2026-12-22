@@ -29,6 +29,7 @@ import {
   TurnReply,
 } from "./events.ts";
 import type { Limit, MoneyLimit, Profile } from "./limits.ts";
+import { type MethodOptionNames, type OptionNames, refuseUnknownOptions } from "./options.ts";
 import {
   isMcpServer,
   isPlugin,
@@ -226,6 +227,70 @@ export interface AgentReplOptions {
    * shows its status line. Defaults to `true`.
    */
   usage?: boolean;
+}
+
+const WAIT_NAMES: OptionNames<TurnWaitOptions> = { timeoutMs: true, signal: true };
+const RUN_NAMES: OptionNames<RunOptions> = {
+  ...WAIT_NAMES,
+  attachments: true,
+  hostTruth: true,
+  idempotencyKey: true,
+};
+const STREAM_NAMES: OptionNames<StreamOptions> = { ...RUN_NAMES, subscribeDeltas: true };
+const PRINT_NAMES: OptionNames<PrintOptions> = {
+  ...RUN_NAMES,
+  reasoning: true,
+  tools: true,
+  usage: true,
+  out: true,
+};
+
+const STREAM_METHODS: MethodOptionNames<TurnStream> = { cancel: { scope: true } };
+
+const SESSION_METHODS: MethodOptionNames<Session> = {
+  addPermissionRule: { scope: true },
+  removePermissionRule: { scope: true },
+  approveAlways: { ...WAIT_NAMES, scope: true },
+  approveForSession: WAIT_NAMES,
+  answer: WAIT_NAMES,
+  approvePlan: { ...WAIT_NAMES, mode: true },
+  switchModel: { confirm: true },
+  resetModel: { confirm: true },
+  stream: STREAM_NAMES,
+  run: RUN_NAMES,
+  print: PRINT_NAMES,
+  resumeStream: { ...WAIT_NAMES, subscribeDeltas: true },
+  resume: WAIT_NAMES,
+  submit: { ...WAIT_NAMES, idempotencyKey: true },
+  submitStream: { ...WAIT_NAMES, idempotencyKey: true, subscribeDeltas: true },
+  restoreFiles: { to: true, dryRun: true, force: true },
+  editStream: { ...WAIT_NAMES, attachments: true, hostTruth: true, subscribeDeltas: true },
+  edit: { ...WAIT_NAMES, attachments: true, hostTruth: true },
+  cancel: { scope: true },
+  history: { afterSeq: true, limit: true },
+  schedule: { at: true, delay: true, every: true },
+  checkProactive: { force: true },
+  resumeSubagent: { timeoutMs: true },
+  answerSubagent: { timeoutMs: true },
+  notebookPut: { pinned: true, expectedRev: true },
+  getArtifact: { byteOffset: true, maxBytes: true },
+};
+
+const AGENT_METHODS: MethodOptionNames<Agent> = {
+  session: { timezone: true },
+  stream: { ...STREAM_NAMES, session: true },
+  run: { ...RUN_NAMES, session: true },
+  print: { ...PRINT_NAMES, session: true },
+  ask: { ...WAIT_NAMES, session: true, stream: true, attachments: true },
+  repl: { session: true, reasoning: true, tools: true, usage: true },
+};
+
+function checkSessionOptions(method: keyof typeof SESSION_METHODS, options: unknown): void {
+  refuseUnknownOptions(`Session.${method}`, options, SESSION_METHODS[method]);
+}
+
+function checkAgentOptions(method: keyof typeof AGENT_METHODS, options: unknown): void {
+  refuseUnknownOptions(`Agent.${method}`, options, AGENT_METHODS[method]);
 }
 
 interface TurnRequest {
@@ -438,6 +503,7 @@ export class TurnStream implements AsyncIterableIterator<AgentEvent, undefined>,
    *   spawned; `"turn"` cancels only this turn.
    */
   async cancel(options: { scope?: "tree" | "turn" } = {}): Promise<void> {
+    refuseUnknownOptions("TurnStream.cancel", options, STREAM_METHODS.cancel);
     if (this._cancelled || this._terminalSeen) return;
     this._cancelled = true;
     if (this._starting === null) {
@@ -659,6 +725,7 @@ export class Session<Output = unknown> {
    * @throws {BorrilRpcError} The rule or the scope doesn't parse.
    */
   async addPermissionRule(rule: string, options: { scope?: RuleScope } = {}): Promise<boolean> {
+    checkSessionOptions("addPermissionRule", options);
     return this._agent.client.addPermissionRule(this.templateId, this.key, rule, {
       scope: options.scope ?? RuleScope.CONVERSATION,
     });
@@ -674,6 +741,7 @@ export class Session<Output = unknown> {
    * @throws {BorrilRpcError} The rule or the scope doesn't parse.
    */
   async removePermissionRule(rule: string, options: { scope?: RuleScope } = {}): Promise<boolean> {
+    checkSessionOptions("removePermissionRule", options);
     return this._agent.client.removePermissionRule(this.templateId, this.key, rule, {
       scope: options.scope ?? RuleScope.CONVERSATION,
     });
@@ -724,6 +792,7 @@ export class Session<Output = unknown> {
     rule: string,
     options: TurnWaitOptions & { scope?: RuleScope } = {},
   ): Promise<AgentReply<Output>> {
+    checkSessionOptions("approveAlways", options);
     const { scope, ...wait } = options;
     wait.signal?.throwIfAborted();
     const added = await this.addPermissionRule(rule, { scope });
@@ -761,6 +830,7 @@ export class Session<Output = unknown> {
     interactionId: string,
     options: TurnWaitOptions = {},
   ): Promise<AgentReply<Output>> {
+    checkSessionOptions("approveForSession", options);
     return this.resume(interactionId, ResumeDecision.approveForSession(), options);
   }
 
@@ -785,6 +855,7 @@ export class Session<Output = unknown> {
     answers: readonly DialogAnswer[],
     options: TurnWaitOptions = {},
   ): Promise<AgentReply<Output>> {
+    checkSessionOptions("answer", options);
     return this.resume(interactionId, ResumeDecision.answer(answers), options);
   }
 
@@ -805,6 +876,7 @@ export class Session<Output = unknown> {
     interactionId: string,
     options: TurnWaitOptions & { mode?: PermissionMode | null } = {},
   ): Promise<AgentReply<Output>> {
+    checkSessionOptions("approvePlan", options);
     const { mode, ...wait } = options;
     return this.resume(interactionId, ResumeDecision.approvePlan(mode ?? null), wait);
   }
@@ -843,6 +915,7 @@ export class Session<Output = unknown> {
     effort: ReasoningEffort | null = null,
     options: { confirm?: Confirmation | null } = {},
   ): Promise<ModelSwitch> {
+    checkSessionOptions("switchModel", options);
     return this._agent.client.switchModel(this.templateId, this.key, model, {
       effort,
       confirm: options.confirm,
@@ -871,6 +944,7 @@ export class Session<Output = unknown> {
    *   as with `switchModel`.
    */
   async resetModel(options: { confirm?: Confirmation | null } = {}): Promise<ModelSwitch> {
+    checkSessionOptions("resetModel", options);
     return this._agent.client.resetModel(this.templateId, this.key, options);
   }
 
@@ -897,6 +971,7 @@ export class Session<Output = unknown> {
    * ```
    */
   stream(message: unknown, options: StreamOptions = {}): TurnStream {
+    checkSessionOptions("stream", options);
     return this._turn({
       prepare: this._applyPendingTimezone,
       payload: this._normalizePayload(message),
@@ -923,6 +998,7 @@ export class Session<Output = unknown> {
    *   when that is an `s` schema or a Standard Schema.
    */
   async run(message: unknown, options: RunOptions = {}): Promise<AgentReply<Output>> {
+    checkSessionOptions("run", options);
     return this._collect(this.stream(message, { ...options, subscribeDeltas: false }));
   }
 
@@ -936,6 +1012,7 @@ export class Session<Output = unknown> {
    * @throws {BorrilSuspendedError} The turn is waiting for a person.
    */
   async print(message: unknown, options: PrintOptions = {}): Promise<AgentReply<Output>> {
+    checkSessionOptions("print", options);
     const { reasoning, tools, usage, out, ...turn } = options;
     const printer = new TerminalPrinter(out ?? null, {
       reasoning: reasoning ?? true,
@@ -962,6 +1039,7 @@ export class Session<Output = unknown> {
     decision: ResumeDecision,
     options: ResumeStreamOptions = {},
   ): TurnStream {
+    checkSessionOptions("resumeStream", options);
     return this._turn({
       resume: { interactionId, decision },
       subscribeDeltas: options.subscribeDeltas,
@@ -987,6 +1065,7 @@ export class Session<Output = unknown> {
     decision: ResumeDecision,
     options: TurnWaitOptions = {},
   ): Promise<AgentReply<Output>> {
+    checkSessionOptions("resume", options);
     return this._collect(
       this.resumeStream(interactionId, decision, { ...options, subscribeDeltas: false }),
     );
@@ -1027,6 +1106,7 @@ export class Session<Output = unknown> {
     line: string,
     options: SubmitOptions = {},
   ): Promise<AgentReply<Output> | CommandResult> {
+    checkSessionOptions("submit", options);
     const stream = this.submitStream(line, { ...options, subscribeDeltas: false });
     await stream.start();
     return stream.command ?? this._collect(stream);
@@ -1043,6 +1123,7 @@ export class Session<Output = unknown> {
    * @returns A stream of the turn's events.
    */
   submitStream(line: string, options: SubmitStreamOptions = {}): TurnStream {
+    checkSessionOptions("submitStream", options);
     return this._turn({
       prepare: this._applyPendingTimezone,
       payload: { message: line },
@@ -1150,6 +1231,7 @@ export class Session<Output = unknown> {
       force?: readonly string[] | null;
     } = {},
   ): Promise<RestorePlan> {
+    checkSessionOptions("restoreFiles", options);
     return this._agent.client.restoreFiles(this.instanceId, options);
   }
 
@@ -1166,6 +1248,7 @@ export class Session<Output = unknown> {
    * @returns The stream of the new turn.
    */
   editStream(turnId: string, message: unknown, options: EditStreamOptions = {}): TurnStream {
+    checkSessionOptions("editStream", options);
     return this._turn({
       prepare: this._applyPendingTimezone,
       payload: this._normalizePayload(message),
@@ -1196,6 +1279,7 @@ export class Session<Output = unknown> {
     message: unknown,
     options: EditOptions = {},
   ): Promise<AgentReply<Output>> {
+    checkSessionOptions("edit", options);
     return this._collect(this.editStream(turnId, message, { ...options, subscribeDeltas: false }));
   }
 
@@ -1222,6 +1306,7 @@ export class Session<Output = unknown> {
    * @throws {BorrilRpcError} The daemon rejected the request.
    */
   async cancel(options: { scope?: "tree" | "turn" } = {}): Promise<CancelResult> {
+    checkSessionOptions("cancel", options);
     return this._agent.client.cancel(this.instanceId, { scope: options.scope ?? "tree" });
   }
 
@@ -1246,6 +1331,7 @@ export class Session<Output = unknown> {
    * @returns The entries and the position to read the next page after.
    */
   async history(options: { afterSeq?: number; limit?: number } = {}): Promise<HistoryPage> {
+    checkSessionOptions("history", options);
     return this._agent.client.instanceHistory(this.instanceId, options);
   }
 
@@ -1274,6 +1360,7 @@ export class Session<Output = unknown> {
     message: unknown,
     options: { at?: Date | null; delay?: Duration | null; every?: Duration | null } = {},
   ): Promise<Schedule> {
+    checkSessionOptions("schedule", options);
     await this._applyPendingTimezone();
     return this._agent.client.scheduleCreate(
       this.templateId,
@@ -1330,6 +1417,7 @@ export class Session<Output = unknown> {
     context: string | null = null,
     options: { force?: boolean } = {},
   ): Promise<ProactiveCheck> {
+    checkSessionOptions("checkProactive", options);
     return this._agent.client.proactiveCheck(this.templateId, this.key, {
       context,
       force: options.force ?? false,
@@ -1387,6 +1475,7 @@ export class Session<Output = unknown> {
     message: string | null = null,
     options: { timeoutMs?: number | null } = {},
   ): Promise<SubagentResult> {
+    checkSessionOptions("resumeSubagent", options);
     return this._agent.client.subagentResume(this.templateId, this.key, subagentId, {
       message,
       timeoutMs: options.timeoutMs,
@@ -1419,6 +1508,7 @@ export class Session<Output = unknown> {
     decision: ResumeDecision,
     options: { timeoutMs?: number | null } = {},
   ): Promise<SubagentResult> {
+    checkSessionOptions("answerSubagent", options);
     return this._agent.client.subagentAnswer(
       this.templateId,
       this.key,
@@ -1516,6 +1606,7 @@ export class Session<Output = unknown> {
     content: string,
     options: { pinned?: boolean; expectedRev?: string | null } = {},
   ): Promise<NotebookDoc> {
+    checkSessionOptions("notebookPut", options);
     return this._agent.client.notebookPut(this.instanceId, path, content, options);
   }
 
@@ -1561,6 +1652,7 @@ export class Session<Output = unknown> {
     artifactId: string,
     options: { byteOffset?: number; maxBytes?: number } = {},
   ): Promise<Artifact | null> {
+    checkSessionOptions("getArtifact", options);
     const result = await this._agent.client.getArtifact(artifactId, options);
     return result.found ? result.artifact : null;
   }
@@ -1908,6 +2000,66 @@ function sourceList<Entry>(entries: Entry | readonly Entry[] | null | undefined)
   return Array.isArray(entries) ? [...entries] : [entries as Entry];
 }
 
+const AGENT_NAMES: OptionNames<AgentOptions> = {
+  model: true,
+  instructions: true,
+  purpose: true,
+  basePrompt: true,
+  projectInstructions: true,
+  environment: true,
+  surface: true,
+  tools: true,
+  skills: true,
+  pinnedSkills: true,
+  plugins: true,
+  name: true,
+  provider: true,
+  providers: true,
+  fallbackModel: true,
+  utilityModel: true,
+  switchableModels: true,
+  reasoningEffort: true,
+  portId: true,
+  streamMode: true,
+  outputSchema: true,
+  maxStepsPerTurn: true,
+  maxTurnSpendUsd: true,
+  maxTurnModelCalls: true,
+  wrapUpWarningAt: true,
+  wrapUpAllowanceUsd: true,
+  wrapUpSteps: true,
+  wrapUpNoticeAmounts: true,
+  maxSubagentDepth: true,
+  maxContextTokens: true,
+  compactAtTokens: true,
+  idleEvictMs: true,
+  db: true,
+  socket: true,
+  trustedDaemonUid: true,
+  borrildBin: true,
+  otelFile: true,
+  client: true,
+  rpcTimeoutMs: true,
+  reconnectTimeoutMs: true,
+  streamIdleTimeoutMs: true,
+  hostId: true,
+  time: true,
+  sandbox: true,
+  daemonArgs: true,
+  codingSecretPaths: true,
+  subagents: true,
+  manageSubagents: true,
+  commands: true,
+  disabledCommands: true,
+  permissionMode: true,
+  judgeModel: true,
+  profile: true,
+  proposePlan: true,
+  askUser: true,
+  notebook: true,
+  logger: true,
+};
+
 const LIST_OPTIONS = [
   "tools",
   "providers",
@@ -2142,11 +2294,12 @@ export class Agent<Output = unknown> implements AsyncDisposable {
    *   `borrildBin`, `otelFile`, `sandbox`, `daemonArgs`, `codingSecretPaths` or
    *   `profile` is given with `socket` or `client`, whose daemon was configured by
    *   whoever started it.
-   * @throws {TypeError} `model` is missing, `sandbox` is not a `Sandbox`, `daemonArgs` or
-   *   `codingSecretPaths` is not an array of strings, or another option has the wrong
-   *   type.
+   * @throws {TypeError} An option's name is unknown, `model` is missing, `sandbox` is not
+   *   a `Sandbox`, `daemonArgs` or `codingSecretPaths` is not an array of strings, or
+   *   another option has the wrong type.
    */
   constructor(options: AgentOptions<Output>) {
+    refuseUnknownOptions("Agent", options, AGENT_NAMES);
     if (typeof options?.model !== "string") {
       throw new TypeError('an agent needs a model, such as "anthropic/claude-sonnet-5-5"');
     }
@@ -2587,6 +2740,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
    * @returns The session.
    */
   session(key = "default", options: { timezone?: string | null } = {}): Session<Output> {
+    checkAgentOptions("session", options);
     return new Session(this, key, { timezone: options.timezone });
   }
 
@@ -2663,6 +2817,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
    * @returns The stream of the turn's events.
    */
   stream(message: unknown, options: StreamOptions & SessionChoice = {}): TurnStream {
+    checkAgentOptions("stream", options);
     const { session, ...turn } = options;
     return this.session(session).stream(message, turn);
   }
@@ -2683,6 +2838,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
     message: unknown,
     options: RunOptions & SessionChoice = {},
   ): Promise<AgentReply<Output>> {
+    checkAgentOptions("run", options);
     const { session, ...turn } = options;
     return this.session(session).run(message, turn);
   }
@@ -2700,6 +2856,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
     message: unknown,
     options: PrintOptions & SessionChoice = {},
   ): Promise<AgentReply<Output>> {
+    checkAgentOptions("print", options);
     const { session, ...turn } = options;
     return this.session(session).print(message, turn);
   }
@@ -2727,6 +2884,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
    * ```
    */
   async ask(message: unknown, options: AskOptions = {}): Promise<string> {
+    checkAgentOptions("ask", options);
     const { stream, ...turn } = options;
     await this._startForAsk();
     const reply = stream ? await this.print(message, turn) : await this.run(message, turn);
@@ -2745,6 +2903,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
    * @param options The session key and what to show.
    */
   async repl(options: AgentReplOptions = {}): Promise<void> {
+    checkAgentOptions("repl", options);
     const session = options.session ?? null;
     const reasoning = options.reasoning ?? true;
     const tools = options.tools ?? true;
