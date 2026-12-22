@@ -19,7 +19,7 @@ The rest of this file is only what is specific to Borril.
 
 `content/docs/reference/python/` and `content/docs/reference/typescript/` are filled in from the SDKs while the site builds. Edit signatures, parameters and descriptions in the docstrings of `sdk/python/borril` and the doc comments of `sdk/typescript/src`. Both references have the same pages.
 
-A new public name appears by itself, next to its neighbours in the source file, or at the end of the "Types and errors" page when its file is new. A public name without a docstring or doc comment stops the build.
+A new public name appears by itself, next to its neighbours in the source file, or at the end of the "Types and errors" page when its file is new. A public name without a docstring or doc comment stops the build, and so does a TypeScript option without a description. A test fails when a page or skill links to a heading that does not exist in the references.
 
 Write in the pages what the code can't say: introductions, groups, order and links. A heading such as ``### `ModelRef` `` or ``#### `ProviderSpec.scripted()` ``, with `()` on everything callable, decides where that name is described, and text under it follows the description. Under its class, a method's heading can leave the class name out. The first mention of a public name in code formatting becomes a link.
 

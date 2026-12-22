@@ -48,7 +48,7 @@ A folder name in parentheses groups pages without adding to their URL. Every pag
 
 ## Languages
 
-Readers pick Python, TypeScript or Rust under the section menu. The choice is kept in the `borril-language` cookie, which the server reads, so a page arrives in the right language. `?lang=typescript` in a URL sets it. Under `/docs/reference/python/`, `typescript/` and `rust/` the URL decides, and the section menu lists only the reference of the chosen language.
+Readers pick Python, TypeScript or Rust under the section menu. The choice is kept in the `borril-language` cookie, which the server reads, so a page arrives in the right language. `?lang=typescript` in a URL sets it. Under `/docs/reference/python/`, `typescript/` and `rust/` the URL decides, and the section menu lists only the reference of the chosen language. The homepage sample uses the same choice. `llms.txt` and `llms-full.txt` take `?lang=` and the MCP tools take `language`, which also leaves out the other references.
 
 | Path                                    | What it does                                                                                                |
 | --------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
