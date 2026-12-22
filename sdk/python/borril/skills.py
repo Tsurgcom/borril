@@ -338,7 +338,13 @@ def _dedupe(skills: list[Skill], seen: dict[str, Skill]) -> list[Skill]:
             seen[skill.name] = skill
             out.append(skill)
         elif existing != skill:
-            raise ValueError(f"two different skills are named '{skill.name}'")
+            first, second = (
+                s._path or "a Skill built in code" for s in (existing, skill)
+            )
+            raise ValueError(
+                f"two different skills are named '{skill.name}', "
+                f"from {first} and from {second}"
+            )
     return out
 
 

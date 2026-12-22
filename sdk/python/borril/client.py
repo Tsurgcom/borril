@@ -172,6 +172,7 @@ class _SubscriberSlot:
     subscription_id: Optional[str] = None
     limit: int = 0
     dropped_ephemeral: int = 0
+    resubscribed: bool = False
     stream_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
@@ -401,7 +402,7 @@ def _find_borrild_bin(explicit: Optional[str | Path] = None) -> Path:
     raise FileNotFoundError(
         "this borril package has no bundled `borrild` (no wheel is built for this "
         "platform, or it was installed from source) and none is on PATH; install the "
-        f"daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --version "
+        f"daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --release "
         f"v{_sdk_version()}`, or set BORRILD_BIN"
     )
 
@@ -781,7 +782,8 @@ class BorrilClient:
                 `PATH`, then a build in a Borril checkout.
             otel_file: File the daemon appends OpenTelemetry spans to.
             host_id: Name the client gives the daemon.
-            rpc_timeout: Seconds to wait for a daemon reply.
+            rpc_timeout: Seconds to wait for a daemon reply, and for a daemon on
+                `socket` to start listening.
             stream_idle_timeout: Seconds a turn stream may go without events.
             ordered_requests: Handle daemon requests one at a time, in order.
             sandbox: Limits, quota, expiry and network for the daemon's
@@ -1432,7 +1434,7 @@ class BorrilClient:
         ours = tuple(int(p) for p in MIN_PROTOCOL_VERSION.split("."))
         version = _sdk_version()
         install = (
-            f"curl -fsSL https://borril.com/install.sh | sh -s -- --version v{version}"
+            f"curl -fsSL https://borril.com/install.sh | sh -s -- --release v{version}"
         )
         managed = self._managed_bin
         from_cli = managed is not None and _cli_hint(str(managed))
@@ -1707,6 +1709,7 @@ class BorrilClient:
                 for slot in list(slots):
                     if slot.stream_id in self._awaited_streams:
                         continue
+                    slot.resubscribed = True
                     try:
                         reply = await self.subscribe(
                             inst_id,
@@ -3292,6 +3295,7 @@ class BorrilClient:
             ):
                 if (
                     shown_seq
+                    and not slot.resubscribed
                     and item.type == "stream.delta"
                     and item.turn_id == shown_turn
                     and int(item.data.get("stream_seq") or 0) <= shown_seq

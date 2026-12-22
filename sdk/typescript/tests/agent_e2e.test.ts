@@ -27,6 +27,8 @@ import {
   Permission,
   PermissionMode,
   PLAN_APPROVAL_KIND,
+  Plugin,
+  type PluginOptions,
   Proactive,
   type ProactiveEvent,
   ProviderSpec,
@@ -34,6 +36,7 @@ import {
   ResumeDecision,
   RuleScope,
   ScopedRule,
+  Skill,
   Subagent,
   SubagentResult,
   s,
@@ -339,6 +342,58 @@ test("agents sharing a client refuse a clashing tool name", async (t) => {
   assert.equal((await support.run("still here?")).text, "ok");
 });
 
+test("two different tools or skills of one name fail at start", async (t) => {
+  const lookup = (reply: string) => tool({ name: "lookup", run: () => reply });
+  const style = (instructions: string) =>
+    new Skill({ name: "style", description: "Style.", instructions });
+  const notes = (options: PluginOptions) => new Plugin("notes", options);
+  const cases: [Partial<AgentOptions>, RegExp][] = [
+    [
+      { tools: [lookup("a"), lookup("b")] },
+      /^two different tools are named 'lookup', both from the agent's tools; give one tool/,
+    ],
+    [
+      { tools: [lookup("a")], plugins: [notes({ tools: [lookup("b")] })] },
+      /^two different tools are named 'lookup', from the agent's tools and from plugin 'notes'/,
+    ],
+    [
+      {
+        plugins: [notes({ tools: [lookup("a")] }), new Plugin("orders", { tools: [lookup("b")] })],
+      },
+      /from plugin 'notes' and from plugin 'orders'/,
+    ],
+    [
+      {
+        commands: [command({ name: "go", run: () => "x" })],
+        tools: [tool({ name: "command__go", run: () => "y" })],
+      },
+      /'command__go', from the agent's tools and from command '\/go'/,
+    ],
+    [
+      { skills: [style("A.")], plugins: [notes({ pinnedSkills: [style("B.")] })] },
+      /^two different skills are named 'style', from the agent's skills and from plugin 'notes'/,
+    ],
+  ];
+  for (const [options, message] of cases) {
+    const agent = new Agent({ model: SCRIPTED, borrildBin: BORRILD_BIN, ...options });
+    t.after(() => agent.close());
+    await assert.rejects(agent.start(), { name: "BorrilValueError", message });
+  }
+});
+
+test("listing the same tool or skill twice is fine", async (t) => {
+  const definition = { name: "ping", run: () => "pong" };
+  const lookup = tool({ name: "lookup", run: () => "found" });
+  const style = () => new Skill({ name: "style", description: "Style.", instructions: "A." });
+  const agent = await start(t, {
+    tools: [lookup, lookup, definition, definition],
+    skills: [style()],
+    plugins: [new Plugin("notes", { tools: [lookup], skills: [style()] })],
+    provider: scripted([["lookup", {}]], "Done."),
+  });
+  assert.equal((await agent.run("Look.")).text, "Done.");
+});
+
 test("an empty scripted provider answers nothing", async (t) => {
   const agent = await start(t, { provider: scripted() });
   assert.equal((await agent.run("Anyone there?")).text, "");
@@ -465,6 +520,34 @@ console.log(JSON.stringify({ replies, entries }));
       return true;
     }
   });
+});
+
+test("an agent started after ask() and close() keeps the process alive", async (t) => {
+  const script = `
+    import { Agent, ProviderSpec } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+    const agent = new Agent({
+      model: ${JSON.stringify(SCRIPTED)},
+      provider: ProviderSpec.scripted("anthropic", ["One."]),
+    });
+    await agent.ask("first");
+    await agent.close();
+    await agent.start();
+    setTimeout(async () => {
+      await agent.close();
+      console.log("still up");
+    }, 300).unref();
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, BORRILD_BIN },
+  });
+  t.after(() => child.kill("SIGKILL"));
+  const [out, errors, [status]] = await within(
+    Promise.all([text(child.stdout), text(child.stderr), once(child, "exit")]),
+    30_000,
+  );
+  assert.equal(status, 0, errors);
+  assert.equal(out, "still up\n");
 });
 
 test("an output schema types and checks replies from the daemon", async (t) => {

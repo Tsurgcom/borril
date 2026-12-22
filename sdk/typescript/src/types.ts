@@ -1387,12 +1387,18 @@ const MEDIA_TYPES: Readonly<Record<string, string>> = {
   sql: "application/sql",
   srt: "text/plain",
   svg: "image/svg+xml",
+  svgz: "image/svg+xml",
   tar: "application/x-tar",
+  taz: "application/x-tar",
+  tbz2: "application/x-tar",
   tex: "application/x-tex",
+  tgz: "application/x-tar",
   tif: "image/tiff",
   tiff: "image/tiff",
   tsv: "text/tab-separated-values",
   txt: "text/plain",
+  txz: "application/x-tar",
+  tz: "application/x-tar",
   vcf: "text/x-vcard",
   vtt: "text/vtt",
   wav: "audio/wav",
@@ -1407,6 +1413,8 @@ const MEDIA_TYPES: Readonly<Record<string, string>> = {
   zip: "application/zip",
 };
 
+const COMPRESSION = /\.(?:gz|Z|bz2|xz|br)$/;
+
 function readPart(path: string | URL): { name: string; data: string; guessed: string | null } {
   const file = path instanceof URL ? fileURLToPath(path) : path;
   const name = basename(file);
@@ -1419,7 +1427,8 @@ function readPart(path: string | URL): { name: string; data: string; guessed: st
     }
     throw error;
   }
-  const extension = /[^.]\.([^.]+)$/.exec(name)?.[1]?.toLowerCase() ?? "";
+  const uncompressed = name.replace(COMPRESSION, "");
+  const extension = /[^.]\.([^.]+)$/.exec(uncompressed)?.[1]?.toLowerCase() ?? "";
   return {
     name,
     data: bytes.toString("base64"),

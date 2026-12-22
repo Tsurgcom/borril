@@ -1,11 +1,11 @@
-import { readdirSync } from "node:fs";
+import { readdirSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, join, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { inspect } from "node:util";
 import { type OptionNames, refuseUnknownOptions } from "./options.ts";
-import { brand, hasBrand, repr, shown } from "./schema.ts";
+import { brand, hasBrand, isPlainObject, repr, shown } from "./schema.ts";
 import {
   decodeUtf8,
   isDirectory,
@@ -149,7 +149,9 @@ export class Plugin {
    *   `plugin.cjs`: if it exports a `Plugin`, as `plugin` or by default, that
    *   object is returned as is and nothing else is read. Otherwise every `Tool`
    *   it exports becomes one of the plugin's tools, and the first paragraph of an
-   *   exported `description` string its description.
+   *   exported `description` string its description. The properties of an object
+   *   exported by default, or as a CommonJS module's `module.exports`, count as
+   *   exports.
    * - `INSTRUCTIONS.md`: the instructions.
    * - `skills/`: skill directories, each with a `SKILL.md`.
    *
@@ -183,14 +185,16 @@ export class Plugin {
     const moduleFile = MODULE_FILES.map((name) => join(root, name)).find(isFile);
     if (moduleFile !== undefined) {
       const module = await importAnew(moduleFile);
-      const defined = [module.plugin, module.default].find(isPlugin);
+      const common = isPlainObject(module.default) ? module.default : {};
+      const exported = { ...common, ...module };
+      const defined = [exported.plugin, module.default, common.default].find(isPlugin);
       if (defined !== undefined) {
         defined._path = root;
         return defined;
       }
-      tools = [...new Set(Object.values(module))].filter(isTool);
-      if (typeof module.description === "string") {
-        const [paragraph = ""] = strip(module.description).split("\n\n", 1);
+      tools = [...new Set([...Object.values(module), ...Object.values(common)])].filter(isTool);
+      if (typeof exported.description === "string") {
+        const [paragraph = ""] = strip(exported.description).split("\n\n", 1);
         description = strip(paragraph.replace(/\s+/g, " "));
       }
     }
@@ -241,25 +245,34 @@ export class Plugin {
       this.toWire(),
       this.skills.map((skill) => skill.toWire()),
       this.pinnedSkills.map((skill) => skill.toWire()),
-      this.tools.map((tool) => [
-        tool.name,
-        tool.description,
-        tool.paramsSchema,
-        tool.concurrency,
-        tool.trust,
-        tool.deferred,
-        tool.timeoutMs,
-        tool.permission,
-      ]),
+      this.tools.map(toolDefinition),
     ];
   }
+}
+
+/**
+ * Returns what the daemon is told about a tool, for comparing two of them.
+ *
+ * @internal
+ */
+export function toolDefinition(tool: AnyTool): readonly unknown[] {
+  return [
+    tool.name,
+    tool.description,
+    tool.paramsSchema,
+    tool.concurrency,
+    tool.trust,
+    tool.deferred,
+    tool.timeoutMs,
+    tool.permission,
+  ];
 }
 
 async function importAnew(file: string): Promise<Record<string, unknown>> {
   const url = pathToFileURL(file);
   imports += 1;
   url.searchParams.set("borril", String(imports));
-  delete require.cache[file];
+  delete require.cache[realpathSync(file)];
   return await import(url.href);
 }
 

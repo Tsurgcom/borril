@@ -569,7 +569,7 @@ export interface EditResult {
 export interface RunningTurn {
   /** The turn. */
   readonly turnId: string;
-  /** What it is doing, such as `"streaming"`. */
+  /** What it is doing, such as `"calling_model"`. */
   readonly state: string;
   /** The tool call running now, or `null`. */
   readonly tool: { readonly callId: string; readonly name: string } | null;
@@ -887,7 +887,10 @@ export interface LocalOptions {
   otelFile?: string | URL | null;
   /** Name the client gives the daemon. Defaults to `"borril-ts"`. */
   hostId?: string;
-  /** Milliseconds to wait for a daemon reply. Defaults to 30 seconds. */
+  /**
+   * Milliseconds to wait for a daemon reply, and for a daemon on `socket` to start listening.
+   * Defaults to 30 seconds.
+   */
   rpcTimeoutMs?: number;
   /** Milliseconds a turn stream may go without events. Defaults to two minutes. */
   streamIdleTimeoutMs?: number | null;
@@ -2861,6 +2864,7 @@ export class BorrilClient extends BorrilConnection {
       for await (const event of events) {
         const alreadyShown =
           shownSeq > 0 &&
+          !slot.resubscribed &&
           event.type === "stream.delta" &&
           event.turnId === shownTurn &&
           number(event.data, "stream_seq") <= shownSeq;

@@ -1,4 +1,4 @@
-import { inspect } from "node:util";
+import { inspect, isDeepStrictEqual } from "node:util";
 import {
   type AgentDeletion,
   type Artifact,
@@ -41,6 +41,7 @@ import {
   type ResolvedPlugin,
   reloadEntries,
   resolvePlugins,
+  toolDefinition,
   WasmPlugin,
 } from "./plugins.ts";
 import { type PromptChoice, promptToWire } from "./prompts.ts";
@@ -2119,6 +2120,41 @@ function checkOptions(options: AgentOptions): void {
   }
 }
 
+type Origin<T> = readonly [where: string, items: readonly T[]];
+
+function refuseSharedNames<T extends { readonly name: string }>(
+  kind: string,
+  isSame: (first: T, second: T) => boolean,
+  origins: readonly Origin<T>[],
+): void {
+  const seen = new Map<string, readonly [item: T, where: string]>();
+  for (const [where, items] of origins) {
+    for (const item of items) {
+      const [first, other] = seen.get(item.name) ?? [item, where];
+      if (first !== item && !isSame(first, item)) {
+        const places = other === where ? `both from ${where}` : `from ${other} and from ${where}`;
+        throw new BorrilValueError(
+          `two different ${kind}s are named '${item.name}', ${places}; ` +
+            `give one ${kind} another name`,
+        );
+      }
+      seen.set(item.name, [first, other]);
+    }
+  }
+}
+
+function sameSkill(first: Skill, second: Skill): boolean {
+  return isDeepStrictEqual(first.toWire(), second.toWire());
+}
+
+function sameTool(first: AnyTool, second: AnyTool): boolean {
+  return (
+    first.run === second.run &&
+    first._receiver === second._receiver &&
+    isDeepStrictEqual(toolDefinition(first), toolDefinition(second))
+  );
+}
+
 function pluginsWithoutDirectories(sources: readonly PluginSource[]): ResolvedPlugin[] {
   const known: ResolvedPlugin[] = [];
   for (const entry of sources) {
@@ -2462,8 +2498,9 @@ export class Agent<Output = unknown> implements AsyncDisposable {
    *
    * @returns The agent itself.
    * @throws {BorrilValueError} A skill or plugin path no longer holds a valid skill or
-   *   plugin, two different skills share a name, a plugin is listed twice, or the shared
-   *   `client` already has a different tool under one of this agent's tool names.
+   *   plugin, two different tools or two different skills of the agent and its plugins
+   *   share a name, a plugin is listed twice, or the shared `client` already has a
+   *   different tool under one of this agent's tool names.
    * @throws {BorrilRpcError} The daemon rejected a tool, skill, plugin or the template.
    *
    * @example
@@ -2518,7 +2555,22 @@ export class Agent<Output = unknown> implements AsyncDisposable {
     const plugins = this.plugins.filter(isPlugin);
     const wasmPlugins = this.plugins.filter(isWasmPlugin);
     const mcpServers = this.plugins.filter(isMcpServer);
-    this._claimTools([...hostTools, ...plugins.flatMap((plugin) => plugin.tools)]);
+    const skillOrigins: Origin<Skill>[] = [["the agent's skills", skills]];
+    const toolOrigins: Origin<AnyTool>[] = [["the agent's tools", this.tools]];
+    for (const { name, handler } of this.commands) {
+      if (handler !== null) toolOrigins.push([`command '/${name}'`, [handler]]);
+    }
+    for (const plugin of plugins) {
+      const where = `plugin '${plugin.name}'`;
+      skillOrigins.push([where, [...plugin.skills, ...plugin.pinnedSkills]]);
+      toolOrigins.push([where, plugin.tools]);
+    }
+    refuseSharedNames("skill", sameSkill, skillOrigins);
+    refuseSharedNames("tool", sameTool, toolOrigins);
+    this._claimTools([
+      ...hostTools.map((tool) => [tool, this] as const),
+      ...plugins.flatMap(({ tools, _path }) => tools.map((tool) => [tool, _path ?? this] as const)),
+    ]);
     try {
       this._refuseClosed();
       if (this._ownsClient) {
@@ -2554,14 +2606,16 @@ export class Agent<Output = unknown> implements AsyncDisposable {
     if (this._closeRequested) throw new BorrilError("the agent was closed while it started");
   }
 
-  private _claimTools(tools: readonly AnyTool[]): void {
+  private _claimTools(claims: readonly (readonly [AnyTool, owner: object | string])[]): void {
     const { _tools: held, _toolOwners: owners } = this.client;
-    for (const tool of tools) {
+    for (const [tool, owner] of claims) {
       const existing = held.get(tool.name);
+      const current = owners.get(tool.name);
       if (
         existing !== undefined &&
         existing.run !== tool.run &&
-        owners.get(tool.name) !== (this as object)
+        current !== owner &&
+        current !== (this as object)
       ) {
         throw new BorrilValueError(
           `the client already has a different tool named '${tool.name}', from another ` +
@@ -2570,8 +2624,8 @@ export class Agent<Output = unknown> implements AsyncDisposable {
         );
       }
     }
-    for (const tool of tools) {
-      if (!owners.has(tool.name)) owners.set(tool.name, this);
+    for (const [{ name }, owner] of claims) {
+      if (!owners.has(name) || owners.get(name) === (this as object)) owners.set(name, owner);
     }
   }
 
@@ -2655,8 +2709,11 @@ export class Agent<Output = unknown> implements AsyncDisposable {
    */
   async close(): Promise<void> {
     this._started = false;
-    this._startedByAsk = false;
     this._closeRequested = true;
+    if (this._startedByAsk) {
+      this._startedByAsk = false;
+      this.client._setBackground(false);
+    }
     if (this._ownsClient) await this.client.close();
     await this._starting?.catch(ignore);
   }

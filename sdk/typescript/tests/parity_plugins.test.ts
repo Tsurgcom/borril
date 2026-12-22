@@ -164,6 +164,39 @@ test("a plugin is registered once for many agents", async (t) => {
   ]);
 });
 
+test("agents sharing a client can use the same plugin directory", async (t) => {
+  const server = await modelServer(t, [
+    toolUse("toolu_1", "add_note", { text: "milk" }),
+    textReply("One."),
+    toolUse("toolu_2", "add_note", { text: "eggs" }),
+    textReply("Two."),
+  ]);
+  const files = { "plugin.ts": noteToolFile("saved: ") };
+  const root = writeFiles(join(tempDir(t), "notes"), files);
+  const { client, count } = await sharedClient(t);
+  const loaded = await Plugin.fromPath(root);
+  const first = await on(client, { name: "a1", plugins: [root], provider: server.provider });
+  const second = await on(client, { name: "a2", plugins: [loaded] });
+  await on(client, { name: "a3", plugins: [loaded] });
+  assert.equal(count("registry.register_plugin"), 1);
+  await first.start();
+  assert.equal((await first.run("Milk.")).text, "One.");
+  writeFiles(root, { "plugin.ts": noteToolFile("kept: ") });
+  await second.start();
+  assert.equal((await second.run("Eggs.")).text, "Two.");
+  const results = (index: number) => JSON.stringify([...toolResults(server.bodies[index])]);
+  assert.ok(results(1).includes("saved: milk"));
+  assert.ok(results(3).includes("kept: eggs"));
+
+  const other = writeFiles(join(tempDir(t), "other"), files);
+  for (const options of [{ plugins: [other] }, { tools: [addNote] }]) {
+    await assert.rejects(on(client, { name: "a4", ...options }), {
+      name: "BorrilValueError",
+      message: /'add_note', from another agent/,
+    });
+  }
+});
+
 test("an edited plugin on a shared client is a new version", async (t) => {
   const server = await modelServer(t, [textReply("First."), textReply("Third.")]);
   const { client, count } = await sharedClient(t);

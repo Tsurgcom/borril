@@ -171,6 +171,7 @@ interface Rule {
   readonly json: () => JsonSchema;
   readonly check: (name: string, value: unknown) => unknown;
   readonly variants?: readonly Schema<unknown>[];
+  readonly nonNull?: Schema<unknown>;
   readonly fields?: ReadonlyMap<string, Schema<unknown, Presence>>;
 }
 
@@ -259,10 +260,19 @@ export class Schema<T, P extends Presence = "required"> {
   /**
    * Returns the JSON Schema of the value.
    *
+   * After `.optional()` or `.default()`, a nullable value of one type shows only
+   * that type, so the model leaves the field out rather than send `null`.
+   *
    * @returns A JSON Schema, draft 2020-12.
    */
   toJsonSchema(): JsonSchema {
-    const schema = this._rule.json();
+    return this._json(this.presence === "required");
+  }
+
+  /** @internal */
+  _json(showNull: boolean): JsonSchema {
+    const { json, nonNull } = this._rule;
+    const schema = showNull || nonNull === undefined ? json() : nonNull._json(false);
     return this.description === null ? schema : { ...schema, description: this.description };
   }
 
@@ -296,7 +306,7 @@ export class Schema<T, P extends Presence = "required"> {
   /** @internal */
   get _acceptsNull(): boolean {
     const { kind, variants = [] } = this._rule;
-    return kind === "unknown" || kind === "null" || variants.some((v) => v._rule.kind === "null");
+    return kind === "unknown" || kind === "null" || variants.some((v) => v._acceptsNull);
   }
 
   /** @internal */
@@ -510,6 +520,16 @@ function objectRule(shape: Shape): Rule {
   };
 }
 
+function nullableJson(schema: Schema<unknown>): JsonSchema {
+  const json = schema.toJsonSchema();
+  if (schema._acceptsNull) {
+    return json;
+  }
+  const { description, ...value } = json;
+  const nullable = { anyOf: [value, { type: "null" }] };
+  return description === undefined ? nullable : { ...nullable, description };
+}
+
 function unionOf<T>(schemas: readonly Schema<unknown>[], description?: string): Schema<T> {
   requireSchemas(schemas, "s.union");
   const variants: Schema<unknown>[] = [];
@@ -531,9 +551,10 @@ function unionOf<T>(schemas: readonly Schema<unknown>[], description?: string): 
     {
       kind: "union",
       variants,
+      ...(only !== undefined && { nonNull: only }),
       json: () => {
         if (only !== undefined) {
-          return only.toJsonSchema();
+          return nullableJson(only);
         }
         const anyOf = variants.map((v) => v.toJsonSchema()).filter((v) => !isEmpty(v));
         return anyOf.length > 0 ? { anyOf } : {};
@@ -709,7 +730,9 @@ export type ToolParams = Shape | StandardSchema<unknown, unknown>;
  * Builds the JSON Schema of a tool's parameters.
  *
  * Each field of a shape becomes a property with its description. Fields without
- * `.optional()` or `.default()` are required.
+ * `.optional()` or `.default()` are required. `s.nullable` shows `null` as a
+ * choice only where a value is required: a field that may be left out shows the
+ * other type alone.
  *
  * @param params - Anything a tool accepts as `params`; leave it out for none.
  * @returns A JSON Schema object describing the tool's arguments.
@@ -959,7 +982,12 @@ function requireObject(name: string, value: unknown): Record<string, unknown> {
   return value;
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+/**
+ * Returns whether a value is an object made by a literal or a module's namespace.
+ *
+ * @internal
+ */
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (!isObject(value)) {
     return false;
   }

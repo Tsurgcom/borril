@@ -21,6 +21,7 @@ import {
   type Handshake,
   handshake,
   prepare,
+  runAttached,
 } from "../src/clihost.ts";
 import {
   BORRILD_BIN,
@@ -271,6 +272,17 @@ test("the binary lookup never returns a script", (t) => {
   assert.equal(findCliBin(), null);
   setEnv(t, { BORRIL_CLI_BIN: process.execPath });
   assert.equal(findCliBin(), process.execPath);
+});
+
+test("an interface that cannot start leaves the agent as it was", async (t) => {
+  const cli = join(tempDir(t), "borril");
+  writeFileSync(cli, Buffer.from("7f454c46", "hex"), { mode: 0o644 });
+  const agent = new Agent({ model: "a/b", name: "x", borrildBin: BORRILD_BIN });
+  const own = agent.client;
+  const options = { session: "ada", reasoning: true, tools: true, label: "x" };
+  await assert.rejects(runAttached(agent, cli, options), /EACCES/);
+  assert.equal(agent.client, own);
+  assert.equal(agent._started, false);
 });
 
 test("only an agent that starts its own daemon can hand over", (t) => {

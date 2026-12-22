@@ -23,7 +23,6 @@ import {
   BorrilRpcError,
   BorrilSuspendedError,
   BorrilTurnError,
-  type ContentPart,
   type HistoryEntry,
   type ModelRef,
   ReasoningEffort,
@@ -99,6 +98,10 @@ class StandardInput {
     }
     process.stdout.write(prompt);
     return ready ?? this.#readPiped();
+  }
+
+  interrupt(): void {
+    this.#wake?.();
   }
 
   async #readTerminal(prompt: string): Promise<string | null> {
@@ -254,7 +257,10 @@ export class Repl {
   async #read(prompt: string): Promise<string | null> {
     this.printer.endLine();
     const interrupted = Promise.withResolvers<null>();
-    const release = onInterrupt(() => interrupted.resolve(null));
+    const release = onInterrupt(() => {
+      interrupted.resolve(null);
+      standardInput.interrupt();
+    });
     try {
       const styled = this.printer.style(prompt, Style.BOLD, Style.CYAN);
       return (await Promise.race([this.inputFn(styled), interrupted.promise])) ?? null;
@@ -482,13 +488,12 @@ export class Repl {
    * Any error that is not a turn failure, interruption, suspension or refused answer is thrown,
    * such as a `BorrilRpcError` from starting the turn.
    *
-   * @param message Message content passed to `Session.stream`, such as text or a list of content
-   *   parts.
+   * @param message Message content passed to `Session.stream`, such as text.
    * @returns The completed turn's reply, or `null` when the turn failed, was interrupted, was
    *   rejected at an approval prompt, or its interaction was already answered elsewhere. Failed
    *   turns still count toward the REPL's usage totals.
    */
-  async send(message: string | readonly ContentPart[] | object): Promise<TurnReply | null> {
+  async send(message: string | object): Promise<TurnReply | null> {
     const { session } = this;
     let outcome = await this.#turn((signal) => session.stream(message, { signal }));
     while (outcome instanceof Suspended) {

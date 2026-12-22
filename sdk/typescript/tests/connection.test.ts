@@ -900,6 +900,14 @@ describe("tools, gates and hooks", () => {
     );
   });
 
+  test("a full argument cache forgets only its oldest calls", () => {
+    const client = new BorrilClient();
+    for (let n = 0; n < 600; n += 1) client._cacheToolArgs(`c${n}`, null, { n });
+    assert.deepEqual(client._toolArgsCache.get("c200"), { n: 200 });
+    assert.equal(client._toolArgsCache.has("c0"), false);
+    assert.ok(client._toolArgsCache.size < 600);
+  });
+
   test("a group prefixes its tools and a template may allow all of them", async () => {
     const { client, calls } = stub(() => ({ ok: true, id: "a" }));
     const group = client.toolGroup("notes_.");
@@ -983,7 +991,7 @@ describe("version mismatch", () => {
   };
 
   test("names who is older and what to do", () => {
-    const install = /is too old for borril SDK .*install\.sh \| sh -s -- --version v/;
+    const install = /is too old for borril SDK .*install\.sh \| sh -s -- --release v/;
     assert.match(explain("0.1", managed), install);
     assert.match(explain("99.0", managed), /is newer than borril SDK .*borril@latest/);
     assert.match(explain("0.1", managed, { bin: "/x/borrild" }), /BORRILD_BIN/);
@@ -1099,6 +1107,32 @@ describe("socket checks", () => {
     await assert.rejects(client.connect(), BorrilNotFoundError);
     assert.equal(client._managedProcess, null);
     assert.equal(_findBorrildBin("/explicit"), "/explicit");
+  });
+
+  test("a binary the system refuses to run is a typed error", async () => {
+    const bin = join(fileURLToPath(import.meta.url), "borrild");
+    const client = BorrilClient.local(":memory:", { borrildBin: bin });
+    await assert.rejects(client.connect(), (error) => {
+      assert.ok(error instanceof BorrilError);
+      assert.match(error.message, /cannot start borrild at .*ENOTDIR/);
+      assert.ok(error.cause instanceof Error);
+      return true;
+    });
+    assert.equal(client._managedProcess, null);
+  });
+
+  test("a daemon has as long as a reply to start listening", async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "borril-ts-slow-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const bin = join(directory, "borrild");
+    writeFileSync(bin, "#!/bin/sh\nexec sleep 30\n", { mode: 0o755 });
+    const client = BorrilClient.local(":memory:", {
+      borrildBin: bin,
+      socket: join(directory, "d.sock"),
+      rpcTimeoutMs: 200,
+    });
+    await within(assert.rejects(client.connect(), /managed borrild failed to start/), 2000);
+    assert.equal(client._managedProcess, null);
   });
 });
 
@@ -1344,6 +1378,19 @@ describe("requests over a socket", () => {
     await within(failed, 1000);
   });
 
+  test("a connection that breaks right behind the handshake is not open", async (t) => {
+    const daemon = await FakeDaemon.start(t);
+    daemon.answers.set("host.hello", (_params, peer) => {
+      const hello = encodeFrame({ jsonrpc: "2.0", id: 1, result: { role: "observer" } });
+      peer.socket.write(Buffer.concat([hello, Buffer.alloc(4)]));
+      return undefined;
+    });
+    const client = new BorrilClient({ socket: daemon.socket, autoReconnect: true });
+    t.after(() => client.close());
+    await within(assert.rejects(client.connect(), BorrilConnectionLost), 1000);
+    assert.equal(client._writer, null);
+  });
+
   test("a peer that vanishes mid-write causes no uncaught error", async (t) => {
     const daemon = await FakeDaemon.start(t);
     const client = await open(t, daemon);
@@ -1427,6 +1474,25 @@ describe("reconnecting", () => {
     assert.equal((await client._rpc("again", { id: "a" })).id, "a");
     assert.equal(daemon.peers.length, 3);
     assert.deepEqual(daemon.peer().methods(), ["host.hello", "again"]);
+  });
+
+  test("a request read just before the connection broke is not repeated", async (t) => {
+    const daemon = await FakeDaemon.start(t);
+    daemon.answers.set("small", (_params, peer) => {
+      if (peer === daemon.peers[0]) peer.socket.destroy();
+      return {};
+    });
+    const client = await open(t, daemon, { autoReconnect: true });
+    const blob = "z".repeat(8_000_000);
+    const [, small] = await Promise.allSettled([
+      client._rpc("large", { blob }),
+      client._rpc("small", {}),
+      client._rpc("large", { blob }),
+    ]);
+    assert.ok(small.status === "rejected" && small.reason instanceof BorrilConnectionLost);
+    await client._rpc("x", {});
+    const received = daemon.peers.flatMap((peer) => peer.methods());
+    assert.equal(received.filter((method) => method === "small").length, 1);
   });
 
   test("a host comes back by itself with its definitions and subscriptions", async (t) => {
@@ -1721,6 +1787,17 @@ describe("cancelling and closing", () => {
     rmSync(daemon.socket, { force: true });
     await daemon.listen();
     assert.equal((await within(client._rpc("x", { id: "ok" }), 5000)).id, "ok");
+  });
+
+  test("requests made before a close still reach the daemon", async (t) => {
+    const daemon = await FakeDaemon.start(t);
+    const client = await open(t, daemon);
+    const blob = "z".repeat(300_000);
+    const requests = Array.from({ length: 5 }, () => client._rpc("large", { blob }));
+    const settled = Promise.allSettled(requests);
+    await client.close();
+    await settled;
+    await until(() => daemon.peer().methods().length === 6);
   });
 
   test("an async dispose closes the client", async (t) => {

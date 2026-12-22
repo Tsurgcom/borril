@@ -88,8 +88,20 @@ test("schemas render as the Python SDK renders the same annotations", () => {
       },
     ],
     [s.union([s.integer(), s.string()]), { anyOf: [{ type: "integer" }, { type: "string" }] }],
-    [s.nullable(s.integer()), { type: "integer" }],
-    [s.nullable(s.integer("in"), "out"), { type: "integer", description: "out" }],
+    [s.nullable(s.integer()), { anyOf: [{ type: "integer" }, { type: "null" }] }],
+    [
+      s.nullable(s.integer("in")),
+      { anyOf: [{ type: "integer" }, { type: "null" }], description: "in" },
+    ],
+    [
+      s.nullable(s.integer("in"), "out"),
+      { anyOf: [{ type: "integer" }, { type: "null" }], description: "out" },
+    ],
+    [s.nullable(s.unknown("Anything.")), { description: "Anything." }],
+    [
+      s.nullable(s.nullable(s.integer(), "in"), "out"),
+      { anyOf: [{ type: "integer" }, { type: "null" }], description: "out" },
+    ],
     [
       s.nullable(s.union([s.integer(), s.string()])),
       { anyOf: [{ type: "integer" }, { type: "string" }, { type: "null" }] },
@@ -120,6 +132,38 @@ test("schemas render as the Python SDK renders the same annotations", () => {
   for (const [schema, expected] of cases) {
     assert.deepEqual(schema.toJsonSchema(), expected);
   }
+});
+
+test("null shows wherever a value is required, and not where a field may be left out", () => {
+  const day = s.nullable(s.string("Due date."));
+  const shown = { anyOf: [{ type: "string" }, { type: "null" }], description: "Due date." };
+  const short = { type: "string", description: "Due date." };
+  assert.deepEqual(
+    inferToolParamsSchema({
+      due: day,
+      later: day.optional(),
+      never: day.default(null),
+      list: s.array(day),
+      pair: s.tuple([day]),
+      byName: s.record(day),
+      nested: s.object({ due: day, later: day.optional() }).optional(),
+      twice: s.nullable(day.describe("Again.")).optional(),
+    }),
+    {
+      type: "object",
+      properties: {
+        due: shown,
+        later: short,
+        never: short,
+        list: { type: "array", items: shown },
+        pair: { type: "array", prefixItems: [shown], minItems: 1, maxItems: 1 },
+        byName: { type: "object", additionalProperties: shown },
+        nested: { type: "object", properties: { due: shown, later: short }, required: ["due"] },
+        twice: { type: "string", description: "Again." },
+      },
+      required: ["due", "list", "pair", "byName"],
+    },
+  );
 });
 
 test("a schema can be reused under another description", () => {
@@ -199,6 +243,13 @@ test("null is accepted wherever a schema includes it", async () => {
     b: 1,
   });
   assert.equal(await read(s.unknown(), null), null);
+  const described = s.union([s.nullable(s.string(), "A name."), s.integer()]);
+  assert.equal(await read(described, null), null);
+  assert.deepEqual(await read(s.object({ who: described.optional() }), { who: null }), {
+    who: null,
+  });
+  assert.equal(await read(s.union([s.unknown(), s.integer()]), null), null);
+  await assert.rejects(read(s.union([s.string(), s.integer()]), null), /cannot be null/);
 });
 
 test("defaults are filled in and never shared between calls", async () => {

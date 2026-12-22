@@ -205,6 +205,7 @@ Types don't exist at run time, so a tool states its parameters as a schema in `p
 
 These annotations map to JSON Schema: `str`, `int`, `float`, `bool`, `list[T]`, `tuple`, `set`, `dict[str, T]`, `Optional[T]`, unions, `Literal[...]`, `Enum` subclasses, dataclasses and Pydantic models. Pass `params_schema=` to supply your own schema instead.
 
+- A parameter with `Optional[T]` and no default is required, and the model may pass `null`. With a default, the model leaves it out instead.
 - Before your function runs, the SDK checks the model's arguments against the signature. It builds enums, dataclasses, Pydantic models, tuples and sets for you.
 - Types are resolved once, when the tool is made. Types local to a factory function work, and the `ctx` annotation can be a `TYPE_CHECKING`-only import.
 - An annotation that names a type the SDK cannot find raises `TypeError` when the tool is made.
@@ -216,6 +217,8 @@ These annotations map to JSON Schema: `str`, `int`, `float`, `bool`, `list[T]`, 
 ### Parameter schemas
 
 `s` has a builder for each kind of value: `s.string`, `s.number`, `s.integer`, `s.boolean`, `s.enum`, `s.literal`, `s.array`, `s.object`, `s.record`, `s.tuple`, `s.union`, `s.nullable` and `s.unknown`. The last argument of each, except `s.literal`, is the description.
+
+A required `s.nullable` field tells the model that it may pass `null`. With `.optional()` or `.default()`, the model leaves the field out instead.
 
 If you already use Zod, Valibot or ArkType, pass one of its objects as `params` instead:
 

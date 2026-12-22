@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { type TestContext, test } from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { inspect, isDeepStrictEqual } from "node:util";
 import {
   McpServer,
@@ -182,6 +182,51 @@ test("a CommonJS plugin is read again too", async (t) => {
   assert.equal(plugin.name, "first");
   write(root, { "plugin.cjs": source("second") });
   assert.equal((await reloadEntry(plugin)).name, "second");
+});
+
+test("a CommonJS module's exports are all read, however they are written", async (t) => {
+  const tmp = tempDir(t);
+  const load = async (name: string, source: string) => {
+    const preamble =
+      `const { tool } = require(${JSON.stringify(fileURLToPath(TOOLS))});\n` +
+      `const { Plugin } = require(${JSON.stringify(fileURLToPath(PLUGINS))});\n` +
+      "const make = (name) => tool({ name, run: () => name });\n";
+    const root = write(join(tmp, name), { "plugin.cjs": preamble + source });
+    const plugin = await Plugin.fromPath(root);
+    return [plugin.name, plugin.description, plugin.tools.map((tool) => tool.name).sort()];
+  };
+  assert.deepEqual(
+    await load("object", 'module.exports = { a: make("a"), b: make("b"), description: "Two." };'),
+    ["object", "Two.", ["a", "b"]],
+  );
+  assert.deepEqual(
+    await load("assigned", 'exports.a = make("a"); Object.assign(exports, { b: make("b") });'),
+    ["assigned", "", ["a", "b"]],
+  );
+  assert.deepEqual(
+    await load("compiled", 'exports.__esModule = true; exports.default = make("a");'),
+    ["compiled", "", ["a"]],
+  );
+  assert.deepEqual(await load("whole", 'module.exports = { ["plugin"]: new Plugin("custom") };'), [
+    "custom",
+    "",
+    [],
+  ]);
+});
+
+test("a CommonJS plugin behind a symlink is read again", async (t) => {
+  const tmp = tempDir(t);
+  const source = (reply: string): string =>
+    `const { tool } = require(${JSON.stringify(fileURLToPath(TOOLS))});\n` +
+    `exports.say = tool({ name: "say", run: () => ${JSON.stringify(reply)} });\n`;
+  const real = write(join(tmp, "real"), { "plugin.cjs": source("old") });
+  const link = join(tmp, "linked");
+  symlinkSync(real, link);
+  const plugin = await Plugin.fromPath(link);
+  assert.equal(plugin.name, "linked");
+  assert.equal(plugin.tools[0]?.call({}), "old");
+  write(real, { "plugin.cjs": source("new") });
+  assert.equal((await reloadEntry(plugin)).tools[0]?.call({}), "new");
 });
 
 test("paths ending in .wasm become WebAssembly plugins", async () => {

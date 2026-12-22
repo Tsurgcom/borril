@@ -260,8 +260,13 @@ def _unwrap_optional(ann: Any) -> tuple[Any, bool]:
     return ann, False
 
 
-def _union_allows_none(ann: Any) -> bool:
-    return get_origin(ann) in _UNION_TYPES and type(None) in get_args(ann)
+def _accepts_none(ann: Any) -> bool:
+    ann, _ = _strip_annotated(ann)
+    if ann is Any or ann is type(None):
+        return True
+    if get_origin(ann) is Literal:
+        return None in get_args(ann)
+    return get_origin(ann) in _UNION_TYPES and any(map(_accepts_none, get_args(ann)))
 
 
 def _is_fixed_tuple(ann: Any) -> bool:
@@ -324,22 +329,30 @@ def _schema(
     ann: Any,
     dataclass_hints: Optional[_DataclassHints],
     definitions: dict[str, Any],
+    show_null: bool = True,
 ) -> dict[str, Any]:
     if ann is inspect.Parameter.empty or ann is Any:
         return {}
 
     if get_origin(ann) is Annotated:
         inner, description = _strip_annotated(ann)
-        inner_schema = _schema(inner, dataclass_hints, definitions)
+        inner_schema = _schema(inner, dataclass_hints, definitions, show_null)
         return (
             {**inner_schema, "description": description}
             if description
             else inner_schema
         )
 
-    inner, _is_opt = _unwrap_optional(ann)
-    if inner is not ann:
-        return _schema(inner, dataclass_hints, definitions)
+    inner, is_optional = _unwrap_optional(ann)
+    if is_optional:
+        inner_schema = _schema(inner, dataclass_hints, definitions, show_null)
+        value = {k: v for k, v in inner_schema.items() if k != "description"}
+        if not show_null or not value or _accepts_none(inner):
+            return inner_schema
+        nullable: dict[str, Any] = {"anyOf": [value, {"type": "null"}]}
+        if "description" in inner_schema:
+            nullable["description"] = inner_schema["description"]
+        return nullable
 
     if ann is type(None):
         return {"type": "null"}
@@ -420,10 +433,12 @@ def _schema(
             if not f.init:
                 continue
             f_ann = hints.get(f.name, f.type)
-            props[f.name] = _schema(f_ann, dataclass_hints, definitions)
             has_default = (
                 f.default is not dataclasses.MISSING
                 or f.default_factory is not dataclasses.MISSING
+            )
+            props[f.name] = _schema(
+                f_ann, dataclass_hints, definitions, show_null=not has_default
             )
             if not has_default:
                 req.append(f.name)
@@ -441,8 +456,10 @@ def infer_tool_params_schema(fn: Callable[..., Any]) -> dict[str, Any]:
     Each parameter becomes a property typed from its annotation. Its
     description comes from `Annotated[T, "description"]` if present, otherwise
     from the docstring's Google-style `Args:` section. Parameters without a
-    default are required. A first parameter named `ctx` or `context` receives
-    the `ToolContext` and is left out, as are `*args` and `**kwargs`.
+    default are required. `Optional[T]` shows `null` as a choice only where a
+    value is required: a parameter or field with a default shows `T` alone. A
+    first parameter named `ctx` or `context` receives the `ToolContext` and is
+    left out, as are `*args` and `**kwargs`.
 
     Args:
         fn: The function to describe.
@@ -465,8 +482,13 @@ def _infer_schema(signature: _Signature, param_docs: dict[str, str]) -> dict[str
     required: list[str] = []
     for p in signature.params:
         ann = signature.hints[p.name]
+        is_required = p.default is inspect.Parameter.empty
         try:
-            prop_schema = dict(_schema(ann, signature.dataclass_hints, definitions))
+            prop_schema = dict(
+                _schema(
+                    ann, signature.dataclass_hints, definitions, show_null=is_required
+                )
+            )
         except RecursionError:
             raise TypeError(
                 f"parameter '{p.name}' takes a dataclass that contains itself; "
@@ -480,7 +502,7 @@ def _infer_schema(signature: _Signature, param_docs: dict[str, str]) -> dict[str
         ):
             prop_schema.setdefault("default", p.default)
         properties[p.name] = prop_schema
-        if p.default is inspect.Parameter.empty:
+        if is_required:
             required.append(p.name)
 
     schema: dict[str, Any] = {"type": "object", "properties": properties}
@@ -505,9 +527,9 @@ def _validate_value(
     if get_origin(ann) is Annotated:
         return _validate_value(name, value, _strip_annotated(ann)[0], dataclass_hints)
 
-    inner, is_opt = _unwrap_optional(ann)
+    inner, _ = _unwrap_optional(ann)
     if value is None:
-        if is_opt or ann is type(None) or _union_allows_none(ann):
+        if _accepts_none(ann):
             return None
         raise ToolArgumentError(f"argument '{name}' cannot be null")
     if ann is type(None):

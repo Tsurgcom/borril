@@ -544,18 +544,18 @@ export async function runAttached(
   const fromCli = child.stdio[4];
   if (!(toCli instanceof Duplex) || !(fromCli instanceof Duplex)) return exited.promise;
   const interrupt = () => child.kill("SIGTERM");
+  let served: Promise<void> | undefined;
   process.on("SIGINT", interrupt);
   try {
     toCli.on("error", () => undefined);
     fromCli.on("error", () => undefined);
     toCli.write(`${JSON.stringify(handshake(agent, options.session))}\n`);
-    const served = serve(agent, fromCli, toCli).catch(() => undefined);
-    const status = await exited.promise;
+    served = serve(agent, fromCli, toCli).catch(() => undefined);
+    return await exited.promise;
+  } finally {
     fromCli.destroy();
     toCli.destroy();
     await served;
-    return status;
-  } finally {
     process.off("SIGINT", interrupt);
   }
 }

@@ -75,6 +75,18 @@ test("separates reasoning from the answer that follows it", () => {
   assert.equal(text, "Hmm.\n\nYes.\n");
 });
 
+test("colored reasoning that ends its own line leaves one blank line", () => {
+  const text = render(
+    [
+      new ReasoningDelta({ ...AT, text: "Hmm.\n" }),
+      new ReasoningDelta({ ...AT, text: "\u0007" }),
+      new TextDelta({ ...AT, text: "Yes." }),
+    ],
+    { color: true },
+  );
+  assert.equal(text, "\u001b[2m\u001b[3mHmm.\n\u001b[0m\nYes.");
+});
+
 test("hides reasoning and tools, and prints text that was not streamed", () => {
   const text = render(
     [

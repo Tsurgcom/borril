@@ -458,8 +458,7 @@ class Repl:
         longer pending.
 
         Args:
-            message: Message content passed to `Session.stream`, such as text
-                or a list of content parts.
+            message: Message content passed to `Session.stream`, such as text.
 
         Returns:
             The completed turn's reply, or `None` when the turn failed,

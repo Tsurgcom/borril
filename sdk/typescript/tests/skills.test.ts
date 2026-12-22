@@ -226,7 +226,12 @@ test("available and pinned skills are resolved together", (t) => {
     ["beta"],
   );
   const clash = new Skill({ name: "alpha", description: "Other.", instructions: "X." });
-  assert.throws(() => resolveSkills([root, clash]), /two different skills are named 'alpha'/);
+  assert.throws(() => resolveSkills([root, clash]), {
+    name: "BorrilValueError",
+    message:
+      `two different skills are named 'alpha', from ${join(root, "alpha")} ` +
+      "and from a Skill built in code",
+  });
   assert.throws(() => resolveSkills([3 as unknown as string]), TypeError);
 });
 

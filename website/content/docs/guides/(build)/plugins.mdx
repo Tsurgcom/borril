@@ -117,7 +117,7 @@ A plugin never changes in place:
 | --- | --- |
 | A changed plugin is registered under the same name | It is added as a new version, which agents started afterwards enable. |
 | A session is in memory when the new version arrives | It keeps its version until it hibernates, so a running turn never switches version midway. |
-| A plugin's tool or skill has the name of a different tool or skill the agent already has | Registration fails. |
+| Two different tools or skills of one agent have the same name, whether its own or from a plugin | The agent fails to start, with an error that names both. |
 | Two plugins the agent enables provide a tool of the same name | Registration fails. |
 
 ### Permissions for plugin tools
@@ -546,7 +546,7 @@ export const agent = new Agent({
 });
 ```
 
-- `plugin.ts`, or `plugin.mts`, `plugin.js`, `plugin.mjs` or `plugin.cjs`: every tool the module exports becomes a plugin tool, and an exported `description` string becomes the description. If the module exports a `Plugin`, as `plugin` or by default, that object is used as it is and nothing else is read.
+- `plugin.ts`, or `plugin.mts`, `plugin.js`, `plugin.mjs` or `plugin.cjs`: every tool the module exports becomes a plugin tool, also as a property of `module.exports` or of an object it exports by default, and an exported `description` string becomes the description. If the module exports a `Plugin`, as `plugin` or by default, that object is used as it is and nothing else is read.
 - `INSTRUCTIONS.md`: the plugin's instructions.
 - `skills/`: skill directories, each with a `SKILL.md`.
 

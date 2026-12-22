@@ -176,6 +176,12 @@ describe("ContentPart", () => {
       ".png",
       "a.b.json",
       "a.constructor",
+      "a.tar.gz",
+      "a.TGZ",
+      "a.csv.bz2",
+      "a.svgz",
+      "a.gz",
+      ".tar.gz",
     ]) {
       writeFileSync(path(name), BYTES);
     }
@@ -254,6 +260,10 @@ describe("ContentPart", () => {
       "a.md": "text/markdown",
       "a.docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
       "a.b.json": "application/json",
+      "a.tar.gz": "application/x-tar",
+      "a.TGZ": "application/x-tar",
+      "a.csv.bz2": "text/csv",
+      "a.svgz": "image/svg+xml",
     };
     for (const [name, mediaType] of Object.entries(guesses)) {
       const wire = { media_type: mediaType, data_or_url: BASE64 };
@@ -265,7 +275,7 @@ describe("ContentPart", () => {
         filename: name,
       });
     }
-    for (const name of ["a.unknown", "a", ".png", "a.constructor"]) {
+    for (const name of ["a.unknown", "a", ".png", "a.constructor", "a.gz", ".tar.gz"]) {
       assert.equal(ContentPart.imageFile(path(name)).mediaType, "image/png");
       assert.equal(ContentPart.audioFile(path(name)).mediaType, "audio/wav");
       assert.equal(ContentPart.documentFile(path(name)).mediaType, "application/pdf");

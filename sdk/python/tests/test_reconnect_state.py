@@ -131,6 +131,44 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(slot_a.subscription_id, "sub-1")
         self.assertEqual(slot_b.subscription_id, "sub-2")
 
+    async def test_a_snapshot_hides_no_text_streamed_after_a_reconnect(self) -> None:
+        client = BorrilClient()
+        client._writer = mock.Mock()
+        subscriptions = 0
+
+        def delta(text: str, seq: int) -> BorrilEvent:
+            return BorrilEvent(
+                type="stream.delta",
+                instance_id="a:u",
+                turn_id="t1",
+                data={"text_delta": text, "stream_seq": seq},
+            )
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            nonlocal subscriptions
+            if method != "instance.subscribe":
+                return {}
+            subscriptions += 1
+            if subscriptions == 2:
+                resumed = client._streams[params["stream_id"]]
+                client._enqueue_subscriber_event(resumed, delta("again", 1))
+                client._enqueue_subscriber_event(resumed, delta("later", 4))
+            return {
+                "subscription_id": "sub",
+                "active_turn": {"turn_id": "t1", "text": "Hel", "stream_seq": 3},
+            }
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        stream = client.subscribe_stream("a:u", snapshot=True)
+        self.assertEqual((await stream.__anext__()).type, "instance.subscribed")
+        ((slot,),) = client._subscribers.values()
+        client._enqueue_subscriber_event(slot, delta("Hel", 3))
+        client._enqueue_subscriber_event(slot, delta("lo", 4))
+        self.assertEqual((await stream.__anext__()).text_delta, "lo")
+        await client._resubscribe()
+        self.assertEqual((await stream.__anext__()).text_delta, "again")
+        await stream.aclose()
+
     async def test_resubscribe_ends_only_the_slot_whose_cursor_expired(
         self,
     ) -> None:

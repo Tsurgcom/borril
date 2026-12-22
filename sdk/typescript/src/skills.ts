@@ -321,7 +321,11 @@ function dedupe(skills: Skill[], seen: Map<string, Skill>): Skill[] {
       seen.set(skill.name, skill);
       out.push(skill);
     } else if (existing !== skill && !isDeepStrictEqual(existing.toWire(), skill.toWire())) {
-      throw new BorrilValueError(`two different skills are named '${skill.name}'`);
+      const origin = ({ _path }: Skill) => _path ?? "a Skill built in code";
+      throw new BorrilValueError(
+        `two different skills are named '${skill.name}', ` +
+          `from ${origin(existing)} and from ${origin(skill)}`,
+      );
     }
   }
   return out;

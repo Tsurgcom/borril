@@ -885,7 +885,7 @@ describe("replies", () => {
     const raw = {
       status: "ok",
       profile: "development",
-      version: "1.1.2",
+      version: "0.3.0",
       protocol_version: "0.18",
       daemon_boot_id: "boot",
       pid: 7,
@@ -913,7 +913,7 @@ describe("replies", () => {
     assert.deepEqual(await stub(() => raw).client.daemonStats(), {
       status: "ok",
       profile: "development",
-      version: "1.1.2",
+      version: "0.3.0",
       protocolVersion: "0.18",
       daemonBootId: "boot",
       pid: 7,
@@ -1735,6 +1735,29 @@ describe("streams", () => {
     for await (const item of events) seen.push(item.textDelta);
     assert.deepEqual(seen, ["lo", null]);
     assert.equal(harness.methods().at(-1), "instance.unsubscribe");
+    harness.assertReleased();
+  });
+
+  test("a snapshot hides no text streamed after a reconnect", async () => {
+    let subscriptions = 0;
+    const delta = (text: string, seq: number) =>
+      event("stream.delta", "t1", { text_delta: text, stream_seq: seq });
+    const harness = streaming({
+      "instance.subscribe": () => {
+        subscriptions += 1;
+        if (subscriptions === 2) harness.push(delta("again", 1));
+        const active = { turn_id: "t1", text: "Hel", stream_seq: 3 };
+        return { subscription_id: `sub_${subscriptions}`, active_turn: active };
+      },
+    });
+    const events = harness.client.subscribeStream(ALICE, { snapshot: true });
+    assert.equal((await events.next()).value?.type, "instance.subscribed");
+    harness.push(delta("Hel", 3), delta("lo", 4));
+    assert.equal((await events.next()).value?.textDelta, "lo");
+    await harness.client._resubscribe();
+    harness.push(event("turn.completed", "t1"));
+    assert.equal((await events.next()).value?.textDelta, "again");
+    await events.return();
     harness.assertReleased();
   });
 

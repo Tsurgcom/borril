@@ -13,6 +13,7 @@ from typing import (
     Callable,
     Mapping,
     Optional,
+    Protocol,
     Sequence,
     TextIO,
     TypeVar,
@@ -42,6 +43,7 @@ from .plugins import (
     Plugin,
     PluginSource,
     WasmPlugin,
+    _tool_definition,
     plugin_name,
     reload_entries,
     resolve_plugins,
@@ -1742,6 +1744,40 @@ def _source_list(entries: Any) -> list[Any]:
     return list(entries)
 
 
+class _Named(Protocol):
+    @property
+    def name(self) -> str: ...
+
+
+_NamedT = TypeVar("_NamedT", bound=_Named)
+
+
+def _refuse_shared_names(
+    kind: str,
+    origins: Sequence[tuple[str, Sequence[_NamedT]]],
+    is_same: Callable[[_NamedT, _NamedT], bool],
+) -> None:
+    seen: dict[str, tuple[_NamedT, str]] = {}
+    for where, items in origins:
+        for item in items:
+            first, other = seen.setdefault(item.name, (item, where))
+            if first is item or is_same(first, item):
+                continue
+            places = (
+                f"both from {where}"
+                if other == where
+                else f"from {other} and from {where}"
+            )
+            raise ValueError(
+                f"two different {kind}s are named {item.name!r}, {places}; "
+                f"give one {kind} another name"
+            )
+
+
+def _same_tool(first: Tool, second: Tool) -> bool:
+    return first.fn == second.fn and _tool_definition(first) == _tool_definition(second)
+
+
 class Agent:
     """A persistent agent with its own model, instructions, tools and skills.
 
@@ -2249,9 +2285,10 @@ class Agent:
 
         Raises:
             ValueError: A skill or plugin path no longer holds a valid skill
-                or plugin, two different skills share a name, or the shared
-                `client` already has a different tool under one of this
-                agent's tool names.
+                or plugin, two different tools or two different skills of the
+                agent and its plugins share a name, or the shared `client`
+                already has a different tool under one of this agent's tool
+                names.
             OSError: A skill or plugin file cannot be read.
             BorrilRpcError: The daemon rejected a tool, skill, plugin or the
                 template.
@@ -2267,20 +2304,50 @@ class Agent:
         host_plugins = [p for p in self.plugins if isinstance(p, Plugin)]
         wasm_plugins = [p for p in self.plugins if isinstance(p, WasmPlugin)]
         mcp_servers = [p for p in self.plugins if isinstance(p, McpServer)]
-        own_tools = [*host_tools, *(t for p in host_plugins for t in p.tools)]
+        plugin_skills = [
+            (f"plugin {p.name!r}", [*p.skills, *p.pinned_skills]) for p in host_plugins
+        ]
+        _refuse_shared_names(
+            "skill",
+            [("the agent's skills", all_skills), *plugin_skills],
+            lambda first, second: first == second,
+        )
+        _refuse_shared_names(
+            "tool",
+            [
+                ("the agent's tools", self.tools),
+                *(
+                    (f"command '/{c.name}'", [c.handler])
+                    for c in self.commands
+                    if c.handler is not None
+                ),
+                *((f"plugin {p.name!r}", p.tools) for p in host_plugins),
+            ],
+            _same_tool,
+        )
+        claims: list[tuple[Tool, object]] = [
+            *((t, self) for t in host_tools),
+            *((t, p._path or self) for p in host_plugins for t in p.tools),
+        ]
         owners = self.client._tool_owners
-        for t in own_tools:
+        for t, owner in claims:
             held = self.client._tools.get(t.name)
-            owner = owners.get(t.name)
-            if held is not None and held.fn is not t.fn and owner is not self:
+            current = owners.get(t.name)
+            if (
+                held is not None
+                and held.fn is not t.fn
+                and current is not self
+                and current != owner
+            ):
                 raise ValueError(
                     f"the client already has a different tool named "
                     f"{t.name!r}, from another agent sharing it; agents on "
                     "one client share tools by name, so give the tools "
                     "different names"
                 )
-        for t in own_tools:
-            owners.setdefault(t.name, self)
+        for t, owner in claims:
+            if owners.get(t.name, self) is self:
+                owners[t.name] = owner
         if self._owns_client:
             for prov in self._providers:
                 self.client.add_provider(prov)

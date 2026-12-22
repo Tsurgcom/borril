@@ -117,7 +117,6 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 const FLUSH_TIMEOUT_MS = 1_000;
 const EXIT_TIMEOUT_MS = 3_000;
 const TERMINATE_TIMEOUT_MS = 2_000;
-const SOCKET_READY_TIMEOUT_MS = 3_000;
 const STARTUP_FAILURE_TIMEOUT_MS = 2_000;
 const LAST_LOG_LINES_TIMEOUT_MS = 100;
 const MIN_STREAM_QUEUE_SIZE = 16;
@@ -1101,6 +1100,7 @@ export class SubscriberSlot {
   subscriptionId: string | null;
   limit: number;
   droppedEphemeral = 0;
+  resubscribed = false;
   readonly streamId: string;
 
   constructor(options: SubscriberSlotOptions = {}) {
@@ -1171,14 +1171,27 @@ class Link {
   async finish(): Promise<void> {
     this.closed = true;
     const { writable } = this;
-    if (writable.destroyed || writable.writableFinished) return;
-    const flushed = new Promise<void>((resolve) => {
-      writable.once("finish", resolve);
-      writable.once("close", resolve);
+    const flushed = writeTurns(writable).run(async () => {
+      if (writable.destroyed || writable.writableFinished) return;
+      await new Promise<void>((resolve) => {
+        writable.once("finish", resolve);
+        writable.once("close", resolve);
+        writable.end();
+      });
     });
-    writable.end();
     await settledWithin(flushed, FLUSH_TIMEOUT_MS);
   }
+}
+
+const turnsByWriter = new WeakMap<Writable, Mutex>();
+
+function writeTurns(writer: Writable): Mutex {
+  let turns = turnsByWriter.get(writer);
+  if (turns === undefined) {
+    turns = new Mutex();
+    turnsByWriter.set(writer, turns);
+  }
+  return turns;
 }
 
 interface PendingRequest {
@@ -1263,7 +1276,7 @@ export function _findBorrildBin(explicit: string | URL | null = null): string {
   throw new BorrilNotFoundError(
     "this borril package has no bundled `borrild` (none is built for this platform, or its " +
       "optional dependencies were not installed) and none is on PATH; install the daemon with " +
-      `\`${INSTALL_SCRIPT} -s -- --version v${SDK_VERSION}\`, or set BORRILD_BIN`,
+      `\`${INSTALL_SCRIPT} -s -- --release v${SDK_VERSION}\`, or set BORRILD_BIN`,
   );
 }
 
@@ -1770,7 +1783,7 @@ export abstract class BorrilConnection {
   /** @internal */
   readonly _tools: Map<string, AnyTool> = new Map();
   /** @internal */
-  readonly _toolOwners: Map<string, object> = new Map();
+  readonly _toolOwners: Map<string, object | string> = new Map();
   /** @internal */
   readonly _plugins: Map<string, Plugin> = new Map();
   /** @internal */
@@ -2167,8 +2180,10 @@ export abstract class BorrilConnection {
     this.#connecting = true;
     this.#updateHold();
     try {
-      await this.#openLink();
-      return this.#handshakeResult(await this._handshakeAndSync());
+      const link = await this.#openLink();
+      const hello = await this._handshakeAndSync();
+      if (link.ended) throw new BorrilConnectionLost("borrild closed connection");
+      return this.#handshakeResult(hello);
     } catch (error) {
       const failure = error instanceof BorrilConnectionLost ? await this.#startupFailure() : null;
       await this.#shutdown();
@@ -2844,10 +2859,16 @@ export abstract class BorrilConnection {
   }
 
   async #spawnDaemon(bin: string, args: string[], stdio: boolean): Promise<ChildProcess> {
-    const child = spawn(bin, [...args, "--log-format", "json", ...this.#commonFlags()], {
-      detached: stdio,
-      stdio: stdio ? ["pipe", "pipe", "pipe"] : ["ignore", "ignore", "pipe"],
-    });
+    let child: ChildProcess;
+    try {
+      child = spawn(bin, [...args, "--log-format", "json", ...this.#commonFlags()], {
+        detached: stdio,
+        stdio: stdio ? ["pipe", "pipe", "pipe"] : ["ignore", "ignore", "pipe"],
+      });
+    } catch (error) {
+      if (!(error instanceof Error)) throw error;
+      throw systemError(`cannot start borrild at ${bin}`, error);
+    }
     const exited = new Promise<void>((resolve) => {
       child.once("exit", () => resolve());
     });
@@ -2921,7 +2942,7 @@ export abstract class BorrilConnection {
       if (existsSync(path) && (await this.#listens(path))) return true;
       if (child.exitCode !== null || child.signalCode !== null || this._closing) return false;
       const elapsed = performance.now() - started;
-      if (elapsed >= SOCKET_READY_TIMEOUT_MS) return false;
+      if (elapsed >= this.rpcTimeoutMs) return false;
       await sleep(Math.min(Math.max(elapsed / 10, 1), 25), this.#closeSignal.signal);
     }
   }
@@ -3010,7 +3031,7 @@ export abstract class BorrilConnection {
       return error;
     }
     const { bin } = this._managed;
-    const install = `${INSTALL_SCRIPT} -s -- --version v${SDK_VERSION}`;
+    const install = `${INSTALL_SCRIPT} -s -- --release v${SDK_VERSION}`;
     const inCli = bin === null ? this.socketPath === null : cliHint(bin);
     const ownCli = isFile(join(dirname(PACKAGE_ROOT), ".bin", "borril"));
     let where = `the borrild serving ${this.socketPath}`;
@@ -3217,6 +3238,7 @@ export abstract class BorrilConnection {
 
   async #resubscribeSlot(instanceId: string, slot: SubscriberSlot): Promise<void> {
     if (this.#awaitedStreams.has(slot.streamId)) return;
+    slot.resubscribed = true;
     let subscriptionId: string | null;
     try {
       const reply = await this.subscribe(instanceId, {
@@ -3569,9 +3591,12 @@ export abstract class BorrilConnection {
   /** @internal */
   async _writeFrame(writer: Writable, payload: Wire): Promise<void> {
     const encoded = encodeFrame(payload);
-    await new Promise<void>((resolve, reject) => {
-      writer.write(encoded, (error) => (error ? reject(error) : resolve()));
-    });
+    await writeTurns(writer).run(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          writer.write(encoded, (error) => (error ? reject(error) : resolve()));
+        }),
+    );
   }
 
   async #send(payload: Wire): Promise<void> {
@@ -3608,9 +3633,9 @@ export abstract class BorrilConnection {
   /** @internal */
   _cacheToolArgs(callId: string, modelCallId: string | null, args: unknown): void {
     if (!isObject(args)) return;
-    if (this._toolArgsCache.size > MAX_TOOL_ARGS_CACHED) {
-      this._toolArgsCache.clear();
-      this._toolArgsWaiters.clear();
+    for (const oldest of this._toolArgsCache.keys()) {
+      if (this._toolArgsCache.size <= MAX_TOOL_ARGS_CACHED) break;
+      this._toolArgsCache.delete(oldest);
     }
     const copy = { ...args };
     for (const id of modelCallId ? [callId, modelCallId] : [callId]) {

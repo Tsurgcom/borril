@@ -10,7 +10,7 @@ import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Optional, Union
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Optional, Union
 
 from test_borril_uds_e2e import BORRILD_BIN, MockSseServer, spawn_borrild
 
@@ -313,6 +313,75 @@ class TestToolDescriptions(unittest.TestCase):
         with self.assertRaisesRegex(ToolArgumentError, "did not match"):
             find.validate_and_coerce({"y": 1.5, "query": {"key": 1}, "tags": {}})
 
+    def test_null_is_accepted_from_a_described_or_literal_variant(self) -> None:
+        @tool
+        def find(
+            who: Union[Annotated[Optional[str], "A name."], int],
+            mode: Literal["fast", None],
+            extra: Union[Any, int],
+            strict: Union[str, int] = 1,
+        ) -> str:
+            """Find."""
+            return ""
+
+        nulls = {"who": None, "mode": None, "extra": None}
+        self.assertEqual(find.validate_and_coerce(nulls), nulls)
+        with self.assertRaisesRegex(ToolArgumentError, "'strict' cannot be null"):
+            find.validate_and_coerce({**nulls, "strict": None})
+
+    def test_null_shows_only_where_a_value_is_required(self) -> None:
+        Day = Annotated[Optional[str], "Due date."]
+
+        @dataclass
+        class Task:
+            due: Day  # type: ignore[valid-type]
+            later: Day = None  # type: ignore[valid-type]
+
+        def plan(due, inner, later, pair, by_name, days, task, anything, unset=None):
+            """Plan."""
+
+        plan.__annotations__.update(
+            due=Day,
+            inner=Optional[Annotated[str, "Due date."]],
+            later=Optional[Day],
+            pair=tuple[Day, int],
+            by_name=dict[str, Day],
+            days=list[Day],
+            task=Task,
+            anything=Optional[Any],
+            unset=Day,
+        )
+        shown = {
+            "anyOf": [{"type": "string"}, {"type": "null"}],
+            "description": "Due date.",
+        }
+        short = {"type": "string", "description": "Due date."}
+        schema = tool(plan).params_schema
+        self.assertEqual(
+            schema["properties"],
+            {
+                "due": shown,
+                "inner": shown,
+                "later": shown,
+                "pair": {
+                    "type": "array",
+                    "prefixItems": [shown, {"type": "integer"}],
+                    "minItems": 2,
+                    "maxItems": 2,
+                },
+                "by_name": {"type": "object", "additionalProperties": shown},
+                "days": {"type": "array", "items": shown},
+                "task": {
+                    "type": "object",
+                    "properties": {"due": shown, "later": short},
+                    "required": ["due"],
+                },
+                "anything": {},
+                "unset": short,
+            },
+        )
+        self.assertNotIn("unset", schema["required"])
+
     def test_bare_containers_are_arrays(self) -> None:
         @tool
         def keep(a: list, b: tuple, c: set) -> str:
@@ -544,7 +613,8 @@ class TestSkillFiles(unittest.TestCase):
         self.assertEqual([s.name for s in agent.pinned_skills], ["beta"])
 
         clash = Skill(name="alpha", description="Other.", instructions="X.")
-        with self.assertRaisesRegex(ValueError, "alpha"):
+        clashing = f"'alpha', from {self.root / 'alpha'} and from a Skill built in code"
+        with self.assertRaisesRegex(ValueError, clashing):
             Agent(
                 name="a337",
                 model="anthropic/claude-sonnet-5-5",

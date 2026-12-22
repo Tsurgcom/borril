@@ -305,7 +305,7 @@ test("an interrupt cancels the running turn and keeps the chat", async (t) => {
   assert.equal(process.listenerCount("SIGINT"), 0);
 });
 
-test("reads piped lines that arrive together, and exits with input left open", async () => {
+function pipedChat(t: TestContext) {
   const script = `
     import { Agent } from ${JSON.stringify(new URL("../src/agent.ts", import.meta.url).href)};
     import { ProviderSpec } from ${JSON.stringify(new URL("../src/types.ts", import.meta.url).href)};
@@ -320,6 +320,24 @@ test("reads piped lines that arrive together, and exits with input left open", a
     stdio: ["pipe", "pipe", "inherit"],
     env: { ...process.env, NO_COLOR: "1", BORRILD_BIN },
   });
+  t.after(() => child.kill("SIGKILL"));
+  return child;
+}
+
+test("Ctrl-C at a prompt that reads a pipe exits with input left open", async (t) => {
+  const child = pipedChat(t);
+  let text = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    if (!text.includes("\n> ") && (text + chunk).includes("\n> ")) child.kill("SIGINT");
+    text += chunk;
+  });
+  const [status] = await once(child, "exit", { signal: AbortSignal.timeout(20_000) });
+  assert.equal(status, 0, text);
+  assert.ok(text.endsWith("after the chat\n"), text);
+});
+
+test("reads piped lines that arrive together, and exits with input left open", async (t) => {
+  const child = pipedChat(t);
   let text = "";
   child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
     text += chunk;

@@ -23,8 +23,10 @@ from borril import (
     Plugin,
     ProviderSpec,
     Skill,
+    Tool,
     ToolArgumentError,
     WasmPlugin,
+    command,
     tool,
 )
 from borril.plugins import resolve_plugins
@@ -466,6 +468,152 @@ class TestPluginsOverStdio(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(plugin["tools"], ["add_note"])
                 skill = next(s for s in listed["skills"] if s["id"] == "note-style")
                 self.assertEqual(skill["resources"], ["references/format.md"])
+            finally:
+                await client.close()
+                await mock_llm.stop()
+
+    async def test_two_different_tools_or_skills_of_one_name_fail_at_start(
+        self,
+    ) -> None:
+        def lookup(reply: str) -> Tool:
+            def run() -> str:
+                """Look something up."""
+                return reply
+
+            return tool(run, name="lookup")
+
+        def style(instructions: str) -> Skill:
+            return Skill("style", "Style.", instructions)
+
+        def notes(**options: Any) -> Plugin:
+            return Plugin("notes", **options)
+
+        def go() -> str:
+            """Go."""
+            return "x"
+
+        cases: list[tuple[dict[str, Any], str]] = [
+            (
+                {"tools": [lookup("a"), lookup("b")]},
+                "^two different tools are named 'lookup', both from the agent's tools; "
+                "give one tool",
+            ),
+            (
+                {"tools": [lookup("a")], "plugins": [notes(tools=[lookup("b")])]},
+                "^two different tools are named 'lookup', from the agent's tools and "
+                "from plugin 'notes'",
+            ),
+            (
+                {
+                    "plugins": [
+                        notes(tools=[lookup("a")]),
+                        Plugin("orders", tools=[lookup("b")]),
+                    ]
+                },
+                "from plugin 'notes' and from plugin 'orders'",
+            ),
+            (
+                {
+                    "commands": [command(name="go")(go)],
+                    "tools": [tool(name="command__go")(lookup("a"))],
+                },
+                "'command__go', from the agent's tools and from command '/go'",
+            ),
+            (
+                {
+                    "skills": [style("A.")],
+                    "plugins": [notes(pinned_skills=[style("B.")])],
+                },
+                "^two different skills are named 'style', from the agent's skills and "
+                "from plugin 'notes'",
+            ),
+        ]
+        for options, message in cases:
+            with self.subTest(message):
+                agent = Agent(
+                    model="anthropic/claude-sonnet-4-5",
+                    borrild_bin=BORRILD_BIN,
+                    **options,
+                )
+                with self.assertRaisesRegex(ValueError, message):
+                    await agent.start()
+
+    async def test_listing_the_same_tool_or_skill_twice_is_fine(self) -> None:
+        def ping() -> str:
+            """Ping."""
+            return "pong"
+
+        def style() -> Skill:
+            return Skill("style", "Style.", "A.")
+
+        async with Agent(
+            model="anthropic/claude-sonnet-4-5",
+            tools=[add_note, add_note, ping, ping],
+            skills=[style()],
+            plugins=[Plugin("notes", tools=[add_note], skills=[style()])],
+            provider=ProviderSpec.scripted(
+                "anthropic", [[("add_note", {"text": "milk"})], "Done."]
+            ),
+            borrild_bin=BORRILD_BIN,
+        ) as agent:
+            self.assertEqual((await agent.run("Note.")).text, "Done.")
+
+    async def test_agents_sharing_a_client_can_use_the_same_plugin_directory(
+        self,
+    ) -> None:
+        mock_llm = MockSseServer(
+            [
+                tool_use("toolu_1", "add_note", {"text": "milk"}),
+                text_reply("One."),
+                tool_use("toolu_2", "add_note", {"text": "eggs"}),
+                text_reply("Two."),
+            ]
+        )
+        await mock_llm.start()
+        client = BorrilClient.local(borrild_bin=BORRILD_BIN)
+        await client.connect()
+
+        def write(root: Path, prefix: str) -> Path:
+            root.mkdir(parents=True, exist_ok=True)
+            (root / "plugin.py").write_text(
+                "from borril import tool\n\n\n@tool\ndef add_note(text: str) -> str:\n"
+                f'    """Save a note."""\n    return "{prefix}: " + text\n',
+                encoding="utf-8",
+            )
+            return root
+
+        def agent(name: str, **options: Any) -> Agent:
+            return Agent(
+                model="anthropic_mock/claude-sonnet-4-5",
+                name=name,
+                client=client,
+                **options,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                root = write(Path(tmp) / "notes", "saved")
+                loaded = Plugin.from_path(root)
+                first = await agent(
+                    "a1", plugins=[root], provider=mock_provider(mock_llm)
+                ).start()
+                second = await agent("a2", plugins=[loaded]).start()
+                await agent("a3", plugins=[loaded]).start()
+                await first.start()
+                self.assertEqual((await first.run("Milk.")).text, "One.")
+                write(root, "kept")
+                await second.start()
+                self.assertEqual((await second.run("Eggs.")).text, "Two.")
+                for index, saved in ((1, "saved: milk"), (3, "kept: eggs")):
+                    results = tool_results(mock_llm.seen_bodies[index])
+                    self.assertIn(saved, json.dumps(results))
+
+                other = write(Path(tmp) / "other", "saved")
+                for options in ({"plugins": [other]}, {"tools": [add_note]}):
+                    with self.assertRaisesRegex(
+                        ValueError, "'add_note', from another agent"
+                    ):
+                        await agent("a4", **options).start()
             finally:
                 await client.close()
                 await mock_llm.stop()

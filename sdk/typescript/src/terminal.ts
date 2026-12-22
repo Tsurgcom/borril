@@ -245,12 +245,15 @@ export class TerminalPrinter {
    */
   handle(event: AgentEvent): void {
     switch (event.type) {
-      case "reasoning_delta":
-        if (this.reasoning && event.text) {
+      case "reasoning_delta": {
+        const text = this.reasoning ? stripControls(event.text) : "";
+        if (text) {
           this.#enter("reasoning");
-          this.write(this.style(stripControls(event.text), Style.DIM, Style.ITALIC));
+          this.write(this.style(text, Style.DIM, Style.ITALIC));
+          this.#atLineStart = text.endsWith("\n");
         }
         break;
+      }
       case "text_delta":
         if (event.text) {
           this.#enter("text");
