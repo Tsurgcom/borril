@@ -1084,6 +1084,16 @@ pub struct AttachRefused(pub String);
 
 impl std::fmt::Display for AttachRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0.contains("unsupported protocol_version") {
+            return write!(
+                f,
+                "the process that holds this database speaks another protocol version than \
+                 borril {} ({}); attach with the borril of the same release, such as \
+                 `uv run borril` in the app's project, or upgrade this one with `borril upgrade`",
+                env!("CARGO_PKG_VERSION"),
+                self.0
+            );
+        }
         write!(
             f,
             "the process that holds this database refused to attach: {}",

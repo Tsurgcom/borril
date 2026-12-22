@@ -43,11 +43,12 @@ pub fn parse_handshake(line: &str) -> Result<Handshake, String> {
         return Err(error.to_string());
     }
     if value.get("borril_cli").and_then(Value::as_u64) != Some(HANDSHAKE_VERSION) {
-        return Err(
-            "the Python SDK speaks a different handshake; install matching versions of \
-             borril and its Python SDK"
-                .to_string(),
-        );
+        return Err(format!(
+            "the Python SDK speaks a different handshake than borril {}; run the borril \
+                 that came with the project's SDK with `uv run borril`, or upgrade this one \
+                 with `borril upgrade`",
+            env!("CARGO_PKG_VERSION")
+        ));
     }
     let template_id = value
         .get("template_id")
@@ -314,7 +315,9 @@ fn point_at_sibling_daemon(command: &mut Command) {
     };
     let daemon = me.with_file_name("borrild");
     if daemon.is_file() {
-        command.env("BORRILD_BIN", daemon);
+        command
+            .env("BORRILD_BIN", &daemon)
+            .env("BORRIL_CLI_BORRILD", &daemon);
     }
 }
 

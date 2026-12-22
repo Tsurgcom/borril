@@ -105,7 +105,7 @@ These are the variables the `borril` command reads. [Environment variables](/doc
 | `XDG_RUNTIME_DIR` | `chat`, `agent`, `repl`, `attach` | Where attach sockets live: `$XDG_RUNTIME_DIR/borril`, else `/tmp/borril-UID`. |
 | `USER`, `LOGNAME` | all | Your login name, the default `--user`. |
 | `BORRIL_PYTHON` | `run`, `repl`, `doctor` | The Python interpreter for agents in `.py` files. Default: the active virtual environment, then `python3`. |
-| `BORRILD_BIN` | `run`, `repl` | The `borrild` binary the Python SDK starts. Unset, `borril` points it at the `borrild` beside itself. |
+| `BORRILD_BIN` | `run`, `repl` | The `borrild` binary the Python SDK starts. Unset, `borril` offers the `borrild` beside itself, which the SDK uses only when its package bundles none. |
 | `VISUAL`, `EDITOR` | terminal | The editor that opens to write a long message. Default `vi`. |
 | `NO_COLOR`, `TERM` | terminal | A non-empty `NO_COLOR` turns colours off. `TERM=dumb` gets plain output. |
 

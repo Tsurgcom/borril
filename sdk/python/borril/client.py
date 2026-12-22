@@ -13,6 +13,7 @@ import signal
 import socket
 import stat
 import struct
+import sysconfig
 import unicodedata
 import uuid
 from collections import deque
@@ -348,13 +349,20 @@ def _sdk_upgrade_command() -> str:
     return "python -m pip install --upgrade borril"
 
 
+def _cli_hint(path: str) -> bool:
+    return os.environ.get("BORRIL_CLI_BORRILD") == path
+
+
 def _find_borrild_bin(explicit: Optional[str | Path] = None) -> Path:
     if explicit is not None:
         return Path(explicit)
-    if env := os.environ.get("BORRILD_BIN"):
+    env = os.environ.get("BORRILD_BIN")
+    if env and not _cli_hint(env):
         return Path(env)
     if BUNDLED_BORRILD.is_file():
         return BUNDLED_BORRILD
+    if env:
+        return Path(env)
     if found := shutil.which("borrild"):
         return Path(found)
 
@@ -1372,25 +1380,40 @@ class BorrilClient:
         install = (
             f"curl -fsSL https://borril.com/install.sh | sh -s -- --version v{version}"
         )
-        if self._managed_bin is not None:
-            where = f"borrild at {self._managed_bin}"
+        managed = self._managed_bin
+        from_cli = managed is not None and _cli_hint(str(managed))
+        own_cli = (Path(sysconfig.get_path("scripts")) / "borril").is_file()
+        if managed is not None and not from_cli:
+            where = f"borrild at {managed}"
+        elif managed is not None or self.socket_path is None:
+            where = "the borril command running this agent"
         else:
             where = f"the borrild serving {self.socket_path}"
         span = f"protocol {'.'.join(lo)}..{'.'.join(hi)}"
         need = f"borril SDK {version} (protocol {MIN_PROTOCOL_VERSION}..{PROTOCOL_VERSION})"
         if daemon_max < ours:
-            if self._managed_bin is not None and os.environ.get("BORRILD_BIN"):
-                fix = "unset BORRILD_BIN to use the daemon bundled with the SDK"
-            elif self._managed_bin is not None:
+            if from_cli or (managed is None and self.socket_path is None):
+                fix = (
+                    "run the project's own with `uv run borril`"
+                    if own_cli
+                    else "upgrade it with `borril upgrade`"
+                )
+            elif managed is not None and os.environ.get("BORRILD_BIN"):
+                fix = (
+                    "unset BORRILD_BIN to use the daemon bundled with the SDK"
+                    if BUNDLED_BORRILD.is_file()
+                    else f"point BORRILD_BIN at borrild {version}, installed by `{install}`"
+                )
+            elif managed is not None:
                 fix = f"install the matching daemon with `{install}`"
             else:
                 fix = f"restart it with borrild {version}, installed by `{install}`"
             message = f"{where} ({span}) is too old for {need}; {fix}"
         else:
-            message = (
-                f"{where} ({span}) is newer than {need} supports; upgrade the SDK "
-                f"with `{_sdk_upgrade_command()}`"
-            )
+            fix = f"upgrade the SDK with `{_sdk_upgrade_command()}`"
+            if own_cli and (from_cli or (managed is None and self.socket_path is None)):
+                fix = "run the project's own with `uv run borril`"
+            message = f"{where} ({span}) is newer than {need} supports; {fix}"
         return BorrilRpcError(exc.code, message, exc.data)
 
     def _apply_hello(self, hello: dict[str, Any]) -> None:

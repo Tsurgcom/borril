@@ -309,6 +309,21 @@ def _line_repl(args: argparse.Namespace) -> int:
     return 0
 
 
+def _mark_cli_daemon() -> None:
+    """Treats a `BORRILD_BIN` that an older `borril` set to its own sibling as its hint.
+
+    Older interfaces set only `BORRILD_BIN`, which would outrank the daemon bundled
+    with this SDK. A value that names the `borrild` beside a native `borril` is
+    marked as the interface's hint, so the bundled daemon wins over it.
+    """
+    env = os.environ.get("BORRILD_BIN")
+    if not env or os.environ.get("BORRIL_CLI_BORRILD"):
+        return
+    sibling = Path(env).parent / "borril"
+    if Path(env).name == "borrild" and sibling.is_file() and _is_native(sibling):
+        os.environ["BORRIL_CLI_BORRILD"] = env
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Loads the agent file named on the command line and serves it to the interface.
 
@@ -324,6 +339,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     Returns:
         The exit status: 0 after a clean disconnect or when the interface closes the connection, 2 when the agent cannot be loaded.
     """
+    _mark_cli_daemon()
     parser = argparse.ArgumentParser(prog="borril._clihost")
     parser.add_argument("target")
     parser.add_argument("--agent")

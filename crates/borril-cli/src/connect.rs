@@ -672,9 +672,23 @@ pub async fn launch_with_loaded(
     opts.builtin_plugins
         .coding_sealed_keychain_services
         .push(crate::credentials::SERVICE.to_string());
-    let launched = borrild::launch::launch(opts).await?;
+    let launched = borrild::launch::launch(opts)
+        .await
+        .map_err(|e| newer_database_hint(e.to_string()))?;
     guard_keys(&launched.runtime, &loaded.given);
     Ok(launched)
+}
+
+/// Adds the command that fixes a database written by a newer Borril to a launch error.
+pub fn newer_database_hint(message: String) -> Box<dyn std::error::Error> {
+    if !message.contains("newer than this build") {
+        return message.into();
+    }
+    format!(
+        "{message}; this borril is {}, so upgrade it with `borril upgrade`, or in a project that installed the borril Python package run its own with `uv run borril`",
+        env!("CARGO_PKG_VERSION")
+    )
+    .into()
 }
 
 #[cfg(test)]

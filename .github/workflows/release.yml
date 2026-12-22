@@ -254,8 +254,12 @@ jobs:
               --out "$RUNNER_TEMP/wheels"
           done
           ls -l "$RUNNER_TEMP/wheels"
-          test "$(find "$RUNNER_TEMP/wheels" -name '*manylinux*_x86_64.whl' | wc -l)" = 1
-          test "$(find "$RUNNER_TEMP/wheels" -name '*manylinux*_aarch64.whl' | wc -l)" = 1
+          count() { find "$RUNNER_TEMP/wheels" -name "$1" | wc -l; }
+          test "$(count '*manylinux*_x86_64.whl')" = 1
+          test "$(count '*manylinux*_aarch64.whl')" = 1
+          test "$(count '*macosx*_x86_64.whl')" -le 1
+          test "$(count '*macosx*_arm64.whl')" -le 1
+          test "$(count '*.whl')" = "$(find "$RUNNER_TEMP/wheel-in" -name "borril-$TAG-*.tar.gz" | wc -l)"
 
       - name: Install the x86-64 wheel in a clean environment and run an agent turn
         run: |

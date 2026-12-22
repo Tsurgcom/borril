@@ -2758,8 +2758,9 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
                     "warn",
                     "protocol",
                     format!(
-                        "the Python SDK speaks protocol {} and borril {}; install matching \
-                         versions",
+                        "the Python SDK speaks protocol {} and borril {}; in a project that \
+                         installed the borril package run its own with `uv run borril`, else \
+                         run `borril upgrade`",
                         sdk_protocol.unwrap_or_default(),
                         borrild::wire::PROTOCOL_VERSION
                     ),

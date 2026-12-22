@@ -26,10 +26,13 @@ AGENT = textwrap.dedent(
     """
     import shutil, sys
     from borril import Agent, ProviderSpec
+    import borril._clihost
     import borril.client
 
+    borril._clihost._mark_cli_daemon()
     assert shutil.which("borrild") is None or sys.argv[1] == "shadowed"
-    assert borril.client._find_borrild_bin() == borril.client.BUNDLED_BORRILD
+    if sys.argv[1] != "user":
+        assert borril.client._find_borrild_bin() == borril.client.BUNDLED_BORRILD
     agent = Agent(
         name="wheel",
         model="scripted/model",
@@ -121,11 +124,14 @@ class PlatformWheelTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         shutil.rmtree(cls.work, True)
 
-    def run_agent(self, path: str, mode: str) -> subprocess.CompletedProcess[str]:
+    def run_agent(
+        self, path: str, mode: str, **extra: str
+    ) -> subprocess.CompletedProcess[str]:
         env = {
             "HOME": str(self.work),
             "PATH": path,
             "VIRTUAL_ENV": str(self.venv),
+            **extra,
         }
         return subprocess.run(
             [str(self.venv / "bin" / "python"), "-I", "-c", AGENT, mode],
@@ -164,6 +170,53 @@ class PlatformWheelTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("hello from the wheel", result.stdout)
+
+    def global_install(self, name: str) -> Path:
+        """A separate install like ~/.local/bin: a native `borril` and a `borrild`
+        that leaves a mark and fails, standing in for another release."""
+        home = self.work / name
+        home.mkdir(exist_ok=True)
+        shutil.copy2("/bin/true", home / "borril")
+        fake = home / "borrild"
+        fake.write_text(f"#!/bin/sh\ntouch {home}/ran\nexit 3\n")
+        fake.chmod(0o755)
+        return home
+
+    def test_older_global_cli_does_not_override_the_bundled_daemon(self) -> None:
+        home = self.global_install("old-cli")
+        result = self.run_agent(
+            f"{self.venv / 'bin'}:/usr/bin:/bin",
+            "old",
+            BORRILD_BIN=str(home / "borrild"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("hello from the wheel", result.stdout)
+        self.assertFalse((home / "ran").exists())
+
+    def test_newer_global_cli_hint_ranks_below_the_bundled_daemon(self) -> None:
+        home = self.global_install("new-cli")
+        daemon = str(home / "borrild")
+        result = self.run_agent(
+            f"{self.venv / 'bin'}:/usr/bin:/bin",
+            "new",
+            BORRILD_BIN=daemon,
+            BORRIL_CLI_BORRILD=daemon,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("hello from the wheel", result.stdout)
+        self.assertFalse((home / "ran").exists())
+
+    def test_user_set_borrild_bin_wins_over_the_bundled_daemon(self) -> None:
+        home = self.work / "user-daemon"
+        home.mkdir(exist_ok=True)
+        fake = home / "borrild"
+        fake.write_text(f"#!/bin/sh\ntouch {home}/ran\nexit 3\n")
+        fake.chmod(0o755)
+        result = self.run_agent(
+            f"{self.venv / 'bin'}:/usr/bin:/bin", "user", BORRILD_BIN=str(fake)
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((home / "ran").exists())
 
     def test_cli_lands_in_the_environment(self) -> None:
         with zipfile.ZipFile(self.wheel) as whl:
@@ -212,12 +265,18 @@ class DaemonLookupTests(unittest.TestCase):
         self.bundled.unlink()
         self.assertEqual(self.find(), self.on_path / "borrild")
 
+    def test_the_cli_hint_ranks_below_the_bundled_daemon_and_above_path(self) -> None:
+        hint = {"BORRILD_BIN": "/cli/borrild", "BORRIL_CLI_BORRILD": "/cli/borrild"}
+        self.assertEqual(self.find(**hint), self.bundled)
+        self.bundled.unlink()
+        self.assertEqual(self.find(**hint), Path("/cli/borrild"))
+
 
 @unittest.skipUnless(BORRILD_BIN.is_file(), "build borrild first")
 class VersionMismatchTests(unittest.TestCase):
     """Drives the real daemon's protocol negotiation with an SDK of another range."""
 
-    def connect_with(self, lo: str, hi: str) -> str:
+    def connect_with(self, lo: str, hi: str, **env: str) -> str:
         async def go() -> str:
             client = BorrilClient.local(borrild_bin=BORRILD_BIN)
             with (
@@ -229,7 +288,26 @@ class VersionMismatchTests(unittest.TestCase):
             await client.close()
             return str(caught.exception.message)
 
-        return asyncio.run(go())
+        clean = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("BORRILD_BIN", "BORRIL_CLI_BORRILD")
+        }
+        with mock.patch.dict(os.environ, {**clean, **env}, clear=True):
+            return asyncio.run(go())
+
+    def test_daemon_from_the_global_cli_names_the_cli_not_the_variable(self) -> None:
+        daemon = str(BORRILD_BIN)
+        message = self.connect_with(
+            "9.0", "9.0", BORRILD_BIN=daemon, BORRIL_CLI_BORRILD=daemon
+        )
+        self.assertIn("the borril command running this agent", message)
+        self.assertIn("borril upgrade", message)
+        self.assertNotIn("unset", message)
+
+    def test_user_set_borrild_bin_too_old_names_the_variable(self) -> None:
+        message = self.connect_with("9.0", "9.0", BORRILD_BIN=str(BORRILD_BIN))
+        self.assertIn("BORRILD_BIN", message)
 
     def test_daemon_older_than_the_sdk_names_the_matching_install(self) -> None:
         message = self.connect_with("9.0", "9.0")
