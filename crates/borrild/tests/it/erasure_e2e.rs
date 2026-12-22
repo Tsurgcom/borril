@@ -1,4 +1,6 @@
-use borril_kernel::{InstanceId, StopReason, TokenUsage};
+use borril_kernel::{
+    EntryMetadata, FrameEntry, FrameEntryKind, InstanceId, SteerMessage, StopReason, TokenUsage,
+};
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::{BorrilRuntime, BorrilStore, OutputHygiene, SqliteStore};
 use borrild::wire::{WireFrame, read_frame, write_frame};
@@ -124,6 +126,168 @@ fn vault_entry(instance_id: &str, content: &str) -> Value {
         "last_cited_at_ms": null,
         "created_at_ms": 1
     })
+}
+
+#[tokio::test]
+async fn a_notebook_of_a_session_that_never_ran_is_exported_and_counted_when_deleted() {
+    let rt = BorrilRuntime::new(
+        Arc::new(SqliteStore::open_in_memory().unwrap()),
+        OutputHygiene::default(),
+    );
+    let sock = std::env::temp_dir().join(format!("borrild_erase_{}.sock", Uuid::new_v4().simple()));
+    let shutdown = CancellationToken::new();
+    let daemon = tokio::spawn({
+        let sock = sock.clone();
+        let shutdown = shutdown.clone();
+        async move { borrild::run_daemon(rt, &sock, shutdown).await.unwrap() }
+    });
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut host = Client::connect(&sock, "host").await;
+    for key in ["ada", "bob", "cy"] {
+        host.call(
+            "notebook.put",
+            json!({
+                "instance_id": format!("notes:{key}"),
+                "path": "plan.md",
+                "content": format!("{key} plans"),
+                "pinned": true
+            }),
+        )
+        .await
+        .unwrap();
+    }
+
+    let ada = json!({ "template_id": "notes", "key": "ada" });
+    let exported = host.call("instance.export", ada.clone()).await.unwrap();
+    let export = &exported["export"];
+    assert!(export["state"].is_null(), "{exported}");
+    let [doc] = export["notebook"].as_array().unwrap().as_slice() else {
+        panic!("expected one notebook document: {exported}");
+    };
+    assert_eq!(doc["path"], "plan.md");
+    assert_eq!(doc["content"], "ada plans");
+    assert_eq!(doc["pinned"], true);
+    assert_eq!(doc["last_writer"], "user");
+
+    let deleted = host.call("instance.delete", ada.clone()).await.unwrap();
+    assert_eq!(deleted["existed"], true);
+    assert_eq!(deleted["notebook_documents"], 1);
+    let gone = host.call("instance.export", ada).await.unwrap();
+    assert!(gone["export"].is_null());
+
+    let by_key = host
+        .call("instance.delete_key", json!({ "key": "bob" }))
+        .await
+        .unwrap();
+    assert_eq!(by_key["deleted"][0]["instance_id"], "notes:bob");
+    assert_eq!(by_key["deleted"][0]["notebook_documents"], 1);
+    let by_agent = host
+        .call("agent.delete", json!({ "agent": "notes" }))
+        .await
+        .unwrap();
+    assert_eq!(by_agent["deleted"][0]["instance_id"], "notes:cy");
+    assert_eq!(by_agent["deleted"][0]["notebook_documents"], 1);
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+}
+
+#[tokio::test]
+async fn a_client_reads_masked_messages_however_it_asks_for_the_export() {
+    let secret = "sk-proj-abc123def456ghi789jkl";
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let ada = InstanceId::new("notes", "ada");
+    let lease = store
+        .claim_and_hydrate(&ada, "old-boot", 60_000, 1)
+        .await
+        .unwrap();
+    let entry = FrameEntry {
+        seq: 1,
+        turn_id: "t1".into(),
+        kind: FrameEntryKind::UserInput {
+            port_id: "chat".into(),
+            payload: json!({ "message": format!("my key is {secret}") }),
+            attachments: Vec::new(),
+        },
+        metadata: EntryMetadata::default(),
+    };
+    store
+        .append_frame_fenced(&ada, lease.fence, &[entry], &[], None, 60_000, 2)
+        .await
+        .unwrap();
+    store
+        .insert_pending_steer_fenced(
+            &ada,
+            lease.fence,
+            "t1",
+            &SteerMessage {
+                content: format!("no, it is {secret}"),
+                timestamp_ms: 3,
+                seq: 0,
+                sender: None,
+            },
+        )
+        .await
+        .unwrap();
+    store
+        .release_lease_fenced(&ada, lease.fence, "hibernated", 4)
+        .await
+        .unwrap();
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    rt.register_provider(Arc::new(ScriptedProvider::new("scripted", Vec::new())))
+        .await;
+
+    let sock = std::env::temp_dir().join(format!("borrild_erase_{}.sock", Uuid::new_v4().simple()));
+    let shutdown = CancellationToken::new();
+    let daemon = tokio::spawn({
+        let sock = sock.clone();
+        let shutdown = shutdown.clone();
+        async move { borrild::run_daemon(rt, &sock, shutdown).await.unwrap() }
+    });
+    for _ in 0..80 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let mut host = Client::connect(&sock, "host").await;
+    host.call(
+        "template.upsert",
+        json!({ "id": "notes", "model": "scripted/m1" }),
+    )
+    .await
+    .unwrap();
+    let calls = [
+        (
+            "instance.export",
+            json!({ "template_id": "notes", "key": "ada" }),
+        ),
+        (
+            "command.invoke",
+            json!({ "instance_id": "notes:ada", "name": "export" }),
+        ),
+        (
+            "instance.dispatch",
+            json!({ "instance_id": "notes:ada", "payload": "/export", "parse_commands": true }),
+        ),
+    ];
+    let mut client = Client::connect(&sock, "client").await;
+    for (method, params) in calls {
+        let shown = host.call(method, params.clone()).await.unwrap().to_string();
+        assert!(shown.contains(secret), "{method}: {shown}");
+        let shown = client.call(method, params).await.unwrap().to_string();
+        assert!(!shown.contains(secret), "{method}: {shown}");
+        assert!(shown.contains("my key is ***"), "{method}: {shown}");
+        assert!(shown.contains("no, it is ***"), "{method}: {shown}");
+    }
+
+    shutdown.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
 }
 
 #[tokio::test]

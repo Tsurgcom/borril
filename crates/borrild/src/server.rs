@@ -31,12 +31,13 @@ use borril_runtime::skills::{
     Resources, SkillResources, add_resource_hint, skill_resources_from_text,
 };
 use borril_runtime::{
-    AgentEvent, BorrilRuntime, Command, CommandKind, CommandSet, CommandSource, Confirmation,
-    EventSubscription, InstanceListQuery, KeyScope, MetricsQuery, NewSchedule, Origin, ParsedInput,
-    Permission, PermissionMode, Plugin, PluginRegistrar, ProactiveEvent, ProactiveEventRecord,
-    ProactiveOutcome, PromptSettings, RuntimeError, SequencedAgentEvent, SequencedHostEvent,
-    StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry, canonical_timezone,
-    is_proactive_turn, is_scheduled_turn, scheduling_tool_specs, subagent_tool_specs,
+    AgentEvent, BorrilRuntime, Command, CommandKind, CommandOutcome, CommandSet, CommandSource,
+    Confirmation, EventSubscription, InstanceListQuery, KeyScope, MetricsQuery, NewSchedule,
+    Origin, ParsedInput, Permission, PermissionMode, Plugin, PluginRegistrar, ProactiveEvent,
+    ProactiveEventRecord, ProactiveOutcome, PromptSettings, RuntimeError, SequencedAgentEvent,
+    SequencedHostEvent, StoreError, TextDeltaEvent, ToolHandler, TraceQuery, VaultEntry,
+    canonical_timezone, is_proactive_turn, is_scheduled_turn, scheduling_tool_specs,
+    subagent_tool_specs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -3673,8 +3674,7 @@ fn runtime_rpc_error(e: RuntimeError) -> RpcError {
         RuntimeError::Validation(message) => RpcError::validation(message.clone()),
         RuntimeError::NotFound(_)
         | RuntimeError::UnknownTemplate(_)
-        | RuntimeError::UnknownProvider(_)
-        | RuntimeError::Deleting(_)
+        | RuntimeError::UnknownProvider(_)        | RuntimeError::Deleting(_)
         | RuntimeError::Draining
         | RuntimeError::InvalidResume { .. }
         | RuntimeError::SubagentNotAllowed { .. }
@@ -3786,12 +3786,30 @@ async fn handle_command_invoke(
         serde_json::from_value(params).map_err(|e| RpcError::invalid_params(e.to_string()))?;
     let id = parse_instance_id(&p.instance_id).map_err(RpcError::invalid_params)?;
     command_allowed(state, session, &id, &p.name, "command.invoke").await?;
-    let outcome = state
-        .runtime
-        .invoke_command(&id, &p.name, p.args.unwrap_or_else(|| json!({})))
+    let outcome = invoke_command_for(state, session, &id, &p.name, p.args.unwrap_or(json!({})))
         .await
         .map_err(runtime_rpc_error)?;
     serde_json::to_value(outcome).map_err(|e| RpcError::internal(e.to_string()))
+}
+
+async fn invoke_command_for(
+    state: &DaemonState,
+    session: &ConnSession,
+    id: &InstanceId,
+    name: &str,
+    args: Value,
+) -> Result<CommandOutcome, RuntimeError> {
+    let mut outcome = state.runtime.invoke_command(id, name, args).await?;
+    if session.role() != PeerRole::Host
+        && outcome.kind == CommandKind::Session
+        && outcome.name == "export"
+        && !outcome.result.is_null()
+    {
+        let mut export = serde_json::from_value(outcome.result).map_err(StoreError::from)?;
+        state.runtime.redact_export(&mut export);
+        outcome.result = serde_json::to_value(export).map_err(StoreError::from)?;
+    }
+    Ok(outcome)
 }
 
 async fn handle_dispatch(
@@ -3829,7 +3847,7 @@ async fn handle_dispatch(
                     return (Err(e), None);
                 }
                 return (
-                    match state.runtime.invoke_command(&id, &name, args).await {
+                    match invoke_command_for(state, session, &id, &name, args).await {
                         Ok(outcome) => Ok(json!({ "turn_id": null, "command": outcome })),
                         Err(e) => Err(runtime_rpc_error(e)),
                     },
