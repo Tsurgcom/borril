@@ -56,7 +56,7 @@ Readers pick Python, TypeScript or Rust under the section menu. The choice is ke
 | `src/lib/language-choice.tsx`           | The reader's language in React, shared between tabs.                                                        |
 | `src/lib/remark-languages.ts`           | Turns `<Language>` and language tabs into Fumadocs `<show>` conditions, which contents and headings follow. |
 | `src/components/language-select.tsx`    | The menu, and the section list for a language.                                                              |
-| `src/lib/llms.tsx`, `src/lib/search.ts` | Markdown and search results for one language with `?lang=`, or for all of them without it.                   |
+| `src/lib/llms.tsx`, `src/lib/search.ts` | Markdown and search results for one language with `?lang=`, or for all of them without it.                  |
 
 ## Writing
 
