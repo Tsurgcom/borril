@@ -465,6 +465,7 @@ pub fn definition(config: &AgentConfig, model: &str, extra_plugins: &[String]) -
         ])
         .budget_policy(BudgetPolicy {
             max_context_tokens: 200_000,
+            compact_at_tokens: None,
             compact_reserve_tokens: 24_000,
             compact_keep_recent_tokens: 28_000,
             ..BudgetPolicy::default()

@@ -171,6 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     if window > 0 {
         budget.max_context_tokens = window;
+        budget.compact_at_tokens = None;
     }
     let runtime = BorrilRuntime::builder()
         .sqlite_file(dir.join("fleet.db"))

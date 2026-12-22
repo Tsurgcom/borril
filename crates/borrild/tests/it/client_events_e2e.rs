@@ -449,3 +449,50 @@ async fn compaction_notifications_reach_the_wire() {
     assert!(host.of("compaction.failed").is_empty());
     shutdown.cancel();
 }
+
+#[tokio::test]
+async fn an_upserted_template_compacts_where_its_budget_says() {
+    let cases = [
+        (json!({}), 128_000),
+        (json!({"max_context_tokens": 300_000}), 283_616),
+        (json!({"compact_at_tokens": 50_000}), 50_000),
+        (json!({"compact_at_tokens": null}), 383_616),
+        (
+            json!({"max_context_tokens": 300_000, "compact_at_tokens": 200_000}),
+            200_000,
+        ),
+    ];
+    let provider = Arc::new(
+        ScriptedProvider::new("scripted", vec![answer("ok", 1_000, 1); cases.len()])
+            .with_context_window("m1", 1_000_000),
+    );
+    let rt = BorrilRuntime::builder()
+        .provider(provider)
+        .build()
+        .await
+        .unwrap();
+    let (sock, shutdown) = start(rt).await;
+    let mut host = Conn::open(&sock, "0.18", "host").await;
+    for (index, (budget, expected)) in cases.into_iter().enumerate() {
+        let id = format!("budget{index}");
+        let mut template = json!({"id": id, "model": "scripted/m1"});
+        let fields = budget.as_object().unwrap().clone();
+        template.as_object_mut().unwrap().extend(fields);
+        host.rpc("template.upsert", template).await.unwrap();
+        let dispatched = host
+            .rpc(
+                "instance.dispatch",
+                json!({"instance_id": format!("{id}:u1"), "port_id": "chat", "payload": {"message": "go"}, "deliver": "caller"}),
+            )
+            .await
+            .unwrap();
+        host.until_completed(dispatched["turn_id"].as_str().unwrap())
+            .await;
+        let usage = host.of("model.usage");
+        assert_eq!(
+            usage[index]["context"]["compaction_threshold"], expected,
+            "{budget}"
+        );
+    }
+    shutdown.cancel();
+}

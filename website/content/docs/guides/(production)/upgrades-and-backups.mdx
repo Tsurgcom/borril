@@ -184,14 +184,14 @@ A restored backup also restores data you deleted after it was taken, such as a u
 
 Upgrade the daemon first, then the SDK in your applications.
 
-The Python SDK and `borrild` talk over a versioned protocol. Borril 1.0 speaks protocol `0.17` and accepts clients down to `0.15`.
+The Python SDK and `borrild` talk over a versioned protocol. `borrild` speaks `0.18` and accepts clients down to `0.15`.
 
 When they connect, the client and the daemon agree on the highest version both support, so an SDK and a daemon from different releases work together as long as their ranges overlap.
 
 When they don't, the daemon refuses the connection:
 
 ```text
-unsupported protocol_version '1.0'; daemon supports '0.15'..='0.17'
+unsupported protocol_version '1.0'; daemon supports '0.15'..='0.18'
 ```
 
-`borril doctor` prints both versions: `borril 1.1.2 (protocol 0.17)` for the binary and `borril SDK protocol 0.17` for the Python package it finds. [Versioning](/docs/reference/versioning) explains what 1.x keeps stable.
+`borril doctor` prints both versions: `borril 1.1.2 (protocol 0.18)` for the binary and `borril SDK protocol 0.18` for the Python package it finds. [Versioning](/docs/reference/versioning) explains what 1.x keeps stable.

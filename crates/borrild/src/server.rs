@@ -2838,6 +2838,10 @@ async fn handle_register_template(
     Ok(json!({ "ok": true, "id": p.id }))
 }
 
+fn present<'de, D: serde::Deserializer<'de>>(raw: D) -> Result<Option<Option<u32>>, D::Error> {
+    Option::deserialize(raw).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpsertTemplateParams {
@@ -2883,6 +2887,8 @@ struct UpsertTemplateParams {
     max_subagent_depth: Limit<u8>,
     #[serde(default)]
     max_context_tokens: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    compact_at_tokens: Option<Option<u32>>,
     #[serde(default)]
     idle_evict_ms: Option<u64>,
     #[serde(default = "default_template_version")]
@@ -3130,6 +3136,10 @@ async fn handle_upsert_template(
     };
     if let Some(ctx_toks) = p.max_context_tokens {
         budget.max_context_tokens = ctx_toks;
+        budget.compact_at_tokens = None;
+    }
+    if let Some(compact_at) = p.compact_at_tokens {
+        budget.compact_at_tokens = compact_at;
     }
     if let Some(evict) = p.idle_evict_ms {
         budget.idle_evict_ms = evict;

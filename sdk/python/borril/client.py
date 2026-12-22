@@ -476,6 +476,23 @@ class _Unsent(Exception):
 
 
 SESSION_GRANT_AND_UTILITY_PROTOCOL = "0.17"
+COMPACT_AT_PROTOCOL = "0.18"
+_NOT_GIVEN: Any = object()
+
+
+def _fit_compaction(budget: dict[str, Any], version: Optional[str]) -> dict[str, Any]:
+    if (
+        "compact_at_tokens" not in budget
+        or version is None
+        or _protocol_tuple(version) >= _protocol_tuple(COMPACT_AT_PROTOCOL)
+    ):
+        return budget
+    older = {k: v for k, v in budget.items() if k != "compact_at_tokens"}
+    compact_at = budget["compact_at_tokens"]
+    if compact_at is not None:
+        window = older.get("max_context_tokens") or compact_at
+        older["max_context_tokens"] = min(window, compact_at)
+    return older
 
 
 def _protocol_tuple(version: str) -> tuple[int, ...]:
@@ -1286,7 +1303,7 @@ class BorrilClient:
         for server in mcp_servers:
             await self.register_mcp_server(server)
         for template in templates:
-            await self.register_template(template)
+            await self._send_template(template, protocol_version=protocol_version)
         for template_id, params in simple_templates:
             await self._send_upsert_template(
                 template_id, params, protocol_version=protocol_version
@@ -1927,10 +1944,19 @@ class BorrilClient:
                 because it names an unregistered tool, skill or mount, or
                 this connection cannot register templates.
         """
+        return await self._send_template(template)
+
+    async def _send_template(
+        self, template: Template, *, protocol_version: Optional[str] = None
+    ) -> dict[str, Any]:
         self._validate_template_gates(template)
-        resolved = self._resolve_template_tools(template)
+        params = template.to_wire(self._resolve_template_tools(template))
+        params["budget_policy"] = _fit_compaction(
+            params["budget_policy"],
+            protocol_version or self.negotiated_protocol_version,
+        )
         return await self._cache_unless_rejected(
-            self._rpc("registry.register_template", template.to_wire(resolved)),
+            self._rpc("registry.register_template", params),
             lambda: self._templates.__setitem__(template.id, template),
         )
 
@@ -1948,7 +1974,12 @@ class BorrilClient:
                 negotiated=protocol_version,
             )
         return await self._cache_unless_rejected(
-            self._rpc("template.upsert", params),
+            self._rpc(
+                "template.upsert",
+                _fit_compaction(
+                    params, protocol_version or self.negotiated_protocol_version
+                ),
+            ),
             lambda: self._simple_templates.__setitem__(template_id, params),
         )
 
@@ -1977,6 +2008,7 @@ class BorrilClient:
         wrap_up_notice_amounts: Optional[bool] = None,
         max_subagent_depth: Limit = None,
         max_context_tokens: Optional[int] = None,
+        compact_at_tokens: Optional[int] = _NOT_GIVEN,
         idle_evict_ms: Optional[int] = None,
         version: str = "0.1.0",
         time: Optional[TimeSettings] = None,
@@ -2040,7 +2072,13 @@ class BorrilClient:
                 the dollar amounts. `None` leaves it to the profile.
             max_subagent_depth: How deep subagents may nest. `None` leaves it
                 to the profile.
-            max_context_tokens: Context window budget.
+            max_context_tokens: The most context the agent uses, even on larger
+                models. Left out together with `compact_at_tokens`, the daemon
+                uses its defaults. Given alone, the agent compacts when this
+                window is almost full.
+            compact_at_tokens: Context size at which the agent compacts. `None`
+                waits until the window is almost full. A daemon that speaks a
+                protocol below 0.18 gets it as a smaller window instead.
             idle_evict_ms: Idle time before an instance hibernates.
             version: Template version.
             time: Scheduling tools, message stamps, the default time zone, a
@@ -2191,6 +2229,8 @@ class BorrilClient:
                 params[key] = wire_value
         if max_context_tokens is not None:
             params["max_context_tokens"] = max_context_tokens
+        if compact_at_tokens is not _NOT_GIVEN:
+            params["compact_at_tokens"] = compact_at_tokens
         if idle_evict_ms is not None:
             params["idle_evict_ms"] = idle_evict_ms
         if time is not None:

@@ -3023,6 +3023,42 @@ fn regression_m1_m2_m4_compaction_overhead_soft_budget_threshold_failure_and_val
         30_000
     );
 
+    let defaults = BudgetPolicy::default();
+    assert_eq!(defaults.effective_context_window(Some(1_000_000)), 400_000);
+    assert_eq!(
+        defaults.effective_compaction_threshold(Some(1_000_000)),
+        128_000
+    );
+    assert_eq!(
+        defaults.background_compaction_threshold(Some(1_000_000)),
+        Some(115_200)
+    );
+    assert_eq!(
+        defaults.effective_compaction_threshold(Some(200_000)),
+        128_000
+    );
+    assert_eq!(
+        defaults.effective_compaction_threshold(Some(128_000)),
+        111_616
+    );
+    assert_eq!(
+        defaults.background_compaction_threshold(Some(128_000)),
+        Some(98_816)
+    );
+    let whole_window = BudgetPolicy {
+        compact_at_tokens: None,
+        ..Default::default()
+    };
+    assert_eq!(
+        whole_window.effective_compaction_threshold(Some(1_000_000)),
+        383_616
+    );
+    let bad_at = BudgetPolicy {
+        compact_at_tokens: Some(20_000),
+        ..Default::default()
+    };
+    assert!(bad_at.validate().is_err());
+
     let mut tpl = (*sample_template()).clone();
     tpl.persona = "Detailed instructions. ".repeat(100);
     tpl.budget_policy = BudgetPolicy {

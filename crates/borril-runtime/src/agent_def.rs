@@ -686,6 +686,20 @@ impl AgentDef {
         self
     }
 
+    /// Sets the most context the agent uses, even on a model with a larger window: 400,000 tokens
+    /// by default. [`compact_at_tokens`](Self::compact_at_tokens) decides when it compacts.
+    pub fn max_context_tokens(mut self, tokens: u32) -> Self {
+        self.budget_policy.max_context_tokens = tokens;
+        self
+    }
+
+    /// Sets the context size at which the agent compacts: 128,000 tokens by default, or earlier
+    /// on a model with a smaller window. `None` waits until the window is almost full.
+    pub fn compact_at_tokens(mut self, tokens: impl Into<Option<u32>>) -> Self {
+        self.budget_policy.compact_at_tokens = tokens.into();
+        self
+    }
+
     pub fn idle_evict(mut self, duration: Duration) -> Self {
         self.budget_policy.idle_evict_ms = duration.as_millis() as u64;
         self

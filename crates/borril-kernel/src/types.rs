@@ -258,6 +258,9 @@ fn default_compact_reserve() -> u32 {
     16_384
 }
 
+/// The context size at which an agent compacts by default, however large its window is.
+pub const DEFAULT_COMPACT_AT_TOKENS: u32 = 128_000;
+
 fn default_compact_keep_recent() -> u32 {
     20_000
 }
@@ -305,7 +308,12 @@ pub struct BudgetPolicy {
     #[serde(default)]
     pub max_turn_model_calls: Limit<u32>,
     pub max_model_retries: u8,
+    /// The most context an agent uses, even on a model with a larger window.
     pub max_context_tokens: u32,
+    /// The context size at which the agent compacts, when that comes before the end of the
+    /// window. `None` compacts only when the window, less `compact_reserve_tokens`, is full.
+    #[serde(default)]
+    pub compact_at_tokens: Option<u32>,
     #[serde(default = "default_compact_reserve")]
     pub compact_reserve_tokens: u32,
     #[serde(default = "default_compact_keep_recent")]
@@ -315,9 +323,9 @@ pub struct BudgetPolicy {
     pub idle_evict_ms: u64,
     #[serde(default)]
     pub usable_context_percent: Option<u8>,
-    /// How far below the compaction threshold, as a percentage of the context window, a finished
-    /// turn starts summarizing in the background while the prompt cache is still warm. 0 turns
-    /// background compaction off.
+    /// How far below the compaction threshold a finished turn starts summarizing in the
+    /// background while the prompt cache is still warm, as a percentage of `compact_at_tokens` or
+    /// of the context window if that is smaller. 0 turns background compaction off.
     #[serde(default = "default_compact_ahead_percent")]
     pub compact_ahead_percent: u8,
     /// The smallest context, in estimated tokens, that an idle agent summarizes shortly before
@@ -356,6 +364,15 @@ impl BudgetPolicy {
                 self.compact_keep_recent_tokens
             ));
         }
+        if self.compaction_enabled
+            && let Some(at) = self.compact_at_tokens
+            && at <= self.compact_keep_recent_tokens
+        {
+            return Err(format!(
+                "budget_policy.compact_at_tokens ({at}) must be > compact_keep_recent_tokens ({}); otherwise compaction can never cut",
+                self.compact_keep_recent_tokens
+            ));
+        }
         if let Some(pct) = self.usable_context_percent
             && !(1..=100).contains(&pct)
         {
@@ -381,7 +398,9 @@ impl BudgetPolicy {
 
     pub fn effective_compaction_threshold(&self, model_context_window: Option<u32>) -> u32 {
         let window = self.effective_context_window(model_context_window);
-        let hard = window.saturating_sub(self.compact_reserve_tokens);
+        let hard = window
+            .saturating_sub(self.compact_reserve_tokens)
+            .min(self.compact_at_tokens.unwrap_or(u32::MAX));
         match self.usable_context_percent {
             Some(pct) => {
                 let clamped = u64::from(pct.clamp(1, 100));
@@ -399,8 +418,11 @@ impl BudgetPolicy {
         if !self.compaction_enabled || self.compact_ahead_percent == 0 {
             return None;
         }
-        let window = u64::from(self.effective_context_window(model_context_window));
-        let ahead = (window * u64::from(self.compact_ahead_percent.min(50)) / 100) as u32;
+        let filled = self
+            .effective_context_window(model_context_window)
+            .min(self.compact_at_tokens.unwrap_or(u32::MAX));
+        let ahead =
+            (u64::from(filled) * u64::from(self.compact_ahead_percent.min(50)) / 100) as u32;
         Some(
             self.effective_compaction_threshold(model_context_window)
                 .saturating_sub(ahead),
@@ -419,7 +441,8 @@ impl Default for BudgetPolicy {
             wrap_up_notice_amounts: None,
             max_turn_model_calls: Limit::Unset,
             max_model_retries: 3,
-            max_context_tokens: 128_000,
+            max_context_tokens: 400_000,
+            compact_at_tokens: Some(DEFAULT_COMPACT_AT_TOKENS),
             compact_reserve_tokens: default_compact_reserve(),
             compact_keep_recent_tokens: default_compact_keep_recent(),
             compaction_enabled: default_true(),

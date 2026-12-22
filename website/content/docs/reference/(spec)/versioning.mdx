@@ -10,7 +10,7 @@ Borril 1.0 is the first stable release. The CLI, daemon, Python package and Rust
 Run `borril --version` to see the version you have. The first line of `borril doctor` shows it too, with the protocol version:
 
 ```text title="Output"
-borril 1.1.2 (protocol 0.17)
+borril 1.1.2 (protocol 0.18)
 ```
 
 Release tags include all three numbers, even when the patch number is zero: `1.2.0` is tagged `v1.2.0`. Earlier releases keep their original tags, such as `v1.1`.
@@ -44,13 +44,14 @@ Each side supports a range of protocol versions:
 
 | Side | Supports |
 | --- | --- |
-| `borrild` in Borril 1.0 | `0.15` to `0.17` |
+| `borrild` in Borril 1.0 and 1.1 | `0.15` to `0.17` |
+| `borrild` after 1.1 | `0.15` to `0.18` |
 | Python SDK | `0.16` and later, so it needs a `borrild` that speaks at least `0.16` |
 
 A client sends its range in the `host.hello` handshake, and the daemon picks the highest version both support. If the major numbers differ or the ranges don't overlap, the daemon refuses the connection and names its own range:
 
 ```text title="Output"
-unsupported protocol_version '1.0'; daemon supports '0.15'..='0.17'
+unsupported protocol_version '1.0'; daemon supports '0.15'..='0.18'
 ```
 
 [Wire protocol](/docs/reference/protocol) describes the handshake in full.

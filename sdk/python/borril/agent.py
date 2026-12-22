@@ -1788,7 +1788,8 @@ class Agent:
         wrap_up_steps: Optional[int] = None,
         wrap_up_notice_amounts: Optional[bool] = None,
         max_subagent_depth: Limit = None,
-        max_context_tokens: int = 128_000,
+        max_context_tokens: int = 400_000,
+        compact_at_tokens: Optional[int] = 128_000,
         idle_evict_ms: int = 30_000,
         db: str | Path = ":memory:",
         socket: Optional[str | Path] = None,
@@ -1936,8 +1937,11 @@ class Agent:
                 out.
             max_subagent_depth: How deep subagents may nest. `None` leaves it to
                 the profile.
-            max_context_tokens: Context budget in tokens. Borril compacts the
-                history before a model call would exceed it.
+            max_context_tokens: The most context the agent uses, in tokens, even
+                on a model with a larger window.
+            compact_at_tokens: Context size at which Borril compacts the history,
+                or earlier on a model with a smaller window. `None` waits until
+                the window is almost full.
             idle_evict_ms: Milliseconds an idle session stays loaded before the
                 daemon evicts it from memory; its state stays in the store.
             db: SQLite path for the private daemon, or `":memory:"` to keep
@@ -2140,6 +2144,7 @@ class Agent:
         self.wrap_up_notice_amounts = wrap_up_notice_amounts
         self.max_subagent_depth = max_subagent_depth
         self.max_context_tokens = max_context_tokens
+        self.compact_at_tokens = compact_at_tokens
         self.idle_evict_ms = idle_evict_ms
         self.time = time
         self.subagents = [
@@ -2323,6 +2328,7 @@ class Agent:
             wrap_up_notice_amounts=self.wrap_up_notice_amounts,
             max_subagent_depth=self.max_subagent_depth,
             max_context_tokens=self.max_context_tokens,
+            compact_at_tokens=self.compact_at_tokens,
             idle_evict_ms=self.idle_evict_ms,
             time=self.time,
             plugins=[plugin_name(p) for p in self.plugins],

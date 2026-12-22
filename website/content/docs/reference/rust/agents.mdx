@@ -114,6 +114,7 @@ See [Subagents](/docs/guides/subagents).
 - A limit left unset (`Limit::Unset`) takes the value from the runtime's builder, then the config file, then the active profile.
 - One micro-dollar is a millionth of a US dollar: `500_000` is $0.50.
 - `budget_policy(BudgetPolicy)` sets all of these at once from the kernel struct.
+- `max_context_tokens(u32)` caps the context below the model's window, at 400,000 tokens by default. `compact_at_tokens(n)` sets the size at which the agent compacts, 128,000 by default; `None` waits until the window is almost full.
 - `idle_evict(Duration)` sets how long a session stays in memory with no work before it hibernates.
 
 Daily spend per user is a runtime-wide limit. See `LimitName::DailySpend` and [Production](/docs/guides/production).

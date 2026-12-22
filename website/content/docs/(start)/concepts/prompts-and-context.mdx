@@ -151,9 +151,11 @@ A model that could write authoritative state would sooner or later write a hallu
 
 ## Context window
 
-A session's context window is the smaller of the model's window from the catalog and the agent's `max_context_tokens` (128,000 by default). Everything counts against it: the system prompt, tool schemas, host truth and the conversation.
+A session's context window is the smaller of the model's window from the catalog and the agent's `max_context_tokens` (400,000 by default). Everything counts against it: the system prompt, tool schemas, host truth and the conversation.
 
-Each turn compacts before a model call would pass the **compaction threshold**: the window minus a reserve of 16,384 tokens for the reply.
+Each turn compacts before a model call would pass the **compaction threshold**, which is 128,000 tokens by default. On a smaller window it is the window minus a reserve of 16,384 tokens for the reply, whichever is lower. The room above the threshold lets one large message or tool result through without cutting it.
+
+Set `compact_at_tokens` on the agent to compact earlier or later. `None` waits until the window is almost full. A longer history costs more on every model call, so raise it only for agents that need the detail.
 
 A switch to a model with a smaller window measures the context again and compacts before the next turn if it must.
 

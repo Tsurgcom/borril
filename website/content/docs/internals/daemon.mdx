@@ -43,7 +43,7 @@ A length prefix is simpler and safer to parse than delimiters: no escaping, no s
 
 The first request on a connection is `host.hello`. It names a protocol version, optionally a range, and a role.
 
-The daemon supports versions `0.15` to `0.17`. It picks the highest version both sides support and refuses a version outside its range.
+The daemon supports versions `0.15` to `0.18`. It picks the highest version both sides support and refuses a version outside its range.
 
 Features from later protocol versions, such as richer live events, are sent only to peers that negotiated those versions. An older SDK never receives events it cannot parse.
 

@@ -1379,15 +1379,18 @@ class BudgetPolicy:
             out.
         max_model_retries: Retries after a transient model error.
         max_context_tokens: The most context the agent uses, even on larger models.
+        compact_at_tokens: Context size at which the agent compacts, when that
+            comes before the end of the window. None compacts only when the
+            window, less `compact_reserve_tokens`, is full.
         idle_evict_ms: Idle time before the agent hibernates.
         compact_reserve_tokens: Room kept free below the context limit. A turn
             compacts before any model call that would go past it.
         compact_keep_recent_tokens: Recent history kept verbatim when compacting.
         compaction_enabled: Whether the context is compacted at all.
-        compact_ahead_percent: How far below the compaction threshold, as a
-            percentage of the context window, a finished turn starts summarizing
-            in the background while the prompt cache is still warm. 0 turns
-            background compaction off.
+        compact_ahead_percent: How far below the compaction threshold a finished
+            turn starts summarizing in the background while the prompt cache is
+            still warm, as a percentage of `compact_at_tokens` or of the context
+            window if that is smaller. 0 turns background compaction off.
         idle_compaction_min_tokens: Smallest context, in estimated tokens, that an idle
             agent summarizes shortly before the prompt cache expires. None turns
             idle compaction off.
@@ -1401,7 +1404,8 @@ class BudgetPolicy:
     wrap_up_steps: Optional[int] = None
     wrap_up_notice_amounts: Optional[bool] = None
     max_model_retries: int = 3
-    max_context_tokens: int = 128_000
+    max_context_tokens: int = 400_000
+    compact_at_tokens: Optional[int] = 128_000
     idle_evict_ms: int = 30_000
     compact_reserve_tokens: int = 16_384
     compact_keep_recent_tokens: int = 20_000
@@ -1430,6 +1434,7 @@ class BudgetPolicy:
             ),
             "max_model_retries": self.max_model_retries,
             "max_context_tokens": self.max_context_tokens,
+            "compact_at_tokens": self.compact_at_tokens,
             "compact_reserve_tokens": self.compact_reserve_tokens,
             "compact_keep_recent_tokens": self.compact_keep_recent_tokens,
             "compaction_enabled": self.compaction_enabled,

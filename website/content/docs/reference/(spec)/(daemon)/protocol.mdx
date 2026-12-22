@@ -5,7 +5,7 @@ description: The framing, handshake, methods, notifications, host callbacks and 
 
 Write a client for `borrild` in any language with this protocol. The Python SDK is one such client.
 
-`borrild` speaks JSON-RPC 2.0 over its standard input and output under `--stdio`, or over a Unix socket. The current protocol version is `0.17`, and the daemon accepts clients from `0.15` to `0.17`.
+`borrild` speaks JSON-RPC 2.0 over its standard input and output under `--stdio`, or over a Unix socket. The current protocol version is `0.18`, and the daemon accepts clients from `0.15` to `0.18`.
 
 - Your client calls methods.
 - The daemon calls the host back to run tools, gates and hooks.
@@ -59,7 +59,7 @@ def receive():
 
 
 send({"jsonrpc": "2.0", "id": 1, "method": "host.hello",
-      "params": {"protocol_version": "0.17", "host_id": "support-desk"}})
+      "params": {"protocol_version": "0.18", "host_id": "support-desk"}})
 print(receive()["result"]["role"])
 
 send({"jsonrpc": "2.0", "id": 2, "method": "daemon.health", "params": {}})
@@ -84,9 +84,9 @@ Send `host.hello` as the first request on a connection:
   "id": 1,
   "method": "host.hello",
   "params": {
-    "protocol_version": "0.17",
+    "protocol_version": "0.18",
     "min_protocol_version": "0.15",
-    "max_protocol_version": "0.17",
+    "max_protocol_version": "0.18",
     "host_id": "support-desk",
     "role": "host",
     "capabilities": { "ordered_requests": false, "opt_out_notifications": [] }
@@ -118,8 +118,8 @@ Send `host.hello` as the first request on a connection:
 
 ```json
 {
-  "protocol_version": "0.17",
-  "server_protocol_version": "0.17",
+  "protocol_version": "0.18",
+  "server_protocol_version": "0.18",
   "min_protocol_version": "0.15",
   "host_id": "support-desk",
   "role": "host",
@@ -310,7 +310,7 @@ No params. `daemon.stats` returns the same.
 
 ```json
 {
-  "status": "ok", "profile": "development", "version": "1.1.2", "protocol_version": "0.17",
+  "status": "ok", "profile": "development", "version": "1.1.2", "protocol_version": "0.18",
   "daemon_boot_id": "d43423c4-…", "pid": 412932, "uptime_ms": 1,
   "connected_peers": 1, "callback_peer_id": 1, "resident_instances": 0, "active_turns": 0,
   "active_subagents": 0, "pending_host_callbacks": 0, "max_inflight_requests": 64,
@@ -447,7 +447,8 @@ Strict. Registers an agent, or replaces it, from a flat description. This is wha
 | `max_turn_spend_microdollars`, `wrap_up_allowance_microdollars` | limit | unset | Micro-dollars, `"unlimited"` or `null`. |
 | `wrap_up_notice_amounts` | boolean | — | See the limit of the same name. |
 | `max_subagent_depth` | limit | unset | 0 to 8. |
-| `max_context_tokens` | number | — | Caps the context below the model's window. |
+| `max_context_tokens` | number | 400,000 | Caps the context below the model's window. |
+| `compact_at_tokens` | number | — | From `0.18`: the context size at which the agent compacts. `null` waits until the window is almost full. Left out, it is 128,000, or `null` if `max_context_tokens` is given. |
 | `idle_evict_ms` | number | — | Unload an idle session after this long. |
 | `version` | string | `"0.1.0"` | The agent's version. |
 | `plugins` | list | `[]` | Plugins to enable. |
@@ -1063,10 +1064,10 @@ Some `-32002` errors carry `data`: `{"refusal"}` from `instance.undo` and `insta
 
 ## Versioning
 
-The current protocol version is `0.17`. The daemon takes your range (`min_protocol_version` to `max_protocol_version`) and its own (`0.15` to `0.17`).
+The current protocol version is `0.18`. The daemon takes your range (`min_protocol_version` to `max_protocol_version`) and its own (`0.15` to `0.18`).
 
 The majors must match. The result is the newest minor version in both ranges. A range with no overlap, a minimum above the maximum or a malformed version fails with `-32002`:
 
 ```json
-{"jsonrpc": "2.0", "id": 1, "error": {"code": -32002, "message": "unsupported protocol_version '1.0'; daemon supports '0.15'..='0.17'"}}
+{"jsonrpc": "2.0", "id": 1, "error": {"code": -32002, "message": "unsupported protocol_version '1.0'; daemon supports '0.15'..='0.18'"}}
 ```

@@ -14,12 +14,15 @@ from borril import (
     BorrilRpcError,
     BorrilSuspendedError,
     Concurrency,
+    ModelPolicy,
+    ModelRef,
     Permission,
     PermissionMode,
     ProviderSpec,
     ResumeDecision,
     RuleScope,
     ScopedRule,
+    Template,
     ToolJudged,
     Trust,
     parse_wire_event,
@@ -309,6 +312,37 @@ class TestPermissionRulesAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
             await client.upsert_template(
                 id="a", model="scripted/large", utility_model="scripted/small"
             )
+
+    async def test_an_older_daemon_gets_the_compaction_size_as_its_window(self) -> None:
+        sent: list[dict] = []
+
+        async def fake_rpc(method: str, params: dict, **_kwargs: object) -> dict:
+            sent.append(params)
+            return {"ok": True}
+
+        client = BorrilClient()
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        for version in ("0.17", "0.18"):
+            client.negotiated_protocol_version = version
+            await client.upsert_template(
+                id="a",
+                model="scripted/large",
+                max_context_tokens=400_000,
+                compact_at_tokens=128_000,
+            )
+            await client.register_template(
+                Template(
+                    id="b",
+                    persona="",
+                    model_policy=ModelPolicy(primary=ModelRef("scripted", "large")),
+                    ports=[],
+                )
+            )
+        budgets = [p.get("budget_policy", p) for p in sent]
+        self.assertEqual(
+            [(b["max_context_tokens"], b.get("compact_at_tokens")) for b in budgets],
+            [(128_000, None)] * 2 + [(400_000, 128_000)] * 2,
+        )
 
     async def test_pre_connect_utility_model_is_refused_on_0_16_handshake(self) -> None:
         client = BorrilClient(role="host")
