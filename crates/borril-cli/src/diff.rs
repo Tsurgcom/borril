@@ -21,8 +21,10 @@ fn is_metadata(line: &str) -> bool {
     PREFIXES.iter().any(|prefix| line.starts_with(prefix))
 }
 
+const MUTED: Style = Style::hue(Hue::Muted).dim();
+
 /// A line of a diff: its number, its sign and its text.
-type Row<'a> = (Option<u64>, char, &'a str);
+pub(crate) type Row<'a> = (Option<u64>, char, &'a str);
 
 /// One version of the file within a hunk: the number of its next line, and how many of its
 /// lines the hunk still has.
@@ -144,7 +146,8 @@ fn is_file_header(lines: &[&str], in_header: bool) -> bool {
     old.starts_with("--- ") && new.starts_with("+++ ") && (in_header || named || followed())
 }
 
-fn parsed(diff: &str) -> Vec<Row<'_>> {
+/// Reads the lines of a unified diff, without its headers, for [`render_rows`].
+pub(crate) fn parsed(diff: &str) -> Vec<Row<'_>> {
     let lines: Vec<&str> = diff.lines().collect();
     let mut rows = Vec::new();
     let mut hunk: Option<Hunk> = None;
@@ -192,16 +195,9 @@ fn parsed(diff: &str) -> Vec<Row<'_>> {
 
 /// Counts the added and removed lines of a unified diff.
 pub fn stats(diff: &str) -> (usize, usize) {
-    let mut added = 0;
-    let mut removed = 0;
-    for (_, sign, _) in parsed(diff) {
-        if sign == '+' {
-            added += 1;
-        } else if sign == '-' {
-            removed += 1;
-        }
-    }
-    (added, removed)
+    let rows = parsed(diff);
+    let count = |sign| rows.iter().filter(|row| row.1 == sign).count();
+    (count('+'), count('-'))
 }
 
 /// Draws a unified diff, at most `max` lines of it with a note of how many more there are.
@@ -211,12 +207,16 @@ pub fn stats(diff: &str) -> (usize, usize) {
 /// and, when the diff has hunk headers, the line number in the new file, or in the old one for
 /// a removal.
 pub fn render(diff: &str, max: usize) -> Vec<Line> {
-    render_rows(parsed(diff), max)
+    render_rows(parsed(diff), max, "")
 }
 
 /// Draws diff lines given as their number, sign and text, like [`render`], with nothing
-/// parsed out of the text.
-pub fn render_rows<T: AsRef<str>>(rows: Vec<(Option<u64>, char, T)>, max: usize) -> Vec<Line> {
+/// parsed out of the text. A `hint` follows the note of how many more there are.
+pub fn render_rows<T: AsRef<str>>(
+    rows: Vec<(Option<u64>, char, T)>,
+    max: usize,
+    hint: &str,
+) -> Vec<Line> {
     let width = rows
         .iter()
         .filter_map(|r| r.0)
@@ -227,23 +227,15 @@ pub fn render_rows<T: AsRef<str>>(rows: Vec<(Option<u64>, char, T)>, max: usize)
         .into_iter()
         .take(max)
         .map(|(number, sign, text)| {
-            let hue = match sign {
-                '+' => Hue::Added,
-                '-' => Hue::Removed,
-                _ => Hue::Muted,
-            };
-            let back = match sign {
-                '+' => Back::Added,
-                '-' => Back::Removed,
-                _ => Back::None,
+            let (hue, back) = match sign {
+                '+' => (Hue::Added, Back::Added),
+                '-' => (Hue::Removed, Back::Removed),
+                _ => (Hue::Muted, Back::None),
             };
             let mut spans = Vec::new();
             if width > 0 {
                 let n = number.map_or(String::new(), |n| n.to_string());
-                spans.push(Span::new(
-                    format!("{n:>width$} "),
-                    Style::hue(Hue::Muted).dim(),
-                ));
+                spans.push(Span::new(format!("{n:>width$} "), MUTED));
             }
             spans.push(Span::new(
                 format!("{sign} "),
@@ -257,14 +249,15 @@ pub fn render_rows<T: AsRef<str>>(rows: Vec<(Option<u64>, char, T)>, max: usize)
         })
         .collect();
     if total > max {
-        let remaining = total - max;
-        let noun = if remaining == 1 { "line" } else { "lines" };
-        lines.push(Line::styled(vec![Span::new(
-            format!("… {remaining} more {noun}"),
-            Style::hue(Hue::Muted).dim(),
-        )]));
+        lines.push(more_lines(total - max, hint));
     }
     lines
+}
+
+/// The note that stands for `count` lines that are not shown.
+pub(crate) fn more_lines(count: usize, hint: &str) -> Line {
+    let noun = if count == 1 { "line" } else { "lines" };
+    Line::in_style(format!("… {count} more {noun}{hint}"), MUTED)
 }
 
 #[cfg(test)]
@@ -320,7 +313,7 @@ mod tests {
             (Some(9), '+', "c"),
         ];
         assert_eq!(
-            texts(&render_rows(rows, 10)),
+            texts(&render_rows(rows, 10, "")),
             ["1   a", "2 - --- a/x", "2 + +++ b/x", "  ⋮ ", "9 + c"]
         );
     }

@@ -72,14 +72,17 @@ fn shape_text(map: &serde_json::Map<String, Value>) -> Option<String> {
             .and_then(Value::as_str)
             .map(clean_line)
             .unwrap_or_else(|| "an earlier call".into());
-        let bytes = map
-            .get("original_bytes")
-            .and_then(Value::as_u64)
-            .map(|bytes| format!(" · {}", crate::status::size(bytes)))
-            .unwrap_or_default();
-        return Some(format!("duplicate result of {prior}{bytes}"));
+        let size = original_size(map);
+        return Some(format!("duplicate result of {prior}{size}"));
     }
     None
+}
+
+fn original_size(map: &serde_json::Map<String, Value>) -> String {
+    map.get("original_bytes")
+        .and_then(Value::as_u64)
+        .map(|bytes| format!(" · {}", crate::status::size(bytes)))
+        .unwrap_or_default()
 }
 
 fn list_meta_lines(map: &serde_json::Map<String, Value>) -> Vec<String> {
@@ -221,20 +224,11 @@ fn is_spilled(map: &serde_json::Map<String, Value>) -> bool {
 }
 
 fn spilled_text(map: &serde_json::Map<String, Value>) -> String {
-    let mut lines = Vec::new();
-    if let Some(id) = map.get("spilled_to_artifact").and_then(Value::as_str) {
-        let mut head = format!("spilled to artifact {}", clean_line(id));
-        if let Some(bytes) = map.get("original_bytes").and_then(Value::as_u64) {
-            head.push_str(&format!(" · {}", crate::status::size(bytes)));
-        }
-        lines.push(head);
-    } else {
-        let mut head = "output not shown inline".to_string();
-        if let Some(bytes) = map.get("original_bytes").and_then(Value::as_u64) {
-            head.push_str(&format!(" · {}", crate::status::size(bytes)));
-        }
-        lines.push(head);
-    }
+    let head = match map.get("spilled_to_artifact").and_then(Value::as_str) {
+        Some(id) => format!("spilled to artifact {}", clean_line(id)),
+        None => "output not shown inline".to_string(),
+    };
+    let mut lines = vec![head + &original_size(map)];
     if let Some(shape) = map.get("shape")
         && !shape.is_null()
     {

@@ -160,35 +160,26 @@ pub fn partial_key_arg(text: &str) -> Option<String> {
     None
 }
 
-fn details_list(details: &Option<Value>) -> Vec<Value> {
+/// The details stored with a call: a list of them, or one alone.
+fn details_list(details: &Option<Value>) -> &[Value] {
     match details {
-        Some(Value::Array(items)) => items.clone(),
-        Some(item @ Value::Object(_)) => vec![item.clone()],
-        _ => Vec::new(),
+        Some(Value::Array(items)) => items,
+        Some(item @ Value::Object(_)) => std::slice::from_ref(item),
+        _ => &[],
     }
 }
 
-fn command_duration_ms(details: &Option<Value>) -> Option<u64> {
-    for detail in details_list(details) {
-        if detail.get("type").and_then(Value::as_str) == Some("command")
-            && let Some(ms) = detail.get("duration_ms").and_then(Value::as_u64)
-        {
-            return Some(ms);
-        }
-    }
-    None
+fn details_of<'a>(details: &'a Option<Value>, kind: &str) -> impl Iterator<Item = &'a Value> {
+    details_list(details)
+        .iter()
+        .filter(move |detail| detail.get("type").and_then(Value::as_str) == Some(kind))
 }
 
 fn tool_duration_ms(details: &Option<Value>, result: &Value) -> Option<u64> {
-    if let Some(ms) = command_duration_ms(details) {
-        return Some(ms);
-    }
-    for detail in details_list(details) {
-        if let Some(ms) = detail.get("duration_ms").and_then(Value::as_u64) {
-            return Some(ms);
-        }
-    }
-    result.get("duration_ms").and_then(Value::as_u64)
+    details_of(details, "command")
+        .chain(details_list(details))
+        .chain([result])
+        .find_map(|source| source.get("duration_ms")?.as_u64())
 }
 
 fn replay_status(result: &borril_kernel::state::ToolCallResult) -> ToolStatus {
@@ -209,20 +200,16 @@ fn replay_status(result: &borril_kernel::state::ToolCallResult) -> ToolStatus {
 }
 
 /// The diffs among a tool's details, as `(path, diff)`.
-pub fn diffs(details: &Option<Value>) -> Vec<(String, String)> {
-    details_list(details)
-        .into_iter()
-        .filter(|d| d.get("type").and_then(Value::as_str) == Some("diff"))
-        .filter_map(|d| {
-            Some((
-                clean_line(d.get("path")?.as_str()?),
-                d.get("diff")?.as_str()?.to_string(),
-            ))
+fn diffs(details: &Option<Value>) -> Vec<(String, &str)> {
+    details_of(details, "diff")
+        .filter_map(|detail| {
+            let path = clean_line(detail.get("path")?.as_str()?);
+            Some((path, detail.get("diff")?.as_str()?))
         })
         .collect()
 }
 
-fn muted() -> Style {
+const fn muted() -> Style {
     Style::hue(Hue::Muted).dim()
 }
 
@@ -247,220 +234,155 @@ pub fn tool_header(block: &ToolBlock) -> Line {
     if let Some(key) = key {
         spans.push(Span::new(format!(" {key}"), Style::default()));
     }
-    let mut notes: Vec<Vec<Span>> = Vec::new();
-    match block.status {
-        ToolStatus::Streaming => notes.push(vec![Span::new(
-            format!(
-                "writing {}",
-                crate::status::size(block.args_text.len() as u64)
-            ),
-            muted(),
-        )]),
-        ToolStatus::Running => notes.push(vec![Span::new("running".to_string(), muted())]),
-        ToolStatus::Waiting => {
-            notes.push(vec![Span::new("waiting for approval".to_string(), muted())]);
+    let mut note = |note: Vec<Span>| {
+        spans.push(Span::new(" · ", muted()));
+        spans.extend(note);
+    };
+    let status = match block.status {
+        ToolStatus::Streaming => {
+            let written = crate::status::size(block.args_text.len() as u64);
+            Some(format!("writing {written}"))
         }
-        ToolStatus::Failed => notes.push(vec![Span::new("error".to_string(), muted())]),
-        ToolStatus::Interrupted => notes.push(vec![Span::new("interrupted".to_string(), muted())]),
-        ToolStatus::Refused => notes.push(vec![Span::new("refused".to_string(), muted())]),
-        ToolStatus::NoResult => notes.push(vec![Span::new("no result".to_string(), muted())]),
-        ToolStatus::Done => {}
-    }
-    let command_detail = details_list(&block.details)
-        .into_iter()
-        .find(|detail| detail.get("type").and_then(Value::as_str) == Some("command"));
-    let result = if command_detail.is_some() || block.name == "bash" {
-        block.result.as_ref().and_then(Value::as_object)
-    } else {
-        None
+        ToolStatus::Running => Some("running".into()),
+        ToolStatus::Waiting => Some("waiting for approval".into()),
+        ToolStatus::Failed => Some("error".into()),
+        ToolStatus::Interrupted => Some("interrupted".into()),
+        ToolStatus::Refused => Some("refused".into()),
+        ToolStatus::NoResult => Some("no result".into()),
+        ToolStatus::Done => None,
     };
-    let flag = |key: &str| {
-        result
-            .and_then(|result| result.get(key))
-            .and_then(Value::as_bool)
-            .or_else(|| {
-                command_detail
-                    .as_ref()
-                    .and_then(|detail| detail.get(key))
-                    .and_then(Value::as_bool)
-            })
-    };
-    let exit_code = result
-        .and_then(|result| result.get("exit_code"))
-        .and_then(Value::as_i64)
-        .or_else(|| {
-            command_detail
-                .as_ref()
-                .and_then(|detail| detail.get("exit_code"))
-                .and_then(Value::as_i64)
-        });
-    if let Some(code) = exit_code
-        && code != 0
-    {
-        notes.push(vec![Span::new(
-            format!("exit {code}"),
-            Style::hue(Hue::Error),
-        )]);
+    if let Some(status) = status {
+        note(vec![Span::new(status, muted())]);
     }
-    if flag("timed_out") == Some(true) {
-        notes.push(vec![Span::new(
-            "timed out".to_string(),
-            Style::hue(Hue::Error),
-        )]);
-    }
-    if flag("cancelled") == Some(true) {
-        notes.push(vec![Span::new(
-            "cancelled".to_string(),
-            Style::hue(Hue::Warn),
-        )]);
-    }
-    if let Some(sandboxed) = flag("sandboxed") {
-        let text = if sandboxed {
-            "sandboxed"
-        } else {
-            "unsandboxed"
-        };
-        notes.push(vec![Span::new(text.to_string(), muted())]);
+    for (text, style) in command_notes(block) {
+        note(vec![Span::new(text, style)]);
     }
     let (added, removed) = diffs(&block.details).iter().fold((0, 0), |(a, r), (_, d)| {
         let (da, dr) = diff::stats(d);
         (a + da, r + dr)
     });
     if added + removed > 0 {
-        notes.push(vec![
+        note(vec![
             Span::new(format!("+{added}"), Style::hue(Hue::Added)),
-            Span::new(" ".to_string(), Style::default()),
+            Span::new(" ", Style::default()),
             Span::new(format!("-{removed}"), Style::hue(Hue::Removed)),
         ]);
     }
     if let Some(ms) = block.duration_ms {
-        notes.push(vec![Span::new(duration_ms(ms), muted())]);
-    }
-    for note in notes {
-        spans.push(Span::new(" · ".to_string(), muted()));
-        spans.extend(note);
+        note(vec![Span::new(duration_ms(ms), muted())]);
     }
     Line::styled(spans)
 }
 
-fn body(lines: Vec<Line>) -> Vec<Line> {
-    lines
-        .into_iter()
-        .enumerate()
-        .map(|(i, line)| {
-            let lead = if i == 0 { "  ⎿ " } else { "    " };
-            line.led_by(Span::new(lead, muted()))
-        })
-        .collect()
+/// How a shell command ended, from its result or else from the details stored with it.
+fn command_notes(block: &ToolBlock) -> Vec<(String, Style)> {
+    let detail = details_of(&block.details, "command").next();
+    if detail.is_none() && block.name != "bash" {
+        return Vec::new();
+    }
+    let sources = [block.result.as_ref(), detail];
+    let field = |key: &str| {
+        let mut values = sources
+            .iter()
+            .flatten()
+            .filter_map(|source| source.get(key));
+        values.find(|value| value.is_boolean() || value.is_i64())
+    };
+    let is = |key: &str| field(key).and_then(Value::as_bool);
+    let mut notes = Vec::new();
+    if let Some(code) = field("exit_code").and_then(Value::as_i64)
+        && code != 0
+    {
+        notes.push((format!("exit {code}"), Style::hue(Hue::Error)));
+    }
+    if is("timed_out") == Some(true) {
+        notes.push(("timed out".into(), Style::hue(Hue::Error)));
+    }
+    if is("cancelled") == Some(true) {
+        notes.push(("cancelled".into(), Style::hue(Hue::Warn)));
+    }
+    if let Some(sandboxed) = is("sandboxed") {
+        let text = if sandboxed {
+            "sandboxed"
+        } else {
+            "unsandboxed"
+        };
+        notes.push((text.into(), muted()));
+    }
+    notes
 }
 
 /// A tool block's lines, collapsed to a few lines of output or a short diff, or expanded
 /// to all of it.
 pub fn tool_lines(block: &ToolBlock, expanded: bool) -> Vec<Line> {
-    let mut lines = vec![tool_header(block)];
-    let mut inner = Vec::new();
+    let hint = if expanded { "" } else { " · ctrl+o expands" };
     let diffs = diffs(&block.details);
     let failed = block.status == ToolStatus::Failed;
-    if matches!(block.status, ToolStatus::Running | ToolStatus::Streaming) {
-        inner.extend(
-            block
-                .progress
-                .iter()
-                .map(|p| Line::styled(vec![Span::new(p.clone(), muted())])),
-        );
+    let mut inner = if matches!(block.status, ToolStatus::Running | ToolStatus::Streaming) {
+        let progress = block.progress.iter();
+        progress.map(|text| Line::in_style(text, muted())).collect()
     } else if !diffs.is_empty() && !failed {
         let max = if expanded {
             EXPANDED_MAX
         } else {
             COLLAPSED_DIFF
         };
-        for (i, (path, diff)) in diffs.iter().enumerate() {
-            if (diffs.len() > 1 || i > 0) && !path.trim().is_empty() {
-                inner.push(Line::styled(vec![Span::new(
-                    path.clone(),
-                    Style::hue(Hue::Tool).bold(),
-                )]));
-            }
-            let mut rendered = diff::render(diff, max);
-            if !expanded
-                && let Some(last) = rendered.last_mut()
-                && last.text.starts_with("… ")
-                && (last.text.ends_with(" more line") || last.text.ends_with(" more lines"))
-            {
-                let hint = " · ctrl+o expands";
-                let text = format!("{}{hint}", last.text);
-                if last.spans.is_empty() {
-                    last.text = text.clone();
-                    last.spans.push(Span::new(text, muted()));
-                } else {
-                    last.text = text;
-                    last.spans.push(Span::new(hint.to_string(), muted()));
-                }
-            }
-            inner.extend(rendered);
-        }
+        diff_lines(&diffs, max, hint)
     } else if let Some(result) = &block.result {
-        let limit = if expanded {
-            EXPANDED_MAX
-        } else {
-            LIST_ITEM_LIMIT
+        let (max, items) = match (expanded, failed) {
+            (true, _) => (EXPANDED_MAX, EXPANDED_MAX),
+            (false, true) => (COLLAPSED_ERROR, LIST_ITEM_LIMIT),
+            (false, false) => (COLLAPSED_OUTPUT, LIST_ITEM_LIMIT),
         };
-        let (text, meta) = output_parts(result, limit);
-        let all: Vec<&str> = if text.is_empty() {
-            Vec::new()
+        let (text, notes) = output_parts(result, items);
+        let all: Vec<&str> = text.lines().collect();
+        let hidden = all.len().saturating_sub(max);
+        let shown = if failed && !expanded {
+            &all[hidden..]
         } else {
-            text.lines().collect()
-        };
-        let keep = match (expanded, failed) {
-            (true, _) => EXPANDED_MAX,
-            (false, true) => COLLAPSED_ERROR,
-            (false, false) => COLLAPSED_OUTPUT,
+            &all[..all.len() - hidden]
         };
         let style = if failed {
             Style::hue(Hue::Error)
         } else {
             muted()
         };
-        let skip = if failed && !expanded && all.len() > keep {
-            all.len() - keep
-        } else {
-            0
-        };
-        inner.extend(
-            all.iter()
-                .skip(skip)
-                .take(keep)
-                .map(|l| Line::styled(vec![Span::new(*l, style)])),
-        );
-        if all.len() > keep {
-            let hint = if expanded { "" } else { " · ctrl+o expands" };
-            let remaining = all.len() - keep;
-            let noun = if remaining == 1 { "line" } else { "lines" };
-            inner.push(Line::styled(vec![Span::new(
-                format!("… {remaining} more {noun}{hint}"),
-                muted(),
-            )]));
-        }
-        inner.extend(
-            meta.into_iter()
-                .map(|line| Line::styled(vec![Span::new(line, style)])),
-        );
-    }
-    for detail in details_list(&block.details) {
-        if detail.get("type").and_then(Value::as_str) == Some("truncated")
-            && let Some(bytes) = detail.get("original_bytes").and_then(Value::as_u64)
-        {
-            let mut text = format!("output cut from {}", crate::status::size(bytes));
-            if let Some(id) = detail.get("artifact_id").and_then(Value::as_str)
-                && !id.trim().is_empty()
-            {
-                text.push_str(&format!(" · read artifact {}", clean_line(id)));
-            }
-            inner.push(Line::styled(vec![Span::new(text, muted())]));
-        }
-    }
-    lines.extend(body(inner));
+        let shown = shown.iter().map(|text| Line::in_style(*text, style));
+        let more = (hidden > 0).then(|| diff::more_lines(hidden, hint));
+        let notes = notes.into_iter().map(|note| Line::in_style(note, style));
+        shown.chain(more).chain(notes).collect()
+    } else {
+        Vec::new()
+    };
+    inner.extend(details_of(&block.details, "truncated").filter_map(cut_note));
+    let mut lines = vec![tool_header(block)];
+    lines.extend(inner.into_iter().enumerate().map(|(i, line)| {
+        let lead = if i == 0 { "  ⎿ " } else { "    " };
+        line.led_by(Span::new(lead, muted()))
+    }));
     lines
+}
+
+fn diff_lines(diffs: &[(String, &str)], max: usize, hint: &str) -> Vec<Line> {
+    let mut lines = Vec::new();
+    for (path, diff) in diffs {
+        if diffs.len() > 1 && !path.trim().is_empty() {
+            lines.push(Line::in_style(path, Style::hue(Hue::Tool).bold()));
+        }
+        lines.extend(diff::render_rows(diff::parsed(diff), max, hint));
+    }
+    lines
+}
+
+fn cut_note(detail: &Value) -> Option<Line> {
+    let bytes = detail.get("original_bytes")?.as_u64()?;
+    let mut text = format!("output cut from {}", crate::status::size(bytes));
+    if let Some(id) = detail.get("artifact_id").and_then(Value::as_str)
+        && !id.trim().is_empty()
+    {
+        text.push_str(&format!(" · read artifact {}", clean_line(id)));
+    }
+    Some(Line::in_style(text, muted()))
 }
 
 fn reasoning_line(text: &str) -> Line {

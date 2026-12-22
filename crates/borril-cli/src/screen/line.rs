@@ -97,6 +97,11 @@ impl Line {
         }
     }
 
+    /// Makes a line drawn in one style.
+    pub fn in_style(text: impl Into<String>, style: Style) -> Self {
+        Self::styled(vec![Span::new(text, style)])
+    }
+
     /// An empty line.
     pub fn blank() -> Self {
         Self::new("", Tone::Plain)

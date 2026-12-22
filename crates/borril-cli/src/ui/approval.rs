@@ -106,7 +106,7 @@ pub(super) fn approval_lines_inner(
             lines.push(Line::new(format!("    {extra}"), Tone::Dim));
         }
         lines.extend(indent(
-            diff::render_rows(preview.rows, APPROVAL_DIFF_LINES),
+            diff::render_rows(preview.rows, APPROVAL_DIFF_LINES, ""),
             "    ",
         ));
         return lines;
