@@ -95,8 +95,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Listing `researcher` in `subagents` gives `support` a `spawn_subagent` tool whose `template_id` can only be `researcher`. The model writes a brief, the researcher runs a turn on it, and its answer comes back as the tool result.
 
-- **Python and TypeScript:** `subagents` names agents registered on the same daemon. An `Agent` object in the list contributes only its name. Start the subagent with the lead's `client` so it shares the lead's connection.
-- **Rust:** register both agents with the same builder.
+<Language only="python typescript">
+
+`subagents` names agents registered on the same daemon, so start the subagent with the lead's `client`. An `Agent` object in the list contributes only its name.
+
+</Language>
+
+<Language only="rust">
+
+Register both agents with the same builder.
+
+</Language>
 
 ## When to delegate
 
@@ -124,9 +133,7 @@ The answer reaches the parent marked as untrusted data, like a web page. Another
 
 ## Agent-managed subagents
 
-Turn on `manage_subagents` when subagents run long and the agent should pick up one that was stopped, or send a finished one a follow-up question.
-
-It adds `list_subagents`, `resume_subagent` and `discard_subagent` to the lead, which sees and changes only the subagents it spawned.
+When subagents run long, let the agent pick up one that was stopped, or send a finished one a follow-up question. This setting adds `list_subagents`, `resume_subagent` and `discard_subagent` to the lead, which sees and changes only the subagents it spawned.
 
 ```python tab="Python"
 lead = Agent(
@@ -148,14 +155,21 @@ const lead = new Agent({
 });
 ```
 
-`manage_subagents` needs at least one entry in `subagents`, or registration fails. In Rust, call `.manage_subagents(true)` on the `AgentDef`.
+```rust tab="Rust"
+let lead = AgentDef::new("support")
+    .model("openai/gpt-6.3-astra")
+    .subagents(["researcher"])
+    .manage_subagents(true);
+```
+
+It needs at least one entry in `subagents`, or registration fails.
 
 ## Limits
 
 | Limit | Default |
 | --- | --- |
-| `max_subagent_depth`: how deeply subagents may spawn their own | 3 in both profiles. `--max-subagent-depth` accepts at most 8. |
-| Subagents running at once under one session (`--max-concurrent-subagents` on the daemon) | 8 in development, 3 in production. |
+| `max_subagent_depth`: how deeply subagents may spawn their own | 3 in both profiles, and at most 8. |
+| `max_concurrent_subagents`: subagents running at once under one session | 8 in development, 3 in production. |
 
 - `max_turn_spend_usd` and `max_turn_model_calls` count the whole tree: the turn, its subagents and theirs. A turn that reached its spending limit can't start or resume a subagent.
 - A spawn waits within the per-call tool timeout. A subagent still running when it expires is stopped, and the parent gets its ID to resume it.
@@ -183,9 +197,9 @@ The session lists and controls its subagents:
 ```python tab="Python"
 for sub in await session.subagents():
     print(sub.id, sub.template_id, sub.status, sub.task)
-
-result = await session.resume_subagent(sub.id)
-print(result.status, result.output)
+    if sub.status == "stopped":
+        result = await session.resume_subagent(sub.id)
+        print(result.status, result.output)
 ```
 
 ```ts tab="TypeScript"
@@ -198,19 +212,31 @@ for (const sub of await session.subagents()) {
 }
 ```
 
-The TypeScript methods have the same names in camel case, such as `resumeSubagent(id, message)` and `cancel({ scope: "tree" })`.
+```rust tab="Rust"
+use borril_runtime::store::SubagentStatus;
+
+for sub in session.subagents().await? {
+    println!("{} {} {:?} {}", sub.subagent_id, sub.template_id, sub.status, sub.task);
+    if matches!(sub.status, SubagentStatus::Stopped) {
+        let result = session.resume_subagent(&sub.subagent_id, None).await?;
+        println!("{:?} {:?}", result.status, result.outcome);
+    }
+}
+```
 
 | Method | What it does |
 | --- | --- |
 | `subagents()` | Lists the session's subagents, oldest first, with task, status, depth and latest outcome. |
-| `resume_subagent(id, message=None)` | Continues a subagent and waits for the run. With no message, a stopped one continues its task and a completed one returns its stored result. |
-| `stop_subagent(id)` | Stops a running subagent and keeps its work. |
-| `discard_subagent(id)` | Deletes a subagent, its own subagents and all their work. |
-| `cancel(scope="tree")` | Cancels the running turn and the subagents it spawned. |
+| <Language only="python">`resume_subagent(id, message=None)`</Language><Language only="typescript">`resumeSubagent(id, message?)`</Language><Language only="rust">`resume_subagent(id, message)`</Language> | Continues a subagent and waits for the run. With no message, a stopped one continues its task and a completed one returns its stored result. |
+| <Language only="python rust">`stop_subagent(id)`</Language><Language only="typescript">`stopSubagent(id)`</Language> | Stops a running subagent and keeps its work. |
+| <Language only="python rust">`discard_subagent(id)`</Language><Language only="typescript">`discardSubagent(id)`</Language> | Deletes a subagent, its own subagents and all their work. |
+| <Language only="python">`cancel(scope="tree")`</Language><Language only="typescript">`cancel({ scope: "tree" })`</Language><Language only="rust">`cancel_with_scope(CancelScope::Tree)`</Language> | Cancels the running turn and the subagents it spawned. |
 
-Rust's `Session` has the same methods.
+<Language only="python typescript">
 
 A run ends with a `SubagentResult`. Its `status` is `"running"`, `"waiting"` for an approval, `"stopped"`, `"completed"` or `"failed"`; `output`, `error` and `interaction` hold the details.
+
+</Language>
 
 ## Approvals from subagents
 
@@ -221,19 +247,17 @@ A subagent's tool calls follow the same permission rules as any agent's, under t
 
 Your app never talks to a subagent directly.
 
-When a subagent at any depth needs an approval while a turn waits on it, the question arrives as a suspension of the turn in your app's session, the root of the tree.
-
-Answer it with the usual `Session.resume` on that session; see [Approvals](/docs/guides/approvals).
+When a subagent at any depth needs an approval while a turn waits on it, the question arrives as a suspension of the turn in your app's session, the root of the tree. Answer it there like any other; see [Approvals](/docs/guides/approvals).
 
 ### Answering a waiting subagent
 
-If the parent's turn moved on, its tool call timed out, or the daemon restarted, the subagent keeps waiting with the question on its record. Find it with `session.subagents()` and answer it with `answer_subagent`:
+If the parent's turn moved on, its tool call timed out, or the <Language only="python typescript">daemon</Language><Language only="rust">runtime</Language> restarted, the subagent keeps waiting with the question on its record. Find it and answer it directly:
 
 ```python tab="Python"
 from borril import ResumeDecision
 
 for sub in await session.subagents():
-    if sub.status == "waiting":
+    if sub.status == "waiting" and sub.interaction is not None:
         result = await session.answer_subagent(
             sub.id, sub.interaction["interaction_id"], ResumeDecision.approve()
         )
@@ -253,7 +277,17 @@ for (const sub of await session.subagents()) {
 }
 ```
 
-The subagent continues its suspended turn with that decision. `resume_subagent` without a message asks its question again on your app's session.
+```rust tab="Rust"
+for sub in session.subagents().await? {
+    if let Some(TurnOutcome::Suspended { interaction, .. }) = &sub.outcome {
+        session
+            .answer_subagent(&sub.subagent_id, &interaction.interaction_id, ResumeDecision::Approve)
+            .await?;
+    }
+}
+```
+
+The subagent continues its suspended turn with that decision. Resuming it without a message asks its question again on your app's session.
 
 <Cards>
   <Card title="Writing agents" href="/docs/guides/writing-agents" description="Instructions and briefs that work." />

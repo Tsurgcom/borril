@@ -417,7 +417,9 @@ Each call runs in a process of its own. One that goes over its memory limit fail
 
 <Language only="rust">
 
-`PythonPlugin` runs calls inside your process, with no memory limit. To run them in separate processes, give the plugin a `PythonWorker`: a binary whose `main` calls `borrild::run_python_worker_if_requested()` first. A call that goes over its memory limit then fails with a `MemoryError` tool error, on Linux only, and one that runs too long is killed.
+`PythonPlugin` runs calls inside your process, with no memory limit.
+
+To run them in separate processes, give the plugin a `PythonWorker`: a binary whose `main` calls `borrild::run_python_worker_if_requested()` first. A call that goes over its memory limit then fails with a `MemoryError` tool error, on Linux only, and one that runs too long is killed.
 
 </Language>
 
@@ -438,7 +440,8 @@ Change these on the builder with `max_bytes`, `max_chars`, `timeout` and `max_re
 </Language>
 
 - **Untrusted output.** Page content is untrusted: the model sees it marked as data, and the judge never sees it.
-- **Private addresses.** A request to a loopback, private, link-local or otherwise internal address asks a person first, in every permission mode, because a page can steer the model into reaching a service on your network. The address is checked after DNS resolution and again on every redirect, and the connection goes to the address that was checked. Only a developer rule naming the address itself, such as `web_fetch(127.0.0.1)`, skips the question.
+- **Private addresses.** A request to a loopback, private, link-local or otherwise internal address asks a person first, in every permission mode. Only a developer rule naming the address itself, such as `web_fetch(127.0.0.1)`, skips the question.
+- **Redirects.** The address is checked after DNS resolution and again on every redirect, and the connection goes to the address that was checked.
 - **Rules by host.** Rules match the URL's host, so `web_fetch(docs.rs)` allows a site and `web_fetch(evil.example)=deny` blocks one. A deny rule applies to a redirect's host too.
 - **Proxies.** Requests use the same HTTP settings as the model providers, including proxy environment variables.
 
@@ -636,7 +639,8 @@ let runtime = BorrilRuntime::builder()
     .await?;
 ```
 
-- **Only listed tools.** The server's tools are offered only when you list them, so a server that adds a tool later can't hand the agent something nobody reviewed. <Language only="python typescript">Mark each `"read"`</Language><Language only="rust">Use `McpToolPolicy::read_only()`</Language> for a tool that only reads and runs without approval, or <Language only="python typescript">`"ask"`</Language><Language only="rust">`McpToolPolicy::default()`</Language> for one that changes something and asks first.
+- **Only listed tools.** The server's tools are offered only when you list them, so a server that adds a tool later can't hand the agent something nobody reviewed.
+- **Approval per tool.** <Language only="python typescript">Mark each `"read"`</Language><Language only="rust">Use `McpToolPolicy::read_only()`</Language> for a tool that only reads and runs without approval, or <Language only="python typescript">`"ask"`</Language><Language only="rust">`McpToolPolicy::default()`</Language> for one that changes something and asks first.
 - **Names.** The tools are named `mcp__NAME__TOOL`, so rules such as `"mcp__github__*=ask"` match them. The plugin is named `mcp-NAME`, and other agents enable it by that name.
 - **Untrusted output.** MCP servers return data written by other people, so their output is untrusted: the model sees it marked as data and the judge never sees it. Set `trusted` only for a server you control. Every MCP tool counts as sending data off the machine.
 - **Failures.** A server that goes away is reconnected on the next call. Until it is back, its tools return an error the model reads. Each request times out after 15 seconds unless you set <Language only="python">`timeout`, in seconds</Language><Language only="typescript">`timeoutMs`</Language><Language only="rust">`request_timeout`</Language>.

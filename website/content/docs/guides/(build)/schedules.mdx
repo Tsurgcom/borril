@@ -3,11 +3,7 @@ title: Schedules and proactive wakes
 description: Tell an agent the time, send it messages later, let it set its own reminders, and let it speak up when something needs the user.
 ---
 
-Each session has a clock and a durable list of schedules.
-
-Your app or the agent can schedule a message for later, and a proactive wake lets the agent start a turn when a standing instruction needs it. Every turn nobody asked for reaches your app through one callback.
-
-Use a database file. Schedules are stored with the session, so with the default in-memory database they disappear when the process exits.
+Your app or the agent can schedule a message for later, and a proactive wake lets the agent start a turn when a standing instruction needs it. Your app receives the replies to all of them in one place:
 
 ```python tab="Python" title="assistant.py"
 import asyncio
@@ -132,6 +128,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+Use a database file. Schedules are stored with the session, so with the default in-memory database they disappear when the process exits.
+
 ## Time awareness
 
 Borril stamps the local time on each message that starts a turn. The first stamp sets the date and zone, and later stamps show what changed, including UTC offset changes:
@@ -151,11 +149,11 @@ Borril stamps the local time on each message that starts a turn. The first stamp
 
 The current time never goes into the system prompt, which would change the cached prompt prefix on every turn.
 
-Stamps are on by default. `TimeSettings(timestamps=False)`, or `new TimeSettings({ timestamps: false })` in TypeScript, turns them off; the agent then gets only the date and time zone when a session starts.
+Stamps are on by default. To turn them off, set <Language only="python">`TimeSettings(timestamps=False)`</Language><Language only="typescript">`new TimeSettings({ timestamps: false })`</Language><Language only="rust">`timestamps: false` in `TimeSettings`</Language>. The agent then gets only the date and time zone when a session starts.
 
 ### Time zones
 
-`TimeSettings.timezone` is the zone for new sessions, and without one it is UTC. Users live in different zones, so set each session's zone from your user's profile:
+The `timezone` in `TimeSettings` is the zone for new sessions, and without one it is UTC. Users live in different zones, so set each session's zone from your user's profile:
 
 ```python tab="Python"
 session = agent.session("user-42", timezone="America/New_York")
@@ -167,19 +165,29 @@ const session = agent.session("user-42", { timezone: "America/New_York" });
 await session.setTimezone("Asia/Tokyo");
 ```
 
-- The `timezone` argument is sent before the session's next message.
-- `set_timezone` (`setTimezone`) changes it at once, returns the canonical name, and raises `BorrilRpcError` for an unknown zone. In Rust, call `session.set_timezone("Asia/Tokyo")`.
+```rust tab="Rust"
+let session = runtime.session("assistant", "user-42");
+session.set_timezone("Asia/Tokyo").await?;
+```
+
+<Language only="python typescript">
+
+- The zone you create the session with is sent before its next message.
+- Setting it later changes it at once, and fails with `BorrilRpcError` for an unknown zone.
+
+</Language>
+
 - Stamps already in the history keep the zone they were written with.
 
 ### Turn budget
 
-To limit the wall-clock time of one turn, set `TimeSettings(turn_budget=timedelta(minutes=10))` in Python or `new TimeSettings({ turnBudget: "10m" })` in TypeScript.
+To limit the wall-clock time of one turn, set <Language only="python">`TimeSettings(turn_budget=timedelta(minutes=10))`</Language><Language only="typescript">`new TimeSettings({ turnBudget: "10m" })`</Language><Language only="rust">`turn_budget: Some(Duration::from_secs(600))` in `TimeSettings`</Language>.
 
 Each tool result then notes the time used and left, and a turn that runs out answers with what it has. Time spent suspended, waiting for a person, doesn't count.
 
 ## Scheduling from your app
 
-`Session.schedule` sends a message to the session later, once or repeatedly:
+Send a message to the session later, once or repeatedly:
 
 ```python tab="Python"
 from datetime import datetime, timedelta
@@ -195,31 +203,57 @@ await session.schedule("Check whether order A-1042 arrived.", { delay: "2d" });
 await session.schedule("Wish the user a happy new year.", { at: new Date(2027, 0, 1, 9, 0) });
 ```
 
-| Argument | Meaning |
-| --- | --- |
-| `at` or `delay` | The first firing. A naive `datetime`, like the numbers given to `new Date(...)`, is read as the local time of the host process. |
-| `every` | Repeat interval, at least one second. With only `every`, the first firing comes after one interval. |
+```rust tab="Rust"
+use borril_runtime::ScheduleAt;
 
-<Callout type="warn">
-A plain number means seconds in Python and milliseconds in TypeScript: `delay=30` waits as long as `{ delay: 30_000 }` or `{ delay: "30s" }`. Duration strings end in `ms`, `s`, `m`, `h` or `d`.
-</Callout>
+const DAY: Duration = Duration::from_secs(24 * 3600);
 
-In Rust, use `Session::schedule_once`, which takes a `Duration` or a `ScheduleAt::EpochMs` time, and `Session::schedule_every`.
+session.schedule_every(7 * DAY, "Send the weekly summary.").await?;
+session.schedule_once(2 * DAY, "Check whether order A-1042 arrived.").await?;
+session
+    .schedule_once(ScheduleAt::EpochMs(1_798_790_400_000), "Wish the user a happy new year.")
+    .await?;
+```
+
+- A repeat interval is at least one second. <Language only="python typescript">With only `every`, the</Language><Language only="rust">The</Language> first firing comes after one interval.
+
+<Language only="python">
+
+- A naive `datetime` is read as the local time of the host process.
+- A plain number is in seconds: `delay=30` is `delay=timedelta(seconds=30)`.
+
+</Language>
+
+<Language only="typescript">
+
+- `new Date(2027, 0, 1, 9, 0)` is nine o'clock in the time zone of your Node process, not of the user.
+- A duration is a string ending in `ms`, `s`, `m`, `h` or `d`, or a number of milliseconds: `"30s"` or `30_000`.
+
+</Language>
 
 ### Listing and cancelling
 
-List schedules with `session.schedules()` and cancel one with `session.cancel_schedule(schedule.id)`, or `session.cancelSchedule(schedule.id)` in TypeScript. In Rust, use `Session::schedules` and `cancel_schedule`.
+```python tab="Python"
+for schedule in await session.schedules():
+    print(schedule.id, schedule.kind, schedule.next_fire_at, schedule.message)
+    await session.cancel_schedule(schedule.id)
+```
 
-Each `Schedule` has:
+```ts tab="TypeScript"
+for (const schedule of await session.schedules()) {
+  console.log(schedule.id, schedule.kind, schedule.nextFireAt, schedule.message);
+  await session.cancelSchedule(schedule.id);
+}
+```
 
-| Python | TypeScript | Meaning |
-| --- | --- | --- |
-| `kind` | `kind` | `"once"` or `"every"` |
-| `next_fire_at` | `nextFireAt` | The next firing |
-| `interval` | `intervalMs` | The repeat interval |
-| `message` | `message` | The message it sends |
-| `fire_count` | `fireCount` | How often it has fired |
-| `created_by` | `createdBy` | `"host"` for your app, `"agent"` for a [reminder](#agent-set-reminders) |
+```rust tab="Rust"
+for schedule in session.schedules().await? {
+    println!("{} {:?} {}", schedule.schedule_id, schedule.next_fire_at_ms, schedule.message);
+    session.cancel_schedule(&schedule.schedule_id).await?;
+}
+```
+
+A schedule also says how often it has fired, its repeat interval, and who created it: your app, or the agent as a [reminder](#agent-set-reminders).
 
 ### Firing
 
@@ -230,18 +264,18 @@ Each firing is recorded before it is sent, so a restart never fires it twice.
 | Situation | What happens |
 | --- | --- |
 | A one-off schedule's turn fails | It fires again up to three times, after one, two and four minutes. |
-| A one-off schedule comes due while the user is over the [daily spend cap](/docs/guides/production) | It waits, listed with a later `next_fire_at`, and fires once the cap allows it, checking again at least every hour. |
+| A one-off schedule comes due while the user is over the [daily spend cap](/docs/guides/production) | It waits, listed with a later firing time, and fires once the cap allows it, checking again at least every hour. |
 | A repeating schedule comes due over the cap | It skips that firing and fires at its next interval. |
 | A repeating schedule comes due while its previous turn is queued, running or waiting for an approval | It skips that firing instead of piling up copies. |
-| Firings come due while the daemon is down | They are not replayed one by one. The schedule fires once soon after the restart, and a repeating one continues on its original interval boundaries. |
+| Firings come due while <Language only="python typescript">the daemon</Language><Language only="rust">your app</Language> is down | They are not replayed one by one. The schedule fires once soon after the restart, and a repeating one continues on its original interval boundaries. |
 
 ## Agent-set reminders
 
 The `scheduling` setting gives the model three tools: `schedule_wakeup`, `list_schedules` and `cancel_schedule`. "Remind me at five to call Sam" becomes a wake-up with a message the agent writes to its future self. When it fires, the agent sends the reminder.
 
 - The agent sees and cancels only its own session's schedules.
-- A wake-up must be at least 60 seconds away, and a session holds at most 32 active wake-ups. Rust hosts change both with `RuntimeBuilder::agent_schedule_limits`.
-- `session.schedules()` lists the agent's wake-ups as created by `"agent"`, and your app can cancel them.
+- A wake-up must be at least 60 seconds away, and a session holds at most 32 active wake-ups.<Language only="rust"> Change both with `RuntimeBuilder::agent_schedule_limits`.</Language>
+- Your app sees the agent's wake-ups in the same list as its own, and can cancel them.
 
 Scheduling and cancelling a wake-up change something, so they follow the [permission mode](/docs/concepts/permissions). In the default `auto` mode, the judge model checks the call against what the user asked for. In `ask` mode, a person approves it.
 
@@ -269,12 +303,21 @@ new Proactive({
 });
 ```
 
-| Python | TypeScript | Meaning |
-| --- | --- | --- |
-| `instructions` | `instructions` | What the agent checks for on each wake. |
-| `every` | `every` | How often to check, at least one hour. Left out, checks run only when your app asks. |
-| `active_hours` | `activeHours` | Local start and end as `"HH:MM"`, in the session's time zone. An end before the start wraps past midnight. Left out, any time is allowed. |
-| `max_per_day` | `maxPerDay` | Most wakes that may start a turn per local day. Defaults to 4. |
+```rust tab="Rust"
+let proactive = ProactiveSettings::new(
+    Duration::from_secs(3600),
+    "Tell the user when a flight they booked is delayed or its gate changes.",
+)
+.active_hours(ActiveHours::parse("07:00", "22:00")?)
+.max_per_day(4);
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `instructions` | What the agent checks for on each wake. |
+| `every` | How often to check, at least one hour. Left out, checks run only when your app asks. |
+| <Language only="python rust">`active_hours`</Language><Language only="typescript">`activeHours`</Language> | Local start and end as `"HH:MM"`, in the session's time zone. An end before the start wraps past midnight. Left out, any time is allowed. |
+| <Language only="python rust">`max_per_day`</Language><Language only="typescript">`maxPerDay`</Language> | Most wakes that may start a turn per local day. Defaults to 4. |
 
 Proactive messages interrupt people, so the defaults favour fewer of them: off unless you enable them, at most hourly, and quiet outside the active hours.
 
@@ -295,25 +338,32 @@ const result = await session.checkProactive("Flight LH 454 is delayed by 40 minu
 console.log(result.outcome);
 ```
 
+```rust tab="Rust"
+let outcome = session
+    .check_proactive_with("Flight LH 454 is delayed by 40 minutes.", false)
+    .await?;
+println!("{outcome:?}");
+```
+
 The model sees the event, at most 4,000 characters, next to the standing instructions. A turn the check starts gets it too. Without `every`, these calls are the only checks.
 
-The outcome is one of:
+<Language only="python typescript">
 
-- `"acted"`
-- `"declined"`
-- `"skipped"`, with a `reason` such as `"outside_active_hours"`, `"daily_limit"`, `"busy"` or `"suspended"`
-- `"failed"`
+The outcome is `"acted"`, `"declined"`, `"failed"`, or `"skipped"` with a `reason` such as `"outside_active_hours"`, `"daily_limit"`, `"busy"` or `"suspended"`.
 
-`force=True`, or `{ force: true }` as the second argument in TypeScript, ignores active hours and the daily cap, but still skips a busy or suspended session.
+</Language>
+
+<Language only="rust">
+
+The outcome is `Acted`, `Declined`, `Failed`, or `Skipped` with a reason.
+
+</Language>
+
+<Language only="python">`force=True`</Language><Language only="typescript">`{ force: true }` as the second argument</Language><Language only="rust">Passing `true` as the second argument</Language> ignores active hours and the daily cap, but still skips a busy or suspended session.
 
 ### Proactive events
 
-`on_reply` covers proactive turns. For finer detail, `on_proactive` (`onProactive`) receives a `ProactiveEvent` of kind:
-
-- `"turn_started"`, when a proactive turn starts
-- `"turn_suspended"`, when it stops on a suspension
-- `"turn_finished"`, when it finishes
-- `"check_failed"`, when a check fails
+For finer detail than the replies, watch the checks and turns themselves:
 
 ```python tab="Python"
 from borril import ProactiveEvent
@@ -332,13 +382,23 @@ agent.onProactive((event) => {
 });
 ```
 
-In Rust, `runtime.subscribe_proactive()` gives a live feed of the same events, including each check's outcome.
+<Language only="python typescript">
+
+The other kinds are `"turn_started"`, `"turn_suspended"` and `"turn_finished"`.
+
+</Language>
+
+<Language only="rust">
+
+`runtime.subscribe_proactive()` gives a live feed of these events, including each check's outcome.
+
+</Language>
 
 ## Delivering unrequested replies
 
-A scheduled or proactive turn has nobody waiting for its answer, and Borril never contacts users itself.
+A scheduled or proactive turn has nobody waiting for its answer, and Borril never contacts users itself. Your app receives each reply and decides whether it becomes a push notification, an email or a chat message.
 
-`on_reply` (`onReply` in TypeScript) hands your app every such reply, and your app decides whether it becomes a push notification, an email or a chat message:
+<Language only="python typescript">
 
 ```python tab="Python"
 @agent.on_reply
@@ -359,7 +419,7 @@ agent.onReply(async (reply) => {
 });
 ```
 
-The two functions it calls stand for your own code. Turns your app started with `run`, `stream` or `print` never reach `on_reply`.
+The two functions it calls stand for your own code. Turns your app started itself never reach the callback.
 
 | `Reply` field | Meaning |
 | --- | --- |
@@ -370,14 +430,23 @@ The two functions it calls stand for your own code. Turns your app started with 
 
 - Replies are read from the daemon's store, so none is lost while your app is busy, reconnecting or restarting during a turn. A reconnect delivers each one once.
 - Delivery starts with what happened since the daemon started.
-- The callback may be a plain or an async function, and runs on its own. Keep plain functions quick, because they block the event loop.
+- The callback may be a plain or an async function<Language only="python">. Keep plain functions quick, because they block the event loop</Language>.
 
-In Rust, read the same records with `runtime.proactive_events_after(template_id, cursor, limit)`, starting from `proactive_boot_cursor()`, and keep the last `cursor` you handled. `is_scheduled_turn` and `is_proactive_turn` tell the sources apart by turn ID.
+</Language>
+
+<Language only="rust">
+
+The example at the top of this page reads the records with `proactive_events_after(template_id, cursor, limit)`:
+
+- Start from `proactive_boot_cursor()` to read what happened since the runtime started, or from the last `cursor` you handled and saved, so that no reply is lost while your app is busy or restarting.
+- `is_scheduled_turn` and `is_proactive_turn` tell the sources apart by turn ID.
+
+</Language>
 
 <Cards>
   <Card title="Approvals" href="/docs/guides/approvals" description="Answer a scheduled turn that suspended." />
   <Card title="Serve an agent from a web app" href="/docs/guides/web-apps" description="Run one host and one session per user." />
   <Card title="Production" href="/docs/guides/production" description="Daily spend caps also count scheduled and proactive turns." />
-  <Card title="TimeSettings in Python" href="/docs/reference/python/time-and-dialogs" />
-  <Card title="TimeSettings in TypeScript" href="/docs/reference/typescript/time-and-dialogs" />
+  <Language only="python"><Card title="Time settings reference" href="/docs/reference/python/time-and-dialogs" /></Language>
+  <Language only="typescript"><Card title="Time settings reference" href="/docs/reference/typescript/time-and-dialogs" /></Language>
 </Cards>

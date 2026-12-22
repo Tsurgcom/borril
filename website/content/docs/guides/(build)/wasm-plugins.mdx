@@ -3,7 +3,50 @@ title: WebAssembly plugins
 description: Write tools in Rust, compile them to one sandboxed .wasm file and load it into any agent.
 ---
 
-Use a WebAssembly plugin for pure computation, such as unit conversions, parsers, validators, scoring and text statistics. Its tools run without asking for approval, from Python, TypeScript or Rust.
+Use a WebAssembly plugin for pure computation, such as unit conversions, parsers, validators, scoring and text statistics. Its tools run without asking for approval. You write the plugin in Rust, and any agent can load it:
+
+```python tab="Python" title="editor.py"
+from borril import Agent
+
+agent = Agent(
+    name="editor",
+    model="openai/gpt-6.3-astra",
+    instructions="Help the user edit their writing.",
+    plugins=["./plugins/text_stats.wasm"],
+)
+
+print(agent.ask("How long will this take to read aloud? 'The cat sat. It purred.'"))
+```
+
+```ts tab="TypeScript" title="editor.ts"
+import { Agent } from "borril";
+
+const agent = new Agent({
+  name: "editor",
+  model: "openai/gpt-6.3-astra",
+  instructions: "Help the user edit their writing.",
+  plugins: ["./plugins/text_stats.wasm"],
+});
+
+console.log(await agent.ask("How long will this take to read aloud? 'The cat sat. It purred.'"));
+```
+
+```rust tab="Rust"
+use borril_plugins::WasmPlugin;
+use borril_runtime::prelude::*;
+
+let runtime = BorrilRuntime::builder()
+    .providers_from_catalog()
+    .plugin(WasmPlugin::from_file("plugins/text_stats.wasm")?)
+    .agent(
+        AgentDef::new("editor")
+            .model("openai/gpt-6.3-astra")
+            .instructions("Help the user edit their writing.")
+            .plugin("text-stats"),
+    )
+    .build()
+    .await?;
+```
 
 - A plugin is a single `.wasm` file that holds a set of tools and the instructions that go with them.
 - Borril compiles the module once and runs every tool call in a fresh, sandboxed instance.
@@ -15,12 +58,11 @@ Use a WebAssembly plugin for pure computation, such as unit conversions, parsers
 | You need | Use |
 | --- | --- |
 | Pure computation that runs without approval, with hard limits on CPU, memory and time | A WebAssembly plugin |
-| Files, network, databases, your app's own state, or async I/O | A [native plugin](/docs/guides/plugins) or [plain tools](/docs/guides/tools) |
-| A tool written in Python or TypeScript | A [native plugin](/docs/guides/plugins) or [plain tools](/docs/guides/tools) |
+| Files, network, databases, your app's own state, async I/O, or a tool in another language than Rust | A [native plugin](/docs/guides/plugins) or [plain tools](/docs/guides/tools) |
 
 A WebAssembly plugin keeps no state between calls. Each call starts from a fresh instance, so a value one call computes is gone when the next call starts.
 
-## Writing a plugin in Rust
+## Writing a plugin
 
 The `borril-plugin-guest` crate turns plain Rust functions into a plugin. Start a library crate and build it as a `cdylib`:
 
@@ -137,67 +179,24 @@ Build for `wasm32-unknown-unknown`, not a WASI target. A module that imports any
 
 ## Loading it
 
-In Python and TypeScript, put any path that ends in `.wasm` in `plugins`. It loads under the daemon's default limits.
+<Language only="python typescript">
 
-In Rust, load the module with `WasmPlugin` from `borril-plugins`, register it like any plugin and enable it by its manifest name:
+Put the file's path in `plugins`, as at the top of this page. Any path that ends in `.wasm` loads as a WebAssembly plugin, under the daemon's default limits.
 
-```python tab="Python" title="editor.py"
-from borril import Agent
+</Language>
 
-agent = Agent(
-    name="editor",
-    model="openai/gpt-6.3-astra",
-    instructions="Help the user edit their writing.",
-    plugins=["./plugins/text_stats.wasm"],
-)
+<Language only="rust">
 
-print(agent.ask("How long will this take to read aloud? 'The cat sat. It purred.'"))
-```
+Load the module with `WasmPlugin`, register it with the builder like any plugin and enable it by its manifest name, as at the top of this page.
 
-```ts tab="TypeScript" title="editor.ts"
-import { Agent } from "borril";
+- `from_file` compiles the module and runs it once to read the manifest, so it blocks. At startup that is fine. Later, inside async code, call it from `tokio::task::spawn_blocking`.
+- To load a module you already hold in memory, use `from_bytes` or `from_bytes_with_limits`.
 
-const agent = new Agent({
-  name: "editor",
-  model: "openai/gpt-6.3-astra",
-  instructions: "Help the user edit their writing.",
-  plugins: ["./plugins/text_stats.wasm"],
-});
+</Language>
 
-console.log(await agent.ask("How long will this take to read aloud? 'The cat sat. It purred.'"));
-```
+### Setting limits
 
-```rust tab="Rust" title="src/main.rs"
-use borril_plugins::{WasmLimits, WasmPlugin};
-use borril_runtime::prelude::*;
-use std::time::Duration;
-
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let stats = WasmPlugin::from_file("plugins/text_stats.wasm")?.limits(WasmLimits {
-        fuel: 50_000_000,
-        timeout: Duration::from_secs(2),
-        ..WasmLimits::default()
-    });
-
-    let runtime = BorrilRuntime::builder()
-        .providers_from_catalog()
-        .plugin(stats)
-        .agent(
-            AgentDef::new("editor")
-                .model("openai/gpt-6.3-astra")
-                .instructions("Help the user edit their writing.")
-                .plugin("text-stats"),
-        )
-        .build()
-        .await?;
-    Ok(())
-}
-```
-
-### Setting limits from Python and TypeScript
-
-To set the limits a call runs under, create a `WasmPlugin`:
+To change the limits a call runs under, set them on the plugin:
 
 ```python tab="Python"
 from borril import Agent, WasmPlugin
@@ -229,19 +228,31 @@ const agent = new Agent({
 });
 ```
 
-- Python's `timeout` takes seconds or a `timedelta`, and TypeScript's `timeoutMs` milliseconds. A limit you leave out takes the daemon's default.
-- `WasmPlugin` resolves the path to an absolute path, because the daemon may run in another directory.
+```rust tab="Rust"
+use borril_plugins::{WasmLimits, WasmPlugin};
+use std::time::Duration;
+
+let stats = WasmPlugin::from_file("plugins/text_stats.wasm")?.limits(WasmLimits {
+    fuel: 50_000_000,
+    timeout: Duration::from_secs(2),
+    memory_bytes: 16 * 1024 * 1024,
+    ..WasmLimits::default()
+});
+```
+
+<Language only="python typescript">
+
+- A limit you leave out takes the daemon's default.
 - After the agent starts, `stats.name` holds the name from the manifest.
-- To load a module into a client you manage yourself, call `load_wasm_plugin(...)`, or `loadWasmPlugin(...)` in TypeScript, on the `BorrilClient`.
+- To load a module into a client you manage yourself, call <Language only="python">[`load_wasm_plugin`](/docs/reference/python/client)</Language><Language only="typescript">[`loadWasmPlugin`](/docs/reference/typescript/client)</Language> on the `BorrilClient`.
 
-The [Python](/docs/reference/python/extensions) and [TypeScript](/docs/reference/typescript/extensions) extensions references have the full signatures.
+</Language>
 
-### Loading from Rust
+<Language only="rust">
 
-- `from_file` compiles the module and runs it once to read the manifest, so it blocks. At startup that is fine. Later, inside async code, call it from `tokio::task::spawn_blocking`.
-- To load a module you already hold in memory, use `from_bytes` or `from_bytes_with_limits`.
+### Testing a tool
 
-To test a tool in a unit test, run it outside any agent with `call_blocking`, which returns what the model would see:
+In a unit test, run it outside any agent with `call_blocking`, which returns what the model would see:
 
 ```rust
 let reply = stats.call_blocking("text_stats", &serde_json::json!({"text": "Hi there."}));
@@ -250,9 +261,13 @@ assert_eq!(reply.unwrap()["words"], 2);
 
 The [plugins reference](/docs/reference/rust/plugins) has the full API.
 
-### Loading into borrild
+</Language>
 
-If you run the [daemon](/docs/reference/borrild) yourself, load a module at startup with `--plugin`, repeated for several modules. The `--wasm-*` flags set the default limits for every module the daemon loads:
+<Language only="python typescript">
+
+### Loading into a shared daemon
+
+If you run [`borrild`](/docs/reference/borrild) yourself, load a module at startup with `--plugin`, repeated for several modules. The `--wasm-*` flags set the default limits for every module the daemon loads:
 
 ```bash
 borrild --socket /run/borril/borrild.sock \
@@ -262,32 +277,40 @@ borrild --socket /run/borril/borrild.sock \
 
 A module that fails to load stops the daemon at startup with an error that names the file.
 
-When the agent starts its own daemon, pass the same flags with `daemon_args` (`daemonArgs` in TypeScript), such as `["--wasm-timeout-ms", "2000"]`.
+When the agent starts its own daemon, pass the same flags with <Language only="python">`daemon_args`</Language><Language only="typescript">`daemonArgs`</Language>, such as `["--wasm-timeout-ms", "2000"]`.
+
+</Language>
 
 ## Limits
 
 Every call runs under five limits. They cover the whole call, including the module's start function if it has one.
 
-| Limit | Default | Accepted range | Python `WasmPlugin` | TypeScript `WasmPlugin` | `borrild` flag |
-| --- | --- | --- | --- | --- | --- |
-| Fuel, roughly one unit per WebAssembly instruction | 10⁹ | 1 to 10¹² | `fuel` | `fuel` | `--wasm-fuel N` |
-| Linear memory | 64 MiB | 64 KiB to 4 GiB | `memory_mb` | `memoryMb` | `--wasm-memory-mb N` |
-| Wall time | 10 s | 1 ms to 10 min | `timeout` (seconds or `timedelta`) | `timeoutMs` | `--wasm-timeout-ms N` |
-| Result size, in bytes of JSON | 1 MiB | 1 B to 8 MiB | `max_output_bytes` | `maxOutputBytes` | `--wasm-max-output-bytes N` |
-| Calls of the plugin running at once, across all agents | 4 | 1 to 256 | `max_concurrency` | `maxConcurrency` | `--wasm-max-concurrency N` |
+| Limit | Default | Accepted range | Setting |
+| --- | --- | --- | --- |
+| Fuel, roughly one unit per WebAssembly instruction | 10⁹ | 1 to 10¹² | `fuel` |
+| Linear memory | 64 MiB | 64 KiB to 4 GiB | <Language only="python">`memory_mb`</Language><Language only="typescript">`memoryMb`</Language><Language only="rust">`memory_bytes`</Language> |
+| Wall time | 10 s | 1 ms to 10 min | <Language only="python">`timeout`, in seconds or a `timedelta`</Language><Language only="typescript">`timeoutMs`</Language><Language only="rust">`timeout`</Language> |
+| Result size, in bytes of JSON | 1 MiB | 1 B to 8 MiB | <Language only="python rust">`max_output_bytes`</Language><Language only="typescript">`maxOutputBytes`</Language> |
+| Calls of the plugin running at once, across all agents | 4 | 1 to 256 | <Language only="python">`max_concurrency`</Language><Language only="typescript">`maxConcurrency`</Language><Language only="rust">`max_concurrent_calls`</Language> |
+
+<Language only="python typescript">
+
+A limit that isn't positive fails with a <Language only="python">`ValueError`</Language><Language only="typescript">`BorrilValueError`</Language> when you create the plugin. The daemon rejects one outside the accepted range.
+
+</Language>
+
+<Language only="rust">
+
+Borril doesn't check the `WasmLimits` you set in code, so tests and trusted hosts can raise them past the range. To check them yourself, call `validate`.
+
+</Language>
 
 ### Memory use
 
 - When the concurrency limit is reached, further calls wait for a free slot.
-- So one plugin never holds more than `max_concurrency × memory` at once, however many agents use it, plus one function table of at most 100,000 entries per call.
+- So one plugin never holds more than its concurrency limit times its memory limit at once, however many agents use it, plus one function table of at most 100,000 entries per call.
 - A module that declares more than one table is refused when it loads.
 - Between calls a plugin holds only its compiled code.
-
-### Range checks
-
-- The daemon checks limits against the accepted range and rejects a module or flag outside it, for example `invalid WASM plugin limits: the timeout must be between 1 ms and 600 s`.
-- `WasmPlugin` raises `ValueError` in Python and throws `BorrilValueError` in TypeScript for a limit that is not positive.
-- Rust hosts set `WasmLimits` directly, and Borril does not check those values, so tests and trusted hosts can raise them past the range.
 
 ### When a limit trips
 
@@ -308,36 +331,55 @@ Loading runs the module once under the same limits to read its manifest. A modul
 
 ## Versions
 
-To ship a fix, rebuild the `.wasm` file and restart the agent. The Python and TypeScript SDKs send the module again every time an agent starts.
+To ship a fix, rebuild the `.wasm` file and restart <Language only="python typescript">the agent, which sends the module again every time it starts</Language><Language only="rust">your app</Language>.
+
+<Language only="python typescript">
 
 A loaded plugin never changes. When you load a module again, the daemon compares its SHA-256 and its limits with the version it already holds under the same manifest name:
 
 - **Same module, same limits.** Nothing changes, whatever path you load it from.
-- **Different module, or the same module with other limits.** It becomes the new current version. Agents started afterwards use it. Agents already running, and their sessions, keep the version they started with, so a turn never switches plugin version midway. Borril frees an old version when nothing uses it any more.
+- **Different module, or the same module with other limits.** Agents started afterwards use it. Agents already running, and their sessions, keep the version they started with, so a turn never switches version midway.
 - **A name that belongs to a built-in or host plugin.** Loading fails. A module only replaces an earlier WebAssembly version of itself.
 
-The daemon's reply to `registry.load_wasm_plugin` reports the plugin's `name`, `digest`, `abi_version`, the `limits` in effect and whether the load `changed` anything.
+</Language>
 
 ## Logs
 
 `log!` lines become log events in the host, tagged with the plugin and tool. They never reach the model.
 
-- **Python.** The SDK passes the daemon's log lines to the `borril.daemon` logger at their own level. Python shows only warnings until you configure logging, so turn on info lines with `logging.basicConfig(level=logging.INFO)`:
+<Language only="python">
 
-  ```text title="Output"
-  INFO:borril.daemon:borril_plugins::wasm: measured 5 words plugin=text-stats tool=text_stats
-  ```
+They reach the `borril.daemon` logger at their own level. Python shows only warnings until you configure logging, so turn on info lines with `logging.basicConfig(level=logging.INFO)`:
 
-- **TypeScript.** The SDK passes the daemon's log lines to the agent's `logger` at their own level. The default logger prints only warnings and errors, so pass one that prints info lines, such as `new Agent({ ..., logger: console })`.
+```text title="Output"
+INFO:borril.daemon:borril_plugins::wasm: measured 5 words plugin=text-stats tool=text_stats
+```
 
-- **Rust.** The lines are `tracing` events with target `borril_plugins::wasm` and `plugin` and `tool` fields. Your own `tracing` subscriber records them.
-- **borrild.** The daemon writes them to stderr. By default it logs plugin lines at info and above. To also show debug lines, pass `--log-level warn,borril_plugins::wasm=debug`.
+</Language>
+
+<Language only="typescript">
+
+They reach the agent's `logger` at their own level. The default logger prints only warnings and errors, so pass one that prints info lines, such as `new Agent({ ..., logger: console })`.
+
+</Language>
+
+<Language only="rust">
+
+They are `tracing` events with target `borril_plugins::wasm` and `plugin` and `tool` fields. Your own `tracing` subscriber records them.
+
+</Language>
+
+<Language only="python typescript">
+
+A `borrild` you run yourself writes them to stderr, at info and above. To also show debug lines, pass `--log-level warn,borril_plugins::wasm=debug`.
+
+</Language>
 
 The host keeps at most 1 KiB of a line, 100 lines per call and 100 lines per second for each plugin. It drops the rest and logs one warning per call that counts the dropped lines.
 
 ## Troubleshooting
 
-These are the load errors you are most likely to see. In Python and TypeScript they arrive as `BorrilRpcError` with the file path in front, and in Rust as a `WasmPluginError`.
+These are the load errors you are most likely to see. They arrive as <Language only="python typescript">a `BorrilRpcError` with the file path in front</Language><Language only="rust">a `WasmPluginError`</Language>.
 
 | Message | Cause and fix |
 | --- | --- |
@@ -350,4 +392,4 @@ These are the load errors you are most likely to see. In Python and TypeScript t
 | `WASM plugin failed while loading: ran out of fuel after 10 units ...` | The limits are too small for the module to start. Raise `fuel` or `memory`. |
 | `... bytes is more than the 67108864 byte limit for a WASM plugin` | Modules are capped at 64 MiB. Build in release mode, and strip debug information if it is still too large. |
 
-If your plugin's log lines don't show in Python or TypeScript, turn on info lines as shown in [Logs](#logs).
+If your plugin's log lines don't show, turn on info lines as shown in [Logs](#logs).
