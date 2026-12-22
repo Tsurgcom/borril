@@ -15,18 +15,18 @@ pub const WORDMARK: &str = "\
 const LONG_ABOUT: &str = "\
 Run, chat with and inspect Borril agents.
 
-An agent is a definition (a Python or JSON file, or the built-in personal agent) plus a
-user, and it keeps one continuous conversation in a database. Start with `borril chat`,
-the coding agent in a project with `borril agent`, or an agent file with `borril repl FILE`.
-Nothing runs between invocations unless a borrild daemon or a host application keeps
-serving that database.
+An agent is a definition (a Python, TypeScript, JavaScript or JSON file, or the built-in
+personal agent) plus a user, and it keeps one continuous conversation in a database. Start
+with `borril chat`, the coding agent in a project with `borril agent`, or an agent file with
+`borril repl FILE`. Nothing runs between invocations unless a borrild daemon or a host
+application keeps serving that database.
 
 Examples:
   borril connect anthropic
   borril chat
   borril agent
   borril repl support.py
-  borril run support.py -m \"Summarize this log\"";
+  borril run support.ts -m \"Summarize this log\"";
 
 const EXIT_STATUS: &str = "\
 Exit status of run, agent -m and chat -m:
@@ -79,7 +79,9 @@ pub enum Command {
     #[command(
         long_about = "Chat with an agent defined in a file.\n\n\
             Opens your agent, shows the last exchanges and continues the conversation. When \
-            input is not a terminal, a Python agent runs in the Python SDK's line chat.",
+            input is not a terminal, an agent defined in code runs in its SDK's line chat.\n\n\
+            Python runs .py files; Node.js 22.18 or later runs .ts, .mts, .js, .mjs and .cjs \
+            files, in a project that has the borril npm package installed.",
         after_long_help = FILE_DB
     )]
     Repl(ReplArgs),
@@ -129,8 +131,9 @@ pub enum Command {
     Agents(AgentsCommand),
     /// Check the setup, without showing secrets
     #[command(
-        long_about = "Check the setup: the Python SDK, the model providers that have \
-            credentials, the database and the sandbox. Credentials are named, never shown. \
+        long_about = "Check the setup: the Python SDK, the TypeScript SDK of the current \
+            directory, the model providers that have credentials, the database and the \
+            sandbox. Credentials are named, never shown. \
             It reads the config file borril agent applies (--config, else BORRIL_CONFIG, \
             else ~/.config/borril/borril.toml or its $XDG_CONFIG_HOME equivalent) and \
             connects to the MCP servers it configures, so it makes network requests. \
@@ -161,7 +164,7 @@ pub enum Command {
         /// The shell to complete for.
         shell: Shell,
     },
-    /// Serve the chat to a Python host over two pipes
+    /// Serve the chat to a Python or Node.js host over two descriptors
     #[command(hide = true)]
     Attach(AttachArgs),
 }
@@ -245,7 +248,7 @@ pub struct CodingArgs {
 /// Flags of `borril run`.
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// The agent: FILE.py, FILE.py:VARIABLE or FILE.json
+    /// The agent: FILE.py, FILE.ts, FILE.js or FILE.json; FILE.py:NAME picks one of several
     #[arg(value_name = "FILE", value_hint = ValueHint::FilePath)]
     pub file: String,
     /// The message (default: read stdin)
@@ -268,7 +271,7 @@ pub struct RunArgs {
 /// Flags of `borril repl`.
 #[derive(Debug, Args)]
 pub struct ReplArgs {
-    /// The agent: FILE.py, FILE.py:VARIABLE or FILE.json
+    /// The agent: FILE.py, FILE.ts, FILE.js or FILE.json; FILE.py:NAME picks one of several
     #[arg(value_name = "FILE", value_hint = ValueHint::FilePath)]
     pub file: String,
     /// Whose agent to open.
@@ -285,7 +288,8 @@ pub struct ReplArgs {
 /// How to load an agent from a file.
 #[derive(Debug, Args)]
 pub struct AgentArgs {
-    /// The Agent variable in a Python file
+    /// The Agent to use: a variable of a Python file, or an export of a TypeScript or
+    /// JavaScript one
     #[arg(long, value_name = "NAME")]
     pub agent: Option<String>,
     /// Model as provider/model, overriding the agent's
@@ -297,6 +301,9 @@ pub struct AgentArgs {
     /// Python interpreter (default: $BORRIL_PYTHON, the active virtual environment, or python3)
     #[arg(long, value_name = "PATH", value_hint = ValueHint::ExecutablePath)]
     pub python: Option<PathBuf>,
+    /// Node.js that runs a TypeScript or JavaScript FILE (default: $BORRIL_NODE, or node)
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::ExecutablePath)]
+    pub node: Option<PathBuf>,
 }
 
 fn jsonl_long_help() -> String {
@@ -439,6 +446,9 @@ pub struct Source {
     /// Python interpreter to load a Python FILE with
     #[arg(long, value_name = "PATH", value_hint = ValueHint::ExecutablePath)]
     pub python: Option<PathBuf>,
+    /// Node.js to load a TypeScript or JavaScript FILE with
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::ExecutablePath)]
+    pub node: Option<PathBuf>,
     /// Print JSON
     #[arg(long)]
     pub json: bool,
@@ -458,7 +468,8 @@ pub struct ListArgs {
 /// One agent: a file or an agent name, and a user.
 #[derive(Debug, Args)]
 pub struct AgentRef {
-    /// The agent: FILE.py, FILE.py:VARIABLE, FILE.json, or an agent name such as `chat`
+    /// The agent: FILE.py, FILE.ts, FILE.js, any of them with :NAME, FILE.json, or an agent
+    /// name such as `chat`
     #[arg(value_name = "FILE|NAME")]
     pub agent: String,
     /// The user (default: your login name)
@@ -518,6 +529,9 @@ pub struct DoctorArgs {
     /// Python interpreter to check
     #[arg(long, value_name = "PATH", value_hint = ValueHint::ExecutablePath)]
     pub python: Option<PathBuf>,
+    /// Node.js to check
+    #[arg(long, value_name = "PATH", value_hint = ValueHint::ExecutablePath)]
+    pub node: Option<PathBuf>,
     /// Database path to check (default: the chat database)
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     pub db: Option<String>,
@@ -883,7 +897,32 @@ mod tests {
     }
 
     #[test]
-    fn attach_takes_what_the_python_host_sends() {
+    fn agent_files_take_python_and_node() {
+        let flags = ["--python", "py", "--node", "/opt/node"];
+        let Command::Run(run) = parse(&[&["run", "a.ts"][..], &flags].concat())
+            .unwrap()
+            .command
+        else {
+            panic!("not run");
+        };
+        assert_eq!(run.agent.node, Some(PathBuf::from("/opt/node")));
+        let Command::Agents(AgentsCommand::List(list)) =
+            parse(&[&["agents", "list", "a.ts"][..], &flags].concat())
+                .unwrap()
+                .command
+        else {
+            panic!("not agents list");
+        };
+        assert_eq!(list.source.node, Some(PathBuf::from("/opt/node")));
+        let Command::Doctor(doctor) = parse(&[&["doctor"][..], &flags].concat()).unwrap().command
+        else {
+            panic!("not doctor");
+        };
+        assert_eq!(doctor.node, Some(PathBuf::from("/opt/node")));
+    }
+
+    #[test]
+    fn attach_takes_what_a_host_sends() {
         let Command::Attach(attach) = parse(&[
             "attach",
             "--wire-in",

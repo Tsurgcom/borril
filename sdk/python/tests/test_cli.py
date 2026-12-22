@@ -185,6 +185,7 @@ class TestDoctor(unittest.TestCase):
                 "version",
                 "protocol_version",
                 "python",
+                "node",
                 "providers",
                 "db",
                 "sandbox",

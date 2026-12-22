@@ -3,7 +3,7 @@ use borril_runtime::skills::FileSkillCatalog;
 use serde_json::Value;
 use std::path::Path;
 
-/// Reads an agent from a JSON file, for running it without Python.
+/// Reads an agent from a JSON file, for running it without Python or Node.js.
 ///
 /// The file holds `name`, `model` and optionally `purpose`, `instructions`, `skills` (directories
 /// of skill folders, relative to the file), `plugins` (built-in plugin names such as

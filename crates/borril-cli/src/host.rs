@@ -6,6 +6,9 @@ use crate::ui::{HostLink, Ready};
 use borril_runtime::BorrilRuntime;
 use borrild::launch::DaemonOptions;
 use serde_json::Value;
+use std::fs::File;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -20,7 +23,7 @@ pub const HANDSHAKE_VERSION: u64 = 1;
 
 const MAX_HANDSHAKE_BYTES: u64 = 256 * 1024;
 
-/// What a Python host announces before it registers its agent.
+/// What a host announces before it registers its agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handshake {
     /// Template of the agent to chat with.
@@ -44,9 +47,9 @@ pub fn parse_handshake(line: &str) -> Result<Handshake, String> {
     }
     if value.get("borril_cli").and_then(Value::as_u64) != Some(HANDSHAKE_VERSION) {
         return Err(format!(
-            "the Python SDK speaks a different handshake than borril {}; run the borril \
-                 that came with the project's SDK with `uv run borril`, or upgrade this one \
-                 with `borril upgrade`",
+            "the agent's SDK speaks a different handshake than borril {}; upgrade the SDK, or \
+                 this borril with `borril upgrade`; in a Python project, `uv run borril` runs \
+                 the one that came with its SDK",
             env!("CARGO_PKG_VERSION")
         ));
     }
@@ -266,19 +269,70 @@ async fn attached(
     closed.cancel();
 }
 
-/// A Python process that loads the user's agent file and serves its tools.
-pub struct PythonHost {
+/// The language of an agent file, which decides the program that hosts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    /// `.py`, hosted by the Python SDK.
+    Python,
+    /// `.ts`, `.mts`, `.js`, `.mjs` and `.cjs`, hosted by Node.js and the TypeScript SDK.
+    JavaScript,
+}
+
+impl Language {
+    fn of(path: &str) -> Option<Self> {
+        match Path::new(path).extension()?.to_str()? {
+            "py" => Some(Self::Python),
+            "ts" | "mts" | "js" | "mjs" | "cjs" => Some(Self::JavaScript),
+            _ => None,
+        }
+    }
+}
+
+/// Splits `FILE` or `FILE:NAME` into the file and its language; `None` when it names no
+/// Python, TypeScript or JavaScript file.
+pub fn agent_source(raw: &str) -> Option<(PathBuf, Language)> {
+    if let Some((path, name)) = raw.rsplit_once(':')
+        && !name.contains('/')
+        && let Some(language) = Language::of(path)
+    {
+        return Some((PathBuf::from(path), language));
+    }
+    Language::of(raw).map(|language| (PathBuf::from(raw), language))
+}
+
+/// The program that loads agent files of one language.
+#[derive(Clone, Debug)]
+pub struct Interpreter {
+    /// The language it runs.
+    pub language: Language,
+    /// The program, as a path or a name to look up on `PATH`.
+    pub program: PathBuf,
+}
+
+impl Interpreter {
+    /// Finds the program for `language`, preferring the `--python` or `--node` flag.
+    pub fn find(language: Language, python: Option<&Path>, node: Option<&Path>) -> Self {
+        let program = match language {
+            Language::Python => find_python(python),
+            Language::JavaScript => find_node(node),
+        };
+        Self { language, program }
+    }
+}
+
+/// A process that loads the user's agent file and serves its tools.
+pub struct AgentHost {
     child: Child,
     shutdown: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
 
-/// What `borril repl FILE` passes to the Python host.
-#[derive(Clone, Debug, Default)]
-pub struct PythonTarget {
-    /// The Python interpreter.
-    pub python: PathBuf,
-    /// `file.py` or `file.py:agent`.
+/// What `borril repl FILE` passes to the process that hosts the agent.
+#[derive(Clone, Debug)]
+pub struct HostTarget {
+    /// What runs the file.
+    pub interpreter: Interpreter,
+    /// The agent file, or `FILE:NAME`.
     pub target: String,
     /// Name of the Agent variable in the file.
     pub agent: Option<String>,
@@ -310,6 +364,17 @@ pub fn find_python(flag: Option<&Path>) -> PathBuf {
     PathBuf::from("python3")
 }
 
+/// Finds Node.js: `--node`, then `BORRIL_NODE`, then `node` on `PATH`.
+pub fn find_node(flag: Option<&Path>) -> PathBuf {
+    flag.map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("BORRIL_NODE")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("node"))
+}
+
 fn point_at_sibling_daemon(command: &mut Command) {
     if std::env::var_os("BORRILD_BIN").is_some() {
         return;
@@ -325,7 +390,7 @@ fn point_at_sibling_daemon(command: &mut Command) {
     }
 }
 
-fn apply_target_args(command: &mut Command, target: &PythonTarget) {
+fn apply_target_args(command: &mut Command, target: &HostTarget) {
     for (flag, value) in [
         ("--agent", &target.agent),
         ("--model", &target.model),
@@ -337,7 +402,159 @@ fn apply_target_args(command: &mut Command, target: &PythonTarget) {
             command.arg(flag).arg(v);
         }
     }
-    point_at_sibling_daemon(command);
+}
+
+const MIN_NODE: (u32, u32) = (22, 18);
+
+const NODE_PROBE: &str = r#"
+const { realpathSync, statSync } = require("fs");
+const out = { version: process.versions.node };
+try {
+  const from = realpathSync(process.argv[1]);
+  const base = statSync(from).isDirectory() ? from + "/" : from;
+  out.host = require("module").createRequire(base).resolve("borril/clihost");
+} catch (error) {
+  out.code = error.code;
+}
+console.log(JSON.stringify(out));
+"#;
+
+const NODE_PROTOCOL: &str = r#"
+import(require("url").pathToFileURL(process.argv[2]).href).then((host) =>
+  console.log(host.PROTOCOL_VERSION));
+"#;
+
+/// What Node.js found for an agent file or a project directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeSdk {
+    /// The version of Node.js.
+    pub version: String,
+    /// The TypeScript SDK's host script, or why there is none.
+    pub host: Result<PathBuf, String>,
+}
+
+impl NodeSdk {
+    fn parse(node: &Path, from: &Path, text: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_str(text.trim())
+            .map_err(|_| format!("{} is not a working Node.js", node.display()))?;
+        let version = value
+            .get("version")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("{} is not a working Node.js", node.display()))?;
+        let host = match value.get("host").and_then(Value::as_str) {
+            Some(host) => Ok(PathBuf::from(host)),
+            None if value.get("code").and_then(Value::as_str)
+                == Some("ERR_PACKAGE_PATH_NOT_EXPORTED") =>
+            {
+                Err(format!(
+                    "the borril npm package installed for {} cannot host agents for this \
+                     command; upgrade it with `npm install borril@latest`",
+                    from.display()
+                ))
+            }
+            None => Err(format!(
+                "the borril npm package is not installed for {}; run `npm install borril` in \
+                 that project (`borril doctor` checks the setup)",
+                from.display()
+            )),
+        };
+        Ok(Self {
+            version: version.to_string(),
+            host,
+        })
+    }
+
+    /// Checks that this Node.js is new enough to run agent files.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming `node` and both versions.
+    pub fn check_version(&self, node: &Path) -> Result<(), String> {
+        let mut parts = self.version.split('.').map(str::parse::<u32>);
+        if let (Some(Ok(major)), Some(Ok(minor))) = (parts.next(), parts.next())
+            && (major, minor) >= MIN_NODE
+        {
+            return Ok(());
+        }
+        Err(format!(
+            "{} is Node.js {}, and agents in .ts and .js files need {}.{} or later; upgrade it, \
+             or pick another with --node or BORRIL_NODE",
+            node.display(),
+            self.version,
+            MIN_NODE.0,
+            MIN_NODE.1
+        ))
+    }
+}
+
+/// Asks Node.js for its version and for the TypeScript SDK that `from`, an agent file or a
+/// directory, would import.
+///
+/// # Errors
+///
+/// Returns a message naming `node` when it cannot be started.
+pub async fn probe_node(node: &Path, from: &Path) -> Result<NodeSdk, String> {
+    let out = Command::new(node)
+        .args(["-e", NODE_PROBE, "--"])
+        .arg(from)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|e| {
+            format!(
+                "cannot start {}: {e}; agents in .ts and .js files need Node.js {}.{} or later, \
+                 on PATH or named with --node or BORRIL_NODE",
+                node.display(),
+                MIN_NODE.0,
+                MIN_NODE.1
+            )
+        })?;
+    NodeSdk::parse(node, from, &String::from_utf8_lossy(&out.stdout))
+}
+
+/// Asks the TypeScript SDK whose host script is `host` which protocol version it speaks;
+/// `None` when it cannot be loaded.
+pub async fn node_sdk_protocol(node: &Path, host: &Path) -> Option<String> {
+    let out = Command::new(node)
+        .args(["-e", NODE_PROTOCOL, "--", "borril"])
+        .arg(host)
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+async fn host_command(
+    interpreter: &Interpreter,
+    target: &str,
+    check: bool,
+) -> Result<Command, String> {
+    let program = &interpreter.program;
+    let mut command = Command::new(program);
+    match interpreter.language {
+        Language::Python => {
+            if check {
+                check_python_sdk(program).await?;
+            }
+            command
+                .args(["-m", "borril._clihost"])
+                .env("PYTHONUNBUFFERED", "1")
+                .env("BORRIL_REPL", "python");
+        }
+        Language::JavaScript => {
+            let file = agent_source(target).map_or_else(|| PathBuf::from(target), |(file, _)| file);
+            let sdk = probe_node(program, &file).await?;
+            sdk.check_version(program)?;
+            command
+                .arg("--disable-warning=ExperimentalWarning")
+                .arg(sdk.host?)
+                .env("BORRIL_REPL", "line");
+        }
+    }
+    point_at_sibling_daemon(&mut command);
+    Ok(command)
 }
 
 /// Checks that `python` can import the Python SDK that hosts `.py` agents.
@@ -377,84 +594,88 @@ pub async fn check_python_sdk(python: &Path) -> Result<(), String> {
     ))
 }
 
-/// Runs the Python SDK's line-by-line REPL with this process's terminal, for input
-/// that is not a terminal, and returns its exit code.
+fn cannot_start(interpreter: &Interpreter, error: &std::io::Error) -> String {
+    format!("cannot start {}: {error}", interpreter.program.display())
+}
+
+/// Runs the SDK's line-by-line REPL with this process's terminal, for input that is not a
+/// terminal, and returns its exit code.
 ///
 /// # Errors
 ///
-/// Returns an error if the interpreter cannot be started.
-pub async fn python_line_repl(target: &PythonTarget, extra: &[&str]) -> std::io::Result<i32> {
-    let mut command = Command::new(&target.python);
-    command
-        .arg("-m")
-        .arg("borril._clihost")
-        .arg("--line-repl")
-        .arg(&target.target)
-        .env("BORRIL_REPL", "python");
+/// Returns a message if the interpreter cannot be started or has no SDK.
+pub async fn line_repl(target: &HostTarget, extra: &[&str]) -> Result<i32, String> {
+    let mut command = host_command(&target.interpreter, &target.target, true).await?;
+    command.arg("--line-repl").arg(&target.target);
     apply_target_args(&mut command, target);
     command.args(extra);
-    let status = command.status().await?;
+    let status = command
+        .status()
+        .await
+        .map_err(|e| cannot_start(&target.interpreter, &e))?;
     Ok(status.code().unwrap_or(1))
 }
 
-/// Asks Python which template and database the agent in `target` uses.
+/// Asks the SDK which template and database the agent in `target` uses.
 ///
 /// Returns the template and the database, `None` when the agent connects to a running
 /// daemon.
 ///
 /// # Errors
 ///
-/// Returns the reason the file cannot be loaded or Python cannot run.
+/// Returns the reason the file cannot be loaded or the interpreter cannot run.
 pub async fn describe(
-    python: &Path,
+    interpreter: &Interpreter,
     target: &str,
     db: Option<&str>,
     default_db: &str,
 ) -> Result<(String, Option<String>), String> {
-    check_python_sdk(python).await?;
-    let mut command = Command::new(python);
+    let mut command = host_command(interpreter, target, true).await?;
     command
-        .args(["-m", "borril._clihost", "--describe", target])
+        .args(["--describe", target])
         .args(["--default-db", default_db])
         .stdin(Stdio::null())
         .stderr(Stdio::inherit());
     if let Some(db) = db {
         command.args(["--db", db]);
     }
-    point_at_sibling_daemon(&mut command);
     let out = command
         .output()
         .await
-        .map_err(|e| format!("cannot start {}: {e}", python.display()))?;
+        .map_err(|e| cannot_start(interpreter, &e))?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let value: Value = serde_json::from_str(text.trim())
-        .map_err(|_| format!("{} could not describe {target}", python.display()))?;
+    let value: Value = serde_json::from_str(text.trim()).map_err(|_| {
+        format!(
+            "{} could not describe {target}",
+            interpreter.program.display()
+        )
+    })?;
     if let Some(error) = value.get("error").and_then(Value::as_str) {
         return Err(error.to_string());
     }
     let template = value
         .get("template_id")
         .and_then(Value::as_str)
-        .ok_or("the Python SDK named no template")?
+        .ok_or("the agent's SDK named no template")?
         .to_string();
     let db = value.get("db").and_then(Value::as_str).map(str::to_string);
     Ok((template, db))
 }
 
-impl PythonHost {
-    /// Starts the Python host and returns it with the link the interface listens to.
+impl AgentHost {
+    /// Starts the agent's host and returns it with the link the interface listens to.
+    ///
+    /// With `check`, a Python without the SDK is an error here. Without it, starting is
+    /// quicker and that failure arrives through the link instead.
     ///
     /// # Errors
     ///
-    /// Returns an error if the interpreter cannot be started.
-    pub fn spawn(target: &PythonTarget) -> std::io::Result<(Self, HostLink)> {
-        let mut command = Command::new(&target.python);
+    /// Returns a message if the interpreter cannot be started, or if Node.js is too old or
+    /// finds no SDK for the file.
+    pub async fn spawn(target: &HostTarget, check: bool) -> Result<(Self, HostLink), String> {
+        let mut command = host_command(&target.interpreter, &target.target, check).await?;
         command
-            .arg("-m")
-            .arg("borril._clihost")
             .arg(&target.target)
-            .env("PYTHONUNBUFFERED", "1")
-            .env("BORRIL_REPL", "python")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -463,7 +684,9 @@ impl PythonHost {
         if target.who.as_ref().is_some_and(|who| !who.writable) {
             command.arg("--read-only");
         }
-        let mut child = command.spawn()?;
+        let mut child = command
+            .spawn()
+            .map_err(|e| cannot_start(&target.interpreter, &e))?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
@@ -516,7 +739,35 @@ impl PythonHost {
     }
 }
 
-/// Serves a Python host that started this process and passed it two pipes.
+type WireReader = Box<dyn AsyncRead + Unpin + Send>;
+type WireWriter = Box<dyn AsyncWrite + Unpin + Send>;
+
+fn adopt_socket(fd: i32) -> std::io::Result<Result<tokio::net::UnixStream, OwnedFd>> {
+    let file = File::from(borrild::sys::adopt_inherited_fd(fd)?);
+    if !file.metadata()?.file_type().is_socket() {
+        return Ok(Err(file.into()));
+    }
+    let stream = std::os::unix::net::UnixStream::from(OwnedFd::from(file));
+    stream.set_nonblocking(true)?;
+    tokio::net::UnixStream::from_std(stream).map(Ok)
+}
+
+fn wire_reader(fd: i32) -> std::io::Result<WireReader> {
+    Ok(match adopt_socket(fd)? {
+        Ok(stream) => Box::new(stream),
+        Err(pipe) => Box::new(tokio::net::unix::pipe::Receiver::from_owned_fd(pipe)?),
+    })
+}
+
+fn wire_writer(fd: i32) -> std::io::Result<WireWriter> {
+    Ok(match adopt_socket(fd)? {
+        Ok(stream) => Box::new(stream),
+        Err(pipe) => Box::new(tokio::net::unix::pipe::Sender::from_owned_fd(pipe)?),
+    })
+}
+
+/// Serves a host that started this process and passed it two descriptors, each a pipe or,
+/// as Node.js makes them, a Unix socket.
 ///
 /// # Errors
 ///
@@ -528,11 +779,8 @@ pub fn attach(read_fd: i32, write_fd: i32) -> std::io::Result<(HostLink, Cancell
             "--wire-in and --wire-out must be different descriptors",
         ));
     }
-    let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(
-        borrild::sys::adopt_inherited_fd(read_fd)?,
-    )?;
-    let writer =
-        tokio::net::unix::pipe::Sender::from_owned_fd(borrild::sys::adopt_inherited_fd(write_fd)?)?;
+    let reader = wire_reader(read_fd)?;
+    let writer = wire_writer(write_fd)?;
     let (ready_tx, ready) = oneshot::channel();
     let closed = CancellationToken::new();
     let shutdown = CancellationToken::new();
@@ -559,6 +807,98 @@ pub fn attach(read_fd: i32, write_fd: i32) -> std::io::Result<(HostLink, Cancell
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_files_name_their_language_and_may_name_a_variable() {
+        use Language::{JavaScript, Python};
+        for (raw, file, language) in [
+            ("agent.py", "agent.py", Python),
+            ("dir/agent.py:bot", "dir/agent.py", Python),
+            ("agent.ts", "agent.ts", JavaScript),
+            ("agent.mts:default", "agent.mts", JavaScript),
+            ("agent.js:bot", "agent.js", JavaScript),
+            ("agent.mjs", "agent.mjs", JavaScript),
+            ("agent.cjs:bot", "agent.cjs", JavaScript),
+            (
+                "runs/2026-12-20T10:00/a.ts",
+                "runs/2026-12-20T10:00/a.ts",
+                JavaScript,
+            ),
+            ("runs/x.py:1/a.ts:bot", "runs/x.py:1/a.ts", JavaScript),
+        ] {
+            let found = agent_source(raw);
+            assert_eq!(found, Some((PathBuf::from(file), language)), "{raw}");
+        }
+        for raw in ["agent.json", "chat", "agent.tsx", "notes:bot", ".py"] {
+            assert_eq!(agent_source(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn node_problems_name_what_to_install() {
+        let node = Path::new("/opt/node");
+        let file = Path::new("/w/agent.ts");
+        let parse = |text: &str| NodeSdk::parse(node, file, text);
+
+        let sdk = parse(r#"{"version":"22.18.0","host":"/w/node_modules/borril/dist/clihost.js"}"#)
+            .unwrap();
+        assert_eq!(
+            sdk.host.as_deref(),
+            Ok(Path::new("/w/node_modules/borril/dist/clihost.js"))
+        );
+        sdk.check_version(node).unwrap();
+
+        let missing = parse(r#"{"version":"24.1.0","code":"MODULE_NOT_FOUND"}"#).unwrap();
+        missing.check_version(node).unwrap();
+        let error = missing.host.unwrap_err();
+        assert!(error.contains("npm install borril"), "{error}");
+        assert!(error.contains("/w/agent.ts"), "{error}");
+        let old = parse(r#"{"version":"24.1.0","code":"ERR_PACKAGE_PATH_NOT_EXPORTED"}"#).unwrap();
+        assert!(old.host.unwrap_err().contains("borril@latest"));
+
+        for version in ["22.17.1", "18.20.4", "odd"] {
+            let sdk = parse(&format!(r#"{{"version":"{version}"}}"#)).unwrap();
+            let error = sdk.check_version(node).unwrap_err();
+            for part in ["/opt/node", version, "22.18", "--node"] {
+                assert!(error.contains(part), "{error}");
+            }
+        }
+        assert!(parse("").unwrap_err().contains("/opt/node"));
+    }
+
+    #[tokio::test]
+    async fn a_missing_node_is_reported_with_the_version_it_needs() {
+        let error = probe_node(Path::new("/nonexistent/node"), Path::new("agent.ts"))
+            .await
+            .unwrap_err();
+        for part in ["/nonexistent/node", "22.18", "BORRIL_NODE"] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wire_runs_over_pipes_and_over_sockets() {
+        use std::os::fd::IntoRawFd;
+        use tokio::io::AsyncWriteExt;
+        let (read, write) = std::io::pipe().unwrap();
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        for (read, write) in [
+            (
+                OwnedFd::from(read).into_raw_fd(),
+                OwnedFd::from(write).into_raw_fd(),
+            ),
+            (ours.into_raw_fd(), theirs.into_raw_fd()),
+        ] {
+            let mut reader = wire_reader(read).unwrap();
+            let mut writer = wire_writer(write).unwrap();
+            writer.write_all(b"frame").await.unwrap();
+            drop(writer);
+            let mut text = String::new();
+            reader.read_to_string(&mut text).await.unwrap();
+            assert_eq!(text, "frame");
+        }
+        assert!(attach(7, 7).is_err());
+    }
 
     #[test]
     fn the_handshake_names_the_template_and_daemon_flags() {

@@ -10,7 +10,10 @@ use borril_cli::cli::{
     WORDMARK,
 };
 use borril_cli::history;
-use borril_cli::host::{PythonHost, PythonTarget, attach, check_python_sdk, find_python};
+use borril_cli::host::{
+    AgentHost, HostTarget, Interpreter, Language, agent_source, attach, find_node, find_python,
+    node_sdk_protocol, probe_node,
+};
 use borril_cli::identity::{self, Who, login_name};
 use borril_cli::jsonl::{self, Output};
 use borril_cli::link::{Backend, Opened, check_attached, open_or_attach, terminal_label};
@@ -232,7 +235,7 @@ impl OneTurn {
 
 #[derive(Clone)]
 enum Target {
-    Python(PythonTarget),
+    Hosted(HostTarget),
     Json {
         path: PathBuf,
         model: Option<String>,
@@ -317,14 +320,16 @@ fn private_dir(dir: &Path) -> Result<(), String> {
 }
 
 fn agent_path(raw: &str) -> PathBuf {
-    match raw.split_once(".py:") {
-        Some((stem, _)) => PathBuf::from(format!("{stem}.py")),
-        None => PathBuf::from(raw),
-    }
+    agent_source(raw).map_or_else(|| PathBuf::from(raw), |(file, _)| file)
 }
 
 fn is_agent_file(raw: &str) -> bool {
-    raw.ends_with(".json") || agent_path(raw).extension().is_some_and(|e| e == "py")
+    raw.ends_with(".json") || agent_source(raw).is_some()
+}
+
+fn interpreter(raw: &str, python: Option<&Path>, node: Option<&Path>) -> Interpreter {
+    let language = agent_source(raw).map_or(Language::Python, |(_, language)| language);
+    Interpreter::find(language, python, node)
 }
 
 fn file_default_db(file: &Path, create: bool) -> Result<PathBuf, String> {
@@ -414,8 +419,8 @@ fn target(
         ));
     }
     Ok((
-        Target::Python(PythonTarget {
-            python: find_python(agent.python.as_deref()),
+        Target::Hosted(HostTarget {
+            interpreter: interpreter(raw, agent.python.as_deref(), agent.node.as_deref()),
             target: raw.to_string(),
             agent: agent.agent.clone(),
             model: agent.model.clone(),
@@ -463,7 +468,7 @@ async fn open_local(
 }
 
 enum Started {
-    Python(PythonHost),
+    Hosted(AgentHost),
     Local(Box<Launched>, Option<borrild::AttachSocket>),
     Attached,
 }
@@ -471,7 +476,7 @@ enum Started {
 impl Started {
     async fn stop(self) {
         match self {
-            Self::Python(host) => host.stop().await,
+            Self::Hosted(host) => host.stop().await,
             Self::Attached => {}
             Self::Local(launched, attach) => {
                 borrild::stop_attach_socket(attach).await;
@@ -544,10 +549,9 @@ fn owner(launched: Launched, template_id: String, who: Who) -> (Started, HostLin
 
 async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostLink), String> {
     match target {
-        Target::Python(t) => {
-            let (host, link) = PythonHost::spawn(&t)
-                .map_err(|e| format!("cannot start {}: {e}", t.python.display()))?;
-            Ok((Started::Python(host), link))
+        Target::Hosted(t) => {
+            let (host, link) = AgentHost::spawn(&t, !attach).await?;
+            Ok((Started::Hosted(host), link))
         }
         Target::Json { path, model, db } => {
             let model_name = model.clone().or_else(|| json_file_model(&path));
@@ -1239,7 +1243,7 @@ fn first_run_model(target: &Target) -> Option<String> {
         Target::Coding(coding) => Some(coding.model.clone()),
         Target::Personal { model, .. } => Some(model.clone()),
         Target::Json { path, model, .. } => model.clone().or_else(|| json_file_model(path)),
-        Target::Python(t) => t.model.clone(),
+        Target::Hosted(t) => t.model.clone(),
     }
 }
 
@@ -1296,9 +1300,9 @@ async fn first_run(target: Target) -> Result<Target, String> {
             model: Some(model),
             db,
         },
-        (Target::Python(mut t), Some(model)) => {
+        (Target::Hosted(mut t), Some(model)) => {
             t.model = Some(model);
-            Target::Python(t)
+            Target::Hosted(t)
         }
         (target, _) => target,
     })
@@ -1503,12 +1507,9 @@ async fn cmd_repl(args: ReplArgs) -> ExitCode {
         Ok(t) => t,
         Err(e) => return usage_error(&e),
     };
-    if !terminal && let Target::Python(t) = &target {
+    if !terminal && let Target::Hosted(t) = &target {
         if !who.writable {
             return usage_error(&who.refusal());
-        }
-        if let Err(e) = check_python_sdk(&t.python).await {
-            return usage_error(&e);
         }
         let extra: Vec<&str> = [
             ("--no-reasoning", args.display.no_reasoning),
@@ -1517,10 +1518,7 @@ async fn cmd_repl(args: ReplArgs) -> ExitCode {
         .into_iter()
         .filter_map(|(flag, on)| on.then_some(flag))
         .collect();
-        let code = match borril_cli::host::python_line_repl(t, &extra).await {
-            Ok(code) => ExitCode::from(u8::try_from(code).unwrap_or(EXIT_FAILED)),
-            Err(e) => usage_error(&format!("cannot start {}: {e}", t.python.display())),
-        };
+        let code = exit_code(borril_cli::host::line_repl(t, &extra).await);
         creation_hint(fresh, &args.file);
         return code;
     }
@@ -1980,11 +1978,6 @@ async fn run_target(target: Target, who: Who, mut opts: OneTurn) -> ExitCode {
     if !who.writable {
         return turn_error(output, &who.refusal());
     }
-    if let Target::Python(t) = &target
-        && let Err(e) = check_python_sdk(&t.python).await
-    {
-        return turn_error(output, &e);
-    }
     let (started, link) = match start(target, who, false).await {
         Ok(v) => v,
         Err(e) => return turn_error(output, &e),
@@ -2067,9 +2060,8 @@ async fn locate(agent: Option<&str>, source: &Source) -> Result<(PathBuf, Option
         let db = source_db.map_or(default, PathBuf::from);
         return Ok((db, Some(template)));
     }
-    let python = find_python(source.python.as_deref());
     let (template, db) = borril_cli::host::describe(
-        &python,
+        &interpreter(agent, source.python.as_deref(), source.node.as_deref()),
         agent,
         source_db.as_deref(),
         &default.to_string_lossy(),
@@ -2734,6 +2726,63 @@ async fn schema_info(raw_db: &str, profile: &str, doctor: &mut Doctor) -> Value 
     })
 }
 
+async fn node_report(doctor: &mut Doctor, flag: Option<&Path>) -> Value {
+    let node = find_node(flag);
+    let named = flag.is_some() || env_var("BORRIL_NODE").is_some_and(|v| !v.is_empty());
+    let mut info = json!({
+        "path": node.display().to_string(),
+        "version": null,
+        "sdk": false,
+        "sdk_protocol_version": null,
+    });
+    let sdk = match probe_node(&node, Path::new(".")).await {
+        Ok(sdk) => sdk,
+        Err(e) => {
+            if named {
+                doctor.check("warn", "node", e);
+            }
+            return info;
+        }
+    };
+    info["version"] = json!(sdk.version);
+    let version = sdk.check_version(&node);
+    let Ok(host) = &sdk.host else {
+        if named && let Err(e) = version {
+            doctor.check("warn", "node", e);
+        }
+        return info;
+    };
+    if let Err(e) = version {
+        doctor.check("warn", "node", e);
+        return info;
+    }
+    let protocol = node_sdk_protocol(&node, host).await;
+    info["sdk"] = json!(protocol.is_some());
+    info["sdk_protocol_version"] = json!(protocol);
+    match protocol.as_deref() {
+        Some(borrild::wire::PROTOCOL_VERSION) => {}
+        Some(protocol) => doctor.check(
+            "warn",
+            "protocol",
+            format!(
+                "the TypeScript SDK speaks protocol {protocol} and borril {}; upgrade the older \
+                 one with `npm install borril@latest` or `borril upgrade`",
+                borrild::wire::PROTOCOL_VERSION
+            ),
+        ),
+        None => doctor.check(
+            "warn",
+            "node",
+            format!(
+                "{} cannot load the borril npm package at {}",
+                node.display(),
+                host.display()
+            ),
+        ),
+    }
+    info
+}
+
 async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
     let mut doctor = Doctor { checks: Vec::new() };
     let python = find_python(args.python.as_deref());
@@ -2783,10 +2832,14 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
             doctor.check(
                 "warn",
                 "python",
-                format!("{}: {e}; only .json agents will run", python.display()),
+                format!(
+                    "{}: {e}; agents in .py files will not run",
+                    python.display()
+                ),
             );
         }
     }
+    let node_info = node_report(&mut doctor, args.node.as_deref()).await;
     let config_path = args.config.clone().or_else(|| user_config_file(env_var));
     let mut settings = DaemonOptions {
         profile: args.profile,
@@ -2975,6 +3028,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
         "version": env!("CARGO_PKG_VERSION"),
         "protocol_version": borrild::wire::PROTOCOL_VERSION,
         "python": python_info,
+        "node": node_info,
         "profile": profile_info,
         "providers": providers,
         "keystore": credentials,
@@ -3051,6 +3105,24 @@ fn format_doctor(report: &Value) -> String {
         text(&py["path"]),
         text(&py["version"])
     ));
+    let node = &report["node"];
+    lines.push(if node["version"].is_null() {
+        format!("  node       {} (not found)", text(&node["path"]))
+    } else {
+        let sdk = if node["sdk"] == true {
+            format!(
+                "borril SDK protocol {}",
+                text(&node["sdk_protocol_version"])
+            )
+        } else {
+            "no borril SDK in this directory".into()
+        };
+        format!(
+            "  node       {} (Node.js {}, {sdk})",
+            text(&node["path"]),
+            text(&node["version"])
+        )
+    });
     let profile = &report["profile"];
     if profile.is_object() {
         lines.push(format!(
@@ -3442,6 +3514,13 @@ fn cmd_upgrade(args: borril_cli::cli::UpgradeArgs) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
+    if beside_self && prefix.components().any(|c| c.as_os_str() == "node_modules") {
+        eprintln!(
+            "borril: this borril came with the borril npm package in {}; upgrade the package with `npm install borril@latest`, or pass --prefix DIR to upgrade a separate install",
+            prefix.display()
+        );
+        return ExitCode::FAILURE;
+    }
     let daemon = prefix.join("borrild");
     if args.databases_only {
         return upgrade::projects(&daemon);
@@ -3801,8 +3880,11 @@ mod tests {
     }
 
     fn python_target(model: Option<&str>) -> super::Target {
-        super::Target::Python(super::PythonTarget {
-            python: PathBuf::from("python3"),
+        super::Target::Hosted(super::HostTarget {
+            interpreter: super::Interpreter {
+                language: super::Language::Python,
+                program: PathBuf::from("python3"),
+            },
             target: "agent.py".into(),
             agent: None,
             model: model.map(str::to_string),
