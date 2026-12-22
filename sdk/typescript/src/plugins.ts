@@ -267,13 +267,13 @@ async function importAnew(file: string): Promise<Record<string, unknown>> {
 export interface WasmPluginOptions {
   /**
    * Fuel for one call, roughly the number of WebAssembly instructions it may
-   * run, including the module's start function. The daemon accepts 1 to 10**12
-   * and defaults to 10**9.
+   * run, including the module's start function. The daemon accepts 1 to
+   * 1,000,000,000,000 and defaults to 1,000,000,000.
    */
   readonly fuel?: number | null;
   /** Largest linear memory of one call, in MiB, up to 4096. Defaults to 64. */
   readonly memoryMb?: number | null;
-  /** Longest one call may run, in milliseconds, up to 10 minutes. Defaults to 10 000. */
+  /** Longest one call may run, in milliseconds, up to 10 minutes. Defaults to 10,000. */
   readonly timeoutMs?: number | null;
   /** Largest result of one call, in bytes of JSON, up to 8 MiB. Defaults to 1 MiB. */
   readonly maxOutputBytes?: number | null;
@@ -408,7 +408,7 @@ export interface McpServerOptions {
   readonly headers?: Readonly<Record<string, string>> | null;
   /** Whether the server's output is trusted. Defaults to `false`. */
   readonly trusted?: boolean | null;
-  /** Longest one request may take, in milliseconds. Defaults to 15 000. */
+  /** Longest one request may take, in milliseconds. Defaults to 15,000. */
   readonly timeoutMs?: number | null;
 }
 

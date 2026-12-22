@@ -784,8 +784,9 @@ export class Session<Output = unknown> {
    *
    * @param interactionId The approval to answer.
    * @param rule The rule to add, usually from `suggestRule`.
-   * @param options Where the rule applies (`scope`, `RuleScope.CONVERSATION` by
-   *   default), and how to wait for the turn.
+   * @param options Where the rule applies, and how to wait for the turn.
+   * @param options.scope `RuleScope.CONVERSATION` (the default) for this session, or
+   *   `RuleScope.DEVELOPER` for every session in the daemon.
    * @returns The reply of the resumed turn.
    * @throws {BorrilRpcError} The rule doesn't parse or the approval is unknown.
    */
@@ -868,8 +869,9 @@ export class Session<Output = unknown> {
    * stays in plan mode and the model reads the feedback.
    *
    * @param interactionId The plan approval to answer.
-   * @param options The `mode` the session continues in, and how to wait for the turn.
-   *   Without a mode, the session follows the agent's mode, or `ask` when that is plan.
+   * @param options The mode to continue in, and how to wait for the turn.
+   * @param options.mode The mode the session continues in. Left out, it follows the
+   *   agent's mode, or `ask` when that is plan.
    * @returns The reply of the resumed turn.
    * @throws {BorrilRpcError} The session isn't waiting on that plan approval, or `mode`
    *   is plan.
@@ -1439,6 +1441,9 @@ export class Session<Output = unknown> {
    *
    * @example
    * ```ts
+   * import { writeFile } from "node:fs/promises";
+   * import { join } from "node:path";
+   *
    * const workspace = await session.workspace();
    * await writeFile(join(workspace, "data.csv"), exportCsv());
    * await session.run("Summarise data.csv");

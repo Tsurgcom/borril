@@ -325,7 +325,7 @@ export interface RegistryListing {
 export interface TraceRecord {
   /** Position of the trace; page after it with `afterId`. */
   readonly id: number;
-  /** Session it belongs to, as `template_id:key`. */
+  /** Session it belongs to, as `templateId:key`. */
   readonly instanceId: string;
   /** Turn it belongs to. */
   readonly turnId: string;
@@ -407,7 +407,7 @@ export interface MetricsSummary extends MetricsTotals {
 export interface ArtifactSummary {
   /** Id of the artifact. */
   readonly artifactId: string;
-  /** Session it belongs to, as `template_id:key`. */
+  /** Session it belongs to, as `templateId:key`. */
   readonly instanceId: string;
   /** Turn that stored it. */
   readonly turnId: string;
@@ -583,7 +583,7 @@ export interface RunningTurn {
 export interface Subscription {
   /** Pass it to {@link BorrilClient.unsubscribe}. */
   readonly subscriptionId: string | null;
-  /** The session, as `template_id:key`. */
+  /** The session, as `templateId:key`. */
   readonly instanceId: string;
   /** The position events are replayed after. */
   readonly afterSeq: number;
@@ -667,7 +667,7 @@ export interface ModelSwitch {
 
 /** What deleting a session removed. */
 export interface DeletionReport {
-  /** The deleted session, as `template_id:key`. */
+  /** The deleted session, as `templateId:key`. */
   readonly instanceId: string;
   /** Whether anything was stored for it. */
   readonly existed: boolean;
@@ -701,7 +701,7 @@ export interface AgentDeletion {
 export interface VaultEntry {
   /** Id of the entry. */
   readonly id: string;
-  /** Namespace it is stored in, as `vault:<template_id>:<key>`. */
+  /** Namespace it is stored in, as `vault:<templateId>:<key>`. */
   readonly namespace: string;
   /** Category, such as `"episodic"`. */
   readonly category: string;
@@ -769,7 +769,7 @@ export interface ExportedMessage {
 
 /** A stored event in an {@link InstanceExport}. */
 export interface ExportedEvent {
-  /** Session it belongs to, as `template_id:key`. */
+  /** Session it belongs to, as `templateId:key`. */
   readonly instanceId: string;
   /** Its position. */
   readonly eventSeq: number;
@@ -799,7 +799,7 @@ export interface ExportedSubagent {
 
 /** Everything stored for a session and its subagents. */
 export interface InstanceExport {
-  /** The session, as `template_id:key`. */
+  /** The session, as `templateId:key`. */
   readonly instanceId: string;
   /** Template of the session. */
   readonly templateId: string;
@@ -835,7 +835,7 @@ export interface InstanceExport {
 export interface ProactiveCheck {
   /** `"acted"`, `"declined"`, `"skipped"` or `"failed"`. */
   readonly outcome: string;
-  /** The checked session, as `template_id:key`. */
+  /** The checked session, as `templateId:key`. */
   readonly instanceId: string;
   /** The turn that was queued, when the agent acted. */
   readonly turnId: string | null;
@@ -1055,7 +1055,7 @@ export interface ResumeTurnOptions extends TurnRouting {
 export interface CommandListOptions {
   /** The template. Used when both are given. */
   templateId?: string | null;
-  /** A session, as `template_id:key`; its template's current commands are listed. */
+  /** A session, as `templateId:key`; its template's current commands are listed. */
   instanceId?: string | null;
 }
 
@@ -1266,7 +1266,7 @@ export interface NotebookListOptions {
 export interface VaultMemory {
   /** Id of the entry. */
   entryId: string;
-  /** Session, as `template_id:key`. */
+  /** Session, as `templateId:key`. */
   instanceId: string;
   /** Text to store and make searchable. */
   content: string;
@@ -1279,7 +1279,7 @@ export interface VaultMemory {
   /** Creation time, in milliseconds since the Unix epoch. Defaults to 0. */
   createdAtMs?: number;
   /**
-   * Vault namespace, as `vault:<template_id>:<key>`. Defaults to `vault:<instanceId>`, or
+   * Vault namespace, as `vault:<templateId>:<key>`. Defaults to `vault:<instanceId>`, or
    * `instanceId` itself when it already starts with `vault:`.
    */
   namespace?: string | null;
@@ -2285,8 +2285,8 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Lists what the connected daemon has registered.
    *
-   * @param options `include` names the sections to return. Left out, it returns every section but
-   *   `catalog`, the providers of the model catalog.
+   * @param options.include The sections to return. Left out, every section but `catalog`, the
+   *   providers of the model catalog.
    * @returns The sections, each a list of entries.
    * @throws {BorrilRpcError} The daemon rejected the request, for example an unknown section.
    */
@@ -2327,7 +2327,7 @@ export class BorrilClient extends BorrilConnection {
    *
    * Clients and observers receive user messages and steers with credentials masked.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param options Paging.
    * @returns The entries and the position to read the next page after.
    * @throws {BorrilRpcError} The daemon rejected the request, for example an invalid instance id.
@@ -2417,7 +2417,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Lists the artifacts stored for a session.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param options Filters.
    * @returns The artifacts without their content.
    * @throws {BorrilRpcError} The daemon rejected the request.
@@ -2435,7 +2435,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Loads a session into memory ahead of its first message.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @returns The daemon's reply, with `status` set to `"ready"`.
    * @throws {BorrilRpcError} The instance id is invalid or the session could not be loaded.
    */
@@ -2450,7 +2450,7 @@ export class BorrilClient extends BorrilConnection {
    * The turn runs on its own; follow its events with a subscription, `dispatchStream` or
    * `waitTurn`.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param port The template's input port.
    * @param payload The message or structured input, sent as it is.
    * @param options Attachments, deduplication and where the turn's events go.
@@ -2485,7 +2485,7 @@ export class BorrilClient extends BorrilConnection {
    * such as a plain dispatch, a scheduled wake or a tool result, is never a command, even when it
    * starts with `/`.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param port The template's input port.
    * @param text The line as the user typed it.
    * @param options Deduplication and where the turn's events go.
@@ -2539,7 +2539,7 @@ export class BorrilClient extends BorrilConnection {
    *
    * Prompt and skill commands start a turn, so send them with `dispatchLine` instead.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param name Command name without the `/`.
    * @param args Arguments matching the command's `argsSchema`, sent as they are.
    * @returns The command's result.
@@ -2554,7 +2554,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Takes back the last turns of a session.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param options How many turns to take back.
    * @returns What was hidden, with the side effects that stay.
    * @throws {BorrilRpcError} The turns cannot be undone now.
@@ -2569,7 +2569,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Brings back the turns the last undo took back.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @returns What was shown again, as `undo` reports it.
    * @throws {BorrilRpcError} There is nothing to redo, or the session is busy.
    */
@@ -2580,7 +2580,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Lists the turns of a session whose files can be restored, oldest first.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @returns The checkpoints.
    * @throws {BorrilRpcError} The agent keeps no file checkpoints, or they can't work here.
    *   `data.checkpoint` is `"unavailable"`.
@@ -2596,7 +2596,7 @@ export class BorrilClient extends BorrilConnection {
    * Undo, redo and edit move only the conversation. Call this afterwards, once the user agrees, to
    * make the files match. Files the agent did not create are never deleted.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param options The checkpoint, a dry run, and conflicts to override.
    * @returns What changed, or would change.
    * @throws {BorrilRpcError} A turn is running (`data.checkpoint` is `"busy"`), the target has no
@@ -2617,7 +2617,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Replaces the user message of an earlier turn and starts the new turn.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param turnId The turn whose user message is replaced.
    * @param port Port of the new message.
    * @param payload The new message, sent as it is.
@@ -2653,7 +2653,7 @@ export class BorrilClient extends BorrilConnection {
    * with `streamId`; call `unsubscribe` with the returned `subscriptionId` when done. Most callers
    * want `subscribeStream`, which does both.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param options Which events to forward.
    * @returns The subscription, with the running turn's state, tool and text, if one runs.
    * @throws {BorrilRpcError} The daemon rejected the subscription. See `eventsSince` for expired
@@ -2679,7 +2679,7 @@ export class BorrilClient extends BorrilConnection {
    * and permission mode changes all arrive, as the runtime's events with a `type` such as
    * `"message_delta"` or `"interaction_answered"`.
    *
-   * @param instanceId The session to follow, as `template_id:key`.
+   * @param instanceId The session to follow, as `templateId:key`.
    * @param options `signal` ends the stream.
    * @returns A {@link WatchEvent} for each live update, until the connection closes or you leave
    *   the loop.
@@ -2775,7 +2775,7 @@ export class BorrilClient extends BorrilConnection {
    * Most hosts want `Agent.onReply` instead, which delivers the replies of turns the host did not
    * start. Leaving the loop, or aborting `signal`, removes the subscription.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param options Which events to yield, and how long to wait for them.
    * @returns The events.
    * @throws {BorrilRpcError} The daemon refused the cursor, as `subscribe` describes, also when
@@ -2916,7 +2916,7 @@ export class BorrilClient extends BorrilConnection {
    * turn until a terminal event (`isTerminal`). The subscription is removed when the stream ends,
    * when you leave the loop, or when `signal` aborts; the turn itself keeps running.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param port The template's input port.
    * @param payload The message or structured input, sent as it is.
    * @param options Attachments, deduplication and how long to wait for events.
@@ -2991,7 +2991,7 @@ export class BorrilClient extends BorrilConnection {
    * Polls `eventsSince` from `afterSeq` until it finds a stored `turn.completed`, `turn.failed`,
    * `turn.gate_failed` or `turn.suspended` record for `turnId`.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param turnId The turn to wait for.
    * @param options Where to start, how often to poll and when to give up.
    * @returns The stored record of the turn's terminal or suspension event.
@@ -3024,7 +3024,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Adds a message to a running turn.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param content The message for the model.
    * @returns `applied` is `true` when the model will read the message in the current turn, and
    *   `false` when no turn could take it, such as when none is running or the turn is suspended.
@@ -3040,7 +3040,7 @@ export class BorrilClient extends BorrilConnection {
    *
    * Also cancels pending host callbacks for the session.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param options Which turn to cancel, and whether its subagents stop too.
    * @returns Whether a turn was cancelled, and which.
    * @throws {BorrilRpcError} The daemon rejected the request.
@@ -3059,7 +3059,7 @@ export class BorrilClient extends BorrilConnection {
    * `idempotencyKey` and the same decision returns its turn again, however long ago it won, so a
    * request whose reply was lost can be sent again safely.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param interactionId The interaction the session is suspended on.
    * @param decision What to do, built with `ResumeDecision.approve()`, `.reject()`, `.edit()`,
    *   `.answer()` or `.approvePlan()`.
@@ -3100,7 +3100,7 @@ export class BorrilClient extends BorrilConnection {
    * resumed turn until a terminal event. The subscription is removed when the stream ends, when
    * you leave the loop, or when `signal` aborts.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param interactionId The interaction the session is suspended on.
    * @param decision What to do, built with `ResumeDecision.approve()`, `.reject()`, `.edit()`,
    *   `.answer()` or `.approvePlan()`.
@@ -3131,8 +3131,8 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Copies a session's stored state and history into a new session.
    *
-   * @param sourceInstanceId Session to copy from, as `template_id:key`.
-   * @param targetInstanceId New session, as `template_id:key`; it must not exist yet.
+   * @param sourceInstanceId Session to copy from, as `templateId:key`.
+   * @param targetInstanceId New session, as `templateId:key`; it must not exist yet.
    * @returns The daemon's reply, `{ ok: true }`.
    * @throws {BorrilRpcError} The source is missing, has a running turn or is being deleted, the
    *   target already exists, or an instance id is invalid.
@@ -3151,7 +3151,7 @@ export class BorrilClient extends BorrilConnection {
    * Durable events include turn endings, suspensions, answers to them, undo and redo, and failed
    * proactive checks.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param options Paging.
    * @returns The events, each in the notification vocabulary, with `latestSeq`, the newest stored
    *   position, and `oldestSeq`, the oldest one still stored. Page with `nextCursor`, the last
@@ -3173,7 +3173,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Reads a session's state without loading it into memory.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @returns Whether anything is stored, the session's state when it is, and how many of its
    *   subagents run now.
    * @throws {BorrilRpcError} The daemon rejected the request, for example an invalid instance id.
@@ -3918,8 +3918,8 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Sends a message from one session to another's input port.
    *
-   * @param fromInstanceId Sending session, as `template_id:key`.
-   * @param targetInstanceId Receiving session, as `template_id:key`.
+   * @param fromInstanceId Sending session, as `templateId:key`.
+   * @param targetInstanceId Receiving session, as `templateId:key`.
    * @param portId The target template's input port.
    * @param payload The message or structured input, sent as it is.
    * @returns The turn id queued on the target session.
@@ -3944,7 +3944,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Reads one document from a session's notebook.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param path Document path inside the notebook, with or without `%/`.
    * @returns The document, or `null` when none exists at `path`.
    * @throws {BorrilRpcError} `path` is invalid or the store failed.
@@ -3960,7 +3960,7 @@ export class BorrilClient extends BorrilConnection {
    * When a loaded session edits, pins or unpins a pinned document, the model sees the change as an
    * appended diff, and the prompt it already has cached stays as it is.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param path Document path inside the notebook, with or without `%/`.
    * @param content The whole document text.
    * @param options Pinning, and a guard against concurrent changes.
@@ -3988,7 +3988,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Deletes one document from a session's notebook.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param path Document path inside the notebook, with or without `%/`.
    * @returns `true` if a document was removed, `false` if it did not exist.
    * @throws {BorrilRpcError} `path` is invalid or the store failed.
@@ -4001,7 +4001,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Lists the documents of a session's notebook in path order, without their text.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @param options A path prefix to filter by.
    * @returns The matching entries.
    * @throws {BorrilRpcError} `prefix` is invalid or the store failed.
@@ -4020,7 +4020,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Returns the pinned documents of a session's notebook in path order.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @returns The pinned documents.
    */
   async notebookPinned(instanceId: string): Promise<NotebookDoc[]> {
@@ -4031,7 +4031,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Returns how many documents a session's notebook holds and how large they are.
    *
-   * @param instanceId Session, as `template_id:key`.
+   * @param instanceId Session, as `templateId:key`.
    * @returns The notebook's document count and size.
    */
   async notebookUsage(instanceId: string): Promise<NotebookUsage> {
@@ -4066,7 +4066,7 @@ export class BorrilClient extends BorrilConnection {
   /**
    * Searches a session's vault for memories matching a query.
    *
-   * @param instanceId Session, as `template_id:key`; its `vault:<instanceId>` namespace is searched.
+   * @param instanceId Session, as `templateId:key`; its `vault:<instanceId>` namespace is searched.
    * @param query Search text.
    * @param options How many entries to return.
    * @returns Matching entries, ranked by relevance and citations.

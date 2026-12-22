@@ -157,9 +157,9 @@ export class Command {
    *
    * @param name - The name typed after `/`.
    * @param instructions - Text the model reads before the message.
-   * @param options - `description` is one line for a menu. `argHint` is the
-   *   placeholder a menu shows after the name: `"[message]"` when left out, none
-   *   when `null`.
+   * @param options.description - One line for a menu.
+   * @param options.argHint - Placeholder a menu shows after the name. Defaults to
+   *   `"[message]"`; `null` shows none.
    * @returns The command.
    */
   static prompt(
@@ -179,7 +179,7 @@ export class Command {
    *
    * @param name - The name typed after `/`.
    * @param skill - Name of the skill to load.
-   * @param options - `description` is one line for a menu.
+   * @param options.description - One line for a menu.
    * @returns The command.
    */
   static skill(
@@ -195,7 +195,7 @@ export class Command {
    * Lists a command that only the user interface handles.
    *
    * @param name - The name typed after `/`.
-   * @param options - `description` is one line for a menu.
+   * @param options.description - One line for a menu.
    * @returns The command.
    */
   static ui(name: string, options: { readonly description?: string | null } = {}): Command {
@@ -275,6 +275,16 @@ const DEFINITION_NAMES: OptionNames<CommandDefinition<ToolParams, unknown>> = {
  *
  * @param definition - The command's `name` as typed after `/`, its menu
  *   `description`, `params`, `argHint` and `run`.
+ * @param definition.name - The name typed after `/`: lowercase letters, digits, `-`,
+ *   `_`, `.` and `:`.
+ * @param definition.params - The command's arguments: an object of `s` schemas, an
+ *   `s.object(...)`, or a Standard Schema such as `z.object(...)`. Leave it out for a
+ *   command that takes none.
+ * @param definition.paramsSchema - Listed as the command's arguments instead of the
+ *   schema made from `params`. Without `params`, the arguments reach `run`
+ *   unchecked, apart from being an object.
+ * @param definition.run - Runs the command with its checked arguments and returns its
+ *   result. It may be async.
  * @returns The command.
  * @throws {BorrilValueError} The name has characters outside the allowed set.
  * @throws {TypeError} The name or function is missing, or `params` is not a schema of
@@ -300,6 +310,12 @@ export function command<Result, P extends ToolParams = Record<never, never>>(
  *
  * @param definition - The command's `name` as typed after `/`, its menu
  *   `description`, `paramsSchema`, `argHint` and `run`.
+ * @param definition.name - The name typed after `/`: lowercase letters, digits, `-`,
+ *   `_`, `.` and `:`.
+ * @param definition.paramsSchema - JSON Schema of the arguments, an object schema.
+ * @param definition.params - Must be left out; use {@link CommandDefinition} for it.
+ * @param definition.run - Runs the command with its arguments as they came and returns
+ *   its result.
  * @returns The command.
  * @throws {BorrilValueError} The name has characters outside the allowed set.
  * @throws {TypeError} `paramsSchema` is a schema that belongs in `params`.

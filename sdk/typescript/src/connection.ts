@@ -185,12 +185,12 @@ export interface ConnectionOptions {
   optOutNotifications?: readonly string[] | null;
   /**
    * Milliseconds to wait for each daemon reply before throwing `BorrilTimeoutError`. Defaults to
-   * 30 000.
+   * 30,000.
    */
   rpcTimeoutMs?: number;
   /**
    * Milliseconds a turn stream may stay silent before the client checks whether its turn is still
-   * running or queued. `null` never checks. Defaults to 120 000.
+   * running or queued. `null` never checks. Defaults to 120,000.
    */
   streamIdleTimeoutMs?: number | null;
   /**
@@ -203,15 +203,15 @@ export interface ConnectionOptions {
    * Reconnect after a lost socket. A host, or a client with subscribers or callbacks, reconnects
    * at once; any other client reconnects on its next request. A host registers its definitions
    * again on the new connection. Requests made meanwhile wait for the connection. When it cannot
-   * be restored, they throw `BorrilConnectionLost`.
+   * be restored, they throw `BorrilConnectionLost`. Defaults to `false`.
    */
   autoReconnect?: boolean;
   /**
-   * Most connection attempts per reconnect, or `null` to keep trying until `reconnectTimeoutMs`.
-   * Values below 1 are raised to 1.
+   * Most connection attempts per reconnect, or `null`, the default, to keep trying until
+   * `reconnectTimeoutMs`. Values below 1 are raised to 1.
    */
   maxReconnectAttempts?: number | null;
-  /** Milliseconds one reconnect keeps trying. Defaults to 30 000. */
+  /** Milliseconds one reconnect keeps trying. Defaults to 30,000. */
   reconnectTimeoutMs?: number;
   /** The name other terminals see when this client answers an approval. */
   label?: string | null;
@@ -598,7 +598,7 @@ export interface HookOptions {
 
 /** Options of `client.registerHooks`. */
 export interface RegisterHooksOptions {
-  /** Default milliseconds the daemon waits for each hook handler. Defaults to 15 000. */
+  /** Default milliseconds the daemon waits for each hook handler. Defaults to 15,000. */
   timeoutMs?: number | null;
   /** Milliseconds by hook name, over the ones given to `hook`. */
   hookTimeoutsMs?: Readonly<Record<string, number>> | null;

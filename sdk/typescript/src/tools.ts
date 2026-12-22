@@ -69,7 +69,7 @@ export interface ToolOptions {
   readonly trust?: Trust | null;
   /** Hides the tool until the model finds it through tool search. */
   readonly deferred?: boolean | null;
-  /** How long a call may run before it fails, in milliseconds. Defaults to 60 000. */
+  /** How long a call may run before it fails, in milliseconds. Defaults to 60,000. */
   readonly timeoutMs?: number | null;
   /**
    * When a call needs approval. Defaults to `Permission.ASK_IF_MUTATING`, so a

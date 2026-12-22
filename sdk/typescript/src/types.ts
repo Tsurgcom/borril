@@ -2750,8 +2750,8 @@ export function isSuspendResult(value: unknown): value is SuspendResult {
  *
  * @example
  * ```ts
- * client.gate("solver", "solve", (ctx, draft) =>
- *   draft.answer > 0 ? GateResult.pass() : GateResult.fail("The answer must be positive."),
+ * client.gate("solver", "solve", (_context, draft) =>
+ *   Number(draft) > 0 ? GateResult.pass() : GateResult.fail("The answer must be positive."),
  * );
  * ```
  */
