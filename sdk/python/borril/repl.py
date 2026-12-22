@@ -3,8 +3,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import importlib
+import inspect
 import json
+import os
+import re
 import signal
+import sys
 import threading
 import uuid
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, TextIO
@@ -66,6 +70,41 @@ def _sigint(handler: Callable[..., Any]) -> Iterator[None]:
         yield
     finally:
         signal.signal(signal.SIGINT, previous)
+
+
+def _terminal(input_fn: Callable[[str], str]) -> Optional[tuple[int, bool]]:
+    if input_fn is not input or not inspect.isbuiltin(input):
+        return None
+    try:
+        fd = sys.stdin.fileno()
+        if not os.isatty(fd):
+            return None
+        edits_lines = (
+            sys.modules.get("readline") is not None
+            and fd == 0
+            and sys.stdout.fileno() == 1
+            and sys.stdout.isatty()
+        )
+    except (AttributeError, OSError, ValueError):
+        return None
+    return fd, edits_lines
+
+
+@contextlib.contextmanager
+def _unbuffered_keys(fd: int) -> Iterator[None]:
+    import termios
+
+    saved = termios.tcgetattr(fd)
+    mode = termios.tcgetattr(fd)
+    mode[3] &= ~(termios.ICANON | termios.ECHO)
+    mode[6][termios.VMIN] = 1
+    mode[6][termios.VTIME] = 0
+    termios.tcsetattr(fd, termios.TCSANOW, mode)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(termios.error):
+            termios.tcsetattr(fd, termios.TCSANOW, saved)
 
 
 def _add_usage(total: Usage, extra: Optional[Usage]) -> Usage:
@@ -160,8 +199,15 @@ class Repl:
             return text
         return f"\001{_BOLD}{_CYAN}\002{text}\001\033[0m\002"
 
-    def _read(self, prompt: str) -> Optional[str]:
+    async def _read(self, prompt: str) -> Optional[str]:
         self.printer.end_line()
+        terminal = _terminal(self.input_fn)
+        if terminal is not None:
+            fd, edits_lines = terminal
+            if not await self._typing_starts(fd, prompt, edits_lines):
+                return None
+            if not edits_lines:
+                prompt = ""
         with _sigint(signal.default_int_handler):
             try:
                 return self.input_fn(prompt)
@@ -170,11 +216,40 @@ class Repl:
             except KeyboardInterrupt:
                 return None
 
-    def _read_message(self) -> Optional[str]:
+    async def _typing_starts(self, fd: int, prompt: str, edits_lines: bool) -> bool:
+        loop = asyncio.get_running_loop()
+        typed: asyncio.Future[bool] = loop.create_future()
+
+        def settle(value: bool) -> None:
+            if not typed.done():
+                typed.set_result(value)
+
+        def interrupt(*_: Any) -> None:
+            loop.call_soon_threadsafe(settle, False)
+
+        keys = _unbuffered_keys(fd) if edits_lines else contextlib.nullcontext()
+        with _sigint(interrupt), keys:
+            sys.stdout.write(re.sub("\001|\002", "", prompt))
+            sys.stdout.flush()
+            try:
+                loop.add_reader(fd, settle, True)
+            except (NotImplementedError, OSError):
+                settle(True)
+            try:
+                started = await typed
+            finally:
+                with contextlib.suppress(NotImplementedError):
+                    loop.remove_reader(fd)
+        if edits_lines and started:
+            sys.stdout.write("\r")
+            sys.stdout.flush()
+        return started
+
+    async def _read_message(self) -> Optional[str]:
         lines: list[str] = []
         prompt = self._prompt("> ")
         while True:
-            line = self._read(prompt)
+            line = await self._read(prompt)
             if line is None:
                 return None
             if line.endswith("\\"):
@@ -204,6 +279,11 @@ class Repl:
         `\\` continues on the next line. The loop ends on `/exit`, `/quit`,
         Ctrl-D or end of input. Ctrl-C during a running turn interrupts it.
 
+        On a terminal the event loop keeps running until the user starts
+        typing, so scheduled turns can call the host's tools and `on_reply`
+        fires. The loop pauses from the first key until Enter, and for the
+        whole prompt when the input is piped or comes from another `input_fn`.
+
         Raises:
             BorrilRpcError: A command's daemon request failed, such as
                 fetching history.
@@ -212,7 +292,7 @@ class Repl:
             importlib.import_module("readline")
         self.banner()
         while True:
-            message = self._read_message()
+            message = await self._read_message()
             if message is None:
                 self.printer.end_line()
                 self.printer.write("\n")
@@ -396,7 +476,7 @@ class Repl:
         outcome = await self._turn(lambda: session.stream(message))
         while isinstance(outcome, Suspended):
             suspended = outcome
-            decision = self._decide(suspended)
+            decision = await self._decide(suspended)
             try:
                 outcome = await self._turn(
                     lambda: session.resume_stream(suspended.interaction_id, decision)
@@ -444,12 +524,14 @@ class Repl:
         self.total_usage = _add_usage(self.total_usage, usage)
         self.total_cost = _add_cost(self.total_cost, cost)
 
-    def _decide(self, suspended: Suspended) -> ResumeDecision:
+    async def _decide(self, suspended: Suspended) -> ResumeDecision:
         dialog = suspended.dialog
         if dialog is not None and not is_tool_approval(suspended.kind):
-            return self._answer_dialog(dialog)
+            return await self._answer_dialog(dialog)
         while True:
-            answer = self._read(self._prompt("approve? [y]es / [n]o / [e]dit args: "))
+            answer = await self._read(
+                self._prompt("approve? [y]es / [n]o / [e]dit args: ")
+            )
             if answer is None:
                 self._say("rejected", _YELLOW)
                 return ResumeDecision.reject("interrupted by user")
@@ -457,10 +539,10 @@ class Repl:
             if choice in ("y", "yes"):
                 return ResumeDecision.approve()
             if choice in ("n", "no"):
-                reason = self._read(self._prompt("reason (optional): "))
+                reason = await self._read(self._prompt("reason (optional): "))
                 return ResumeDecision.reject((reason or "").strip() or "denied by user")
             if choice in ("e", "edit"):
-                raw = self._read(self._prompt("new args as JSON: "))
+                raw = await self._read(self._prompt("new args as JSON: "))
                 if raw is None:
                     continue
                 try:
@@ -470,19 +552,21 @@ class Repl:
                     continue
             self._say("answer y, n or e", _DIM)
 
-    def _answer_dialog(self, dialog: Dialog) -> ResumeDecision:
+    async def _answer_dialog(self, dialog: Dialog) -> ResumeDecision:
         if dialog.body:
             self._say(strip_controls(dialog.body), _DIM)
         answers: list[DialogAnswer] = []
         for question in dialog.questions:
-            answer = self._answer_question(question)
+            answer = await self._answer_question(question)
             if answer is None:
                 self._say("declined", _YELLOW)
                 return ResumeDecision.reject("declined by user")
             answers.append(answer)
         return ResumeDecision.answer(answers)
 
-    def _answer_question(self, question: DialogQuestion) -> Optional[DialogAnswer]:
+    async def _answer_question(
+        self, question: DialogQuestion
+    ) -> Optional[DialogAnswer]:
         self._say(f"  {strip_controls(question.text)}")
         for n, option in enumerate(question.options, 1):
             line = f"    {n}. {strip_controls(option.label)}"
@@ -496,7 +580,7 @@ class Repl:
             hint += ", or type an answer" if hint else "type an answer"
         hint += "; empty to decline: "
         while True:
-            raw = self._read(self._prompt(hint))
+            raw = await self._read(self._prompt(hint))
             if raw is None or not raw.strip():
                 return None
             picks = [p.strip() for p in raw.split(",")]
@@ -507,7 +591,7 @@ class Repl:
                     chosen = [question.options[int(p) - 1].id for p in picks]
                     text = None
                     if question.allow_free_text and REJECT_OPTION in chosen:
-                        reason = self._read(self._prompt("reason (optional): "))
+                        reason = await self._read(self._prompt("reason (optional): "))
                         text = (reason or "").strip() or None
                     return DialogAnswer(question.id, tuple(chosen), text)
             elif question.allow_free_text:

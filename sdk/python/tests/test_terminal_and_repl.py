@@ -599,8 +599,8 @@ class TestPrintAndReplE2E(unittest.IsolatedAsyncioTestCase):
             answer = repl._decide
             decisions = iter([ResumeDecision.approve()])
 
-            def decide(suspended: Suspended) -> ResumeDecision:
-                return next(decisions, None) or answer(suspended)
+            async def decide(suspended: Suspended) -> ResumeDecision:
+                return next(decisions, None) or await answer(suspended)
 
             repl._decide = decide  # type: ignore[method-assign]
             await repl.run()
