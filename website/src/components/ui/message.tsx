@@ -32,17 +32,4 @@ function MessageContent({ className, ...props }: ComponentProps<"div">) {
   );
 }
 
-function MessageHeader({ className, ...props }: ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="message-header"
-      className={cn(
-        "flex max-w-full min-w-0 items-center px-1 text-xs font-medium text-fd-muted-foreground",
-        className,
-      )}
-      {...props}
-    />
-  );
-}
-
-export { Message, MessageContent, MessageHeader };
+export { Message, MessageContent };

@@ -7,7 +7,7 @@ export type Bar = {
   details: Detail[];
 };
 
-export type BarChartData = { title: string; note: string; rows: Bar[] };
+export type BarChartData = { title: string; note?: string; rows: Bar[] };
 
 export type LineChartData = {
   title: string;
@@ -81,7 +81,6 @@ const longHistory = (name: string, value: number, cpu: number) => ({
 
 export const memory: BarChartData = {
   title: "Memory for 100 agents",
-  note: "Same task on 2 CPU cores, with a simulated model",
   rows: [
     at100("Borril", 42, "MiB"),
     at100("Pi Durable", 226, "MiB"),
@@ -92,8 +91,7 @@ export const memory: BarChartData = {
 };
 
 export const cpu: BarChartData = {
-  title: "CPU time per turn",
-  note: "With 100 agents running",
+  title: "CPU time per turn with 100 agents",
   rows: [
     at100("Borril", 48, "ms"),
     at100("fx", 52, "ms"),
@@ -105,7 +103,6 @@ export const cpu: BarChartData = {
 
 export const single: BarChartData = {
   title: "Memory for one agent",
-  note: "Highest of three or four runs",
   rows: [
     alone("fx", 5, "4–5", "82–106"),
     alone("Borril", 6, "5–6", "67–80"),
@@ -143,8 +140,7 @@ export const sandboxed: BarChartData = {
 };
 
 export const history: BarChartData = {
-  title: "Memory with 500,000 tokens of history",
-  note: "Per agent, with 20 running",
+  title: "Memory per agent with 500,000 tokens of history",
   rows: [
     longHistory("Borril", 4.5, 60),
     longHistory("Codex", 9.3, 86),

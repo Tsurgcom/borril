@@ -319,9 +319,11 @@ export function BenchmarkPanel({ children }: { children: ReactNode }) {
         ))}
       </div>
       <div className="mt-auto flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2 border-t px-6 py-4 text-base">
-        <span className="text-sm text-fd-muted-foreground">
-          {barCharts[chart].note}
-        </span>
+        {barCharts[chart].note && (
+          <span className="text-sm text-fd-muted-foreground">
+            {barCharts[chart].note}
+          </span>
+        )}
         {children}
       </div>
     </Tabs.Root>

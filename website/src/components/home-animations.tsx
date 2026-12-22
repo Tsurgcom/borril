@@ -127,13 +127,6 @@ const workflow = {
     [238, 195, "Dependencies"],
     [484, 107, "Report"],
   ],
-  captions: [
-    [0, "A completed build starts the review."],
-    [0.15, "The lead agent delegates three independent checks."],
-    [0.36, "Each subagent works with its own tools and context."],
-    [0.62, "The subagents return their findings to the lead agent."],
-    [0.84, "The lead agent combines all three results into one report."],
-  ],
   summary:
     "A build triggers parallel reviews of code, tests and dependencies. The three branches join in a release report.",
 } as const;
@@ -149,16 +142,14 @@ export function WorkflowAnimation() {
   const progress = time / scene.duration;
   const x = 12 + 472 * progress;
   const heights = scene.traces.map((points) => traceHeight(points, x));
-  const caption = scene.captions.findLast(([at]) => at <= progress)?.[1];
   return (
     <figure ref={ref} className="min-w-0 self-center">
-      <div className="flex items-center justify-between">
-        <span className="font-mono text-sm tabular-nums">{scene.name}</span>
+      <div className="flex justify-end">
         <Playback {...controls} name={`${scene.name} animation`} />
       </div>
       <svg
         viewBox="0 0 496 266"
-        className="my-5 w-full text-fd-primary"
+        className="w-full text-fd-primary"
         aria-hidden="true"
       >
         <defs>
@@ -208,10 +199,7 @@ export function WorkflowAnimation() {
           ))}
         </g>
       </svg>
-      <figcaption className="min-h-26 sm:min-h-20 border-t pt-4">
-        <span aria-hidden="true">{caption}</span>
-        <span className="sr-only">{scene.summary}</span>
-      </figcaption>
+      <figcaption className="sr-only">{scene.summary}</figcaption>
     </figure>
   );
 }
@@ -244,8 +232,8 @@ export function SessionComparison() {
   return (
     <figure ref={ref} className="self-center tabular-nums">
       <div className="flex items-center justify-between">
-        <span className="font-mono text-sm tabular-nums">
-          {clock} · Simulated day
+        <span className="text-base text-fd-muted-foreground">
+          Example day, {clock}
         </span>
         <Playback {...controls} name="session comparison" />
       </div>
@@ -305,17 +293,10 @@ export function SessionComparison() {
           ))}
         </g>
       </svg>
-      <figcaption className="mt-4 min-h-26 sm:min-h-20 border-t pt-4">
-        <span aria-hidden="true">
-          {count === 0
-            ? "All 100 sessions are asleep. The runtime is ready for new work."
-            : `${count} ${count === 1 ? "session is" : "sessions are"} loaded. The other ${100 - count} are asleep on disk.`}
-        </span>
-        <span className="sr-only">
-          In this illustration 100 dedicated sandboxes stay running all day.
-          Borril loads up to 88 sessions during the day and lets all 100
-          hibernate overnight.
-        </span>
+      <figcaption className="sr-only">
+        In this illustration 100 dedicated sandboxes stay running all day.
+        Borril loads up to 88 sessions during the day and lets all 100 hibernate
+        overnight.
       </figcaption>
     </figure>
   );

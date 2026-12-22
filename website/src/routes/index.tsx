@@ -264,10 +264,9 @@ function HomePage() {
           </section>
           <section className={section}>
             <div className="mx-auto max-w-4xl">
-              <h2 className={`${heading} text-center`}>Your first agent</h2>
-              <p className="mt-4 mb-8 text-center leading-relaxed">
-                One tool, one model and a database file that remembers.
-              </p>
+              <h2 className={`${heading} mb-8 text-center`}>
+                Your first agent
+              </h2>
               <Tabs items={["Python", "Rust"]}>
                 <Tab value="Python">
                   <DynamicCodeBlock lang="python" code={python} />

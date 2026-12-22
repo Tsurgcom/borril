@@ -8,18 +8,9 @@ import { siteUrl } from "@/lib/shared";
 const script = `curl -fsSL ${siteUrl}/install.sh | sh`;
 
 const options = [
-  { name: "curl", command: script, note: "Command line and daemon" },
-  {
-    name: "uv",
-    command: `${script} -s -- --project .`,
-    note: "Python SDK, added to your uv project",
-  },
-  {
-    name: "npm",
-    command: "npm install borril",
-    note: "JavaScript SDK, coming soon",
-    soon: true,
-  },
+  { name: "curl", command: script },
+  { name: "uv", command: `${script} -s -- --project .` },
+  { name: "npm", command: "npm install borril", soon: true },
 ];
 
 function CopyButton({ text }: { text: string }) {
@@ -71,20 +62,21 @@ export function InstallCommand({ className }: { className?: string }) {
           </Tabs.Tab>
         ))}
       </Tabs.List>
-      {options.map(({ name, command, note, soon }) => (
-        <Tabs.Panel key={name} value={name} className="p-4 pe-3">
-          <div className="flex min-h-8 items-center gap-3">
-            <code
-              className={cn(
-                "min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[0.9375rem] [scrollbar-width:none]",
-                soon && "text-fd-muted-foreground",
-              )}
-            >
-              {command}
-            </code>
-            {!soon && <CopyButton text={command} />}
-          </div>
-          <p className="mt-1 text-sm text-fd-muted-foreground">{note}</p>
+      {options.map(({ name, command, soon }) => (
+        <Tabs.Panel
+          key={name}
+          value={name}
+          className="flex min-h-16 items-center gap-3 ps-4 pe-3"
+        >
+          <code
+            className={cn(
+              "min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[0.9375rem] [scrollbar-width:none]",
+              soon && "text-fd-muted-foreground",
+            )}
+          >
+            {command}
+          </code>
+          {!soon && <CopyButton text={command} />}
         </Tabs.Panel>
       ))}
     </Tabs.Root>

@@ -74,6 +74,17 @@ The introduction pairs the wordmark with a [tabbed panel](src/components/benchma
 - In the docs each chart sits in a card. Its title does the work of a heading, and the text around it never restates its figures.
 - Show the results where another harness is as good. A single `fx` agent is as light as a single Borril agent.
 
+## Words on the page
+
+Before adding a line of text, ask what a visitor would miss without it. Leave it out when it:
+
+- explains the control, command or picture beside it, or repeats its number
+- narrates an animation, or names a speaker the layout already shows
+- describes how Borril or this site is built rather than what the visitor can do
+- sits above a heading or a figure as a small label
+
+A note stays when the figure would mislead without it, such as two harnesses using different sandboxes.
+
 ## Motion
 
 Use motion to reveal a relationship. In the 100-user comparison, both sides receive the same activity. The changing count of resident agents explains the difference. In a workflow, a branch can finish while its neighbours keep running. Show the join waiting for those neighbours.
