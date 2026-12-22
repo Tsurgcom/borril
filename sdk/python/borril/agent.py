@@ -120,6 +120,14 @@ class TurnStream:
     `async with stream:`. It ends after a terminal event (`TurnCompleted`,
     `TurnFailed` or `Suspended`). While the turn runs, use `steer` to add a
     message, `cancel` to stop it, or `aclose` to stop reading and cancel it.
+    Cancelling the task that reads the stream also cancels the turn.
+
+    Attributes:
+        turn_id: The turn's id, or `None` until the turn has started.
+        command: For `submit_stream`, the result of the command the line ran
+            instead of a turn, or `None`.
+        undone: For `edit_stream`, the report of the turns the edit hid, as
+            `Session.undo` returns it, or `None`.
     """
 
     def __init__(
