@@ -5,7 +5,7 @@ description: Read borrild's logs, export OpenTelemetry spans for every model and
 
 Borril gives you three views of a running deployment:
 
-- the daemon's logs
+- the logs of the daemon and of the SDK in your application
 - an OpenTelemetry span for every model call, tool call and compaction
 - the usage and cost of every turn
 
@@ -38,13 +38,47 @@ borrild --config /etc/borril/borril.toml --log-level "warn,borrild=info,borril_r
 
 An invalid `--log-level` stops startup. An invalid `RUST_LOG` is ignored with a warning, and the default applies.
 
+### SDK logs
+
+<Language only="python">
+
+The SDK logs reconnects, failed callbacks and similar problems to the `borril` logger of Python's `logging`. A daemon it started itself logs to `borril.daemon`, at each line's own level:
+
+```python
+import logging
+
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+```
+
+Without any logging set up, Python prints warnings and errors to standard error.
+
+</Language>
+
+<Language only="typescript">
+
+The SDK logs reconnects, failed callbacks and similar problems, and passes on the lines of a daemon it started itself. By default, warnings and errors go to standard error and the rest is dropped.
+
+Pass a `logger` to send everything elsewhere. It needs the methods `debug`, `info`, `warn` and `error`, each taking a message and optional fields. `console` has them:
+
+```ts
+const agent = new Agent({ name: "support", model: "openai/gpt-6.3-astra", logger: console });
+```
+
+</Language>
+
+<Language only="rust">
+
+The runtime logs through the `tracing` crate, so your application's own subscriber receives its events.
+
+</Language>
+
 ## OpenTelemetry spans
 
 ### Writing to a file
 
 `borrild --otel-file FILE` (or `BORRIL_OTEL_FILE`) appends spans to a file as OTLP JSON, one export batch per line. Feed the file to an OpenTelemetry Collector with its file receiver, or read it directly.
 
-The Python and TypeScript SDKs pass the same setting to a daemon they start:
+If the SDK starts the daemon for you, give the file to `Agent`:
 
 ```python tab="Python"
 agent = Agent(name="support", model="openai/gpt-6.3-astra", otel_file="spans.jsonl")
@@ -67,7 +101,11 @@ To send spans straight to a collector instead, set `OTEL_EXPORTER_OTLP_ENDPOINT`
 - With both the endpoint and a file set, every batch goes to both.
 - Spans are exported in the background in batches of up to 64, and the exporter flushes for up to two seconds on shutdown.
 
+<Language only="rust">
+
 A Rust host gets the same exporter by building `borril-runtime` with the `otel` feature and passing `TelemetryExporter::from_env()` to `RuntimeBuilder::telemetry`. Without the feature, it can write only the file.
+
+</Language>
 
 ### Spans
 
@@ -105,7 +143,7 @@ Each span carries the attributes that apply to it:
 
 ### Per turn
 
-Every turn reports what it used and cost. In Python and TypeScript, `TurnReply.usage` and `TurnReply.cost` hold the totals, and streamed turns emit usage events as they go:
+Every reply reports what its turn used and cost, and a streamed turn emits usage events as it goes:
 
 ```python tab="Python"
 reply = await agent.run("Where is order 1042?", session="user-42")
@@ -115,6 +153,11 @@ print(reply.usage, reply.cost)
 ```ts tab="TypeScript"
 const reply = await agent.run("Where is order 1042?", { session: "user-42" });
 console.log(reply.usage, reply.cost);
+```
+
+```rust tab="Rust"
+let reply = runtime.session("support", "user-42").run("Where is order 1042?").await?;
+println!("{:?} ${:.4}", reply.usage, reply.cost);
 ```
 
 - The cost covers the whole turn: its model calls, its subagents', the permission judge's and compaction's.
@@ -134,6 +177,11 @@ const spend = await agent.dailySpend("user-42");
 console.log(
   `$${spend.spentUsd.toFixed(2)} of ${spend.capUsd}, limit reached: ${spend.limitReached}`,
 );
+```
+
+```rust tab="Rust"
+let spend = runtime.daily_spend("user-42").await?;
+println!("{} micro-dollars, limit reached: {}", spend.spent_microdollars, spend.limit_reached());
 ```
 
 [Run Borril in production](/docs/guides/production#daily-spend-per-user) shows how to cap it.
@@ -174,6 +222,8 @@ model     the agent's own
 
 ## Health checks
 
-Use `borrild health --socket PATH` in load balancer checks and supervisors. It exits 0 when the daemon answers.
+- **The daemon:** `borrild health --socket PATH` exits 0 when it answers. Use it in supervisors.
+- **Your application:** serve a route that asks the daemon for its status, for load balancers. [Deploy borrild](/docs/guides/deployment#connecting-your-application) has one.
+- **Load:** the same call returns `active_turns`, `resident_instances` and `pending_host_callbacks`. [`daemon.stats`](/docs/reference/protocol) lists every field.
 
 To follow a session's events live from another process, see [Events](/docs/concepts/events).

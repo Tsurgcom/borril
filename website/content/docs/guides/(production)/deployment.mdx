@@ -1,11 +1,23 @@
 ---
 title: Deploy borrild
-description: Run the Borril daemon as a system service or a container, and connect your application to it over a Unix socket.
+description: Run the Borril daemon as a system service or a container, and run your application beside it.
 ---
 
-In development, the Python and TypeScript SDKs start a private `borrild` for each process and talk to it over stdio.
+<Language only="python typescript">
 
-In production, you run one `borrild` yourself under a supervisor, and every process of your application connects to its Unix socket.
+In development, the SDK starts a private `borrild` for each process and talks to it over stdio.
+
+In production, you run one `borrild` yourself under a supervisor, and your application connects to its Unix socket.
+
+</Language>
+
+<Language only="rust">
+
+A Rust application embeds the runtime and needs no daemon. Deploy it like any other service, with the settings from [Run Borril in production](/docs/guides/production), and call `runtime.shutdown().await` when it gets `SIGTERM`.
+
+This page is for applications in Python, TypeScript or another language, which talk to `borrild` over its Unix socket.
+
+</Language>
 
 The daemon owns the database, so conversations, approvals and schedules outlive every application process that connects. Each setup below uses the production profile, which [Run Borril in production](/docs/guides/production) describes.
 
@@ -56,9 +68,9 @@ OPENAI_API_KEY=sk-… borrild --config /etc/borril/borril.toml
 
 [Configuration](/docs/reference/configuration) lists every key, and [borrild](/docs/reference/borrild) lists every flag.
 
-### Health check
+### Daemon health check
 
-Use `borrild health` in supervisors and health checks. It connects to a socket, asks the daemon for its status, and exits 0 when it answers `ok`:
+`borrild health` connects to a socket, asks the daemon for its status, and exits 0 when it answers `ok`:
 
 ```bash
 borrild health --socket /run/borril/borril.sock
@@ -70,16 +82,16 @@ When nothing answers, it prints the reason and exits 1:
 unhealthy: cannot connect to /run/borril/borril.sock: No such file or directory (os error 2)
 ```
 
-The systemd unit and the container image below both use this command as their health check.
+The systemd unit and the container image below both use this command.
 
-### Stopping
+### Stopping the daemon
 
 - `SIGTERM` or `SIGINT` starts a clean shutdown: the daemon stops accepting work and releases its claims on running sessions.
 - A second signal forces an immediate exit with status 130.
 
-The next daemon that opens the database picks up any turn cut off by a forced exit or a crash. [Durability](/docs/concepts/durability) explains how.
+The next daemon that opens the database picks up any turn that was cut off. [Durability](/docs/concepts/durability) explains how.
 
-## Access control
+### Access control
 
 The socket is the daemon's only authentication. Anything that can connect to it can register agents and read every conversation, so `borrild` keeps it private:
 
@@ -87,9 +99,7 @@ The socket is the daemon's only authentication. Anything that can connect to it 
 - It checks each connecting process's user ID with `SO_PEERCRED` and accepts only its own, unless you add more with `--allow-uid UID` (repeatable) or `allowed_uids = [1000]` in `[daemon]`.
 - It refuses any other peer and logs the warning `rejected an unauthorized UDS peer` with `error=peer uid 1001 is not authorized to connect to this borrild instance`.
 
-Run your application as the same user as the daemon. The Python and TypeScript SDKs refuse a daemon of another user, unless you name that user (see [Checking the daemon](#checking-the-daemon)).
-
-`--allow-uid` lets a client running as another user connect if it can reach the socket's directory. The SDK's own check still applies.
+So run your application as the same user as the daemon, as both setups below do.
 
 ### Socket path
 
@@ -98,6 +108,205 @@ Always pass `--socket` or set `socket` in the config file for a service account.
 1. `BORRIL_SOCKET`
 2. `$XDG_RUNTIME_DIR/borril.sock`
 3. `/run/user/UID/borril.sock`
+
+## Connecting your application
+
+Pass the socket path to `Agent`. The agent registers itself with the running daemon instead of starting its own:
+
+```python tab="Python" title="app.py"
+import asyncio
+import os
+from contextlib import asynccontextmanager
+
+from borril import Agent
+from fastapi import FastAPI, Response
+
+agent = Agent(
+    name="support",
+    model="openai/gpt-6.3-astra",
+    instructions="You help customers of a small online shop with their orders.",
+    socket=os.environ.get("BORRIL_SOCKET", "/run/borril/borril.sock"),
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with agent:
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/healthz")
+async def healthz(response: Response):
+    try:
+        stats = await asyncio.wait_for(agent.client.daemon_stats(), timeout=2)
+        status = stats["status"]
+    except Exception:
+        status = "unreachable"
+    if status != "ok":
+        response.status_code = 503
+    return {"status": status}
+```
+
+```ts tab="TypeScript" title="app.ts"
+import { createServer } from "node:http";
+import { setTimeout as sleep } from "node:timers/promises";
+import { Agent } from "borril";
+
+const agent = await new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  instructions: "You help customers of a small online shop with their orders.",
+  socket: process.env.BORRIL_SOCKET ?? "/run/borril/borril.sock",
+}).start();
+
+const server = createServer(async (request, response) => {
+  if (request.url === "/healthz") {
+    const status = await Promise.race([
+      agent.client.daemonStats().then((stats) => stats.status, () => "unreachable"),
+      sleep(2_000, "unreachable", { ref: false }),
+    ]);
+    response.writeHead(status === "ok" ? 200 : 503, { "content-type": "application/json" });
+    response.end(JSON.stringify({ status }));
+    return;
+  }
+  response.writeHead(404).end();
+}).listen(8000);
+
+process.once("SIGTERM", () => {
+  server.close(() => agent.close());
+  setTimeout(() => server.closeAllConnections(), 20_000).unref();
+});
+```
+
+[Embed Borril in a web app](/docs/guides/web-apps) adds the routes that chat with the agent.
+
+- Give every agent a `name`. The name identifies the agent's stored conversations across restarts and deploys, so a renamed agent starts with no history.
+- Set the API keys where `borrild` runs. With a socket, the daemon's environment decides which providers exist, not your application's.
+
+### Application health check
+
+`/healthz` answers 200 while the application can reach a daemon that takes work, and 503 when the daemon is down or shutting down.
+
+Use it to decide whether to send traffic. Don't restart the application when it fails: the SDK reconnects by itself, and a restart would cut off running tools.
+
+### Stopping the application
+
+Let open requests finish before you close the agent:
+
+<Language only="python">
+
+Uvicorn does this on `SIGTERM`: it waits for open connections, then ends the lifespan, which closes the agent. Add `--timeout-graceful-shutdown 20` so that a stream left open can't hold it up.
+
+</Language>
+
+<Language only="typescript">
+
+Node.js exits at once on `SIGTERM` unless you handle it. The handler above stops accepting connections, waits for open requests, and then closes the agent. After 20 seconds it drops the streams still open.
+
+</Language>
+
+- **A turn** keeps running in the daemon after your application disconnects. Its reply is stored in the session.
+- **A tool** runs in your application, so its call fails when the application goes away. The model reads the error `host peer disconnected before completing callback` and carries on.
+
+Only one process at a time can register agents with a daemon. Stop the old version of your application before you start the new one, or the new one fails with error `-32005`.
+
+### Restarting the daemon
+
+Your application can stay up while `borrild` restarts. The SDK reconnects, registers the agent again and resumes open streams.
+
+- A turn waiting for the model starts that model call again and finishes.
+- A turn whose tool was running fails with `RecoveryRequired`, because the tool may already have had its effect. See [Troubleshooting](/docs/guides/troubleshooting).
+
+<Language only="python">
+
+New requests wait for the daemon to come back, up to `rpc_timeout` and `reconnect_timeout`, both 30 seconds by default. Then they raise `TimeoutError` or `BorrilConnectionLost`.
+
+</Language>
+
+<Language only="typescript">
+
+New requests wait for the daemon to come back, up to `rpcTimeoutMs` and `reconnectTimeoutMs`, both 30,000 by default. Then they throw a timeout error or `BorrilConnectionLost`.
+
+</Language>
+
+### Checking the daemon
+
+Before it sends anything, the SDK checks that the socket belongs to the user your application runs as.
+
+<Language only="python">
+
+It checks the owner of the socket file and the user of the daemon process.
+
+</Language>
+
+<Language only="typescript">
+
+- It checks the owner of the socket file, following symbolic links, and refuses a socket that is replaced while it connects.
+- It refuses a socket in a directory every user can write to, unless the directory has its sticky bit set, as `/tmp` does.
+- It can't check the user of the daemon process, which Node.js has no way to read.
+
+<Callout type="warn" title="Directories a group can write">
+A socket in a directory its group can write to is accepted, so any member of that group could swap the socket while your application connects. Keep the directory at mode `0700`, as the systemd unit does, or `0750`.
+</Callout>
+
+</Language>
+
+If the daemon runs as another user and lets yours in with `--allow-uid`, name the daemon's user ID, here 990. Your application's user must also be able to reach the socket's directory.
+
+```python tab="Python"
+agent = Agent(
+    name="support",
+    model="openai/gpt-6.3-astra",
+    socket="/run/borril/borril.sock",
+    trusted_daemon_uid=990,
+)
+```
+
+```ts tab="TypeScript"
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  socket: "/run/borril/borril.sock",
+  trustedDaemonUid: 990,
+});
+```
+
+### Other processes
+
+One process connects as the host, which registers the agents and runs their tools. Workers and admin scripts connect with a `BorrilClient` instead. It is an observer unless you give it another role, so it can read but not change anything:
+
+```python tab="Python"
+import asyncio
+
+from borril import BorrilClient
+
+
+async def main():
+    async with BorrilClient.connect_uds("/run/borril/borril.sock") as client:
+        stats = await client.daemon_stats()
+        print(stats["version"], stats["active_turns"])
+
+
+asyncio.run(main())
+```
+
+```ts tab="TypeScript"
+import { BorrilClient } from "borril";
+
+const client = BorrilClient.connectUds("/run/borril/borril.sock");
+await client.connect();
+try {
+  const stats = await client.daemonStats();
+  console.log(stats.version, stats.activeTurns);
+} finally {
+  await client.close();
+}
+```
+
+[Workers](/docs/guides/web-apps#workers) shows a process that sends messages too.
 
 ## systemd
 
@@ -130,20 +339,85 @@ ANTHROPIC_API_KEY=
 </Step>
 
 <Step>
-### Start the service
+### Start the daemon
 
 ```bash
 systemctl daemon-reload
 systemctl enable --now borrild
 ```
+
+Read its logs with `journalctl -u borrild`.
+</Step>
+
+<Step>
+### Add your application
+
+Give your application a unit of its own that runs as the `borril` user:
+
+```ini tab="Python" title="/etc/systemd/system/support-desk.service"
+[Unit]
+Description=Support desk
+After=borrild.service
+Wants=borrild.service
+
+[Service]
+User=borril
+Group=borril
+WorkingDirectory=/opt/support-desk
+Environment=BORRIL_SOCKET=/run/borril/borril.sock PYTHONUNBUFFERED=1
+ExecStart=/opt/support-desk/.venv/bin/uvicorn app:app --port 8000 --timeout-graceful-shutdown 20
+Restart=on-failure
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```ini tab="TypeScript" title="/etc/systemd/system/support-desk.service"
+[Unit]
+Description=Support desk
+After=borrild.service
+Wants=borrild.service
+
+[Service]
+User=borril
+Group=borril
+WorkingDirectory=/opt/support-desk
+Environment=BORRIL_SOCKET=/run/borril/borril.sock NODE_ENV=production
+ExecStart=/usr/bin/node app.ts
+Restart=on-failure
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+systemctl daemon-reload
+systemctl enable --now support-desk
+```
 </Step>
 </Steps>
 
-Your application must run as the `borril` user. Read the logs with `journalctl -u borrild`.
+- `Wants` starts the daemon with your application. Don't use `Requires`, which would also restart your application each time the daemon restarts.
+- `TimeoutStopSec` must be longer than the time your application gives open requests.
 
-### The unit
+<Language only="python">
 
-The essential parts of the unit:
+- Create the virtual environment on the server with an interpreter the `borril` user can run, not one in a home directory.
+
+</Language>
+
+<Language only="typescript">
+
+- Install Node.js 22.18 or later where the `borril` user can run it, not with a version manager in a home directory.
+- Leave out `MemoryDenyWriteExecute=yes`, which stops Node.js from compiling JavaScript.
+
+</Language>
+
+### The daemon's unit
+
+The essential parts of `borrild.service`:
 
 ```ini title="/etc/systemd/system/borrild.service"
 [Unit]
@@ -163,7 +437,7 @@ StateDirectoryMode=0700
 RuntimeDirectory=borril
 RuntimeDirectoryMode=0700
 ConfigurationDirectory=borril
-ExecStart=/usr/local/bin/borrild --profile production --config /etc/borril/borril.toml
+ExecStart=/usr/local/bin/borrild
 ExecStartPost=/bin/sh -c 'for i in $(seq 50); do /usr/local/bin/borrild health --socket /run/borril/borril.sock && exit 0; sleep 0.2; done; exit 1'
 Restart=on-failure
 RestartSec=2s
@@ -181,22 +455,17 @@ WantedBy=multi-user.target
 
 ### systemd sandboxing
 
-The shipped unit also turns on systemd's sandboxing: `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet` and more. It leaves some options off on purpose:
+The shipped unit also turns on systemd's sandboxing: `ProtectSystem=strict`, `ProtectHome=yes`, `PrivateTmp=yes`, `NoNewPrivileges=yes`, an empty `CapabilityBoundingSet` and more. It leaves some options off, because the bubblewrap sandbox that runs agent commands fails with them:
 
 | Option left off | Why |
 | --- | --- |
-| `RestrictNamespaces`, `PrivateUsers` | The bubblewrap sandbox that runs agent commands needs unprivileged user namespaces. |
+| `RestrictNamespaces`, `PrivateUsers` | bubblewrap needs unprivileged user namespaces. |
 | `ProtectKernelTunables`, `ProtectKernelLogs`, `ProtectHostname` | They cover files under `/proc`, and the kernel then refuses the fresh `/proc` bubblewrap mounts: `bwrap: Can't mount proc on /proc: Operation not permitted`. |
 | `RestrictSUIDSGID` | Its system call filter stops bubblewrap from binding the root: `bwrap: Can't open source /: Function not implemented`. |
-| `MemoryDenyWriteExecute` | The WebAssembly plugin runtime compiles code at run time. |
-
-<Callout type="warn">
-If you add any of the bubblewrap-related options, every sandboxed command fails with one of these errors.
-</Callout>
 
 ## Docker
 
-The `ghcr.io/tsurgcom/borrild` image (tags `1.0` and `latest`) holds `borrild` built with Postgres support, on a distroless base, running as UID and GID 65532. Its defaults:
+The `ghcr.io/tsurgcom/borrild` image holds `borrild` built with Postgres support, on a distroless base, running as UID and GID 65532. Its tags are each release's version, such as `1.1.2`, and `latest`. Its defaults:
 
 | Setting | Value |
 | --- | --- |
@@ -227,11 +496,59 @@ docker run -d --name borrild \
   ghcr.io/tsurgcom/borrild:1.1.2
 ```
 
-Your application container mounts the same `borril-run` volume and runs as UID 65532, so the daemon accepts it.
-
 <Callout type="info" title="No sandboxed shell">
 The image turns the bubblewrap sandbox off because Docker's default seccomp profile blocks the user namespaces it needs. Agents in the container can still use tools your application registers. They can't use the built-in sandboxed shell.
 </Callout>
+
+### Application image
+
+Your application's container mounts the same `borril-run` volume and runs as UID 65532, so that the daemon accepts it:
+
+```dockerfile tab="Python" title="Dockerfile"
+FROM python:3.12-slim-bookworm
+WORKDIR /opt/app
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+ENV PYTHONUNBUFFERED=1
+USER 65532:65532
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "20"]
+```
+
+```dockerfile tab="TypeScript" title="Dockerfile"
+FROM node:24-bookworm-slim
+WORKDIR /opt/app
+COPY package.json package-lock.json *.tgz ./
+RUN npm install --omit=dev
+COPY . .
+USER 65532:65532
+CMD ["node", "app.ts"]
+```
+
+<Language only="python">
+
+List `borril`, `fastapi` and `uvicorn` in `requirements.txt`, and `.venv` in `.dockerignore`.
+
+</Language>
+
+<Language only="typescript">
+
+- `*.tgz` are the [release files](/docs/installation#typescript-sdk) you installed `borril` from. Keep them beside `package.json`.
+- Use `npm install`, not `npm ci`, with those files. The lock file has no entry for the other processor's daemon until it is on npm, and `npm ci` refuses that: `Missing: @borril/linux-arm64@ from lock file`.
+- List `node_modules` in `.dockerignore`.
+
+</Language>
+
+```bash
+docker build -t support-desk .
+docker run -d --name support-desk \
+  --stop-timeout 30 \
+  -p 8000:8000 \
+  -v borril-run:/run/borril \
+  support-desk
+```
+
+Docker kills a container 10 seconds after `docker stop`. `--stop-timeout`, or `stop_grace_period` in Compose, gives open requests longer.
 
 ### Docker Compose
 
@@ -245,8 +562,8 @@ chmod 0444 secrets/postgres_password
 docker compose -p borril-deploy up -d --build
 ```
 
-- Add `--profile test` to the last command to start a mock model server as well, so the stack runs offline.
-- Set `BORRILD_IMAGE=ghcr.io/tsurgcom/borrild:1.1.2` in `.env` to use the published image instead of building one.
+- To run the stack offline, set `BORRIL_MODEL=mock/canned` in `.env` and add `--profile test` to the last command, which starts a mock model server.
+- To use the published image instead of building one, set `BORRILD_IMAGE=ghcr.io/tsurgcom/borrild:1.1.2` in `.env`.
 
 The daemon's config reads the Postgres password from a Docker secret, so it stays out of the config file, the environment and the process list:
 
@@ -262,13 +579,11 @@ log_format = "json"
 log_level = "warn,borrild=info"
 ```
 
-The `borrild` service runs with a read-only root filesystem, a `tmpfs` on `/tmp`, `cap_drop: [ALL]` and `no-new-privileges`, and waits for Postgres to report healthy before it starts:
+Both services run with a read-only root filesystem, a `tmpfs` on `/tmp`, `cap_drop: [ALL]` and `no-new-privileges`. Each waits for the health check of the service it needs. The parts that connect them:
 
 ```yaml title="deploy/compose/compose.yaml (excerpt)"
   borrild:
-    image: ${BORRILD_IMAGE:-borril/borrild:dev}
     environment:
-      BORRIL_PROFILE: production
       BORRIL_CONFIG: /etc/borril/borril.toml
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
@@ -278,16 +593,9 @@ The `borrild` service runs with a read-only root filesystem, a `tmpfs` on `/tmp`
       - borril-run:/run/borril
     secrets:
       - postgres_password
-    read_only: true
-    tmpfs:
-      - /tmp
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
-    restart: unless-stopped
 
   app:
     user: "65532:65532"
@@ -300,115 +608,6 @@ The `borrild` service runs with a read-only root filesystem, a `tmpfs` on `/tmp`
         condition: service_healthy
 ```
 
+To run your own application, point the `build` of `app` at its folder, and replace the sample's health check, which looks for a file the sample writes. Keep the rest.
+
 See [Use Postgres](/docs/guides/postgres) for what changes with a Postgres database.
-
-### Node.js application image
-
-To run a TypeScript or JavaScript application beside the daemon, build it on a Node.js image and run it as UID 65532. The second `COPY` brings the [release files](/docs/installation#typescript-sdk) you installed `borril` from:
-
-```dockerfile title="Dockerfile"
-FROM node:24-bookworm-slim
-WORKDIR /opt/app
-COPY package.json package-lock.json ./
-COPY *.tgz ./
-RUN npm ci --omit=dev
-COPY . .
-USER 65532:65532
-CMD ["node", "app.ts"]
-```
-
-In the Compose file, put it in place of the sample `app` service and keep that service's `user`, `BORRIL_SOCKET`, volume and `depends_on`.
-
-## Connecting your application
-
-Pass the socket path to `Agent`. The agent registers itself with the running daemon instead of starting its own:
-
-```python tab="Python" title="app.py"
-import os
-
-from borril import Agent
-
-agent = Agent(
-    name="support",
-    model="openai/gpt-6.3-astra",
-    instructions="You help customers of a small online shop with their orders.",
-    socket=os.environ.get("BORRIL_SOCKET", "/run/borril/borril.sock"),
-)
-
-print(agent.ask("Where is order 1042?", session="user-42"))
-```
-
-```ts tab="TypeScript" title="app.ts"
-import { Agent } from "borril";
-
-const agent = new Agent({
-  name: "support",
-  model: "openai/gpt-6.3-astra",
-  instructions: "You help customers of a small online shop with their orders.",
-  socket: process.env.BORRIL_SOCKET ?? "/run/borril/borril.sock",
-});
-
-console.log(await agent.ask("Where is order 1042?", { session: "user-42" }));
-```
-
-- Give every agent a `name`. The name identifies the agent's stored conversations across restarts and deploys, so a renamed agent starts with no history.
-- Set the API keys where `borrild` runs. With a socket, the daemon's environment decides which providers exist, not your application's.
-
-### Checking the daemon
-
-Before it sends anything, each SDK checks that the socket belongs to the user your application runs as:
-
-| | Python | TypeScript |
-| --- | --- | --- |
-| Owner of the socket file | Checked | Checked, following symbolic links |
-| User of the daemon process | Checked | Not checked: Node.js can't read it |
-| Directory of the socket | Not checked | Refused when every user can write to it, unless its sticky bit is set as on `/tmp` |
-| Socket replaced while connecting | Covered by the process check | Refused |
-
-<Callout type="warn" title="Directories a group can write">
-The TypeScript SDK accepts a socket in a directory its group can write to, so it trusts every member of that group: one of them could swap the socket for the moment your application connects. Keep the socket's directory at mode `0700`, as the systemd unit does, or `0750`.
-</Callout>
-
-If the daemon runs as another user and lets yours in with `--allow-uid`, name the daemon's user ID, here 990:
-
-```python tab="Python"
-agent = Agent(
-    name="support",
-    model="openai/gpt-6.3-astra",
-    socket="/run/borril/borril.sock",
-    trusted_daemon_uid=990,
-)
-```
-
-```ts tab="TypeScript"
-const agent = new Agent({
-  name: "support",
-  model: "openai/gpt-6.3-astra",
-  socket: "/run/borril/borril.sock",
-  trustedDaemonUid: 990,
-});
-```
-
-### Several processes
-
-One process connects as the host, which registers the agents and runs their tools. Other processes, such as extra web workers, connect as clients or observers. [Embed Borril in a web app](/docs/guides/web-apps) shows how to share one agent across requests.
-
-### Admin scripts
-
-To talk to the daemon without defining an agent, such as from an admin script, create a `BorrilClient` for the socket and connect it:
-
-```python tab="Python"
-from borril import BorrilClient
-
-client = BorrilClient.connect_uds("/run/borril/borril.sock")
-await client.connect()
-```
-
-```ts tab="TypeScript"
-import { BorrilClient } from "borril";
-
-const client = BorrilClient.connectUds("/run/borril/borril.sock");
-await client.connect();
-```
-
-See `BorrilClient` in the [Python](/docs/reference/python/client) or [TypeScript](/docs/reference/typescript/client) reference for its methods.

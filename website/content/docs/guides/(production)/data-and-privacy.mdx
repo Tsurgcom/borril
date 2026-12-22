@@ -28,6 +28,7 @@ let deleted = runtime.delete_key("user-42").await?;
 | Pending approvals and suspended turns | database | deletion |
 | Schedules and proactive wakes | database | deletion; retention prunes finished ones |
 | Vault memories and their search index | database | deletion |
+| Notebook documents | database | deletion |
 | Artifacts the agent produced | database | deletion, retention |
 | Durable events for watchers | database | deletion, retention |
 | Traces: model, tokens and cost of every call | database | deletion, retention (never the last 24 hours) |
@@ -68,7 +69,7 @@ for report in &deleted {
 
 The call deletes the session with that key in every agent the daemon has registered, and in every agent the database still holds data for, not only the agent you call it on.
 
-It returns one report for each session that had data:
+It returns one report for each session that had data<Language only="rust">, as an `InstanceDeletion`</Language>:
 
 ```python tab="Python" title="Output"
 [{'instance_id': 'support:user-42', 'existed': True, 'history_entries': 4,
@@ -101,7 +102,7 @@ Forks (`Session.fork`) and sessions copied to another key are independent, and a
 
 ### Deleting one session
 
-To delete one session only, call `delete()` on it, or `delete_instance` in Rust:
+To delete one session only, call `delete()` on it:
 
 ```python tab="Python"
 await agent.session("user-42").delete()
@@ -109,6 +110,10 @@ await agent.session("user-42").delete()
 
 ```ts tab="TypeScript"
 await agent.session("user-42").delete();
+```
+
+```rust tab="Rust"
+runtime.session("support", "user-42").delete().await?;
 ```
 
 ### Deletion steps
@@ -158,6 +163,7 @@ if let Some(export) = runtime.export_instance(&id).await? {
 ```
 
 - The export holds the session's state, full history, messages, events, memories, schedules, artifacts with their content and traces, and the same for each subagent, as JSON-serialisable data.
+- Notebook documents aren't included. If your agent uses a notebook, read them through the session: list the documents, then get each one.
 - Files a plugin keeps outside the store, such as a sandbox workspace, aren't included.
 - Export is per session. Repeat it for each agent that holds data for the user.
 

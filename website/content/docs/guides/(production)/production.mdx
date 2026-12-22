@@ -18,12 +18,22 @@ borrild --profile production --config /etc/borril/borril.toml
 
 Borril takes the first of these that is set:
 
-1. `borrild --profile production`, or the `profile` setting of `Agent` as `Profile.PRODUCTION` when the SDK starts its own daemon
+1. `borrild --profile production`
 2. The `BORRIL_PROFILE` environment variable
 3. `profile = "production"` in the config file
 4. `development`
 
+<Language only="python typescript">
+
+If the SDK starts the daemon for you, pass `Profile.PRODUCTION` as the `profile` of `Agent`. It counts as the flag.
+
+</Language>
+
+<Language only="rust">
+
 A Rust host that embeds the runtime calls `RuntimeBuilder::profile(Profile::Production)`. The builder doesn't read `BORRIL_PROFILE` itself. Call `borril_runtime::resolve_profile` if you want the environment to decide.
+
+</Language>
 
 ## Differences between the profiles
 
@@ -131,9 +141,29 @@ let agent = AgentDef::new("release-notes")
 
 A limit has three states:
 
-- **Unset** (`None` in Python, `null` or left out in TypeScript, `Limit::Unset` in Rust, a key left out of the config file): the profile fills it in when the agent registers. The same code gets development limits on a laptop and production caps in production.
-- **Unlimited** (`UNLIMITED` in Python and TypeScript, `Limit::Unlimited` in Rust, `"unlimited"` in the config file and in flags): explicitly no cap, even in production.
-- **A value**: that cap. Money is in dollars in Python, TypeScript, config files and flags, and in micro-dollars (`Limit::At(3_000_000)` is $3) in Rust.
+- **Unset**: the profile fills it in when the agent registers. The same code gets development limits on a laptop and production caps in production.
+- **Unlimited**: explicitly no cap, even in production.
+- **A value**: that cap.
+
+<Language only="python">
+
+`None` leaves a limit unset, and `UNLIMITED` lifts it. Money is in dollars.
+
+</Language>
+
+<Language only="typescript">
+
+Leave a limit out, or pass `null`, to keep it unset. `UNLIMITED` lifts it. Money is in dollars.
+
+</Language>
+
+<Language only="rust">
+
+The states are `Limit::Unset`, `Limit::Unlimited` and `Limit::At`. Money is in micro-dollars: `Limit::At(3_000_000)` is $3.
+
+</Language>
+
+In the config file and in flags, `"unlimited"` lifts a limit, and money is in dollars.
 
 `max_concurrent_subagents` and the wrap-up settings take no `"unlimited"`. `wrap_up_allowance_usd = 0` stops a turn strictly at its spend cap.
 
@@ -162,7 +192,17 @@ When a user is over the cap, Borril refuses their new turns:
 - A one-off schedule that comes due meanwhile waits, and fires once the cap allows it.
 - A repeating schedule skips that firing.
 
-In Python and TypeScript, catch `BorrilDailyLimitError` and show its message to the user. In Rust, a refused turn returns `RuntimeError::DailySpendLimitReached`.
+<Language only="python typescript">
+
+Catch `BorrilDailyLimitError` and show its message to the user:
+
+</Language>
+
+<Language only="rust">
+
+A refused turn returns `RuntimeError::DailySpendLimitReached`. Its message is written for the user.
+
+</Language>
 
 ```python tab="Python"
 from borril import BorrilDailyLimitError
@@ -191,7 +231,7 @@ daily limit reached for user 'user-42': spent $5.20 of $5 in the last 24 hours, 
 
 ### Per-user caps
 
-Give a user a different cap, such as for a paid tier, with `set_daily_spend_cap` (`setDailySpendCap`). Pass `None` or `null` to remove the override, so the daemon's limit applies again.
+Give a user a different cap, such as for a paid tier. The third call below removes an override, so the configured limit applies to that user again:
 
 ```python tab="Python"
 from borril import UNLIMITED
@@ -244,7 +284,7 @@ Production checks at startup, and again each time an agent registers, for proble
 | The `allow_all` permission mode | `production profile: the allow_all permission mode runs every tool call without asking or judging; confirm it with --confirm-allow-all, …` | Confirm it, or use another mode. |
 
 - The model checks cover every role an agent uses: the main model, the fallback, the utility model, switchable models and the permission judge.
-- In Python and TypeScript, a refused registration raises `BorrilRpcError` with the message above. In Rust, it returns `RuntimeError::Validation`.
+- A refused registration fails with the message above, as `BorrilRpcError` in the Python and TypeScript SDKs and as `RuntimeError::Validation` in Rust.
 - [Models and providers](/docs/guides/models-and-providers) shows how to add a model and its pricing to the catalog.
 
 <Callout type="warn" title="allow_all">
@@ -255,10 +295,10 @@ A session stored in `allow_all` runs as `ask` under an unconfirmed production da
 
 ## Checking the setup with `borril doctor`
 
-Use `borril doctor` to see every effective limit and where it came from. It reads the same config file and environment as `borrild`, so point it at the production database and profile:
+Use `borril doctor` to see every effective limit and where it came from. Point it at the production config file, profile and database:
 
 ```bash
-BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile production --db /var/lib/borril/borril.db
+borril doctor --config /etc/borril/borril.toml --profile production --db /var/lib/borril/borril.db
 ```
 
 ```text title="Output"
@@ -268,7 +308,7 @@ borril 1.1.2 (protocol 0.18)
   profile    production (from flag)
   config     /etc/borril/borril.toml
   db         /var/lib/borril/borril.db (from --db)
-  schema     v19 (this build v19, up to date)
+  schema     v22 (this build v22, up to date)
   sandbox    bwrap at /usr/bin/bwrap
   …
 
@@ -285,15 +325,10 @@ limits (production)
   wrap_up_notice_amounts         false                 built-in
   switch_confirm_context_tokens  100000                built-in
   turn_spend_ceiling             $7.50                 spend per turn + wrap-up allowance
-
-providers
-  anthropic   ready  ANTHROPIC_API_KEY=set ANTHROPIC_BASE_URL=unset
-  openai      off    OPENAI_API_KEY=unset OPENAI_BASE_URL=unset
   …
 ```
 
-- It names credentials but never shows them.
-- It exits 1 when a check fails.
-- Add `--json` for a machine-readable report.
+- It exits 1 when a check fails. Add `--json` for a machine-readable report.
+- Its `providers` section lists the keys stored for the `borril` command, not the daemon's. For those, read `env_providers` in the daemon's [`listening on` line](/docs/guides/deployment#running-the-daemon).
 
 [borril doctor](/docs/cli/doctor) explains every line.

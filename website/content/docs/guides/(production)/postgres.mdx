@@ -20,7 +20,7 @@ borrild --profile production \
 Postgres support is a Cargo feature, `postgres`. The `ghcr.io/tsurgcom/borrild` image is built with it. If you build `borrild` yourself, enable it:
 
 ```bash
-cargo install borrild --features postgres
+cargo install --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borrild --features postgres
 ```
 
 A `borrild` built without it refuses a Postgres URL at startup:
@@ -29,12 +29,16 @@ A `borrild` built without it refuses a Postgres URL at startup:
 postgres://borril@db.internal/borril: this borrild was built without PostgreSQL support (cargo feature `postgres`)
 ```
 
+<Language only="rust">
+
 Rust hosts that embed the runtime enable the feature on `borril-runtime`:
 
 ```toml title="Cargo.toml"
 [dependencies]
-borril-runtime = { version = "1.0", features = ["postgres"] }
+borril-runtime = { git = "https://github.com/Tsurgcom/borril.git", tag = "v1.1.2", features = ["postgres"] }
 ```
+
+</Language>
 
 ## Connection
 
@@ -67,9 +71,13 @@ sandbox_root = "/var/lib/borril/sandbox"
 - A trailing newline is ignored.
 - Error messages about the connection never contain the password.
 
+<Language only="rust">
+
 ### Pool size
 
 `PostgresOptions::max_connections` sets the pool size, 8 by default.
+
+</Language>
 
 ## Schemas
 
@@ -94,6 +102,8 @@ CREATE SCHEMA support_desk AUTHORIZATION borril_support;
 ALTER ROLE borril_support SET search_path = support_desk;
 ```
 
+<Language only="rust">
+
 A Rust host can name the schema directly with `PostgresOptions::schema`. Borril creates the schema when it is missing, and the name follows the `--db-schema` rule.
 
 ```rust
@@ -115,6 +125,8 @@ let runtime = BorrilRuntime::builder()
     .build()
     .await?;
 ```
+
+</Language>
 
 ### One daemon per schema
 

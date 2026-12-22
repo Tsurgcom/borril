@@ -14,9 +14,7 @@ See what an upgrade would change, without changing anything:
 borrild upgrade --db /var/lib/borril/borril.db --check
 ```
 
-Use [borril upgrade](/docs/cli/upgrade) to replace the CLI and daemon and update the Python SDK. It migrates the local project databases managed by `borril agent` unless you pass `--skip-databases`. For a separate production database, follow the `borrild upgrade` steps below.
-
-For the TypeScript SDK, install the [newer package](/docs/installation#typescript-sdk) in each project. It brings its own `borril` and `borrild`, so `borril upgrade` refuses to run from inside `node_modules`.
+This page is about a database your own `borrild` or application uses. On your own machine, [borril upgrade](/docs/cli/upgrade) replaces the command line tools and upgrades the databases of `borril agent`.
 
 ## Upgrade rules
 
@@ -24,13 +22,13 @@ For the TypeScript SDK, install the [newer package](/docs/installation#typescrip
 - **Production refuses an older database** and names the command to run:
 
   ```text
-  /var/lib/borril/borril.db has schema version 18 and this build uses 19; it is not upgraded on open here: run borrild upgrade --db /var/lib/borril/borril.db (add --check to see the steps first), then start again
+  /var/lib/borril/borril.db has schema version 21 and this build uses 22; it is not upgraded on open here: run borrild upgrade --db /var/lib/borril/borril.db (add --check to see the steps first), then start again
   ```
 
 - **Nothing opens a newer database.** A build refuses a database written by a newer Borril, whether it opens it writable or read-only:
 
   ```text
-  … has schema version 20, newer than this build's 19: it was written by a newer Borril, so upgrade Borril to use it
+  … has schema version 23, newer than this build's 22: it was written by a newer Borril, so upgrade Borril to use it
   ```
 
 - **Borril never downgrades.** To roll back, restore the backup taken before the upgrade and run the older build with it.
@@ -55,10 +53,10 @@ borrild upgrade --db /var/lib/borril/borril.db --check
 
 ```text title="Output"
 database: /var/lib/borril/borril.db
-schema version: 18
-this build: 19
+schema version: 21
+this build: 22
 pending steps:
-  v19: …
+  v22: per-instance notebook documents, so agents can persist, edit, search, and pin UTF-8 text documents inside the store
 nothing changed (--check)
 ```
 
@@ -86,12 +84,12 @@ borrild upgrade --db /var/lib/borril/borril.db
 
 ```text title="Output"
 database: /var/lib/borril/borril.db
-schema version: 18
-this build: 19
+schema version: 21
+this build: 22
 pending steps:
-  v19: …
-backup: /var/lib/borril/borril.db.v18.bak (verified)
-upgraded from 18 to 19; integrity, foreign keys and schema shape checked
+  v22: per-instance notebook documents, so agents can persist, edit, search, and pin UTF-8 text documents inside the store
+backup: /var/lib/borril/borril.db.v21.bak (verified)
+upgraded from 21 to 22; integrity, foreign keys and schema shape checked
 ```
 
 - The command reads `--config`, `--profile` and `BORRIL_DB` like the daemon, so with a config file you can leave out `--db`.
@@ -106,7 +104,27 @@ systemctl start borrild
 borril doctor --profile production --db /var/lib/borril/borril.db
 ```
 
-`borril doctor` reports `schema v19 (this build v19, up to date)`.
+`borril doctor` reports `schema v22 (this build v22, up to date)`.
+</Step>
+
+<Step>
+### Upgrade the SDK in your application
+
+Your application reconnects to the new daemon by itself, so this can wait for your next deploy. An older SDK works with a newer daemon while their [protocol versions](#sdk-and-daemon-versions) overlap.
+
+```bash tab="Python"
+uv add --upgrade borril
+```
+
+```bash tab="TypeScript"
+npm install ./borril-VERSION.tgz ./borril-linux-x64-VERSION.tgz
+```
+
+<Language only="typescript">
+
+The package is not on npm yet, so download both files from the [release](https://github.com/Tsurgcom/borril/releases) you upgraded to. [Installation](/docs/installation#typescript-sdk) has the file for ARM64.
+
+</Language>
 </Step>
 </Steps>
 
@@ -123,7 +141,7 @@ On SQLite, `borrild upgrade`:
 It refuses to overwrite an existing backup, because that file may be the only copy of an earlier state:
 
 ```text
-/var/lib/borril/borril.db.v18.bak already exists, so the upgrade would overwrite an earlier backup; move it away and try again
+/var/lib/borril/borril.db.v21.bak already exists, so the upgrade would overwrite an earlier backup; move it away and try again
 ```
 
 ### Postgres
@@ -134,6 +152,8 @@ On Postgres, the steps run in one transaction under a migration lock. Borril can
 PostgreSQL: the steps run in one transaction under the migration lock; take a backup with pg_dump first, because nothing here copies the data
 ```
 
+<Language only="rust">
+
 ### Rust hosts
 
 A Rust host that opens a store directly chooses the policy:
@@ -141,13 +161,15 @@ A Rust host that opens a store directly chooses the policy:
 - `SqliteOptions::upgrade` and `PostgresOptions::upgrade` take `UpgradePolicy::Automatic` (the default) or `UpgradePolicy::Explicit`.
 - `SqliteStore::upgrade_file` and `PostgresStore::upgrade` do what `borrild upgrade` does.
 
+</Language>
+
 ## Rolling back
 
 If the new release misbehaves after an upgrade:
 
 1. Stop the new daemon.
 2. Move the upgraded database aside and put the backup in its place.
-   - For SQLite, the backup is a complete database file: copy `borril.db.v18.bak` to `borril.db`, and remove any `borril.db-wal` and `borril.db-shm` files left beside it.
+   - For SQLite, the backup is a complete database file: copy `borril.db.v21.bak` to `borril.db`, and remove any `borril.db-wal` and `borril.db-shm` files left beside it.
    - For Postgres, restore your `pg_dump`.
 3. Start the old build.
 
@@ -161,7 +183,7 @@ The upgrade backups cover upgrades only. Back up on a schedule as well.
 
 ### What to back up
 
-- The database holds all of Borril's state: conversations, approvals, schedules, memories and spend.
+- The database holds all of Borril's state: conversations, approvals, schedules, memories, notebooks and spend.
 - The sandbox directory (`--sandbox-root`) holds agents' sandbox workspaces. Back it up too if your agents keep work there.
 
 ### SQLite
