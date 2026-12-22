@@ -127,3 +127,14 @@ The arguments are:
 The sweep prints a JSON report. A watchdog aborts it before the process exceeds its memory limit or the machine runs low on memory or disk.
 
 The test suites also enforce the write budget it measures. `borril-runtime/tests/it/disk_writes.rs` (SQLite) and `borril-runtime/tests/postgres_writes.rs` (Postgres) check the per-turn write budget and that an idle fleet writes nothing.
+
+## Fleet benchmarks
+
+`benchmarks/harness/` measures Borril against a model server that behaves like a real one, inside a memory and CPU limit the size of a small server:
+
+- `borril-eval/examples/sim_model.rs` serves the OpenAI Responses API with realistic delays, token streams, tool calls and faults such as rate limits and dropped connections.
+- `borril-plugins/examples/fleet_host.rs` hosts many sandboxed agents in one process.
+- `fleet.py` runs a fleet in its own cgroup, with the simulator outside it, and reports memory, CPU and turn times.
+- `burst.py` sends a burst of sessions through `borrild`, and checks what survives a `SIGKILL`.
+
+Results and their method are in the repository under `benchmarks/`.
