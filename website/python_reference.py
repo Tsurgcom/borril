@@ -208,8 +208,13 @@ def sections(obj):
         if "\n\n" in init:
             doc += "\n\n" + init.split("\n\n", 1)[1]
     parts = re.split(rf"(?m)^({'|'.join(SECTIONS)}):[ \t]*\n", doc)
-    blocks = [(k, textwrap.dedent(v).strip()) for k, v in zip(parts[1::2], parts[2::2])]
-    return parts[0].strip(), sorted(blocks, key=lambda pair: SECTIONS.index(pair[0]))
+    intro, blocks = [parts[0].strip()], []
+    for section, text in zip(parts[1::2], parts[2::2]):
+        body, *rest = re.split(r"\n(?=\S)", text, maxsplit=1)
+        intro += rest
+        blocks.append((section, textwrap.dedent(body).strip()))
+    blocks.sort(key=lambda pair: SECTIONS.index(pair[0]))
+    return "\n\n".join(text.strip() for text in intro), blocks
 
 
 def described(body):

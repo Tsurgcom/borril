@@ -99,6 +99,21 @@ class PythonReferenceTests(unittest.TestCase):
             with self.subTest(code):
                 self.assertEqual(reference.prose(code), code)
 
+    def test_text_after_a_section_stays_out_of_it(self):
+        doc = """Settings.
+
+        Attributes:
+            network: Use the network.
+            cpu_secs: Seconds of CPU time.
+
+        Read the files afterwards.
+        """
+        with patch.object(reference.sdk.Sandbox, "__doc__", doc):
+            body = bodies()["Sandbox"]
+        self.assertIn("| `network` | `bool` | Use the network. |", body)
+        self.assertRegex(body, r"\| `cpu_secs` \| .* \| Seconds of CPU time. \|")
+        self.assertIn("Settings.\n\nRead the files afterwards.", body)
+
     def test_a_generator_shows_what_it_yields(self):
         self.assertIn(
             "**Yields** [`BorrilEvent`](ref:BorrilEvent)",
