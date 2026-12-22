@@ -1,8 +1,10 @@
+import handwritten from "@fontsource/nothing-you-could-do/files/nothing-you-could-do-latin-400-normal.woff2?url";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { DynamicCodeBlock } from "fumadocs-ui/components/dynamic-codeblock";
 import { Tab, Tabs } from "fumadocs-ui/components/tabs";
 import { HomeLayout } from "fumadocs-ui/layouts/home";
 import type { ReactNode } from "react";
+import { FleetMemory } from "@/components/benchmark";
 import styles from "@/components/home.module.css";
 import {
   FleetAnimation,
@@ -33,9 +35,20 @@ export const Route = createFileRoute("/")({
       { name: "twitter:title", content: siteTitle },
       { name: "twitter:description", content: siteDescription },
     ],
+    links: [
+      {
+        rel: "preload",
+        href: handwritten,
+        as: "font",
+        type: "font/woff2",
+        crossOrigin: "anonymous",
+      },
+    ],
   }),
   component: HomePage,
 });
+
+const benchmarkUrl = `${githubUrl}/blob/master/benchmark/results.md`;
 
 const python = `from borril import Agent
 
@@ -133,36 +146,47 @@ function HomePage() {
       <div className="text-lg tabular-nums">
         <section id="top" className={styles.hero}>
           <div className="mx-auto max-w-6xl px-6">
-            <h1 className="flex items-start gap-[0.12em] font-display text-[clamp(min(25vw,6rem),11vw,10rem)] leading-[0.8]">
-              Borril
-              <span className="mt-[0.45em] font-serif text-[clamp(1.125rem,2vw,1.75rem)] leading-none text-fd-muted-foreground">
-                {appVersion}
+            <h1 className="font-display text-[clamp(3.25rem,8vw,6.25rem)] leading-[0.88]">
+              The world’s <span className={styles.lightest}>lightest</span>{" "}
+              harness
+              <span className="block text-fd-muted-foreground">
+                (that scales)
               </span>
             </h1>
-            <p className="mt-6 max-w-2xl text-balance text-2xl leading-snug md:text-[1.7rem]">
-              A runtime for durable AI agents in Python and Rust.
-            </p>
-            <p className="mt-4 max-w-xl text-pretty leading-relaxed">
-              Borril is the infrastructure behind AI agents in production. It
-              gives you the toolkit to deploy capable agents to every one of
-              your users without compromising on quality.
-            </p>
-            <p className="mt-3 max-w-xl text-pretty leading-relaxed">
-              The same runtime can power a conversation, a chain of tasks or a
-              workflow with several agents working in parallel. When a session
-              goes idle, Borril frees its memory and keeps its progress in your
-              database.
-            </p>
-            <div className="mt-7 flex flex-wrap items-center gap-6">
-              <DocLink
-                to="/docs/quickstart"
-                className="rounded-sm bg-fd-primary px-4 py-2 font-medium text-fd-primary-foreground hover:opacity-90"
-              >
-                Quickstart
-              </DocLink>
-              <Link to="/docs" className={action}>
-                Documentation
-              </Link>
+            <div className="mt-10 grid gap-x-16 gap-y-12 lg:grid-cols-2">
+              <div>
+                <p className="max-w-xl text-pretty text-xl leading-snug md:text-2xl">
+                  Borril runs durable AI agents inside your product, from Python
+                  or Rust. A thousand of them, each with a sandboxed shell, fit
+                  in 292 MiB.
+                </p>
+                <p className="mt-4 max-w-xl text-pretty leading-relaxed">
+                  Give every user their own agent. When one goes idle, Borril
+                  frees its memory and keeps its progress in your database.
+                </p>
+                <div className="mt-7 flex flex-wrap items-center gap-6">
+                  <DocLink
+                    to="/docs/quickstart"
+                    className="rounded-sm bg-fd-primary px-4 py-2 font-medium text-fd-primary-foreground hover:opacity-90"
+                  >
+                    Quickstart
+                  </DocLink>
+                  <Link to="/docs" className={action}>
+                    Documentation
+                  </Link>
+                  <span className="text-base text-fd-muted-foreground">
+                    {appVersion}
+                  </span>
+                </div>
+              </div>
+              <FleetMemory>
+                Peak memory on 2 CPU cores, with every agent running shell
+                commands for the same simulated model. Borril also sandboxes
+                them.{" "}
+                <a href={benchmarkUrl} className={action}>
+                  Results and method
+                </a>
+              </FleetMemory>
             </div>
           </div>
         </section>

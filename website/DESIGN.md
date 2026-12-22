@@ -11,6 +11,7 @@ Use **Borril** in Jersey 10 with a capital B and lowercase remaining letters. Re
 | Role                                        | Typeface             | Treatment                                          |
 | ------------------------------------------- | -------------------- | -------------------------------------------------- |
 | Wordmark, page title, section heading       | Jersey 10            | Regular 400, normal tracking, tight line height    |
+| One word of the homepage headline           | Nothing You Could Do | Teal, tilted, one use on the whole site            |
 | Prose, navigation, buttons, diagram labels  | Finlandica Text      | Regular for reading, medium for emphasis           |
 | Code, keys, commands, protocol fields       | JetBrains Mono       | Preserve case, punctuation and spacing             |
 | Changing counts and aligned numeric columns | Surrounding typeface | Apply `tabular-nums` so adjacent labels stay still |
@@ -35,7 +36,7 @@ Use the semantic tokens in components. Pair filled actions with `fd-primary-fore
 
 The [homepage](src/routes/index.tsx) has three horizons. Each one has a job.
 
-- [Relay](public/relay.png) grounds the introduction. Mirror it so the tower sits to the right. Leave clear sky behind the copy and keep the ridge below the actions.
+- [Relay](public/relay.png) grounds the introduction. Mirror it so the tower sits to the right. Leave clear sky behind the copy and the benchmark, and keep the ridge below both.
 - [Signal](public/signal.png) gives the eye a rest between explanations. Let it span the viewport.
 - [Tide](public/tide.png) closes the page. Reserve space below the footer links for the sun and the water.
 
@@ -58,6 +59,10 @@ Choose the component by the question the reader needs answered. See [flow.tsx](s
 | Which part decides and which performs I/O? | `DecisionSplitDiagram`        | A boundary with labelled inputs and effects             |
 
 Keep flow descriptions at 0.875rem and labels close to 0.94rem. Use the dotted connector for sequence. Keep identifiers selectable and allow long names to wrap. Reserve fenced blocks for code and terminal output.
+
+## Benchmark
+
+The introduction shows one measurement, [FleetMemory](src/components/benchmark.tsx), beside the copy. It compares many agents, because that is the headline's claim: a single `fx` agent is as light as a single Borril agent. Borril's bar is solid teal and the others are dithered like the landscape. Take every figure from [the benchmark results](../benchmark/results.md), link to them, and state in the caption what was measured and how the isolation differs. When a new result changes the order, change the headline too.
 
 ## Motion
 

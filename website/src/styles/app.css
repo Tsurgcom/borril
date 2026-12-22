@@ -109,6 +109,14 @@
 }
 
 @font-face {
+  font-family: "Nothing You Could Do";
+  font-display: block;
+  font-weight: 400;
+  src: url("@fontsource/nothing-you-could-do/files/nothing-you-could-do-latin-400-normal.woff2")
+    format("woff2");
+}
+
+@font-face {
   font-family: "Jersey 10 Fallback";
   src:
     local("Arial"), local("ArialMT"), local("Liberation Sans"),
@@ -170,6 +178,7 @@
   --font-finlandica:
     "Finlandica Text", "Finlandica Text Fallback", Arial, sans-serif;
   --font-jersey: "Jersey 10", "Jersey 10 Fallback", monospace;
+  --font-handwritten: "Nothing You Could Do", cursive;
   --font-jetbrains:
     "JetBrains Mono Variable", "JetBrains Mono Fallback", ui-monospace,
     monospace;

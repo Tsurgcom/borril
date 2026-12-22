@@ -73,4 +73,4 @@ Write "Borril" in prose, and `borril` and `borrild` in code formatting for the c
 
 - Anything not in the released code: future features, ideas and roadmaps.
 - Work in progress, internal branches and instructions for contributors, unless the page is about contributing.
-- Comparisons with other products by name, outside the Why Borril pages.
+- Comparisons with other products by name, outside the Why Borril pages and the homepage benchmark.

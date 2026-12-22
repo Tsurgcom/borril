@@ -9,6 +9,7 @@
         "@fontsource-variable/jetbrains-mono": "^5.3.1",
         "@fontsource/finlandica-text": "^5.3.1",
         "@fontsource/jersey-10": "^5.3.1",
+        "@fontsource/nothing-you-could-do": "^5",
         "@modelcontextprotocol/server": "^2.6.0",
         "@tanstack/react-router": "1.170.46",
         "@tanstack/react-start": "1.170.0",
@@ -116,6 +117,8 @@
     "@fontsource/finlandica-text": ["@fontsource/finlandica-text@5.3.1", "", {}, "sha512-gkYiK3GDaBPQfAfe+O+f/SrtGLoaZ+zyfA4sufLMTvVOELGjJLg+IaxIIL21Vwx++riRdNds620QoS79+XdA/A=="],
 
     "@fontsource/jersey-10": ["@fontsource/jersey-10@5.3.1", "", {}, "sha512-tJhUYIMt3QXXpifrnu30Vd3INe4Pp6ReY8oNITJeNDXlyyN+BXGclkRDnvBHpfaMonF1LDol3uWXaNuYxii2Uw=="],
+
+    "@fontsource/nothing-you-could-do": ["@fontsource/nothing-you-could-do@5.3.1", "", {}, "sha512-jaN/vy/F15SgAJoCnq0R+cnNu2zKIAm8NHUrLx2SMtoQA1By5w+Iq9CuumUhgaw92Nkr9rE1kcwgl6zeStWuaA=="],
 
     "@fuma-translate/react": ["@fuma-translate/react@1.0.2", "", { "peerDependencies": { "@types/react": "*", "react": "^19.2.0", "react-dom": "^19.2.0" }, "optionalPeers": ["@types/react"] }, "sha512-uOiOtBx3nRXR8Nu1GzBf1tApgF1FErDBTHxRIAQeyQdyOoZbrNRN6H4kDCWObY4qyGeGbHydG0DHzgeUgFDMIw=="],
 
