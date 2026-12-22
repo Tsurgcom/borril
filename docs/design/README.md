@@ -40,6 +40,7 @@ The store contract, Postgres locking, write scaling, deletion and schema upgrade
 - [Every store capability is required, and one suite defines it](stores.md#every-store-capability-is-required-and-one-suite-defines-it)
 - [Postgres keeps the fence in row locks](stores.md#postgres-keeps-the-fence-in-row-locks)
 - [Writes scale with new data, and hibernated agents write nothing](stores.md#writes-scale-with-new-data-and-hibernated-agents-write-nothing)
+- [SQLite commits share a sync](stores.md#sqlite-commits-share-a-sync)
 - [Deleting a user's data stops everything first, then forgets in one transaction](stores.md#deleting-a-users-data-stops-everything-first-then-forgets-in-one-transaction)
 - [Deleting an agent deletes its stored sessions, never its definition](stores.md#deleting-an-agent-deletes-its-stored-sessions-never-its-definition)
 - [Schema upgrades are backed up, explicit in production, and never go backwards](stores.md#schema-upgrades-are-backed-up-explicit-in-production-and-never-go-backwards)
@@ -63,6 +64,7 @@ Actors, schedules, proactive wakes, plugins, memory, busy messages, commands and
 - [Messages that arrive while the agent is busy](runtime.md#messages-that-arrive-while-the-agent-is-busy)
 - [Slash commands are a per-template registry, recognised only where the host says so](runtime.md#slash-commands-are-a-per-template-registry-recognised-only-where-the-host-says-so)
 - [Sessions get an opt-in store-backed notebook](runtime.md#sessions-get-an-opt-in-store-backed-notebook)
+- [Event channels hold only unread events](runtime.md#event-channels-hold-only-unread-events)
 
 ## [Permissions](permissions.md)
 

@@ -9,6 +9,7 @@ use crate::compaction::{
     transcript_retry_target,
 };
 use crate::context::ActorContext;
+use crate::event_channel;
 use crate::events::{
     AgentEvent, AttachmentSummary, GapChannel, MessageSource, SequencedAgentEvent,
     host_event_turn_id,
@@ -59,7 +60,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, broadcast, mpsc, oneshot};
+use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -116,18 +117,18 @@ pub(crate) type HostEventObserver = Arc<dyn Fn(&HostEvent) + Send + Sync>;
 #[derive(Clone)]
 pub struct EventBus {
     seq: Arc<AtomicU64>,
-    pub host_tx: broadcast::Sender<SequencedHostEvent>,
-    pub delta_tx: broadcast::Sender<TextDeltaEvent>,
-    pub agent_tx: broadcast::Sender<SequencedAgentEvent>,
+    pub host_tx: event_channel::Sender<SequencedHostEvent>,
+    pub delta_tx: event_channel::Sender<TextDeltaEvent>,
+    pub agent_tx: event_channel::Sender<SequencedAgentEvent>,
     observer: Option<HostEventObserver>,
     relay: Option<Box<EventBus>>,
 }
 
 impl EventBus {
     pub fn new() -> Self {
-        let (host_tx, _) = broadcast::channel(256);
-        let (delta_tx, _) = broadcast::channel(512);
-        let (agent_tx, _) = broadcast::channel(512);
+        let (host_tx, _) = event_channel::channel(256);
+        let (delta_tx, _) = event_channel::channel(512);
+        let (agent_tx, _) = event_channel::channel(512);
         Self {
             seq: Arc::new(AtomicU64::new(1)),
             host_tx,
@@ -254,7 +255,7 @@ impl Default for EventBus {
 }
 
 pub struct AgentEventSubscription {
-    pub rx: broadcast::Receiver<SequencedAgentEvent>,
+    pub rx: event_channel::Receiver<SequencedAgentEvent>,
     _watch: Option<crate::watch::WatchGuard>,
 }
 
@@ -262,11 +263,11 @@ impl AgentEventSubscription {
     pub async fn recv(&mut self) -> Option<AgentEvent> {
         match self.rx.recv().await {
             Ok(ev) => Some(ev.event),
-            Err(broadcast::error::RecvError::Lagged(missed)) => Some(AgentEvent::Gap {
+            Err(event_channel::RecvError::Lagged(missed)) => Some(AgentEvent::Gap {
                 missed,
                 channel: GapChannel::Events,
             }),
-            Err(broadcast::error::RecvError::Closed) => None,
+            Err(event_channel::RecvError::Closed) => None,
         }
     }
 }
@@ -354,11 +355,11 @@ impl TurnEventSubscription {
 }
 
 pub struct EventSubscription {
-    pub host_rx: broadcast::Receiver<SequencedHostEvent>,
-    pub delta_rx: broadcast::Receiver<TextDeltaEvent>,
+    pub host_rx: event_channel::Receiver<SequencedHostEvent>,
+    pub delta_rx: event_channel::Receiver<TextDeltaEvent>,
     /// Rich events in the same sequence as the host and delta events, for consumers that
     /// forward what only [`AgentEvent`] carries, such as tool progress and usage.
-    pub agent_rx: broadcast::Receiver<SequencedAgentEvent>,
+    pub agent_rx: event_channel::Receiver<SequencedAgentEvent>,
     buffered_host: Option<SequencedHostEvent>,
     buffered_delta: Option<TextDeltaEvent>,
     missed_events: u64,
@@ -411,7 +412,7 @@ impl EventSubscription {
                         self.buffered_delta = Some(d);
                         return Some(LiveStreamItem::Event(LiveStreamEvent::Host(pending.event)));
                     }
-                    Err(broadcast::error::TryRecvError::Lagged(missed)) => {
+                    Err(event_channel::TryRecvError::Lagged(missed)) => {
                         self.missed_events = self.missed_events.saturating_add(missed);
                         self.buffered_host = Some(pending);
                         return Some(LiveStreamItem::Lagged {
@@ -435,24 +436,24 @@ impl EventSubscription {
                     Ok(d) => {
                         return Some(LiveStreamItem::Event(d.into_live()));
                     }
-                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    Err(event_channel::RecvError::Lagged(missed)) => {
                         self.missed_events = self.missed_events.saturating_add(missed);
                         return Some(LiveStreamItem::Lagged {
                             missed,
                             channel: GapChannel::Delta,
                         });
                     }
-                    Err(broadcast::error::RecvError::Closed) => {
+                    Err(event_channel::RecvError::Closed) => {
                         match self.host_rx.recv().await {
                             Ok(h) => return Some(LiveStreamItem::Event(LiveStreamEvent::Host(h.event))),
-                            Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            Err(event_channel::RecvError::Lagged(missed)) => {
                                 self.missed_events = self.missed_events.saturating_add(missed);
                                 return Some(LiveStreamItem::Lagged {
                                     missed,
                                     channel: GapChannel::Host,
                                 });
                             }
-                            Err(broadcast::error::RecvError::Closed) => return None,
+                            Err(event_channel::RecvError::Closed) => return None,
                         }
                     }
                 },
@@ -460,14 +461,14 @@ impl EventSubscription {
                     Ok(h) => {
                         self.buffered_host = Some(h);
                     }
-                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    Err(event_channel::RecvError::Lagged(missed)) => {
                         self.missed_events = self.missed_events.saturating_add(missed);
                         return Some(LiveStreamItem::Lagged {
                             missed,
                             channel: GapChannel::Host,
                         });
                     }
-                    Err(broadcast::error::RecvError::Closed) => return None,
+                    Err(event_channel::RecvError::Closed) => return None,
                 }
             }
         }

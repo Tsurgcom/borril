@@ -123,3 +123,13 @@ An accepted steer is persisted, fenced by the lease, before the client hears tha
 **Consequences.** Agents without `notebook` enabled pay zero tool-schema tokens, zero Layer 2 bytes, zero Layer 3 diffs and zero store queries. Because proactive checks extend the conversation's cached prefix as a side request, both the frozen Layer 2 `heartbeat.md` and any subsequent Layer 3 `NotebookDiff` entries reach proactive wakes automatically without extra coupling. Inbound upload routing and outbound `send_file` avoid spending prompt or completion tokens on large file contents while keeping credentials masked and artifacts tied to the session's turn lifecycle and erasure.
 
 **Code.** [crates/borril-runtime/src/notebook.rs](../../crates/borril-runtime/src/notebook.rs), [crates/borril-runtime/src/text_edit.rs](../../crates/borril-runtime/src/text_edit.rs), [crates/borril-runtime/src/plugin.rs](../../crates/borril-runtime/src/plugin.rs), [crates/borril-plugins/src/coding/mod.rs](../../crates/borril-plugins/src/coding/mod.rs), [crates/borril-plugins/src/sandbox.rs](../../crates/borril-plugins/src/sandbox.rs), [crates/borril-kernel/src/frame.rs](../../crates/borril-kernel/src/frame.rs), [crates/borril-kernel/src/step.rs](../../crates/borril-kernel/src/step.rs), [crates/borrild/src/server.rs](../../crates/borrild/src/server.rs), [sdk/python/borril/agent.py](../../sdk/python/borril/agent.py)
+
+## Event channels hold only unread events
+
+**Decision.** Each loaded instance broadcasts its events through a channel of our own that behaves like `tokio::sync::broadcast` but allocates a slot only while some subscriber has yet to read an event.
+
+**Why.** Tokio's channel allocates its full capacity up front. A loaded instance has six, plus one per followed instance in `borrild`, which came to about 0.5 MiB for an agent doing nothing but waiting for its model. That was nine tenths of the memory of a busy fleet.
+
+**Consequences.** Capacity and lag behaviour are unchanged: a subscriber that falls behind is told how many events it missed. A send takes a short lock. `EventBus` and `EventSubscription` expose `borril_runtime::event_channel` types instead of Tokio's.
+
+**Code.** [crates/borril-runtime/src/event_channel.rs](../../crates/borril-runtime/src/event_channel.rs), [crates/borril-runtime/src/watch.rs](../../crates/borril-runtime/src/watch.rs)

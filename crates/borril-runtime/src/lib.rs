@@ -11,6 +11,7 @@ pub mod compaction;
 pub mod config_file;
 pub mod context;
 mod erasure;
+pub mod event_channel;
 pub mod events;
 pub mod fn_tool;
 pub mod hooks;

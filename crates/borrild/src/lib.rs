@@ -639,6 +639,7 @@ pub async fn run_daemon_with_config(
     state.load_configured_wasm_plugins().await?;
     state.install_hook_router().await;
     server::spawn_proactive_forwarder(&state);
+    server::spawn_memory_release(&state);
     let attach = serve_attach_socket(&state);
 
     let conn_shutdown = CancellationToken::new();
@@ -726,6 +727,7 @@ where
     state.load_configured_wasm_plugins().await?;
     state.install_hook_router().await;
     server::spawn_proactive_forwarder(&state);
+    server::spawn_memory_release(&state);
     let attach = serve_attach_socket(&state);
 
     let conn_shutdown = CancellationToken::new();

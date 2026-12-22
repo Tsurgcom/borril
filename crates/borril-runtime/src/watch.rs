@@ -25,14 +25,12 @@ impl BusSlot {
 impl InstanceBuses {
     fn slot<R>(&self, instance_id: &InstanceId, with: impl FnOnce(&mut BusSlot) -> R) -> R {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        let key = instance_id.canonical();
-        if !slots.contains_key(&key) {
-            slots.retain(|_, slot| !slot.unused());
-        }
-        let slot = slots.entry(key).or_insert_with(|| BusSlot {
-            bus: EventBus::new(),
-            residencies: 0,
-        });
+        let slot = slots
+            .entry(instance_id.canonical())
+            .or_insert_with(|| BusSlot {
+                bus: EventBus::new(),
+                residencies: 0,
+            });
         with(slot)
     }
 
@@ -59,8 +57,8 @@ impl InstanceBuses {
         }
     }
 
-    pub(crate) fn bus(&self, instance_id: &InstanceId) -> EventBus {
-        self.slot(instance_id, |slot| slot.bus.clone())
+    fn subscribe(&self, instance_id: &InstanceId) -> EventSubscription {
+        self.slot(instance_id, |slot| slot.bus.subscribe())
     }
 
     pub(crate) fn emit_agent_event(&self, instance_id: &InstanceId, event: AgentEvent) {
@@ -142,8 +140,7 @@ impl BorrilRuntime {
     /// For relays such as `borrild` that forward each channel on its own terms.
     pub fn subscribe_instance(&self, instance_id: &InstanceId) -> EventSubscription {
         let inner = self.inner();
-        let bus = inner.buses.bus(instance_id);
-        bus.subscribe().guarded(WatchGuard {
+        inner.buses.subscribe(instance_id).guarded(WatchGuard {
             runtime: Arc::downgrade(inner),
             key: instance_id.canonical(),
         })
@@ -172,6 +169,35 @@ mod tests {
         drop(first);
         assert_eq!(runtime.inner().buses.len(), 1);
         drop(second);
+        assert_eq!(runtime.inner().buses.len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn subscribing_to_one_instance_never_closes_another_subscription() {
+        let runtime = BorrilRuntime::builder()
+            .provider(Arc::new(ScriptedProvider::new("scripted", vec![])))
+            .agent(AgentDef::new("assistant").model("scripted/model"))
+            .build()
+            .await
+            .unwrap();
+        let tasks: Vec<_> = (0..4)
+            .map(|worker| {
+                let runtime = runtime.clone();
+                tokio::spawn(async move {
+                    for n in 0..2_000 {
+                        let id = InstanceId::new("assistant", format!("{worker}-{n}"));
+                        let mut events = runtime.subscribe_instance(&id);
+                        assert_eq!(
+                            events.host_rx.try_recv(),
+                            Err(crate::event_channel::TryRecvError::Empty)
+                        );
+                    }
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.unwrap();
+        }
         assert_eq!(runtime.inner().buses.len(), 0);
     }
 }

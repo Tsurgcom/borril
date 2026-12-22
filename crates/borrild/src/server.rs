@@ -25,6 +25,7 @@ use borril_providers::{
     ScriptedProvider,
 };
 pub use borril_providers::{DEFAULT_ALLOWED_API_KEY_BASE_URLS, DEFAULT_ALLOWED_API_KEY_ENVS};
+use borril_runtime::event_channel;
 use borril_runtime::events::host_event_turn_id;
 use borril_runtime::skills::{
     Resources, SkillResources, add_resource_hint, skill_resources_from_text,
@@ -45,7 +46,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex, Notify, RwLock, Semaphore, broadcast, mpsc};
+use tokio::sync::{Mutex, Notify, RwLock, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
@@ -334,7 +335,7 @@ pub enum FanoutEvent {
 
 /// The live events of each instance someone is following, fed by one pump per instance.
 pub struct InstanceStreamHub {
-    channels: RwLock<HashMap<String, broadcast::Sender<FanoutEvent>>>,
+    channels: RwLock<HashMap<String, event_channel::Sender<FanoutEvent>>>,
 }
 
 impl Default for InstanceStreamHub {
@@ -352,11 +353,11 @@ impl InstanceStreamHub {
 
     /// The channel of an instance someone follows, to inject events into in tests.
     #[doc(hidden)]
-    pub async fn sender(&self, instance_id: &str) -> Option<broadcast::Sender<FanoutEvent>> {
+    pub async fn sender(&self, instance_id: &str) -> Option<event_channel::Sender<FanoutEvent>> {
         self.channels.read().await.get(instance_id).cloned()
     }
 
-    async fn retire(&self, instance_id: &str, tx: &broadcast::Sender<FanoutEvent>) -> bool {
+    async fn retire(&self, instance_id: &str, tx: &event_channel::Sender<FanoutEvent>) -> bool {
         if tx.receiver_count() > 0 {
             return false;
         }
@@ -440,7 +441,7 @@ impl DaemonState {
     pub(crate) async fn follow(
         self: &Arc<Self>,
         instance_id: &InstanceId,
-    ) -> broadcast::Receiver<FanoutEvent> {
+    ) -> event_channel::Receiver<FanoutEvent> {
         let key = instance_id.canonical();
         if let Some(tx) = self.stream_hub.channels.read().await.get(&key) {
             return tx.subscribe();
@@ -449,7 +450,7 @@ impl DaemonState {
         if let Some(tx) = map.get(&key) {
             return tx.subscribe();
         }
-        let (tx, rx) = broadcast::channel(512);
+        let (tx, rx) = event_channel::channel(512);
         map.insert(key.clone(), tx.clone());
         drop(map);
         let events = self.runtime.subscribe_instance(instance_id);
@@ -468,7 +469,7 @@ impl DaemonState {
     async fn follow_with_durable_seq(
         self: &Arc<Self>,
         instance_id: &InstanceId,
-    ) -> (broadcast::Receiver<FanoutEvent>, u64) {
+    ) -> (event_channel::Receiver<FanoutEvent>, u64) {
         let initial_durable_seq = self
             .runtime
             .inspect(instance_id)
@@ -484,7 +485,7 @@ impl DaemonState {
     async fn follow_and_inspect(
         self: &Arc<Self>,
         instance_id: &InstanceId,
-    ) -> (broadcast::Receiver<FanoutEvent>, InstanceInspectSummary) {
+    ) -> (event_channel::Receiver<FanoutEvent>, InstanceInspectSummary) {
         let fanout_rx = self.follow(instance_id).await;
         let info = self.runtime.inspect(instance_id).await.ok().flatten();
         let summary = InstanceInspectSummary {
@@ -677,7 +678,7 @@ enum PostReplyForward {
         conn_id: u64,
         watch_id: String,
         instance_id: String,
-        fanout_rx: broadcast::Receiver<FanoutEvent>,
+        fanout_rx: event_channel::Receiver<FanoutEvent>,
         cancel: CancellationToken,
         previous_shapes: bool,
     },
@@ -688,7 +689,7 @@ enum PostReplyForward {
         template_id: String,
         filter_turn_id: Option<String>,
         subscribe_deltas: bool,
-        fanout_rx: broadcast::Receiver<FanoutEvent>,
+        fanout_rx: event_channel::Receiver<FanoutEvent>,
         initial_durable_seq: u64,
     },
     ReplayTerminal {
@@ -709,7 +710,7 @@ enum PostReplyForward {
         filter_turn_id: Option<String>,
         subscribe_deltas: bool,
         until_terminal: bool,
-        fanout_rx: broadcast::Receiver<FanoutEvent>,
+        fanout_rx: event_channel::Receiver<FanoutEvent>,
         sub_cancel: CancellationToken,
         check_cursor: bool,
     },
@@ -722,7 +723,7 @@ impl PostReplyForward {
         id: &InstanceId,
         filter_turn_id: Option<String>,
         subscribe_deltas: bool,
-        fanout_rx: broadcast::Receiver<FanoutEvent>,
+        fanout_rx: event_channel::Receiver<FanoutEvent>,
         initial_durable_seq: u64,
     ) -> Self {
         Self::Live {
@@ -5857,9 +5858,7 @@ enum RawStreamItem {
 }
 
 struct LagAwareReader {
-    host_rx: broadcast::Receiver<SequencedHostEvent>,
-    delta_rx: broadcast::Receiver<TextDeltaEvent>,
-    agent_rx: broadcast::Receiver<SequencedAgentEvent>,
+    sub: EventSubscription,
     buffered_host: Option<SequencedHostEvent>,
     buffered_delta: Option<TextDeltaEvent>,
     buffered_agent: Option<SequencedAgentEvent>,
@@ -5874,29 +5873,27 @@ enum Arrival<T> {
     Closed,
 }
 
-fn arrival<T: Clone>(res: Result<T, broadcast::error::RecvError>) -> Arrival<T> {
+fn arrival<T: Clone>(res: Result<T, event_channel::RecvError>) -> Arrival<T> {
     match res {
         Ok(item) => Arrival::Item(item),
-        Err(broadcast::error::RecvError::Lagged(skipped)) => Arrival::Lagged(skipped),
-        Err(broadcast::error::RecvError::Closed) => Arrival::Closed,
+        Err(event_channel::RecvError::Lagged(skipped)) => Arrival::Lagged(skipped),
+        Err(event_channel::RecvError::Closed) => Arrival::Closed,
     }
 }
 
-fn try_arrival<T: Clone>(rx: &mut broadcast::Receiver<T>) -> Option<Arrival<T>> {
+fn try_arrival<T: Clone>(rx: &mut event_channel::Receiver<T>) -> Option<Arrival<T>> {
     match rx.try_recv() {
         Ok(item) => Some(Arrival::Item(item)),
-        Err(broadcast::error::TryRecvError::Lagged(skipped)) => Some(Arrival::Lagged(skipped)),
-        Err(broadcast::error::TryRecvError::Closed) => Some(Arrival::Closed),
-        Err(broadcast::error::TryRecvError::Empty) => None,
+        Err(event_channel::TryRecvError::Lagged(skipped)) => Some(Arrival::Lagged(skipped)),
+        Err(event_channel::TryRecvError::Closed) => Some(Arrival::Closed),
+        Err(event_channel::TryRecvError::Empty) => None,
     }
 }
 
 impl LagAwareReader {
     fn new(sub: EventSubscription) -> Self {
         Self {
-            host_rx: sub.host_rx,
-            delta_rx: sub.delta_rx,
-            agent_rx: sub.agent_rx,
+            sub,
             buffered_host: None,
             buffered_delta: None,
             buffered_agent: None,
@@ -5951,21 +5948,21 @@ impl LagAwareReader {
         loop {
             if self.buffered_delta.is_none()
                 && !self.delta_closed
-                && let Some(a) = try_arrival(&mut self.delta_rx)
+                && let Some(a) = try_arrival(&mut self.sub.delta_rx)
                 && let Some(item) = self.accept_delta(a)
             {
                 return item;
             }
             if self.buffered_host.is_none()
                 && !self.host_closed
-                && let Some(a) = try_arrival(&mut self.host_rx)
+                && let Some(a) = try_arrival(&mut self.sub.host_rx)
                 && let Some(item) = self.accept_host(a)
             {
                 return item;
             }
             if self.buffered_agent.is_none()
                 && !self.agent_closed
-                && let Some(a) = try_arrival(&mut self.agent_rx)
+                && let Some(a) = try_arrival(&mut self.sub.agent_rx)
                 && let Some(item) = self.accept_agent(a)
             {
                 return item;
@@ -5978,15 +5975,15 @@ impl LagAwareReader {
             }
             let lagged = tokio::select! {
                 biased;
-                res = self.delta_rx.recv(), if !self.delta_closed => {
+                res = self.sub.delta_rx.recv(), if !self.delta_closed => {
                     let a = arrival(res);
                     self.accept_delta(a)
                 }
-                res = self.host_rx.recv(), if !self.host_closed => {
+                res = self.sub.host_rx.recv(), if !self.host_closed => {
                     let a = arrival(res);
                     self.accept_host(a)
                 }
-                res = self.agent_rx.recv(), if !self.agent_closed => {
+                res = self.sub.agent_rx.recv(), if !self.agent_closed => {
                     let a = arrival(res);
                     self.accept_agent(a)
                 }
@@ -6003,7 +6000,7 @@ const PUMP_IDLE_CHECK: Duration = Duration::from_secs(1);
 fn spawn_instance_pump(
     state: Arc<DaemonState>,
     instance_id: String,
-    tx: broadcast::Sender<FanoutEvent>,
+    tx: event_channel::Sender<FanoutEvent>,
     initial_durable_seq: u64,
     events: EventSubscription,
 ) {
@@ -6354,7 +6351,7 @@ async fn forward_fanout_to_peer(
     subscribe_deltas: bool,
     stop_on_terminal: bool,
     initial_durable_seq: u64,
-    mut fanout_rx: broadcast::Receiver<FanoutEvent>,
+    mut fanout_rx: event_channel::Receiver<FanoutEvent>,
     conn_shutdown: CancellationToken,
     peer_closed: CancellationToken,
     sub_cancel: Option<CancellationToken>,
@@ -6682,7 +6679,7 @@ async fn forward_fanout_to_peer(
                     break;
                 }
             }
-            Err(broadcast::error::RecvError::Lagged(skipped)) => {
+            Err(event_channel::RecvError::Lagged(skipped)) => {
                 send_stream_gap(
                     &state,
                     &peer,
@@ -6712,7 +6709,7 @@ async fn forward_fanout_to_peer(
                 }
             }
 
-            Err(broadcast::error::RecvError::Closed) => {
+            Err(event_channel::RecvError::Closed) => {
                 if !saw_terminal && stop_on_terminal {
                     send_stream_lost(
                         &state,
@@ -6736,7 +6733,7 @@ async fn forward_rich_events(
     watch_id: &str,
     instance_id: &str,
     previous_shapes: bool,
-    mut fanout_rx: broadcast::Receiver<FanoutEvent>,
+    mut fanout_rx: event_channel::Receiver<FanoutEvent>,
     cancelled: impl std::future::Future<Output = ()>,
 ) {
     tokio::pin!(cancelled);
@@ -6749,11 +6746,11 @@ async fn forward_rich_events(
                     Some(event) => event,
                     None => continue,
                 },
-                Ok(FanoutEvent::StreamLost { .. }) | Err(broadcast::error::RecvError::Closed) => {
+                Ok(FanoutEvent::StreamLost { .. }) | Err(event_channel::RecvError::Closed) => {
                     return;
                 }
                 Ok(_) => continue,
-                Err(broadcast::error::RecvError::Lagged(missed)) => AgentEvent::Gap {
+                Err(event_channel::RecvError::Lagged(missed)) => AgentEvent::Gap {
                     missed,
                     channel: borril_runtime::GapChannel::Events,
                 },
@@ -7393,6 +7390,64 @@ fn format_host_event_fields(
 const PROACTIVE_PUMP_PAGE: usize = 256;
 const PROACTIVE_PUMP_TICK: Duration = Duration::from_secs(1);
 const PROACTIVE_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+const MEMORY_CHECK: Duration = Duration::from_secs(10);
+const EVICTED_BEFORE_RELEASE: usize = 64;
+
+#[derive(Default)]
+struct EvictionWave {
+    most_resident: usize,
+}
+
+impl EvictionWave {
+    fn passed(&mut self, resident: usize) -> bool {
+        self.most_resident = self.most_resident.max(resident);
+        let evicted = self.most_resident - resident;
+        let passed = evicted >= EVICTED_BEFORE_RELEASE && evicted >= self.most_resident / 2;
+        if passed {
+            self.most_resident = resident;
+        }
+        passed
+    }
+}
+
+pub(crate) fn spawn_memory_release(state: &Arc<DaemonState>) {
+    let runtime = state.runtime.clone();
+    let shutdown = state.daemon_shutdown.clone();
+    state.tasks.spawn(async move {
+        let mut tick = tokio::time::interval(MEMORY_CHECK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut wave = EvictionWave::default();
+        loop {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            if wave.passed(runtime.resident_count().await) {
+                let _ = tokio::task::spawn_blocking(crate::sys::release_free_memory).await;
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod eviction_wave_tests {
+    use super::EvictionWave;
+
+    #[test]
+    fn memory_is_released_once_after_most_of_a_burst_was_evicted() {
+        let mut wave = EvictionWave::default();
+        let released: Vec<bool> = [0, 1_000, 900, 400, 390, 0, 0, 40, 0]
+            .into_iter()
+            .map(|resident| wave.passed(resident))
+            .collect();
+        assert_eq!(
+            released,
+            [false, false, false, true, false, true, false, false, false]
+        );
+    }
+}
 
 pub(crate) fn spawn_proactive_forwarder(state: &Arc<DaemonState>) {
     let mut feed = state.runtime.subscribe_proactive();

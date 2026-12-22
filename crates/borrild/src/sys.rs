@@ -16,6 +16,8 @@ unsafe extern "C" {
     fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
     #[cfg(target_os = "linux")]
     fn setrlimit(resource: i32, limit: *const ResourceLimit) -> i32;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn malloc_trim(pad: usize) -> i32;
 }
 
 #[cfg(target_os = "linux")]
@@ -70,6 +72,17 @@ pub fn limit_data_memory(bytes: u64) -> io::Result<()> {
 #[cfg(not(target_os = "linux"))]
 pub fn limit_data_memory(_bytes: u64) -> io::Result<()> {
     Ok(())
+}
+
+/// Gives memory the process has freed back to the operating system.
+///
+/// glibc keeps freed memory for later allocations. Other allocators manage this themselves,
+/// and this does nothing there.
+pub fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        malloc_trim(0);
+    }
 }
 
 pub fn current_euid() -> u32 {
