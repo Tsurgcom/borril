@@ -1439,6 +1439,7 @@ describe("replies", () => {
       messages: 2,
       events: 3,
       vault_entries: 4,
+      notebook_documents: 8,
       artifacts: 5,
       traces: 6,
       schedules: 7,
@@ -1451,6 +1452,7 @@ describe("replies", () => {
       messages: 2,
       events: 3,
       vaultEntries: 4,
+      notebookDocuments: 8,
       artifacts: 5,
       traces: 6,
       schedules: 7,
@@ -1468,6 +1470,8 @@ describe("replies", () => {
         host_truth: { plan_name: "pro" },
         suspended: null,
         timezone: "Europe/Berlin",
+        permission_mode: "plan",
+        model_override: { provider: "scripted", model: "y", reasoning_effort: null },
         last_active_at_ms: 2,
         last_message_at_ms: null,
         updated_at_ms: 3,
@@ -1475,6 +1479,20 @@ describe("replies", () => {
       history: [{ seq: 1, kind: { UserInput: { payload: { my_key: 1 } } } }],
       hidden_history_seqs: [1],
       messages: [{ status: "done", attempts: 1, envelope: { turn_id: "t" }, created_at_ms: 4 }],
+      pending_steers: [{ content: "wait", timestamp_ms: 4, seq: 1 }],
+      notebook: [
+        {
+          instance_id: ALICE,
+          path: "plan.md",
+          content: "ship",
+          byte_len: 4,
+          rev: "0a1b2c3d",
+          pinned: false,
+          last_writer: "user",
+          created_at_ms: 4,
+          updated_at_ms: 4,
+        },
+      ],
       events: [{ instance_id: ALICE, event_seq: 1, turn_id: "t", event: "x", created_at_ms: 5 }],
       vault: [
         {
@@ -1521,6 +1539,12 @@ describe("replies", () => {
       { status: "done", attempts: 1, envelope: { turn_id: "t" }, createdAtMs: 4 },
     ]);
     assert.equal(result.events[0]?.eventSeq, 1);
+    assert.equal(result.state?.permissionMode, "plan");
+    assert.equal(result.state?.modelOverride?.model, "y");
+    assert.deepEqual(result.pendingSteers, exported.pending_steers);
+    assert.equal(result.notebook[0]?.path, "plan.md");
+    assert.equal(result.notebook[0]?.content, "ship");
+    assert.deepEqual(result.subagents[0]?.export.notebook, []);
     assert.equal(result.vault[0]?.lastCitedAtMs, 6);
     assert.equal(result.schedules[0]?.id, "s");
     assert.equal(result.artifacts[0]?.content, "body");

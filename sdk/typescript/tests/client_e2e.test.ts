@@ -391,8 +391,13 @@ describe("client against the daemon", DAEMON_TESTS, () => {
     assert.equal(memory?.id, "v_alice");
     assert.deepEqual(await client.vaultRecordCitation("v_alice"), { ok: true });
 
+    await client.notebookPut("bot:alice", "plan.md", "ship in May");
     const exported = await client.instanceExport("bot", "alice");
     assert.ok(exported);
+    assert.deepEqual(
+      exported.notebook.map(({ path, content }) => [path, content]),
+      [["plan.md", "ship in May"]],
+    );
     assert.equal(exported.instanceId, "bot:alice");
     assert.ok(exported.history.length > 0);
     assert.equal(exported.vault.length, 1);
@@ -406,6 +411,7 @@ describe("client against the daemon", DAEMON_TESTS, () => {
     const deleted = await client.instanceDelete("bot", "alice");
     assert.equal(deleted.existed, true);
     assert.equal(deleted.vaultEntries, 1);
+    assert.equal(deleted.notebookDocuments, 1);
     assert.equal(deleted.subagents.length, 1);
     assert.equal(await client.instanceExport("bot", "alice"), null);
     assert.deepEqual(await client.subagentList("bot", "alice"), []);

@@ -1354,8 +1354,9 @@ impl Session {
     /// # Errors
     ///
     /// Returns [`RuntimeError::Validation`] if `path` is invalid or the write exceeds the
-    /// agent's [`NotebookConfig`](crate::NotebookConfig) limits, or [`RuntimeError::Store`] if
-    /// the store cannot be written.
+    /// agent's [`NotebookConfig`](crate::NotebookConfig) limits, [`RuntimeError::Deleting`]
+    /// while the session is being deleted, or [`RuntimeError::Store`] if the store cannot be
+    /// written.
     pub async fn notebook_put(
         &self,
         path: &str,
@@ -1376,7 +1377,8 @@ impl Session {
     /// # Errors
     ///
     /// Returns [`RuntimeError::Validation`] on a revision conflict, invalid `path`, or notebook
-    /// limit violation, or [`RuntimeError::Store`] if the store cannot be written.
+    /// limit violation, [`RuntimeError::Deleting`] while the session is being deleted, or
+    /// [`RuntimeError::Store`] if the store cannot be written.
     pub async fn notebook_put_if_rev(
         &self,
         path: &str,
@@ -1399,16 +1401,21 @@ impl Session {
             .runtime
             .template_notebook(&self.instance_id.template_id)
             .await;
-        let (doc, prev) = crate::notebook::put_host_doc(
-            self.runtime.store().as_ref(),
-            &self.instance_id,
-            cfg.as_ref(),
-            path,
-            content,
-            pinned,
-            expected_rev,
-        )
-        .await?;
+        let (doc, prev) = self
+            .runtime
+            .inner()
+            .admitted(&self.instance_id, || {
+                crate::notebook::put_host_doc(
+                    self.runtime.store().as_ref(),
+                    &self.instance_id,
+                    cfg.as_ref(),
+                    path,
+                    content,
+                    pinned,
+                    expected_rev,
+                )
+            })
+            .await?;
         if cfg.as_ref().is_some_and(|c| c.max_pinned_bytes > 0)
             && let Some(diff) = crate::notebook::pinned_host_diff(
                 &doc.path,

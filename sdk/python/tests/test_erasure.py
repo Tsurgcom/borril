@@ -55,8 +55,13 @@ class TestErasure(unittest.IsolatedAsyncioTestCase):
                         source_turn_id="t1",
                     )
 
+                    await alice.notebook_put("plan.md", "ship in May")
+
                     export = await alice.export()
                     assert export is not None
+                    [doc] = export["notebook"]
+                    self.assertEqual(doc["path"], "plan.md")
+                    self.assertEqual(doc["content"], "ship in May")
                     self.assertEqual(export["instance_id"], alice.instance_id)
                     self.assertTrue(export["history"])
                     self.assertEqual(len(export["vault"]), 1)
@@ -68,6 +73,7 @@ class TestErasure(unittest.IsolatedAsyncioTestCase):
                     deleted = await alice.delete()
                     self.assertTrue(deleted["existed"])
                     self.assertEqual(deleted["vault_entries"], 1)
+                    self.assertEqual(deleted["notebook_documents"], 1)
                     self.assertEqual(len(deleted["subagents"]), 1)
                     self.assertIsNone(await alice.export())
                     self.assertEqual(await alice.subagents(), [])

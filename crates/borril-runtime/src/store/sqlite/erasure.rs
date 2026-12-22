@@ -6,8 +6,9 @@ use super::{
 pub(super) use crate::store::shared::parse_instance_ids as parse_ids;
 use crate::store::shared::{
     ARTIFACT_COLUMNS, EXPORT_EVENT_COLUMNS, EXPORT_MESSAGE_COLUMNS, EXPORT_STATE_COLUMNS,
-    FRAME_COLUMNS, VAULT_COLUMNS, export_event_from_row, export_message_from_row,
-    export_state_from_row, hidden_history_seqs, non_empty_export, vault_namespace,
+    EXPORT_STEER_COLUMNS, FRAME_COLUMNS, NOTEBOOK_DOC_COLUMNS, VAULT_COLUMNS,
+    export_event_from_row, export_message_from_row, export_state_from_row, export_steer_from_row,
+    hidden_history_seqs, non_empty_export, notebook_doc_from_row, vault_namespace,
 };
 use crate::store::{ExportedSubagent, InstanceDeletion, InstanceExport, StoreError};
 use borril_kernel::InstanceId;
@@ -19,6 +20,7 @@ const INSTANCE_IDS_WITH_KEY: &str = "SELECT id FROM (
          UNION SELECT instance_id FROM mailbox
          UNION SELECT instance_id FROM schedules
          UNION SELECT instance_id FROM artifacts
+         UNION SELECT instance_id FROM notebook_files
          UNION SELECT instance_id FROM durable_events
          UNION SELECT instance_id FROM traces
          UNION SELECT parent_id FROM subagents
@@ -33,6 +35,7 @@ const INSTANCES_OF_TEMPLATE: &str = "SELECT DISTINCT u.id AS id FROM (
          UNION SELECT instance_id FROM mailbox
          UNION SELECT instance_id FROM schedules
          UNION SELECT instance_id FROM artifacts
+         UNION SELECT instance_id FROM notebook_files
          UNION SELECT instance_id FROM durable_events
          UNION SELECT instance_id FROM traces
          UNION SELECT instance_id FROM frame_entries
@@ -157,6 +160,7 @@ pub(super) fn begin_deletion(
            AND (EXISTS (SELECT 1 FROM mailbox WHERE instance_id = ?1)
                 OR EXISTS (SELECT 1 FROM schedules WHERE instance_id = ?1)
                 OR EXISTS (SELECT 1 FROM artifacts WHERE instance_id = ?1)
+                OR EXISTS (SELECT 1 FROM notebook_files WHERE instance_id = ?1)
                 OR EXISTS (SELECT 1 FROM durable_events WHERE instance_id = ?1)
                 OR EXISTS (SELECT 1 FROM traces WHERE instance_id = ?1)
                 OR EXISTS (SELECT 1 FROM frame_entries WHERE instance_id = ?1)
@@ -284,7 +288,8 @@ pub(super) fn delete_instance(
         deletion.messages += delete("DELETE FROM pending_steers WHERE instance_id = ?1", id)?;
         deletion.events += delete("DELETE FROM durable_events WHERE instance_id = ?1", id)?;
         deletion.artifacts += delete("DELETE FROM artifacts WHERE instance_id = ?1", id)?;
-        rows += delete("DELETE FROM notebook_files WHERE instance_id = ?1", id)?;
+        deletion.notebook_documents +=
+            delete("DELETE FROM notebook_files WHERE instance_id = ?1", id)?;
         deletion.traces += delete("DELETE FROM traces WHERE instance_id = ?1", id)?;
         deletion.schedules += delete("DELETE FROM schedules WHERE instance_id = ?1", id)?;
         deletion.vault_entries += delete(
@@ -299,6 +304,7 @@ pub(super) fn delete_instance(
             + deletion.messages
             + deletion.events
             + deletion.artifacts
+            + deletion.notebook_documents
             + deletion.traces
             + deletion.schedules
             + deletion.vault_entries
@@ -375,6 +381,15 @@ fn export_one(
             id,
             |r| export_message_from_row(r),
         )?,
+        pending_steers: load(
+            conn,
+            &format!(
+                "SELECT {EXPORT_STEER_COLUMNS} FROM pending_steers
+                 WHERE instance_id = ?1 ORDER BY seq ASC"
+            ),
+            id,
+            |r| export_steer_from_row(r),
+        )?,
         events: load(
             conn,
             &format!(
@@ -392,6 +407,15 @@ fn export_one(
             ),
             &vault_namespace(id),
             |r| vault_from_row(r),
+        )?,
+        notebook: load(
+            conn,
+            &format!(
+                "SELECT {NOTEBOOK_DOC_COLUMNS} FROM notebook_files
+                 WHERE instance_id = ?1 ORDER BY path ASC"
+            ),
+            id,
+            |r| notebook_doc_from_row(r),
         )?,
         schedules: load(
             conn,

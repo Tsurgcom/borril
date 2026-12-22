@@ -6115,8 +6115,9 @@ mod tests {
         );
     }
 
-    const ERASED_TABLES: [&str; 10] = [
+    const ERASED_TABLES: [&str; 11] = [
         "pending_steers",
+        "notebook_files",
         "instances",
         "frame_entries",
         "mailbox",

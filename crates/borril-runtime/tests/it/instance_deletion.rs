@@ -22,13 +22,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-const TABLES: [&str; 9] = [
+const TABLES: [&str; 10] = [
     "instances",
     "frame_entries",
     "mailbox",
     "durable_events",
     "vault_entries",
     "artifacts",
+    "notebook_files",
     "traces",
     "schedules",
     "subagents",
@@ -807,6 +808,71 @@ async fn delete_agent_removes_an_agent_that_is_no_longer_registered() {
 }
 
 #[tokio::test]
+async fn an_export_written_before_notebooks_were_exported_still_reads() {
+    let rt = runtime(
+        Arc::new(SqliteStore::open_in_memory().unwrap()),
+        Janitor::default(),
+    )
+    .await;
+    let session = rt.session("notes", "ada");
+    session.run("hi").await.unwrap();
+    let mut export = serde_json::to_value(session.export().await.unwrap().unwrap()).unwrap();
+    for added in ["notebook", "pending_steers"] {
+        assert!(export.as_object_mut().unwrap().remove(added).is_some());
+    }
+    for added in ["permission_mode", "model_override"] {
+        assert!(
+            export["state"]
+                .as_object_mut()
+                .unwrap()
+                .remove(added)
+                .is_some()
+        );
+    }
+    let read: InstanceExport = serde_json::from_value(export).unwrap();
+    assert!(!read.history.is_empty());
+    assert!(read.notebook.is_empty());
+
+    let mut deletion = serde_json::to_value(session.delete().await.unwrap()).unwrap();
+    assert!(
+        deletion
+            .as_object_mut()
+            .unwrap()
+            .remove("notebook_documents")
+            .is_some()
+    );
+    let read: InstanceDeletion = serde_json::from_value(deletion).unwrap();
+    assert_eq!(read.notebook_documents, 0);
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn deleting_an_agent_or_a_user_finds_sessions_that_only_have_a_notebook() {
+    let path = temp_db();
+    let rt = runtime(
+        Arc::new(SqliteStore::open_file(&path).unwrap()),
+        Janitor::default(),
+    )
+    .await;
+    for key in ["ada", "bob"] {
+        rt.session("ghost", key)
+            .notebook_put("plan.md", "secret plans", false)
+            .await
+            .unwrap();
+    }
+
+    let by_key = rt.delete_key("ada").await.unwrap();
+    let ids: Vec<_> = by_key.iter().map(|d| d.instance_id.as_str()).collect();
+    assert_eq!(ids, ["ghost:ada"]);
+    let by_agent = rt.delete_agent("ghost").await.unwrap();
+    let ids: Vec<_> = by_agent.iter().map(|d| d.instance_id.as_str()).collect();
+    assert_eq!(ids, ["ghost:bob"]);
+    assert!(all_empty(&path), "{:?}", table_counts(&path));
+    rt.shutdown().await;
+    let _ = std::fs::remove_file(&path);
+}
+
+#[tokio::test]
 async fn delete_agent_removes_its_subagents_under_other_agents_and_keeps_the_parent() {
     let path = temp_db();
     let rt = runtime(
@@ -899,6 +965,14 @@ async fn a_new_session_of_an_agent_being_deleted_is_refused_until_the_deletion_e
         .await
         .unwrap();
     let refused = rt.session("notes", "newcomer").run("hello").await;
+    assert!(
+        matches!(&refused, Err(RuntimeError::Deleting(id)) if id == "notes:newcomer"),
+        "{refused:?}"
+    );
+    let refused = rt
+        .session("notes", "newcomer")
+        .notebook_put("plan.md", "plans", false)
+        .await;
     assert!(
         matches!(&refused, Err(RuntimeError::Deleting(id)) if id == "notes:newcomer"),
         "{refused:?}"

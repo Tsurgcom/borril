@@ -2,7 +2,7 @@
 
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, HiddenRanges, InstanceId, Limit, ModelRef,
-    PermissionMode, TokenUsage, TurnOutcome,
+    PermissionMode, SteerMessage, TokenUsage, TurnOutcome,
 };
 use serde_json::Value;
 
@@ -75,11 +75,14 @@ pub(crate) const ARTIFACT_COLUMNS: &str =
 
 pub(crate) const EXPORT_STATE_COLUMNS: &str =
     "lifecycle, core_profile_json, compaction_summary, host_truth_baseline,
-     suspended_state_json, timezone, last_active_at_ms, last_message_at_ms, updated_at_ms";
+     suspended_state_json, timezone, last_active_at_ms, last_message_at_ms, updated_at_ms,
+     permission_mode, model_override";
 
 pub(crate) const EXPORT_MESSAGE_COLUMNS: &str = "status, attempts, envelope_json, created_at_ms";
 
 pub(crate) const EXPORT_EVENT_COLUMNS: &str = "event_seq, turn_id, event_json, created_at_ms";
+
+pub(crate) const EXPORT_STEER_COLUMNS: &str = "seq, content, timestamp_ms";
 
 pub(crate) trait StoredRow {
     fn int(&self, idx: usize) -> Result<i64, StoreError>;
@@ -280,6 +283,8 @@ pub(crate) fn export_state_from_row(
             .map(serde_json::from_str)
             .transpose()?,
         timezone: row.opt_text(5)?,
+        permission_mode: row.opt_text(9)?.as_deref().and_then(parse_permission_mode),
+        model_override: row.opt_text(10)?.as_deref().and_then(parse_model_override),
         last_active_at_ms: row.uint(6)?,
         last_message_at_ms: row.opt_uint(7)?,
         updated_at_ms: row.uint(8)?,
@@ -292,6 +297,15 @@ pub(crate) fn export_message_from_row(row: &impl StoredRow) -> Result<ExportedMe
         attempts: row.uint(1)? as u32,
         envelope: row.json(2)?,
         created_at_ms: row.uint(3)?,
+    })
+}
+
+pub(crate) fn export_steer_from_row(row: &impl StoredRow) -> Result<SteerMessage, StoreError> {
+    Ok(SteerMessage {
+        seq: row.uint(0)?,
+        content: row.text(1)?,
+        timestamp_ms: row.uint(2)?,
+        sender: None,
     })
 }
 
@@ -364,8 +378,10 @@ pub(crate) fn non_empty_export(export: InstanceExport) -> Option<InstanceExport>
     let empty = export.state.is_none()
         && export.history.is_empty()
         && export.messages.is_empty()
+        && export.pending_steers.is_empty()
         && export.events.is_empty()
         && export.vault.is_empty()
+        && export.notebook.is_empty()
         && export.schedules.is_empty()
         && export.artifacts.is_empty()
         && export.traces.is_empty()

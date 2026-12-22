@@ -73,6 +73,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         schedule_writes_by_the_agent_are_fenced_and_bounded,
         schedules_rearm_and_count_uses_per_period,
         a_deleted_instance_leaves_nothing_behind,
+        a_notebook_alone_is_enough_to_find_mark_and_delete_an_instance,
         a_subagent_is_not_recorded_once_its_parent_is_deleted,
         instances_are_listed_per_template_with_subagents_of_other_templates,
         turn_writes_land_only_while_their_turn_exists_and_is_not_being_deleted,
@@ -1199,6 +1200,55 @@ async fn instances_are_listed_per_template_with_subagents_of_other_templates<
     rt.shutdown().await;
 }
 
+fn notebook_doc(instance: &InstanceId, path: &str) -> NotebookDoc {
+    NotebookDoc {
+        instance_id: instance.canonical(),
+        path: path.into(),
+        content: format!("{path} of {}", instance.key),
+        byte_len: (path.len() + 4 + instance.key.len()) as u64,
+        rev: "0a1b2c3d".into(),
+        pinned: path == "a.md",
+        last_writer: NotebookWriter::User,
+        created_at_ms: 5,
+        updated_at_ms: 6,
+    }
+}
+
+async fn a_notebook_alone_is_enough_to_find_mark_and_delete_an_instance<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let id = InstanceId::new("assistant", "writer");
+    store
+        .notebook_put(&notebook_doc(&id, "a.md"))
+        .await
+        .unwrap();
+    let export = store.export_instance(&id, 7).await.unwrap().unwrap();
+    assert!(export.state.is_none());
+    assert_eq!(export.notebook, [notebook_doc(&id, "a.md")]);
+    assert_eq!(
+        store.instances_with_key("writer").await.unwrap(),
+        std::slice::from_ref(&id)
+    );
+    assert_eq!(
+        store.instances_with_template("assistant").await.unwrap(),
+        std::slice::from_ref(&id)
+    );
+    store
+        .begin_deletion(&id, "boot", 60_000, 8, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.pending_deletions("next-boot", 9, true).await.unwrap(),
+        std::slice::from_ref(&id)
+    );
+    let deletion = store.delete_instance(&id, "boot", 10).await.unwrap();
+    assert!(deletion.existed);
+    assert_eq!(deletion.notebook_documents, 1);
+    assert_nothing_stored(&store, &[id]).await;
+}
+
 async fn a_deleted_instance_leaves_nothing_behind<B: ConformanceBackend>(
     backend: &B,
     store: B::Store,
@@ -1264,7 +1314,43 @@ async fn a_deleted_instance_leaves_nothing_behind<B: ConformanceBackend>(
         .enqueue_mailbox(&child, &sample_envelope("sub-t1", 5), None)
         .await
         .unwrap();
+    let chosen = ModelRef {
+        provider: "mock".into(),
+        model: "m2".into(),
+        reasoning_effort: None,
+    };
+    store
+        .set_instance_model(&id, None, Some(&chosen), 5)
+        .await
+        .unwrap();
+    store
+        .set_instance_permission_mode(&id, Some(PermissionMode::Plan), 5)
+        .await
+        .unwrap();
+    for (instance, path) in [(&id, "b.md"), (&id, "a.md"), (&child, "c.md")] {
+        store
+            .notebook_put(&notebook_doc(instance, path))
+            .await
+            .unwrap();
+    }
     let export = store.export_instance(&id, 6).await.unwrap().unwrap();
+    assert_eq!(
+        export.notebook,
+        [notebook_doc(&id, "a.md"), notebook_doc(&id, "b.md")]
+    );
+    assert_eq!(
+        export.subagents[0].export.notebook,
+        [notebook_doc(&child, "c.md")]
+    );
+    let steers: Vec<_> = export
+        .pending_steers
+        .iter()
+        .map(|s| s.content.as_str())
+        .collect();
+    assert_eq!(steers, ["unread"]);
+    let state = export.state.as_ref().unwrap();
+    assert_eq!(state.permission_mode, Some(PermissionMode::Plan));
+    assert_eq!(state.model_override, Some(chosen));
     assert_eq!(export.history.len(), 1);
     assert_eq!(export.vault.len(), 1);
     assert_eq!(export.artifacts.len(), 1);
@@ -1306,6 +1392,7 @@ async fn a_deleted_instance_leaves_nothing_behind<B: ConformanceBackend>(
     assert_eq!(deletion.history_entries, 2);
     assert_eq!(deletion.vault_entries, 1);
     assert_eq!(deletion.artifacts, 1);
+    assert_eq!(deletion.notebook_documents, 3);
     assert_eq!(deletion.schedules, 1);
     assert_eq!(deletion.subagents, [child.canonical()]);
     assert_nothing_stored(&store, &[id.clone(), child]).await;

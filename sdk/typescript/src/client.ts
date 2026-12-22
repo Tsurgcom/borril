@@ -681,6 +681,8 @@ export interface DeletionReport {
   readonly vaultEntries: number;
   /** Artifacts removed. */
   readonly artifacts: number;
+  /** Notebook documents removed. */
+  readonly notebookDocuments: number;
   /** Traces removed. */
   readonly traces: number;
   /** Schedules removed, proactive ones included. */
@@ -747,6 +749,10 @@ export interface ExportedState {
   readonly suspended: unknown;
   /** The session's time zone, or `null`. */
   readonly timezone: string | null;
+  /** The permission mode set for the session, or `null` when it uses its agent's. */
+  readonly permissionMode: PermissionMode | null;
+  /** The model chosen for the session, or `null` when it uses its agent's. */
+  readonly modelOverride: ModelRef | null;
   /** When the session was last active, in milliseconds since the Unix epoch. */
   readonly lastActiveAtMs: number;
   /** When the last message arrived, in milliseconds since the Unix epoch, or `null`. */
@@ -815,10 +821,14 @@ export interface InstanceExport {
   readonly hiddenHistorySeqs: number[];
   /** Messages, whether queued, running or done. */
   readonly messages: ExportedMessage[];
+  /** Steers the running turn has not read yet, as the daemon stores them. */
+  readonly pendingSteers: Record<string, unknown>[];
   /** Stored events. */
   readonly events: ExportedEvent[];
   /** Vault memories. */
   readonly vault: VaultEntry[];
+  /** Notebook documents with their content, in path order. */
+  readonly notebook: NotebookDoc[];
   /** All schedules, cancelled, finished and proactive ones included. */
   readonly schedules: Schedule[];
   /** Artifacts with their content. */
@@ -1698,6 +1708,7 @@ function deletionReport(raw: Wire): DeletionReport {
     events: number(raw, "events"),
     vaultEntries: number(raw, "vault_entries"),
     artifacts: number(raw, "artifacts"),
+    notebookDocuments: number(raw, "notebook_documents"),
     traces: number(raw, "traces"),
     schedules: number(raw, "schedules"),
     subagents: strings(raw, "subagents"),
@@ -1726,6 +1737,8 @@ function exportedState(raw: Wire): ExportedState {
     hostTruth: raw.host_truth ?? null,
     suspended: raw.suspended ?? null,
     timezone: stringOrNull(raw, "timezone"),
+    permissionMode: stringOrNull(raw, "permission_mode") as PermissionMode | null,
+    modelOverride: isObject(raw.model_override) ? modelRef(raw.model_override) : null,
     lastActiveAtMs: number(raw, "last_active_at_ms"),
     lastMessageAtMs: numberOrNull(raw, "last_message_at_ms"),
     updatedAtMs: number(raw, "updated_at_ms"),
@@ -1748,6 +1761,7 @@ function instanceExport(raw: Wire): InstanceExport {
       envelope: object(message, "envelope"),
       createdAtMs: number(message, "created_at_ms"),
     })),
+    pendingSteers: objects(raw, "pending_steers"),
     events: objects(raw, "events").map((event) => ({
       instanceId: string(event, "instance_id"),
       eventSeq: number(event, "event_seq"),
@@ -1756,6 +1770,7 @@ function instanceExport(raw: Wire): InstanceExport {
       createdAtMs: number(event, "created_at_ms"),
     })),
     vault: objects(raw, "vault").map(vaultEntry),
+    notebook: objects(raw, "notebook").map((doc) => NotebookDoc.fromWire(doc)),
     schedules: objects(raw, "schedules").map((schedule) => Schedule.fromWire(schedule)),
     artifacts: objects(raw, "artifacts").map((stored) => ({
       ...artifactSummary(stored),

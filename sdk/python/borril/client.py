@@ -4325,8 +4325,8 @@ class BorrilClient:
         Returns:
             What was removed: `instance_id`, `existed`, the counts
             `history_entries`, `messages`, `events`, `vault_entries`,
-            `artifacts`, `traces` and `schedules`, and `subagents`, the IDs of
-            the subagent instances removed with it.
+            `artifacts`, `notebook_documents`, `traces` and `schedules`, and
+            `subagents`, the IDs of the subagent instances removed with it.
 
         Raises:
             BorrilRpcError: The session did not stop in time, a plugin could
@@ -4427,10 +4427,10 @@ class BorrilClient:
 
         Returns:
             The export, or `None` when nothing is stored. It holds `state`,
-            `history`, `messages`, `events`, `vault`, `schedules`, `artifacts`
-            and `traces`, and `subagents`, each with its `record` and its own
-            `export`. Files a plugin keeps, such as a sandbox workspace, are not
-            included.
+            `history`, `messages`, `pending_steers`, `events`, `vault`,
+            `notebook`, `schedules`, `artifacts` and `traces`, and `subagents`,
+            each with its `record` and its own `export`. Files a plugin keeps,
+            such as a sandbox workspace, are not included.
         """
         res = await self._rpc(
             "instance.export", {"template_id": template_id, "key": key}

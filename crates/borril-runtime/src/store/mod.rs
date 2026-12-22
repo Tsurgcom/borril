@@ -13,7 +13,7 @@ pub(crate) use shared::{
 
 use async_trait::async_trait;
 use borril_kernel::{
-    CoreProfile, Envelope, FailureCode, FrameEntry, HostEvent, InstanceId, Limit,
+    CoreProfile, Envelope, FailureCode, FrameEntry, HostEvent, InstanceId, Limit, ModelRef,
     PendingInteraction, PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use serde::{Deserialize, Serialize};
@@ -825,6 +825,9 @@ pub struct InstanceDeletion {
     pub vault_entries: u64,
     /// Artifacts removed.
     pub artifacts: u64,
+    /// Notebook documents removed.
+    #[serde(default)]
+    pub notebook_documents: u64,
     /// Trace records removed.
     pub traces: u64,
     /// Schedules removed, including proactive ones.
@@ -842,6 +845,12 @@ pub struct ExportedInstanceState {
     pub host_truth: Value,
     pub suspended: Option<Value>,
     pub timezone: Option<String>,
+    /// The permission mode set for the session, or `None` when it uses its agent's.
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
+    /// The model chosen for the session, or `None` when it uses its agent's.
+    #[serde(default)]
+    pub model_override: Option<ModelRef>,
     pub last_active_at_ms: u64,
     pub last_message_at_ms: Option<u64>,
     pub updated_at_ms: u64,
@@ -880,8 +889,14 @@ pub struct InstanceExport {
     #[serde(default)]
     pub hidden_history_seqs: Vec<u64>,
     pub messages: Vec<ExportedMessage>,
+    /// Steers the running turn has accepted and not yet added to `history`, oldest first.
+    #[serde(default)]
+    pub pending_steers: Vec<SteerMessage>,
     pub events: Vec<DurableEventRecord>,
     pub vault: Vec<VaultEntry>,
+    /// Notebook documents with their content, in path order.
+    #[serde(default)]
+    pub notebook: Vec<NotebookDoc>,
     /// All schedules, including cancelled, finished and proactive ones.
     pub schedules: Vec<Schedule>,
     pub artifacts: Vec<ArtifactRecord>,

@@ -369,9 +369,10 @@ impl BorrilRuntime {
     /// [`Plugin::on_instance_deleted`](crate::Plugin::on_instance_deleted), such as a sandbox
     /// workspace. Last, one store transaction removes their history, mailbox, pending
     /// approvals, schedules (proactive ones too), vault memories and their search index, core
-    /// profile, events, artifacts, traces and subagent records, including subagents that are
-    /// suspended or stopped, at any depth. What their model calls cost keeps counting toward
-    /// the user's daily spend cap; [`delete_key`](Self::delete_key) removes that too.
+    /// profile, events, artifacts, notebook documents, traces and subagent records, including
+    /// subagents that are suspended or stopped, at any depth. What their model calls cost
+    /// keeps counting toward the user's daily spend cap; [`delete_key`](Self::delete_key)
+    /// removes that too.
     ///
     /// While the deletion runs, dispatches, resumes, subagent runs and schedule firings for
     /// the instance fail with [`RuntimeError::Deleting`], and schedule firings already under
@@ -590,11 +591,11 @@ impl BorrilRuntime {
     /// nothing is stored.
     ///
     /// The export holds the instance's state and core profile, its full history, mailbox
-    /// messages, durable events, vault memories, every schedule including cancelled and
-    /// proactive ones, artifacts with their content, and traces. Each subagent it spawned is
-    /// in [`InstanceExport::subagents`] with its record and the same data, recursively. It
-    /// serializes to JSON. Files a plugin keeps outside the store, such as a sandbox
-    /// workspace, are not included.
+    /// messages, unread steers, durable events, vault memories, notebook documents, every
+    /// schedule including cancelled and proactive ones, artifacts with their content, and
+    /// traces. Each subagent it spawned is in [`InstanceExport::subagents`] with its record
+    /// and the same data, recursively. It serializes to JSON. Files a plugin keeps outside
+    /// the store, such as a sandbox workspace, are not included.
     ///
     /// # Errors
     ///
@@ -618,6 +619,9 @@ impl BorrilRuntime {
     /// hides from them.
     pub fn redact_export(&self, export: &mut InstanceExport) {
         self.redact_user_messages(&mut export.history);
+        for steer in &mut export.pending_steers {
+            steer.content = self.inner().hygiene.mask_str(&steer.content);
+        }
         for subagent in &mut export.subagents {
             self.redact_export(&mut subagent.export);
         }
