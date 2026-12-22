@@ -9,7 +9,7 @@ use std::io::Write;
 
 /// What decides how a [`Style`] looks on this terminal.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Painter {
+pub(crate) struct Painter {
     pub theme: Theme,
     pub caps: Capabilities,
 }

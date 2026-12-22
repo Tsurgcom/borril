@@ -3,7 +3,9 @@
 
 use crate::credentials::{Credentials, Loaded, Removal, StoreKind, check_base_url, check_key};
 use crate::graphemes;
+use crate::picker::{self, Item, Picker};
 use crate::sanitize::clean_line;
+use crate::theme::{THEME_ENV, Theme, config_ui, resolve_theme};
 use borril_providers::{ModelCatalog, ModelProvider, ProviderInfo, build_provider};
 use borril_runtime::BorrilRuntime;
 use borrild::{GivenCredentials, ProviderCredentials};
@@ -236,8 +238,109 @@ fn label(info: &ProviderInfo) -> String {
     }
 }
 
+fn type_provider(providers: &[ProviderInfo]) -> Option<ProviderInfo> {
+    eprintln!("Model providers:");
+    for info in providers {
+        eprintln!("  {}", label(info));
+    }
+    let default = clean_line(&providers.first()?.id);
+    loop {
+        let answer = read_line(&format!("Provider [{default}]: ")).ok()?;
+        let answer = match answer.trim() {
+            "" => default.as_str(),
+            typed => typed,
+        };
+        match providers.iter().find(|p| clean_line(&p.id) == answer) {
+            Some(info) => return Some(info.clone()),
+            None => eprintln!("No provider {:?}; type its id.", clean_line(answer)),
+        }
+    }
+}
+
+fn ui_theme() -> Theme {
+    let var = |name: &str| std::env::var(name).ok();
+    let config = borril_runtime::paths::user_config_file(var)
+        .and_then(|path| borril_runtime::ConfigFile::load(&path).ok())
+        .and_then(|file| config_ui(&file).ok())
+        .and_then(|ui| ui.theme);
+    resolve_theme(None, var(THEME_ENV).as_deref(), config.as_deref()).unwrap_or_default()
+}
+
+/// Asks a yes or no question with the arrow keys, or as a typed `[y/N]` where those can't be
+/// used. The cursor starts on `no`.
+///
+/// # Errors
+///
+/// Returns `Interrupted` when the person cancelled, or why the terminal could not be read.
+pub fn ask(question: &str, yes: &str, no: &str) -> std::io::Result<bool> {
+    if !picker::available() {
+        let answer = read_line(&format!("{question} [y/N] "))?;
+        return Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"));
+    }
+    let items = [yes, no].map(|name| Item {
+        name: name.into(),
+        ..Item::default()
+    });
+    eprintln!("{question}");
+    let picked = picker::pick(Picker::new("", items.into(), 1, false), ui_theme())?;
+    picked
+        .map(|index| index == 0)
+        .ok_or_else(|| std::io::ErrorKind::Interrupted.into())
+}
+
+fn provider_item(info: &ProviderInfo, given: &GivenCredentials) -> Item {
+    let url = given.base_url(&info.id).map(clean_line);
+    let done = match (given.key(&info.id).is_some(), &url) {
+        (true, Some(url)) => format!("key stored · {url}"),
+        (true, None) => "key stored".into(),
+        (false, Some(url)) => url.clone(),
+        (false, None) => String::new(),
+    };
+    let local = is_local(info);
+    let group = match (provider_ready(info, given) && !done.is_empty(), local) {
+        (true, _) => "Ready to use",
+        (false, false) => "Needs an API key",
+        (false, true) => "Local servers",
+    };
+    Item {
+        group: group.into(),
+        name: clean_line(info.name.as_deref().unwrap_or(&info.id)),
+        id: clean_line(&info.id),
+        detail: if local && url.is_none() {
+            clean_line(&info.base_url)
+        } else {
+            String::new()
+        },
+        done,
+    }
+}
+
+fn pick_provider(
+    providers: Vec<ProviderInfo>,
+    given: &GivenCredentials,
+    suggested: Option<&str>,
+) -> Result<Option<ProviderInfo>, String> {
+    const GROUPS: [&str; 3] = ["Ready to use", "Needs an API key", "Local servers"];
+    let mut rows: Vec<(Item, ProviderInfo)> = providers
+        .into_iter()
+        .map(|info| (provider_item(&info, given), info))
+        .collect();
+    rows.sort_by_key(|(item, _)| {
+        let group = GROUPS.iter().position(|group| *group == item.group);
+        (group, item.name.to_lowercase())
+    });
+    let start = rows
+        .iter()
+        .position(|(_, info)| Some(info.id.as_str()) == suggested)
+        .unwrap_or(0);
+    let items = rows.iter().map(|(item, _)| item.clone()).collect();
+    let picker = Picker::new("Choose a model provider", items, start, true);
+    let picked = picker::pick(picker, ui_theme()).map_err(|e| e.to_string())?;
+    Ok(picked.map(|index| rows.swap_remove(index).1))
+}
+
 /// Asks, on the terminal, which provider to set up and for its key or base URL, then stores
-/// it. `suggested` is offered first. Returns `None` when the person cancels.
+/// it. The cursor starts on `suggested`. Returns `None` when the person cancels.
 ///
 /// # Errors
 ///
@@ -254,46 +357,18 @@ pub fn setup_interactive(
         return Err("the model catalog has no providers".into());
     }
     let mut err = std::io::stderr();
-    let _ = writeln!(err, "Set up a model provider");
-    let _ = writeln!(err, "Enter accepts the default; Esc or Ctrl-C cancels.");
-    for (i, info) in providers.iter().enumerate() {
-        let state = match (
-            loaded.given.key(&info.id).is_some(),
-            loaded.given.base_url(&info.id),
-        ) {
-            (true, Some(url)) => format!("  [key stored, base URL {}]", clean_line(url)),
-            (true, None) => "  [key stored]".into(),
-            (false, Some(_)) => "  [base URL stored]".into(),
-            (false, None) if is_local(info) => "  [local]".into(),
-            (false, None) => String::new(),
-        };
-        let _ = writeln!(err, "  {:>2}) {}{state}", i + 1, label(info));
-    }
-    let default = clean_line(&providers[0].id);
-    let info = loop {
-        let Ok(answer) = read_line(&format!("Provider [1, {default}]: ")) else {
-            return Ok(None);
-        };
-        let answer = answer.trim();
-        if answer.is_empty() {
-            break providers[0].clone();
-        }
-        let picked = answer
-            .parse::<usize>()
-            .ok()
-            .and_then(|n| n.checked_sub(1))
-            .and_then(|n| providers.get(n))
-            .or_else(|| providers.iter().find(|p| clean_line(&p.id) == answer));
-        match picked {
-            Some(info) => break info.clone(),
-            None => {
-                let _ = writeln!(
-                    err,
-                    "No provider {:?}; type its number or id.",
-                    clean_line(answer)
-                );
-            }
-        }
+    let picked = if picker::available() {
+        pick_provider(providers, &loaded.given, suggested)?
+    } else {
+        type_provider(&providers)
+    };
+    let Some(info) = picked else {
+        return Ok(None);
+    };
+    let replaces = if loaded.given.key(&info.id).is_some() {
+        "replaces the stored one; "
+    } else {
+        ""
     };
     let (key, base_url) = if is_local(&info) {
         loop {
@@ -316,7 +391,7 @@ pub fn setup_interactive(
     } else {
         loop {
             let key = match read_secret(&format!(
-                "API key for {} (not shown; Esc cancels): ",
+                "API key for {} ({replaces}not shown; Esc cancels): ",
                 clean_line(&info.id)
             )) {
                 Ok(key) if !key.trim().is_empty() => key,

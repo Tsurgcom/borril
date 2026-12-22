@@ -26,6 +26,7 @@ pub mod jsonl;
 pub mod link;
 pub mod markdown;
 pub mod mention;
+pub mod picker;
 pub mod preview;
 pub mod sanitize;
 pub mod screen;

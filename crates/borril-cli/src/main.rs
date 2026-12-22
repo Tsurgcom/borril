@@ -3392,16 +3392,16 @@ fn import_keys(present: &[(String, String, String)]) {
         seen.push(provider.clone());
         let question = format!(
             "{var} is set, but borril no longer reads provider keys from the environment. \
-             Import it into Borril's credential store? [y/N] "
+             Import it into Borril's credential store?"
         );
-        let answer = borril_cli::connect::read_line(&question);
+        let answer = borril_cli::connect::ask(&question, "Import it", "Not now");
         if answer
             .as_ref()
             .is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
         {
             std::process::exit(i32::from(EXIT_INTERRUPTED));
         }
-        let yes = answer.is_ok_and(|a| matches!(a.trim().to_lowercase().as_str(), "y" | "yes"));
+        let yes = answer.unwrap_or(false);
         let Some(info) = catalog.provider(provider) else {
             continue;
         };

@@ -15,12 +15,12 @@ mod wrap;
 
 pub use layout::Block;
 pub use line::{Flow, Line, Row, Span, Tone};
+pub(crate) use paint::Painter;
 
 use crate::terminfo::Capabilities;
 use crate::theme::Theme;
 use base64::Engine;
 use full::FullScreen;
-use paint::Painter;
 use plain::PlainLog;
 use std::io::Write;
 

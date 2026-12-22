@@ -2098,7 +2098,7 @@ class TestConnect(unittest.IsolatedAsyncioTestCase):
         self.mock._responses = [text_reply("Hi."), text_reply("Again.")]
         term = Pty([str(CLI_BIN), "chat"], self.env(), str(self.project))
         await term.expect("needs credentials for anthropic")
-        await term.expect("Provider [1, anthropic]:")
+        await term.expect("Choose a model provider")
         term.send("\r")
         await term.expect("API key for anthropic")
         term.send("sk-mock-first-run-0123456789\r")
@@ -2108,7 +2108,7 @@ class TestConnect(unittest.IsolatedAsyncioTestCase):
         term.send("/connect sk-typed-in-the-line-0123456789\r")
         await term.expect("takes no arguments")
         term.send("/connect\r")
-        await term.expect("Provider [1, anthropic]:", after="takes no arguments")
+        await term.expect("Choose a model provider", after="takes no arguments")
         term.send("openai\r")
         await term.expect("API key for openai")
         term.send("sk-proj-pty-0123456789abcdef\r")
