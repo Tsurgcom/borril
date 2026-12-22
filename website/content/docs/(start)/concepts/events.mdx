@@ -9,33 +9,82 @@ Some events are live only. Others are stored and replay after a reconnect, so an
 
 ## Streaming a turn
 
-Use `session.stream(message)` in Python and TypeScript or `session.send(message).await?` in Rust. [Stream a turn](/docs/guides/streaming) shows how to display progress, handle approvals and cancel a turn.
+```python tab="Python"
+async for event in session.stream("Where is order A-1001?"):
+    if isinstance(event, TextDelta):
+        print(event.text, end="", flush=True)
+```
+
+```ts tab="TypeScript"
+for await (const event of session.stream("Where is order A-1001?")) {
+  if (event.type === "text_delta") process.stdout.write(event.text);
+}
+```
+
+```rust tab="Rust"
+let mut turn = session.send("Where is order A-1001?").await?;
+while let Some(event) = turn.next().await {
+    if let AgentEvent::MessageDelta { delta, .. } = event {
+        print!("{delta}");
+    }
+}
+```
+
+[Stream a turn](/docs/guides/streaming) shows how to display progress, handle approvals and cancel a turn.
 
 ## Event types
 
-| What happens | Rust `AgentEvent` | Python and TypeScript class | Stored |
-| --- | --- | --- | --- |
-| A turn starts, with the message that started it | `TurnStarted`, `UserMessage` | `RawEvent` (`turn.started`); the message arrives only through `watch` | no |
-| The model writes text | `MessageStart`, `MessageDelta`, `MessageEnd` | `TextDelta` | no |
-| The model writes reasoning | `ReasoningDelta` | `ReasoningDelta` | no |
-| The model writes a tool call's arguments | `ToolCallArgsDelta` | `ToolArgsDelta` | no |
-| A tool call starts and finishes | `ToolCallStarted`, `ToolCallFinished` | `ToolCall`, `ToolResult` | no |
-| A tool reports progress | `ToolCallProgress` | `ToolProgress` | no |
-| The judge decides on a tool call | `ToolJudged` | `ToolJudged` | no |
-| A model call finishes, with its tokens and cost | `Usage` | `CallUsage` | no |
-| The agent sends a file | `FileSent` | `FileSent` | yes |
-| A provider call is retried | `Retrying` | `Retrying` | no |
-| History is compacted | `CompactionStarted`, `Compaction`, `CompactionFailed` | `Compaction` | no |
-| The turn waits for a person | `Suspended` | `Suspended` | yes |
-| Someone answers the question | `InteractionAnswered` | `RawEvent` | yes |
-| The turn ends | `TurnFinished` | `TurnCompleted`, `TurnFailed` | yes |
-| Turns are undone or redone | `TurnsUndone`, `TurnsRedone` | `RawEvent` | yes |
-| Events were dropped | `Gap` | `Gap` | no |
+<Language only="python typescript">
 
-The [Python](/docs/reference/python/events) and [TypeScript](/docs/reference/typescript/events) events references list every class.
+| What happens | Event | Stored |
+| --- | --- | --- |
+| A turn starts | `RawEvent` (`turn.started`); its message arrives only through [`watch`](#watching-a-session) | no |
+| The model writes text | `TextDelta` | no |
+| The model writes reasoning | `ReasoningDelta` | no |
+| The model writes a tool call's arguments | `ToolArgsDelta` | no |
+| A tool call starts and finishes | `ToolCall`, `ToolResult` | no |
+| A tool reports progress | `ToolProgress` | no |
+| The judge decides on a tool call | `ToolJudged` | no |
+| A model call finishes, with its tokens and cost | `CallUsage` | no |
+| The agent sends a file | `FileSent` | yes |
+| A provider call is retried | `Retrying` | no |
+| History is compacted | `Compaction` | no |
+| The turn waits for a person | `Suspended` | yes |
+| Someone answers the question | `RawEvent` | yes |
+| The turn ends | `TurnCompleted`, `TurnFailed` | yes |
+| Turns are undone or redone | `RawEvent` | yes |
+| Events were dropped | `Gap` | no |
 
-- In TypeScript, every class also has a `type`, its name in snake_case such as `"text_delta"`. Use it in a `switch`: TypeScript then knows the event's fields.
-- Text, reasoning and tool argument deltas are for display only. A tool call runs only with the complete arguments on `ToolCallStarted`.
+The <Language only="python">[events reference](/docs/reference/python/events)</Language><Language only="typescript">[events reference](/docs/reference/typescript/events)</Language> lists every class.<Language only="typescript"> Each has a `type`, its name in snake_case such as `"text_delta"`. Use it in a `switch` or an `if`: TypeScript then knows the event's fields.</Language>
+
+</Language>
+
+<Language only="rust">
+
+| What happens | `AgentEvent` | Stored |
+| --- | --- | --- |
+| A turn starts, with the message that started it | `TurnStarted`, `UserMessage` | no |
+| The model writes text | `MessageStart`, `MessageDelta`, `MessageEnd` | no |
+| The model writes reasoning | `ReasoningDelta` | no |
+| The model writes a tool call's arguments | `ToolCallArgsDelta` | no |
+| A tool call starts and finishes | `ToolCallStarted`, `ToolCallFinished` | no |
+| A tool reports progress | `ToolCallProgress` | no |
+| The judge decides on a tool call | `ToolJudged` | no |
+| A model call finishes, with its tokens and cost | `Usage` | no |
+| The agent sends a file | `FileSent` | yes |
+| A provider call is retried | `Retrying` | no |
+| History is compacted | `CompactionStarted`, `Compaction`, `CompactionFailed` | no |
+| The turn waits for a person | `Suspended` | yes |
+| Someone answers the question | `InteractionAnswered` | yes |
+| The turn ends | `TurnFinished` | yes |
+| Turns are undone or redone | `TurnsUndone`, `TurnsRedone` | yes |
+| Events were dropped | `Gap` | no |
+
+The [runtime reference](/docs/reference/rust/runtime#agentevent) lists every variant and its fields.
+
+</Language>
+
+- Text, reasoning and tool argument deltas are for display only. A tool call runs only with the complete arguments on <Language only="python typescript">`ToolCall`</Language><Language only="rust">`ToolCallStarted`</Language>.
 - A tool result can carry `details`, such as a diff or a command's exit code, that interfaces show and the model never sees.
 
 ### Live and stored events
@@ -48,12 +97,19 @@ A client that reconnects mid-turn doesn't get the missed deltas back. It reads t
 
 ### Gaps
 
-Under back-pressure, a slow subscriber can miss events:
+A slow subscriber can miss events. It receives a `Gap` with the number it missed.
 
-- Over the daemon, only text and argument deltas and tool progress can be dropped. Usage, retries, compaction events and outcomes always arrive.
-- An in-process Rust subscriber that falls behind can miss any event.
+<Language only="python typescript">
 
-Either way the subscriber receives a `Gap` with the number of events it missed. The stored outcome is still there to read with `events_since` (`eventsSince` in TypeScript).
+Only text and argument deltas and tool progress can be dropped. Usage, retries, compaction events and outcomes always arrive.
+
+</Language>
+
+<Language only="rust">
+
+A subscriber that falls behind can miss any event. A `TurnStream` recovers the turn's outcome from the store. With `session.events()`, read it with `events_since`.
+
+</Language>
 
 ### Retries and stream resets
 
@@ -62,13 +118,13 @@ When a provider call fails partway and is retried, or a draft is rejected and re
 Clear the text you have shown for the current message when you receive either of these:
 
 - A `Retrying` event.
-- A stream reset: `StreamReset` in Rust, a `RawEvent` for `stream.reset` in Python and TypeScript.
+- A stream reset: <Language only="python typescript">a `RawEvent` for `stream.reset`</Language><Language only="rust">`StreamReset`</Language>.
 
-Each delta carries a `stream_gen` (`streamGen`), and a reset names the generation that replaces the earlier ones. The final text is always in the outcome: `TurnCompleted.text` in Python and TypeScript, `MessageEnd` and the `Completed` output in Rust.
+Each delta carries a <Language only="python rust">`stream_gen`</Language><Language only="typescript">`streamGen`</Language>, and a reset names the generation that replaces the earlier ones. The final text is always in <Language only="python typescript">`TurnCompleted.text`</Language><Language only="rust">`MessageEnd` and in the `Completed` output</Language>.
 
 ## Replaying stored events
 
-Use `events_since` to catch up after a restart, or to find out how a turn ended while nobody was listening. Keep the sequence number of the last stored event you handled and ask for what came after it:
+Catch up after a restart, or find out how a turn ended while nobody was listening. Keep the sequence number of the last stored event you handled and ask for what came after it:
 
 ```python tab="Python"
 page = await agent.client.events_since(session.instance_id, after_seq=last_seq)
@@ -83,10 +139,27 @@ for (const record of page.events) {
 }
 ```
 
+```rust tab="Rust"
+let records = runtime.events_since(session.instance_id(), last_seq, 100).await?;
+for record in &records {
+    println!("{} {:?}", record.event_seq, record.event);
+}
+```
+
+<Language only="python typescript">
+
 - Each record reads like the notification that announced it live, so one parser handles stored and live events. `type` is its name, such as `"turn.completed"`, `"turn.failed"` or `"turn.suspended"`, and `data` holds its fields, such as `output` and `usage`.
-- `latest_seq` (`latestSeq`) on the page is where the log ends and `oldest_seq` (`oldestSeq`) where it starts.
-- Page with `page.next_cursor` (`page.nextCursor`), the last record's sequence number.
+- <Language only="python">`latest_seq`</Language><Language only="typescript">`latestSeq`</Language> on the page is where the log ends and <Language only="python">`oldest_seq`</Language><Language only="typescript">`oldestSeq`</Language> where it starts.
+- Page with <Language only="python">`page.next_cursor`</Language><Language only="typescript">`page.nextCursor`</Language>, the last record's sequence number.
 - A cursor past the end, or into events that are gone because the session was deleted, is refused with an error rather than answered with an empty page.
+
+</Language>
+
+<Language only="rust">
+
+Each record holds a `HostEvent` from `borril-kernel`, the runtime's stored form of an event. The last argument is the most records to return. To page, pass the last record's `event_seq` as the next cursor.
+
+</Language>
 
 ## Watching a session
 
@@ -112,7 +185,12 @@ while let Some(event) = events.recv().await {
 }
 ```
 
-- `watch` yields the runtime's events as `WatchEvent`s. Their `type` is the snake_case variant name, such as `"message_delta"` or `"turn_finished"`, with every field in `data`.
+<Language only="python typescript">
+
+`watch` yields `WatchEvent`s. Their `type` is a snake_case name from the runtime, such as `"message_delta"` or `"turn_finished"`, with every field in `data`.
+
+</Language>
+
 - A subscription doesn't replay earlier events.
 - A subscription doesn't keep the session loaded. An idle session still hibernates, and its events reach you again when it next loads.
 
@@ -122,8 +200,17 @@ Another process, such as a dashboard, can follow an app's sessions while the app
 
 It attaches to the owner of the database through a private socket next to it, and the owner checks that the other process runs as the same OS user.
 
+<Language only="rust">
+
+The clients for this are the `borril` command and the Python and TypeScript SDKs. A Rust app has to [serve the socket](/docs/concepts/agents-and-sessions#attaching) before they can follow it.
+
+</Language>
+
+<Language only="python typescript">
+
 ```python title="watch_support.py" tab="Python"
 import asyncio
+
 from borril import attach
 
 
@@ -146,20 +233,22 @@ for await (const event of client.watch("support:user-42")) {
 }
 ```
 
-- `read_only=True`, or `readOnly: true`, attaches as an observer, which only reads. Without it the process attaches as a client, which can also act on sessions. [Agents and sessions](/docs/concepts/agents-and-sessions#one-owner-many-processes) explains the roles.
+- <Language only="python">`read_only=True`</Language><Language only="typescript">`readOnly: true`</Language> attaches as an observer, which only reads. Without it the process attaches as a client, which can also act on sessions. [Agents and sessions](/docs/concepts/agents-and-sessions#one-owner-many-processes) explains the roles.
 - Postgres databases have no attach socket.
 
 ## SDK event shapes
 
-The Python and TypeScript SDKs give you events in a different shape depending on where they come from:
+The SDK gives you events in a different shape depending on where they come from:
 
 | Source | Shape |
 | --- | --- |
-| `stream` of a session or an agent, `resume_stream` (`resumeStream`) of a session | Typed classes such as `TextDelta` and `TurnCompleted`. Events without a class arrive as `RawEvent`, with the notification's name in `type` in Python and `eventType` in TypeScript. |
+| `stream` of a session or an agent, <Language only="python">`resume_stream`</Language><Language only="typescript">`resumeStream`</Language> of a session | Typed classes such as `TextDelta` and `TurnCompleted`. Events without a class arrive as `RawEvent`, with the notification's name in <Language only="python">`type`</Language><Language only="typescript">`eventType`</Language>. |
 | `watch` of the client | `WatchEvent` objects with a snake_case `type` and the full event in `data`. |
-| `events_since` (`eventsSince`) of the client | An `EventPage` containing `EventRecord` objects ordered by sequence number. |
-| `subscribe_stream` (`subscribeStream`) of the client | `BorrilEvent`s with the notification's `type`, `data`, `durable`, and the sequence number on stored ones. |
+| <Language only="python">`events_since`</Language><Language only="typescript">`eventsSince`</Language> of the client | An `EventPage` containing `EventRecord` objects ordered by sequence number. |
+| <Language only="python">`subscribe_stream`</Language><Language only="typescript">`subscribeStream`</Language> of the client | `BorrilEvent`s with the notification's `type`, `data`, `durable`, and the sequence number on stored ones. |
 
-The fields of `data` keep the runtime's snake_case names in both languages.
+The fields of `data` keep the runtime's snake_case names.
 
 Use `watch` for terminals: it is the rich stream, with message starts, reasoning and per-call usage, live only. Use subscriptions and stored events for a web backend: they carry the coarse lifecycle, which it can resume by cursor.
+
+</Language>

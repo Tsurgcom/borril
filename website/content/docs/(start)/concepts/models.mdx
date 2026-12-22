@@ -11,10 +11,7 @@ Borril resolves that name through a model catalog, calls the provider through on
 
 A model reference is `provider/model`. The part before the first `/` is the provider id. The rest is the model name within that provider, which may itself contain slashes, as in `openrouter/anthropic/claude-sonnet-5`.
 
-The provider must be one the runtime knows: from the catalog with its API key set, or registered by your host. Its id is the prefix you use in model references.
-
-- In Python and TypeScript, `ProviderSpec` registers a provider, such as an OpenAI-compatible server on your network.
-- In Rust, a type that implements `ModelProvider` does.
+The provider must be one the runtime knows: from the catalog with its API key set, or registered by your host with <Language only="python typescript">a `ProviderSpec`, such as an OpenAI-compatible server on your network</Language><Language only="rust">`RuntimeBuilder::provider`, which takes any `ModelProvider`</Language>. Its id is the prefix you use in model references.
 
 ### Built-in providers
 
@@ -29,7 +26,7 @@ The provider must be one the runtime knows: from the catalog with its API key se
 | `vllm` | `VLLM_API_KEY`, optional (local server) |
 | `ollama`, `llama_cpp` | none (local servers) |
 
-`borrild`, the SDKs and Rust embedders read these variables. The `borril` command ignores them and reads keys only from its credential store; store them with [borril connect](/docs/cli/connect).
+Your app reads these variables<Language only="rust"> when you call `providers_from_catalog()`</Language>, and so does a `borrild` you start yourself. The `borril` command ignores them and reads keys only from its credential store; store them with [borril connect](/docs/cli/connect).
 
 ## Model catalog
 
@@ -64,7 +61,7 @@ An agent has up to three models:
 | Utility | The permission judge, and summarizing a transcript when the prompt cache is cold. | The cheap model the catalog names for the primary's provider, such as `openai/gpt-6-luna` for OpenAI, unless the primary costs no more. |
 | Fallback | A turn whose primary model keeps failing. | None. |
 
-The judge can also have its own model: `judge_model` in Python, `judgeModel` in TypeScript, `BorrilRuntime::set_template_judge_model` in Rust. Borril adds no other hidden model slots, so the cost and behaviour of an agent stay predictable.
+The judge can also have its own model, set with <Language only="python">`judge_model`</Language><Language only="typescript">`judgeModel`</Language><Language only="rust">`BorrilRuntime::set_template_judge_model`</Language>. Borril adds no other hidden model slots, so the cost and behaviour of an agent stay predictable.
 
 ```python tab="Python"
 from borril import Agent
@@ -115,7 +112,7 @@ A session can move to another model or reasoning effort while keeping its histor
 
 The model can never switch itself, so injected text can't raise the cost of later turns or reach a model the developer never tested.
 
-A session can switch only to a model its agent allows: the primary, the fallback and any listed in `switchable_models` (`switchableModels` in TypeScript). An agent that lists none can only return to its own model.
+A session can switch only to a model its agent allows: the primary, the fallback and any listed in <Language only="python">`switchable_models`</Language><Language only="typescript">`switchableModels`</Language><Language only="rust">`AgentDef::switchable_models`</Language>. An agent that lists none can only return to its own model.
 
 Be ready for the switch to ask for confirmation when it is expensive:
 
@@ -180,8 +177,8 @@ async fn upgrade(rt: &BorrilRuntime, user_id: &str) -> Result<(), RuntimeError> 
 }
 ```
 
-- `reset_model` (`resetModel`) puts the session back on the agent's model and effort.
-- `model_status` (`modelStatus`) returns the current model, the agent's model and the models the session may switch to.
+- <Language only="python rust">`reset_model`</Language><Language only="typescript">`resetModel`</Language> puts the session back on the agent's model and effort.
+- <Language only="python rust">`model_status`</Language><Language only="typescript">`modelStatus`</Language> returns the current model, the agent's model and the models the session may switch to.
 - In production, every model an agent allows needs credentials, a catalog entry and a price.
 
 ### What a switch does
@@ -194,7 +191,7 @@ async fn upgrade(rt: &BorrilRuntime, user_id: &str) -> Result<(), RuntimeError> 
 
 ### Reasoning effort
 
-Set the effort on the agent with `reasoning_effort` (`reasoningEffort`), or per session with `set_reasoning_effort` (`setReasoningEffort`). A session can only use an effort the catalog lists for its model.
+Set the effort on the agent with <Language only="python">`reasoning_effort`</Language><Language only="typescript">`reasoningEffort`</Language><Language only="rust">`AgentDef::reasoning_effort`</Language>, or per session with <Language only="python">`session.set_reasoning_effort`</Language><Language only="typescript">`session.setReasoningEffort`</Language><Language only="rust">`BorrilRuntime::set_reasoning_effort`</Language>. A session can only use an effort the catalog lists for its model.
 
 | Effort | Sent to the provider |
 | --- | --- |
@@ -203,8 +200,13 @@ Set the effort on the agent with `reasoning_effort` (`reasoningEffort`), or per 
 | `max` | The highest level. |
 | `adaptive` | The provider's adaptive mode, or `medium` where there is none. |
 
-- In Python and TypeScript, an agent created with an effort pins it, and sessions can't change it. Leave it unset if sessions should choose.
-- A change of effort alone keeps the cache's prefix, although a provider may drop cached messages when its thinking settings change.
+<Language only="python typescript">
+
+An agent created with an effort pins it, and sessions can't change it. Leave it unset if sessions should choose.
+
+</Language>
+
+A change of effort alone keeps the cache's prefix, although a provider may drop cached messages when its thinking settings change.
 
 ## Usage and cost
 
@@ -215,5 +217,5 @@ Borril prices them from the catalog, so every turn reports its usage and its cos
 Those prices drive the spend limits: per turn, per subagent tree and per user per day. See [Production](/docs/guides/production).
 
 <Callout type="warn">
-A model without a price can't be counted, so production refuses unpriced models when a spend cap is set. In Python and TypeScript, the `pricing` of a `ProviderSpec` sets prices, as `ModelPricing`, for a provider you register.
+A model without a price can't be counted, so production refuses unpriced models when a spend cap is set. For a provider you register, set prices with <Language only="python typescript">the `pricing` of its `ProviderSpec`</Language><Language only="rust">`RuntimeBuilder::pricing`</Language>.
 </Callout>

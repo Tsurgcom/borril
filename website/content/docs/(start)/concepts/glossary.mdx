@@ -7,7 +7,7 @@ Each of these words has one meaning on every page.
 
 | Term | Meaning |
 | --- | --- |
-| Agent | A definition: model, instructions, tools, skills and plugins. `Agent` in Python and TypeScript, `AgentDef` in Rust. Its `name` identifies it across restarts. See [Agents and sessions](/docs/concepts/agents-and-sessions). |
+| Agent | A definition: model, instructions, tools, skills and plugins. <Language only="python typescript">`Agent` in code.</Language><Language only="rust">`AgentDef` in code.</Language> Its `name` identifies it across restarts. See [Agents and sessions](/docs/concepts/agents-and-sessions). |
 | Attach | Connect a second process to the owner of a database, as a client or an observer. The owner itself holds the `host` role. See [Attach to a running agent](/docs/cli/attach). |
 | Client | An attached process that can send messages, steer, cancel and answer approvals, but not define agents or tools. |
 | Compaction | Replacing older history with a summary so the conversation keeps fitting the context window. See [Prompts and context](/docs/concepts/prompts-and-context). |

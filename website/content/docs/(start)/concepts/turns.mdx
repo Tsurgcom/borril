@@ -59,7 +59,7 @@ match result.outcome {
 }
 ```
 
-To show the turn's events as they happen, use `stream` in Python and TypeScript or `send` in Rust. See [Events](/docs/concepts/events) and [Stream a turn](/docs/guides/streaming).
+To show the turn's events as they happen, use <Language only="python typescript">`stream`</Language><Language only="rust">`send`, which returns a stream</Language>. See [Events](/docs/concepts/events) and [Stream a turn](/docs/guides/streaming).
 
 ## Steps
 
@@ -97,14 +97,31 @@ The turn's state is stored, the session can hibernate, and the turn continues fr
 
 Every turn ends with exactly one outcome:
 
-| Outcome | Python and TypeScript event | Python and TypeScript `run` | Rust `TurnOutcome` | Rust `Session::run` |
-| --- | --- | --- | --- | --- |
-| Completed | `TurnCompleted` | returns `TurnReply` | `Completed` | `Ok(TurnResult)` |
-| Ended at a spend, step or time limit with a closing message | `TurnCompleted` with `budget_exhausted` (`budgetExhausted`) true | returns `TurnReply` | `BudgetExhausted` | `Ok(TurnResult)` |
-| Suspended | `Suspended` | throws `BorrilSuspendedError` | `Suspended` | `Ok(TurnResult)` |
-| Cancelled | `TurnFailed`, code `"Cancelled"` | throws `BorrilTurnError` | `Failed`, code `Cancelled` | `Err(RuntimeError::TurnFailed)` |
-| Needs recovery | `TurnFailed`, code `"RecoveryRequired"` | throws `BorrilTurnError` | `Failed`, code `RecoveryRequired` | `Err(RuntimeError::TurnFailed)` |
-| Failed | `TurnFailed` | throws `BorrilTurnError` | `Failed` with another code, or `GateFailed` | `Err(RuntimeError::TurnFailed)` |
+<Language only="python typescript">
+
+| Outcome | Event | `run` |
+| --- | --- | --- |
+| Completed | `TurnCompleted` | returns `TurnReply` |
+| Ended at a spend, step or time limit with a closing message | `TurnCompleted` with <Language only="python">`budget_exhausted`</Language><Language only="typescript">`budgetExhausted`</Language> true | returns `TurnReply` |
+| Suspended | `Suspended` | fails with `BorrilSuspendedError` |
+| Cancelled | `TurnFailed`, code `"Cancelled"` | fails with `BorrilTurnError` |
+| Needs recovery | `TurnFailed`, code `"RecoveryRequired"` | fails with `BorrilTurnError` |
+| Failed | `TurnFailed` with another code | fails with `BorrilTurnError` |
+
+</Language>
+
+<Language only="rust">
+
+| Outcome | `TurnOutcome` | `Session::run` |
+| --- | --- | --- |
+| Completed | `Completed` | `Ok(TurnResult)` |
+| Ended at a spend, step or time limit with a closing message | `BudgetExhausted` | `Ok(TurnResult)` |
+| Suspended | `Suspended` | `Ok(TurnResult)` |
+| Cancelled | `Failed`, code `Cancelled` | `Err(RuntimeError::TurnFailed)` |
+| Needs recovery | `Failed`, code `RecoveryRequired` | `Err(RuntimeError::TurnFailed)` |
+| Failed | `Failed` with another code, or `GateFailed` | `Err(RuntimeError::TurnFailed)` |
+
+</Language>
 
 A suspended turn is not finished. It ends with one of the other outcomes once it is resumed or cancelled.
 
@@ -123,24 +140,26 @@ Branch on these stable strings:
 | `GuardrailHalted` | A guardrail stopped the turn, for example a model calling the same tools in a loop. |
 | `BudgetExhausted` | A subagent's turn used up its steps, its time or its tree's model calls without writing an answer, or the tree's model calls ran out before a call could start. A root turn that reaches its step, time or spend limit without an answer ends with a closing message instead (see the table above). |
 | `UnknownPort` | The message was sent to an input port the agent does not have. |
-| `GateFailed` | The final answer did not pass the verifier gate on the agent's input port. This is a separate outcome in Rust (`TurnOutcome::GateFailed`); Python and TypeScript report it as `TurnFailed` with code `"GateFailed"`. An output schema given as JSON Schema is not checked by Borril: it goes into the prompt and to providers that support structured output. In TypeScript, an `s` or Standard Schema object is also checked by the SDK, which throws `BorrilOutputError`. |
+| `GateFailed` | The final answer did not pass the verifier gate on the agent's input port.<Language only="rust"> It is a separate outcome, `TurnOutcome::GateFailed`, not a code.</Language> |
+
+Borril doesn't check an answer against an output schema: the schema goes into the prompt and to providers that support structured output.<Language only="typescript"> When you give the schema as an `s` or Standard Schema object, the SDK checks the answer and throws `BorrilOutputError`.</Language>
 
 ## Limits
 
 A turn at its limit always ends with an answer: the user gets a reply that says what was done and what wasn't, never a silent stop.
 
-| Limit | Python | TypeScript | Rust | Development | Production |
-| --- | --- | --- | --- | --- | --- |
-| Model steps | `max_steps_per_turn` | `maxStepsPerTurn` | `AgentDef::max_steps` | unlimited | 50 |
-| Spend, in dollars | `max_turn_spend_usd` | `maxTurnSpendUsd` | `AgentDef::max_turn_spend_microdollars` | $15 | $3 |
-| Model calls across the turn's subagents | `max_turn_model_calls` | `maxTurnModelCalls` | `AgentDef::max_turn_model_calls` | derived from steps | 100 |
+| Limit | Setting | Development | Production |
+| --- | --- | --- | --- |
+| Model steps | <Language only="python">`max_steps_per_turn`</Language><Language only="typescript">`maxStepsPerTurn`</Language><Language only="rust">`AgentDef::max_steps`</Language> | unlimited | 50 |
+| Spend | <Language only="python">`max_turn_spend_usd`</Language><Language only="typescript">`maxTurnSpendUsd`</Language><Language only="rust">`AgentDef::max_turn_spend_microdollars`</Language> | $15 | $3 |
+| Model calls across the turn's subagents | <Language only="python">`max_turn_model_calls`</Language><Language only="typescript">`maxTurnModelCalls`</Language><Language only="rust">`AgentDef::max_turn_model_calls`</Language> | derived from steps | 100 |
 
 In the development profile a turn ends when the model stops calling tools. [Production](/docs/guides/production) explains the profiles and how to set each limit.
 
 The agent gets two notices and no countdown:
 
-1. At 80% of the step or spend limit (`wrap_up_warning_at`), it learns the turn is getting close.
-2. At the limit, it is told to wrap up and gets a few extra calls to do so: `wrap_up_steps`, 3 by default, and a dollar allowance for the spend limit.
+1. At 80% of the step or spend limit (<Language only="python rust">`wrap_up_warning_at`</Language><Language only="typescript">`wrapUpWarningAt`</Language>), it learns the turn is getting close.
+2. At the limit, it is told to wrap up and gets a few extra calls to do so: <Language only="python rust">`wrap_up_steps`</Language><Language only="typescript">`wrapUpSteps`</Language>, 3 by default, and a dollar allowance for the spend limit.
 
 At the last allowed model call, the model is told to answer now. It keeps its tools, but any tool call it makes gets an error result, and the turn completes with the text it wrote.
 
@@ -148,7 +167,7 @@ At the last allowed model call, the model is told to answer now. It keeps its to
 
 A person can type while the agent works. Borril offers two ways to deliver that text, and never guesses which one was meant:
 
-- **A message** is stored in the session's mailbox and becomes its own turn after the current one, whatever the agent is doing: calling the model, running tools, compacting or waiting for an approval. Call `run` or `stream` again without waiting.
+- **A message** is stored in the session's mailbox and becomes its own turn after the current one, whatever the agent is doing: calling the model, running tools, compacting or waiting for an approval. Call <Language only="python typescript">`run` or `stream`</Language><Language only="rust">`run` or `send`</Language> again without waiting.
 - **A steer** joins the running turn. The model reads it at its next call. If the model hasn't started writing yet, the call restarts with the steer. If the turn was about to end, it makes one more call to read it.
 
 Send a steer, and fall back to a message when it is refused:
@@ -204,7 +223,19 @@ session.cancel().await;                              // this turn and its subage
 
 A cancel ends the turn with the `Cancelled` code, including a suspended turn. Tool calls still running get an error result saying they were cancelled, so the history stays valid for the next turn.
 
-In TypeScript, `run` and `stream` also take a `signal`. Aborting it cancels the turn and rejects the call with the signal's reason:
+<Language only="python">
+
+Cancelling the `asyncio` task that awaits `run` cancels the turn too, for example after a timeout:
+
+```python
+reply = await asyncio.wait_for(session.run("Where is order A-1001?"), timeout=60)
+```
+
+</Language>
+
+<Language only="typescript">
+
+`run` and `stream` also take a `signal`. Aborting it cancels the turn and rejects the call with the signal's reason:
 
 ```ts
 const reply = await session.run("Where is order A-1001?", {
@@ -212,11 +243,13 @@ const reply = await session.run("Where is order A-1001?", {
 });
 ```
 
+</Language>
+
 Only an explicit cancel cancels a turn: a restart or a deploy never does.
 
 ## Undo, redo and edit
 
-Undo takes the last turns back as if they had not happened: the model no longer sees them and `history` leaves them out.
+Undo takes the last turns back as if they had not happened: the model no longer sees them and the visible history leaves them out.
 
 ```python tab="Python"
 report = await session.undo(1)
@@ -251,4 +284,4 @@ Otherwise they are refused, not queued. Undo also stops at the last compaction, 
 
 Only the host and the people using it can undo, redo and edit. The model can't call them, and text in a message or a tool result can't trigger them.
 
-Every method is in the [Python](/docs/reference/python/agent), [TypeScript](/docs/reference/typescript/agent) and [Rust](/docs/reference/rust/runtime) `Session` references.
+Every method is in the <Language only="python">[`Session` reference](/docs/reference/python/agent)</Language><Language only="typescript">[`Session` reference](/docs/reference/typescript/agent)</Language><Language only="rust">[`Session` reference](/docs/reference/rust/runtime#session)</Language>.

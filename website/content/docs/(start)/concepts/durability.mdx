@@ -9,7 +9,7 @@ If the process dies, the next process that opens the database picks up each conv
 
 ## Database
 
-A session is only as durable as its store. In Python and TypeScript, an `Agent` keeps everything in memory unless you pass `db`. In Rust, the runtime uses an in-memory store unless you call `sqlite_file` or `store`.
+A session is only as durable as its store. Everything stays in memory unless you <Language only="python typescript">pass `db`</Language><Language only="rust">call `sqlite_file` or `store`</Language>:
 
 ```python tab="Python"
 agent = Agent(name="support", model="openai/gpt-6.3-astra", db="support.db")
@@ -89,15 +89,25 @@ try {
 ```rust tab="Rust"
 use borril_kernel::FailureCode;
 
-let result = session.send("Refund order A-1001.").await?.collect_result().await?;
+let result = session
+    .send_with_idempotency("Refund order A-1001.", "refund-A-1001")
+    .await?
+    .collect_result()
+    .await?;
 if let TurnOutcome::Failed { code: FailureCode::RecoveryRequired, detail, .. } = &result.outcome {
     eprintln!("The refund may have gone through. {detail}");
 }
 ```
 
+<Language only="rust">
+
+`FailureCode` is in the `borril-kernel` crate, which you add next to `borril-runtime`.
+
+</Language>
+
 The session itself is not stuck. The next message starts a normal turn.
 
-Make repeats harmless in the tools you write where you can: look up the refund before issuing it, or pass the call ID to the payment provider as its idempotency key. [Tools](/docs/concepts/tools) covers the context a tool receives.
+Make repeats harmless in the tools you write where you can: look up the refund before issuing it, or give the payment provider an idempotency key made of the turn ID and the call ID (<Language only="python">`ctx.turn_id` and `ctx.call_id`</Language><Language only="typescript">`ctx.turnId` and `ctx.callId`</Language><Language only="rust">`cx.turn_id` and `cx.call_id`</Language>). [Define tools](/docs/guides/tools) covers the context a tool receives.
 
 ## Repeated messages
 
@@ -113,7 +123,13 @@ reply = await session.run("Where is order A-1001?", idempotency_key="msg-7f3a")
 const reply = await session.run("Where is order A-1001?", { idempotencyKey: "msg-7f3a" });
 ```
 
-In Rust, `Session::send_with_idempotency` takes the key.
+```rust tab="Rust"
+let reply = session
+    .send_with_idempotency("Where is order A-1001?", "msg-7f3a")
+    .await?
+    .collect_result()
+    .await?;
+```
 
 - A second send with the same key starts nothing. It returns the outcome of the turn the first send started, including a recovery outcome if that turn was interrupted.
 - A key belongs to the request it first came with. Sending the same key with a different message, port or attachments is refused with an error instead of starting a turn.
@@ -133,7 +149,7 @@ Only one process may run a session's turns at a time. When a process loads a ses
 
 A process that lost its lease has its writes refused, so it can't overwrite newer state or record a tool call twice. It loses the lease when it stalls for longer than the lease, or when another process takes over.
 
-The lease lasts 60 seconds by default (`RuntimeBuilder::lease_duration`), and the owner renews it when a third has run out. Taking over an old lease depends on the store:
+The lease lasts 60 seconds<Language only="rust"> unless you set `RuntimeBuilder::lease_duration`</Language>, and the owner renews it when a third has run out. Taking over an old lease depends on the store:
 
 - **SQLite.** The process that opens the database holds its file lock, so any lease left by an earlier process belongs to a process that is gone. The new owner takes it over at once.
 - **Postgres.** Several machines can share a database, so a new process waits for an old lease to expire. After a crash, that costs up to one lease period.

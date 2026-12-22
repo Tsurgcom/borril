@@ -63,11 +63,13 @@ Every session is stored under the agent's name, so the name connects the convers
 - You can change the model, instructions and tools. Existing sessions continue under the new definition.
 - If you rename the agent, its old sessions stay in the database under the old name, and the new name starts empty.
 
-In Python and TypeScript, `name` is required whenever sessions can outlive the process or share a daemon: with a `db` file, a `socket` or a shared `client`.
+<Language only="python typescript">
+
+`name` is required whenever sessions can outlive the process or share a daemon: with a `db` file, a `socket` or a shared `client`. Borril won't generate one, because a generated name would orphan every conversation on the next start.
 
 Only an agent that keeps everything in memory may leave it out, and it is then called `agent`.
 
-Borril won't generate a name, because a generated one would orphan every conversation on the next start.
+</Language>
 
 ### Registering again
 
@@ -94,11 +96,15 @@ let reply = session.run("Where is order A-1001?").await?;
 
 The same key always reaches the same session. Pass your own user ID as the key, or another stable scope such as a team or a ticket.
 
-In Python and TypeScript, `Agent.run` and `Agent.stream` without a `session` use the key `"default"`.
+<Language only="python typescript">
+
+`Agent.run` and `Agent.stream` without a `session` use the key `"default"`.
+
+</Language>
 
 Creating a session object is free: nothing is loaded or written until you send it something. The first message creates the stored conversation.
 
-Borril stores a session as an *instance*, identified as `agent-name:key`, such as `support:user-42`. You meet that form where the API names it, as `session.instance_id` (`session.instanceId` in TypeScript) or in `BorrilClient` methods.
+Borril stores a session as an *instance*, identified as `agent-name:key`, such as `support:user-42`. You meet that form where the API names it, <Language only="python">as `session.instance_id` or in `BorrilClient` methods</Language><Language only="typescript">as `session.instanceId` or in `BorrilClient` methods</Language><Language only="rust">as an `InstanceId` in `BorrilRuntime` methods</Language>.
 
 ### One session per user
 
@@ -110,9 +116,23 @@ A session keeps one continuous conversation. It doesn't start over between visit
 
 ### Session operations
 
+<Language only="python typescript">
+
 - `session.history()` reads the visible conversation, and `session.inspect()` reads its state without loading it.
 - `session.fork("user-42-draft")` copies the history into a new session key.
-- `session.delete()` stops the session and erases everything stored for it. `agent.delete_user(key)`, or `agent.deleteUser(key)`, does the same for a user across every agent. See [Data and privacy](/docs/guides/data-and-privacy).
+- `session.delete()` stops the session and erases everything stored for it. <Language only="python">`agent.delete_user(key)`</Language><Language only="typescript">`agent.deleteUser(key)`</Language> does the same for a user across every agent.
+
+</Language>
+
+<Language only="rust">
+
+- `runtime.inspect(session.instance_id())` reads the session's state without loading it.
+- `runtime.fork(&source, &target)` copies the history into a new `InstanceId`.
+- `session.delete()` stops the session and erases everything stored for it. `runtime.delete_key(key)` does the same for a user across every agent.
+
+</Language>
+
+[Data and privacy](/docs/guides/data-and-privacy) covers exporting and erasing in detail.
 
 ## Hibernation
 
@@ -126,7 +146,7 @@ Hibernation is why a deployment can hold one agent per user. A hibernated sessio
 - It still fires its schedules, because the runtime finds due work in the database.
 - A suspended turn waiting for an approval hibernates too, and resumes when the answer arrives.
 
-To change the idle time, set `idle_evict_ms` on a Python `Agent`, `idleEvictMs` in TypeScript, or call `AgentDef::idle_evict` in Rust.
+To change the idle time, <Language only="python">set `idle_evict_ms` on the `Agent`</Language><Language only="typescript">set `idleEvictMs` on the `Agent`</Language><Language only="rust">call `AgentDef::idle_evict`</Language>.
 
 ## One owner, many processes
 
@@ -147,6 +167,14 @@ Other processes of the same OS user can still join. The owner serves a private s
 | Observer | Read history and follow events. |
 
 On the wire, the owner's connection has the `host` role. [Protocol](/docs/reference/protocol) lists what each role may call.
+
+<Language only="rust">
+
+An app that embeds the runtime serves no socket unless it calls `borrild::serve_attach_in_process`. Rust has no client for the socket: attach with the [`borril` command](/docs/cli/attach), Python or TypeScript.
+
+</Language>
+
+<Language only="python typescript">
 
 ```python tab="Python"
 from borril import attach
@@ -172,6 +200,8 @@ try {
   await client.close();
 }
 ```
+
+</Language>
 
 An approval reaches every attached process. The first valid answer wins, and every process learns who gave it.
 

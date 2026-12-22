@@ -19,13 +19,10 @@ Each tool declares one of three permissions:
 | `ask_if_mutating` | The default. A call needs approval when the tool changes state. |
 | `ask` | Every call needs a person's approval, except in `allow_all`. The judge never decides it. |
 
-Whether a tool changes state is part of its declaration too:
-
-- In Python and TypeScript, a tool is mutating when its `concurrency` is `Concurrency.EXCLUSIVE` or keyed by a resource: `Concurrency.resource_keyed(...)`, `Concurrency.resourceKeyed(...)` in TypeScript.
-- In Rust, it is mutating when its effect is `ToolEffect::Mutating` or `ToolEffect::Keyed`.
+Whether a tool changes state is part of its declaration too. It is mutating when <Language only="python">its `concurrency` is `Concurrency.EXCLUSIVE` or `Concurrency.resource_keyed(...)`</Language><Language only="typescript">its `concurrency` is `Concurrency.EXCLUSIVE` or `Concurrency.resourceKeyed(...)`</Language><Language only="rust">you declare it with `.mutating()` or `.keyed(...)`</Language>.
 
 <Callout type="warn">
-A tool declared with plain `@tool`, `tool` or `tool_fn` is read-only, so with the default permission its calls run without review. Declare a tool that changes data as mutating, or give it `Permission.ASK`.
+A tool declared with <Language only="python">plain `@tool`</Language><Language only="typescript">`tool` and no `concurrency`</Language><Language only="rust">plain `tool_fn`</Language> is read-only, so with the default permission its calls run without review. Declare a tool that changes data as mutating, or give it `Permission.ASK`.
 </Callout>
 
 Here `cancel_order` follows the session's mode, and `refund_order` always waits for a person unless the session runs in `allow_all`:
@@ -175,7 +172,7 @@ async fn review_everything(rt: &BorrilRuntime, user_id: &str) -> Result<(), Runt
 }
 ```
 
-- Passing `None`, or `null` in TypeScript, instead of a mode puts the session back on the agent's mode.
+- Passing <Language only="python rust">`None`</Language><Language only="typescript">`null`</Language> instead of a mode puts the session back on the agent's mode.
 - Undo, redo and edit leave the mode as it is.
 - An agent in `auto` whose judge model can't be resolved runs as `ask`.
 - In the production profile, registering an agent in `allow_all` is refused unless the daemon was started with `--confirm-allow-all` (`confirm_allow_all` in the config file).
@@ -186,7 +183,7 @@ async fn review_everything(rt: &BorrilRuntime, user_id: &str) -> Result<(), Runt
 In `plan`, the agent reads, searches and proposes, and changes nothing. A mutating call is refused with an error that tells the model to describe the change in its plan instead.
 
 - The refusal is never offered to a person, the judge or an allow rule, so neither a rule nor an earlier "always allow" turns planning into doing. Deny rules still apply first.
-- A tool can declare that it keeps plan mode's promise itself: in plan mode it changes nothing, or it suspends to ask a person first. Plan mode then runs it instead of refusing it. In Rust that is `FnTool::runs_in_plan_mode` or `Tool::runs_in_plan_mode`. Python and TypeScript tools can't declare it.
+- A Rust tool can declare that it keeps plan mode's promise itself<Language only="rust">, with `FnTool::runs_in_plan_mode` or `Tool::runs_in_plan_mode`</Language>: in plan mode it changes nothing, or it suspends to ask a person first. Plan mode then runs it instead of refusing it.
 - A subagent runs under the stricter of its own mode and its parent's, and `plan` is the strictest.
 
 The model can neither enter nor leave plan mode.
@@ -234,7 +231,13 @@ let support = AgentDef::new("support")
     .utility_model("openai/gpt-6-luna");
 ```
 
-In Rust the judge defaults to the utility model; `BorrilRuntime::set_template_judge_model` names a different one. Judge tokens count in the turn's usage, cost and spend cap, but not in its step limit.
+<Language only="rust">
+
+`BorrilRuntime::set_template_judge_model` gives the judge a model of its own.
+
+</Language>
+
+Judge tokens count in the turn's usage, cost and spend cap, but not in its step limit.
 
 ### What the judge sees
 
@@ -277,8 +280,17 @@ The tool name may use `*`. The pattern matches the argument the tool declares as
 
 A pattern rule never matches a tool that declares no subject, so only bare-name rules such as `cancel_order=deny` apply to it.
 
-- In Rust, a tool declares its subject with `.rule_subject(RuleSubject::Path { .. })` and the other `RuleSubject` variants.
-- Python and TypeScript tools declare none, so rules on them name the tool alone.
+<Language only="python typescript">
+
+The tools you write declare no subject, so rules on them name the tool alone. Patterns are for plugin and MCP tools.
+
+</Language>
+
+<Language only="rust">
+
+A tool declares its subject with `.rule_subject(RuleSubject::Path { .. })` and the other `RuleSubject` variants.
+
+</Language>
 
 Rules apply to the arguments as a `before_tool` hook left them.
 
@@ -369,7 +381,7 @@ When a person answers an approval with "always allow", Borril adds a conversatio
 | Value | The exact value. |
 | None | The bare tool name. |
 
-`Session.suggest_rule` (Python), `Session.suggestRule` (TypeScript) and `Session::suggested_rule` (Rust) return that rule so you can show it before adding it.
+<Language only="python">`Session.suggest_rule`</Language><Language only="typescript">`Session.suggestRule`</Language><Language only="rust">`Session::suggested_rule`</Language> returns that rule so you can show it before adding it.
 
 Borril suggests no rule, and approves the call once, for:
 
@@ -378,7 +390,7 @@ Borril suggests no rule, and approves the call once, for:
 - a command that runs other code, such as an interpreter, `env`, `sudo`, `xargs`, `find` or `sed`, because a prefix rule on any of them would allow arbitrary code;
 - a call whose path, value or host contains `*`, `?` or `[`, which a rule would read as a wildcard.
 
-`approve_for_session` (`approveForSession` in TypeScript) approves the call and grants its tool for the rest of the session once that answer wins. A grant runs the tool without asking in every mode except `plan`.
+<Language only="python rust">`approve_for_session`</Language><Language only="typescript">`approveForSession`</Language> approves the call and grants its tool for the rest of the session once that answer wins. A grant runs the tool without asking in every mode except `plan`.
 
 ## Checks that always apply
 
