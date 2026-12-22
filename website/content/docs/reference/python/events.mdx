@@ -11,549 +11,67 @@ To render a stream, see [Stream a turn](/docs/guides/streaming). For how live an
 
 ## `AgentEvent`
 
-`AgentEvent` is the union of the event classes below, including [`CallUsage`](#callusage). Their signatures show the exact field order. Each table describes the fields specific to that event.
-
 ### Shared event fields
 
-| Field | Type | Default | Meaning |
-| --- | --- | --- | --- |
-| `instance_id` | `str` | `''` | Session identifier, such as `support:user-42`. |
-| `turn_id` | `str` | `''` | Turn that emitted the event. Can be empty for compaction or a gap outside a turn. |
-| `event_seq` | `int` | `0` | Stored position in the session log. Live-only events have sequence zero. |
-| `stream_gen` | `int` | `0` | Only on deltas. A [stream reset](/docs/concepts/events#retries-and-stream-resets) starts a new generation. |
+<EventFields />
 
 ## Streaming text
 
 ### `TextDelta`
 
-A piece of the answer text as the model streams it.
-
-```python
-TextDelta(
-    text: str,
-    turn_id: str = '',
-    instance_id: str = '',
-    stream_gen: int = 0,
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `text` | `str` | — | The next piece of answer text. |
-
 ### `ReasoningDelta`
-
-A piece of the model's reasoning summary as it streams.
-
-```python
-ReasoningDelta(
-    text: str,
-    turn_id: str = '',
-    instance_id: str = '',
-    stream_gen: int = 0,
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `text` | `str` | — | The next piece of reasoning text. |
 
 ## Tool calls
 
 ### `ToolArgsDelta`
 
-A piece of a tool call's arguments while the model is still writing them. Use it for display only: the complete arguments arrive on the `ToolCall` with the same `call_id`, and a reset stream drops what came before.
-
-```python
-ToolArgsDelta(
-    name: str,
-    call_id: str,
-    delta: str,
-    index: int = 0,
-    stream_gen: int = 0,
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `name` | `str` | — | Name of the tool. |
-| `call_id` | `str` | — | ID of the call. |
-| `delta` | `str` | — | The next piece of the arguments' JSON text. |
-| `index` | `int` | `0` | Position of the call among the calls of this model reply. |
-
 ### `ToolCall`
-
-A complete tool call the model made during a turn.
-
-```python
-ToolCall(
-    name: str,
-    args: dict[str, Any] = {},
-    call_id: str = '',
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `name` | `str` | — | Name of the tool to run. |
-| `args` | `dict[str, Any]` | `{}` | Validated arguments for the tool. |
-| `call_id` | `str` | `''` | ID of the call, matching its `ToolResult`. |
 
 ### `ToolJudged`
 
-The judge model decided a call that needed approval in auto mode.
-
-```python
-ToolJudged(
-    name: str,
-    call_id: str,
-    verdict: str,
-    reason: str = '',
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `name` | `str` | — | Name of the judged tool. |
-| `call_id` | `str` | — | ID of the judged call. |
-| `verdict` | `str` | — | `"approve"`, `"deny"` or `"escalate"`. An escalated call asks a person when the host started the turn, or, for a subagent, the root turn it works for, and fails otherwise. |
-| `reason` | `str` | `''` | The judge's reason, written by a model: show it, never act on it. |
-
 ### `ToolProgress`
-
-A progress update from a running tool.
-
-```python
-ToolProgress(
-    name: str,
-    call_id: str,
-    message: Optional[str] = None,
-    data: Any = None,
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `name` | `str` | — | Name of the tool. |
-| `call_id` | `str` | — | ID of the call. |
-| `message` | `Optional[str]` | `None` | Text the tool sent, if any. |
-| `data` | `Any` | `None` | JSON the tool sent, if any. |
 
 ### `ToolResult`
 
-A tool call's result, as a stream reports it. Your tool can also return a `ToolResult` to attach display details to its content.
-
-```python
-ToolResult(
-    content: Any = None,
-    profile_patch: Optional[dict[str, Any]] = None,
-    name: str = '',
-    call_id: str = '',
-    is_error: bool = False,
-    status: str = 'ok',
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-    details: Any = None,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `content` | `Any` | `None` | The result your tool returned, as the model reads it. `None` when the call failed and for tools that run inside the daemon. |
-| `profile_patch` | `Optional[dict[str, Any]]` | `None` | A change to the session's core profile. It is kept only when the call was approved (by the judge in auto mode or a person in ask mode), ran under an allow rule or session grant, or ran in allow_all; otherwise the daemon refuses it and the call's result says so. A tool that writes memory is declared mutating with an `EXCLUSIVE` or `resource_keyed` concurrency and keeps a permission that reviews it. |
-| `name` | `str` | `''` | Name of the tool. |
-| `call_id` | `str` | `''` | ID of the call. |
-| `is_error` | `bool` | `False` | Whether the call failed. |
-| `status` | `str` | `'ok'` | `"ok"` or `"error"`. |
-| `details` | `Any` | `None` | Display data for user interfaces, never sent to the model: a detail such as `{"type": "diff", "path": ..., "diff": ...}`, a list of them, or any other JSON. See [`TOOL_DETAIL_TYPES`](#tool_detail_types). Details over 64 KiB are kept as an artifact and replaced by `{"type": "truncated", "original_bytes": n, "artifact_id": id}`. |
-
 #### `ToolResult.output`
 
-The result the model reads, the same as `content`.
-
-```python
-ToolResult.output: Any  # property
-```
-
 #### `ToolResult.to_wire()`
-
-Returns the result as the daemon expects a tool reply.
-
-```python
-ToolResult.to_wire() -> dict[str, Any]
-```
 
 ## Turn progress
 
 ### `Retrying`
 
-The daemon is retrying a failed model call.
-
-```python
-Retrying(
-    attempt: int,
-    reason: str = '',
-    delay_ms: Optional[int] = None,
-    diagnostics: str = '',
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `attempt` | `int` | — | Retry attempt number, starting at 1. |
-| `reason` | `str` | `''` | Why the previous attempt failed. |
-| `delay_ms` | `Optional[int]` | `None` | Delay before the retry, in milliseconds. |
-| `diagnostics` | `str` | `''` | More detail about the failure, if any. |
-
 ### `Compaction`
-
-The history is being compacted, or a compaction ended.
-
-```python
-Compaction(
-    phase: str,
-    reason: str = '',
-    detail: str = '',
-    degraded: bool = False,
-    summary_chars: int = 0,
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `phase` | `str` | — | `"started"`, `"finished"` or `"failed"`. |
-| `reason` | `str` | `''` | Why it ran: `"threshold"`, `"overflow"`, `"background"`, `"idle"` or `"manual"`. |
-| `detail` | `str` | `''` | Why it failed, for `"failed"`. |
-| `degraded` | `bool` | `False` | Whether the summary fell back to a plain digest, for `"finished"`. |
-| `summary_chars` | `int` | `0` | Length of the new summary, for `"finished"`. |
 
 ### `Gap`
 
-The client missed some events in the instance's stream.
-
-```python
-Gap(
-    kind: str,
-    skipped: int = 0,
-    event_seq: int = 0,
-    turn_id: str = '',
-    instance_id: str = '',
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `kind` | `str` | — | Reason for the gap, as reported by the daemon. |
-| `skipped` | `int` | `0` | Number of events that were skipped. |
-
 ### `FileSent`
 
-A file the model delivered through `send_file`, stored as a durable turn artifact. Fetch its contents with `Session.get_artifact(event.artifact_id)`.
-
-```python
-FileSent(
-    artifact_id: str,
-    path: str,
-    filename: str,
-    media_type: str,
-    byte_len: int,
-    sha256: str,
-    encoding: str = 'utf-8',
-    caption: Optional[str] = None,
-    call_id: str = '',
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `artifact_id` | `str` | — | Artifact ID holding the delivered file content. |
-| `path` | `str` | — | Source path sent by the model, such as `"%/report.md"` or `"chart.png"`. |
-| `filename` | `str` | — | Display filename for the recipient. |
-| `media_type` | `str` | — | MIME media type of the file. |
-| `byte_len` | `int` | — | Raw byte length of the delivered file (before base64 encoding for binary files). |
-| `sha256` | `str` | — | Lowercase hex SHA-256 digest of the delivered bytes. |
-| `encoding` | `str` | `'utf-8'` | `"utf-8"` for text files or `"base64"` for binary files. |
-| `caption` | `Optional[str]` | `None` | Optional short caption describing the file. |
-| `call_id` | `str` | `''` | Tool call ID that delivered the file. |
-
 ### `RawEvent`
-
-An event the SDK does not recognize yet, kept as its wire fields.
-
-```python
-RawEvent(
-    type: str,
-    data: dict[str, Any] = {},
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `type` | `str` | — | Wire event type. |
-| `data` | `dict[str, Any]` | `{}` | Wire event payload. |
 
 ## Terminal events
 
 ### `TurnCompleted`
 
-A turn ended with an answer.
-
-```python
-TurnCompleted(
-    text: str,
-    output: Any = None,
-    usage: Usage = Usage(),
-    cost: Cost = Cost(),
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-    budget_exhausted: bool = False,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `text` | `str` | — | The answer as text. |
-| `output` | `Any` | `None` | The answer as the model gave it. |
-| `usage` | `Usage` | `Usage()` | Tokens the turn used. |
-| `cost` | `Cost` | `Cost()` | What the turn cost. |
-| `budget_exhausted` | `bool` | `False` | Whether the turn ran out of its spending, step or time limit, so Borril ended it with a short closing message instead of the model's answer. The user can continue in the next message. |
-
 ### `TurnFailed`
-
-A turn ended with an error.
-
-```python
-TurnFailed(
-    code: str,
-    detail: str,
-    reason: str = '',
-    usage: Optional[Usage] = None,
-    cost: Optional[Cost] = None,
-    last_draft: Any = None,
-    diagnostics: str = '',
-    resume_from_seq: Optional[int] = None,
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `code` | `str` | — | Stable failure code, such as `"ModelFatal"`, `"Cancelled"` or `"GateFailed"`. |
-| `detail` | `str` | — | Human-readable failure detail. |
-| `reason` | `str` | `''` | Why the turn failed, when the code has a finer reason. |
-| `usage` | `Optional[Usage]` | `None` | Tokens used by the turn so far. |
-| `cost` | `Optional[Cost]` | `None` | Cost of the turn so far. |
-| `last_draft` | `Any` | `None` | The last uncommitted model draft, if any. |
-| `diagnostics` | `str` | `''` | Additional diagnostic text for logs. |
-| `resume_from_seq` | `Optional[int]` | `None` | History sequence to resume from, when retry is possible. |
 
 ### `Suspended`
 
-A turn paused waiting for a person or host interaction. Tool approvals, plan approvals and `ask_user` questions all suspend a turn this way.
-
-To answer an `ask_user` question (when the agent has `ask_user=True`), read `dialog` and pass the answer to `Session.answer`. The answer becomes the tool's result and never approves a tool call.
-
-```python
-Suspended(
-    interaction_id: str,
-    kind: str,
-    prompt: str = '',
-    payload: Any = None,
-    interaction: dict[str, Any] = {},
-    usage: Optional[Usage] = None,
-    cost: Optional[Cost] = None,
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `interaction_id` | `str` | — | ID to pass to `Session.answer` or `Session.resume`. |
-| `kind` | `str` | — | What kind of interaction this is, such as `"ask_user"`, `"tool_approval"`, `"plan_approval"`, or a custom kind from a tool's `ToolContext.suspend` or a host hook. |
-| `prompt` | `str` | `''` | Human-readable prompt for the interaction. |
-| `payload` | `Any` | `None` | Structured payload from the daemon for this interaction kind. |
-| `interaction` | `dict[str, Any]` | `{}` | The interaction as the daemon stores it. |
-| `usage` | `Optional[Usage]` | `None` | Tokens used by the turn so far. |
-| `cost` | `Optional[Cost]` | `None` | Cost of the turn so far. |
-
 #### `Suspended.dialog`
 
-The dialog the turn waits on, or `None` when it asks none. Answer it with `Session.answer`. For an `ask_user` question, each `DialogQuestion` has a `text` and `options` to show the person.
-
-```python
-Suspended.dialog: Optional[Dialog]  # property
-```
-
 ## `TurnReply`
-
-The answer to one completed turn, as returned by `Agent.run` or `Session.run`.
-
-```python
-TurnReply(
-    text: str,
-    output: Any,
-    usage: Usage,
-    cost: Cost,
-    turn_id: str,
-    instance_id: str,
-    event_seq: int = 0,
-    budget_exhausted: bool = False,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `text` | `str` | — | The answer as text. |
-| `output` | `Any` | — | The answer as the model gave it. |
-| `usage` | `Usage` | — | Tokens the turn used. |
-| `cost` | `Cost` | — | What the turn cost. |
-| `turn_id` | `str` | — | The turn. |
-| `instance_id` | `str` | — | The agent instance. |
-| `event_seq` | `int` | `0` | Position in the instance's event log; 0 for a live event. |
-| `budget_exhausted` | `bool` | `False` | Whether the turn ran out of its spending, step or time limit and ended with Borril's closing message. |
 
 ## Usage and cost
 
 ### `CallUsage`
 
-Tokens and cost of one model call, as soon as it finishes.
-
-```python
-CallUsage(
-    provider: str,
-    model: str,
-    usage: Usage = Usage(),
-    cost: Cost = Cost(),
-    step_index: int = 0,
-    turn_spend: dict[str, Any] = {},
-    context: Optional[dict[str, Any]] = None,
-    turn_id: str = '',
-    instance_id: str = '',
-    event_seq: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `provider` | `str` | — | The provider that served the call. |
-| `model` | `str` | — | The model that served the call. |
-| `usage` | `Usage` | `Usage()` | Tokens the call used. |
-| `cost` | `Cost` | `Cost()` | What the call cost. |
-| `step_index` | `int` | `0` | The model call's position within the turn. |
-| `turn_spend` | `dict[str, Any]` | `{}` | Where the turn stands against its spending limit, with `spent_microdollars`, `reserved_microdollars`, `cap_microdollars`, `allowance_microdollars`, `ceiling_microdollars` and `wrapping_up`. |
-| `context` | `Optional[dict[str, Any]]` | `None` | How full the context is after the call, with `tokens`, `compaction_threshold` and `context_window`, or `None` when unknown. |
-
 ### `Usage`
-
-Token counts reported for a model call or a whole turn.
-
-```python
-Usage(
-    input_tokens: int = 0,
-    cached_read_tokens: int = 0,
-    cache_write_tokens: int = 0,
-    output_tokens: int = 0,
-    reasoning_tokens: int = 0,
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `input_tokens` | `int` | `0` | Prompt tokens sent, including cached tokens. |
-| `cached_read_tokens` | `int` | `0` | Prompt tokens read from the provider's prompt cache. |
-| `cache_write_tokens` | `int` | `0` | Prompt tokens written to the prompt cache. |
-| `output_tokens` | `int` | `0` | Completion tokens generated by the model. |
-| `reasoning_tokens` | `int` | `0` | Output tokens spent on hidden reasoning. |
 
 #### `Usage.from_wire()`
 
-Builds usage from the daemon's wire dictionary, defaulting to zeros.
-
-```python
-@classmethod
-Usage.from_wire(raw: Optional[dict[str, Any]]) -> Usage
-```
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `raw` | `Optional[dict[str, Any]]` | required | The usage object from the daemon, or `None`. |
-
-**Returns:** The parsed `Usage`.
-
 ### `Cost`
 
-The dollar cost of a model call or turn, with its breakdown.
-
-```python
-Cost(
-    total_usd: float = 0.0,
-    input_usd: float = 0.0,
-    cached_read_usd: float = 0.0,
-    cache_write_usd: float = 0.0,
-    output_usd: float = 0.0,
-    cache_savings_usd: float = 0.0,
-    pricing_known: bool = False,
-    raw: dict[str, Any] = {},
-)
-```
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `total_usd` | `float` | `0.0` | Total cost in US dollars. |
-| `input_usd` | `float` | `0.0` | Cost of uncached input tokens. |
-| `cached_read_usd` | `float` | `0.0` | Cost of cached input tokens read. |
-| `cache_write_usd` | `float` | `0.0` | Cost of input tokens written to the cache. |
-| `output_usd` | `float` | `0.0` | Cost of output tokens. |
-| `cache_savings_usd` | `float` | `0.0` | Money saved by prompt-cache reads. |
-| `pricing_known` | `bool` | `False` | Whether the model had pricing in the catalog; when `False` the dollar fields may all be zero. |
-| `raw` | `dict[str, Any]` | `{}` | The original cost object from the daemon. |
-
 #### `Cost.from_wire()`
-
-Builds cost from the daemon's wire dictionary, defaulting to zeros.
-
-```python
-@classmethod
-Cost.from_wire(raw: Optional[dict[str, Any]]) -> Cost
-```
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `raw` | `Optional[dict[str, Any]]` | required | The cost object from the daemon, or `None`. |
-
-**Returns:** The parsed `Cost`.
 
 ## Wire events
 
@@ -561,100 +79,20 @@ These are for code that reads events from `BorrilClient` instead of `Session.str
 
 ### `parse_wire_event()`
 
-Converts one daemon wire event into a typed `AgentEvent`.
-
-```python
-parse_wire_event(
-    event_type: str,
-    instance_id: str,
-    turn_id: str,
-    data: dict[str, Any],
-    *,
-    tool_args_by_call: Optional[dict[str, dict[str, Any]]] = None,
-) -> AgentEvent
-```
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `event_type` | `str` | required | Wire event type, such as `"stream.delta"`. |
-| `instance_id` | `str` | required | The agent instance that emitted the event. |
-| `turn_id` | `str` | required | The turn the event belongs to. |
-| `data` | `dict[str, Any]` | required | Wire event payload. |
-| `tool_args_by_call` | `Optional[dict[str, dict[str, Any]]]` | `None` | Completed tool arguments keyed by call id, used to reconstruct tool-call events when the wire event omits them. |
-
-**Returns:** The corresponding `AgentEvent`; unknown event types become `RawEvent`.
-
 ### `TOOL_DETAIL_TYPES`
-
-```python
-TOOL_DETAIL_TYPES = frozenset({'diff', 'command', 'file', 'truncated'})
-```
 
 ### `BorrilEvent`
 
-A low-level daemon notification, as yielded by `BorrilClient.dispatch_stream`, `resume_stream` and `subscribe_stream`.
-
-A durable event shares its `type` and fields with the [`EventRecord`](/docs/reference/python/types#eventrecord) objects in an `events_since` page. Live events have `durable=False`.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `type` | `str` | — | The notification method, such as `stream.delta` or `turn.completed`. |
-| `instance_id` | `str` | — | Instance the event belongs to, as `template_id:key`. |
-| `turn_id` | `str` | — | The turn the event belongs to. |
-| `data` | `dict[str, Any]` | — | The event's fields as the daemon sent them. |
-
 #### `BorrilEvent.cost`
-
-The event's cost dictionary, when it carries one.
-
-```python
-BorrilEvent.cost: Optional[dict[str, Any]]  # property
-```
 
 #### `BorrilEvent.event_seq`
 
-Position of a stored event in its instance's event log, the cursor to resume from; `None` for a live event.
-
-```python
-BorrilEvent.event_seq: Optional[int]  # property
-```
-
 #### `BorrilEvent.durable`
-
-Whether the event is stored and replays after its `event_seq`.
-
-```python
-BorrilEvent.durable: bool  # property
-```
 
 #### `BorrilEvent.is_terminal`
 
-Whether this event ends a turn: `turn.completed`, `turn.suspended`, `turn.gate_failed` or `turn.failed`.
-
-```python
-BorrilEvent.is_terminal: bool  # property
-```
-
 #### `BorrilEvent.reasoning_delta`
-
-The reasoning delta when this is a `stream.reasoning_delta`, else `None`.
-
-```python
-BorrilEvent.reasoning_delta: Optional[str]  # property
-```
 
 #### `BorrilEvent.text_delta`
 
-The answer text delta when this is a `stream.delta` event, else `None`.
-
-```python
-BorrilEvent.text_delta: Optional[str]  # property
-```
-
 #### `BorrilEvent.usage`
-
-The event's usage dictionary, when it carries one.
-
-```python
-BorrilEvent.usage: Optional[dict[str, Any]]  # property
-```

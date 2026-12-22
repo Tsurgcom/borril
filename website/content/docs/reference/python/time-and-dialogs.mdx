@@ -11,273 +11,27 @@ Set how an agent stamps messages, schedules turns and wakes on its own with `Tim
 
 ### `TimeSettings`
 
-```python
-TimeSettings(
-    scheduling: bool = False,
-    timestamps: bool = True,
-    timezone: Optional[str] = None,
-    turn_budget: Optional[Duration] = None,
-    proactive: Optional[Proactive] = None,
-)
-```
-
-How an agent keeps time.
-
-Borril stamps each incoming message with local time, such as `[09:05 · idle 3h 12m]`.
-
-- The date and zone appear on the first message, and again when they change.
-- Idle time runs from the previous finished reply to the incoming message. Gaps under a minute are left out.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `scheduling` | `bool` | `False` | Give the model the `schedule_wakeup`, `list_schedules` and `cancel_schedule` tools so it can follow up later on its own. Use a database file so schedules survive a restart. Scheduling and cancelling a wake-up are mutating calls, so they are judged in `auto` and ask a person in `ask`. |
-| `timestamps` | `bool` | `True` | Stamp messages that start a turn. On by default. |
-| `timezone` | `Optional[str]` | `None` | IANA time zone for new sessions, such as `Europe/Berlin`. `None` means UTC. `Session.set_timezone` overrides it per session. |
-| `turn_budget` | `Optional[Duration]` | `None` | Wall-clock time a turn may take, as a timedelta or seconds. Each tool result then notes the time used and left, and a turn that runs out answers with what it has. |
-| `proactive` | `Optional[Proactive]` | `None` | Proactive wakes, or `None` for none. |
-
-```python
-Agent(
-    model="openai/gpt-6.3-astra",
-    time=TimeSettings(
-        scheduling=True,
-        timezone="Europe/Berlin",
-        turn_budget=timedelta(minutes=10),
-    ),
-)
-```
-
 #### `TimeSettings.to_wire()`
-
-```python
-TimeSettings.to_wire() -> dict[str, Any]
-```
-
-Returns the template's `time` field.
-
-**Returns:** The settings in the daemon's wire format.
-
-**Raises:**
-
-- `TypeError`: A duration has the wrong type.
-- `ValueError`: A duration is not positive.
 
 ### `Proactive`
 
-```python
-Proactive(
-    instructions: str = '',
-    every: Optional[Duration] = None,
-    active_hours: Optional[tuple[str, str]] = None,
-    max_per_day: int = 4,
-    heartbeat_doc: Optional[str] = None,
-)
-```
-
-A standing instruction the agent checks on an interval or on demand.
-
-The daemon checks wakes only inside the active hours, in the session's time zone, and at most `max_per_day` times a day.
-
-- A wake that comes due outside the active hours is skipped. The next one moves to the start of the active hours and continues every `every` from there.
-- With no `every`, nothing is checked on a timer. The host calls `Session.check_proactive`, usually with the event that prompted it.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `instructions` | `str` | `''` | What the agent checks for on each wake. Optional when `heartbeat_doc` is set. |
-| `every` | `Optional[Duration]` | `None` | How often to check, as a timedelta or seconds. At least one hour. `None` checks only when the host asks. |
-| `active_hours` | `Optional[tuple[str, str]]` | `None` | Local start and end time as `("HH:MM", "HH:MM")`, such as `("08:00", "21:00")`. An end before the start wraps past midnight. `None` allows any time. |
-| `max_per_day` | `int` | `4` | Most wakes that may start a turn per local day. |
-| `heartbeat_doc` | `Optional[str]` | `None` | Notebook path (such as `"heartbeat.md"`) that gates wakes. Skips with `"empty_heartbeat"` and zero model calls when absent or blank and no event context is given. |
-
-```python
-Proactive(
-    every=timedelta(hours=2),
-    instructions="Remind the user of overdue tasks.",
-    active_hours=("08:00", "21:00"),
-)
-Proactive(every=timedelta(hours=1), heartbeat_doc="heartbeat.md")
-Proactive(instructions="Tell the user when a flight they booked is delayed.")
-```
-
 #### `Proactive.to_wire()`
-
-```python
-Proactive.to_wire() -> dict[str, Any]
-```
-
-Returns the `proactive` object of the template's `time` field.
-
-**Returns:** The settings in the daemon's wire format.
-
-**Raises:**
-
-- `TypeError`: `instructions` is not a string, `every` is not a timedelta or number, or `active_hours` is not a pair of strings.
-- `ValueError`: `every` is not positive.
 
 ### `ProactiveEvent`
 
-```python
-ProactiveEvent(
-    kind: str,
-    template_id: str,
-    key: str,
-    instance_id: str,
-    turn_id: Optional[str] = None,
-    outcome: Optional[str] = None,
-    text: Optional[str] = None,
-    error: Optional[str] = None,
-    cursor: Optional[int] = None,
-    data: dict[str, Any] = {},
-)
-```
-
-Something that happened because of a proactive wake, passed to `Agent.on_proactive`.
-
-- Checks that decide not to act, or are skipped, send no event.
-- The daemon stores every event but `"turn_started"`. It sends stored events in order once a host that registered the template connects, so they also cover time the host was away and proactive turns that recovery ended after a restart.
-- A failed check is also listed in the session's `events_since` as a `ProactiveCheckFailed` event.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `kind` | `str` | — | `"turn_started"`, `"turn_suspended"`, `"turn_finished"` or `"check_failed"`. |
-| `template_id` | `str` | — | Template of the session. |
-| `key` | `str` | — | Key of the session, as passed to `Agent.session`. |
-| `instance_id` | `str` | — | Session as `template_id:key`. |
-| `turn_id` | `Optional[str]` | `None` | The proactive turn, or `None` for `"check_failed"`. |
-| `outcome` | `Optional[str]` | `None` | For `"turn_finished"`: `"completed"`, `"failed"` or `"gate_failed"`. |
-| `text` | `Optional[str]` | `None` | The turn's answer when it completed with text. |
-| `error` | `Optional[str]` | `None` | What went wrong, for `"check_failed"` and failed turns. |
-| `cursor` | `Optional[int]` | `None` | Position of a stored event in the daemon's event log, or `None` for `"turn_started"`. Later events have larger cursors. |
-| `data` | `dict[str, Any]` | `{}` | The raw notification from the daemon. |
-
 #### `ProactiveEvent.from_wire()`
-
-```python
-@classmethod
-ProactiveEvent.from_wire(method: str, params: dict[str, Any]) -> ProactiveEvent
-```
-
-Builds an event from a `proactive.*` notification.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `method` | `str` | required | Notification method, such as `proactive.turn_finished`. |
-| `params` | `dict[str, Any]` | required | Notification parameters. |
-
-**Returns:** The event.
 
 ### `Schedule`
 
-```python
-Schedule(
-    id: str,
-    instance_id: str,
-    kind: str,
-    next_fire_at_ms: Optional[int],
-    interval_ms: Optional[int],
-    message: Any,
-    created_by: str,
-    fire_count: int = 0,
-    port_id: str = '',
-)
-```
-
-A durable schedule that sends a message to an agent session later.
-
-Schedules survive daemon restarts when the daemon uses a database file, and wake a hibernated session when they fire. Read the result of the turn a schedule starts with `Session.history`, or by subscribing to the instance.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `id` | `str` | — | Schedule ID, used to cancel it. |
-| `instance_id` | `str` | — | Session the schedule sends to, as `template_id:key`. |
-| `kind` | `str` | — | `"once"` or `"every"`. |
-| `next_fire_at_ms` | `Optional[int]` | — | Next firing in milliseconds since the Unix epoch, or `None` once a one-off schedule has fired or the schedule is cancelled. |
-| `interval_ms` | `Optional[int]` | — | Repeat interval in milliseconds, or `None` for a one-off schedule. |
-| `message` | `Any` | — | Message payload the schedule sends. |
-| `created_by` | `str` | — | `"host"` for schedules the application created, `"agent"` for wake-ups the agent set itself. |
-| `fire_count` | `int` | `0` | How many times the schedule has fired. |
-| `port_id` | `str` | `''` | Port that receives the message. |
-
 #### `Schedule.from_wire()`
-
-```python
-@classmethod
-Schedule.from_wire(data: dict[str, Any]) -> Schedule
-```
-
-Builds a schedule from the daemon's wire representation.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `data` | `dict[str, Any]` | required | A schedule object as returned by `schedule.create` or `schedule.list`. |
-
-**Returns:** The parsed schedule.
 
 #### `Schedule.interval`
 
-```python
-Schedule.interval: Optional[timedelta]  # property
-```
-
-Returns the repeat interval, or `None` for a one-off schedule.
-
 #### `Schedule.next_fire_at`
-
-```python
-Schedule.next_fire_at: Optional[datetime]  # property
-```
-
-Returns the next firing as a UTC datetime, or `None` if it will not fire again.
 
 ### `Reply`
 
-```python
-Reply(
-    source: str,
-    template_id: str,
-    key: str,
-    instance_id: str,
-    turn_id: str,
-    outcome: str,
-    text: Optional[str] = None,
-    error: Optional[str] = None,
-    interaction: Optional[dict[str, Any]] = None,
-    data: dict[str, Any] = {},
-)
-```
-
-The reply of a turn the host did not start, passed to `Agent.on_reply`.
-
-Nobody waits for the reply of a turn started by a schedule, by a wake-up the agent set with `schedule_wakeup`, or by a proactive check. The host decides how it reaches the user.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `source` | `str` | — | `"schedule"` or `"proactive"`. |
-| `template_id` | `str` | — | Template of the session. |
-| `key` | `str` | — | Key of the session, as passed to `Agent.session`. |
-| `instance_id` | `str` | — | Session as `template_id:key`. |
-| `turn_id` | `str` | — | The turn. |
-| `outcome` | `str` | — | `"completed"`, `"failed"`, `"gate_failed"`, or `"suspended"` when the turn waits for an approval. |
-| `text` | `Optional[str]` | `None` | The answer, when the turn completed with text. |
-| `error` | `Optional[str]` | `None` | What went wrong, for failed turns. |
-| `interaction` | `Optional[dict[str, Any]]` | `None` | The pending approval, for suspended turns. Answer it with `Session.resume`. |
-| `data` | `dict[str, Any]` | `{}` | The raw notification from the daemon. |
-
 #### `Reply.from_wire()`
-
-```python
-@classmethod
-Reply.from_wire(method: str, params: dict[str, Any]) -> Reply
-```
-
-Builds a reply from a `schedule.turn_*` or `proactive.turn_*` notification.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `method` | `str` | required | Notification method, such as `schedule.turn_finished`. |
-| `params` | `dict[str, Any]` | required | Notification parameters. |
-
-**Returns:** The reply.
 
 ## Dialogs
 
@@ -285,221 +39,34 @@ A turn that suspends to ask a person carries a `Dialog`: from the `ask_user` too
 
 ### `Dialog`
 
-```python
-Dialog(id: str, title: str, body: str = '', questions: tuple[DialogQuestion, ...] = ())
-```
-
-Multiple-choice questions for a person, in the shape every client shares.
-
-The same shape carries a question the model asked with `ask_user`, the choices of a tool or plan approval, and a confirmation a command needs, such as a switch of a large conversation to another model.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `id` | `str` | — | Identifies the dialog. |
-| `title` | `str` | — | One line that says what is asked. |
-| `body` | `str` | `''` | Markdown shown under the title; may be empty. |
-| `questions` | `tuple[DialogQuestion, ...]` | `()` | One to four questions, answered together. |
-
 #### `Dialog.from_wire()`
-
-```python
-@classmethod
-Dialog.from_wire(raw: dict[str, Any]) -> Dialog
-```
-
-Reads a dialog from its wire form.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `raw` | `dict[str, Any]` | required | The dialog as the daemon sends it. |
-
-**Returns:** The dialog.
 
 ### `DialogQuestion`
 
-```python
-DialogQuestion(
-    id: str,
-    text: str,
-    options: tuple[DialogOption, ...],
-    multi_select: bool = False,
-    allow_free_text: bool = False,
-    recommended: Optional[str] = None,
-)
-```
-
-One multiple-choice question of a dialog.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `id` | `str` | — | Identifies the question within its dialog. |
-| `text` | `str` | — | The question as the person reads it. |
-| `options` | `tuple[DialogOption, ...]` | — | Two to six options. |
-| `multi_select` | `bool` | `False` | Whether more than one option may be chosen. |
-| `allow_free_text` | `bool` | `False` | Whether the person may answer in their own words. |
-| `recommended` | `Optional[str]` | `None` | The id of the option the asker recommends, or `None`. |
-
 #### `DialogQuestion.from_wire()`
-
-```python
-@classmethod
-DialogQuestion.from_wire(raw: dict[str, Any]) -> DialogQuestion
-```
-
-Reads a question from its wire form.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `raw` | `dict[str, Any]` | required | The question as the daemon sends it. |
-
-**Returns:** The question.
 
 ### `DialogOption`
 
-```python
-DialogOption(id: str, label: str, description: Optional[str] = None)
-```
-
-One choice of a dialog question.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `id` | `str` | — | Identifies the option within its question. |
-| `label` | `str` | — | A short label. |
-| `description` | `Optional[str]` | `None` | What choosing it means, or `None`. |
-
 #### `DialogOption.from_wire()`
-
-```python
-@classmethod
-DialogOption.from_wire(raw: dict[str, Any]) -> DialogOption
-```
-
-Reads an option from its wire form.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `raw` | `dict[str, Any]` | required | The option as the daemon sends it. |
-
-**Returns:** The option.
 
 ### `DialogAnswer`
 
-```python
-DialogAnswer(
-    question_id: str,
-    selected: tuple[str, ...] = (),
-    text: Optional[str] = None,
-)
-```
-
-A person's answer to one question of a dialog.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `question_id` | `str` | — | The question answered. |
-| `selected` | `tuple[str, ...]` | `()` | The ids of the chosen options; at most one for a single-select question. |
-| `text` | `Optional[str]` | `None` | The person's own words, when the question allows them. |
-
 #### `DialogAnswer.choose()`
-
-```python
-@classmethod
-DialogAnswer.choose(question_id: str, *options: str) -> DialogAnswer
-```
-
-Answers `question_id` by choosing `options`.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `question_id` | `str` | required | The question answered. |
-| `*options` | `str` | required | The ids of the chosen options. |
-
-**Returns:** The answer.
 
 #### `DialogAnswer.from_wire()`
 
-```python
-@classmethod
-DialogAnswer.from_wire(raw: dict[str, Any]) -> DialogAnswer
-```
-
-Reads an answer from its wire form.
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `raw` | `dict[str, Any]` | required | The answer as the daemon sends it. |
-
-**Returns:** The answer.
-
 #### `DialogAnswer.to_wire()`
-
-```python
-DialogAnswer.to_wire() -> dict[str, Any]
-```
-
-Returns the answer in its wire form.
-
-**Returns:** The answer as the daemon reads it.
 
 ### `Confirmation`
 
-```python
-Confirmation(dialog_id: str, option: str)
-```
-
-The answer to a confirmation, passed when the command is repeated.
-
-| Field | Type | Default | Description |
-| --- | --- | --- | --- |
-| `dialog_id` | `str` | — | The id of the dialog that was shown. |
-| `option` | `str` | — | The option the person chose. |
-
 #### `Confirmation.to_wire()`
-
-```python
-Confirmation.to_wire() -> dict[str, Any]
-```
-
-Returns the confirmation in its wire form.
-
-**Returns:** The confirmation as the daemon reads it.
 
 ### `interaction_dialog()`
 
-```python
-interaction_dialog(
-    kind: str,
-    interaction_id: str,
-    prompt: str,
-    payload: Any,
-) -> Optional[Dialog]
-```
-
-Returns the dialog a pending interaction asks, or `None`.
-
-| Interaction | Dialog |
-| --- | --- |
-| A question from `ask_user` | The dialog it carries |
-| A tool approval | Approve, approve and allow similar calls, or reject with a reason |
-| A plan approval | Approve, or keep planning with feedback |
-| A host hook's own question, or any other kind | `None` |
-
-| Parameter | Type | Default | Description |
-| --- | --- | --- | --- |
-| `kind` | `str` | required | The interaction's kind. |
-| `interaction_id` | `str` | required | The interaction's id. |
-| `prompt` | `str` | required | The interaction's prompt. |
-| `payload` | `Any` | required | The interaction's payload. |
-
-**Returns:** The dialog, or `None`.
-
 ## Constants
 
-The names of the built-in `ask_user` and `propose_plan` tools, and the interaction kind of a plan approval.
+### `ASK_USER_TOOL`
 
-```python
-ASK_USER_TOOL = 'ask_user'
-PLAN_APPROVAL_KIND = 'plan_approval'
-PROPOSE_PLAN_TOOL = 'propose_plan'
-```
+### `PLAN_APPROVAL_KIND`
+
+### `PROPOSE_PLAN_TOOL`

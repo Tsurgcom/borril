@@ -1,12 +1,13 @@
 # borril.com
 
-The Borril website and documentation, built with [Fumadocs](https://fumadocs.dev) on TanStack Start and run with Bun.
+The Borril website and documentation, built with [Fumadocs](https://fumadocs.dev) on TanStack Start and run with Bun. Development and builds also need Python 3.10 or later on `PATH` as `python3` to read the local SDK. The deployed site only needs Bun.
 
 ```sh
 bun install
 bun run dev          # http://localhost:3000
 bun run build        # production build
 bun run start        # serve the production build
+python3 -m unittest test_python_reference
 bun run types:check
 bun run lint
 ```

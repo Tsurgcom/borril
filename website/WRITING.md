@@ -15,6 +15,14 @@ npx @fumadocs/cli@latest agent
 
 The rest of this file is only what is specific to Borril.
 
+## Python SDK reference
+
+Edit the docstrings and signatures in `sdk/python/borril` for API details. Keep introductions, task groups, links and walkthroughs in `content/docs/reference/python/`. Vite runs `python_reference.py` before Fumadocs compiles these pages.
+
+Use a heading such as ``### `ContentPart` `` or ``#### `ContentPart.image_url()` `` for each public symbol. On the client page, use the short method name under the owning class. The build checks headings against package exports and public methods. It generates the import map at `<PythonExports />` and the shared event description at `<EventFields />`.
+
+Run `python3 -m unittest test_python_reference` in `website/` to check the generator.
+
 ## Readers
 
 A developer who knows Python or Rust and has called a model API before, but has never used Borril. They don't know what a turn is or what `borrild` does.

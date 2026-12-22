@@ -26,11 +26,21 @@ jobs:
         with:
           bun-version: "1.5.0"
 
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
+      - name: Set up Python for SDK reference generation
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.12.5"
+          enable-cache: false
 
-      - name: Check types and lint
+      - name: Install dependencies
         run: |
+          uv python install 3.12
+          dirname "$(uv python find 3.12)" >> "$GITHUB_PATH"
+          bun install --frozen-lockfile
+
+      - name: Check the Python reference, types and lint
+        run: |
+          python3 -m unittest test_python_reference
           bun run types:check
           bun run lint
 
