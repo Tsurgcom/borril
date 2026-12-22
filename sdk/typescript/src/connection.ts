@@ -116,6 +116,7 @@ const MAX_TIMER_MS = 2 ** 31 - 1;
 const FLUSH_TIMEOUT_MS = 1_000;
 const EXIT_TIMEOUT_MS = 3_000;
 const TERMINATE_TIMEOUT_MS = 2_000;
+const SOCKET_READY_TIMEOUT_MS = 3_000;
 const STARTUP_FAILURE_TIMEOUT_MS = 2_000;
 const LAST_LOG_LINES_TIMEOUT_MS = 100;
 const MIN_STREAM_QUEUE_SIZE = 16;
@@ -2840,12 +2841,14 @@ export abstract class BorrilConnection {
   }
 
   async #socketReady(path: string, child: ChildProcess): Promise<boolean> {
-    for (let attempt = 0; attempt < 120; attempt += 1) {
+    const started = performance.now();
+    for (;;) {
       if (existsSync(path) && (await this.#listens(path))) return true;
       if (child.exitCode !== null || child.signalCode !== null || this._closing) return false;
-      await sleep(25, this.#closeSignal.signal);
+      const elapsed = performance.now() - started;
+      if (elapsed >= SOCKET_READY_TIMEOUT_MS) return false;
+      await sleep(Math.min(Math.max(elapsed / 10, 1), 25), this.#closeSignal.signal);
     }
-    return false;
   }
 
   async #listens(path: string): Promise<boolean> {
@@ -3741,7 +3744,6 @@ export abstract class BorrilConnection {
       await this._replyOk(rpcId, { kind: "error", message });
       return;
     }
-    this._cacheToolArgs(callId, textOrNull(params.model_call_id), params.args);
     await this.#settleOnce({
       signal,
       run: async () => {
