@@ -45,6 +45,7 @@ impl<W: Write> Ui<W> {
                 &interaction,
                 self.writable(),
                 self.opts.project_root.as_deref(),
+                self.transcript.highlighter(),
             ),
         };
         self.print(lines);

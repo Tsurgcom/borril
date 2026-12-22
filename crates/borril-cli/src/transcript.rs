@@ -9,7 +9,7 @@
 mod output;
 
 use self::output::output_parts;
-use crate::diff;
+use crate::diff::{self, DiffCode};
 use crate::highlight::Highlighter;
 use crate::history::user_text;
 use crate::markdown::Markdown;
@@ -313,8 +313,8 @@ fn command_notes(block: &ToolBlock) -> Vec<(String, Style)> {
 }
 
 /// A tool block's lines, collapsed to a few lines of output or a short diff, or expanded
-/// to all of it.
-pub fn tool_lines(block: &ToolBlock, expanded: bool) -> Vec<Line> {
+/// to all of it. A diff's code is highlighted when a highlighter is given.
+fn tool_lines(block: &ToolBlock, expanded: bool, highlighter: Option<&Highlighter>) -> Vec<Line> {
     let hint = if expanded { "" } else { " · ctrl+o expands" };
     let diffs = diffs(&block.details);
     let failed = block.status == ToolStatus::Failed;
@@ -327,7 +327,7 @@ pub fn tool_lines(block: &ToolBlock, expanded: bool) -> Vec<Line> {
         } else {
             COLLAPSED_DIFF
         };
-        diff_lines(&diffs, max, hint)
+        diff_lines(&diffs, max, hint, highlighter)
     } else if let Some(result) = &block.result {
         let (max, items) = match (expanded, failed) {
             (true, _) => (EXPANDED_MAX, EXPANDED_MAX),
@@ -363,13 +363,19 @@ pub fn tool_lines(block: &ToolBlock, expanded: bool) -> Vec<Line> {
     lines
 }
 
-fn diff_lines(diffs: &[(String, &str)], max: usize, hint: &str) -> Vec<Line> {
+fn diff_lines(
+    diffs: &[(String, &str)],
+    max: usize,
+    hint: &str,
+    highlighter: Option<&Highlighter>,
+) -> Vec<Line> {
     let mut lines = Vec::new();
     for (path, diff) in diffs {
         if diffs.len() > 1 && !path.trim().is_empty() {
             lines.push(Line::in_style(path, Style::hue(Hue::Tool).bold()));
         }
-        lines.extend(diff::render_rows(diff::parsed(diff), max, hint));
+        let code = DiffCode::new(highlighter, path);
+        lines.extend(diff::render_rows(diff::parsed(diff), code, max, hint));
     }
     lines
 }
@@ -454,6 +460,11 @@ impl Transcript {
             done: VecDeque::new(),
             replied: HashSet::new(),
         }
+    }
+
+    /// What code is highlighted with.
+    pub(crate) fn highlighter(&self) -> Option<&Highlighter> {
+        self.highlighter.as_deref()
     }
 
     /// Feeds a piece of the reply.
@@ -660,7 +671,7 @@ impl Transcript {
     fn commit(&mut self, block: ToolBlock) -> Vec<Line> {
         self.replied.remove(&block.call_id);
         let lines = if self.show_tools {
-            tool_lines(&block, false)
+            tool_lines(&block, false, self.highlighter())
         } else {
             Vec::new()
         };
@@ -713,7 +724,7 @@ impl Transcript {
         if self.show_tools {
             for block in &self.open {
                 if block.status != ToolStatus::Waiting {
-                    lines.extend(tool_lines(block, false));
+                    lines.extend(tool_lines(block, false, self.highlighter()));
                 }
             }
         }
@@ -723,7 +734,7 @@ impl Transcript {
     /// The finished block `back` blocks before the latest, counted from 1, fully expanded.
     pub fn expand(&self, back: usize) -> Option<Vec<Line>> {
         let index = self.done.len().checked_sub(back.max(1))?;
-        Some(tool_lines(&self.done[index], true))
+        Some(tool_lines(&self.done[index], true, self.highlighter()))
     }
 
     /// Rebuilds the lines of stored entries, the same way live events draw them.
@@ -836,6 +847,10 @@ mod tests {
 
     fn texts(lines: &[Line]) -> Vec<String> {
         lines.iter().map(|l| l.text.clone()).collect()
+    }
+
+    fn tool_lines(block: &ToolBlock, expanded: bool) -> Vec<Line> {
+        super::tool_lines(block, expanded, None)
     }
 
     fn output_text(result: &Value) -> String {

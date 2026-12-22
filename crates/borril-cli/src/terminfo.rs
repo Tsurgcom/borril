@@ -400,13 +400,24 @@ fn push_ascii(out: &mut Vec<u8>, cluster: &str) {
     }
 }
 
+/// How many colours a terminal has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Colors {
+    /// The sixteen basic colours, or fewer.
+    Basic,
+    /// The 256-colour palette.
+    Indexed,
+    /// Any colour, given as red, green and blue.
+    Rgb,
+}
+
 /// What the terminal can show: its character set, its colour depth and its background.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Capabilities {
     /// How lines and marks are drawn.
     pub charset: Charset,
-    /// Whether the terminal has at least 256 colours.
-    pub colors_256: bool,
+    /// How many colours there are.
+    pub colors: Colors,
     /// Whether the background is light, dark, or unknown, from `COLORFGBG`.
     pub light: Option<bool>,
 }
@@ -415,7 +426,7 @@ impl Default for Capabilities {
     fn default() -> Self {
         Self {
             charset: Charset::Unicode,
-            colors_256: true,
+            colors: Colors::Indexed,
             light: None,
         }
     }
@@ -436,15 +447,17 @@ impl Capabilities {
         let info = (!term.is_empty()).then(|| load(&term)).flatten();
         let truecolor = var("COLORTERM")
             .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "truecolor" | "24bit"));
-        let colors_256 = truecolor
-            || term.contains("256color")
-            || info
-                .as_ref()
-                .and_then(|i| i.colors)
-                .is_some_and(|n| n >= 256);
+        let known = info.as_ref().and_then(|info| info.colors);
+        let colors = if truecolor {
+            Colors::Rgb
+        } else if term.contains("256color") || known.is_some_and(|n| n >= 256) {
+            Colors::Indexed
+        } else {
+            Colors::Basic
+        };
         Self {
             charset: Charset::detect(locale_is_utf8(&var), info.as_ref()),
-            colors_256,
+            colors,
             light: var("COLORFGBG").as_deref().and_then(light_background),
         }
     }
@@ -625,12 +638,19 @@ mod tests {
             env(&[("TERM", "xterm-256color"), ("LANG", "en_US.UTF-8")]),
             |_| None,
         );
-        assert!(caps.colors_256 && caps.charset == Charset::Unicode && caps.light.is_none());
+        assert_eq!(caps.colors, Colors::Indexed);
+        assert!(caps.charset == Charset::Unicode && caps.light.is_none());
+        let caps = Capabilities::detect(
+            env(&[("TERM", "xterm-ghostty"), ("COLORTERM", "truecolor")]),
+            |_| None,
+        );
+        assert_eq!(caps.colors, Colors::Rgb);
         let caps = Capabilities::detect(
             env(&[("TERM", "vt100"), ("LANG", "C"), ("COLORFGBG", "0;15")]),
             |_| Some(vt100()),
         );
-        assert!(!caps.colors_256 && matches!(caps.charset, Charset::Acs(_)));
+        assert_eq!(caps.colors, Colors::Basic);
+        assert!(matches!(caps.charset, Charset::Acs(_)));
         assert_eq!(caps.light, Some(true));
         assert_eq!(light_background("15;default;0"), Some(false));
         assert!(search_paths("../x", none).is_empty());

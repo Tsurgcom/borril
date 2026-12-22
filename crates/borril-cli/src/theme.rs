@@ -1,5 +1,6 @@
 //! Named colours of the interface, so the look can change in one place.
 
+use crate::terminfo::Colors;
 use crossterm::style::Color;
 use serde_json::{Map, Value};
 
@@ -248,6 +249,28 @@ fn palette(name: &'static str, shade: Shade, colors: [Option<u8>; 16]) -> Theme 
     }
 }
 
+fn borril() -> Theme {
+    palette(
+        "borril",
+        Shade::Dark,
+        [
+            245, 39, 203, 221, 114, 114, 203, 75, 116, 75, 177, 114, 242, 221, 75, 80,
+        ]
+        .map(Some),
+    )
+}
+
+fn daylight() -> Theme {
+    palette(
+        "daylight",
+        Shade::Light,
+        [
+            59, 25, 124, 94, 29, 29, 124, 61, 25, 25, 127, 29, 243, 130, 61, 30,
+        ]
+        .map(Some),
+    )
+}
+
 impl Theme {
     /// The names of the built-in themes, the default first.
     pub const fn names() -> &'static [&'static str] {
@@ -268,50 +291,8 @@ impl Theme {
     pub fn named(name: &str) -> Option<Self> {
         match name.trim().to_ascii_lowercase().as_str() {
             "ansi" | "default" | "system" => Some(Self::default()),
-            "borril" => Some(palette(
-                "borril",
-                Shade::Dark,
-                [
-                    Some(245),
-                    Some(39),
-                    Some(203),
-                    Some(221),
-                    Some(114),
-                    Some(114),
-                    Some(203),
-                    Some(75),
-                    Some(116),
-                    Some(75),
-                    Some(177),
-                    Some(114),
-                    Some(242),
-                    Some(221),
-                    Some(75),
-                    Some(80),
-                ],
-            )),
-            "daylight" => Some(palette(
-                "daylight",
-                Shade::Light,
-                [
-                    Some(59),
-                    Some(25),
-                    Some(124),
-                    Some(94),
-                    Some(29),
-                    Some(29),
-                    Some(124),
-                    Some(61),
-                    Some(25),
-                    Some(25),
-                    Some(127),
-                    Some(29),
-                    Some(243),
-                    Some(130),
-                    Some(61),
-                    Some(30),
-                ],
-            )),
+            "borril" => Some(borril()),
+            "daylight" => Some(daylight()),
             "nord" => Some(palette(
                 "nord",
                 Shade::Dark,
@@ -456,39 +437,55 @@ impl Theme {
         matches!(hue, Hue::Muted | Hue::Comment) || (hue == Hue::Border && self.border.is_none())
     }
 
-    /// The colour of the background `back` on a terminal with 256 colours or only 16, whose
+    /// The colour of the background `back` on a terminal with that many `colors`, whose own
     /// background is `light` when known.
     ///
-    /// Sixteen-colour terminals get the basic green and red. With 256 colours a dark theme
-    /// gets deep tones and a light theme pale ones; the default theme picks by `light`, and
-    /// when the background is unknown takes middle tones that keep both black and white text
-    /// readable. The mono theme has none, so its rows rely on the `+` and `-` markers.
-    pub fn background(&self, back: Back, colors_256: bool, light: Option<bool>) -> Option<Color> {
+    /// Sixteen-colour terminals get the basic green and red. Others get deep tones with a dark
+    /// theme and pale ones with a light theme; the default theme takes the deep ones unless the
+    /// terminal is known to be light. The mono theme has none, so its rows rely on the `+` and
+    /// `-` markers.
+    pub fn background(&self, back: Back, colors: Colors, light: Option<bool>) -> Option<Color> {
         if back == Back::None || self.shade == Shade::Mono {
             return None;
         }
         let added = back == Back::Added;
-        if !colors_256 {
-            return Some(if added {
-                Color::DarkGreen
-            } else {
-                Color::DarkRed
-            });
+        let (rgb, indexed) = match (self.pale(light), added) {
+            (false, true) => ((2, 40, 0), 22),
+            (false, false) => ((61, 1, 0), 52),
+            (true, true) => ((218, 251, 225), 194),
+            (true, false) => ((255, 235, 233), 224),
+        };
+        Some(match colors {
+            Colors::Basic if added => Color::DarkGreen,
+            Colors::Basic => Color::DarkRed,
+            Colors::Indexed => Color::AnsiValue(indexed),
+            Colors::Rgb => Color::from(rgb),
+        })
+    }
+
+    /// The colour of `hue` on a [`background`](Self::background).
+    ///
+    /// The terminal's own colours were not chosen for that background, so the default theme
+    /// borrows those of a named one, and plain text gets a colour of its own unless the
+    /// terminal's background is known to be alike.
+    pub fn color_on_background(&self, hue: Hue, light: Option<bool>) -> Option<Color> {
+        let pale = self.pale(light);
+        let hue = if hue == Hue::Comment { Hue::Muted } else { hue };
+        let color = match (self.shade, pale) {
+            (Shade::Terminal, false) => borril().color(hue),
+            (Shade::Terminal, true) => daylight().color(hue),
+            _ => self.color(hue),
+        };
+        let plain = Color::AnsiValue(if pale { 235 } else { 253 });
+        color.or((light != Some(pale)).then_some(plain))
+    }
+
+    fn pale(&self, light: Option<bool>) -> bool {
+        match self.shade {
+            Shade::Dark => false,
+            Shade::Light => true,
+            Shade::Terminal | Shade::Mono => light == Some(true),
         }
-        let light = match self.shade {
-            Shade::Dark => Some(false),
-            Shade::Light => Some(true),
-            Shade::Terminal | Shade::Mono => light,
-        };
-        let value = match (light, added) {
-            (Some(false), true) => 22,
-            (Some(false), false) => 52,
-            (Some(true), true) => 194,
-            (Some(true), false) => 224,
-            (None, true) => 65,
-            (None, false) => 131,
-        };
-        Some(Color::AnsiValue(value))
     }
 }
 
@@ -639,48 +636,56 @@ mod tests {
     #[test]
     fn diff_backgrounds_follow_the_theme_the_depth_and_the_background() {
         let ansi = Theme::default();
-        assert_eq!(ansi.background(Back::None, true, None), None);
-        assert_eq!(
-            ansi.background(Back::Added, false, None),
-            Some(Color::DarkGreen)
-        );
-        assert_eq!(
-            ansi.background(Back::Removed, false, Some(true)),
-            Some(Color::DarkRed)
-        );
-        assert_eq!(
-            ansi.background(Back::Added, true, None),
-            Some(Color::AnsiValue(65))
-        );
-        assert_eq!(
-            ansi.background(Back::Added, true, Some(false)),
-            Some(Color::AnsiValue(22))
-        );
-        assert_eq!(
-            ansi.background(Back::Removed, true, Some(true)),
-            Some(Color::AnsiValue(224))
-        );
-        let daylight = Theme::named("daylight").unwrap();
-        assert_eq!(
-            daylight.background(Back::Added, true, Some(false)),
-            Some(Color::AnsiValue(194))
-        );
         let nord = Theme::named("nord").unwrap();
-        assert_eq!(
-            nord.background(Back::Removed, true, Some(true)),
-            Some(Color::AnsiValue(52))
-        );
-        assert_eq!(
-            Theme::named("mono")
-                .unwrap()
-                .background(Back::Added, false, None),
-            None
-        );
+        let mono = Theme::named("mono").unwrap();
+        let (added, removed) = (Back::Added, Back::Removed);
+        let indexed = |n| Some(Color::AnsiValue(n));
+        let rgb = |r, g, b| Some(Color::Rgb { r, g, b });
+        for (theme, back, colors, light, expected) in [
+            (&ansi, Back::None, Colors::Rgb, None, None),
+            (&ansi, added, Colors::Basic, None, Some(Color::DarkGreen)),
+            (
+                &ansi,
+                removed,
+                Colors::Basic,
+                Some(true),
+                Some(Color::DarkRed),
+            ),
+            (&ansi, added, Colors::Rgb, None, rgb(2, 40, 0)),
+            (&ansi, removed, Colors::Rgb, Some(false), rgb(61, 1, 0)),
+            (&ansi, added, Colors::Rgb, Some(true), rgb(218, 251, 225)),
+            (&ansi, added, Colors::Indexed, None, indexed(22)),
+            (&ansi, removed, Colors::Indexed, Some(true), indexed(224)),
+            (&daylight(), added, Colors::Indexed, None, indexed(194)),
+            (&nord, removed, Colors::Indexed, Some(true), indexed(52)),
+            (&mono, added, Colors::Rgb, None, None),
+        ] {
+            assert_eq!(
+                theme.background(back, colors, light),
+                expected,
+                "{} {back:?} {colors:?} {light:?}",
+                theme.name
+            );
+        }
         for name in Theme::names() {
             let theme = Theme::named(name).unwrap();
             assert_ne!(theme.border, Some(Color::White), "{name}");
             assert_ne!(theme.border, Some(Color::Black), "{name}");
         }
+    }
+
+    #[test]
+    fn text_on_a_diff_background_is_readable_whatever_the_terminal_draws_behind_it() {
+        let ansi = Theme::default();
+        let text = |theme: &Theme, light| theme.color_on_background(Hue::Default, light);
+        assert_eq!(text(&ansi, None), Some(Color::AnsiValue(253)));
+        assert_eq!(text(&ansi, Some(false)), None);
+        assert_eq!(text(&ansi, Some(true)), None);
+        assert_eq!(text(&borril(), Some(true)), Some(Color::AnsiValue(253)));
+        assert_eq!(text(&daylight(), Some(false)), Some(Color::AnsiValue(235)));
+        let keyword = |light| ansi.color_on_background(Hue::Keyword, light);
+        assert_eq!(keyword(None), borril().keyword);
+        assert_eq!(keyword(Some(true)), daylight().keyword);
     }
 
     #[test]

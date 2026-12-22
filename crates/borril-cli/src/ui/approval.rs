@@ -2,7 +2,8 @@
 //! answer it.
 
 use crate::dialog::{DialogView, check_answer_text};
-use crate::diff;
+use crate::diff::{self, DiffCode};
+use crate::highlight::Highlighter;
 use crate::markdown::Markdown;
 use crate::preview::file_preview;
 use crate::sanitize::{clean_line, truncate, visible, visible_line};
@@ -57,13 +58,14 @@ fn indent(lines: Vec<Line>, by: &str) -> Vec<Line> {
 /// `root` is the project the coding tools resolve paths in, when known: an edit's target is
 /// then shown against it, and the file is read to show the lines a call replaces.
 pub fn approval_lines(interaction: &PendingInteraction, root: Option<&Path>) -> Vec<Line> {
-    approval_lines_inner(interaction, true, root)
+    approval_lines_inner(interaction, true, root, None)
 }
 
 pub(super) fn approval_lines_inner(
     interaction: &PendingInteraction,
     expand: bool,
     root: Option<&Path>,
+    highlighter: Option<&Highlighter>,
 ) -> Vec<Line> {
     let question = format!("? {}", clean_line(&interaction.prompt));
     let mut lines = vec![Line::new(question, Tone::Notice).prose(2)];
@@ -103,10 +105,9 @@ pub(super) fn approval_lines_inner(
         for extra in &preview.extra {
             lines.push(Line::new(format!("    {extra}"), Tone::Dim));
         }
-        lines.extend(indent(
-            diff::render_rows(preview.rows, APPROVAL_DIFF_LINES, ""),
-            "    ",
-        ));
+        let code = DiffCode::new(highlighter, &preview.path);
+        let change = diff::render_rows(preview.rows, code, APPROVAL_DIFF_LINES, "");
+        lines.extend(indent(change, "    "));
         return lines;
     }
     if let Some(key) = key_arg_text(&args) {

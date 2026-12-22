@@ -11,7 +11,7 @@ use super::plain::input_row;
 use super::scrollback::{HISTORY_DROP, HISTORY_LINES};
 use super::*;
 use crate::terminal::{ENTER_FULL_SCREEN, LEAVE_FULL_SCREEN};
-use crate::terminfo::{Charset, Terminfo};
+use crate::terminfo::{Charset, Colors, Terminfo};
 use crate::theme::{Back, Hue, Style};
 
 fn live(prompt: &str, input: &str, cursor: usize) -> Live {

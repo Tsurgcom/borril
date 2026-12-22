@@ -29,7 +29,23 @@ fn diff_rows_fill_their_background_and_write_it() {
     {
         let mut screen = rich(&mut out, 21, 10);
         screen.set_capabilities(Capabilities {
-            colors_256: false,
+            colors: Colors::Rgb,
+            ..Capabilities::default()
+        });
+        screen.print([line.clone()]);
+        screen.set_live(live("> ", "", 0));
+        screen.frame().unwrap();
+    }
+    let text = String::from_utf8_lossy(&out).into_owned();
+    assert!(
+        text.contains("\u{1b}[48;2;2;40;0m\u{1b}[38;5;253mlet x"),
+        "{text:?}"
+    );
+    let mut out = Vec::new();
+    {
+        let mut screen = rich(&mut out, 21, 10);
+        screen.set_capabilities(Capabilities {
+            colors: Colors::Basic,
             ..Capabilities::default()
         });
         screen.print([line]);
@@ -55,7 +71,7 @@ fn acs_terminals_get_line_drawing_through_smacs_and_rmacs() {
         let mut screen = rich(&mut out, 21, 10);
         screen.set_capabilities(Capabilities {
             charset: Charset::detect(false, Some(&info)),
-            colors_256: false,
+            colors: Colors::Basic,
             light: None,
         });
         screen.set_live(live("> ", "", 0));
@@ -72,7 +88,7 @@ fn acs_terminals_get_line_drawing_through_smacs_and_rmacs() {
         let mut screen = rich(&mut out, 21, 10);
         screen.set_capabilities(Capabilities {
             charset: Charset::Ascii,
-            colors_256: false,
+            colors: Colors::Basic,
             light: None,
         });
         screen.set_live(live("> ", "", 0));

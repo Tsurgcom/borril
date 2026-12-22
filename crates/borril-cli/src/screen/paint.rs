@@ -1,7 +1,7 @@
 //! Writes styled text in the theme's colours and the terminal's character set.
 
 use super::line::{Line, Span};
-use crate::terminfo::Capabilities;
+use crate::terminfo::{Capabilities, Colors};
 use crate::theme::{Style, Theme};
 use crossterm::queue;
 use crossterm::style::{Attribute, SetAttribute, SetBackgroundColor, SetForegroundColor};
@@ -44,10 +44,13 @@ impl Painter {
     }
 
     fn start(&self, out: &mut impl Write, style: Style) -> std::io::Result<()> {
+        let Capabilities { colors, light, .. } = self.caps;
+        let back = self.theme.background(style.back, colors, light);
+        let faint = back.is_none() && self.theme.faint(style.hue);
         for (on, attribute) in [
             (style.inverse, Attribute::Reverse),
             (style.bold, Attribute::Bold),
-            (style.dim || self.theme.faint(style.hue), Attribute::Dim),
+            (style.dim || faint, Attribute::Dim),
             (style.italic, Attribute::Italic),
             (style.underline, Attribute::Underlined),
             (style.strike, Attribute::CrossedOut),
@@ -56,15 +59,15 @@ impl Painter {
                 queue!(out, SetAttribute(attribute))?;
             }
         }
-        let back = self
-            .theme
-            .background(style.back, self.caps.colors_256, self.caps.light);
+        let color = match back {
+            None => self.theme.color(style.hue),
+            Some(_) if colors == Colors::Basic => None,
+            Some(_) => self.theme.color_on_background(style.hue, light),
+        };
         if let Some(back) = back {
             queue!(out, SetBackgroundColor(back))?;
         }
-        if (back.is_none() || self.caps.colors_256)
-            && let Some(color) = self.theme.color(style.hue)
-        {
+        if let Some(color) = color {
             queue!(out, SetForegroundColor(color))?;
         }
         Ok(())

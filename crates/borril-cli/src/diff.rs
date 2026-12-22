@@ -1,8 +1,10 @@
 //! Unified diffs drawn with coloured gutters and line numbers.
 
+use crate::highlight::{CodeState, Highlighter};
 use crate::sanitize::clean_line;
 use crate::screen::{Line, Span};
 use crate::theme::{Back, Hue, Style};
+use std::path::Path;
 
 fn is_metadata(line: &str) -> bool {
     const PREFIXES: [&str; 11] = [
@@ -200,20 +202,63 @@ pub fn stats(diff: &str) -> (usize, usize) {
     (count('+'), count('-'))
 }
 
+/// Highlights the code of a diff, reading the old and the new version of the file each on its
+/// own, so a string opened in a removed line does not run on into the added ones.
+pub struct DiffCode<'a> {
+    highlighter: &'a Highlighter,
+    fresh: CodeState,
+    old: CodeState,
+    new: CodeState,
+}
+
+impl<'a> DiffCode<'a> {
+    /// Highlights by the name of the file at `path`, or not at all, as `None`, when there is no
+    /// highlighter or no grammar for it.
+    pub fn new(highlighter: Option<&'a Highlighter>, path: &str) -> Option<Self> {
+        let highlighter = highlighter?;
+        let path = Path::new(path);
+        let language = path.extension().or_else(|| path.file_name())?;
+        let fresh = highlighter.start(language.to_str()?)?;
+        Some(Self {
+            highlighter,
+            old: fresh.clone(),
+            new: fresh.clone(),
+            fresh,
+        })
+    }
+
+    fn line(&mut self, sign: char, text: &str) -> Vec<Span> {
+        match sign {
+            '-' => self.highlighter.line(&mut self.old, text),
+            '+' => self.highlighter.line(&mut self.new, text),
+            '⋮' => {
+                self.old = self.fresh.clone();
+                self.new = self.fresh.clone();
+                Vec::new()
+            }
+            _ => {
+                self.highlighter.line(&mut self.old, text);
+                self.highlighter.line(&mut self.new, text)
+            }
+        }
+    }
+}
+
 /// Draws a unified diff, at most `max` lines of it with a note of how many more there are.
 ///
-/// Added and removed lines keep their text in the default colour on an added or removed
-/// background that fills the row, with a `+` or `-` marker so colour is never the only sign,
-/// and, when the diff has hunk headers, the line number in the new file, or in the old one for
-/// a removal.
+/// Added and removed lines have an added or removed background that fills the row, with a `+`
+/// or `-` marker so colour is never the only sign, and, when the diff has hunk headers, the
+/// line number in the new file, or in the old one for a removal.
 pub fn render(diff: &str, max: usize) -> Vec<Line> {
-    render_rows(parsed(diff), max, "")
+    render_rows(parsed(diff), None, max, "")
 }
 
 /// Draws diff lines given as their number, sign and text, like [`render`], with nothing
-/// parsed out of the text. A `hint` follows the note of how many more there are.
+/// parsed out of the text, and highlights them with `code`. A `hint` follows the note of how
+/// many more there are.
 pub fn render_rows<T: AsRef<str>>(
     rows: Vec<(Option<u64>, char, T)>,
+    mut code: Option<DiffCode<'_>>,
     max: usize,
     hint: &str,
 ) -> Vec<Line> {
@@ -227,24 +272,25 @@ pub fn render_rows<T: AsRef<str>>(
         .into_iter()
         .take(max)
         .map(|(number, sign, text)| {
-            let (hue, back) = match sign {
-                '+' => (Hue::Added, Back::Added),
-                '-' => (Hue::Removed, Back::Removed),
-                _ => (Hue::Muted, Back::None),
+            let (gutter, back) = match sign {
+                '+' => (Style::hue(Hue::Added), Back::Added),
+                '-' => (Style::hue(Hue::Removed), Back::Removed),
+                _ => (MUTED, Back::None),
             };
             let mut spans = Vec::new();
             if width > 0 {
                 let n = number.map_or(String::new(), |n| n.to_string());
-                spans.push(Span::new(format!("{n:>width$} "), MUTED));
+                spans.push(Span::new(format!("{n:>width$} "), gutter));
             }
-            spans.push(Span::new(
-                format!("{sign} "),
-                Style::hue(hue).bold().on(back),
-            ));
-            spans.push(Span::new(
-                clean_line(text.as_ref()),
-                Style::default().on(back),
-            ));
+            spans.push(Span::new(format!("{sign} "), gutter.bold()));
+            let text = clean_line(text.as_ref());
+            match &mut code {
+                Some(code) => spans.extend(code.line(sign, &text)),
+                None => spans.push(Span::new(text, Style::default())),
+            }
+            for span in &mut spans {
+                span.style.back = back;
+            }
             Line::styled(spans)
         })
         .collect();
@@ -290,10 +336,34 @@ mod tests {
         assert_eq!(lines[2].spans[1].style.hue, Hue::Added);
         assert_eq!(lines[1].spans[2].style, Style::default().on(Back::Removed));
         assert_eq!(lines[2].spans[2].style, Style::default().on(Back::Added));
-        assert_eq!(lines[2].spans[1].style.back, Back::Added);
+        assert!(
+            lines[2]
+                .spans
+                .iter()
+                .all(|span| span.style.back == Back::Added)
+        );
         assert_eq!(lines[0].spans[2].style, Style::default());
         assert_eq!(lines[0].spans[0].style.back, Back::None);
         assert_eq!(stats(DIFF), (3, 2));
+    }
+
+    #[test]
+    fn code_is_highlighted_by_the_file_name_and_each_version_is_read_alone() {
+        let highlighter = Highlighter::new();
+        let code = |path| DiffCode::new(Some(&highlighter), path);
+        assert!(code("notes.no-such-language").is_none());
+        assert!(DiffCode::new(None, "a.py").is_none());
+        let diff = "@@ -1,3 +1,3 @@\n import os\n-x = \"\"\"open\n+def f(): pass\n y = 1\n@@ -9 +9 @@\n+def g(): pass\n";
+        let lines = render_rows(parsed(diff), code("src/a.py"), 20, "");
+        assert_eq!(texts(&lines), texts(&render(diff, 20)));
+        let hue = |line: usize, text: &str| {
+            let span = lines[line].spans.iter().find(|s| s.text.contains(text));
+            span.unwrap().style
+        };
+        assert_eq!(hue(1, "open"), Style::hue(Hue::String).on(Back::Removed));
+        assert_eq!(hue(2, "def"), Style::hue(Hue::Keyword).on(Back::Added));
+        assert_eq!(hue(3, "1"), Style::hue(Hue::Number));
+        assert_eq!(hue(5, "def"), Style::hue(Hue::Keyword).on(Back::Added));
     }
 
     #[test]
@@ -313,7 +383,7 @@ mod tests {
             (Some(9), '+', "c"),
         ];
         assert_eq!(
-            texts(&render_rows(rows, 10, "")),
+            texts(&render_rows(rows, None, 10, "")),
             ["1   a", "2 - --- a/x", "2 + +++ b/x", "  ⋮ ", "9 + c"]
         );
     }

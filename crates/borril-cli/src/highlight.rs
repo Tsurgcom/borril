@@ -5,6 +5,8 @@ use crate::theme::{Hue, Style};
 use std::sync::OnceLock;
 use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 
+const MAX_LINE_BYTES: usize = 4_000;
+
 /// Finds the grammar of a code block's language and loads every grammar the first time one
 /// is needed, so a session without code pays nothing.
 #[derive(Default)]
@@ -78,8 +80,12 @@ impl Highlighter {
         })
     }
 
-    /// Highlights the next line of the block, which must not contain a newline.
+    /// Highlights the next line of the block, which must not contain a newline. A line too
+    /// long to be written by hand is left as it is, because reading it takes too long.
     pub fn line(&self, state: &mut CodeState, line: &str) -> Vec<Span> {
+        if line.len() > MAX_LINE_BYTES {
+            return vec![Span::new(line, Style::default())];
+        }
         let text = format!("{line}\n");
         let Ok(ops) = state.parse.parse_line(&text, self.set()) else {
             return vec![Span::new(line, Style::default())];
