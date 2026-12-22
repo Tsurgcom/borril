@@ -1213,10 +1213,10 @@ class ProviderSpec:
     id: str
     kind: str
     base_url: Optional[str] = None
-    api_key: Optional[str] = None
+    api_key: Optional[str] = field(default=None, repr=False)
     api_key_env: Optional[str] = None
     max_tokens: Optional[int] = None
-    extra_headers: list[tuple[str, str]] = field(default_factory=list)
+    extra_headers: list[tuple[str, str]] = field(default_factory=list, repr=False)
     extra_body: dict[str, Any] = field(default_factory=dict)
     pricing: dict[str, ModelPricing] = field(default_factory=dict)
     replies: list[dict[str, Any]] = field(default_factory=list)

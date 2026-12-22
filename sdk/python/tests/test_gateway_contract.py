@@ -607,6 +607,10 @@ class TestApprovals(GatewayCase):
             "POST", "/v1/approvals/approve_bogus", "alice", {"approve": True}
         )
         self.assertEqual((status, body["error"]), (409, "conflict"))
+        status, body = await self.http.call(
+            "POST", f"/v1/approvals/{iid}", "alice", {"approve": "false"}
+        )
+        self.assertEqual(status, 400, body)
 
         status, record = await self.http.call(
             "POST", f"/v1/approvals/{iid}", "alice", {"approve": True}

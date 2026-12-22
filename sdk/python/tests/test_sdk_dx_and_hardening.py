@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import signal
+import sys
 import tempfile
 import unittest
 import uuid
@@ -872,6 +874,52 @@ class TestOfflineSessions(unittest.IsolatedAsyncioTestCase):
             self.assertIn("exited with status 2", json.dumps(results[0].content))
             again = await session.run("Are you there?")
             self.assertEqual(again.text, "Still here.")
+
+    async def test_a_handled_ctrl_c_leaves_the_private_daemon_running(self) -> None:
+        script = """
+import asyncio, os, signal, sys
+from borril import Agent, ProviderSpec
+
+async def main():
+    offline = ProviderSpec.scripted("anthropic", ["before", "after"])
+    async with Agent(
+        model="anthropic/claude-sonnet-5-5", provider=offline, borrild_bin=sys.argv[1]
+    ) as agent:
+        print((await agent.run("one")).text)
+        print(agent.client._managed_proc.pid)
+        signal.signal(signal.SIGINT, lambda *_: None)
+        os.killpg(0, signal.SIGINT)
+        await asyncio.sleep(0.5)
+        print((await agent.run("two")).text, flush=True)
+        if sys.argv[2] == "kill":
+            os.kill(os.getpid(), signal.SIGKILL)
+
+asyncio.run(main())
+"""
+        for ending in ("exit", "kill"):
+            with self.subTest(ending=ending):
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable,
+                    "-c",
+                    script,
+                    str(BORRILD_BIN),
+                    ending,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
+                )
+                out, err = await asyncio.wait_for(proc.communicate(), 30)
+                lines = out.decode().split()
+                self.assertEqual(len(lines), 3, err.decode())
+                self.assertEqual((lines[0], lines[2]), ("before", "after"))
+                for _ in range(100):
+                    try:
+                        os.kill(int(lines[1]), 0)
+                    except ProcessLookupError:
+                        break
+                    await asyncio.sleep(0.05)
+                else:
+                    self.fail("the private daemon outlived its host")
 
     async def test_an_acting_as_stream_keeps_its_principal_to_itself(self) -> None:
         async with Agent(

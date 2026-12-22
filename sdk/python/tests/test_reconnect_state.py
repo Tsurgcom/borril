@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import socket
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
+
+from test_borril_uds_e2e import BORRILD_BIN
 
 import borril.client as client_module
 from borril import BorrilClient, ModelPricing, Plugin, tool
@@ -51,6 +56,37 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(client_module, "read_frame", fake_read_frame):
             await client._reader_loop()
         self.assertEqual(reconnects, 1)
+
+    async def test_a_reconnect_does_not_adopt_the_requests_principal(self) -> None:
+        client = BorrilClient(auto_reconnect=True)
+        client._lost = True
+        seen: dict[str, Any] = {}
+        reading = asyncio.Event()
+
+        async def fake_open() -> None:
+            client._reader = object()  # type: ignore[assignment]
+
+        async def fake_handshake(*, publish: bool = True) -> dict[str, Any]:
+            seen["handshake"] = client_module._PRINCIPAL.get()
+            return {}
+
+        async def fake_read_frame(_reader: Any) -> None:
+            seen["reader"] = client_module._PRINCIPAL.get()
+            reading.set()
+            await asyncio.Event().wait()
+
+        client._open_transport = fake_open  # type: ignore[method-assign]
+        client._handshake_and_sync = fake_handshake  # type: ignore[method-assign]
+        token = client_module._PRINCIPAL.set("alice")
+        try:
+            with mock.patch.object(client_module, "read_frame", fake_read_frame):
+                await client._restore_connection()
+                await asyncio.wait_for(reading.wait(), 1)
+            self.assertEqual(client_module._PRINCIPAL.get(), "alice")
+        finally:
+            client_module._PRINCIPAL.reset(token)
+            await client.close()
+        self.assertEqual(seen, {"handshake": None, "reader": None})
 
     async def test_resubscribe_uses_each_slot_cursor_and_options(self) -> None:
         client = BorrilClient()
@@ -404,6 +440,15 @@ class TestTurnStreamCancelsOnlyItsTurn(unittest.IsolatedAsyncioTestCase):
             cancels, [{"instance_id": "a:u", "scope": "tree", "turn_id": "t-queued"}]
         )
 
+    async def test_cancel_before_the_first_event_never_starts_the_turn(self) -> None:
+        calls: list[tuple[str, dict[str, Any]]] = []
+        stream = TurnStream(
+            self._client(calls), "a:u", port_id="chat", payload={"message": "hi"}
+        )
+        await stream.cancel()
+        self.assertEqual([event async for event in stream], [])
+        self.assertEqual(calls, [])
+
     async def test_aclose_after_start_cancels_its_own_turn(self) -> None:
         calls: list[tuple[str, dict[str, Any]]] = []
         stream = TurnStream(
@@ -415,6 +460,35 @@ class TestTurnStreamCancelsOnlyItsTurn(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             cancels, [{"instance_id": "a:u", "scope": "tree", "turn_id": "t-queued"}]
         )
+
+
+class TestStartingAPrivateDaemon(unittest.IsolatedAsyncioTestCase):
+    async def test_simultaneous_connects_share_one_daemon(self) -> None:
+        client = BorrilClient.local(borrild_bin=BORRILD_BIN)
+        spawned: list[asyncio.subprocess.Process] = []
+        spawn = asyncio.create_subprocess_exec
+
+        async def counting(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+            spawned.append(await spawn(*args, **kwargs))
+            return spawned[-1]
+
+        with mock.patch.object(asyncio, "create_subprocess_exec", counting):
+            first, second = await asyncio.gather(client.connect(), client.connect())
+        self.assertEqual(first["conn_id"], second["conn_id"])
+        self.assertEqual(len(spawned), 1)
+        await client.close()
+        self.assertIsNotNone(spawned[0].returncode)
+
+    async def test_a_socket_left_by_a_killed_daemon_does_not_block_a_new_one(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "d.sock")
+            with socket.socket(socket.AF_UNIX) as stale:
+                stale.bind(path)
+            client = BorrilClient.local(borrild_bin=BORRILD_BIN, socket=path)
+            await client.connect()
+            await client.close()
 
 
 class TestClientBoundToAnotherLoop(unittest.TestCase):

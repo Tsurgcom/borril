@@ -119,12 +119,15 @@ class GatewayApp:
         elif method == "POST" and path.startswith("/v1/approvals/"):
             body = await _body(receive)
             interaction_id = path.removeprefix("/v1/approvals/")
+            approve = body.get("approve", False)
+            if not isinstance(approve, bool):
+                raise BadRequest("approve must be true or false")
             reason = body.get("reason")
             answer_key = headers.get("idempotency-key") or body.get("idempotency_key")
             answer = await gw.answer(
                 who,
                 interaction_id,
-                bool(body.get("approve")),
+                approve,
                 str(reason) if reason is not None else None,
                 str(answer_key) if answer_key else None,
             )

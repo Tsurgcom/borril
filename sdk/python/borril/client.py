@@ -644,6 +644,8 @@ class BorrilClient:
         self._writer: Optional[asyncio.StreamWriter] = None
         self._write_lock = asyncio.Lock()
         self._close_lock = asyncio.Lock()
+        self._connect_lock = asyncio.Lock()
+        self._hello: Optional[dict[str, Any]] = None
         self._closing = False
         self._reader_task: Optional[asyncio.Task[None]] = None
         self._stderr_task: Optional[asyncio.Task[None]] = None
@@ -1242,6 +1244,7 @@ class BorrilClient:
                     stdin=asyncio.subprocess.PIPE,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
+                    start_new_session=True,
                 )
                 self._managed_proc = proc
                 assert proc.stdout is not None and proc.stdin is not None
@@ -1272,10 +1275,14 @@ class BorrilClient:
                 self._stderr_task = asyncio.create_task(
                     self._drain_stderr_loop(proc.stderr)
                 )
-            sock_p = Path(self.socket_path)
             ready = False
             for _ in range(120):
-                if sock_p.exists():
+                try:
+                    _, probe = await asyncio.open_unix_connection(self.socket_path)
+                except OSError:
+                    pass
+                else:
+                    probe.close()
                     ready = True
                     break
                 if proc.returncode is not None:
@@ -1490,6 +1497,7 @@ class BorrilClient:
 
         Closes any existing connection first, starts a private `borrild` when
         the client was created with `local()`, or connects to the Unix socket.
+        A call made while another one is connecting shares its connection.
         It then performs the protocol handshake and, when the role is
         `"host"`, registers added providers, pricing, skills, tools, plugins,
         MCP servers, templates and hooks. Handshake details are stored on
@@ -1514,6 +1522,15 @@ class BorrilClient:
             RuntimeError: No default socket path was found or the managed
                 daemon did not start.
         """
+        joining = self._connect_lock.locked()
+        async with self._connect_lock:
+            if joining and self._writer is not None and self._hello is not None:
+                return self._hello
+            self._hello = None
+            self._hello = await self._connect()
+            return self._hello
+
+    async def _connect(self) -> dict[str, Any]:
         if self._writer is not None:
             await self.close()
 
@@ -1567,6 +1584,7 @@ class BorrilClient:
         if self._closing or self._managed_stdio or not self.auto_reconnect:
             return False
         self._reconnecting = True
+        principal = _PRINCIPAL.set(None)
         try:
             async with self._write_lock:
                 if self._writer is not None:
@@ -1629,6 +1647,7 @@ class BorrilClient:
                             self._writer = None
                     self._reader = None
         finally:
+            _PRINCIPAL.reset(principal)
             self._reconnecting = False
 
     async def _resubscribe(self) -> None:
@@ -4314,7 +4333,7 @@ class BorrilClient:
         result. The agent's registration is kept, so a later message starts a
         new, empty conversation. Data that may belong to another agent whose
         name extends this one with a colon, such as `support:vip`, is left
-        alone and listed instead.
+        alone.
 
         Args:
             agent: The agent's template id, such as `support`.
@@ -5204,6 +5223,7 @@ class BorrilClient:
 
     async def _reader_loop(self) -> None:
         assert self._reader is not None
+        _PRINCIPAL.set(None)
         close_error: BaseException = BorrilConnectionLost("borrild closed connection")
         reconnected = False
         try:

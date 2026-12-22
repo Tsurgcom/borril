@@ -280,7 +280,7 @@ class TurnStream:
         return await self._client.steer(self._instance_id, content)
 
     async def cancel(self, *, scope: str = "tree") -> None:
-        """Cancels this stream's turn.
+        """Cancels this stream's turn, or keeps it from starting.
 
         Args:
             scope: `"tree"` cancels this turn and the subagents it spawned;
@@ -290,6 +290,9 @@ class TurnStream:
         if self._cancelled or self._terminal_seen:
             return
         self._cancelled = True
+        if not self._started:
+            self._closed = True
+            return
         if (
             self.turn_id is not None
             and self._client._writer is not None
@@ -351,6 +354,8 @@ class TurnStream:
         if self._closed or self._terminal_seen:
             raise StopAsyncIteration
         await self._ensure_started()
+        if self.command is not None:
+            raise StopAsyncIteration
         assert self._slot is not None
         try:
             events = self._events

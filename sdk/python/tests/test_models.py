@@ -8,6 +8,17 @@ from test_tools_and_skills import text_reply
 from borril import Agent, BorrilRpcError, ProviderSpec, ReasoningEffort
 
 
+class TestProviderSpec(unittest.TestCase):
+    def test_repr_hides_credentials(self) -> None:
+        spec = ProviderSpec(
+            id="p",
+            kind="openai_compat",
+            api_key="sk-secret",
+            extra_headers=[("Authorization", "Bearer sk-secret")],
+        )
+        self.assertNotIn("sk-secret", repr(spec))
+
+
 class TestModelSwitchingAgainstTheDaemon(unittest.IsolatedAsyncioTestCase):
     async def test_a_session_switches_model_and_effort_and_goes_back(self) -> None:
         mock_llm = MockSseServer(

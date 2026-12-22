@@ -252,6 +252,10 @@ class TestSlashCommands(unittest.IsolatedAsyncioTestCase):
                     await session.submit("/nope now")
                 compacted = await session.submit("/compact")
                 self.assertEqual(compacted["kind"], "session")
+                stream = session.submit_stream("/shout once more")
+                self.assertEqual([event async for event in stream], [])
+                assert stream.command is not None
+                self.assertIn("ONCE MORE", json.dumps(stream.command["result"]))
 
                 await session.run("/terse taken literally")
                 self.assertIn(
