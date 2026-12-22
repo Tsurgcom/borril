@@ -4,12 +4,12 @@
 
 ```sh
 uv add borril                                                                            # Python: SDK, borrild and the borril CLI in one package (Linux x86-64/ARM64)
-cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime      # Rust; tests also want the same with --dev borril-providers
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.0 borril-runtime      # Rust; tests also want the same with --dev borril-providers
 ```
 
 The TypeScript SDK is not on npm yet: install it from a checkout or a GitHub release that carries it, as [typescript.md](typescript.md#install) shows.
 
-Before writing code, check which version the project pins (`pyproject.toml`, `uv.lock`, `package.json`, `Cargo.toml`). Use the same version for every Borril crate. The Python package carries its own `borrild`, so the SDK and daemon always match; only a daemon reached with `socket=` is versioned separately.
+Before writing code, check which release the project pins (`pyproject.toml`, `uv.lock`, `package.json`, `Cargo.toml`). Use the same release for every Borril crate. The Python package carries its own `borrild`, so the SDK and daemon always match; only a daemon reached with `socket=` is versioned separately.
 
 ## Pick the path
 

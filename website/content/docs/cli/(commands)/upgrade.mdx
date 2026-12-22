@@ -22,17 +22,17 @@ borril upgrade --channel stable
 borril upgrade --channel main
 ```
 
-`stable` is the default. `main` selects the most recently published pre-release from the master branch. To pin a specific build, use `--version TAG` instead of `--channel`.
+`stable` is the default. `main` selects the most recently published pre-release from the master branch. To pin a specific build, use `--release TAG` instead of `--channel`.
 
 <Callout type="warn" title="Pre-releases">
-  An older version cannot open a newer database schema. Keep that in mind before you try a pre-release.
+  An older release can't open a newer database schema. Keep that in mind before you try a pre-release.
 </Callout>
 
 ## Project databases
 
 The newly installed `borrild` checks each `projects/*/agent.borril.db` in the Borril data directory: `$BORRIL_HOME`, then `$XDG_DATA_HOME/borril`, then `~/.local/share/borril`.
 
-Before migrating an older schema, it creates and verifies a backup beside the database, such as `agent.borril.db.v20.bak`. It never downgrades a schema.
+Before migrating an older schema, it creates and verifies a backup beside the database, such as `agent.borril.db.schema20.bak`. It never downgrades a schema.
 
 Chat databases, custom `--db` locations outside this directory and PostgreSQL require [separate upgrades](/docs/guides/upgrades-and-backups).
 
@@ -67,7 +67,7 @@ borril upgrade --project .
 uv run borril doctor
 ```
 
-The upgrade pins `borril==VERSION` in `pyproject.toml`, updates `uv.lock` and syncs the project. Review and commit both files.
+The upgrade pins `borril==RELEASE` in `pyproject.toml`, updates `uv.lock` and syncs the project. Review and commit both files.
 
 ### In a virtual environment
 
@@ -75,7 +75,7 @@ Activate the environment and run `borril upgrade`. It installs the verified whee
 
 For releases without a wheel, the installer uses the matching source archive.
 
-This path leaves project pins unchanged, so a later sync can restore an older version.
+This path leaves project pins unchanged, so a later sync can restore an older release.
 
 </Language>
 
@@ -83,7 +83,7 @@ This path leaves project pins unchanged, so a later sync can restore an older ve
 
 ## TypeScript SDK
 
-`borril upgrade` never changes a project's npm packages. Install the newer version as you [installed the first](/docs/installation#typescript-sdk).
+`borril upgrade` never changes a project's npm packages. Install the newer release as you [installed the first](/docs/installation#typescript-sdk).
 
 The `borril` that came with the npm package refuses to upgrade itself and exits with status 1:
 
@@ -98,7 +98,7 @@ borril: this borril came with the borril npm package …; upgrade the package wi
 | Option | Effect |
 | --- | --- |
 | `--channel stable\|main` | The release channel. Default: `stable`. |
-| `--version TAG` | Select a release, for example `--version v1.1.2`. SDK wheels start at this release. |
+| `--release TAG` | Select a release, for example `--release v0.3.0`. SDK wheels start at this release. |
 | `--python PATH` | Install the SDK into a specific virtual environment, such as `.venv/bin/python`. |
 | `--project DIR` | Pin and sync a uv project. |
 | `--no-sdk` | Skip the Python SDK. This is the default when no environment is selected. |

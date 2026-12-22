@@ -46,6 +46,10 @@ export function linkLanguage(markdown: string, language: Language) {
 
 const referencePage = /^\/docs\/reference\/([^/]+)(\/.*)?$/;
 
+export function inReference(url: string) {
+  return /^\/docs\/reference(\/|$)/.test(url);
+}
+
 export function referenceLanguage(pathname: string): Language | undefined {
   return parseLanguage(referencePage.exec(pathname)?.[1]);
 }
@@ -62,7 +66,7 @@ export function firstUrl({ index, children }: Folder) {
 export function forLanguage(nodes: Node[], language: Language): Node[] {
   return nodes.flatMap((node): Node[] => {
     if (node.type !== "folder") return [node];
-    if (node.root) return hasLanguage(firstUrl(node), language) ? [node] : [];
+    if (!hasLanguage(firstUrl(node), language)) return [];
     return [{ ...node, children: forLanguage(node.children, language) }];
   });
 }

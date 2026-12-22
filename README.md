@@ -13,11 +13,12 @@
   <a href="https://borril.com/docs">Documentation</a> ·
   <a href="https://borril.com/docs/quickstart">Quickstart</a> ·
   <a href="https://borril.com/docs/reference/python">Python SDK</a> ·
+  <a href="https://borril.com/docs/reference/typescript">TypeScript SDK</a> ·
   <a href="https://borril.com/docs/reference/rust">Rust API</a> ·
   <a href="https://borril.com/docs/cli">CLI</a>
 </p>
 
-**Borril is an open-source runtime for durable AI agents in Python and Rust.** It runs the loop between your model and your tools, saves each turn, and resumes work across application restarts.
+**Borril is an open-source runtime for durable AI agents in Python, TypeScript and Rust.** It is in beta: a new `0.x` release can still change the API. It runs the loop between your model and your tools, saves each turn, and resumes work across application restarts.
 
 One runtime can serve many conversations or branches of a workflow. Each session has its own history, permissions and pending work. When a session goes idle, Borril frees its in-memory agent state. A new message, a scheduled wake-up or an approval can bring it back.
 
@@ -29,6 +30,8 @@ For Python on Linux (x86-64 or ARM64), add the package. It includes the daemon a
 uv add borril
 ```
 
+The TypeScript SDK is not on npm yet; [install it from a release](https://borril.com/docs/installation?lang=typescript).
+
 To install only the CLI and daemon in `~/.local/bin`:
 
 ```sh
@@ -39,7 +42,7 @@ borril doctor
 <details>
 <summary>Installer options</summary>
 
-Pass flags after `sh -s --`. Use `--python .venv/bin/python` for a standalone virtual environment, `--prefix DIR` for a custom destination, `--version TAG` for a specific release or `--channel main` for the latest development build.
+Pass flags after `sh -s --`. Use `--python .venv/bin/python` for a standalone virtual environment, `--prefix DIR` for a custom destination, `--release TAG` for a specific release or `--channel main` for the latest development build.
 
 </details>
 
@@ -108,7 +111,7 @@ The default store is in memory. Use a SQLite file or PostgreSQL for durable sess
 
 Explore the [Python examples](sdk/python/examples/README.md), the [Rust runtime](crates/borril-runtime/README.md) or the [sandboxed coding agent](crates/borril-plugins/examples/coding_agent.rs).
 
-For a hosted daemon, see the [systemd unit](deploy/systemd/) and [Compose example](deploy/compose/). The container image is `ghcr.io/tsurgcom/borrild`. Stable builds use `X.Y.Z` and `latest`, and builds from `master` use `edge` and `sha-<commit>`.
+For a hosted daemon, see the [systemd unit](deploy/systemd/) and [Compose example](deploy/compose/). The container image is `ghcr.io/tsurgcom/borrild`. Releases use `X.Y.Z` and `latest`, and builds from `master` use `edge` and `sha-<commit>`.
 
 ## Contributing
 

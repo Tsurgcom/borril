@@ -218,7 +218,7 @@ At that deadline, the idle-compaction sweeper wakes the agent, even from hiberna
 
 ### A stable prefix
 
-Every rule about the log serves the prompt cache. The request is projected in three layers, a static prefix, an epoch snapshot and an append-only tail (see [Persistence](/docs/internals/persistence#the-log-is-append-only)). Each request extends the one before it byte for byte.
+Every rule about the log serves the prompt cache. The request is projected in three layers, a static prefix, an epoch snapshot and an append-only tail (see [Persistence](/docs/reference/internals/persistence#the-log-is-append-only)). Each request extends the one before it byte for byte.
 
 - Late context is appended, never inserted.
 - The tool list stays the same for the whole conversation.
@@ -237,7 +237,7 @@ Reasoning blocks from another provider are dropped; an adapter replays only its 
 
 Switching a conversation's model is an explicit cache epoch. The system prompt, tools and frozen core profile stay identical, so switching back while the old model's cache is warm finds it there.
 
-The regression suite renders every request through every adapter and fails if one does not extend an earlier one (see [Evaluation](/docs/internals/evaluation)).
+The regression suite renders every request through every adapter and fails if one does not extend an earlier one (see [Evaluation](/docs/reference/internals/evaluation)).
 
 ## Limits
 

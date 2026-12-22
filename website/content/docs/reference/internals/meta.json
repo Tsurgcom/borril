@@ -2,7 +2,6 @@
   "title": "Internals",
   "description": "How Borril is built",
   "icon": "Layers",
-  "root": true,
   "pages": [
     "index",
     "kernel",

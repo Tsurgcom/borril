@@ -72,7 +72,7 @@ The built-in `python` plugin runs each call in a new `borrild` process that caps
 
 ## Docker
 
-Image `ghcr.io/tsurgcom/borrild` (tags: each release's version, such as `1.1.2`, and `latest`): built with Postgres support, distroless, UID/GID 65532, entrypoint `borrild --profile production`, `BORRIL_CONFIG=/etc/borril/borril.toml`, volumes `/var/lib/borril` and `/run/borril`, health check `borrild health --socket /run/borril/borril.sock`. The baked config sets the socket, JSON logs and `sandbox = false` (Docker's seccomp blocks bubblewrap), and no database.
+Image `ghcr.io/tsurgcom/borrild` (tags: each release's number, such as `0.3.0`, and `latest`): built with Postgres support, distroless, UID/GID 65532, entrypoint `borrild --profile production`, `BORRIL_CONFIG=/etc/borril/borril.toml`, volumes `/var/lib/borril` and `/run/borril`, health check `borrild health --socket /run/borril/borril.sock`. The baked config sets the socket, JSON logs and `sandbox = false` (Docker's seccomp blocks bubblewrap), and no database.
 
 ```sh
 docker run -d --name borrild \
@@ -80,7 +80,7 @@ docker run -d --name borrild \
   -e OPENAI_API_KEY \
   -v borril-data:/var/lib/borril \
   -v borril-run:/run/borril \
-  ghcr.io/tsurgcom/borrild:1.1.2
+  ghcr.io/tsurgcom/borrild:0.3.0
 ```
 
 The app container mounts the same `borril-run` volume, runs as `65532:65532` and sets `BORRIL_SOCKET=/run/borril/borril.sock`. The repository's `deploy/compose` runs Postgres + borrild + an app (`docker compose -p borril-deploy up -d --build`; `--profile test` adds a mock model server).
@@ -147,15 +147,15 @@ Check everything: `BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile
 
 ## Upgrades and backups
 
-- Development opens an older SQLite file by copying it to `<db>.v<old>.bak`, verifying, then upgrading. Production refuses until you upgrade. No build opens a newer database; Borril never downgrades.
+- Development opens an older SQLite file by copying it to `<db>.schema<old>.bak`, verifying, then upgrading. Production refuses until you upgrade. No build opens a newer database; Borril never downgrades.
 - Procedure: install the new CLI and daemon → `borrild upgrade --db PATH --check` (safe while running) → stop the daemon → `borrild upgrade --db PATH` (backup + one transaction + integrity checks; refuses to overwrite an existing `.bak`) → start → `borril doctor`. Postgres: `pg_dump` first, add `--db-password-file`.
 - Roll back: stop, restore the `.bak` (remove `-wal`/`-shm` files beside it) or the dump, start the old build.
 - Routine SQLite backups: `sqlite3 /var/lib/borril/borril.db "VACUUM INTO '/var/backups/borril/borril-$(date +%F).db'"`, never `cp` of a live WAL database. Also back up `--sandbox-root` if agents keep work there.
-- SDK/daemon protocol: the daemon speaks `0.18` (`0.17` in 1.0 and 1.1) and accepts clients down to `0.15`; the Python SDK since 1.0 and the TypeScript SDK need `0.16`, so they refuse an older daemon. Upgrade the daemon first, then the SDK.
+- SDK/daemon protocol: the daemon speaks `0.18` and accepts clients down to `0.15`; the Python SDK since 1.0 and the TypeScript SDK need `0.16`, so they refuse an older daemon. Upgrade the daemon first, then the SDK.
 
 ## Postgres
 
-- Needs a `borrild` built with the `postgres` feature (the image has it; otherwise `cargo install --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borrild --features postgres`, since the crates are not on crates.io).
+- Needs a `borrild` built with the `postgres` feature (the image has it; otherwise `cargo install --git https://github.com/Tsurgcom/borril.git --tag v0.3.0 borrild --features postgres`, since the crates are not on crates.io).
 - `--db postgres://borril@host:5432/borril?sslmode=require --db-password-file /etc/borril/db-password` (password never in the URL; TLS always verifies). Tables go in the first schema of the role's `search_path`, or in `--db-schema NAME` (`[daemon] db_schema`), which the daemon creates when missing so deployments can share one database; the first connection creates the tables.
 - One daemon per schema (advisory lock): a second exits with `another borrild is using this database schema`. Losing the lock connection exits with status 1: run under a supervisor.
 - Differences from SQLite: crash recovery waits one lease (60 s) before resuming turns; no attach socket (`borril repl`/`chat`/`agent` and `borril.attach()` can't join); `--sandbox-root` or `--no-sandbox` required; no automatic backup before upgrades; `borril agents` and `borril doctor --db` don't read Postgres.

@@ -121,7 +121,7 @@ Node.js looks for the package from the agent file's directory upwards. Install i
 ### Different handshake
 
 ```text
-the agent's SDK speaks a different handshake than borril 1.1.2; upgrade the SDK, or this borril with `borril upgrade`; in a Python project, `uv run borril` runs the one that came with its SDK
+the agent's SDK speaks a different handshake than borril 0.3.0; upgrade the SDK, or this borril with `borril upgrade`; in a Python project, `uv run borril` runs the one that came with its SDK
 ```
 
 The `borril` on your `PATH` and the project's SDK come from releases too far apart. Upgrade the older one, or run the project's own:
@@ -155,7 +155,7 @@ To chat without the binary, set `BORRIL_REPL=line`.
 <Language only="python">
 
 ```text
-FileNotFoundError: this borril package has no bundled `borrild` (no wheel is built for this platform, or it was installed from source) and none is on PATH; install the daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --version v1.1.2`, or set BORRILD_BIN
+FileNotFoundError: this borril package has no bundled `borrild` (no wheel is built for this platform, or it was installed from source) and none is on PATH; install the daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0`, or set BORRILD_BIN
 ```
 
 The SDK was installed without its daemon, for example from a source checkout. Do one of these:
@@ -169,7 +169,7 @@ The SDK was installed without its daemon, for example from a source checkout. Do
 <Language only="typescript">
 
 ```text
-BorrilNotFoundError: this borril package has no bundled `borrild` (none is built for this platform, or its optional dependencies were not installed) and none is on PATH; install the daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --version v1.1.2`, or set BORRILD_BIN
+BorrilNotFoundError: this borril package has no bundled `borrild` (none is built for this platform, or its optional dependencies were not installed) and none is on PATH; install the daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0`, or set BORRILD_BIN
 ```
 
 The SDK was installed without the package that carries the daemon for your machine, or npm skipped it. Do one of these:
@@ -185,7 +185,7 @@ If you install `borrild` yourself, make sure it is on the `PATH` of the process 
 ### Daemon too old or too new
 
 ```text
-BorrilRpcError: the borrild serving /run/user/1000/borril.sock (protocol 0.15..0.16) is too old for borril SDK 1.1.2 (protocol 0.16..0.18); restart it with borrild 1.1.2, installed by `curl -fsSL https://borril.com/install.sh | sh -s -- --version v1.1.2`
+BorrilRpcError: the borrild serving /run/user/1000/borril.sock (protocol 0.15..0.16) is too old for borril SDK 0.3.0 (protocol 0.16..0.18); restart it with borrild 0.3.0, installed by `curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0`
 ```
 
 Run the command at the end of the error. It updates whichever side is behind.
@@ -195,7 +195,7 @@ If the error names `the borril command running this agent`, run the [project's o
 ### Daemon exits at startup
 
 ```text
-RuntimeError: borrild at .../borril/_bin/borrild exited at startup: borrild: database error: the database has schema version 23, newer than this build's 22: ...; upgrade the SDK with `uv add --upgrade borril`
+RuntimeError: borrild at .../borril/_bin/borrild exited at startup: borrild: database error: the database has schema 23, newer than this build's 22: ...; upgrade the SDK with `uv add --upgrade borril`
 ```
 
 A newer release of Borril already opened this database. Upgrade the SDK, or point `db` at another file.
@@ -288,7 +288,7 @@ unsupported protocol_version '…'; daemon supports '0.15'..='0.18'
 
 The SDK and the daemon share no protocol version. Upgrade the older of the two, usually the daemon.
 
-`borril doctor` prints the protocol of the binary and of the Python and TypeScript SDKs it finds. See [Upgrades and backups](/docs/guides/upgrades-and-backups#sdk-and-daemon-versions).
+`borril doctor` prints the protocol of the binary and of the Python and TypeScript SDKs it finds. See [Upgrades and backups](/docs/guides/upgrades-and-backups#sdk-and-daemon-releases).
 
 <Language only="typescript">
 
@@ -300,7 +300,7 @@ two incompatible copies of the borril package are loaded: this Tool was made by 
 
 One of your dependencies brings its own `borril` of an incompatible release, so a tool or plugin it exports can't be used by your agent.
 
-Run `npm ls borril` to see who installs which, then move them to one version. Two copies of compatible releases work together.
+Run `npm ls borril` to see who installs which, then move them to one release. Two copies of compatible releases work together.
 
 </Language>
 
@@ -335,12 +335,12 @@ Production refuses an in-memory database and a temporary sandbox directory, beca
 ### Older or newer database schema
 
 ```text
-… has schema version 21 and this build uses 22; it is not upgraded on open here: run borrild upgrade --db … (add --check to see the steps first), then start again
-… has schema version 23, newer than this build's 22: it was written by a newer Borril, so upgrade Borril to use it
+… has schema 21 and this build uses 22; it is not upgraded on open here: run borrild upgrade --db … (add --check to see the steps first), then start again
+… has schema 23, newer than this build's 22: it was written by a newer Borril, so upgrade Borril to use it
 ```
 
 - **Older:** you installed a newer Borril. Run `borrild upgrade`.
-- **Newer:** an older version opened a database a newer one already upgraded. Install the newer binary, or restore the backup taken before the upgrade.
+- **Newer:** an older release opened a database a newer one already upgraded. Install the newer binary, or restore the backup taken before the upgrade.
 
 See [Upgrades and backups](/docs/guides/upgrades-and-backups).
 

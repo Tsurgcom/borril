@@ -9,7 +9,7 @@ description: How Borril gates behaviour with deterministic replay, grades record
 
 Live models are slow, costly and nondeterministic, so a gate built on them either flakes or gets ignored. Live models are used for comparison runs, never as a gate.
 
-Every turn decision lives in the pure [kernel](/docs/internals/kernel), so the provider stream is a turn's only nondeterministic input.
+Every turn decision lives in the pure [kernel](/docs/reference/internals/kernel), so the provider stream is a turn's only nondeterministic input.
 
 Replace it with a script and a run becomes reproducible: the same events go in, the same effects come out, and a regression fails the same way every time.
 
@@ -97,7 +97,7 @@ An `EvalCaseSpec` gives a case an ID, description and tags, and can be read from
 
 The suite also tests the prefix validators themselves, by feeding them mutated requests and asserting they fail. `assert_fails_on_empty_run` guards against a grader that passes a run that did nothing.
 
-Below this suite sit the kernel's own invariant and fuzz tests (see [Kernel](/docs/internals/kernel#invariants)). Beside it sits the store's conformance suite (see [Persistence](/docs/internals/persistence#one-suite-defines-the-contract)).
+Below this suite sit the kernel's own invariant and fuzz tests (see [Kernel](/docs/reference/internals/kernel#invariants)). Beside it sits the store's conformance suite (see [Persistence](/docs/reference/internals/persistence#one-suite-defines-the-contract)).
 
 ## The scale sweep
 

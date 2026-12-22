@@ -10,7 +10,7 @@ borril doctor
 ```
 
 ```text title="Output"
-borril 1.1.2 (protocol 0.18)
+borril 0.3.0 (protocol 0.18)
   python     ~/projects/support-desk/.venv/bin/python (Python 3.10.21, borril SDK protocol 0.18)
   node       node (Node.js 24.12.0, no borril SDK in this directory)
   profile    development (from default)
@@ -89,7 +89,7 @@ borril doctor --db /var/lib/borril/borril.db --profile production --config /etc/
 - **python**: the interpreter, its version, and the protocol version of the `borril` package it imports. Only agents in `.py` files need it.
 - **node**: Node.js, its version, and the protocol version of the `borril` package installed for the current directory. Only agents in TypeScript and JavaScript files need it, so run doctor in the project that holds them.
 - **profile** and **config**: the profile in effect, where that choice came from, and the config file read: the same file `borril agent` applies, with its limits and permission rules.
-- **db** and **schema**: the database path, where the path came from, and its schema version against the build's. A password in a Postgres URL, in its user part or a `password` or `sslpassword` query parameter, is shown as `***`.
+- **db** and **schema**: the database path, where the path came from, and its schema against the build's. A password in a Postgres URL, in its user part or a `password` or `sslpassword` query parameter, is shown as `***`.
 - **sandbox**: where `bwrap` is, for the sandbox plugin.
 - **agent bash**, **agent config**, **agent extensions**: whether `borril agent` runs `bash` in bubblewrap, the user config file with its `[agent]` table, and the command and skill folders found for the current project. See [The coding agent](/docs/cli/coding-agent) and [Extensions](/docs/cli/extensions).
 - **limits**: each limit of the profile, its value and where it was set, such as `built-in`. [Production](/docs/guides/production) explains each limit.
@@ -118,9 +118,9 @@ Each problem is a `fail` or a `warn`, with the name of the check:
 | `db` | fail with `--db`, warn otherwise | the directory for database PATH does not exist; create DIR | Create the directory, or choose another path. |
 | `db` | fail with `--db`, warn otherwise | the directory for database PATH is not writable: DIR | Fix the directory's permissions. |
 | `db` | warn | no place for the chat database; set BORRIL_HOME | Neither `BORRIL_HOME`, `XDG_DATA_HOME` nor `HOME` is set. Set `BORRIL_HOME`. |
-| `schema` | warn | schema version X is upgraded to Y on next open, after a backup to PATH.vX.bak | Nothing, in development. The next open backs up and upgrades the database. |
-| `schema` | fail | production refuses to start on schema version X: run borrild upgrade --db PATH | Run `borrild upgrade`. See [Upgrades and backups](/docs/guides/upgrades-and-backups). |
-| `schema` | fail | the database has schema version X, newer than this build's Y: upgrade Borril | A newer Borril wrote this database. Install that version or newer; Borril never downgrades a database. |
+| `schema` | warn | schema X is upgraded to Y on next open, after a backup to PATH.schemaX.bak | Nothing, in development. The next open backs up and upgrades the database. |
+| `schema` | fail | production refuses to start on schema X: run borrild upgrade --db PATH | Run `borrild upgrade`. See [Upgrades and backups](/docs/guides/upgrades-and-backups). |
+| `schema` | fail | the database has schema X, newer than this build's Y: upgrade Borril | A newer Borril wrote this database. Install that release or a newer one; Borril never downgrades a database. |
 | `schema` | warn | the error reading the schema | The file is not a Borril database, or can't be read. |
 | `sandbox` | warn | bwrap is not on PATH, so the sandbox plugin cannot run commands | Install bubblewrap (`bwrap`). |
 | `agent bash` | warn | borril agent runs bash without a sandbox: REASON | Fix what the reason names, usually by installing bubblewrap, so `borril agent` can sandbox its commands. |
@@ -133,7 +133,7 @@ Each problem is a `fail` or a `warn`, with the name of the check:
 
 ```json title="Output"
 {
-  "version": "1.1.2",
+  "version": "0.3.0",
   "protocol_version": "0.18",
   "ok": false,
   "checks": [

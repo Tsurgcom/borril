@@ -1,0 +1,113 @@
+---
+title: Releases
+description: How Borril numbers its releases, what can change during the beta, and how SDKs, daemons and databases of different releases work together.
+---
+
+Borril is in beta, at release 0. The CLI, daemon, Python and TypeScript packages and Rust crates share one number, so everything in release `0.3.0` belongs together.
+
+<Callout type="info">
+  Development builds were numbered 1.0 to 1.1.2 for a while. That was a versioning mistake: none of them was a finished release 1. Numbering continues from `0.3.0`, which is newer than all of them.
+</Callout>
+
+## Release numbers
+
+`borril --version` prints the release you have. The first line of `borril doctor` shows it too, with the protocol:
+
+```text title="Output"
+borril 0.3.0 (protocol 0.18)
+```
+
+| Number | When it goes up |
+| --- | --- |
+| `0.x.0` | New features. During the beta, these can also change or remove parts of the API. |
+| `0.x.y` | Fixes only. |
+| `1.0.0` | The end of the beta. |
+
+Each release is tagged with a `v` in front, such as `v0.3.0`.
+
+## What can change
+
+During the beta, a new `0.x` release can break your code: names, parameters, config keys and the wire protocol may change. The release notes list every such change. Fix releases, such as `0.3.1`, don't break anything on purpose.
+
+Your data carries over: a database written by an earlier release opens in a later one after a [schema upgrade](#database-schemas).
+
+### Pinning a release
+
+<Language only="python">
+
+Pin the package to a release and commit the lockfile. The package carries the daemon of the same release:
+
+```bash
+uv add borril==0.3.0
+```
+
+</Language>
+
+<Language only="typescript">
+
+The release files you [install](/docs/installation#typescript-sdk) are the pin: `package.json` names them by release. Keep the package and the daemon's file on the same release, and commit the lockfile.
+
+</Language>
+
+<Language only="rust">
+
+The crates are not on crates.io, so pin a release by its tag, the same one for every Borril crate:
+
+```toml title="Cargo.toml"
+[dependencies]
+borril-runtime = { git = "https://github.com/Tsurgcom/borril.git", tag = "v0.3.0" }
+```
+
+</Language>
+
+## Wire protocol
+
+The `borril` packages keep the SDK and its daemon on the same release.
+
+A daemon you reach with the `socket` option can be on another release. When you upgrade a shared daemon, upgrade it before its clients.
+
+A separately installed `borril` command may be on another release than a project's package. In the project, `uv run borril` or `npx borril` runs the matching one.
+
+The protocol has its own number, and each side supports a range:
+
+| Side | Supports |
+| --- | --- |
+| `borrild` | `0.15` to `0.18` |
+| Python and TypeScript SDKs | `0.16` and later, so they need a `borrild` that speaks at least `0.16` |
+
+A client sends its range in the `host.hello` handshake, and the daemon picks the highest one both support. If the major numbers differ or the ranges don't overlap, the daemon refuses the connection and names its own range:
+
+```text title="Output"
+unsupported protocol_version '1.0'; daemon supports '0.15'..='0.18'
+```
+
+The SDKs turn this into a sentence that says which side is too old and the command that updates it. See [Troubleshooting](/docs/guides/troubleshooting#daemon-too-old-or-too-new).
+
+[Wire protocol](/docs/reference/protocol) describes the handshake in full.
+
+## Database schemas
+
+A database has a schema number, separate from the release number. `0.3.0` uses schema 22. When a release brings a newer schema, an older database needs a schema upgrade first. The profile decides how that step runs:
+
+| | Development (the default) | Production |
+| --- | --- | --- |
+| Older SQLite database | Upgraded when opened, after a backup | Refused until you run `borrild upgrade` |
+| Newer database | Refused | Refused |
+
+<Callout type="warn">
+  Borril never downgrades a database, and it refuses to open one written by a newer release. To roll back a bad upgrade, restore the backup and run the older release.
+</Callout>
+
+### Development
+
+Borril copies the SQLite file to `<db>.schema<old>.bak` and checks that the copy opens before it upgrades the original. It never overwrites an existing backup.
+
+### Production
+
+An upgrade is a step you choose and schedule, not a side effect of a restart.
+
+- `borrild upgrade --check` reports the schema and pending steps without changing anything.
+- `borrild upgrade` takes the same backup as development, runs every step in one transaction and checks the result.
+- For Postgres, take a `pg_dump` first: Borril can't copy a Postgres database itself.
+
+[Upgrades and backups](/docs/guides/upgrades-and-backups) walks through an upgrade in production.

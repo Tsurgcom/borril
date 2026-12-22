@@ -51,19 +51,19 @@ Time enters as `now_ms` on events. Side effects leave as `Effect` values that th
 - randomized event sequences can check invariants;
 - a crashed turn can be rebuilt from stored state.
 
-See [Kernel](/docs/internals/kernel).
+See [Kernel](/docs/reference/internals/kernel).
 
 ### Persist before execute, fence every commit
 
 A tool call is written to the store before it runs, so a crash never loses the record that a side effect may have happened.
 
-Every state write carries the fence of the lease the writing actor holds. A stale process that lost its lease cannot overwrite newer state. See [Persistence](/docs/internals/persistence).
+Every state write carries the fence of the lease the writing actor holds. A stale process that lost its lease cannot overwrite newer state. See [Persistence](/docs/reference/internals/persistence).
 
 ### One instance per user, loaded on demand
 
 An instance is the stored state behind a session. It is identified by a template and a key, and serves one user or scope. It loads when a message arrives and hibernates to zero memory when idle.
 
-Chats, approvals, long waits and subagents all use one primitive: suspend, persist, resume. See [Runtime](/docs/internals/runtime).
+Chats, approvals, long waits and subagents all use one primitive: suspend, persist, resume. See [Runtime](/docs/reference/internals/runtime).
 
 ### The log is append-only
 
@@ -73,11 +73,11 @@ History entries are never edited:
 - Undo appends a marker that hides entries.
 - Late context, such as recalled memories, is appended rather than written into the system prompt.
 
-This keeps provider prompt caches valid and every turn auditable. See [Providers and context](/docs/internals/providers-and-context).
+This keeps provider prompt caches valid and every turn auditable. See [Providers and context](/docs/reference/internals/providers-and-context).
 
 ### Permission depends on the call, not on what was read
 
-Whether a tool call runs depends on the call, the permission mode, the rules, session grants and recorded secrets. What the conversation read earlier never changes it. See [Permissions and safety](/docs/internals/permissions-and-safety).
+Whether a tool call runs depends on the call, the permission mode, the rules, session grants and recorded secrets. What the conversation read earlier never changes it. See [Permissions and safety](/docs/reference/internals/permissions-and-safety).
 
 ### Context is explicit
 
@@ -85,8 +85,8 @@ The runtime passes an `ActorContext` (`borril-runtime/src/context.rs`) to tools 
 
 ### The host owns users and policy
 
-Borril has no gateway and no user authentication of its own. The host process registers agents, tools and rules in code. Other processes of the same OS user can attach to it as clients or observers. See [Daemon](/docs/internals/daemon).
+Borril has no gateway and no user authentication of its own. The host process registers agents, tools and rules in code. Other processes of the same OS user can attach to it as clients or observers. See [Daemon](/docs/reference/internals/daemon).
 
 ### Behaviour is gated by replay
 
-Regression tests replay scripted provider streams, never live models. Live models are slow, costly and nondeterministic, so a gate built on them either flakes or gets ignored. See [Evaluation](/docs/internals/evaluation).
+Regression tests replay scripted provider streams, never live models. Live models are slow, costly and nondeterministic, so a gate built on them either flakes or gets ignored. See [Evaluation](/docs/reference/internals/evaluation).

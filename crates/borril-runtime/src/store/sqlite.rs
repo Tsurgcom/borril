@@ -1099,11 +1099,11 @@ const SPEND_LEDGER_SQL: &str = "INSERT INTO spend_ledger (key, at_ms, cost_micro
          cost_microdollars = spend_ledger.cost_microdollars + excluded.cost_microdollars
      RETURNING key";
 
-/// Copies the database to `<path>.v<version>.bak` with `VACUUM INTO` and checks that the copy
+/// Copies the database to `<path>.schema<version>.bak` with `VACUUM INTO` and checks that the copy
 /// opens at the same version and passes an integrity check.
 fn backup_sqlite(conn: &Connection, path: &Path, version: i32) -> Result<PathBuf, StoreError> {
     let mut name = path.as_os_str().to_owned();
-    name.push(format!(".v{version}.bak"));
+    name.push(format!(".schema{version}.bak"));
     let backup = PathBuf::from(name);
     if backup.exists() {
         return Err(StoreError::Db(format!(
@@ -1215,7 +1215,7 @@ impl SqliteStore {
 
     /// Upgrades a database file to this build's schema, as `borrild upgrade` does.
     ///
-    /// It copies the file to `<path>.v<old>.bak` and checks the copy, runs every step in one
+    /// It copies the file to `<path>.schema<old>.bak` and checks the copy, runs every step in one
     /// transaction, then checks the result with `PRAGMA integrity_check`,
     /// `PRAGMA foreign_key_check` and against the shape of a freshly created database. A file
     /// already at this version is only checked.

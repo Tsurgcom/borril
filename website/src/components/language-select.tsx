@@ -6,11 +6,11 @@ import { type MouseEvent, useMemo } from "react";
 import {
   firstUrl,
   forLanguage,
+  inReference,
   type Language,
   languageParam,
   languages,
   languageUrl,
-  referenceLanguage,
 } from "@/lib/language";
 import {
   setLanguage,
@@ -53,7 +53,7 @@ function referencesOf(nodes: Node[]): Folder[] {
   return nodes.flatMap((node) => {
     if (node.type !== "folder") return [];
     if (!node.root) return referencesOf(node.children);
-    return referenceLanguage(firstUrl(node)) ? [node] : [];
+    return inReference(firstUrl(node)) ? [node] : [];
   });
 }
 
@@ -61,9 +61,7 @@ function nest(nodes: Node[], language: Language): Node[] {
   return nodes.map((node) => {
     if (node.type !== "folder") return node;
     if (!node.root) return { ...node, children: nest(node.children, language) };
-    return referenceLanguage(firstUrl(node))
-      ? languageFolders(node, language)
-      : node;
+    return inReference(firstUrl(node)) ? languageFolders(node, language) : node;
   });
 }
 
@@ -104,7 +102,12 @@ export function useLanguageNavigation(pageTree: Root) {
       };
     });
     const tabs: LayoutTab[] = [
-      ...getLayoutTabs({ ...pageTree, children }, { transform: (tab) => tab }),
+      ...getLayoutTabs(
+        { ...pageTree, children },
+        {
+          transform: (tab) => ({ ...tab, description: undefined }),
+        },
+      ),
       ...referencesOf(children).flatMap((section) =>
         languageFolders(section, language).children.map((folder, index) => {
           const { id, ...choice } = choices[index];

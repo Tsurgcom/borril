@@ -276,7 +276,7 @@ Production checks at startup, and again each time an agent registers, for proble
 | No database | `the production profile needs a durable database: pass --db PATH or --db postgres://URL` | Set `--db`, `[daemon] db` or `BORRIL_DB`. |
 | `:memory:` database | `the production profile needs a durable database, not :memory:: …` | Use a file or Postgres. |
 | Temporary sandbox directory | `the production profile needs a lasting sandbox directory: pass --sandbox-root DIR, or turn the sandbox off with --no-sandbox; …` | Set `sandbox_root`, or `sandbox = false`. |
-| Database with an older schema | `… has schema version N and this build uses M; it is not upgraded on open here: run borrild upgrade --db …` | See [Upgrades and backups](/docs/guides/upgrades-and-backups). |
+| Database with an older schema | `… has schema N and this build uses M; it is not upgraded on open here: run borrild upgrade --db …` | See [Upgrades and backups](/docs/guides/upgrades-and-backups). |
 | A model whose provider has no credentials | `production profile: agent 'support' uses provider 'openai' for its main model, which has no credentials: set OPENAI_API_KEY` | Set the key in the daemon's environment. |
 | A model the catalog doesn't know | `… uses model '…' for its main model, which the model catalog does not know; add it to the catalog` | Add it with a catalog file. |
 | A model with no price while a spend cap is set | `… has a spend cap, but its main model '…' has no price, so the cap could never fire; …` | Add pricing, or set the spend limits to `unlimited`. |
@@ -302,7 +302,7 @@ borril doctor --config /etc/borril/borril.toml --profile production --db /var/li
 ```
 
 ```text title="Output"
-borril 1.1.2 (protocol 0.18)
+borril 0.3.0 (protocol 0.18)
   python     python3 (Python 3.12.3, borril SDK protocol 0.18)
   node       node (Node.js 24.4.1, no borril SDK in this directory)
   profile    production (from flag)

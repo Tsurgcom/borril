@@ -47,7 +47,7 @@ For a `SqliteStore` with default options, `RuntimeBuilder::sqlite_file(path)` is
 
 You can run more than one process against one database.
 
-Every write that changes an instance carries the lease fence its writer holds. The store refuses it with `StoreError::FenceLost` if another process has taken the instance over since. See [Durability](/docs/concepts/durability) and [Persistence](/docs/internals/persistence).
+Every write that changes an instance carries the lease fence its writer holds. The store refuses it with `StoreError::FenceLost` if another process has taken the instance over since. See [Durability](/docs/concepts/durability) and [Persistence](/docs/reference/internals/persistence).
 
 ### Writing a backend
 
@@ -68,10 +68,10 @@ The default store. It uses WAL mode and keeps one database file.
 | `SqliteStore::open_file_with_options(path, SqliteOptions)` | The same, with every option. |
 | `SqliteStore::open_file_read_only(path)` | Opens an existing file for reading only, without locking or upgrading it. Safe while another process serves the database. |
 | `SqliteStore::open_in_memory()` | A store that lasts as long as the process. The builder uses this when you give it no store. |
-| `SqliteStore::schema_status(path) -> SchemaStatus` | Reads a file's schema version without opening it as a store. |
+| `SqliteStore::schema_status(path) -> SchemaStatus` | Reads a file's schema without opening it as a store. |
 | `SqliteStore::upgrade_file(path) -> UpgradeReport` | Upgrades a file to this build's schema, as `borrild upgrade` does. |
 | `with_max_attempts(n)` | How many times a queued message is tried before it is set aside. 5 by default. |
-| `schema_version().await` | The open database's schema version. |
+| `schema_version().await` | The open database's schema. |
 
 All return `Result<_, StoreError>`.
 
@@ -89,7 +89,7 @@ What opening a store with an older schema does. A store newer than the build is 
 
 | Variant | Does |
 | --- | --- |
-| `Automatic` | Upgrades on open. A SQLite file is first copied to `<path>.v<old>.bak` and the copy is checked. The development profile uses this. |
+| `Automatic` | Upgrades on open. A SQLite file is first copied to `<path>.schema<old>.bak` and the copy is checked. The development profile uses this. |
 | `Explicit` | Refuses to open until `borrild upgrade` has run. The production profile uses this: `RuntimeBuilder::build` sets it for `sqlite_file` under `Profile::Production`. |
 
 `upgrade_file` takes these steps:
@@ -114,7 +114,7 @@ Turn on the `postgres` feature of `borril-runtime`:
 
 ```toml title="Cargo.toml"
 [dependencies]
-borril-runtime = { version = "1.0", features = ["postgres"] }
+borril-runtime = { version = "0.3", features = ["postgres"] }
 ```
 
 Connect with options to keep Borril's tables in their own schema:
@@ -140,8 +140,8 @@ async fn postgres_builder() -> Result<RuntimeBuilder, borril_runtime::StoreError
 | --- | --- |
 | `PostgresStore::connect(url).await` | Connects and brings the schema up to date. |
 | `PostgresStore::connect_with_options(url, PostgresOptions).await` | The same, with options. |
-| `PostgresStore::connect_read_only(url, PostgresOptions).await` | Connects to an existing store for reading only: no schema creation, migration, lock or write, and every connection sets `default_transaction_read_only = on`. Fails with `StoreError::Db` when the schema version differs from this build. |
-| `PostgresStore::schema_status(url, &options).await` | Reads the schema version without changing it. |
+| `PostgresStore::connect_read_only(url, PostgresOptions).await` | Connects to an existing store for reading only: no schema creation, migration, lock or write, and every connection sets `default_transaction_read_only = on`. Fails with `StoreError::Db` when the schema differs from this build. |
+| `PostgresStore::schema_status(url, &options).await` | Reads the schema without changing it. |
 | `PostgresStore::upgrade(url, &options).await` | Upgrades the schema in one transaction under a migration lock, and checks the result against a freshly created schema. It takes no backup: run `pg_dump` first. |
 | `lock_exclusive().await -> PostgresOwnerLock` | Claims the store for this process alone with a session advisory lock. Fails with `StoreError::AlreadyLeased` when another process holds it. The claim ends when the lock is dropped; `lost().await` waits until its connection closes. |
 

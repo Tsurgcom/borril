@@ -312,7 +312,7 @@ class VersionMismatchTests(unittest.TestCase):
     def test_daemon_older_than_the_sdk_names_the_matching_install(self) -> None:
         message = self.connect_with("9.0", "9.0")
         self.assertIn("is too old for borril SDK", message)
-        self.assertIn("install.sh | sh -s -- --version v", message)
+        self.assertIn("install.sh | sh -s -- --release v", message)
 
     def test_daemon_newer_than_the_sdk_names_the_sdk_upgrade(self) -> None:
         message = self.connect_with("0.1", "0.1")

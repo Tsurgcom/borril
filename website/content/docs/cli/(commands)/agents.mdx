@@ -18,7 +18,7 @@ Each row is one agent and one user, which is the session [key](/docs/concepts/ag
 
 Only [`agents delete`](#agents-delete) writes. The other subcommands open the file read-only, with no lock, no schema upgrade, no runtime and no background work.
 
-The commands refuse a database whose schema version differs from the build's. For an older database they name `borrild upgrade`. See [Upgrades and backups](/docs/guides/upgrades-and-backups).
+The commands refuse a database whose schema differs from the build's. For an older database they name `borrild upgrade`. See [Upgrades and backups](/docs/guides/upgrades-and-backups).
 
 Cancelling a turn, or deleting an agent for every user, belongs to the host that serves it. Deleting one user's agent goes through that host when it answers.
 

@@ -339,7 +339,7 @@ check_prerelease_tag_pattern() {
 	grep -qF -- "$awk_pattern" "$installer" ||
 		fail "$installer does not pick main pre-releases with $awk_pattern, the tag pattern in $release_script"
 	grep -qF -- "$grep_pattern" "$installer" ||
-		fail "$installer does not check --version with $grep_pattern, the tag pattern in $release_script"
+		fail "$installer does not check --release with $grep_pattern, the tag pattern in $release_script"
 }
 
 check_prerelease_tag_pattern

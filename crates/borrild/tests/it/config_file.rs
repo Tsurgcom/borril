@@ -187,15 +187,15 @@ fn borrild_upgrade_checks_then_upgrades_after_a_backup_and_production_waits_for_
 
     let (code, stdout, _) = borrild(&["upgrade", "--db", db_arg, "--check"]);
     assert_eq!(code, 0, "{stdout}");
-    assert!(stdout.contains("schema version: 16"), "{stdout}");
-    assert!(stdout.contains("  v17: "), "{stdout}");
-    assert!(stdout.contains("  v18: "), "{stdout}");
-    assert!(stdout.contains("  v19: "), "{stdout}");
-    assert!(stdout.contains("  v20: "), "{stdout}");
-    assert!(stdout.contains("  v21: "), "{stdout}");
-    assert!(stdout.contains("  v22: "), "{stdout}");
+    assert!(stdout.contains("schema: 16"), "{stdout}");
+    assert!(stdout.contains("  schema 17: "), "{stdout}");
+    assert!(stdout.contains("  schema 18: "), "{stdout}");
+    assert!(stdout.contains("  schema 19: "), "{stdout}");
+    assert!(stdout.contains("  schema 20: "), "{stdout}");
+    assert!(stdout.contains("  schema 21: "), "{stdout}");
+    assert!(stdout.contains("  schema 22: "), "{stdout}");
     assert!(stdout.contains("nothing changed (--check)"), "{stdout}");
-    assert!(!dir.join("app.db.v16.bak").exists());
+    assert!(!dir.join("app.db.schema16.bak").exists());
 
     let (code, _, stderr) = borrild(&[
         "--profile",
@@ -216,8 +216,8 @@ fn borrild_upgrade_checks_then_upgrades_after_a_backup_and_production_waits_for_
     let (code, stdout, stderr) = borrild(&["upgrade", "--db", db_arg]);
     assert_eq!(code, 0, "{stdout}{stderr}");
     assert!(stdout.contains("(verified)"), "{stdout}");
-    assert!(stdout.contains("upgraded from 16 to 22"), "{stdout}");
-    assert!(dir.join("app.db.v16.bak").is_file());
+    assert!(stdout.contains("upgraded from schema 16 to 22"), "{stdout}");
+    assert!(dir.join("app.db.schema16.bak").is_file());
 
     let (code, stdout, _) = borrild(&["upgrade", "--db", db_arg, "--check"]);
     assert_eq!(code, 0);

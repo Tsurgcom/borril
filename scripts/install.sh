@@ -5,7 +5,7 @@ DEFAULT_REPO=Tsurgcom/borril
 
 usage() {
 	cat <<'EOF'
-Usage: install.sh [--channel stable|main] [--version TAG] [--repo OWNER/NAME] [--prefix DIR]
+Usage: install.sh [--channel stable|main] [--release TAG] [--repo OWNER/NAME] [--prefix DIR]
                   [--python PATH | --project DIR]
 
 Installs borril and borrild for Linux on amd64 or arm64, or for macOS on Apple silicon
@@ -13,8 +13,8 @@ or Intel (experimental).
 
   --channel stable|main  stable is the newest release; main is the newest build of master
                          (env BORRIL_CHANNEL, default stable)
-  --version TAG          install exactly this release, such as v1.2.0, v1.1.1 or v1.1.85f1279
-                         (env BORRIL_VERSION; overrides --channel)
+  --release TAG          install exactly this release, such as v0.3.0 or v0.3.85f1279
+                         (env BORRIL_RELEASE; overrides --channel)
   --repo OWNER/NAME      the GitHub repository (env BORRIL_REPO, default Tsurgcom/borril)
   --prefix DIR           where the commands go (env BORRIL_PREFIX, default ~/.local/bin)
   --python PATH          install the matching SDK into this virtual environment's Python
@@ -133,9 +133,9 @@ download_asset() {
 }
 
 resolve_release() {
-	if [ -n "$version" ]; then
-		fetch "$api/repos/$repo/releases/tags/$version" "$tmp/release.json" \
-			application/vnd.github+json "release $version in $repo"
+	if [ -n "$release" ]; then
+		fetch "$api/repos/$repo/releases/tags/$release" "$tmp/release.json" \
+			application/vnd.github+json "release $release in $repo"
 	elif [ "$channel" = stable ]; then
 		fetch "$api/repos/$repo/releases/latest" "$tmp/release.json" \
 			application/vnd.github+json "latest stable release of $repo"
@@ -236,7 +236,7 @@ main() {
 	python=
 	project=
 	channel=${BORRIL_CHANNEL:-stable}
-	version=${BORRIL_VERSION:-}
+	release=${BORRIL_RELEASE:-}
 	repo=${BORRIL_REPO:-$DEFAULT_REPO}
 	prefix=${BORRIL_PREFIX:-}
 	api=${BORRIL_GITHUB_API:-https://api.github.com}
@@ -244,8 +244,8 @@ main() {
 		case $1 in
 		--channel) [ $# -ge 2 ] || die "--channel needs a value"; channel=$2; shift 2 ;;
 		--channel=*) channel=${1#*=}; shift ;;
-		--version) [ $# -ge 2 ] || die "--version needs a value"; version=$2; shift 2 ;;
-		--version=*) version=${1#*=}; shift ;;
+		--release) [ $# -ge 2 ] || die "--release needs a value"; release=$2; shift 2 ;;
+		--release=*) release=${1#*=}; shift ;;
 		--repo) [ $# -ge 2 ] || die "--repo needs a value"; repo=$2; shift 2 ;;
 		--repo=*) repo=${1#*=}; shift ;;
 		--prefix) [ $# -ge 2 ] || die "--prefix needs a value"; prefix=$2; shift 2 ;;
@@ -262,10 +262,10 @@ main() {
 	stable | main) ;;
 	*) die "--channel must be stable or main, not '$channel'" ;;
 	esac
-	if [ -n "$version" ]; then
-		case $version in v*) ;; *) version=v$version ;; esac
-		printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+(\.([0-9]+|[0-9a-f]{7}))?$' ||
-			die "--version must look like v1.2.0, v1.1.1 or v1.1.85f1279, got '$version'"
+	if [ -n "$release" ]; then
+		case $release in v*) ;; *) release=v$release ;; esac
+		printf '%s\n' "$release" | grep -Eq '^v[0-9]+\.[0-9]+(\.([0-9]+|[0-9a-f]{7}))?$' ||
+			die "--release must look like v0.3.0 or v0.3.85f1279, got '$release'"
 	fi
 	printf '%s\n' "$repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' ||
 		die "--repo must be OWNER/NAME, not '$repo'"

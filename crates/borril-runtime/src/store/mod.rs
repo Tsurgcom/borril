@@ -163,7 +163,7 @@ impl Default for SqliteOptions {
 /// A store newer than the build is always refused, and a new, empty store is always created.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UpgradePolicy {
-    /// Upgrade on open. A SQLite file is first copied to `<path>.v<old>.bak` and the copy is
+    /// Upgrade on open. A SQLite file is first copied to `<path>.schema<old>.bak` and the copy is
     /// checked. The development profile uses this.
     #[default]
     Automatic,

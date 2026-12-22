@@ -3,7 +3,7 @@
 use super::shared::SCHEMA_VERSION;
 use std::path::PathBuf;
 
-/// What each schema version added, for `borrild upgrade --check` and its report.
+/// What each schema added, for `borrild upgrade --check` and its report.
 pub const SCHEMA_STEPS: &[(i32, &str)] = &[
     (16, "per-instance permission mode and cleared-taint marker"),
     (
@@ -32,7 +32,7 @@ pub const SCHEMA_STEPS: &[(i32, &str)] = &[
     ),
 ];
 
-/// The schema version this build reads and writes.
+/// The schema this build reads and writes.
 pub const CURRENT_SCHEMA_VERSION: i32 = SCHEMA_VERSION;
 
 /// The steps that take a store from version `from` to `to`, oldest first.
@@ -43,14 +43,14 @@ pub fn steps_between(from: i32, to: i32) -> Vec<String> {
                 .iter()
                 .find(|(v, _)| *v == version)
                 .map_or("earlier schema changes", |(_, what)| what);
-            format!("v{version}: {what}")
+            format!("schema {version}: {what}")
         })
         .collect()
 }
 
 pub(crate) fn newer_message(what: &str, version: i32) -> String {
     format!(
-        "{what} has schema version {version}, newer than this build's {SCHEMA_VERSION}: it was written by a newer Borril, so upgrade Borril to use it"
+        "{what} has schema {version}, newer than this build's {SCHEMA_VERSION}: it was written by a newer Borril, so upgrade Borril to use it"
     )
 }
 
@@ -62,22 +62,22 @@ pub(crate) fn empty_message(what: &str) -> String {
 
 pub(crate) fn older_message(what: &str, version: i32) -> String {
     format!(
-        "{what} has schema version {version} and needs upgrading to {SCHEMA_VERSION}: run borrild upgrade --db {what}, or open it once with a development borrild or borril repl, which back it up and upgrade it"
+        "{what} has schema {version} and needs upgrading to {SCHEMA_VERSION}: run borrild upgrade --db {what}, or open it once with a development borrild or borril repl, which back it up and upgrade it"
     )
 }
 
 pub(crate) fn explicit_message(what: &str, version: i32) -> String {
     format!(
-        "{what} has schema version {version} and this build uses {SCHEMA_VERSION}; it is not upgraded on open here: run borrild upgrade --db {what} (add --check to see the steps first), then start again"
+        "{what} has schema {version} and this build uses {SCHEMA_VERSION}; it is not upgraded on open here: run borrild upgrade --db {what} (add --check to see the steps first), then start again"
     )
 }
 
 /// Where a store stands against this build's schema.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaStatus {
-    /// The database's schema version; 0 for a file with no Borril tables yet.
+    /// The database's schema; 0 for a file with no Borril tables yet.
     pub current: i32,
-    /// The schema version this build uses.
+    /// The schema this build uses.
     pub target: i32,
 }
 

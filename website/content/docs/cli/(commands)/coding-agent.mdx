@@ -162,7 +162,7 @@ When the terminal that runs the agent started in `accept-edits`, `/approvals` of
 - **The floor asks.** `sudo`, `git push`, history rewrites such as `git rebase` or `git reset --hard`, writes and deletes outside the project or in its `.borril` folder, a download piped into a shell, global package installs and service changes ask you in every mode but `allow-all`. That holds whatever the judge or an earlier "always allow" would say. Only an allow rule in your own config can let one of them run unasked.
 - **Secrets stay on the machine.** A call that would send a value read from a secret file off the machine (through `web_fetch`, `web_search`, an MCP tool or `bash`) asks you in every mode, `allow-all` included.
 
-[Permissions](/docs/concepts/permissions) describes how modes, rules and the judge decide a call. [Internals: permissions and safety](/docs/internals/permissions-and-safety) lists the shell classifier and the floor in full.
+[Permissions](/docs/concepts/permissions) describes how modes, rules and the judge decide a call. [Internals: permissions and safety](/docs/reference/internals/permissions-and-safety) lists the shell classifier and the floor in full.
 
 ### Rules
 

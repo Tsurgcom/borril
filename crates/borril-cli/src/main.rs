@@ -2693,7 +2693,7 @@ async fn schema_info(raw_db: &str, profile: &str, doctor: &mut Doctor) -> Value 
             "fail",
             "schema",
             format!(
-                "the database has schema version {}, newer than this build's {}: upgrade Borril",
+                "the database has schema {}, newer than this build's {}: upgrade Borril",
                 status.current, status.target
             ),
         );
@@ -2702,7 +2702,7 @@ async fn schema_info(raw_db: &str, profile: &str, doctor: &mut Doctor) -> Value 
             "fail",
             "schema",
             format!(
-                "production refuses to start on schema version {}: run borrild upgrade --db {db}",
+                "production refuses to start on schema {}: run borrild upgrade --db {db}",
                 status.current
             ),
         );
@@ -2711,7 +2711,7 @@ async fn schema_info(raw_db: &str, profile: &str, doctor: &mut Doctor) -> Value 
             "warn",
             "schema",
             format!(
-                "schema version {} is upgraded to {} on next open, after a backup to {db}.v{}.bak",
+                "schema {} is upgraded to {} on next open, after a backup to {db}.schema{}.bak",
                 status.current, status.target, status.current
             ),
         );
@@ -3536,10 +3536,10 @@ fn cmd_upgrade(args: borril_cli::cli::UpgradeArgs) -> ExitCode {
         .arg(prefix)
         .arg("--channel")
         .arg(args.channel)
-        .env_remove("BORRIL_VERSION")
+        .env_remove("BORRIL_RELEASE")
         .env_remove("BORRIL_CHANNEL");
-    if let Some(tag) = args.version {
-        installer.arg("--version").arg(tag);
+    if let Some(tag) = args.release {
+        installer.arg("--release").arg(tag);
     }
     if let Some(project) = args.project {
         installer.arg("--project").arg(project);

@@ -364,7 +364,8 @@ async fn each_sqlite_fixture_upgrades_with_a_verified_backup_and_keeps_working()
         let backup = report.backup.expect("a backup was taken");
         assert_eq!(
             backup,
-            dir.path().join(format!("v{version}.db.v{version}.bak"))
+            dir.path()
+                .join(format!("v{version}.db.schema{version}.bak"))
         );
         assert_eq!(sqlite_version(&backup), version);
         assert_eq!(sqlite_rows(&backup), rows_before);
@@ -653,7 +654,9 @@ fn development_upgrades_on_open_after_a_backup_and_never_overwrites_one() {
     let path = load_sqlite_fixture(version, dir.path());
     let rows_before = sqlite_rows(&path);
     drop(SqliteStore::open_file(&path).unwrap());
-    let backup = dir.path().join(format!("v{version}.db.v{version}.bak"));
+    let backup = dir
+        .path()
+        .join(format!("v{version}.db.schema{version}.bak"));
     assert_eq!(sqlite_version(&backup), version);
     assert_eq!(sqlite_rows(&backup), rows_before);
     assert_eq!(sqlite_version(&path), CURRENT_SCHEMA_VERSION);
@@ -661,7 +664,9 @@ fn development_upgrades_on_open_after_a_backup_and_never_overwrites_one() {
     let other = scratch();
     let path = load_sqlite_fixture(version, other.path());
     std::fs::write(
-        other.path().join(format!("v{version}.db.v{version}.bak")),
+        other
+            .path()
+            .join(format!("v{version}.db.schema{version}.bak")),
         b"older",
     )
     .unwrap();
@@ -687,7 +692,7 @@ fn production_refuses_an_older_sqlite_database_until_it_is_upgraded() {
     assert_eq!(sqlite_version(&path), version);
     assert!(
         !dir.path()
-            .join(format!("v{version}.db.v{version}.bak"))
+            .join(format!("v{version}.db.schema{version}.bak"))
             .exists()
     );
 

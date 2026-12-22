@@ -159,7 +159,7 @@ After the calls are persisted, each one is checked before anything runs:
 
 ### Permission decisions
 
-For each surviving call the kernel calls `decide` (`borril-kernel/src/permissions.rs`). The decision order is described in [Permissions and safety](/docs/internals/permissions-and-safety).
+For each surviving call the kernel calls `decide` (`borril-kernel/src/permissions.rs`). The decision order is described in [Permissions and safety](/docs/reference/internals/permissions-and-safety).
 
 | Decision | Result |
 | --- | --- |
@@ -203,7 +203,7 @@ Spend accounting lives in `borril-kernel/src/budget.rs`. The runtime reserves ea
 
 ### Undo as a head move
 
-Undo, redo and edit never delete entries. `borril-kernel/src/rewind.rs` appends a rewind marker that hides a range. Projection, compaction and token estimates read only visible entries. See [Persistence](/docs/internals/persistence#undo-moves-a-head).
+Undo, redo and edit never delete entries. `borril-kernel/src/rewind.rs` appends a rewind marker that hides a range. Projection, compaction and token estimates read only visible entries. See [Persistence](/docs/reference/internals/persistence#undo-moves-a-head).
 
 ### Projection
 
@@ -245,4 +245,4 @@ Other files cover permission modes (`permission_modes.rs`) and undo and redo (`u
 
 - The kernel decides that a verdict, a summary or a price is needed, but cannot produce one. The permission judge, compaction summaries and spend reservations run in the runtime and report back as events.
 - Purity covers decisions, not their execution. A tool that ran is a side effect the kernel can record but not undo.
-- The kernel trusts the store's acknowledgements. Its guarantees hold only if the store honours fencing and atomic commits, which the [conformance suite](/docs/internals/persistence#one-suite-defines-the-contract) checks.
+- The kernel trusts the store's acknowledgements. Its guarantees hold only if the store honours fencing and atomic commits, which the [conformance suite](/docs/reference/internals/persistence#one-suite-defines-the-contract) checks.

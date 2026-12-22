@@ -109,7 +109,7 @@ If the host connection closes, every pending callback for it fails at once with 
 
 A host tool's approval policy is part of its registration on the daemon, and the daemon enforces it, not the SDK. An SDK that checked approval itself would only see its own latest registration.
 
-A host tool is a proxy for whatever the host currently runs under that name, so the template snapshot cannot keep old code running. Each call runs under the stricter of the snapshot's policy and the current registration's (see [Runtime](/docs/internals/runtime#loading-and-the-lease)).
+A host tool is a proxy for whatever the host currently runs under that name, so the template snapshot cannot keep old code running. Each call runs under the stricter of the snapshot's policy and the current registration's (see [Runtime](/docs/reference/internals/runtime#loading-and-the-lease)).
 
 ## Sockets
 

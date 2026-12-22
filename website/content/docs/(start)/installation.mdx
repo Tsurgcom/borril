@@ -61,7 +61,7 @@ There is no `npx borril` this way. Where the docs use it, run `/path/to/borril/t
 
 ### From a GitHub release
 
-Look for `borril-VERSION.tgz` among the assets of a [release](https://github.com/Tsurgcom/borril/releases). Releases up to v1.1.2 have none, so use a checkout for those.
+Look for `borril-VERSION.tgz` among the assets of a [release](https://github.com/Tsurgcom/borril/releases).
 
 Download that file and the one that holds the daemon and the `borril` command for your machine, then install both together:
 
@@ -163,7 +163,7 @@ A `borrild` on your `PATH` wins over the one you built in the checkout. If you h
 You need a recent stable Rust toolchain. In your project, run:
 
 ```bash
-cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.0 borril-runtime
 cargo add schemars
 cargo add serde --features derive
 cargo add tokio --features full
@@ -192,12 +192,12 @@ The installer checks the download against `SHA256SUMS` and puts both in `~/.loca
 The script needs `curl`, `tar`, `awk` and either `sha256sum` or `shasum`. Pass options after `sh -s --`.
 
 ```bash
-curl -fsSL https://borril.com/install.sh | sh -s -- --version v1.1.2
+curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0
 ```
 
 | Option | Environment variable | Meaning |
 | --- | --- | --- |
-| `--version TAG` | `BORRIL_VERSION` | Install exactly this release, such as `v1.1.2`. |
+| `--release TAG` | `BORRIL_RELEASE` | Install exactly this release, such as `v0.3.0`. |
 | `--channel stable\|main` | `BORRIL_CHANNEL` | `stable` (the default) is the newest release. `main` is the newest development build. |
 | `--prefix DIR` | `BORRIL_PREFIX` | Where the commands go. Defaults to `~/.local/bin`. |
 | `--repo OWNER/NAME` | `BORRIL_REPO` | Download from another GitHub repository. |
@@ -209,10 +209,10 @@ curl -fsSL https://borril.com/install.sh | sh -s -- --version v1.1.2
 
 ## Container image
 
-To run the daemon in a container, pull the `borrild` image. It is tagged `1.1.2` and `latest`:
+To run the daemon in a container, pull the `borrild` image. It is tagged `0.3.0` and `latest`:
 
 ```bash
-docker pull ghcr.io/tsurgcom/borrild:1.1.2
+docker pull ghcr.io/tsurgcom/borrild:0.3.0
 ```
 
 The image runs `borrild` in the production profile and serves a Unix socket at `/run/borril/borril.sock`. It keeps no database until you configure one. [Deploy borrild](/docs/guides/deployment) shows a complete setup.
@@ -252,7 +252,7 @@ borril doctor
 ```
 
 ```text title="Output"
-borril 1.1.2 (protocol 0.18)
+borril 0.3.0 (protocol 0.18)
   python     python3 (Python 3.12.3, borril SDK protocol 0.18)
   node       node (Node.js 24.12.0, no borril SDK in this directory)
   profile    development (from default)

@@ -1,4 +1,17 @@
 {
   "title": "Reference",
-  "pages": ["python", "typescript", "rust", "(spec)"]
+  "description": "The SDKs, the daemon, configuration, the wire protocol, releases and how Borril is built",
+  "icon": "Library",
+  "root": true,
+  "pages": [
+    "index",
+    "python",
+    "typescript",
+    "rust",
+    "(daemon)",
+    "(configuration)",
+    "wasm-abi",
+    "releases",
+    "internals"
+  ]
 }

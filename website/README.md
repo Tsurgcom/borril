@@ -31,24 +31,20 @@ bun run lint
 
 ## Sections
 
-The docs have eight sections, shown as tabs above each page. Each is a folder whose `meta.json` sets `"root": true`, so the sidebar shows only that section's pages:
+The docs have four sections, listed in the menu above the sidebar. Each is a folder whose `meta.json` sets `"root": true`, so the sidebar shows only that section's pages:
 
-| Section        | Folder                               | URL                          |
-| -------------- | ------------------------------------ | ---------------------------- |
-| Get started    | `content/docs/(start)/`              | `/docs`                      |
-| Guides         | `content/docs/guides/`               | `/docs/guides`               |
-| CLI            | `content/docs/cli/`                  | `/docs/cli`                  |
-| Python SDK     | `content/docs/reference/python/`     | `/docs/reference/python`     |
-| TypeScript SDK | `content/docs/reference/typescript/` | `/docs/reference/typescript` |
-| Rust           | `content/docs/reference/rust/`       | `/docs/reference/rust`       |
-| Reference      | `content/docs/reference/(spec)/`     | `/docs/reference`            |
-| Internals      | `content/docs/internals/`            | `/docs/internals`            |
+| Section     | Folder                    | URL               |
+| ----------- | ------------------------- | ----------------- |
+| Get started | `content/docs/(start)/`   | `/docs`           |
+| Guides      | `content/docs/guides/`    | `/docs/guides`    |
+| CLI         | `content/docs/cli/`       | `/docs/cli`       |
+| Reference   | `content/docs/reference/` | `/docs/reference` |
 
 A folder name in parentheses groups pages without adding to their URL. Every page must sit inside one of these folders; a page outside them would get a sidebar with every section in it. Inside a section, each subfolder is a collapsible group in the sidebar; a group in parentheses, such as `guides/(build)/`, keeps its pages' URLs unchanged. Each folder's `meta.json` lists its pages in sidebar order and sets the group's title and icon (a [Lucide](https://lucide.dev/icons) name). A section's landing page sets `sidebarTitle: Overview` in its frontmatter, so the sidebar doesn't repeat the section's name.
 
 ## Languages
 
-Readers pick Python, TypeScript or Rust under the title of a page that differs by language, or on its code blocks. In the SDK references the choice is under the section menu. It is kept in the `borril-language` cookie, which the server reads, so a page arrives in the right language. `?lang=typescript` in a URL sets it. Under `/docs/reference/python/`, `typescript/` and `rust/` the URL decides, and the section menu lists only the reference of the chosen language. The homepage sample uses the same choice. A language in front of a plain-text path, as in `/typescript/docs/quickstart.md`, `/typescript/llms.txt` and `/typescript/llms-full.txt`, gives that language alone, leaves out the other references and links to pages in the same language. `?lang=` does the same, and the MCP tools take `language`. In front of a docs page, it redirects to the page with `?lang=`.
+Readers pick Python, TypeScript or Rust under the title of a page that differs by language, or on its code blocks. In Reference the choice is under the section menu, and the sidebar lists only that language's SDK. It is kept in the `borril-language` cookie, which the server reads, so a page arrives in the right language. `?lang=typescript` in a URL sets it. Under `/docs/reference/python/`, `typescript/` and `rust/` the URL decides. The homepage sample uses the same choice. A language in front of a plain-text path, as in `/typescript/docs/quickstart.md`, `/typescript/llms.txt` and `/typescript/llms-full.txt`, gives that language alone, leaves out the other references and links to pages in the same language. `?lang=` does the same, and the MCP tools take `language`. In front of a docs page, it redirects to the page with `?lang=`.
 
 | Path                                    | What it does                                                                                                |
 | --------------------------------------- | ----------------------------------------------------------------------------------------------------------- |

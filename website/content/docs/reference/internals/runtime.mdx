@@ -3,7 +3,7 @@ title: Runtime
 description: How borril-runtime runs one actor per instance, executes the kernel's effects, hibernates idle agents and recovers work after a crash.
 ---
 
-`borril-runtime` is the asynchronous half of Borril. It owns everything the [kernel](/docs/internals/kernel) refuses to touch: the store, model streams, tool execution, timers and the embedder API.
+`borril-runtime` is the asynchronous half of Borril. It owns everything the [kernel](/docs/reference/internals/kernel) refuses to touch: the store, model streams, tool execution, timers and the embedder API.
 
 It feeds events to `step`, carries out the effects that come back, and makes that loop survive restarts.
 
@@ -97,7 +97,7 @@ When the kernel emits `ExecuteToolBatch`, the actor runs each call with an `Acto
 
 Calls that the kernel classified as parallel run together, and exclusive calls run alone. Each call's timeout is the tool's own declared timeout if it has one, else `RuntimeConfig::tool_timeout`, never above `max_tool_timeout`.
 
-Every result passes through the runtime's output hygiene before the kernel, the store or any event sees it. That is where credentials are masked and oversized output is spilled to an artifact (see [Permissions and safety](/docs/internals/permissions-and-safety#credential-masking)).
+Every result passes through the runtime's output hygiene before the kernel, the store or any event sees it. That is where credentials are masked and oversized output is spilled to an artifact (see [Permissions and safety](/docs/reference/internals/permissions-and-safety#credential-masking)).
 
 ### Events
 

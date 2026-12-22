@@ -2,7 +2,6 @@
   "title": "TypeScript SDK",
   "description": "The borril npm package",
   "icon": "FileCode",
-  "root": true,
   "pages": [
     "index",
     "agent",
@@ -12,5 +11,6 @@
     "time-and-dialogs",
     "client",
     "types"
-  ]
+  ],
+  "defaultOpen": true
 }

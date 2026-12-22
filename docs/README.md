@@ -17,5 +17,6 @@ Each goal describes the problem and how to verify completion. Remove the goal an
 | Getting started | [First embeddable agent](goals/first-agent.md), [Borril agent](goals/borril-agent.md) |
 | Conversations | [Dialogs](goals/dialogs.md), [Delegation](goals/delegation.md), [Personal memory](goals/memory.md) |
 | Model input | [Context and compaction](goals/context.md), [Token efficiency](goals/token-efficiency-followups.md) |
-| Operations | [Recovery](goals/recovery.md), [Fleet scale](goals/scale.md), [Isolation](goals/isolation.md) |
+| Release 0.4 | [Fleet scale](goals/scale.md), [Serverless and many hosts](goals/serverless.md), [Direct clients](goals/direct-clients.md) |
+| Operations | [Recovery](goals/recovery.md), [Isolation](goals/isolation.md) |
 | Quality | [Comparative evaluation](goals/evaluation.md) |

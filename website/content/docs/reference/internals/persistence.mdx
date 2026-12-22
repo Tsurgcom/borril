@@ -27,7 +27,7 @@ Two rules govern every write:
 
 ### Persist before execute
 
-The kernel doesn't emit `ExecuteToolBatch` until the store has acknowledged `PersistToolCalls` (see [Kernel](/docs/internals/kernel#persist-before-execute)).
+The kernel doesn't emit `ExecuteToolBatch` until the store has acknowledged `PersistToolCalls` (see [Kernel](/docs/reference/internals/kernel#persist-before-execute)).
 
 The SQLite store appends the assistant entry with the calls. In the same transaction, it marks the turn's mailbox row as having recorded tool intent. That flag decides what recovery does with an interrupted turn:
 
@@ -200,7 +200,7 @@ Hidden entries stay stored. After a crash, replaying the markers rebuilds the he
 
 ## Schema upgrades and backups
 
-Each build knows one schema version, shared by both backends, and an ordered list of upgrade steps (`borril-runtime/src/store/upgrade.rs`).
+Each build knows one schema number, shared by both backends, and an ordered list of upgrade steps (`borril-runtime/src/store/upgrade.rs`).
 
 | Stored schema | What happens |
 | --- | --- |
@@ -211,13 +211,13 @@ Each build knows one schema version, shared by both backends, and an ordered lis
 
 ### SQLite backups
 
-Before an upgrade, SQLite copies the file with `VACUUM INTO` to `<db>.v<old>.bak`. It checks that the copy opens at the old version and passes an integrity check, and refuses to overwrite an existing backup.
+Before an upgrade, SQLite copies the file with `VACUUM INTO` to `<db>.schema<old>.bak`. It checks that the copy opens with the old schema and passes an integrity check, and refuses to overwrite an existing backup.
 
 ### `borrild upgrade`
 
 The command takes the same backup and runs every step in one transaction. It then checks the result with `PRAGMA integrity_check`, `PRAGMA foreign_key_check` and a comparison against the shape of a new database.
 
-`--check` reports the versions and pending steps and changes nothing.
+`--check` reports the schema and pending steps and changes nothing.
 
 ### Postgres backups
 

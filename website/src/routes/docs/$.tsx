@@ -15,6 +15,7 @@ import { getMDXComponents } from "@/components/mdx";
 import { ModelSwap } from "@/components/model-picker";
 import { NotFoundContent } from "@/components/not-found";
 import {
+  inReference,
   languageParam,
   languages,
   referenceLanguage,
@@ -150,7 +151,7 @@ function Content({
             {description}
           </DocsDescription>
         )}
-        {varies && <LanguageSwitch />}
+        {varies && !inReference(url) && <LanguageSwitch />}
       </header>
       <DocsBody>
         <MDX components={getMDXComponents()} language={language} />

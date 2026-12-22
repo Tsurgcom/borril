@@ -43,7 +43,7 @@ Internals pages are for people who work on Borril itself or need its guarantees 
 
 ## Languages
 
-Readers pick Python, TypeScript or Rust under a page's title or on any code block, and every page shows only that language. The SDK references have the choice at the top of the sidebar instead. Each topic has one source page.
+Readers pick Python, TypeScript or Rust under a page's title or on any code block, and every page shows only that language. Reference has the choice at the top of the sidebar instead. Each topic has one source page.
 
 - Put `tab="Python"`, `tab="TypeScript"` and `tab="Rust"` on adjacent code blocks, in that order, then `tab="CLI"`. The page shows the block in the reader's language, with tabs that switch the whole page. With `tab="CLI"` in the set, the tabs are the reader's language and the CLI.
 - When a set has no block in the reader's language, the page shows the first block, under its language's tab.

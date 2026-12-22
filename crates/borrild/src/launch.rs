@@ -853,7 +853,7 @@ pub async fn run_upgrade(args: Vec<String>) -> i32 {
         }
     };
     println!("database: {db}");
-    println!("schema version: {}", status.current);
+    println!("schema: {}", status.current);
     println!("this build: {}", status.target);
     if status.current > status.target {
         eprintln!(
@@ -864,7 +864,7 @@ pub async fn run_upgrade(args: Vec<String>) -> i32 {
     let pending = borril_runtime::store::upgrade::steps_between(status.current, status.target);
     if status.current == 0 {
         println!(
-            "the database is empty; it is created at version {} on first start",
+            "the database is empty; it is created with schema {} on first start",
             status.target
         );
         return 0;
@@ -892,7 +892,7 @@ pub async fn run_upgrade(args: Vec<String>) -> i32 {
                 println!("backup: {} (verified)", backup.display());
             }
             println!(
-                "upgraded from {} to {}; integrity, foreign keys and schema shape checked",
+                "upgraded from schema {} to {}; integrity, foreign keys and schema shape checked",
                 report.from, report.to
             );
             0

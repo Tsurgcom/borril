@@ -1,7 +1,0 @@
-{
-  "title": "Reference",
-  "description": "The daemon, config files, wire protocol and release policy",
-  "icon": "Library",
-  "root": true,
-  "pages": ["index", "(daemon)", "(configuration)", "wasm-abi", "versioning"]
-}

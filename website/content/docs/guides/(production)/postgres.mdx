@@ -20,7 +20,7 @@ borrild --profile production \
 Postgres support is a Cargo feature, `postgres`. The `ghcr.io/tsurgcom/borrild` image is built with it. If you build `borrild` yourself, enable it:
 
 ```bash
-cargo install --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borrild --features postgres
+cargo install --git https://github.com/Tsurgcom/borril.git --tag v0.3.0 borrild --features postgres
 ```
 
 A `borrild` built without it refuses a Postgres URL at startup:
@@ -35,7 +35,7 @@ Rust hosts that embed the runtime enable the feature on `borril-runtime`:
 
 ```toml title="Cargo.toml"
 [dependencies]
-borril-runtime = { git = "https://github.com/Tsurgcom/borril.git", tag = "v1.1.2", features = ["postgres"] }
+borril-runtime = { git = "https://github.com/Tsurgcom/borril.git", tag = "v0.3.0", features = ["postgres"] }
 ```
 
 </Language>

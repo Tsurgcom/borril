@@ -45,8 +45,8 @@ Messages below quote Python where the SDKs differ only in names. In TypeScript, 
 | --- | --- |
 | `the production profile needs a durable database: pass --db PATH or --db postgres://URL` (or `not :memory:`) | Set `--db`, `[daemon] db` or `BORRIL_DB`. |
 | `the production profile needs a lasting sandbox directory: pass --sandbox-root DIR, or turn the sandbox off with --no-sandbox; ...` | Set `sandbox_root`, or `sandbox = false`. |
-| `... has schema version N and this build uses M; it is not upgraded on open here: run borrild upgrade --db ...` | Stop the daemon, `borrild upgrade --db PATH` (try `--check` first), start again. |
-| `... has schema version N, newer than this build's M: it was written by a newer Borril, ...` | Install the newer binary, or restore the pre-upgrade backup. Never downgrade a database. |
+| `... has schema N and this build uses M; it is not upgraded on open here: run borrild upgrade --db ...` | Stop the daemon, `borrild upgrade --db PATH` (try `--check` first), start again. |
+| `... has schema N, newer than this build's M: it was written by a newer Borril, ...` | Install the newer binary, or restore the pre-upgrade backup. Never downgrade a database. |
 | `config file ...: unknown key '...'; expected one of ...` / `--max-steps-per-turn: ... takes a whole number or 'unlimited'` / `unsupported --db scheme 'mysql'` | Fix the named key or flag; Borril rejects anything it doesn't understand. |
 | `postgres://...: this borrild was built without PostgreSQL support (cargo feature `postgres`)` | Use `ghcr.io/tsurgcom/borrild` or build with `--features postgres`. |
 | `postgres://...: another borrild is using this database schema` | One daemon per schema; stop the other or use another schema/role. |

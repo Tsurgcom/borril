@@ -3,7 +3,7 @@ title: Upgrades and backups
 description: Upgrade Borril and its database safely, back up before you do, and roll back if you must.
 ---
 
-Each Borril build reads and writes one database schema version. When a release changes the schema, you upgrade the database before the new build uses it.
+Each Borril build reads and writes one database schema. When a release changes the schema, you upgrade the database before the new build uses it.
 
 - In development, this happens on its own, with a backup.
 - In production, you run `borrild upgrade` yourself, so an upgrade is a step you schedule, not a side effect of a restart.
@@ -18,17 +18,17 @@ This page is about a database your own `borrild` or application uses. On your ow
 
 ## Upgrade rules
 
-- **Development upgrades on open.** A development `borrild`, `borril repl` or an SDK's own daemon that opens an older SQLite file first copies it to `<db>.v<old>.bak`, checks the copy, then upgrades the file.
+- **Development upgrades on open.** A development `borrild`, `borril repl` or an SDK's own daemon that opens an older SQLite file first copies it to `<db>.schema<old>.bak`, checks the copy, then upgrades the file.
 - **Production refuses an older database** and names the command to run:
 
   ```text
-  /var/lib/borril/borril.db has schema version 21 and this build uses 22; it is not upgraded on open here: run borrild upgrade --db /var/lib/borril/borril.db (add --check to see the steps first), then start again
+  /var/lib/borril/borril.db has schema 21 and this build uses 22; it is not upgraded on open here: run borrild upgrade --db /var/lib/borril/borril.db (add --check to see the steps first), then start again
   ```
 
 - **Nothing opens a newer database.** A build refuses a database written by a newer Borril, whether it opens it writable or read-only:
 
   ```text
-  … has schema version 23, newer than this build's 22: it was written by a newer Borril, so upgrade Borril to use it
+  … has schema 23, newer than this build's 22: it was written by a newer Borril, so upgrade Borril to use it
   ```
 
 - **Borril never downgrades.** To roll back, restore the backup taken before the upgrade and run the older build with it.
@@ -45,7 +45,7 @@ Install the new `borrild` (and `borril`, if you use it) next to the running one,
 <Step>
 ### See what will change
 
-`--check` reports the versions and the pending steps, and changes nothing. It works while the old daemon runs.
+`--check` reports the schema and the pending steps, and changes nothing. It works while the old daemon runs.
 
 ```bash
 borrild upgrade --db /var/lib/borril/borril.db --check
@@ -53,7 +53,7 @@ borrild upgrade --db /var/lib/borril/borril.db --check
 
 ```text title="Output"
 database: /var/lib/borril/borril.db
-schema version: 21
+schema: 21
 this build: 22
 pending steps:
   v22: per-instance notebook documents, so agents can persist, edit, search, and pin UTF-8 text documents inside the store
@@ -84,11 +84,11 @@ borrild upgrade --db /var/lib/borril/borril.db
 
 ```text title="Output"
 database: /var/lib/borril/borril.db
-schema version: 21
+schema: 21
 this build: 22
 pending steps:
   v22: per-instance notebook documents, so agents can persist, edit, search, and pin UTF-8 text documents inside the store
-backup: /var/lib/borril/borril.db.v21.bak (verified)
+backup: /var/lib/borril/borril.db.schema21.bak (verified)
 upgraded from 21 to 22; integrity, foreign keys and schema shape checked
 ```
 
@@ -110,7 +110,7 @@ borril doctor --profile production --db /var/lib/borril/borril.db
 <Step>
 ### Upgrade the SDK in your application
 
-Your application reconnects to the new daemon by itself, so this can wait for your next deploy. An older SDK works with a newer daemon while their [protocol versions](#sdk-and-daemon-versions) overlap.
+Your application reconnects to the new daemon by itself, so this can wait for your next deploy. An older SDK works with a newer daemon while their [protocol versions](#sdk-and-daemon-releases) overlap.
 
 ```bash tab="Python"
 uv add --upgrade borril
@@ -134,14 +134,14 @@ The package is not on npm yet, so download both files from the [release](https:/
 
 On SQLite, `borrild upgrade`:
 
-1. copies the database to `<db>.v<old>.bak` with SQLite's `VACUUM INTO`, then checks that the copy opens at the old version and passes an integrity check;
+1. copies the database to `<db>.schema<old>.bak` with SQLite's `VACUUM INTO`, then checks that the copy opens with the old schema and passes an integrity check;
 2. runs every pending step in one transaction, so a failure leaves the database as it was;
 3. checks the result with SQLite's integrity and foreign-key checks, and compares its tables, columns, indexes and triggers with those of a new database.
 
 It refuses to overwrite an existing backup, because that file may be the only copy of an earlier state:
 
 ```text
-/var/lib/borril/borril.db.v21.bak already exists, so the upgrade would overwrite an earlier backup; move it away and try again
+/var/lib/borril/borril.db.schema21.bak already exists, so the upgrade would overwrite an earlier backup; move it away and try again
 ```
 
 ### Postgres
@@ -169,7 +169,7 @@ If the new release misbehaves after an upgrade:
 
 1. Stop the new daemon.
 2. Move the upgraded database aside and put the backup in its place.
-   - For SQLite, the backup is a complete database file: copy `borril.db.v21.bak` to `borril.db`, and remove any `borril.db-wal` and `borril.db-shm` files left beside it.
+   - For SQLite, the backup is a complete database file: copy `borril.db.schema21.bak` to `borril.db`, and remove any `borril.db-wal` and `borril.db-shm` files left beside it.
    - For Postgres, restore your `pg_dump`.
 3. Start the old build.
 
@@ -204,7 +204,7 @@ Use `pg_dump` or your provider's managed backups.
 A restored backup also restores data you deleted after it was taken, such as a user's erased conversations. If you honour deletion requests, repeat them after a restore. See [Data and privacy](/docs/guides/data-and-privacy).
 </Callout>
 
-## SDK and daemon versions
+## SDK and daemon releases
 
 Upgrade the daemon first, then the SDK in your applications.
 
@@ -218,4 +218,4 @@ When they don't, the daemon refuses the connection:
 unsupported protocol_version '1.0'; daemon supports '0.15'..='0.18'
 ```
 
-`borril doctor` prints both versions: `borril 1.1.2 (protocol 0.18)` for the binary and `borril SDK protocol 0.18` for the Python and npm packages it finds. [Versioning](/docs/reference/versioning) explains what 1.x keeps stable.
+`borril doctor` prints both: `borril 0.3.0 (protocol 0.18)` for the binary and `borril SDK protocol 0.18` for the Python and npm packages it finds. [Releases](/docs/reference/releases) explains what can change between releases.
