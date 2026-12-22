@@ -70,6 +70,26 @@ jobs:
           arch: ${{ matrix.arch }}
           tag: ${{ needs.gate.outputs.tag }}
 
+  macos-binaries:
+    name: macOS binaries (${{ matrix.arch }})
+    needs: [gate, ci]
+    strategy:
+      matrix:
+        arch: [arm64, amd64]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          clean: false
+
+      - name: Cross-build and package
+        uses: ./.github/actions/macos-binaries
+        with:
+          arch: ${{ matrix.arch }}
+          tag: ${{ needs.gate.outputs.tag }}
+
   image:
     name: Image (${{ matrix.arch }})
     needs: [gate, ci]
@@ -140,7 +160,7 @@ jobs:
 
   github-release:
     name: GitHub release
-    needs: [gate, binaries, image-manifest, website, python-build, python-wheels, npm-packages]
+    needs: [gate, binaries, macos-binaries, image-manifest, website, python-build, python-wheels, npm-packages]
     runs-on: [self-hosted, linux, x64, sheath, borril]
     environment: release
     permissions:
@@ -216,7 +236,7 @@ jobs:
 
   python-wheels:
     name: Python platform wheels
-    needs: [gate, binaries, python-build]
+    needs: [gate, binaries, macos-binaries, python-build]
     runs-on: [self-hosted, linux, x64, sheath, borril]
     steps:
       - name: Checkout repository
@@ -263,8 +283,8 @@ jobs:
           count() { find "$RUNNER_TEMP/wheels" -name "$1" | wc -l; }
           test "$(count '*manylinux*_x86_64.whl')" = 1
           test "$(count '*manylinux*_aarch64.whl')" = 1
-          test "$(count '*macosx*_x86_64.whl')" -le 1
-          test "$(count '*macosx*_arm64.whl')" -le 1
+          test "$(count '*macosx_12_0_x86_64.whl')" = 1
+          test "$(count '*macosx_12_0_arm64.whl')" = 1
           test "$(count '*.whl')" = "$(find "$RUNNER_TEMP/wheel-in" -name "borril-$TAG-*.tar.gz" | wc -l)"
 
       - name: Install the x86-64 wheel in a clean environment and run an agent turn

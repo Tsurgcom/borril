@@ -118,9 +118,30 @@ jobs:
           image: ${{ env.IMAGE }}
           tags: sha-${{ needs.gate.outputs.short }} edge
 
+  macos-binaries:
+    name: macOS binaries (${{ matrix.arch }})
+    needs: gate
+    strategy:
+      matrix:
+        arch: [arm64, amd64]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    timeout-minutes: 90
+    steps:
+      - name: Checkout the commit CI passed
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          clean: false
+
+      - name: Cross-build and package
+        uses: ./.github/actions/macos-binaries
+        with:
+          arch: ${{ matrix.arch }}
+          tag: ${{ needs.gate.outputs.tag }}
+
   github-release:
     name: GitHub pre-release
-    needs: [gate, build, image-manifest]
+    needs: [gate, build, macos-binaries, image-manifest]
     runs-on: [self-hosted, linux, x64, sheath, borril]
     permissions:
       contents: write

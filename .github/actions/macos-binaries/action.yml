@@ -1,5 +1,5 @@
 name: Borril macOS binaries
-description: Build borril and borrild for macOS on a GitHub-hosted macOS runner, sign them ad hoc and upload the archive as an artifact. Check out the repository and set up Rust with the target first.
+description: Cross-build borril and borrild for macOS on a Linux runner with zig and the stub libraries in deploy/macos/stubs, check them and upload the archive as an artifact. Check out the repository first.
 
 inputs:
   arch:
@@ -12,42 +12,20 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Build borrild and borril
-      shell: bash
-      env:
-        ARCH: ${{ inputs.arch }}
-      run: |
-        case "$ARCH" in
-          arm64) target=aarch64-apple-darwin ;;
-          amd64) target=x86_64-apple-darwin ;;
-          *) echo "unknown arch $ARCH" >&2; exit 1 ;;
-        esac
-        rustup target add "$target"
-        MACOSX_DEPLOYMENT_TARGET=12.0 cargo build --locked --release --target "$target" --bin borrild --bin borril
-        echo "BIN_DIR=target/$target/release" >> "$GITHUB_ENV"
+    - name: Setup Rust stable with the macOS targets
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: aarch64-apple-darwin, x86_64-apple-darwin
 
-    - name: Sign ad hoc and package the archive
+    - name: Cross-build, check and package
       shell: bash
       env:
         ARCH: ${{ inputs.arch }}
         TAG: ${{ inputs.tag }}
       run: |
-        name="borril-$TAG-darwin-$ARCH"
-        stage="$RUNNER_TEMP/stage-darwin-$ARCH"
         dist="$RUNNER_TEMP/dist-darwin-$ARCH"
-        rm -rf "$stage" "$dist"
-        mkdir -p "$stage/$name/bin" "$dist"
-        for bin in borril borrild; do
-          install -m 0755 "$BIN_DIR/$bin" "$stage/$name/bin/$bin"
-          codesign --force --sign - "$stage/$name/bin/$bin"
-          codesign --verify --verbose "$stage/$name/bin/$bin"
-        done
-        if [ "$(uname -m)" = "$( [ "$ARCH" = amd64 ] && echo x86_64 || echo arm64 )" ]; then
-          "$stage/$name/bin/borril" --version
-          "$stage/$name/bin/borrild" --version
-        fi
-        cp LICENSE README.md "$stage/$name/"
-        tar -C "$stage" --uid 0 --gid 0 --numeric-owner -czf "$dist/$name.tar.gz" "$name"
+        rm -rf "$dist"
+        .github/scripts/macos-cross.sh "$ARCH" "$TAG" "$dist"
         echo "DIST_DIR=$dist" >> "$GITHUB_ENV"
 
     - name: Upload the archive
