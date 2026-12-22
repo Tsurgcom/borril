@@ -5,8 +5,10 @@ const side = 20;
 const controls = 64;
 const pageWidth = 1232;
 const besideGap = 64;
-const aboveGap = 40;
-const farSide = 40;
+const aboveGap = 28;
+const airy = 1.5;
+const leastBeside = 260;
+const leastBelow = 200;
 
 export const sideControls = "(min-width: 40rem) and (max-height: 49.99rem)";
 
@@ -15,7 +17,6 @@ type Spot = { x: number; y: number };
 export type Room = {
   phone: Spot & { scale: number };
   globe: Spot;
-  aside: Spot;
   share: number;
   line: { left: number; top: number } | null;
 };
@@ -38,25 +39,35 @@ export function makeRoom(
   };
 
   const free = height - side - controls;
-  const size = Math.min(width - 2 * side, free);
-  const globe = { x: width / 2, y: side + free / 2 };
-  const room = { phone, globe, share: size / height };
+  const wide = width - 2 * side;
+  const y = side + free / 2;
 
   const left = Math.max(24, (width - pageWidth) / 2);
-  const x = Math.max(width / 2, left + line.width + besideGap + size / 2);
-  if (x + size / 2 <= width - farSide) {
-    const top = globe.y - line.height / 2;
-    return { ...room, aside: { x, y: globe.y }, line: { left, top } };
-  }
-  const spare = free - size - line.height;
-  if (spare >= 2 * aboveGap && line.width <= width - 2 * side) {
-    const top = side + spare / 2 - aboveGap / 2;
-    const y = Math.max(globe.y, top + line.height + aboveGap + size / 2);
+  const start = left + line.width + besideGap;
+  const beside = Math.max(leastBeside, free / airy);
+  if (start + beside <= width - left) {
     return {
-      ...room,
-      aside: { x: width / 2, y },
+      phone,
+      globe: { x: (start + width - left) / 2, y },
+      share: beside / height,
+      line: { left, top: y - line.height / 2 },
+    };
+  }
+  const below = Math.min(wide, free / airy, free - line.height - aboveGap);
+  if (below >= leastBelow && line.width <= wide) {
+    const top = side + (free - line.height - aboveGap - below) / 2;
+    return {
+      phone,
+      globe: { x: width / 2, y: top + line.height + aboveGap + below / 2 },
+      share: below / height,
       line: { left: (width - line.width) / 2, top },
     };
   }
-  return { ...room, aside: globe, line: null };
+  const size = Math.min(wide, free);
+  return {
+    phone,
+    globe: { x: width / 2, y },
+    share: size / height,
+    line: null,
+  };
 }

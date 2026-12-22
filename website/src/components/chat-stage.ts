@@ -95,7 +95,7 @@ export function startStage(
   };
 
   const syncLine = () => {
-    const on = !!globe && motion.line === "shown" && !!motion.room.line;
+    const on = !!globe && motion.line && !!motion.room.line;
     if (on === lineShown) return;
     lineShown = on;
     events.line(on);

@@ -14,7 +14,7 @@ export const atlasWidth = 2048;
 export const textBand = 256;
 const atlasScale = 2;
 const pad = 6;
-const maxEvents = 20;
+const maxEvents = 24;
 const texels = 4;
 const buckets = 256;
 

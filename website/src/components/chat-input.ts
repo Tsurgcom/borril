@@ -62,7 +62,6 @@ export function listen(
     const { x, y } = point(event);
     canvas.setPointerCapture(event.pointerId);
     fingers.set(event.pointerId, { x, y, startX: x, startY: y });
-    motion.touch();
     motion.pressed = true;
     motion.stop();
     speed = { lat: 0, lon: 0 };

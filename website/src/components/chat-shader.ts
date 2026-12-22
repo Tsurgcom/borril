@@ -1,4 +1,6 @@
 import {
+  bareRows,
+  coastWidth,
   dotGap,
   period,
   phoneHeight,
@@ -33,6 +35,8 @@ const float SLOT =${number(slotSeconds)};
 const float PERIOD = ${number(period)};
 const float TILE = ${number(tile)};
 const int STEPS = ${steps};
+const int BARE = ${bareRows};
+const float COAST = ${number(coastWidth)};
 
 layout(std140) uniform Scene {
   vec3 uForward;
@@ -62,8 +66,7 @@ layout(std140) uniform Scene {
 layout(std140) uniform Palette {
   vec3 uBg;
   vec3 uSea;
-  vec3 uGround;
-  vec3 uRim;
+  vec3 uCoast;
   vec3 uShine;
   vec3 uShade;
   vec3 uCard;
@@ -129,7 +132,7 @@ float activity(vec2 map) {
   float a = 0.5 + 0.5 * sin(3.0 * lon + 5.0 * lat + 2.0 * region - beat(29.0));
   float b = 0.5 + 0.5 * sin(2.0 * lon - 8.0 * lat + 3.0 * region + 2.0 + beat(23.0));
   float fronts = pow(a, 7.0) + pow(b, 7.0);
-  return clamp(0.12 + region * (0.25 + 0.4 * day) + 0.6 * fronts, 0.0, 1.0);
+  return clamp(0.35 + region * (0.25 + 0.4 * day) + 0.6 * fronts, 0.0, 1.0);
 }
 `;
 
@@ -184,8 +187,9 @@ const surface = `
 vec3 surface() {
   float rim = vShade.y;
   float shore = textureLod(uLand, vMap, vShade.z).r;
-  shore = clamp((shore - 0.5) / vShade.w + 0.5, 0.0, 1.0);
-  return mix(uBg, mix(mix(uBg, uSea, 0.45 + 0.55 * rim), mix(uGround, uRim, rim), shore), vShade.x);
+  float wide = min(COAST * uScale, 0.5 / vShade.w);
+  float coast = 1.0 - smoothstep(0.4 * wide, wide, abs(shore - 0.5) / vShade.w);
+  return mix(uBg, mix(mix(uBg, uSea, 0.45 + 0.55 * rim), uCoast, coast), vShade.x);
 }
 
 vec4 finish(vec3 color) {
@@ -198,6 +202,7 @@ ${cells}
 in float vLit;
 
 bool standing(int row, int col, int cells) {
+  if (row < BARE) return false;
   vec2 share = vec2(col * 2 + 1, row * 2 + 1) / vec2(cells * 2, ROWS * 2);
   return texelFetch(uLand, ivec2(share * vec2(textureSize(uLand, 0)) + 2e-4), 0).r > 0.5;
 }

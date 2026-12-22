@@ -3,8 +3,7 @@ import type { Vec } from "@/components/chat-camera";
 export const tones = [
   "bg",
   "sea",
-  "ground",
-  "rim",
+  "coast",
   "shine",
   "shade",
   "card",
@@ -41,9 +40,8 @@ export function readPalette(node: HTMLElement): Palette {
   const bright = light[1] > dark[1];
   return {
     bg: over(["background"]),
-    sea: over(["background", "primary"], 0.14),
-    ground: over(["background", "primary"], 0.26),
-    rim: over(["background", "primary"], 0.42),
+    sea: over(["background", "primary"], 0.12),
+    coast: over(["background", "primary"], 0.55),
     shine: bright ? light : dark,
     shade: bright ? dark : light,
     card: over(["card"]),

@@ -17,7 +17,7 @@ export function activity(u: number, v: number, time: number) {
   const a = 0.5 + 0.5 * Math.sin(3 * lon + 5 * lat + 2 * region - beat(29));
   const b = 0.5 + 0.5 * Math.sin(2 * lon - 8 * lat + 3 * region + 2 + beat(23));
   const fronts = a ** 7 + b ** 7;
-  return Math.min(1, 0.12 + region * (0.25 + 0.4 * day) + 0.6 * fronts);
+  return Math.min(1, 0.35 + region * (0.25 + 0.4 * day) + 0.6 * fronts);
 }
 
 export function workOf(layouts: Layout[]) {

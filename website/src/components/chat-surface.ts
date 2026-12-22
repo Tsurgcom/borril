@@ -1,6 +1,8 @@
 import { activity, tintOf } from "@/components/chat-activity";
 import {
+  bareRows,
   cellsInRow,
+  coastWidth,
   fromView,
   dotGap as gap,
   hash,
@@ -87,7 +89,7 @@ export class Surface {
   private stirred = Number.NEGATIVE_INFINITY;
   private stirring = 0;
   private crowds: (Float32Array | undefined)[] = [];
-  private colors = new Float64Array(18);
+  private colors = new Float64Array(15);
   private home: Vec = [0, 0, 1];
   private cellWide = 0;
   private cellTall = 0;
@@ -100,12 +102,12 @@ export class Surface {
   private east = [0, 0, 0, 0];
 
   constructor({ mask, faces, work, palette }: Supplies) {
-    const { bg, sea, ground, rim, primary, line } = palette;
+    const { bg, sea, coast, primary, line } = palette;
     this.mask = mask;
     this.faces = faces;
     this.work = work;
     this.row = rowsOf(mask);
-    this.colors.set([...bg, ...sea, ...ground, ...rim, ...primary, ...line]);
+    this.colors.set([...bg, ...sea, ...coast, ...primary, ...line]);
   }
 
   private stir(time: number) {
@@ -322,7 +324,7 @@ export class Surface {
       const lower =
         data[under + i] + (data[under + 4 + i] - data[under + i]) * fx;
       const face = (upper + (lower - upper) * fy) / 255;
-      ink[i] = face + (colors[12 + i] - face) * tint;
+      ink[i] = face + (colors[9 + i] - face) * tint;
     }
     const size = Math.min(cellWide, cellTall);
     return body * smooth(smallestCell, 12, size) * clamp(reached - h);
@@ -355,17 +357,16 @@ export class Surface {
     const under =
       mask[a + landWidth] + (mask[b + landWidth] - mask[a + landWidth]) * fx;
     const land = (upper + (under - upper) * (y - top)) / 255;
-    const shore = clamp((land - 0.5) / Math.min(coarse, 1) + 0.5);
-    const sea = (0.45 + 0.55 * rim) * (1 - shore) * deep;
-    const high = shore * rim * deep;
-    const low = shore * deep - high;
-    const none = 1 - sea - high - low;
-    let red = colors[0] * none + colors[3] * sea;
-    let green = colors[1] * none + colors[4] * sea;
-    let blue = colors[2] * none + colors[5] * sea;
-    red += colors[6] * low + colors[9] * high;
-    green += colors[7] * low + colors[10] * high;
-    blue += colors[8] * low + colors[11] * high;
+    const sharp = Math.min(coarse, 1);
+    const thick = Math.min(coastWidth * look.scale, 0.5 / sharp);
+    const off = Math.abs(land - 0.5) / sharp;
+    const coast =
+      off < thick ? deep * (1 - smooth(0.4 * thick, thick, off)) : 0;
+    const sea = (0.45 + 0.55 * rim) * (deep - coast);
+    const none = 1 - sea - coast;
+    let red = colors[0] * none + colors[3] * sea + colors[6] * coast;
+    let green = colors[1] * none + colors[4] * sea + colors[7] * coast;
+    let blue = colors[2] * none + colors[5] * sea + colors[8] * coast;
 
     const size = Math.min(this.cellWide, this.cellTall);
     if (size > smallestCell && this.cellWide < largestCell * 1.25) {
@@ -377,16 +378,16 @@ export class Surface {
         blue += (ink[2] - blue) * shown;
       }
     }
-    if (land > 0 && size < 18) {
+    if (land > 0 && size < 18 && v * rowCount > bareRows) {
       const bright = Math.min(1, lit + 0.3 * rim * rim);
       const drawn = this.dot(u, v, reached, bright, look);
       const flat = size < smallestCell ? 0.1 + lit * 0.4 : 0;
       const { facing } = this;
       const share =
         (flat * (1 - facing) + drawn * facing) * (1 - smooth(9, 18, size));
-      red += (colors[12] - red) * share;
-      green += (colors[13] - green) * share;
-      blue += (colors[14] - blue) * share;
+      red += (colors[9] - red) * share;
+      green += (colors[10] - green) * share;
+      blue += (colors[11] - blue) * share;
     }
     const at = index * 4;
     data[at] = red * 255;
@@ -420,7 +421,7 @@ export class Surface {
         const limb = clamp(1.6 * scale - inside) * one[DEEP];
         for (let i = 0; i < 3; i++) {
           const at = (line + x) * 4 + i;
-          data[at] += (colors[15 + i] * 255 - data[at]) * limb;
+          data[at] += (colors[12 + i] * 255 - data[at]) * limb;
         }
       }
     }

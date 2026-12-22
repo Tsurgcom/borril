@@ -4,8 +4,10 @@ export const phoneWidth = 336;
 export const phoneHeight = 620;
 export const pitchX = 368;
 export const pitchY = 652;
-export const dotGap = 4;
-export const rowCount = 896;
+export const dotGap = 3;
+export const rowCount = 1536;
+export const bareRows = rowCount / 6;
+export const coastWidth = 0.9;
 export const radius = (rowCount * pitchY) / Math.PI;
 export const rowAngle = Math.PI / rowCount;
 export const tanHalf = Math.tan((22 * Math.PI) / 180);
@@ -21,7 +23,7 @@ export function cellsInRow(row: number) {
   return Math.max(cellStep, Math.floor(fit / cellStep) * cellStep);
 }
 
-export const atPole = (row: number) => Math.min(row, rowCount - 1 - row) < 3;
+export const isBare = (row: number) => row < bareRows || row > rowCount - 4;
 
 export function hash(row: number, col: number) {
   let h = (Math.imul(row, 0x9e3779b1) ^ Math.imul(col, 0x85ebca77)) >>> 0;
