@@ -44,7 +44,7 @@ export function ArchitectureDiagram() {
         <Part name="Rust application">Links the runtime directly</Part>
       </div>
       <Junction />
-      <div className="relative border-y border-fd-primary/50 bg-fd-primary/5 px-2 py-4 before:absolute before:inset-0 before:bg-[radial-gradient(var(--color-fd-primary)_0.8px,transparent_1px)] before:bg-size-[4px_4px] before:opacity-10 before:mask-[linear-gradient(90deg,#000,transparent_25%_75%,#000)] @md:before:opacity-30">
+      <div className="relative border-y border-fd-primary/50 bg-fd-primary/5 px-2 py-4 before:absolute before:inset-0 before:bg-dots before:text-fd-primary before:opacity-10 before:mask-[linear-gradient(90deg,#000,transparent_25%_75%,#000)] @md:before:opacity-30">
         <strong className="mb-1.5 block font-display text-[2rem] leading-none font-normal text-fd-primary">
           Borril runtime
         </strong>

@@ -291,6 +291,15 @@ html > body[data-scroll-locked] {
   font-variant-numeric: tabular-nums;
 }
 
+@utility bg-dots {
+  background-image: radial-gradient(
+    color-mix(in oklab, currentColor 85%, transparent) 0.7px,
+    transparent 1.4px
+  );
+  background-size: 4px 4px;
+  background-repeat: space;
+}
+
 .docs-intro {
   position: relative;
   isolation: isolate;

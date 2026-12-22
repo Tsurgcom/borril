@@ -1,5 +1,6 @@
 import { Pause, Play } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
+import { DotPattern } from "@/components/dots";
 
 function usePlayback(seconds: number, still: number) {
   const ref = useRef<HTMLElement>(null);
@@ -99,24 +100,24 @@ const workflow = {
   duration: 14,
   traces: [
     [
-      [12, 135],
-      [82, 135],
-      [184, 49],
-      [292, 49],
-      [408, 135],
-      [484, 135],
+      [12, 134],
+      [82, 134],
+      [184, 50],
+      [292, 50],
+      [408, 134],
+      [484, 134],
     ],
     [
-      [12, 135],
-      [484, 135],
+      [12, 134],
+      [484, 134],
     ],
     [
-      [12, 135],
-      [82, 135],
-      [184, 221],
-      [292, 221],
-      [408, 135],
-      [484, 135],
+      [12, 134],
+      [82, 134],
+      [184, 222],
+      [292, 222],
+      [408, 134],
+      [484, 134],
     ],
   ],
   labels: [
@@ -161,9 +162,7 @@ export function WorkflowAnimation() {
         aria-hidden="true"
       >
         <defs>
-          <pattern id={id} patternUnits="userSpaceOnUse" width="5" height="5">
-            <circle cx="2" cy="2" r="1.15" fill="currentColor" />
-          </pattern>
+          <DotPattern id={id} />
           <clipPath id={`${id}-past`}>
             <rect width={x + 1} height="266" />
           </clipPath>
@@ -256,15 +255,13 @@ export function SessionComparison() {
         aria-hidden="true"
       >
         <defs>
-          <pattern id={id} patternUnits="userSpaceOnUse" width="5" height="5">
-            <circle cx="2" cy="2" r="1.15" fill="currentColor" />
-          </pattern>
+          <DotPattern id={id} />
           <clipPath id={`${id}-past`}>
             <rect width={x} height="260" />
           </clipPath>
           <g id={`${id}-day`}>
-            <path d="M0 38H480V120H0Z" fill={`url(#${id})`} />
-            <path d="M0 38H480" stroke="currentColor" strokeWidth="2" />
+            <path d="M0 40H480V120H0Z" fill={`url(#${id})`} />
+            <path d="M0 40H480" stroke="currentColor" strokeWidth="2" />
             <path
               d={`M0 254 ${curve} L480 254Z`}
               fill={`url(#${id})`}
@@ -277,9 +274,9 @@ export function SessionComparison() {
         <use href={`#${id}-day`} clipPath={`url(#${id}-past)`} />
         <g stroke="currentColor" opacity=".45">
           <path d="M0 120H480 M0 254H480" />
-          <path d={`M${x} 38V120 M${x} 154V254`} />
+          <path d={`M${x} 40V120 M${x} 154V254`} />
         </g>
-        {[38, 254 - 0.82 * loaded(hour)].map((y, i) => (
+        {[40, 254 - 0.82 * loaded(hour)].map((y, i) => (
           <g key={i === 0 ? "fixed" : "shared"}>
             <circle cx={x} cy={y} r="8" fill="currentColor" opacity=".2" />
             <circle cx={x} cy={y} r="4" fill="currentColor" />

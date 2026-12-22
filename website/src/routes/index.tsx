@@ -138,7 +138,7 @@ function HomePage() {
         >
           <div
             aria-hidden="true"
-            className="absolute inset-0 -z-10 bg-[radial-gradient(var(--color-fd-primary)_0.65px,transparent_0.9px)] bg-size-[4px_4px] opacity-15 mask-[radial-gradient(ellipse_at_24%_30%,transparent_24%,black_78%)]"
+            className="absolute inset-0 -z-10 bg-dots text-fd-primary opacity-15 mask-[radial-gradient(ellipse_at_24%_30%,transparent_24%,black_78%)]"
           />
           <Landscape
             scene="relay"

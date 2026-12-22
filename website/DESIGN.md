@@ -65,6 +65,7 @@ The introduction pairs the wordmark with a [tabbed panel](src/components/benchma
 
 - Keep every figure in [benchmarks.ts](src/lib/benchmarks.ts) and take it from [the benchmark results](../benchmark/results.md).
 - Draw charts with [Recharts](https://recharts.github.io). Borril is solid teal, the others are dithered like the landscape.
+- Draw every dot from one definition: a 4px cell with a soft-edged dot about 1.4px in radius at 85% of the colour's strength. Use `bg-dots` (from `src/styles/app.css`) on HTML and `DotPattern` (from `src/components/dots.tsx`) in SVG; tint with `text-*` and dim with `opacity-*` on the existing tokens. Size dithered areas in whole cells so no dot is cut at an edge; `bg-dots` repeats whole cells only.
 - Show one number per bar and no labels inside a line chart. Everything else goes in the tooltip.
 - In the docs each chart sits in a card. Its title does the work of a heading, and the text around it never restates its figures.
 - Show the results where another harness is as good. A single `fx` agent is as light as a single Borril agent.

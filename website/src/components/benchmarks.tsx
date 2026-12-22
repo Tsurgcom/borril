@@ -1,18 +1,20 @@
 import { Tabs } from "@base-ui/react/tabs";
-import { type ReactNode, useId, useState } from "react";
+import { type ReactNode, useId, useRef, useState } from "react";
 import {
-  Area,
-  AreaChart,
   Bar,
   CartesianGrid,
   LabelList,
   Legend,
+  Line,
   BarChart as RechartsBarChart,
+  LineChart as RechartsLineChart,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
+import { ChartTooltip } from "@/components/chart-tooltip";
+import { DotPattern, dotCell } from "@/components/dots";
 import * as data from "@/lib/benchmarks";
 import { cn } from "@/lib/cn";
 
@@ -45,33 +47,13 @@ const strokes: Record<string, { stroke: string; strokeDasharray?: string }> = {
   Borril: { stroke: teal },
   Codex: { stroke: muted, strokeDasharray: "8 4" },
   "Pi Durable": { stroke: muted, strokeDasharray: "2 4" },
+  fx: { stroke: muted, strokeDasharray: "12 4 2 4" },
   eve: { stroke: muted },
 };
 const plain = "h-full [&_.recharts-surface]:outline-none";
 
-function Dither({ id, fill }: { id: string; fill: string }) {
-  return (
-    <pattern id={id} width="4" height="4" patternUnits="userSpaceOnUse">
-      <circle cx="2" cy="2" r="1.2" fill={fill} />
-    </pattern>
-  );
-}
-
-function Tip({ title, rows }: { title: string; rows: [string, string][] }) {
-  return (
-    <div className="border bg-fd-popover px-3 py-2 text-sm text-fd-popover-foreground shadow-md">
-      <p className="mb-1 font-semibold">{title}</p>
-      <dl className="grid grid-cols-[auto_auto] gap-x-5 gap-y-0.5">
-        {rows.map(([name, value]) => (
-          <div key={name} className="contents">
-            <dt className="text-fd-muted-foreground">{name}</dt>
-            <dd className="text-end tabular-nums">{value}</dd>
-          </div>
-        ))}
-      </dl>
-    </div>
-  );
-}
+const onGrid = (length: number) =>
+  Math.max(dotCell, Math.round(length / dotCell) * dotCell);
 
 function Heading({ title, note }: { title: string; note?: string }) {
   return (
@@ -95,9 +77,13 @@ export function BarChart({
 }) {
   const { title, note, rows } = barCharts[chart];
   const dither = useId();
+  const plot = useRef<HTMLDivElement>(null);
   const height = rows.length * 36;
   return (
-    <figure className={cn("not-prose tabular-nums", className)}>
+    <figure
+      data-chart-frame
+      className={cn("not-prose tabular-nums", className)}
+    >
       <Heading title={title} note={hideNote ? undefined : note} />
       <ul className="sr-only">
         {rows.map(({ name, label }) => (
@@ -106,7 +92,7 @@ export function BarChart({
           </li>
         ))}
       </ul>
-      <div aria-hidden="true" style={{ height }}>
+      <div ref={plot} aria-hidden="true" style={{ height }}>
         <ResponsiveContainer initialDimension={{ width: 600, height }}>
           <RechartsBarChart
             data={rows}
@@ -117,7 +103,7 @@ export function BarChart({
             className={plain}
           >
             <defs>
-              <Dither id={dither} fill={muted} />
+              <DotPattern id={dither} fill={muted} />
             </defs>
             <XAxis type="number" hide domain={[0, "dataMax"]} />
             <YAxis
@@ -140,10 +126,16 @@ export function BarChart({
             />
             <Tooltip
               cursor={{ fill: "var(--color-fd-accent)" }}
-              content={({ active, payload }) => {
+              content={({ active, payload, coordinate }) => {
                 const row: data.Bar | undefined = payload?.[0]?.payload;
                 return active && row ? (
-                  <Tip title={row.name} rows={row.details} />
+                  <ChartTooltip
+                    plot={plot}
+                    x={coordinate?.x}
+                    y={coordinate?.y}
+                    title={row.name}
+                    rows={row.details}
+                  />
                 ) : null;
               }}
             />
@@ -155,9 +147,9 @@ export function BarChart({
                 <svg
                   aria-hidden="true"
                   x={Math.round(x)}
-                  y={Math.round(y)}
-                  width={width}
-                  height={height}
+                  y={Math.round(y + (height - onGrid(height)) / 2)}
+                  width={onGrid(width)}
+                  height={onGrid(height)}
                 >
                   <rect
                     width="100%"
@@ -190,31 +182,37 @@ export function LineChart({
   className?: string;
 }) {
   const { title, note, x, unit, ticks, series, points } = lineCharts[chart];
-  const dither = useId();
+  const plot = useRef<HTMLDivElement>(null);
+  const measured = (point: (typeof points)[number]) =>
+    series.flatMap((name): [string, string][] =>
+      point[name] === undefined ? [] : [[name, `${point[name]} ${unit}`]],
+    );
   const compact = (value: number) =>
     value >= 10_000 ? `${value / 1000}k` : value.toLocaleString("en-US");
   return (
-    <figure className={cn("not-prose tabular-nums", className)}>
+    <figure
+      data-chart-frame
+      className={cn("not-prose tabular-nums", className)}
+    >
       <Heading title={title} note={note} />
       <ul className="sr-only">
         {points.map((point) => (
           <li key={point.x}>
             {compact(point.x)} {x.unit}:{" "}
-            {series.map((name) => `${name} ${point[name]} ${unit}`).join(", ")}
+            {measured(point)
+              .map((entry) => entry.join(" "))
+              .join(", ")}
           </li>
         ))}
       </ul>
-      <div aria-hidden="true" className="h-72">
+      <div ref={plot} aria-hidden="true" className="h-72">
         <ResponsiveContainer initialDimension={{ width: 600, height: 288 }}>
-          <AreaChart
+          <RechartsLineChart
             data={points}
             accessibilityLayer={false}
             margin={{ top: 8, right: 24, bottom: 0, left: 0 }}
             className={plain}
           >
-            <defs>
-              <Dither id={dither} fill={teal} />
-            </defs>
             <CartesianGrid vertical={false} stroke="var(--color-fd-border)" />
             <XAxis
               {...axis}
@@ -234,16 +232,16 @@ export function LineChart({
             />
             <Tooltip
               cursor={{ stroke: muted, strokeDasharray: "2 4" }}
-              content={({ active, payload }) => {
+              content={({ active, payload, coordinate }) => {
                 const point: (typeof points)[number] | undefined =
                   payload?.[0]?.payload;
                 return active && point ? (
-                  <Tip
+                  <ChartTooltip
+                    plot={plot}
+                    x={coordinate?.x}
+                    y={coordinate?.y}
                     title={`${compact(point.x)} ${x.unit}`}
-                    rows={series.map((name) => [
-                      name,
-                      `${point[name]} ${unit}`,
-                    ])}
+                    rows={measured(point)}
                   />
                 ) : null;
               }}
@@ -259,18 +257,19 @@ export function LineChart({
               />
             )}
             {series.map((name) => (
-              <Area
+              <Line
                 key={name}
                 dataKey={name}
                 {...strokes[name]}
                 strokeWidth={name === "Borril" ? 2.5 : 1.5}
-                fill={name === "Borril" ? `url(#${dither})` : "none"}
-                fillOpacity={0.45}
+                type="linear"
+                dot={false}
+                connectNulls
                 activeDot={{ r: 4, fill: strokes[name].stroke, stroke: "none" }}
                 animationDuration={500}
               />
             ))}
-          </AreaChart>
+          </RechartsLineChart>
         </ResponsiveContainer>
       </div>
     </figure>
@@ -283,6 +282,7 @@ export function BenchmarkPanel({ children }: { children: ReactNode }) {
     <Tabs.Root
       value={chart}
       onValueChange={setChart}
+      data-chart-panel
       className="min-w-0 border border-fd-foreground bg-fd-background"
     >
       <Tabs.List
