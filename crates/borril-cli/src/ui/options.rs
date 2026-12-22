@@ -26,6 +26,8 @@ pub struct Ready {
     pub db: String,
 }
 
+const LAST_OUTPUT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// What the interface learns from the process that hosts the agent.
 pub struct HostLink {
     /// Resolves once the agent is registered, or with the reason it could not be.
@@ -37,6 +39,21 @@ pub struct HostLink {
 }
 
 impl HostLink {
+    /// What the host still prints after a failed start, until it closes its output.
+    ///
+    /// The reason for the failure is often among these lines, and they can arrive after the
+    /// failure itself. A host that keeps its output open is waited for at most two seconds.
+    pub async fn last_output(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let _ = tokio::time::timeout(LAST_OUTPUT_WAIT, async {
+            while let Some(line) = self.output.recv().await {
+                lines.push(line);
+            }
+        })
+        .await;
+        lines
+    }
+
     /// A link to an agent that is registered already and needs no host process.
     pub fn ready(ready: Ready) -> Self {
         let (tx, rx) = oneshot::channel();
@@ -181,5 +198,40 @@ impl std::fmt::Debug for TrustPrompt {
         f.debug_struct("TrustPrompt")
             .field("dialog", &self.dialog)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link() -> (HostLink, mpsc::UnboundedSender<String>) {
+        let (_, ready) = oneshot::channel();
+        let (tx, output) = mpsc::unbounded_channel();
+        let closed = CancellationToken::new();
+        let link = HostLink {
+            ready,
+            output,
+            closed,
+        };
+        (link, tx)
+    }
+
+    #[tokio::test]
+    async fn a_reason_printed_after_the_failure_is_still_read() {
+        let (mut link, tx) = link();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let _ = tx.send("provider 'x' is not registered".to_string());
+        });
+        assert_eq!(link.last_output().await, ["provider 'x' is not registered"]);
+    }
+
+    #[tokio::test]
+    async fn a_host_that_keeps_its_output_open_does_not_hold_the_exit() {
+        let (mut link, tx) = link();
+        tx.send("one".to_string()).unwrap();
+        assert_eq!(link.last_output().await, ["one"]);
+        drop(tx);
     }
 }

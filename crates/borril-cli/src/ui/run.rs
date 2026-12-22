@@ -112,6 +112,9 @@ pub async fn run<W: Write>(
                     Err(_) => Some("the agent's host exited before it was ready".to_string()),
                 };
                 if let Some(message) = failure {
+                    for line in link.last_output().await {
+                        ui.say(format!("│ {}", clean_line(&line)), Tone::Dim);
+                    }
                     ui.say(format!("✗ {message}"), Tone::Error);
                     code = 1;
                     ui.exit = true;

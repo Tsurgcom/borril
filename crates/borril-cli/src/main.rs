@@ -1563,11 +1563,15 @@ async fn wait_ready(mut link: HostLink) -> Result<(Ready, HostLink), String> {
     loop {
         tokio::select! {
             ready = &mut link.ready => {
-                return match ready {
-                    Ok(Ok(ready)) => Ok((ready, link)),
-                    Ok(Err(e)) => Err(e),
-                    Err(_) => Err("the agent's host exited before it was ready".into()),
+                let failure = match ready {
+                    Ok(Ok(ready)) => return Ok((ready, link)),
+                    Ok(Err(e)) => e,
+                    Err(_) => "the agent's host exited before it was ready".into(),
                 };
+                for line in link.last_output().await {
+                    eprintln!("{}", clean_line(&line));
+                }
+                return Err(failure);
             }
             Some(line) = link.output.recv() => eprintln!("{}", clean_line(&line)),
         }
