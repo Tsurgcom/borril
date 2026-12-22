@@ -251,7 +251,9 @@ const MARKS: &[Mark] = &[
     typed("✗×", b'x'),
     typed("⚠", b'!'),
     typed("⇄", b'='),
-    typed("⟲", b'@'),
+    typed("⟲↻", b'@'),
+    typed("✎", b'*'),
+    typed("⚖", b'%'),
     typed("⋮", b':'),
     typed("–—", b'-'),
     typed("‘’", b'\''),
@@ -545,6 +547,13 @@ mod tests {
             Charset::detect(false, Some(&info)),
             Charset::Acs(_)
         ));
+    }
+
+    #[test]
+    fn every_mark_the_interface_draws_has_an_ascii_form() {
+        let marks = "●○⏺⎿›↳▸↷↶…↵␤✓✗×⚠⇄⟲↻✎⚖⋮·•←→↓↑";
+        let drawn = String::from_utf8(Charset::Ascii.encode(marks)).unwrap();
+        assert!(!drawn.contains('?'), "{drawn}");
     }
 
     #[test]
