@@ -68,10 +68,7 @@ import { Agent, s, type Session, tool, ToolArgumentError } from "borril";
 
 Use the session key, the customer's ID, to decide what a tool may show.
 
-A tool can read the call's context, which says whose conversation the call came from:
-
-- In Python, name the tool's first parameter `ctx` or `context`, and read `ctx.session_key`.
-- In TypeScript, `run` gets the context as its second argument. Read `ctx.sessionKey`.
+A tool can read the call's context, which says whose conversation the call came from. <Language only="python rust">Name the tool's first parameter `ctx` or `context`, and read `ctx.session_key`.</Language><Language only="typescript">`run` gets the context as its second argument. Read `ctx.sessionKey`.</Language>
 
 The context is not part of the schema the model sees, so it can't pretend to be another customer.
 
@@ -262,10 +259,7 @@ if (process.argv[1] === import.meta.filename) {
 }
 ```
 
-The daemon calls your tools on the event loop, so waiting for input must not block it:
-
-- In Python, `input` blocks, so the loop runs it in a thread with `asyncio.to_thread`.
-- In TypeScript, `terminal` reads lines without blocking and returns `null` at the end of the input.
+The agent talks to the daemon on the event loop, so waiting for input must not block it. <Language only="python rust">`input` blocks, so `asyncio.to_thread` runs it in a thread.</Language><Language only="typescript">`terminal` reads lines without blocking and returns `null` at the end of the input. The last block starts a chat only when you run this file, not when another file imports it.</Language>
 
 ## Restarting
 
@@ -279,7 +273,7 @@ python support.py --customer cust-ada
 node support.ts --customer cust-ada
 ```
 
-```text
+```text title="Output"
 > Hi, I'm waiting on a plant. Any news?
 [list_orders {}]
 Hi Ada, your fiddle-leaf fig (FF-1002) is delayed: it's held at the Dublin depot after a missed delivery, and it's now expected on 22 December.
@@ -295,7 +289,7 @@ python support.py --customer cust-ada
 node support.ts --customer cust-ada
 ```
 
-```text
+```text title="Output"
 > Sorry, which plant was that again?
 That's your fiddle-leaf fig, order FF-1002, the one held at the Dublin depot.
 ```
@@ -312,10 +306,16 @@ python support.py --customer cust-grace
 node support.ts --customer cust-grace
 ```
 
-```text
+```text tab="Python" title="Output"
 > What's the status of FF-1002?
 [lookup_order {'order_id': 'FF-1002'}]
-I couldn't find an order FF-1002 on your account. Could you check the number? Your recent order is FF-1003 ...
+I couldn't find an order FF-1002 on your account. Could you check the number? ...
+```
+
+```text tab="TypeScript" title="Output"
+> What's the status of FF-1002?
+[lookup_order {"order_id":"FF-1002"}]
+I couldn't find an order FF-1002 on your account. Could you check the number? ...
 ```
 
 Grace's session has no history with Ada, and the tool refused Ada's order.
@@ -327,7 +327,7 @@ Keep one session per customer without counting them. Borril unloads a session fr
 ### Starting over
 
 - While you experiment, delete `support.db` to start every customer over.
-- In an application, `session.delete()` erases one customer's conversation, and `agent.delete_user(key)`, or `agent.deleteUser(key)` in TypeScript, erases everything stored under their key.
+- In an application, `session.delete()` erases one customer's conversation, and <Language only="python rust">`agent.delete_user(key)`</Language><Language only="typescript">`agent.deleteUser(key)`</Language> erases everything stored under their key.
 
 ## The complete file
 

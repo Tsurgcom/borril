@@ -12,7 +12,7 @@ Borril stores the schedule in the database, so it fires even if the server resta
 Wrap `session.schedule` in a tool, so the model decides when a follow-up is worth it:
 
 ```python tab="Python" title="support.py"
-@tool(permission=Permission.ALLOW)
+@tool(concurrency=Concurrency.EXCLUSIVE, permission=Permission.ALLOW)
 async def schedule_follow_up(ctx: ToolContext, order_id: str, hours: float) -> dict:
     """Check a delayed order again later and tell the customer what changed.
 
@@ -35,6 +35,7 @@ async def schedule_follow_up(ctx: ToolContext, order_id: str, hours: float) -> d
 const scheduleFollowUp = tool({
   name: "schedule_follow_up",
   description: "Check a delayed order again later and tell the customer what changed.",
+  concurrency: Concurrency.EXCLUSIVE,
   permission: Permission.ALLOW,
   params: {
     order_id: s.string('The delayed order, such as "FF-1002".'),
@@ -57,12 +58,22 @@ const scheduleFollowUp = tool({
 When the schedule fires, Borril starts a turn with its message as if the customer had sent it. A hibernated session is loaded first.
 
 - **The message** is written for the model, not the customer. The model reads it as the next message in the conversation, with the earlier turns about the delay still in context.
-- **The delay** is a `timedelta` in Python. In TypeScript it is a string such as `"24h"`, or a number of milliseconds.
+- **The delay** is <Language only="python rust">a `timedelta`</Language><Language only="typescript">a string such as `"24h"`, or a number of milliseconds</Language>.
 - **`async`**: `session.schedule` waits for the daemon. Async tools run on the app's event loop.
 - **`Permission.ALLOW`**: a call never needs approval, in every permission mode except plan mode, which refuses tool calls that change things. The tool already bounds the delay to 72 hours, so nobody needs to review it.
 - **`agent`** is the module-level `Agent` defined further down. The tool looks it up when the model calls it, by which time it exists.
 
-In Python, add `from datetime import timedelta` to the imports. In TypeScript, declare the agent's type, because the tool and the agent now refer to each other.
+<Language only="python rust">
+
+Add `from datetime import timedelta` to the imports.
+
+</Language>
+
+<Language only="typescript">
+
+Declare the agent's type, `Agent`, as below. The tool and the agent now refer to each other, so TypeScript can't infer it.
+
+</Language>
 
 Then list the tool, and tell the model to offer follow-ups:
 
@@ -93,12 +104,12 @@ export const agent: Agent = new Agent({
 
 ### Other schedules
 
-| Python | TypeScript | Use |
-| --- | --- | --- |
-| `session.schedule(message, at=...)` | `session.schedule(message, { at })` | Send at a fixed time. |
-| `session.schedule(message, every=...)` | `session.schedule(message, { every })` | Send on a repeating schedule. |
-| `session.schedules()` | `session.schedules()` | List a session's schedules. |
-| `session.cancel_schedule(id)` | `session.cancelSchedule(id)` | Cancel one. |
+| Call | Use |
+| --- | --- |
+| <Language only="python rust">`session.schedule(message, at=...)`</Language><Language only="typescript">`session.schedule(message, { at })`</Language> | Send at a fixed time. |
+| <Language only="python rust">`session.schedule(message, every=...)`</Language><Language only="typescript">`session.schedule(message, { every })`</Language> | Send on a repeating schedule. |
+| `session.schedules()` | List a session's schedules. |
+| <Language only="python rust">`session.cancel_schedule(id)`</Language><Language only="typescript">`session.cancelSchedule(id)`</Language> | Cancel one. |
 
 [Schedules and time](/docs/guides/schedules) covers each.
 
@@ -106,7 +117,7 @@ export const agent: Agent = new Agent({
 
 When the follow-up fires, no request is waiting for its reply. Borril never contacts customers itself, so register a callback on the agent that decides how the reply reaches them.
 
-In the web app, register it below `INBOX`. In Python, also add `Reply` to the `from borril import (...)` list:
+In the web app, register it below `INBOX`<Language only="python rust">, and add `Reply` to the `from borril import (...)` list</Language>:
 
 ```python tab="Python" title="app.py"
 @agent.on_reply
@@ -146,7 +157,7 @@ curl -N -X POST localhost:8000/customers/cust-ada/messages \
   -d '{"text": "Where is FF-1002? Yes, please check again tomorrow if it is still stuck."}'
 ```
 
-```text title="Output"
+```text tab="Python" title="Output"
 data: {"type": "tool", "name": "lookup_order"}
 
 data: {"type": "tool", "name": "schedule_follow_up"}
@@ -156,11 +167,21 @@ data: {"type": "text", "text": "Your fiddle-leaf fig is still held at the Dublin
 data: {"type": "done"}
 ```
 
+```text tab="TypeScript" title="Output"
+data: {"type":"tool","name":"lookup_order"}
+
+data: {"type":"tool","name":"schedule_follow_up"}
+
+data: {"type":"text","text":"Your fiddle-leaf fig is still held at the Dublin depot. I'll check on it again tomorrow and let you know."}
+
+data: {"type":"done"}
+```
+
 The check fires 24 hours later. To watch one fire sooner, ask for a check "in about a minute": the tool accepts fractions of an hour.
 
 The daemon stores the schedule with the session, not in the web process, and runs an overdue schedule as soon as it starts.
 
-To see the schedule survive a restart, stop the server before it fires and start it again after the time has passed:
+To see the schedule survive a restart, stop the server before it fires and start it again after the time has passed. The reply reaches Ada's inbox a few seconds later:
 
 ```sh
 curl localhost:8000/customers/cust-ada/inbox
@@ -192,6 +213,7 @@ from datetime import timedelta
 
 from borril import (
     Agent,
+    Concurrency,
     Permission,
     ResumeDecision,
     Session,
@@ -268,7 +290,7 @@ def lookup_order(ctx: ToolContext, order_id: str) -> dict:
     return {"order_id": order_id, **order}
 
 
-@tool(permission=Permission.ASK)
+@tool(concurrency=Concurrency.EXCLUSIVE, permission=Permission.ASK)
 def refund_order(ctx: ToolContext, order_id: str, reason: str) -> dict:
     """Refund one of the customer's orders in full. A member of staff approves
     every refund before it runs.
@@ -284,7 +306,7 @@ def refund_order(ctx: ToolContext, order_id: str, reason: str) -> dict:
     return {"order_id": order_id, "refunded_eur": order["total_eur"]}
 
 
-@tool(permission=Permission.ALLOW)
+@tool(concurrency=Concurrency.EXCLUSIVE, permission=Permission.ALLOW)
 async def schedule_follow_up(ctx: ToolContext, order_id: str, hours: float) -> dict:
     """Check a delayed order again later and tell the customer what changed.
 
@@ -334,7 +356,7 @@ async def show(stream) -> Suspended | None:
     return None
 
 
-async def review(session: Session, pending: Suspended) -> None:
+async def review(session: Session, pending: Suspended | None) -> None:
     while pending is not None:
         args = pending.payload["args"]
         question = f"staff> Refund {args['order_id']} ({args['reason']})? [y/N] "
@@ -393,6 +415,7 @@ import { parseArgs } from "node:util";
 
 import {
   Agent,
+  Concurrency,
   type PendingInteraction,
   Permission,
   ResumeDecision,
@@ -487,6 +510,7 @@ const refundOrder = tool({
   description:
     "Refund one of the customer's orders in full. A member of staff approves " +
     "every refund before it runs.",
+  concurrency: Concurrency.EXCLUSIVE,
   permission: Permission.ASK,
   params: {
     order_id: s.string('The order number, such as "FF-1001".'),
@@ -505,6 +529,7 @@ const refundOrder = tool({
 const scheduleFollowUp = tool({
   name: "schedule_follow_up",
   description: "Check a delayed order again later and tell the customer what changed.",
+  concurrency: Concurrency.EXCLUSIVE,
   permission: Permission.ALLOW,
   params: {
     order_id: s.string('The delayed order, such as "FF-1002".'),

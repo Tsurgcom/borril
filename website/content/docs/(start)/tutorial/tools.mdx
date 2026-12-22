@@ -77,8 +77,17 @@ const ORDERS: Record<string, Order> = {
 
 A tool is a function the model can call, with a typed schema.
 
-- In Python, the `@tool` decorator builds the schema from the function's signature, and its docstring becomes the description the model reads.
-- In TypeScript, types don't exist when the program runs, so `tool` takes the description and the schema as values. `s` describes each parameter, and `run` gets checked arguments with matching types.
+<Language only="python rust">
+
+The `@tool` decorator builds the schema from the function's signature, and its docstring becomes the description the model reads.
+
+</Language>
+
+<Language only="typescript">
+
+Types don't exist when the program runs, so `tool` takes the description and the schema as values. `s` describes each parameter, and `run` gets checked arguments with matching types.
+
+</Language>
 
 Update the imports at the top of the file:
 
@@ -151,7 +160,7 @@ The return value can be anything that serialises to JSON. The model reads it as 
 
 ### Descriptions
 
-The model sees the tool's name, its description and a description of each parameter. In Python they come from the first part of the docstring and the entries of `Args:`.
+The model sees the tool's name, its description and a description of each parameter.<Language only="python rust"> They come from the first part of the docstring and the entries of `Args:`.</Language>
 
 Those words decide when the model calls the tool and what it passes, so write them for the model:
 
@@ -167,14 +176,14 @@ Borril doesn't fail the turn: it sends the error's message back to the model as 
 
 Write the message as an instruction the model can act on, such as "Order numbers look like FF-1002", not as a stack trace.
 
-- Any other error a tool raises reaches the model the same way, but `ToolArgumentError` says the arguments were wrong, not the tool.
-- Borril also raises `ToolArgumentError` itself when the model's arguments don't match the tool's schema.
+- Any other error a tool <Language only="python rust">raises</Language><Language only="typescript">throws</Language> reaches the model the same way, but `ToolArgumentError` says the arguments were wrong, not the tool.
+- Borril also <Language only="python rust">raises</Language><Language only="typescript">throws</Language> `ToolArgumentError` itself when the model's arguments don't match the tool's schema.
 
 ## Registering the tool
 
 The model can only call tools the agent lists. Add the tool to the agent's `tools` and append a sentence to the instructions that tells the model when to use it.
 
-To watch the model work, print each tool call as it happens:
+To watch the model work, print each tool call as it happens. Where an example shows `"..."`, keep the text you have:
 
 ```python tab="Python" title="support.py"
 agent = Agent(
@@ -230,9 +239,15 @@ python support.py
 node support.ts
 ```
 
-```text title="Output"
+```text tab="Python" title="Output"
 [lookup_order {'order_id': 'ff 1002'}]
 [lookup_order {'order_id': 'FF-1002'}]
+Your fiddle-leaf fig (order FF-1002) is delayed: it's being held at the Dublin depot after a missed delivery. It's now expected on 22 December ...
+```
+
+```text tab="TypeScript" title="Output"
+[lookup_order {"order_id":"ff 1002"}]
+[lookup_order {"order_id":"FF-1002"}]
 Your fiddle-leaf fig (order FF-1002) is delayed: it's being held at the Dublin depot after a missed delivery. It's now expected on 22 December ...
 ```
 
@@ -246,7 +261,7 @@ Borril writes every tool call to its database before the tool runs, so after a c
 
 [Tools](/docs/concepts/tools) explains schemas, concurrency and timeouts, and [Define tools](/docs/guides/tools) covers async tools, other ways to describe parameters and more options.
 
-Every customer still shares one conversation, and the agent can look up anyone's order.
+Every customer still shares one conversation, and the agent can look up anyone's order. The next page fixes both.
 
 ## Complete file
 

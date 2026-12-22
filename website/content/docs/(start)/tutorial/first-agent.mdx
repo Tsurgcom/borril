@@ -8,7 +8,7 @@ description: Install Borril, define a support agent for the shop and stream its 
 <Steps>
 <Step>
 
-Create a project on Linux:
+Create a project:
 
 ```bash tab="Python"
 mkdir fern-support && cd fern-support
@@ -22,7 +22,11 @@ npm init -y
 npm pkg set type=module
 ```
 
-For TypeScript, then add the `borril` package as [Installation](/docs/installation#typescript-sdk) describes.
+<Language only="typescript">
+
+Then add the `borril` package from a checkout or a release, as [Installation](/docs/installation#typescript-sdk) describes, and check it with that page's `hello.ts`.
+
+</Language>
 
 </Step>
 <Step>
@@ -36,11 +40,11 @@ export OPENAI_API_KEY=sk-...
 </Step>
 </Steps>
 
-To check your setup, run `borril doctor`, or `npx borril doctor` in a Node.js project. [Installation](/docs/installation) covers it, other platforms and the Docker image.
+Run the commands on the following pages in this terminal: it has the key<Language only="python rust"> and the virtual environment</Language>. In a new one, set <Language only="python rust">both</Language><Language only="typescript">the key</Language> again.
 
 ## Asking one question
 
-Check that the model answers before you build anything. An `Agent` is a definition: the model, the instructions and, later, the tools.
+Check that the model answers before you build anything. An `Agent` is a definition: the model, the instructions and, later, the tools. Save this as <Language only="python rust">`support.py`</Language><Language only="typescript">`support.ts`</Language> and run it:
 
 ```python tab="Python" title="support.py"
 import os
@@ -83,7 +87,7 @@ node support.ts
 Yes, Fern & Field can send orders to Ireland. Delivery times depend on ...
 ```
 
-`agent.ask` starts the daemon, runs one turn and returns the reply text. A turn is one message in, the agent's work on it, and one outcome. The model doesn't know the shop's policies yet, so its answer is vague.
+`agent.ask` starts the daemon, the background process that runs your agents, then runs one turn and returns the reply text. A turn is one message in, the agent's work on it, and one outcome. The model doesn't know the shop's policies yet, so its answer is vague.
 
 ## Streaming the reply
 
@@ -160,8 +164,8 @@ Yes, we ship to Ireland. Orders leave our greenhouse within two working days ...
 The answer now states the shop's policy, and it appears a few words at a time.
 
 - **Instructions** carry the shop's policies. Borril puts them in the agent's system prompt, after its own base rules. [Prompts and context](/docs/concepts/prompts-and-context) shows the whole prompt.
-- **Starting the agent** starts the daemon and registers the agent. In Python, `async with agent` does it, and leaving the block stops the private daemon; inside an `asyncio` program, use it instead of `ask`. In TypeScript, call `agent.start()`, and `agent.close()` when you are done, or the open agent keeps the program running.
-- **`agent.stream`** yields the turn's events. Text deltas carry pieces of the answer: `TextDelta` in Python, `event.type === "text_delta"` in TypeScript. Other events report tool calls, usage, and how the turn ended. The stream ends after the turn's last event. [Events](/docs/concepts/events) lists them all.
+- **<Language only="python rust">`async with agent`</Language><Language only="typescript">`agent.start()`</Language>** starts the daemon and registers the agent. <Language only="python rust">Leaving the block stops the daemon. `ask` is for plain scripts and can't be called inside an `asyncio` program.</Language><Language only="typescript">Call `agent.close()` when you are done, or the open agent keeps the program running.</Language>
+- **`agent.stream`** yields the turn's events. <Language only="python rust">A `TextDelta` carries a piece of the answer.</Language><Language only="typescript">An event whose `type` is `"text_delta"` carries a piece of the answer.</Language> Other events report tool calls, usage, and how the turn ended. The stream ends after the turn's last event. [Events](/docs/concepts/events) lists them all.
 
 The agent still forgets everything when the program exits, and it can't see any orders yet.
 

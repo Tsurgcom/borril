@@ -9,10 +9,22 @@ Each page adds one capability to the same program and ends with the complete fil
 
 ## Requirements
 
-- Linux, with Python 3.10 or later, or Node.js 22.18 or later.
+- Linux, with <Language only="python rust">Python 3.10 or later</Language><Language only="typescript">Node.js 22.18 or later</Language>.
 - An API key for a model provider.
 
-Pick Python or TypeScript in any code block, and every page shows that language. Node.js runs the TypeScript files directly, with no build step.
+<Language only="typescript">
+
+Node.js runs the TypeScript files directly, with no build step.
+
+To write JavaScript, name the files `.js` and leave out what only TypeScript has: `interface` and `type` declarations, names marked `type` in an import, annotations such as `: Promise<void>`, and `as` casts. Everything else is the same.
+
+</Language>
+
+<Language only="rust">
+
+The tutorial's code is in Python and TypeScript, not Rust. For Rust, start with the [Quickstart](/docs/quickstart), then the guides for [tools](/docs/guides/tools), [approvals](/docs/guides/approvals) and [production](/docs/guides/production).
+
+</Language>
 
 The shop's orders live in a variable, so you need no database server and no account beyond your model provider. Swap it for your real order system and the rest of the code stays the same.
 
@@ -49,7 +61,7 @@ export OPENAI_API_KEY=...
     Ask a member of staff to approve every refund, and wait for the answer even if the program stops in between.
   </Card>
   <Card title="A web app" href="/docs/tutorial/web">
-    Serve customers and staff over HTTP with FastAPI or Express, streaming replies as server-sent events.
+    Serve customers and staff over HTTP, streaming replies as server-sent events.
   </Card>
   <Card title="Follow-ups" href="/docs/tutorial/schedules">
     Check a delayed order again later, and deliver what the agent finds to the customer's inbox.

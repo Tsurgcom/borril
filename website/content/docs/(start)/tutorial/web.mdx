@@ -7,7 +7,7 @@ A terminal chat serves one customer at a time. A web app serves every customer a
 
 ## Installation
 
-Install a web framework, FastAPI with the Uvicorn server or Express:
+Install a web framework, <Language only="python rust">FastAPI with the Uvicorn server</Language><Language only="typescript">Express</Language>:
 
 ```sh tab="Python"
 pip install fastapi uvicorn
@@ -22,7 +22,7 @@ Any async web framework works the same way, with the Borril calls you already us
 
 ## Starting the agent with the app
 
-Create the app next to the support agent. Start the agent with the web server, in FastAPI's lifespan or before Express listens, so the daemon runs exactly as long as the server:
+Create the app next to the support agent. Start the agent <Language only="python rust">in FastAPI's lifespan</Language><Language only="typescript">before Express listens and close it when the server stops</Language>, so the daemon runs exactly as long as the server:
 
 ```python tab="Python" title="app.py"
 import json
@@ -75,11 +75,17 @@ for (const signal of ["SIGINT", "SIGTERM"]) {
 
 The imports cover everything this page uses. The support agent only starts a chat when you run its file as a script, so importing it gives you the agent and the shop's data without the terminal loop.
 
-In TypeScript, put `export` before `agent`, `CUSTOMERS` and `waitingApproval` in `support.ts`, and add the rest of this page above `await agent.start()`.
+<Language only="typescript">
+
+In `support.ts`, put `export` before `agent`, `CUSTOMERS` and `waitingApproval`, unless you copied the complete file, which has it. Add the rest of this page to `app.ts` above `await agent.start()`.
+
+</Language>
+
+<Language only="python rust">
 
 ### Request bodies
 
-A customer posts a message and staff post a decision. In Express, the routes below check the fields themselves. In FastAPI, describe the bodies as models:
+A customer posts a message and staff post a decision. Describe the bodies as models:
 
 ```python title="app.py"
 class Message(BaseModel):
@@ -89,6 +95,8 @@ class Message(BaseModel):
 class Decision(BaseModel):
     approve: bool
 ```
+
+</Language>
 
 ## Streaming replies
 
@@ -157,7 +165,7 @@ app.post("/customers/:customerId/messages", async (request, response) => {
 
 Send only what the customer should see: tool arguments and results stay on the server. The page shows `tool` events as "Looking up your order…" and `waiting_for_staff` as "A member of our team will review this."
 
-Reject customer IDs the shop doesn't know. In Express, `app.param` runs this check before every route with a `:customerId`:
+Reject customer IDs the shop doesn't know.<Language only="typescript"> `app.param` runs this check before every route with a `:customerId`:</Language><Language only="python rust"> Every route gets its session from this function:</Language>
 
 ```python tab="Python" title="app.py"
 def customer_session(customer_id: str):
@@ -285,7 +293,7 @@ app.get("/customers/:customerId/inbox", (request, response) => {
 });
 ```
 
-When two members of staff answer the same refund, the first answer wins. `session.resume` raises `BorrilRpcError` when the turn isn't waiting on that interaction, and the endpoint returns 409 Conflict to the second.
+When two members of staff answer the same refund, the first answer wins. `session.resume` <Language only="python rust">raises</Language><Language only="typescript">rejects with</Language> `BorrilRpcError` when the turn isn't waiting on that interaction, and the endpoint returns 409 Conflict to the second.
 
 A real shop keeps the inbox in its database or sends an email. The variable keeps the tutorial self-contained.
 
@@ -309,32 +317,44 @@ curl -N -X POST localhost:8000/customers/cust-ada/messages \
   -d '{"text": "FF-1001 arrived with a broken pot. Can I get a refund?"}'
 ```
 
-```text
+```text tab="Python" title="Output"
 data: {"type": "tool", "name": "lookup_order"}
 
 data: {"type": "text", "text": "I'm sorry the pot arrived broken, Ada. "}
 
-data: {"type": "text", "text": "I've asked our team to approve a full refund of €54.00."}
+data: {"type": "text", "text": "I've asked our team to approve a full refund."}
 
 data: {"type": "waiting_for_staff"}
 ```
 
-Now play the member of staff. List the waiting refunds and approve Ada's:
+```text tab="TypeScript" title="Output"
+data: {"type":"tool","name":"lookup_order"}
+
+data: {"type":"text","text":"I'm sorry the pot arrived broken, Ada. "}
+
+data: {"type":"text","text":"I've asked our team to approve a full refund."}
+
+data: {"type":"waiting_for_staff"}
+```
+
+Now play the member of staff. List the waiting refunds:
 
 ```sh
 curl localhost:8000/approvals
 ```
 
-```json
+```json title="Output"
 [{"customer_id":"cust-ada","interaction_id":"approve_call_6f0c…","refund":{"order_id":"FF-1001","reason":"The pot arrived broken."}}]
 ```
 
+Approve Ada's, with the `interaction_id` you got in place of `INTERACTION_ID`:
+
 ```sh
-curl -X POST localhost:8000/customers/cust-ada/approvals/approve_call_6f0c… \
+curl -X POST localhost:8000/customers/cust-ada/approvals/INTERACTION_ID \
   -H 'content-type: application/json' -d '{"approve": true}'
 ```
 
-```json
+```json title="Output"
 {"reply":"Good news, Ada: your refund of €54.00 for FF-1001 has been approved."}
 ```
 

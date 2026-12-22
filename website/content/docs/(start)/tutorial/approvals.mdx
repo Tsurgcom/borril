@@ -12,7 +12,7 @@ The turn suspends at the refund call, a member of staff answers, and the turn re
 Give a tool the permission `Permission.ASK` to have a person approve every call before the function runs:
 
 ```python tab="Python" title="support.py"
-@tool(permission=Permission.ASK)
+@tool(concurrency=Concurrency.EXCLUSIVE, permission=Permission.ASK)
 def refund_order(ctx: ToolContext, order_id: str, reason: str) -> dict:
     """Refund one of the customer's orders in full. A member of staff approves
     every refund before it runs.
@@ -34,6 +34,7 @@ const refundOrder = tool({
   description:
     "Refund one of the customer's orders in full. A member of staff approves " +
     "every refund before it runs.",
+  concurrency: Concurrency.EXCLUSIVE,
   permission: Permission.ASK,
   params: {
     order_id: s.string('The order number, such as "FF-1001".'),
@@ -53,7 +54,7 @@ const refundOrder = tool({
 When the model calls `refund_order`, Borril stores the call, suspends the turn and reports what it is waiting for. The function body, which marks the order refunded and reports the amount, runs only after someone approves.
 
 - `Permission.ASK` applies in every permission mode except `allow_all`, which this tutorial doesn't use.
-- An existing approval or a matching session grant lets the call run without asking again.
+- `Concurrency.EXCLUSIVE` says that the tool changes something, so Borril runs it alone and never next to another call. Set it on every tool that isn't read-only.
 - The read-only tools from the earlier pages keep the default permission and run without asking.
 
 [Permissions](/docs/concepts/permissions) explains the other levels and the permission modes that decide who answers.
@@ -63,6 +64,7 @@ Update the import from `borril` with the names this page uses:
 ```python tab="Python" title="support.py"
 from borril import (
     Agent,
+    Concurrency,
     Permission,
     ResumeDecision,
     Session,
@@ -78,6 +80,7 @@ from borril import (
 ```ts tab="TypeScript" title="support.ts"
 import {
   Agent,
+  Concurrency,
   type PendingInteraction,
   Permission,
   ResumeDecision,
@@ -159,7 +162,7 @@ The event's interaction ID names what the turn is waiting on. For a tool approva
 In the terminal, the person at the keyboard plays the member of staff too. Add `review`, which asks them about the refund and resumes the turn with their decision, and call it from `reply` after each message:
 
 ```python tab="Python" title="support.py"
-async def review(session: Session, pending: Suspended) -> None:
+async def review(session: Session, pending: Suspended | None) -> None:
     while pending is not None:
         args = pending.payload["args"]
         question = f"staff> Refund {args['order_id']} ({args['reason']})? [y/N] "
@@ -208,7 +211,12 @@ async function reply(session: Session, message: string, ask: Ask): Promise<void>
 - `ResumeDecision.approve()` runs the call once.
 - `ResumeDecision.reject(reason)` skips it, and the model reads the reason as the tool's result, so it can tell the customer.
 - Resuming continues the same turn and streams the rest of it. The rest may suspend again if the model asks for a second refund, so `review` loops.
-- In TypeScript, `reply` now takes `ask` too, so call `reply(session, message, ask)` in `chat`.
+
+<Language only="typescript">
+
+`reply` now takes `ask` too, so call `reply(session, message, ask)` in `chat`.
+
+</Language>
 
 Run the chat and report a damaged plant:
 
@@ -220,11 +228,19 @@ python support.py --customer cust-ada
 node support.ts --customer cust-ada
 ```
 
-```text
+```text tab="Python" title="Output"
 > My monstera from FF-1001 arrived with a snapped stem.
 I'm so sorry to hear that, Ada. I've requested a full refund of €54.00 for order FF-1001.
 staff> Refund FF-1001 (The monstera arrived with a snapped stem.)? [y/N] y
 [refund_order {'order_id': 'FF-1001', 'reason': 'The monstera arrived with a snapped stem.'}]
+Your refund of €54.00 for FF-1001 has been approved and is on its way.
+```
+
+```text tab="TypeScript" title="Output"
+> My monstera from FF-1001 arrived with a snapped stem.
+I'm so sorry to hear that, Ada. I've requested a full refund of €54.00 for order FF-1001.
+staff> Refund FF-1001 (The monstera arrived with a snapped stem.)? [y/N] y
+[refund_order {"order_id":"FF-1001","reason":"The monstera arrived with a snapped stem."}]
 Your refund of €54.00 for FF-1001 has been approved and is on its way.
 ```
 
@@ -280,7 +296,7 @@ async function chat(customerId: string): Promise<void> {
 }
 ```
 
-To try it, ask for another refund and press Ctrl-D at the `staff>` prompt instead of answering. The program exits with the turn still waiting. Start it again:
+To try it, ask for another refund. At the `staff>` prompt, press Ctrl-D instead of answering<Language only="python rust">, then once more at the `>` prompt</Language>. The program exits with the turn still waiting. Start it again:
 
 ```sh tab="Python"
 python support.py --customer cust-ada
@@ -290,7 +306,7 @@ python support.py --customer cust-ada
 node support.ts --customer cust-ada
 ```
 
-```text
+```text title="Output"
 staff> Refund FF-1001 (The pot arrived broken.)? [y/N] n
 I'm sorry, Ada. Our team wasn't able to approve a refund for FF-1001 ...
 ```
@@ -316,6 +332,7 @@ import re
 
 from borril import (
     Agent,
+    Concurrency,
     Permission,
     ResumeDecision,
     Session,
@@ -392,7 +409,7 @@ def lookup_order(ctx: ToolContext, order_id: str) -> dict:
     return {"order_id": order_id, **order}
 
 
-@tool(permission=Permission.ASK)
+@tool(concurrency=Concurrency.EXCLUSIVE, permission=Permission.ASK)
 def refund_order(ctx: ToolContext, order_id: str, reason: str) -> dict:
     """Refund one of the customer's orders in full. A member of staff approves
     every refund before it runs.
@@ -438,7 +455,7 @@ async def show(stream) -> Suspended | None:
     return None
 
 
-async def review(session: Session, pending: Suspended) -> None:
+async def review(session: Session, pending: Suspended | None) -> None:
     while pending is not None:
         args = pending.payload["args"]
         question = f"staff> Refund {args['order_id']} ({args['reason']})? [y/N] "
@@ -497,6 +514,7 @@ import { parseArgs } from "node:util";
 
 import {
   Agent,
+  Concurrency,
   type PendingInteraction,
   Permission,
   ResumeDecision,
@@ -591,6 +609,7 @@ const refundOrder = tool({
   description:
     "Refund one of the customer's orders in full. A member of staff approves " +
     "every refund before it runs.",
+  concurrency: Concurrency.EXCLUSIVE,
   permission: Permission.ASK,
   params: {
     order_id: s.string('The order number, such as "FF-1001".'),

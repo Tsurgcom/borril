@@ -51,7 +51,7 @@ In production, Borril refuses a setup that would lose data or money, with a mess
 | --- | --- |
 | The daemon refuses to start | The database is in memory, because conversations, approvals and schedules would vanish on restart. |
 | The daemon refuses to start | The sandbox for command-running tools would live in a temporary directory. |
-| Registering the agent fails: starting it raises `BorrilRpcError` | The model's provider has no credentials, or the catalog doesn't know the model. |
+| Registering the agent fails: starting it <Language only="python rust">raises</Language><Language only="typescript">rejects with</Language> `BorrilRpcError` | The model's provider has no credentials, or the catalog doesn't know the model. |
 | Registering the agent fails | The model has no price while a spend cap is set, because the cap could never fire. |
 
 [The production profile](/docs/guides/production) lists every check.
@@ -86,7 +86,7 @@ await agent.set_daily_spend_cap("cust-ada", 20.0)
 await agent.setDailySpendCap("cust-ada", 20);
 ```
 
-`agent.daily_spend(key)`, or `agent.dailySpend(key)` in TypeScript, returns what a customer spent and the cap that applies.
+<Language only="python rust">`agent.daily_spend(key)`</Language><Language only="typescript">`agent.dailySpend(key)`</Language> returns what a customer spent and the cap that applies.
 
 ### Customers at their cap
 
@@ -129,11 +129,11 @@ async function* events(stream: TurnStream): AsyncGenerator<string> {
 }
 ```
 
-To tell the customer exactly when they can continue, read how long it is until a new turn can start: the error's `resets_in`, in seconds, or `resetsInMs`, in milliseconds, in TypeScript.
+To tell the customer exactly when they can continue, read how long it is until a new turn can start: the error's <Language only="python rust">`resets_in`, in seconds</Language><Language only="typescript">`resetsInMs`, in milliseconds</Language>.
 
 ## Running `borrild` as a service
 
-The agent's private daemon starts and stops with the web process. To run the daemon under a process supervisor, with its own logs and environment, start `borrild` yourself:
+The agent's private daemon starts and stops with the web process. To run the daemon under a process supervisor, with its own logs and environment, start `borrild` yourself. <Language only="python rust">Install it with the [installer](/docs/installation#command-line), in the same version as the SDK:</Language><Language only="typescript">Use the one you built in the checkout, `target/release/borrild`, or for a released SDK the [installer](/docs/installation#command-line) of the same version:</Language>
 
 ```sh
 borrild --socket /run/fern-support/borril.sock --db /var/lib/fern-support/support.db \
@@ -180,7 +180,7 @@ Export `BORRIL_SOCKET=/run/fern-support/borril.sock` before you start the web ap
 [How Borril works](/docs/concepts/how-borril-works) shows how the two fit together, and [Deploy borrild](/docs/guides/deployment) has a systemd unit, a Docker image and a Compose file.
 
 <Callout type="warn">
-The daemon stores customers' conversations and tool results. Back up the database, and erase a customer's data on request with `agent.delete_user(key)`, or `agent.deleteUser(key)` in TypeScript. See [Upgrades and backups](/docs/guides/upgrades-and-backups) and [Data and privacy](/docs/guides/data-and-privacy).
+The daemon stores customers' conversations and tool results. Back up the database, and erase a customer's data on request with <Language only="python rust">`agent.delete_user(key)`</Language><Language only="typescript">`agent.deleteUser(key)`</Language>. See [Upgrades and backups](/docs/guides/upgrades-and-backups) and [Data and privacy](/docs/guides/data-and-privacy).
 </Callout>
 
 ## The complete files
@@ -199,6 +199,7 @@ from datetime import timedelta
 
 from borril import (
     Agent,
+    Concurrency,
     Permission,
     Profile,
     ResumeDecision,
@@ -276,7 +277,7 @@ def lookup_order(ctx: ToolContext, order_id: str) -> dict:
     return {"order_id": order_id, **order}
 
 
-@tool(permission=Permission.ASK)
+@tool(concurrency=Concurrency.EXCLUSIVE, permission=Permission.ASK)
 def refund_order(ctx: ToolContext, order_id: str, reason: str) -> dict:
     """Refund one of the customer's orders in full. A member of staff approves
     every refund before it runs.
@@ -292,7 +293,7 @@ def refund_order(ctx: ToolContext, order_id: str, reason: str) -> dict:
     return {"order_id": order_id, "refunded_eur": order["total_eur"]}
 
 
-@tool(permission=Permission.ALLOW)
+@tool(concurrency=Concurrency.EXCLUSIVE, permission=Permission.ALLOW)
 async def schedule_follow_up(ctx: ToolContext, order_id: str, hours: float) -> dict:
     """Check a delayed order again later and tell the customer what changed.
 
@@ -345,7 +346,7 @@ async def show(stream) -> Suspended | None:
     return None
 
 
-async def review(session: Session, pending: Suspended) -> None:
+async def review(session: Session, pending: Suspended | None) -> None:
     while pending is not None:
         args = pending.payload["args"]
         question = f"staff> Refund {args['order_id']} ({args['reason']})? [y/N] "
@@ -404,6 +405,7 @@ import { parseArgs } from "node:util";
 
 import {
   Agent,
+  Concurrency,
   type PendingInteraction,
   Permission,
   Profile,
@@ -499,6 +501,7 @@ const refundOrder = tool({
   description:
     "Refund one of the customer's orders in full. A member of staff approves " +
     "every refund before it runs.",
+  concurrency: Concurrency.EXCLUSIVE,
   permission: Permission.ASK,
   params: {
     order_id: s.string('The order number, such as "FF-1001".'),
@@ -517,6 +520,7 @@ const refundOrder = tool({
 const scheduleFollowUp = tool({
   name: "schedule_follow_up",
   description: "Check a delayed order again later and tell the customer what changed.",
+  concurrency: Concurrency.EXCLUSIVE,
   permission: Permission.ALLOW,
   params: {
     order_id: s.string('The delayed order, such as "FF-1002".'),
