@@ -301,7 +301,7 @@ async fn printenv_in_a_child_with_credentials() {
         assert!(live.contains(shown), "{shown} not in {live}");
     }
     rt.shutdown().await;
-    let mut stored = Vec::new();
+    let mut stored = stored_values(&db);
     for entry in std::fs::read_dir(&dir).unwrap().flatten() {
         if entry.file_name().to_string_lossy().starts_with("agent.db") {
             stored.extend(std::fs::read(entry.path()).unwrap());
@@ -320,6 +320,35 @@ async fn printenv_in_a_child_with_credentials() {
     }
     let _ = std::fs::remove_dir_all(&dir);
     println!("masking checked");
+}
+
+fn stored_values(db: &Path) -> Vec<u8> {
+    use rusqlite::types::ValueRef;
+
+    let db = rusqlite::Connection::open(db).unwrap();
+    let tables: Vec<String> = db
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut values = Vec::new();
+    for table in tables {
+        let mut query = db.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let columns = query.column_count();
+        let mut rows = query.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for column in 0..columns {
+                if let ValueRef::Text(value) | ValueRef::Blob(value) = row.get_ref(column).unwrap()
+                {
+                    values.extend_from_slice(value);
+                    values.push(b'\n');
+                }
+            }
+        }
+    }
+    values
 }
 
 async fn seeded(db: &Path) -> borrild::launch::Launched {
