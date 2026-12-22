@@ -19,6 +19,7 @@ import { isDeepStrictEqual } from "node:util";
 import { type Command, HANDLER_TOOL_PREFIX } from "./commands.ts";
 import { isToolResult, type ToolResult } from "./events.ts";
 import { type Limit, limitToWire, type MoneyLimit, usdToWire, wrapUpToWire } from "./limits.ts";
+import { type MethodOptionNames, type OptionNames, refuseUnknownOptions } from "./options.ts";
 import {
   isPlugin,
   isWasmPlugin,
@@ -760,6 +761,73 @@ export interface UpsertTemplateOptions {
   /** Whether sessions keep a notebook, or its settings. Left out, the daemon decides. */
   notebook?: boolean | NotebookConfig | null;
 }
+
+const CONNECTION_NAMES: OptionNames<ConnectionOptions> = {
+  socket: true,
+  hostId: true,
+  role: true,
+  takeover: true,
+  orderedRequests: true,
+  optOutNotifications: true,
+  rpcTimeoutMs: true,
+  streamIdleTimeoutMs: true,
+  streamQueueSize: true,
+  autoReconnect: true,
+  maxReconnectAttempts: true,
+  reconnectTimeoutMs: true,
+  label: true,
+  trustedDaemonUid: true,
+  scope: true,
+  logger: true,
+};
+
+const UPSERT_TEMPLATE_NAMES: OptionNames<UpsertTemplateOptions> = {
+  id: true,
+  model: true,
+  instructions: true,
+  tools: true,
+  skills: true,
+  pinnedSkills: true,
+  fallbackModel: true,
+  utilityModel: true,
+  switchableModels: true,
+  reasoningEffort: true,
+  portId: true,
+  streamMode: true,
+  outputSchema: true,
+  maxStepsPerTurn: true,
+  maxTurnSpendUsd: true,
+  maxTurnModelCalls: true,
+  wrapUpWarningAt: true,
+  wrapUpAllowanceUsd: true,
+  wrapUpSteps: true,
+  wrapUpNoticeAmounts: true,
+  maxSubagentDepth: true,
+  maxContextTokens: true,
+  compactAtTokens: true,
+  idleEvictMs: true,
+  version: true,
+  time: true,
+  plugins: true,
+  subagents: true,
+  manageSubagents: true,
+  commands: true,
+  disabledCommands: true,
+  permissionMode: true,
+  judgeModel: true,
+  purpose: true,
+  basePrompt: true,
+  projectInstructions: true,
+  environment: true,
+  surface: true,
+  notebook: true,
+};
+
+const CONNECTION_METHODS: MethodOptionNames<Omit<BorrilConnection, "subscribe" | `_${string}`>> = {
+  hook: { timeoutMs: true, onError: true },
+  registerHooks: { timeoutMs: true, hookTimeoutsMs: true, onError: true },
+  close: { drainTimeoutMs: true },
+};
 
 /** @internal */
 export interface Definitions {
@@ -1763,6 +1831,7 @@ export abstract class BorrilConnection {
    * @param options Connection settings; every one has a default.
    */
   constructor(options: ConnectionOptions = {}) {
+    refuseUnknownOptions("BorrilClient", options, CONNECTION_NAMES);
     const socket = options.socket ?? null;
     const attempts = options.maxReconnectAttempts ?? null;
     this.scope = options.scope ?? null;
@@ -2008,6 +2077,7 @@ export abstract class BorrilConnection {
     handler: NoInfer<HookHandler<Name>>,
     options: HookOptions = {},
   ): HookHandler<Name> {
+    refuseUnknownOptions("BorrilClient.hook", options, CONNECTION_METHODS.hook);
     checkHookName(name);
     const timeoutMs = options.timeoutMs ?? null;
     const onError = options.onError ?? null;
@@ -2119,6 +2189,7 @@ export abstract class BorrilConnection {
    * @param options How long to wait for running handlers and for a shared daemon.
    */
   async close(options: CloseOptions = {}): Promise<void> {
+    refuseUnknownOptions("BorrilClient.close", options, CONNECTION_METHODS.close);
     this.#opening = null;
     await this.#shutdown(options.drainTimeoutMs);
   }
@@ -2368,6 +2439,7 @@ export abstract class BorrilConnection {
    * ```
    */
   async upsertTemplate(options: UpsertTemplateOptions): Promise<SimpleTemplateRegistration> {
+    refuseUnknownOptions("BorrilClient.upsertTemplate", options, UPSERT_TEMPLATE_NAMES);
     const utilityModel = options.utilityModel ?? null;
     if (utilityModel !== null) {
       this._requireProtocol("utilityModel", SESSION_GRANT_AND_UTILITY_PROTOCOL);
@@ -2481,6 +2553,7 @@ export abstract class BorrilConnection {
     hooks: readonly string[] | null = null,
     options: RegisterHooksOptions = {},
   ): Promise<HooksRegistration> {
+    refuseUnknownOptions("BorrilClient.registerHooks", options, CONNECTION_METHODS.registerHooks);
     const names = hooks === null ? [...this._hooks.keys()].sort() : [...hooks];
     names.forEach(checkHookName);
     const timeouts = { ...Object.fromEntries(this._hookTimeouts), ...options.hookTimeoutsMs };
@@ -2998,9 +3071,11 @@ export abstract class BorrilConnection {
 
   #scopeToWire(): Wire | null {
     if (this.scope === null) return null;
-    return "keys" in this.scope
-      ? { keys: [...this.scope.keys] }
-      : { key_prefix: this.scope.keyPrefix };
+    const { keys, keyPrefix }: { keys?: unknown; keyPrefix?: unknown } = this.scope;
+    const wire: Wire = {};
+    if (keys !== undefined) wire.keys = keys;
+    if (keyPrefix !== undefined) wire.key_prefix = keyPrefix;
+    return wire;
   }
 
   #whileLinking<T>(work: () => Promise<T>): Promise<T> {

@@ -18,6 +18,7 @@ import {
   attachSocketPath,
   type BeforeToolInput,
   type ConnectionOptions,
+  type ConnectionScope,
   principalStorage,
   QueueReader,
   StreamClosed,
@@ -1113,6 +1114,18 @@ describe("the handshake", () => {
     assert.deepEqual(client.reapedOrphans, ["x"]);
     assert.deepEqual(client.serverCapabilities, { features: ["x"] });
     assert.equal(client.negotiatedProtocolVersion, PROTOCOL_VERSION);
+  });
+
+  test("a scope reaches the daemon as it was given", async (t) => {
+    const daemon = await FakeDaemon.start(t);
+    const scopes = [
+      { given: { keys: ["a"], keyPrefix: "b" }, sent: { keys: ["a"], key_prefix: "b" } },
+      { given: { keys: "alice" }, sent: { keys: "alice" } },
+    ];
+    for (const { given, sent } of scopes) {
+      await open(t, daemon, { scope: given as ConnectionScope });
+      assert.deepEqual(daemon.peer().requests[0]?.params.scope, sent);
+    }
   });
 
   test("an unconfirmed scope refuses the connection", async (t) => {

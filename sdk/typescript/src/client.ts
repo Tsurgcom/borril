@@ -16,6 +16,7 @@ import {
 import type { Confirmation } from "./dialogs.ts";
 import { Usage } from "./events.ts";
 import { type MoneyLimit, Profile, usdToWire } from "./limits.ts";
+import { type MethodOptionNames, type OptionNames, refuseUnknownOptions } from "./options.ts";
 import type { ProactiveEvent } from "./proactive.ts";
 import type { Reply } from "./replies.ts";
 import { isSandbox, type Sandbox } from "./sandbox.ts";
@@ -1956,6 +1957,137 @@ export class LiveStream<T> implements AsyncGenerator<T, void, undefined> {
   }
 }
 
+const LOCAL_NAMES: OptionNames<LocalOptions> = {
+  socket: true,
+  borrildBin: true,
+  otelFile: true,
+  hostId: true,
+  rpcTimeoutMs: true,
+  streamIdleTimeoutMs: true,
+  orderedRequests: true,
+  sandbox: true,
+  daemonArgs: true,
+  profile: true,
+  codingSecretPaths: true,
+  logger: true,
+};
+const CONNECT_UDS_NAMES: OptionNames<ConnectUdsOptions> = {
+  hostId: true,
+  role: true,
+  takeover: true,
+  orderedRequests: true,
+  rpcTimeoutMs: true,
+  streamIdleTimeoutMs: true,
+  autoReconnect: true,
+  maxReconnectAttempts: true,
+  reconnectTimeoutMs: true,
+  label: true,
+  trustedDaemonUid: true,
+  scope: true,
+  logger: true,
+};
+const ATTACH_NAMES: OptionNames<AttachOptions> = {
+  readOnly: true,
+  label: true,
+  rpcTimeoutMs: true,
+  logger: true,
+};
+
+const PAGE_NAMES: OptionNames<PageOptions> = { afterSeq: true, limit: true };
+const ROUTING_NAMES: OptionNames<TurnRouting> = {
+  subscribeDeltas: true,
+  streamId: true,
+  deliver: true,
+};
+const EXTRAS_NAMES: OptionNames<MessageExtras> = { attachments: true, hostTruth: true };
+const TURN_STREAM_NAMES: OptionNames<TurnStreamOptions> = {
+  signal: true,
+  subscribeDeltas: true,
+  idleTimeoutMs: true,
+};
+
+const CLIENT_METHODS: MethodOptionNames<
+  Omit<BorrilClient, Exclude<keyof BorrilConnection, "subscribe"> | `_${string}`>
+> = {
+  registryList: { include: true },
+  listInstances: {
+    templateId: true,
+    lifecycle: true,
+    residentOnly: true,
+    limit: true,
+    offset: true,
+    key: true,
+  },
+  instanceHistory: PAGE_NAMES,
+  queryTraces: {
+    instanceId: true,
+    rootTurnId: true,
+    turnId: true,
+    eventType: true,
+    sinceMs: true,
+    untilMs: true,
+    afterId: true,
+    limit: true,
+  },
+  metricsSummary: {
+    instanceId: true,
+    templateId: true,
+    rootTurnId: true,
+    sinceMs: true,
+    untilMs: true,
+    groupBy: true,
+  },
+  getArtifact: { byteOffset: true, maxBytes: true },
+  listArtifacts: { turnId: true, limit: true },
+  dispatch: { ...ROUTING_NAMES, ...EXTRAS_NAMES, idempotencyKey: true },
+  dispatchLine: { ...ROUTING_NAMES, idempotencyKey: true },
+  commandList: { templateId: true, instanceId: true },
+  undo: { turns: true },
+  restoreFiles: { to: true, dryRun: true, force: true },
+  edit: { ...ROUTING_NAMES, ...EXTRAS_NAMES },
+  subscribe: {
+    afterSeq: true,
+    turnId: true,
+    subscribeDeltas: true,
+    untilTerminal: true,
+    streamId: true,
+  },
+  watch: { signal: true },
+  subscribeStream: {
+    afterSeq: true,
+    turnId: true,
+    subscribeDeltas: true,
+    untilTerminal: true,
+    signal: true,
+    idleTimeoutMs: true,
+    snapshot: true,
+  },
+  dispatchStream: { ...TURN_STREAM_NAMES, ...EXTRAS_NAMES, idempotencyKey: true },
+  waitTurn: { afterSeq: true, pollIntervalMs: true, timeoutMs: true },
+  cancel: { scope: true, turnId: true },
+  resume: { ...ROUTING_NAMES, idempotencyKey: true },
+  resumeStream: TURN_STREAM_NAMES,
+  eventsSince: PAGE_NAMES,
+  scheduleCreate: { at: true, delay: true, every: true, portId: true },
+  subagentResume: { timeoutMs: true, message: true },
+  subagentAnswer: { timeoutMs: true },
+  setTemplatePermissionMode: { judgeModel: true },
+  addPermissionRule: { scope: true },
+  removePermissionRule: { scope: true },
+  suggestRule: { interactionId: true },
+  switchModel: { confirm: true, effort: true },
+  resetModel: { confirm: true },
+  instanceCompact: { instructions: true },
+  proactiveCheck: { context: true, force: true },
+  notebookPut: { pinned: true, expectedRev: true },
+  notebookList: { prefix: true },
+  vaultRecall: { limit: true },
+};
+
+function checkOptions(method: keyof typeof CLIENT_METHODS, options: unknown): void {
+  refuseUnknownOptions(`BorrilClient.${method}`, options, CLIENT_METHODS[method]);
+}
+
 const AsyncFunction = (async () => undefined).constructor;
 const STREAM_METHODS: ReadonlySet<PropertyKey> = new Set([
   "watch",
@@ -1992,6 +2124,9 @@ function streamActingAs<T>(
  * {@link BorrilClient.local} for a private daemon, {@link BorrilClient.connectUds} or
  * {@link attach} for a running one, or construct it with a socket path, then call `connect()`.
  *
+ * An options object with a name that does not exist, such as a misspelled one, is refused with a
+ * `TypeError` before anything is sent.
+ *
  * @example
  * ```ts
  * const client = BorrilClient.local();
@@ -2018,6 +2153,7 @@ export class BorrilClient extends BorrilConnection {
    * @throws {BorrilNotFoundError} No `borrild` binary was found.
    */
   static local(db: string | URL = ":memory:", options: LocalOptions = {}): BorrilClient {
+    refuseUnknownOptions("BorrilClient.local", options, LOCAL_NAMES);
     const args = daemonArgs(
       options.sandbox,
       options.daemonArgs ?? [],
@@ -2065,6 +2201,7 @@ export class BorrilClient extends BorrilConnection {
     socketPath: string | URL | null = null,
     options: ConnectUdsOptions = {},
   ): BorrilClient {
+    refuseUnknownOptions("BorrilClient.connectUds", options, CONNECT_UDS_NAMES);
     return new BorrilClient({
       ...options,
       socket: socketPath,
@@ -2156,6 +2293,7 @@ export class BorrilClient extends BorrilConnection {
   async registryList(
     options: { include?: readonly RegistrySection[] | null } = {},
   ): Promise<RegistryListing> {
+    checkOptions("registryList", options);
     const params: Wire = {};
     setGiven(params, "include", options.include);
     return registryListing(await this._rpc("registry.list", params));
@@ -2171,6 +2309,7 @@ export class BorrilClient extends BorrilConnection {
    * @throws {BorrilRpcError} The daemon rejected the request.
    */
   async listInstances(options: ListInstancesOptions = {}): Promise<InstanceState[]> {
+    checkOptions("listInstances", options);
     const params: Wire = {
       resident_only: options.residentOnly ?? false,
       limit: options.limit ?? 100,
@@ -2194,6 +2333,7 @@ export class BorrilClient extends BorrilConnection {
    * @throws {BorrilRpcError} The daemon rejected the request, for example an invalid instance id.
    */
   async instanceHistory(instanceId: string, options: PageOptions = {}): Promise<HistoryPage> {
+    checkOptions("instanceHistory", options);
     return HistoryPage.fromWire(
       await this._rpc("instance.history", {
         instance_id: instanceId,
@@ -2211,6 +2351,7 @@ export class BorrilClient extends BorrilConnection {
    * @throws {BorrilRpcError} The daemon rejected the request.
    */
   async queryTraces(filter: TraceFilter = {}): Promise<TracePage> {
+    checkOptions("queryTraces", filter);
     const params: Wire = { limit: filter.limit ?? 100 };
     setGiven(params, "instance_id", filter.instanceId);
     setGiven(params, "root_turn_id", filter.rootTurnId);
@@ -2234,6 +2375,7 @@ export class BorrilClient extends BorrilConnection {
    * @throws {BorrilRpcError} The daemon rejected the request.
    */
   async metricsSummary(filter: MetricsFilter = {}): Promise<MetricsSummary> {
+    checkOptions("metricsSummary", filter);
     const params: Wire = {};
     setGiven(params, "instance_id", filter.instanceId);
     setGiven(params, "template_id", filter.templateId);
@@ -2260,6 +2402,7 @@ export class BorrilClient extends BorrilConnection {
    * @throws {BorrilRpcError} The daemon rejected the request.
    */
   async getArtifact(artifactId: string, options: GetArtifactOptions = {}): Promise<ArtifactLookup> {
+    checkOptions("getArtifact", options);
     const reply = await this._rpc("artifact.get", {
       artifact_id: artifactId,
       byte_offset: options.byteOffset ?? 0,
@@ -2283,6 +2426,7 @@ export class BorrilClient extends BorrilConnection {
     instanceId: string,
     options: ListArtifactsOptions = {},
   ): Promise<ArtifactSummary[]> {
+    checkOptions("listArtifacts", options);
     const params: Wire = { instance_id: instanceId, limit: options.limit ?? 100 };
     setGiven(params, "turn_id", options.turnId);
     return objects(await this._rpc("artifact.list", params), "artifacts").map(artifactSummary);
@@ -2321,6 +2465,7 @@ export class BorrilClient extends BorrilConnection {
     payload: unknown,
     options: DispatchOptions = {},
   ): Promise<string> {
+    checkOptions("dispatch", options);
     const params: Wire = {
       instance_id: instanceId,
       port_id: port,
@@ -2355,6 +2500,7 @@ export class BorrilClient extends BorrilConnection {
     text: string,
     options: DispatchLineOptions = {},
   ): Promise<LineResult> {
+    checkOptions("dispatchLine", options);
     const params: Wire = {
       instance_id: instanceId,
       port_id: port,
@@ -2381,6 +2527,7 @@ export class BorrilClient extends BorrilConnection {
    * @throws {BorrilRpcError} Neither was given, or the template is not registered.
    */
   async commandList(options: CommandListOptions = {}): Promise<CommandInfo[]> {
+    checkOptions("commandList", options);
     const params: Wire = {};
     setGiven(params, "template_id", options.templateId);
     setGiven(params, "instance_id", options.instanceId);
@@ -2413,6 +2560,7 @@ export class BorrilClient extends BorrilConnection {
    * @throws {BorrilRpcError} The turns cannot be undone now.
    */
   async undo(instanceId: string, options: UndoOptions = {}): Promise<UndoReport> {
+    checkOptions("undo", options);
     return undoReport(
       await this._rpc("instance.undo", { instance_id: instanceId, turns: options.turns ?? 1 }),
     );
@@ -2455,6 +2603,7 @@ export class BorrilClient extends BorrilConnection {
    *   checkpoint (`"not_found"`), or checkpoints are unavailable (`"unavailable"`).
    */
   async restoreFiles(instanceId: string, options: RestoreFilesOptions = {}): Promise<RestorePlan> {
+    checkOptions("restoreFiles", options);
     const params: Wire = { instance_id: instanceId, dry_run: options.dryRun ?? false };
     if (options.to) {
       params.to = { turn_id: options.to.turnId, side: options.to.side };
@@ -2483,6 +2632,7 @@ export class BorrilClient extends BorrilConnection {
     payload: unknown,
     options: EditTurnOptions = {},
   ): Promise<EditResult> {
+    checkOptions("edit", options);
     const params: Wire = {
       instance_id: instanceId,
       turn_id: turnId,
@@ -2510,6 +2660,7 @@ export class BorrilClient extends BorrilConnection {
    *   and invalid cursor codes.
    */
   async subscribe(instanceId: string, options: SubscribeOptions = {}): Promise<Subscription> {
+    checkOptions("subscribe", options);
     const params: Wire = {
       instance_id: instanceId,
       after_seq: options.afterSeq ?? 0,
@@ -2545,6 +2696,7 @@ export class BorrilClient extends BorrilConnection {
     instanceId: string,
     options: AbortOptions = {},
   ): AsyncGenerator<WatchEvent, void, undefined> {
+    checkOptions("watch", options);
     return new LiveStream(options.signal, (halt) => this.#watch(instanceId, halt));
   }
 
@@ -2642,6 +2794,7 @@ export class BorrilClient extends BorrilConnection {
     instanceId: string,
     options: SubscribeStreamOptions = {},
   ): AsyncGenerator<BorrilEvent, void, undefined> {
+    checkOptions("subscribeStream", options);
     return new LiveStream(options.signal, (halt) =>
       this.#subscribeStream(instanceId, options, halt),
     );
@@ -2787,6 +2940,7 @@ export class BorrilClient extends BorrilConnection {
     payload: unknown,
     options: DispatchStreamOptions = {},
   ): AsyncGenerator<BorrilEvent, void, undefined> {
+    checkOptions("dispatchStream", options);
     return new LiveStream(options.signal, (halt) =>
       this.#turnStream(
         instanceId,
@@ -2849,6 +3003,7 @@ export class BorrilClient extends BorrilConnection {
     turnId: string,
     options: WaitTurnOptions = {},
   ): Promise<EventRecord> {
+    checkOptions("waitTurn", options);
     const deadline = performance.now() + (options.timeoutMs ?? 120_000);
     let cursor = options.afterSeq ?? 0;
     while (true) {
@@ -2891,6 +3046,7 @@ export class BorrilClient extends BorrilConnection {
    * @throws {BorrilRpcError} The daemon rejected the request.
    */
   async cancel(instanceId: string, options: CancelTurnOptions = {}): Promise<CancelResult> {
+    checkOptions("cancel", options);
     const params: Wire = { instance_id: instanceId, scope: options.scope ?? "tree" };
     setGiven(params, "turn_id", options.turnId);
     return CancelResult.fromWire(await this._rpc("instance.cancel", params));
@@ -2922,6 +3078,7 @@ export class BorrilClient extends BorrilConnection {
     decision: ResumeDecision,
     options: ResumeTurnOptions = {},
   ): Promise<ResumeResult> {
+    checkOptions("resume", options);
     if (decision.forSession) {
       this._requireProtocol("ResumeDecision.approveForSession", SESSION_GRANT_AND_UTILITY_PROTOCOL);
     }
@@ -2959,6 +3116,7 @@ export class BorrilClient extends BorrilConnection {
     decision: ResumeDecision,
     options: TurnStreamOptions = {},
   ): AsyncGenerator<BorrilEvent, void, undefined> {
+    checkOptions("resumeStream", options);
     return new LiveStream(options.signal, (halt) =>
       this.#turnStream(
         instanceId,
@@ -3002,6 +3160,7 @@ export class BorrilClient extends BorrilConnection {
    *   longer stored, `CURSOR_INVALID_CODE` when it is past `latestSeq`, or another refusal.
    */
   async eventsSince(instanceId: string, options: PageOptions = {}): Promise<EventPage> {
+    checkOptions("eventsSince", options);
     return EventPage.fromWire(
       await this._rpc("instance.events_since", {
         instance_id: instanceId,
@@ -3081,6 +3240,7 @@ export class BorrilClient extends BorrilConnection {
     message: unknown,
     options: ScheduleCreateOptions = {},
   ): Promise<Schedule> {
+    checkOptions("scheduleCreate", options);
     const params: Wire = {
       template_id: templateId,
       key,
@@ -3150,6 +3310,7 @@ export class BorrilClient extends BorrilConnection {
     subagentId: string,
     options: SubagentResumeOptions = {},
   ): Promise<SubagentResult> {
+    checkOptions("subagentResume", options);
     const params: Wire = { template_id: templateId, key, subagent_id: subagentId };
     setGiven(params, "message", options.message);
     return SubagentResult.fromWire(
@@ -3180,6 +3341,7 @@ export class BorrilClient extends BorrilConnection {
     decision: ResumeDecision,
     options: SubagentWaitOptions = {},
   ): Promise<SubagentResult> {
+    checkOptions("subagentAnswer", options);
     if (decision.forSession) {
       throw new BorrilValueError("a subagent's approval can't grant a tool for the session");
     }
@@ -3325,6 +3487,7 @@ export class BorrilClient extends BorrilConnection {
     mode: PermissionMode,
     options: TemplatePermissionModeOptions = {},
   ): Promise<void> {
+    checkOptions("setTemplatePermissionMode", options);
     await this._rpc("template.set_permission_mode", {
       template_id: templateId,
       mode: permissionMode(mode),
@@ -3355,6 +3518,7 @@ export class BorrilClient extends BorrilConnection {
     rule: string,
     options: PermissionRuleOptions = {},
   ): Promise<boolean> {
+    checkOptions("addPermissionRule", options);
     const reply = await this._rpc("instance.add_permission_rule", {
       template_id: templateId,
       key,
@@ -3381,6 +3545,7 @@ export class BorrilClient extends BorrilConnection {
     rule: string,
     options: PermissionRuleOptions = {},
   ): Promise<boolean> {
+    checkOptions("removePermissionRule", options);
     const reply = await this._rpc("instance.remove_permission_rule", {
       template_id: templateId,
       key,
@@ -3422,6 +3587,7 @@ export class BorrilClient extends BorrilConnection {
     args: unknown,
     options: SuggestRuleOptions = {},
   ): Promise<string | null> {
+    checkOptions("suggestRule", options);
     const params: Wire = {
       template_id: templateId,
       key,
@@ -3471,6 +3637,7 @@ export class BorrilClient extends BorrilConnection {
     model: string,
     options: SwitchModelOptions = {},
   ): Promise<ModelSwitch> {
+    checkOptions("switchModel", options);
     const params: Wire = { template_id: templateId, key, model };
     if (options.effort !== undefined && options.effort !== null) {
       params.effort = reasoningEffort(options.effort);
@@ -3520,6 +3687,7 @@ export class BorrilClient extends BorrilConnection {
     key: string,
     options: ConfirmOptions = {},
   ): Promise<ModelSwitch> {
+    checkOptions("resetModel", options);
     const params: Wire = { template_id: templateId, key };
     setGiven(params, "confirm", options.confirm?.toWire());
     return modelSwitch(await this._rpc("instance.reset_model", params));
@@ -3644,6 +3812,7 @@ export class BorrilClient extends BorrilConnection {
     key: string,
     options: CompactOptions = {},
   ): Promise<CompactionReport> {
+    checkOptions("instanceCompact", options);
     const params: Wire = { template_id: templateId, key };
     setGiven(params, "instructions", options.instructions);
     return compactionReportFromWire(
@@ -3668,6 +3837,7 @@ export class BorrilClient extends BorrilConnection {
     key: string,
     options: ProactiveCheckOptions = {},
   ): Promise<ProactiveCheck> {
+    checkOptions("proactiveCheck", options);
     const params: Wire = { template_id: templateId, key };
     setGiven(params, "context", options.context);
     if (options.force) {
@@ -3804,6 +3974,7 @@ export class BorrilClient extends BorrilConnection {
     content: string,
     options: NotebookPutOptions = {},
   ): Promise<NotebookDoc> {
+    checkOptions("notebookPut", options);
     const params: Wire = {
       instance_id: instanceId,
       path,
@@ -3839,6 +4010,7 @@ export class BorrilClient extends BorrilConnection {
     instanceId: string,
     options: NotebookListOptions = {},
   ): Promise<NotebookEntry[]> {
+    checkOptions("notebookList", options);
     const params: Wire = { instance_id: instanceId };
     setGiven(params, "prefix", options.prefix);
     const reply = await this._rpc("notebook.list", params);
@@ -3905,6 +4077,7 @@ export class BorrilClient extends BorrilConnection {
     query: string,
     options: VaultRecallOptions = {},
   ): Promise<VaultEntry[]> {
+    checkOptions("vaultRecall", options);
     const reply = await this._rpc("vault.recall", {
       instance_id: instanceId,
       query,
@@ -3949,6 +4122,7 @@ export class BorrilClient extends BorrilConnection {
  * ```
  */
 export function attach(dbPath: string | URL, options: AttachOptions = {}): BorrilClient {
+  refuseUnknownOptions("attach", options, ATTACH_NAMES);
   return new BorrilClient({
     socket: attachSocketPath(dbPath),
     hostId: `attach-${process.pid}`,

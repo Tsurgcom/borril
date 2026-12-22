@@ -2105,6 +2105,86 @@ describe("actingAs", () => {
   });
 });
 
+describe("unknown options", () => {
+  const unknown = { nonsense: "secret" } as object;
+
+  test("every request method refuses them before it sends anything", async () => {
+    const { client, calls } = stub();
+    const approve = ResumeDecision.approve();
+    const requests: Record<string, () => Promise<unknown>> = {
+      registryList: () => client.registryList(unknown),
+      listInstances: () => client.listInstances(unknown),
+      instanceHistory: () => client.instanceHistory(ALICE, unknown),
+      queryTraces: () => client.queryTraces(unknown),
+      metricsSummary: () => client.metricsSummary(unknown),
+      getArtifact: () => client.getArtifact("a", unknown),
+      listArtifacts: () => client.listArtifacts(ALICE, unknown),
+      dispatch: () => client.dispatch(ALICE, "chat", "hi", unknown),
+      dispatchLine: () => client.dispatchLine(ALICE, "chat", "hi", unknown),
+      commandList: () => client.commandList(unknown),
+      undo: () => client.undo(ALICE, unknown),
+      restoreFiles: () => client.restoreFiles(ALICE, unknown),
+      edit: () => client.edit(ALICE, "t1", "chat", "hi", unknown),
+      subscribe: () => client.subscribe(ALICE, unknown),
+      waitTurn: () => client.waitTurn(ALICE, "t1", unknown),
+      cancel: () => client.cancel(ALICE, unknown),
+      resume: () => client.resume(ALICE, "i1", approve, unknown),
+      eventsSince: () => client.eventsSince(ALICE, unknown),
+      scheduleCreate: () => client.scheduleCreate("bot", "alice", "hi", unknown),
+      subagentResume: () => client.subagentResume("bot", "alice", "s1", unknown),
+      subagentAnswer: () => client.subagentAnswer("bot", "alice", "s1", "i1", approve, unknown),
+      setTemplatePermissionMode: () => client.setTemplatePermissionMode("bot", "ask", unknown),
+      addPermissionRule: () => client.addPermissionRule("bot", "alice", "r", unknown),
+      removePermissionRule: () => client.removePermissionRule("bot", "alice", "r", unknown),
+      suggestRule: () => client.suggestRule("bot", "alice", "t", {}, unknown),
+      switchModel: () => client.switchModel("bot", "alice", "m", unknown),
+      resetModel: () => client.resetModel("bot", "alice", unknown),
+      instanceCompact: () => client.instanceCompact("bot", "alice", unknown),
+      proactiveCheck: () => client.proactiveCheck("bot", "alice", unknown),
+      notebookPut: () => client.notebookPut(ALICE, "p", "c", unknown),
+      notebookList: () => client.notebookList(ALICE, unknown),
+      vaultRecall: () => client.vaultRecall(ALICE, "q", unknown),
+      registerHooks: () => client.registerHooks([], unknown),
+      upsertTemplate: () => client.upsertTemplate({ id: "bot", model: "m", ...unknown }),
+      close: () => client.close(unknown),
+    };
+    for (const [method, request] of Object.entries(requests)) {
+      await assert.rejects(request, (error) => {
+        assert.ok(error instanceof TypeError, method);
+        assert.ok(error.message.startsWith(`BorrilClient.${method} has no option 'nonsense'`));
+        assert.ok(!error.message.includes("secret"));
+        return true;
+      });
+    }
+    assert.deepEqual(calls, []);
+  });
+
+  test("streams, hooks and constructors refuse them at once", () => {
+    const { client } = stub();
+    const approve = ResumeDecision.approve();
+    const calls: Record<string, () => unknown> = {
+      "BorrilClient.watch": () => client.watch(ALICE, unknown),
+      "BorrilClient.subscribeStream": () => client.subscribeStream(ALICE, unknown),
+      "BorrilClient.dispatchStream": () => client.dispatchStream(ALICE, "chat", "hi", unknown),
+      "BorrilClient.resumeStream": () => client.resumeStream(ALICE, "i1", approve, unknown),
+      "BorrilClient.hook": () => client.hook("after_compact", () => null, unknown),
+      "BorrilClient.local": () => BorrilClient.local(":memory:", unknown),
+      "BorrilClient.connectUds": () => BorrilClient.connectUds("/tmp/x.sock", unknown),
+      BorrilClient: () => new BorrilClient(unknown),
+      attach: () => attach("/tmp/x.db", unknown),
+    };
+    for (const [owner, call] of Object.entries(calls)) {
+      assert.throws(call, (error) => {
+        assert.ok(error instanceof TypeError, owner);
+        return error.message.startsWith(`${owner} has no option 'nonsense'`);
+      });
+    }
+    assert.throws(() => new BorrilClient({ rpcTimeout: 5 } as object), {
+      message: "BorrilClient has no option 'rpcTimeout'; did you mean 'rpcTimeoutMs'?",
+    });
+  });
+});
+
 describe("callbacks", () => {
   test("late callbacks receive what arrived before them, once", async () => {
     const { client } = stub();
