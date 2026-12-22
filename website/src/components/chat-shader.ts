@@ -27,22 +27,32 @@ float beat(float cycles) {
 }
 
 float activity(float lat, float turn) {
-  float land = textureLod(uMap, vec2(turn, lat / PI + 0.5), 0.0).r;
   float lon = turn * 2.0 * PI;
+  float region = 0.5 + 0.25 * sin(9.0 * lon + 3.0 * sin(7.0 * lat)) + 0.25 * sin(13.0 * lat + 2.0 * sin(5.0 * lon));
   float day = 0.5 + 0.5 * sin(lon - 1.1 * sin(lat) + 2.0 - beat(3.0));
-  float a = 0.5 + 0.5 * sin(3.0 * lon + 5.0 * lat + 4.0 * land - beat(29.0));
-  float b = 0.5 + 0.5 * sin(2.0 * lon - 8.0 * lat + 5.0 * land + 2.0 + beat(23.0));
-  float fronts = pow(a, 9.0) + pow(b, 9.0);
-  return clamp(0.08 + land * (0.5 + 0.55 * day) + fronts * (0.16 + 0.6 * land), 0.0, 1.0);
+  float a = 0.5 + 0.5 * sin(3.0 * lon + 5.0 * lat + 2.0 * region - beat(29.0));
+  float b = 0.5 + 0.5 * sin(2.0 * lon - 8.0 * lat + 3.0 * region + 2.0 + beat(23.0));
+  float fronts = pow(a, 7.0) + pow(b, 7.0);
+  return clamp(0.12 + region * (0.25 + 0.4 * day) + 0.6 * fronts, 0.0, 1.0);
+}
+
+bool standing(int row, int col, int cells) {
+  ivec2 size = textureSize(uLand, 0);
+  ivec2 at = ivec2(((2 * col + 1) * size.x) / (2 * cells), ((2 * row + 1) * size.y) / (2 * uRowCount));
+  return texelFetch(uLand, at, 0).r > 0.5;
+}
+
+float arrived(float away, float order) {
+  return clamp((uFront - away) / (0.3 * uFront) - order, 0.0, 1.0);
 }
 `;
 
 const chat = `
 const float LINE = 21.0;
-const float LOG_TOP = 8.0;
-const float LOG_BOTTOM = 646.0;
-const float FIELD_TOP = 658.0;
-const float FIELD_Y = 678.0;
+const float LOG_TOP = 60.0;
+const float LOG_BOTTOM = 556.0;
+const float FIELD_TOP = 568.0;
+const float FIELD_Y = 588.0;
 const float SEND_X = 304.0;
 
 vec4 item(int chat, int i, int part) {
@@ -56,11 +66,14 @@ float cover(vec2 p, vec2 b, float r, float inset, vec2 foot) {
   return clamp(0.5 - (d + inset) / length(g * foot), 0.0, 1.0);
 }
 
-float stroke(vec2 p, vec2 a, vec2 b, float px) {
+float apart(vec2 p, vec2 a, vec2 b) {
   vec2 pa = p - a;
   vec2 ba = b - a;
-  float d = length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0));
-  return clamp(0.5 - (d - 0.67) / px, 0.0, 1.0);
+  return length(pa - ba * clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0));
+}
+
+float stroke(vec2 p, vec2 a, vec2 b, float px) {
+  return clamp(0.5 - (apart(p, a, b) - 0.67) / px, 0.0, 1.0);
 }
 
 float inked(vec2 origin, vec2 at, float lod) {
@@ -123,6 +136,49 @@ vec3 message(vec3 col, vec2 q, float y, int chat, int last, float s, float px, f
   return col;
 }
 
+vec3 bar(vec3 col, vec2 q, int chat, int count, float glow, float open, vec2 foot, float px, float close, float lod) {
+  vec2 p = q - vec2(168.0, 32.0);
+  float d = length(p);
+  float r = max(20.0, 2.0 * px);
+  if (q.y > 80.0 && d > r + px) return col;
+
+  vec2 side = vec2(q.x < 168.0 ? q.x - 32.0 : q.x - 304.0, q.y - 32.0);
+  float disc = cover(side, vec2(20.0), 20.0, 0.0, foot);
+  if (disc > 0.0) {
+    col = mix(col, mix(uLine, uBg, cover(side, vec2(20.0), 20.0, 1.0, foot)), disc);
+    float arrow = min(apart(side, vec2(2.5, 5.0), vec2(-2.5, 0.0)), apart(side, vec2(-2.5, 0.0), vec2(2.5, -5.0))) - 0.833;
+    float dots = length(vec2(min(abs(side.x), abs(abs(side.x) - 5.833)), side.y)) - 1.667;
+    col = mix(col, uSecondaryFg, clamp(0.5 - (q.x < 168.0 ? arrow : dots) / px, 0.0, 1.0) * close);
+  }
+
+  vec4 orb = item(chat, count, 1);
+  vec4 name = item(chat, count, 2);
+  col = mix(col, uPrimary, 0.4 * glow * open * clamp((30.0 - d) / 12.0, 0.0, 1.0));
+  float ball = clamp(0.5 - (d - r) / px, 0.0, 1.0) * open;
+  if (ball > 0.0) {
+    float t = length(p * 20.0 / r - orb.xy) / 34.0;
+    vec3 body = t < 0.45
+      ? mix(mix(uPrimary, uShine, 0.75), uPrimary, t / 0.45)
+      : mix(uPrimary, mix(uPrimary, uShade, orb.z), min(1.0, (t - 0.45) / 0.55));
+    float ring = clamp(1.0 - abs(d * 20.0 / r - orb.w) / 1.5, 0.0, 1.0);
+    body = mix(body, uShine, 0.45 * ring);
+    col = mix(col, mix(uPrimary, body, smoothstep(6.0, 2.0, px)), ball);
+  }
+
+  vec2 b = q - vec2(168.0, 57.0);
+  vec2 pill = vec2(name.w * 0.5, 11.0);
+  float plate = cover(b, pill, 11.0, 0.0, foot) * open * smoothstep(5.0, 2.5, px);
+  if (plate > 0.0) {
+    vec3 face = mix(uLine, uBg, cover(b, pill, 11.0, 1.0, foot));
+    vec2 at = b + pill - vec2(10.0, 1.0);
+    if (at.x > -1.0 && at.x < name.z + 1.0 && at.y > 0.0 && at.y < 20.0) {
+      face = mix(face, uSecondaryFg, inked(name.xy, at, lod));
+    }
+    col = mix(col, face, plate);
+  }
+  return col;
+}
+
 vec3 phone(vec2 q, int chat, float s, vec2 foot, vec4 grad, float px, out float busy) {
   vec4 look = texelFetch(uLookup, ivec2(int(s / uLookupSeconds), chat), 0) * 255.0;
   int now = int(look.r + 0.5);
@@ -158,8 +214,11 @@ vec3 phone(vec2 q, int chat, float s, vec2 foot, vec4 grad, float px, out float 
       far = mix(far, c.r > c.g ? uPrimaryFg : uSecondaryFg, c.b);
     }
     if (close > 0.0) near = message(near, q, y, chat, typing ? now - 1 : now, s, px, lod);
-    col = mix(col, mix(far, near, close), open * clamp((q.y - LOG_TOP) / 40.0, 0.0, 1.0));
+    col = mix(col, mix(far, near, close), open * clamp((q.y - LOG_TOP) / 44.0, 0.0, 1.0));
   }
+
+  float work = when.x < 0.5 ? clamp((s - when.z) / 0.4, 0.0, 1.0) : 1.0 - clamp((s - when.w) / 0.4, 0.0, 1.0);
+  col = bar(col, q, chat, count, 0.45 + work * (0.3 + 0.25 * sin(s * 2.4)), open, foot, px, close, lod);
 
   vec2 f = q - vec2(168.0, FIELD_Y);
   float field = cover(f, vec2(156.0, 20.0), 20.0, 0.0, foot);
@@ -186,7 +245,7 @@ vec3 phone(vec2 q, int chat, float s, vec2 foot, vec4 grad, float px, out float 
 `;
 
 const main = `
-float dots(float rowAt, float turn, float lit, vec2 foot, vec4 grad, float cosI) {
+float dots(float rowAt, float turn, float away, float lit, vec2 foot, vec4 grad, float cosI) {
   float gap = 4.8 * uScale;
   float row0 = clamp(floor(rowAt), 0.0, float(uRowCount - 1));
   float arc0 = uWidth / float(cellsIn(int(row0)));
@@ -200,6 +259,7 @@ float dots(float rowAt, float turn, float lit, vec2 foot, vec4 grad, float cosI)
   float k = floor((colAt - 0.5) / size.x + 0.5);
   int col = int(k * size.x);
   col = col >= cells ? col - cells : col;
+  if (!standing(row, col, cells)) return 0.0;
   vec2 off = vec2((colAt - 0.5 - k * size.x) * uWidth / float(cells), -(rowAt - 0.5 - j * size.y) * uPitch.y);
   float det = grad.x * grad.w - grad.y * grad.z;
   vec2 px = vec2(off.x * grad.w - off.y * grad.z, off.y * grad.x - off.x * grad.y) / (abs(det) + 1e-6);
@@ -211,14 +271,19 @@ float dots(float rowAt, float turn, float lit, vec2 foot, vec4 grad, float cosI)
   float pulse = 0.5 + 0.5 * sin(beat(floor(24.0 + 90.0 * g)) + h * 40.0);
   float on = smoothstep(h * 0.95, h * 0.95 + 0.22, lit);
   float glow = on * (0.35 + 0.65 * pulse) * (0.5 + 0.5 * g);
-  float r = gap * (0.13 + 0.3 * glow) * sqrt(keep);
-  float spot = clamp(r - length(px) + 0.5, 0.0, 1.0) * min(1.0, r) * (0.3 + 0.7 * glow);
+  float r = gap * (0.17 + 0.28 * glow) * sqrt(keep) * arrived(away, h);
+  float spot = clamp(r - length(px) + 0.5, 0.0, 1.0) * min(1.0, r) * (0.4 + 0.6 * glow);
   return mix(0.1 + lit * 0.4, spot, smoothstep(0.03, 0.09, cosI));
+}
+
+float pop(float p) {
+  float k = p - 1.0;
+  return p >= 1.0 ? 1.0 : 0.6 + 0.4 * (1.0 + 2.7 * k * k * k + 1.7 * k * k);
 }
 
 void main() {
   float unit = 2.0 * uTanHalf / uRes.y;
-  vec2 at = (gl_FragCoord.xy - 0.5 * uRes) * unit;
+  vec2 at = (gl_FragCoord.xy - uMiddle) * unit;
   vec3 ray = uForward + uRight * at.x + uUp * at.y;
   float stretch = length(ray);
   vec3 d = ray / stretch;
@@ -233,6 +298,12 @@ void main() {
   float t = c / max(sqrt(max(b * b - c, 0.0)) - b, 1e-3);
   vec3 n = normalize(uPos + d * t);
   float cosI = clamp(-dot(d, n), 0.02, 1.0);
+  float away = length(n - uHomeAt) * uR;
+  float veil = arrived(away, 0.0);
+  if (veil <= 0.0 && away > uPhone.y) {
+    outColor = vec4(0.0);
+    return;
+  }
 
   vec3 east = normalize(vec3(n.z, 0.0, -n.x));
   vec3 north = cross(n, east);
@@ -246,27 +317,45 @@ void main() {
 
   float ring = length(n.xz);
   float lat = uLat.x + asin(clamp(n.y * uLat.z - ring * uLat.y, -1.0, 1.0));
-  float rowAt = uRowAt + (lat - uLat.x) / uRowAngle;
-  float turn = fract(atan(n.x, n.z) / (2.0 * PI) + uTurn);
-  int row = clamp(int(floor(rowAt)), 0, uRowCount - 1);
+  float rowIn = uRowAt.y + (lat - uLat.x) / uRowAngle;
+  float turned = atan(n.x, n.z) / (2.0 * PI);
+  float turn = fract(turned + uTurn.x + uTurn.y);
+  int row = clamp(int(uRowAt.x) + int(floor(rowIn)), 0, uRowCount - 1);
   int cells = cellsIn(row);
-  float colAt = turn * float(cells);
-  int col = min(int(floor(colAt)), cells - 1);
+  float first = uTurn.x * float(cells);
+  float colIn = fract(first) + (uTurn.y + turned) * float(cells);
+  int col = (int(floor(first)) + int(floor(colIn)) + 2 * cells) % cells;
   float arc = uWidth * ring / float(cells);
-  vec2 q = vec2((colAt - float(col) - 0.5) * arc, (0.5 - fract(rowAt)) * uPitch.y) + uPhone * 0.5;
+  vec2 p = vec2((fract(colIn) - 0.5) * arc, (0.5 - fract(rowIn)) * uPitch.y);
 
   vec2 cellPx = vec2(arc, uPitch.y) / foot / uScale;
   float size = min(cellPx.x, cellPx.y);
-  float lit = activity(lat, turn);
   float deep = smoothstep(90.0, 14.0, cellPx.x);
   float rim = pow(1.0 - cosI, 1.6);
-  vec3 ground = mix(uBg, uGround, deep * (0.3 + 0.7 * rim));
-  float detail = smoothstep(3.5, 8.0, size);
-  vec3 color = ground;
-  if (detail > 0.0) {
-    float body = cover(q - uPhone * 0.5, uPhone * 0.5, 32.0, 0.0, foot);
+  vec2 map = vec2(turn, lat / PI + 0.5);
+  vec2 texels = vec2(foot.x / (uWidth * max(ring, 0.05)), foot.y / (uR * PI)) * vec2(textureSize(uLand, 0));
+  float coarse = max(texels.x, texels.y);
+  float level = log2(max(coarse, 1.0));
+  float shore = textureLod(uLand, map, level).r;
+  shore = clamp((shore - 0.5) / min(coarse, 1.0) + 0.5, 0.0, 1.0);
+  bool near = textureLod(uLand, map, level + 3.0).r > 0.0;
+  vec3 color = mix(uBg, mix(mix(uBg, uSea, 0.45 + 0.55 * rim), mix(uGround, uRim, rim), shore), deep);
+
+  bool home = ivec2(row, col) == uHome;
+  float order = hash(row, col);
+  float lit = near ? activity(lat, turn) : 0.0;
+  float detail = smoothstep(6.0, 12.0, size);
+  float shown = 0.0;
+  if (near && detail > 0.0 && (home || standing(row, col, cells))) {
+    vec3 middle = n - (east * p.x - north * p.y) / uR;
+    float ready = home ? 1.0 : arrived(length(middle - uHomeAt) * uR, order);
+    float grown = home ? uPop : pop(ready);
+    vec2 q = p / grown + uPhone * 0.5;
+    foot /= grown;
+    grad /= grown;
+    float body = ready > 0.0 ? cover(p / grown, uPhone * 0.5, 32.0, 0.0, foot) * ready : 0.0;
     if (body > 0.0) {
-      float clock = uTime + uSlot * hash(row, col);
+      float clock = uTime + uSlot * order;
       float slot = floor(clock / uSlot);
       int chat = (3 * col + 5 * row + int(slot)) % uChats;
       float px = max(foot.x, foot.y);
@@ -274,15 +363,29 @@ void main() {
       vec3 face = phone(q, chat, clock - slot * uSlot, foot, grad, px, busy);
       float tint = smoothstep(150.0, 40.0, cellPx.x) * busy * (0.05 + 0.3 * lit);
       face = mix(face, uPrimary, tint);
-      face = mix(uLine, face, cover(q - uPhone * 0.5, uPhone * 0.5, 32.0, 1.0, foot));
-      if (ivec2(row, col) != uHome) face = mix(face, uBg, uDim * smoothstep(40.0, 200.0, cellPx.x));
-      color = mix(ground, face, body * detail);
+      float edge = home ? 1.0 + smoothstep(220.0, 110.0, cellPx.x) * max(0.0, 2.0 * uScale * px - 1.0) : 1.0;
+      face = mix(edge > 1.0 ? uPrimary : uLine, face, cover(p / grown, uPhone * 0.5, 32.0, edge, foot));
+      if (ivec2(row, col) != uFocus) face = mix(face, uBg, uDim * smoothstep(40.0, 200.0, cellPx.x));
+      shown = body * detail;
+      color = mix(color, face, shown);
     }
+    foot *= grown;
+    grad *= grown;
   }
-  float small = 1.0 - smoothstep(6.0, 15.0, size);
-  if (small > 0.0) color = mix(color, uPrimary, small * dots(rowAt, turn, min(1.0, lit + 0.4 * rim * rim), foot, grad, cosI));
+  float small = 1.0 - smoothstep(9.0, 18.0, size);
+  if (near && small > 0.0) {
+    color = mix(color, uPrimary, small * dots(uRowAt.x + rowIn, turn, away, min(1.0, lit + 0.3 * rim * rim), foot, grad, cosI));
+  }
   color = mix(color, uLine, clamp(1.6 * uScale - inside, 0.0, 1.0) * deep);
-  outColor = vec4(color * alpha, alpha);
+  float mark = length(gl_FragCoord.xy - uMark.xy) / uScale;
+  color = mix(color, uBg, clamp(8.5 - mark, 0.0, 1.0) * uMark.z);
+  color = mix(color, uPrimary, clamp(5.5 - mark, 0.0, 1.0) * uMark.z);
+  float border = min(gl_FragCoord.y, uRes.y - gl_FragCoord.y) / (80.0 * uScale);
+  float fade = smoothstep(1.0, 1.4, uR / (sqrt(c) * uTanHalf));
+  if (home) fade *= veil;
+  if (ivec2(row, col) == uFocus) fade *= 1.0 - smoothstep(0.0, 0.6, uDim);
+  alpha *= mix(1.0, smoothstep(0.0, 1.0, border), fade);
+  outColor = vec4(color, 1.0) * alpha * max(veil, shown);
 }
 `;
 
@@ -293,6 +396,7 @@ precision highp sampler2D;
 precision mediump sampler2DArray;
 
 uniform vec2 uRes;
+uniform vec2 uMiddle;
 uniform float uScale;
 uniform float uTanHalf;
 uniform vec3 uPos;
@@ -301,8 +405,8 @@ uniform vec3 uForward;
 uniform vec3 uRight;
 uniform vec3 uUp;
 uniform vec3 uLat;
-uniform float uRowAt;
-uniform float uTurn;
+uniform vec2 uRowAt;
+uniform vec2 uTurn;
 uniform float uR;
 uniform float uWidth;
 uniform float uRowAngle;
@@ -317,16 +421,25 @@ uniform float uLookupSeconds;
 uniform float uLookupUnits;
 uniform float uMargin;
 uniform ivec2 uHome;
+uniform vec3 uHomeAt;
+uniform float uPop;
+uniform float uFront;
+uniform vec3 uMark;
+uniform ivec2 uFocus;
 uniform float uDim;
 uniform vec3 uPlaceholder;
 uniform sampler2D uText;
 uniform sampler2D uEvents;
 uniform sampler2D uLookup;
 uniform sampler2D uRows;
-uniform sampler2D uMap;
+uniform sampler2D uLand;
 uniform sampler2DArray uPreviews;
 uniform vec3 uBg;
+uniform vec3 uSea;
 uniform vec3 uGround;
+uniform vec3 uRim;
+uniform vec3 uShine;
+uniform vec3 uShade;
 uniform vec3 uCard;
 uniform vec3 uLine;
 uniform vec3 uPrimary;

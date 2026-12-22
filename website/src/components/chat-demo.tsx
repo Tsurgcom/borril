@@ -1,5 +1,5 @@
-import { ArrowDown, Minus, Pause, Play, Plus, X } from "lucide-react";
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { ContinueButton, ViewButtons } from "@/components/chat-controls";
 import { phoneState } from "@/components/chat-layout";
 import { introSeconds } from "@/components/chat-motion";
 import { ChatPhone } from "@/components/chat-phone";
@@ -8,34 +8,28 @@ import {
   type StageControls,
   startStage,
 } from "@/components/chat-stage";
-import { transcripts } from "@/components/chat-transcripts";
 import { cn } from "@/lib/cn";
-
-const focusRing =
-  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-fd-ring";
-const quiet = `text-fd-muted-foreground transition-colors hover:bg-fd-accent hover:text-fd-accent-foreground ${focusRing}`;
-const control = `inline-flex size-9 items-center justify-center rounded-md ${quiet}`;
 
 const firstPhone: OpenPhone = {
   transcript: 0,
   state: phoneState(0, introSeconds, null),
-  scale: 1,
 };
 
 export function ChatDemo() {
   const stage = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
+  const line = useRef<HTMLParagraphElement>(null);
   const phoneNode = useRef<HTMLElement>(null);
   const controls = useRef<StageControls>(null);
   const [phone, setPhone] = useState<OpenPhone | null>(firstPhone);
   const [visit, setVisit] = useState(0);
   const [drawn, setDrawn] = useState(false);
-  const [paused, setPaused] = useState(false);
+  const [lineShown, setLineShown] = useState(false);
   const [grabbing, setGrabbing] = useState(false);
 
   useEffect(() => {
-    if (!stage.current || !canvas.current) return;
-    const started = startStage(stage.current, canvas.current, {
+    if (!stage.current || !canvas.current || !line.current) return;
+    const started = startStage(stage.current, canvas.current, line.current, {
       phone: setPhone,
       opened: () => {
         setVisit((n) => n + 1);
@@ -47,6 +41,7 @@ export function ChatDemo() {
         setDrawn(on);
         if (on) setPhone(null);
       },
+      line: setLineShown,
       grabbing: setGrabbing,
     });
     controls.current = started;
@@ -81,10 +76,12 @@ export function ChatDemo() {
     next.focus({ preventScroll: true });
   }
 
+  const spot = phone?.spot;
+
   return (
     <div
       ref={stage}
-      className="relative mt-14 ml-[calc(50%-50vw)] h-svh w-screen overflow-hidden"
+      className="group/stage relative mt-10 ml-[calc(50%-50vw)] h-[calc(85svh-var(--header))] min-h-112 w-screen scroll-mt-(--header) overflow-hidden [--header:3.5rem] [-webkit-tap-highlight-color:transparent]"
     >
       <p id="chat-globe" className="sr-only">
         Every phone on the globe is a separate chat with its own agent. A shop
@@ -102,84 +99,49 @@ export function ChatDemo() {
         tabIndex={0}
         onKeyDown={keyDown}
         className={cn(
-          "absolute inset-0 size-full touch-pan-y select-none transition-opacity duration-300 focus-visible:ring-inset motion-reduce:transition-none",
-          focusRing,
+          "peer absolute inset-0 size-full touch-pan-y select-none outline-none transition-opacity duration-300 motion-reduce:transition-none",
           drawn ? "opacity-100" : "pointer-events-none opacity-0",
           grabbing ? "cursor-grabbing" : "cursor-grab",
         )}
       />
+      <div
+        aria-hidden
+        className="pointer-events-none absolute top-1 left-1/2 hidden h-1 w-8 -translate-x-1/2 rounded-full bg-fd-primary group-data-tabbing/stage:peer-focus:block"
+      />
+      <p
+        ref={line}
+        className={cn(
+          "pointer-events-none absolute top-0 left-0 w-min min-w-72 text-[2.5rem] leading-[1.1] font-medium transition-opacity lg:min-w-88 lg:text-5xl",
+          lineShown ? "opacity-100 duration-1000" : "opacity-0 duration-250",
+        )}
+      >
+        The harness for every user of{" "}
+        <span className="font-display text-[1.3em] leading-[0.7] font-normal text-fd-primary">
+          your
+        </span>{" "}
+        app
+      </p>
       {phone && (
         <div
           key={visit}
           className="absolute top-1/2 left-1/2 transition-opacity duration-150 starting:opacity-0 motion-reduce:transition-none"
-          style={{ transform: `translate(-50%, -50%) scale(${phone.scale})` }}
+          style={{
+            top: spot?.y,
+            left: spot?.x,
+            transform: `translate(-50%, -50%) scale(${spot?.scale ?? 1})`,
+          }}
         >
           <ChatPhone
             ref={phoneNode}
             state={phone.state}
-            title={transcripts[phone.transcript]?.title ?? ""}
+            transcript={phone.transcript}
+            pill={phone.pill}
+            onBack={drawn ? () => controls.current?.close() : undefined}
           />
-          {drawn && (
-            <button
-              type="button"
-              onClick={() => controls.current?.close()}
-              aria-label="Close chat"
-              className={cn(
-                "absolute top-0 left-full ml-3 inline-flex size-10 items-center justify-center rounded-full border bg-fd-background max-sm:-top-3 max-sm:-right-3 max-sm:left-auto max-sm:ml-0",
-                quiet,
-              )}
-            >
-              <X aria-hidden className="size-4" />
-            </button>
-          )}
         </div>
       )}
-      <button
-        type="button"
-        onClick={goOn}
-        className={cn(
-          "absolute bottom-4 left-4 inline-flex h-10 items-center sm:left-1/2 sm:-translate-x-1/2 gap-1.5 rounded-lg border bg-fd-background px-3.5 text-sm font-medium",
-          quiet,
-        )}
-      >
-        Continue
-        <ArrowDown aria-hidden className="size-3.5" />
-      </button>
-      {drawn && (
-        <div className="absolute right-4 bottom-4 flex h-10 items-center rounded-lg border bg-fd-background px-px">
-          <button
-            type="button"
-            aria-label="Zoom in"
-            onClick={() => controls.current?.zoom(0.45)}
-            className={control}
-          >
-            <Plus aria-hidden className="size-4" />
-          </button>
-          <button
-            type="button"
-            aria-label="Zoom out"
-            onClick={() => controls.current?.zoom(2.2)}
-            className={control}
-          >
-            <Minus aria-hidden className="size-4" />
-          </button>
-          <button
-            type="button"
-            aria-label={paused ? "Play the chats" : "Pause the chats"}
-            onClick={() => {
-              controls.current?.pause(!paused);
-              setPaused(!paused);
-            }}
-            className={control}
-          >
-            {paused ? (
-              <Play aria-hidden className="size-3 fill-current" />
-            ) : (
-              <Pause aria-hidden className="size-3 fill-current" />
-            )}
-          </button>
-        </div>
-      )}
+      <ContinueButton onClick={goOn} />
+      {drawn && <ViewButtons stage={() => controls.current} />}
     </div>
   );
 }

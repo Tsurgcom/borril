@@ -18,6 +18,7 @@ import { Route as RobotsDottxtRouteImport } from './routes/robots[.]txt'
 import { Route as SitemapDotxmlRouteImport } from './routes/sitemap[.]xml'
 import { Route as Char123Char125DotmdRouteImport } from './routes/{$}[.]md'
 import { Route as ApiMcpRouteImport } from './routes/api/mcp'
+import { Route as ApiPlaceRouteImport } from './routes/api/place'
 import { Route as ApiSearchRouteImport } from './routes/api/search'
 import { Route as DocsSplatRouteImport } from './routes/docs/$'
 import { Route as DocsChar123Char125DotmdRouteImport } from './routes/docs/{$}[.]md'
@@ -70,6 +71,11 @@ const ApiMcpRoute = ApiMcpRouteImport.update({
   path: '/api/mcp',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiPlaceRoute = ApiPlaceRouteImport.update({
+  id: '/api/place',
+  path: '/api/place',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiSearchRoute = ApiSearchRouteImport.update({
   id: '/api/search',
   path: '/api/search',
@@ -112,6 +118,7 @@ export interface FileRoutesByFullPath {
   '/sitemap.xml': typeof SitemapDotxmlRoute
   '/{$}.md': typeof Char123Char125DotmdRoute
   '/api/mcp': typeof ApiMcpRoute
+  '/api/place': typeof ApiPlaceRoute
   '/api/search': typeof ApiSearchRoute
   '/docs/$': typeof DocsSplatRoute
   '/docs/{$}.md': typeof DocsChar123Char125DotmdRoute
@@ -129,6 +136,7 @@ export interface FileRoutesByTo {
   '/sitemap.xml': typeof SitemapDotxmlRoute
   '/{$}.md': typeof Char123Char125DotmdRoute
   '/api/mcp': typeof ApiMcpRoute
+  '/api/place': typeof ApiPlaceRoute
   '/api/search': typeof ApiSearchRoute
   '/docs/$': typeof DocsSplatRoute
   '/docs/{$}.md': typeof DocsChar123Char125DotmdRoute
@@ -147,6 +155,7 @@ export interface FileRoutesById {
   '/sitemap.xml': typeof SitemapDotxmlRoute
   '/{$}.md': typeof Char123Char125DotmdRoute
   '/api/mcp': typeof ApiMcpRoute
+  '/api/place': typeof ApiPlaceRoute
   '/api/search': typeof ApiSearchRoute
   '/docs/$': typeof DocsSplatRoute
   '/docs/{$}.md': typeof DocsChar123Char125DotmdRoute
@@ -166,6 +175,7 @@ export interface FileRouteTypes {
     | '/sitemap.xml'
     | '/{$}.md'
     | '/api/mcp'
+    | '/api/place'
     | '/api/search'
     | '/docs/$'
     | '/docs/{$}.md'
@@ -183,6 +193,7 @@ export interface FileRouteTypes {
     | '/sitemap.xml'
     | '/{$}.md'
     | '/api/mcp'
+    | '/api/place'
     | '/api/search'
     | '/docs/$'
     | '/docs/{$}.md'
@@ -200,6 +211,7 @@ export interface FileRouteTypes {
     | '/sitemap.xml'
     | '/{$}.md'
     | '/api/mcp'
+    | '/api/place'
     | '/api/search'
     | '/docs/$'
     | '/docs/{$}.md'
@@ -218,6 +230,7 @@ export interface RootRouteChildren {
   SitemapDotxmlRoute: typeof SitemapDotxmlRoute
   Char123Char125DotmdRoute: typeof Char123Char125DotmdRoute
   ApiMcpRoute: typeof ApiMcpRoute
+  ApiPlaceRoute: typeof ApiPlaceRoute
   ApiSearchRoute: typeof ApiSearchRoute
   SkillsSplatRoute: typeof SkillsSplatRoute
   OgDocsSplatRoute: typeof OgDocsSplatRoute
@@ -286,6 +299,13 @@ declare module '@tanstack/react-router' {
       path: '/api/mcp'
       fullPath: '/api/mcp'
       preLoaderRoute: typeof ApiMcpRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/place': {
+      id: '/api/place'
+      path: '/api/place'
+      fullPath: '/api/place'
+      preLoaderRoute: typeof ApiPlaceRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/search': {
@@ -359,6 +379,7 @@ const rootRouteChildren: RootRouteChildren = {
   SitemapDotxmlRoute: SitemapDotxmlRoute,
   Char123Char125DotmdRoute: Char123Char125DotmdRoute,
   ApiMcpRoute: ApiMcpRoute,
+  ApiPlaceRoute: ApiPlaceRoute,
   ApiSearchRoute: ApiSearchRoute,
   SkillsSplatRoute: SkillsSplatRoute,
   OgDocsSplatRoute: OgDocsSplatRoute,

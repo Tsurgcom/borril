@@ -5,7 +5,8 @@ import {
   textLine,
   toolLine,
 } from "@/components/chat-layout";
-import { slotSeconds } from "@/components/chat-transcripts";
+import { orbOf } from "@/components/chat-orb";
+import { slotSeconds, transcripts } from "@/components/chat-transcripts";
 
 const atlasWidth = 2048;
 const atlasScale = 2;
@@ -19,8 +20,6 @@ export const lookupUnits = 8;
 export const previewScale = 0.5;
 export const previewWidth = 168;
 export const previewMargin = 16;
-export const mapWidth = 512;
-export const mapHeight = 256;
 
 type Block = {
   rows: string[];
@@ -99,7 +98,11 @@ function drawPreview(
   }
 }
 
-export function buildAtlas(layouts: Layout[], fonts: Fonts): Atlas {
+export function buildAtlas(
+  layouts: Layout[],
+  pills: number[],
+  fonts: Fonts,
+): Atlas {
   const { ctx: ruler } = surface(1, 1);
   const blocks: Block[] = [];
   let x = 0;
@@ -167,7 +170,19 @@ export function buildAtlas(layouts: Layout[], fonts: Fonts): Atlas {
         (row * eventsWidth + i * texels) * 4,
       );
     }
-    events[(row * eventsWidth + layout.length * texels) * 4 + 1] = 1e6;
+    const agent = transcripts[row].agent;
+    ruler.font = fonts.name;
+    const wide = ruler.measureText(agent).width;
+    const name = place([agent], fonts.name, 20, wide);
+    const orb = orbOf(row);
+    events.set(
+      [
+        ...[0, 1e6, 0, 0],
+        ...[orb.x, orb.y, orb.depth, orb.ring],
+        ...[name.x, name.y, wide, pills[row]],
+      ],
+      (row * eventsWidth + layout.length * texels) * 4,
+    );
     for (let b = 0; b < lookupWidth; b++) {
       const at = (row * lookupWidth + b) * 4;
       const current = layout.findLastIndex(
@@ -227,41 +242,4 @@ export function buildAtlas(layouts: Layout[], fonts: Fonts): Atlas {
     count: layouts.length,
     placeholder: [placeholder.x, placeholder.y, placeholder.width],
   };
-}
-
-export function buildMap() {
-  const map = new Uint8Array(mapWidth * mapHeight);
-  const lattice = (x: number, y: number, z: number) => {
-    let h = Math.imul(x, 374761393) ^ Math.imul(y, 668265263);
-    h = Math.imul(h ^ Math.imul(z, 2147483647) ^ (h >>> 13), 1274126177);
-    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-  };
-  const noise = (x: number, y: number, z: number) => {
-    const [i, j, k] = [Math.floor(x), Math.floor(y), Math.floor(z)];
-    const ease = (t: number) => t * t * (3 - 2 * t);
-    const [u, v, w] = [ease(x - i), ease(y - j), ease(z - k)];
-    const line = (b: number, c: number) =>
-      lattice(i, b, c) * (1 - u) + lattice(i + 1, b, c) * u;
-    const near = line(j, k) * (1 - v) + line(j + 1, k) * v;
-    const far = line(j, k + 1) * (1 - v) + line(j + 1, k + 1) * v;
-    return near * (1 - w) + far * w;
-  };
-  for (let row = 0; row < mapHeight; row++) {
-    const lat = ((row + 0.5) / mapHeight - 0.5) * Math.PI;
-    for (let col = 0; col < mapWidth; col++) {
-      const lon = ((col + 0.5) / mapWidth) * 2 * Math.PI;
-      const x = Math.cos(lat) * Math.sin(lon) + 5;
-      const y = Math.sin(lat) + 5;
-      const z = Math.cos(lat) * Math.cos(lon) + 5;
-      const land =
-        noise(x * 2.1, y * 2.1, z * 2.1) * 0.6 +
-        noise(x * 4.7, y * 4.7, z * 4.7) * 0.4;
-      const ridge = 1 - Math.abs(2 * noise(x * 7, y * 7, z * 7) - 1);
-      const towns = noise(x * 23, y * 23, z * 23);
-      const base = Math.min(1, Math.max(0, (land - 0.32) / 0.28));
-      const value = base * (0.35 + 0.65 * ridge ** 3) * (0.45 + 1.1 * towns);
-      map[row * mapWidth + col] = Math.min(255, Math.max(0, value * 255));
-    }
-  }
-  return map;
 }

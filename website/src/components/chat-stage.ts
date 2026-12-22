@@ -1,15 +1,19 @@
 import { type Atlas, buildAtlas } from "@/components/chat-atlas";
 import { type Cell, frame, phoneClock } from "@/components/chat-camera";
 import { listen } from "@/components/chat-input";
+import { buildLand } from "@/components/chat-land";
 import {
   type Layout,
   layOut,
   type PhoneState,
   phoneFonts,
   phoneState,
+  pillWidths,
 } from "@/components/chat-layout";
 import { Motion } from "@/components/chat-motion";
+import { usualPlace, visitorPlace } from "@/components/chat-place";
 import { Planet, readPalette } from "@/components/chat-planet";
+import { sideControls } from "@/components/chat-room";
 
 const mostPixels = 5_200_000;
 const idleInterval = 30;
@@ -17,13 +21,15 @@ const idleInterval = 30;
 export type OpenPhone = {
   transcript: number;
   state: PhoneState;
-  scale: number;
+  pill?: number;
+  spot?: { x: number; y: number; scale: number };
 };
 
 export type StageEvents = {
   phone: (phone: OpenPhone | null) => void;
   opened: () => void;
   drawn: (on: boolean) => void;
+  line: (on: boolean) => void;
   grabbing: (on: boolean) => void;
 };
 
@@ -40,12 +46,17 @@ export type StageControls = {
 export function startStage(
   node: HTMLElement,
   canvas: HTMLCanvasElement,
+  line: HTMLElement,
   events: StageEvents,
 ): StageControls {
+  const land = buildLand();
   const motion = new Motion(
     window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+    usualPlace,
+    land,
     () => {
       sync();
+      delete node.dataset.tabbing;
       events.opened();
     },
     () => events.phone(null),
@@ -53,6 +64,8 @@ export function startStage(
   let planet: Planet | null = null;
   let atlas: Atlas | null = null;
   let layouts: Layout[] | null = null;
+  let pills: number[] = [];
+  let lineShown = false;
   let request = 0;
   let previous = 0;
   let drawnAt = 0;
@@ -71,11 +84,23 @@ export function startStage(
     if (!motion.opened) return;
     const { transcript, seconds } = phoneClock(motion.opened, motion.time);
     const state = phoneState(transcript, seconds, layouts);
-    const phone = { transcript, state, scale: motion.scale };
+    const phone = {
+      transcript,
+      state,
+      pill: pills[transcript],
+      spot: motion.room.phone,
+    };
     const next = JSON.stringify(phone);
     if (next === last) return;
     last = next;
     events.phone(phone);
+  };
+
+  const syncLine = () => {
+    const on = !!planet && motion.line === "shown" && !!motion.room.line;
+    if (on === lineShown) return;
+    lineShown = on;
+    events.line(on);
   };
 
   const fit = () => {
@@ -94,7 +119,17 @@ export function startStage(
     height = node.clientHeight;
     node.style.marginLeft = `${-left}px`;
     node.style.width = `${width}px`;
-    motion.resize({ width, height });
+    canvas.style.width = `${width}px`;
+    canvas.style.height = `${height}px`;
+    motion.resize(
+      { width, height },
+      { width: line.offsetWidth, height: line.offsetHeight },
+      window.matchMedia(sideControls).matches,
+    );
+    if (motion.room.line) {
+      line.style.left = `${Math.round(motion.room.line.left)}px`;
+      line.style.top = `${Math.round(motion.room.line.top)}px`;
+    }
     fit();
     last = "";
     sync();
@@ -124,6 +159,7 @@ export function startStage(
     previous = now;
     motion.step(now, dt);
     sync();
+    syncLine();
     const { busy, running } = motion;
     if (dirty || busy || now - drawnAt >= idleInterval) {
       if (busy && gap < 200) adapt(gap);
@@ -131,8 +167,12 @@ export function startStage(
       dirty = false;
       planet?.draw({
         frame: frame(motion.view),
+        middle: motion.middle,
         time: motion.time,
         scale: ratio,
+        home: motion.home,
+        pop: motion.pop,
+        front: motion.front,
         focus: motion.focus,
         dim: motion.dim,
       });
@@ -158,10 +198,11 @@ export function startStage(
         style.getPropertyValue("--font-jetbrains").trim() || "monospace",
       );
       const ctx = document.createElement("canvas").getContext("2d");
-      layouts ??= ctx && layOut(ctx, fonts);
-      if (!layouts) throw new Error("2d");
-      atlas ??= buildAtlas(layouts, fonts);
-      planet = new Planet(canvas, atlas, readPalette(node));
+      if (!ctx) throw new Error("2d");
+      layouts ??= layOut(ctx, fonts);
+      pills = pillWidths(ctx, fonts);
+      atlas ??= buildAtlas(layouts, pills, fonts);
+      planet = new Planet(canvas, atlas, land, readPalette(node));
       events.drawn(true);
     } catch {
       planet = null;
@@ -174,8 +215,14 @@ export function startStage(
   };
 
   resize();
-  document.fonts.ready.then(() => {
-    if (!disposed) paint();
+  const placed = visitorPlace().then((place) => {
+    motion.arrive(place);
+    wake();
+  });
+  Promise.all([document.fonts.ready, motion.reduced && placed]).then(() => {
+    if (disposed) return;
+    resize();
+    paint();
   });
 
   const input = listen(node, canvas, motion, wake, events.grabbing);
@@ -185,11 +232,11 @@ export function startStage(
   const views = new IntersectionObserver(
     ([entry]) => {
       visible = entry.isIntersecting;
-      if (entry.intersectionRatio >= 0.4) motion.begin(performance.now());
+      if (entry.intersectionRatio >= 0.55) motion.begin(performance.now());
       if (entry.intersectionRatio < 0.45) input.explore(false);
       wake();
     },
-    { threshold: [0, 0.4, 0.45] },
+    { threshold: [0, 0.45, 0.55] },
   );
   views.observe(node);
   const theme = new MutationObserver(() => {
@@ -214,16 +261,24 @@ export function startStage(
 
   return {
     zoom: (factor) =>
-      act(() => motion.zoomBy(factor, width / 2, height / 2, true))(),
+      act(() => {
+        const { x, y } = motion.middle;
+        motion.zoomBy(factor, x, y, true);
+      })(),
     pan: (dx, dy) =>
       act(() => {
-        const place = motion.placeAt(width / 2, height / 2);
+        const { x, y } = motion.middle;
+        const place = motion.placeAt(x, y);
         motion.take();
-        motion.drag(place, width / 2 + dx, height / 2 + dy, dx, dy);
+        motion.drag(place, x + dx, y + dy, dx, dy);
       })(),
-    openMiddle: () => openCell(motion.cellAt(width / 2, height / 2)),
+    openMiddle: () => {
+      const { x, y } = motion.middle;
+      openCell(motion.cellAt(x, y, Number.POSITIVE_INFINITY));
+    },
     close: () => {
       motion.close(performance.now());
+      delete node.dataset.tabbing;
       canvas.focus({ preventScroll: true });
       wake();
     },

@@ -4,6 +4,7 @@ import {
   fadeSeconds,
   slotSeconds,
   timelines,
+  transcripts,
 } from "@/components/chat-transcripts";
 
 export const textLine = 21;
@@ -12,7 +13,7 @@ export const messageGap = 16;
 const bubblePadding = 18;
 const textMax = 0.85 * 302 - 26;
 
-export type Fonts = { bubble: string; tool: string; input: string };
+export type Fonts = Record<"bubble" | "tool" | "input" | "name", string>;
 
 export type Item = Event & {
   rows: string[];
@@ -30,7 +31,15 @@ export function phoneFonts(sans: string, mono: string): Fonts {
     bubble: `15px ${sans}`,
     tool: `13px ${mono}`,
     input: `14px ${sans}`,
+    name: `500 13px ${sans}`,
   };
+}
+
+export function pillWidths(ctx: CanvasRenderingContext2D, fonts: Fonts) {
+  ctx.font = fonts.name;
+  return transcripts.map(
+    ({ agent }) => 2 * Math.ceil(ctx.measureText(agent).width / 2 + 10),
+  );
 }
 
 function wrapText(ctx: CanvasRenderingContext2D, text: string) {
@@ -84,6 +93,7 @@ export type PhoneState = {
   typing: string;
   opacity: number;
   shift: number;
+  glow: number;
 };
 
 const clamp = (x: number) => Math.min(1, Math.max(0, x));
@@ -116,8 +126,13 @@ export function phoneState(
   const shown: Shown[] = [];
   let typing = "";
   let shift = 0;
+  let work = 0;
   for (const [id, item] of items.entries()) {
     if (seconds < item.start) break;
+    work =
+      item.kind === "user"
+        ? clamp((seconds - item.shown) / 0.4)
+        : 1 - clamp((seconds - item.end) / 0.4);
     if (seconds < item.shown) {
       const span = item.shown - item.start - 0.2;
       const k = clamp((seconds - item.start) / span);
@@ -153,6 +168,9 @@ export function phoneState(
     shown,
     typing,
     shift,
+    glow:
+      Math.round((0.45 + work * (0.3 + 0.25 * Math.sin(seconds * 2.4))) * 100) /
+      100,
     opacity: Math.min(
       clamp(seconds / fadeSeconds),
       clamp((slotSeconds - seconds) / fadeSeconds),

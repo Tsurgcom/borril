@@ -1,6 +1,14 @@
-import { ArrowUp, Check, LoaderCircle } from "lucide-react";
+import {
+  ArrowUp,
+  Check,
+  ChevronLeft,
+  Ellipsis,
+  LoaderCircle,
+} from "lucide-react";
 import { type FormEvent, type Ref, useId, useState } from "react";
 import type { PhoneState, Shown } from "@/components/chat-layout";
+import { orbStyle } from "@/components/chat-orb";
+import { transcripts } from "@/components/chat-transcripts";
 import { Bubble, BubbleContent } from "@/components/ui/bubble";
 import {
   InputGroup,
@@ -65,28 +73,102 @@ function finished(state: PhoneState): PhoneState {
     opacity: 1,
     height: undefined,
   }));
-  return { shown, typing: "", opacity: 1, shift: 0 };
+  return { shown, typing: "", opacity: 1, shift: 0, glow: 0.45 };
+}
+
+const round =
+  "absolute top-[11px] flex size-10 items-center justify-center rounded-full border bg-fd-background text-fd-secondary-foreground [&_svg]:size-5";
+
+function AppBar({
+  transcript,
+  pill,
+  state,
+  onBack,
+}: {
+  transcript: number;
+  pill?: number;
+  state: PhoneState;
+  onBack?: () => void;
+}) {
+  return (
+    <>
+      {onBack ? (
+        <button
+          type="button"
+          aria-label="Back to the globe"
+          onClick={onBack}
+          className={cn(
+            round,
+            "left-[11px] outline-none transition-colors hover:bg-fd-accent group-data-tabbing/stage:focus:ring-2 group-data-tabbing/stage:focus:ring-fd-ring",
+          )}
+        >
+          <ChevronLeft aria-hidden />
+        </button>
+      ) : (
+        <div aria-hidden className={cn(round, "left-[11px]")}>
+          <ChevronLeft />
+        </div>
+      )}
+      <div
+        style={{ opacity: state.opacity }}
+        className="pointer-events-none absolute inset-x-0 top-0 h-20 [--shade:var(--color-fd-foreground)] [--shine:var(--color-fd-background)] dark:[--shade:var(--color-fd-background)] dark:[--shine:var(--color-fd-foreground)]"
+      >
+        <div
+          aria-hidden
+          style={{ opacity: state.glow }}
+          className="absolute top-px left-1/2 size-15 -translate-x-1/2 rounded-full bg-[radial-gradient(circle_30px,color-mix(in_srgb,var(--color-fd-primary)_40%,transparent)_18px,transparent_30px)]"
+        />
+        <div
+          aria-hidden
+          style={orbStyle(transcript)}
+          className="absolute top-[11px] left-1/2 size-10 -translate-x-1/2 rounded-full"
+        />
+        <p
+          style={{ width: pill }}
+          className="absolute top-[45px] left-1/2 -translate-x-1/2 rounded-full border bg-fd-background px-[9px] text-[0.8125rem] leading-5 font-medium whitespace-nowrap text-fd-secondary-foreground"
+        >
+          {transcripts[transcript]?.agent}
+        </p>
+      </div>
+      <div aria-hidden className={cn(round, "right-[11px]")}>
+        <Ellipsis />
+      </div>
+    </>
+  );
 }
 
 export function ChatPhone({
   state: live,
-  title,
+  transcript: playing,
+  pill: playingPill,
+  onBack,
   ref,
 }: {
   state: PhoneState;
-  title: string;
+  transcript: number;
+  pill?: number;
+  onBack?: () => void;
   ref?: Ref<HTMLElement>;
 }) {
   const [draft, setDraft] = useState("");
   const [sent, setSent] = useState<{ id: number; text: string }[]>([]);
-  const [held, setHeld] = useState<{ state: PhoneState; title: string }>();
+  const [held, setHeld] = useState<{
+    state: PhoneState;
+    transcript: number;
+    pill?: number;
+  }>();
   const inputId = useId();
-  const state = held?.state ?? live;
+  const { state, transcript, pill } = held ?? {
+    state: live,
+    transcript: playing,
+    pill: playingPill,
+  };
   const { typing } = state;
 
   function write(text: string) {
     setDraft(text);
-    if (text) setHeld((now) => now ?? { state: finished(live), title });
+    if (!text) return;
+    setHeld((now) => now ?? { state: finished(live), transcript, pill });
   }
 
   function send(event: FormEvent<HTMLFormElement>) {
@@ -101,14 +183,14 @@ export function ChatPhone({
     <section
       ref={ref}
       tabIndex={-1}
-      aria-label={held?.title ?? title}
-      className="relative h-[710px] w-84 overflow-hidden rounded-[2rem] border bg-fd-card text-base text-fd-card-foreground normal-nums outline-none"
+      aria-label={transcripts[transcript]?.agent}
+      className="relative h-[620px] w-84 overflow-hidden rounded-[2rem] border bg-fd-card text-base text-fd-card-foreground normal-nums outline-none"
     >
       <div
         role="log"
         aria-label="Conversation"
         style={{ opacity: state.opacity }}
-        className="absolute inset-x-0 top-[7px] bottom-[51px] flex flex-col justify-end overflow-hidden px-4 pb-3 [mask-image:linear-gradient(to_bottom,transparent,black_2.5rem)]"
+        className="absolute inset-x-0 top-[7px] bottom-[51px] flex flex-col justify-end overflow-hidden px-4 pb-3 [mask-image:linear-gradient(to_bottom,transparent_52px,black_96px)]"
       >
         <div
           style={{ transform: `translateY(${state.shift}px)` }}
@@ -139,11 +221,17 @@ export function ChatPhone({
           )}
         </div>
       </div>
+      <AppBar
+        transcript={transcript}
+        pill={pill}
+        state={state}
+        onBack={onBack}
+      />
       <form onSubmit={send} className="absolute inset-x-[11px] bottom-[11px]">
         <label htmlFor={inputId} className="sr-only">
           Message
         </label>
-        <InputGroup className="rounded-[20px] ps-1.5">
+        <InputGroup className="rounded-[20px] ps-1.5 has-[[data-slot=input-group-control]:focus-visible]:ring-0 group-data-tabbing/stage:has-[[data-slot=input-group-control]:focus]:ring-2 group-data-tabbing/stage:ring-fd-ring">
           <InputGroupInput
             id={inputId}
             value={draft}
@@ -162,7 +250,7 @@ export function ChatPhone({
               aria-label="Send message"
               disabled={!draft.trim()}
               className={cn(
-                "rounded-full bg-fd-primary text-fd-primary-foreground hover:bg-fd-primary/85 hover:text-fd-primary-foreground disabled:opacity-45",
+                "rounded-full bg-fd-primary text-fd-primary-foreground hover:bg-fd-primary/85 hover:text-fd-primary-foreground focus-visible:ring-0 disabled:opacity-45 group-data-tabbing/stage:focus:ring-2",
                 typing && "disabled:opacity-100",
               )}
             >

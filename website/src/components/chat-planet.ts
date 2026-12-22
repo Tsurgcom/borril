@@ -1,10 +1,7 @@
 import {
   type Atlas,
-  buildMap,
   lookupSeconds,
   lookupUnits,
-  mapHeight,
-  mapWidth,
   previewMargin,
   previewWidth,
 } from "@/components/chat-atlas";
@@ -20,15 +17,21 @@ import {
   radius,
   rowAngle,
   rowCount,
+  smooth,
   tanHalf,
   type Vec,
 } from "@/components/chat-camera";
+import { type Land, landHeight, landWidth } from "@/components/chat-land";
 import { fragmentSource, vertexSource } from "@/components/chat-shader";
 import { slotSeconds } from "@/components/chat-transcripts";
 
 export type Palette = Record<
   | "uBg"
+  | "uSea"
   | "uGround"
+  | "uRim"
+  | "uShine"
+  | "uShade"
   | "uCard"
   | "uLine"
   | "uPrimary"
@@ -56,9 +59,17 @@ export function readPalette(node: HTMLElement): Palette {
     const [r = 0, g = 0, b = 0] = ctx.getImageData(0, 0, 1, 1).data;
     return [r / 255, g / 255, b / 255];
   };
+  const [light, dark] = [["background"], ["foreground"]].map((name) =>
+    over(name),
+  );
+  const bright = light[1] > dark[1];
   return {
     uBg: over(["background"]),
-    uGround: over(["background", "primary"], 0.24),
+    uSea: over(["background", "primary"], 0.14),
+    uGround: over(["background", "primary"], 0.26),
+    uRim: over(["background", "primary"], 0.42),
+    uShine: bright ? light : dark,
+    uShade: bright ? dark : light,
     uCard: over(["card"]),
     uLine: over(["card", "border"]),
     uPrimary: over(["primary"]),
@@ -94,11 +105,23 @@ function compile(gl: WebGL2RenderingContext) {
 
 export type Scene = {
   frame: Frame;
+  middle: { x: number; y: number };
   time: number;
   scale: number;
+  home: Cell;
+  pop: number;
+  front: number;
   focus: Cell;
   dim: number;
 };
+
+function fromView({ view }: Frame, { lat, lon }: Cell): Vec {
+  const across = Math.cos(lat);
+  const turn = lon - view.lon;
+  return [across * Math.sin(turn), Math.sin(lat), across * Math.cos(turn)];
+}
+
+const inner = (a: Vec, b: Vec) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 
 export class Planet {
   private gl: WebGL2RenderingContext;
@@ -109,6 +132,7 @@ export class Planet {
   constructor(
     readonly canvas: HTMLCanvasElement,
     atlas: Atlas,
+    land: Land,
     palette: Palette,
   ) {
     const gl = canvas.getContext("webgl2", {
@@ -130,7 +154,7 @@ export class Planet {
     );
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    this.upload(atlas);
+    this.upload(atlas, land);
     gl.uniform1f(this.at("uR"), radius);
     gl.uniform1f(this.at("uWidth"), 2 * Math.PI * radius);
     gl.uniform1f(this.at("uRowAngle"), rowAngle);
@@ -170,7 +194,7 @@ export class Planet {
     gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, filter);
   }
 
-  private upload(atlas: Atlas) {
+  private upload(atlas: Atlas, land: Land) {
     const gl = this.gl;
     const flat = gl.TEXTURE_2D;
     const layers = gl.TEXTURE_2D_ARRAY;
@@ -237,8 +261,36 @@ export class Planet {
       atlas.lookup,
     );
     data("uRows", [gl.R32F, gl.RED, gl.FLOAT], rowCount, 1, rows);
-    data("uMap", [gl.R8, gl.RED, byte], mapWidth, mapHeight, buildMap(), true);
+    data(
+      "uLand",
+      [gl.R8, gl.RED, byte],
+      landWidth,
+      landHeight,
+      land.mask,
+      true,
+    );
+    gl.generateMipmap(flat);
+    gl.texParameteri(flat, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
     gl.texParameteri(flat, gl.TEXTURE_WRAP_S, gl.REPEAT);
+  }
+
+  private mark({ frame, home, middle, scale }: Scene): Vec {
+    const { height } = this.canvas;
+    const at = fromView(frame, home);
+    const way: Vec = [
+      at[0] * radius - frame.position[0],
+      at[1] * radius - frame.position[1],
+      at[2] * radius - frame.position[2],
+    ];
+    const depth = inner(way, frame.forward);
+    const pixel = (2 * tanHalf * depth) / height;
+    const facing = -inner(at, way) / Math.hypot(...way);
+    const tall = phoneHeight / pixel / scale;
+    return [
+      middle.x * scale + inner(way, frame.right) / pixel,
+      height - middle.y * scale + inner(way, frame.up) / pixel,
+      smooth(0.02, 0.16, facing) * (1 - smooth(9, 24, tall)),
+    ];
   }
 
   setPalette(palette: Palette) {
@@ -247,7 +299,8 @@ export class Planet {
     }
   }
 
-  draw({ frame, time, scale, focus, dim }: Scene) {
+  draw(scene: Scene) {
+    const { frame, middle, time, scale, home, pop, front, focus, dim } = scene;
     const gl = this.gl;
     if (gl.isContextLost()) return;
     const { width, height } = this.canvas;
@@ -261,11 +314,24 @@ export class Planet {
     gl.uniform3f(this.at("uRight"), ...frame.right);
     gl.uniform3f(this.at("uUp"), ...frame.up);
     gl.uniform3f(this.at("uLat"), lat, Math.sin(lat), Math.cos(lat));
-    gl.uniform1f(this.at("uRowAt"), (lat + Math.PI / 2) / rowAngle);
-    const turn = lon / (2 * Math.PI);
-    gl.uniform1f(this.at("uTurn"), turn - Math.floor(turn));
+    const rowAt = (lat + Math.PI / 2) / rowAngle;
+    const row = Math.floor(rowAt);
+    gl.uniform2f(this.at("uRowAt"), row, rowAt - row);
+    const turn = lon / (2 * Math.PI) - Math.floor(lon / (2 * Math.PI));
+    const coarse = Math.floor(turn * 4096) / 4096;
+    gl.uniform2f(this.at("uTurn"), coarse, turn - coarse);
+    gl.uniform2f(
+      this.at("uMiddle"),
+      middle.x * scale,
+      height - middle.y * scale,
+    );
     gl.uniform1f(this.at("uTime"), time % period);
-    gl.uniform2i(this.at("uHome"), focus.row, focus.col);
+    gl.uniform2i(this.at("uHome"), home.row, home.col);
+    gl.uniform3f(this.at("uHomeAt"), ...fromView(frame, home));
+    gl.uniform1f(this.at("uPop"), pop);
+    gl.uniform1f(this.at("uFront"), front);
+    gl.uniform3f(this.at("uMark"), ...this.mark(scene));
+    gl.uniform2i(this.at("uFocus"), focus.row, focus.col);
     gl.uniform1f(this.at("uDim"), dim);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }

@@ -1,10 +1,10 @@
 import { slotSeconds, transcripts } from "@/components/chat-transcripts";
 
 export const phoneWidth = 336;
-export const phoneHeight = 710;
+export const phoneHeight = 620;
 export const pitchX = 400;
-export const pitchY = 774;
-export const rowCount = 480;
+export const pitchY = 684;
+export const rowCount = 640;
 export const radius = (rowCount * pitchY) / Math.PI;
 export const rowAngle = Math.PI / rowCount;
 export const tanHalf = Math.tan((22 * Math.PI) / 180);
@@ -55,13 +55,6 @@ export function cellAt({ lat, lon }: Place): Cell {
 const firstTranscript = (row: number, col: number) =>
   (3 * col + 5 * row) % transcripts.length;
 
-export const homeCell = (() => {
-  const row = rowCount / 2;
-  let col = 0;
-  while (firstTranscript(row, col) !== 0) col += 1;
-  return cellCenter(row, col);
-})();
-
 export function phoneClock(cell: Cell, time: number) {
   const total = time + slotSeconds * hash(cell.row, cell.col);
   const slot = Math.floor(total / slotSeconds);
@@ -91,9 +84,8 @@ export type View = Place & { height: number };
 
 export const minHeight = 860;
 
-export function maxHeight(aspect: number) {
-  const half = Math.atan(tanHalf * Math.min(1, aspect));
-  return radius * (1 / Math.sin(half * 0.8) - 1);
+export function globeHeight(share: number) {
+  return radius * (1 / Math.sin(Math.atan(tanHalf * share)) - 1);
 }
 
 export function readingHeight(stageHeight: number, scale: number) {
@@ -112,8 +104,8 @@ export type Frame = {
 export function frame(view: View): Frame {
   const { lat, height } = view;
   const far = height / radius;
-  const tilt = 1.14 * smooth(0.01, 0.07, far) * (1 - smooth(0.16, 1, far));
-  const heading = -0.34 * smooth(0.014, 0.08, far);
+  const tilt = 0.8 * smooth(0.008, 0.06, far) * (1 - smooth(0.1, 0.9, far));
+  const heading = -0.3 * smooth(0.012, 0.07, far) * (1 - smooth(0.2, 1.4, far));
   const normal: Vec = [0, Math.sin(lat), Math.cos(lat)];
   const north: Vec = [0, Math.cos(lat), -Math.sin(lat)];
   const east: Vec = [1, 0, 0];
@@ -167,5 +159,7 @@ export function wrap(lon: number) {
   return lon - 2 * Math.PI * Math.floor((lon + Math.PI) / (2 * Math.PI));
 }
 
-export const clampLatitude = (lat: number) =>
-  Math.max(-maxLatitude, Math.min(maxLatitude, lat));
+export function clampLatitude(lat: number, from = 0) {
+  const most = Math.max(maxLatitude, Math.abs(from));
+  return Math.max(-most, Math.min(most, lat));
+}

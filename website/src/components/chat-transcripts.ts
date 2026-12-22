@@ -1,7 +1,7 @@
 export type Line = { kind: "user" | "tool" | "agent"; text: string };
 
 export type Transcript = {
-  title: string;
+  agent: string;
   earlier: readonly Line[];
   lines: readonly Line[];
 };
@@ -12,7 +12,7 @@ const a = (text: string): Line => ({ kind: "agent", text });
 
 export const transcripts: readonly Transcript[] = [
   {
-    title: "A shop",
+    agent: "Order support",
     earlier: [
       u("Is the oak lamp still in stock?"),
       a("Yes, 14 in black and 3 in white."),
@@ -35,7 +35,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "Maths homework",
+    agent: "Maths tutor",
     earlier: [
       u("Can you check question 4?"),
       t("read_photo"),
@@ -56,7 +56,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "Train travel",
+    agent: "Travel agent",
     earlier: [
       u("I need to be in Turin next weekend"),
       a("From Lyon? I can look at trains and buses."),
@@ -78,7 +78,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "Release notes",
+    agent: "Release manager",
     earlier: [
       u("What did we merge since v2.3?"),
       t("list_merged_prs"),
@@ -101,7 +101,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "A bank",
+    agent: "Bank assistant",
     earlier: [
       u("Freeze my card, I can’t find it"),
       t("freeze_card"),
@@ -120,7 +120,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "A clinic",
+    agent: "Clinic desk",
     earlier: [
       u("My shoulder is a lot better"),
       a("Glad to hear it. Keep doing the two morning exercises."),
@@ -140,7 +140,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "A gym",
+    agent: "Fitness trainer",
     earlier: [
       u("Is the pool open again?"),
       a("Yes, since this morning. It’s quietest before 8."),
@@ -163,7 +163,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "A restaurant",
+    agent: "Restaurant host",
     earlier: [
       u("Are you open on Mondays?"),
       a("Yes, from 17:30. The kitchen closes at 22:00."),
@@ -183,7 +183,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "On call",
+    agent: "On-call engineer",
     earlier: [
       u("Is anything on fire?"),
       t("list_alerts"),
@@ -202,7 +202,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "Language practice",
+    agent: "Language tutor",
     earlier: [
       u("Let’s practise being late"),
       a("Leuk! Start with an apology: ‘Sorry dat ik te laat ben.’"),
@@ -222,7 +222,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "Home insurance",
+    agent: "Insurance advisor",
     earlier: [
       u("What’s my policy number?"),
       t("find_policy"),
@@ -241,7 +241,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "A library",
+    agent: "Librarian",
     earlier: [
       u("Do you have ‘Piranesi’?"),
       t("search_catalogue"),
@@ -262,7 +262,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "Recipes",
+    agent: "Cooking coach",
     earlier: [
       u("What can I do with stale bread?"),
       t("search_recipes"),
@@ -282,7 +282,7 @@ export const transcripts: readonly Transcript[] = [
     ],
   },
   {
-    title: "Support desk",
+    agent: "Account support",
     earlier: [
       u("The app keeps asking for a code"),
       t("find_account"),
@@ -305,13 +305,13 @@ export const transcripts: readonly Transcript[] = [
   },
 ];
 
-export const slotSeconds = 24;
+export const slotSeconds = 34;
 export const fadeSeconds = 0.35;
 export const enterSeconds = 0.3;
 
 export type Event = Line & { start: number; shown: number; end: number };
 
-const holdSeconds = 2.8;
+const holdSeconds = 3.6;
 
 function schedule({ earlier, lines }: Transcript): Event[] {
   const events: Event[] = [];

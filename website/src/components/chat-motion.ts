@@ -3,13 +3,10 @@ import {
   cellAt,
   clampLatitude,
   frame,
-  homeCell,
-  maxHeight,
+  globeHeight,
   minHeight,
   type Place,
   phoneClock,
-  phoneHeight,
-  phoneWidth,
   placeAt,
   radius,
   readingHeight,
@@ -19,7 +16,15 @@ import {
   type View,
   wrap,
 } from "@/components/chat-camera";
+import type { Land } from "@/components/chat-land";
+import { makeRoom, type Room } from "@/components/chat-room";
 import { slotSeconds, timelines } from "@/components/chat-transcripts";
+
+const exchangeSeconds = 4;
+const pullSeconds = 6;
+const landingSeconds = 0.42;
+const driftSpeed = 0.017;
+const everywhere = 40;
 
 type Flight = {
   from: View;
@@ -37,32 +42,44 @@ const firstAnswer = opening.findIndex(
   (event, i) => i > firstLine && event.kind === "agent",
 );
 const introStart = (opening[firstLine]?.start ?? 0) - 0.15;
-const introEnd = (opening[firstAnswer]?.end ?? 4) + 0.3;
-const introRate = 2.3;
-const pullLength = 4800;
+const introEnd = (opening[firstAnswer]?.end ?? 4) + 0.9;
+const introRate = (introEnd - introStart) / exchangeSeconds;
 
 export const introSeconds = introStart;
 
-const startTime = (() => {
-  let time = slotSeconds + introStart - phoneClock(homeCell, 0).seconds;
-  while (phoneClock(homeCell, time).transcript !== 0) time += slotSeconds;
+function timeAt(home: Cell, seconds: number) {
+  let time = slotSeconds + seconds - phoneClock(home, 0).seconds;
+  while (phoneClock(home, time).transcript !== 0) time += slotSeconds;
   return time;
-})();
+}
 
 function glide(u: number) {
-  const v = Math.min(1, Math.max(0, u)) ** 0.7;
+  const v = Math.min(1, Math.max(0, u)) ** 0.8;
   return v * v * v * (v * (6 * v - 15) + 10);
 }
 
+function settling(seconds: number) {
+  const fall = seconds - landingSeconds * 0.7;
+  if (fall < 0) return 1 + 0.06 * smooth(0, landingSeconds * 0.7, seconds);
+  return 1 + 0.06 * Math.exp(-fall / 0.13) * Math.cos(fall / 0.075);
+}
+
 export class Motion {
-  view: View = { lat: homeCell.lat, lon: homeCell.lon, height: 1400 };
-  time = startTime;
-  focus: Cell = homeCell;
-  dim = 0.78;
+  home: Cell;
+  view: View;
+  time: number;
+  focus: Cell;
+  pop = 1;
+  dim = 0;
   opened: Cell | null = null;
   dragging = false;
+  pressed = false;
   paused = false;
-  scale = 1;
+  room: Room;
+  line: "waiting" | "shown" | "gone" = "waiting";
+  private stage: Stage = { width: 1, height: 1 };
+  private spread = 0;
+  private aside = 1;
   private rate = introRate;
   private intro: "wait" | "chat" | "done" = "wait";
   private flight: Flight | null = null;
@@ -71,28 +88,69 @@ export class Motion {
   private drift = 0;
   private quietSince = 0;
   private back = 0;
-  private wanted: Cell | null = homeCell;
-  private stage: Stage = { width: 1, height: 1 };
+  private wanted: Cell | null = null;
 
   constructor(
     readonly reduced: boolean,
+    place: Place,
+    private readonly land: Land,
     private readonly onOpen: (cell: Cell) => void,
     private readonly onClose: () => void,
   ) {
+    this.home = this.standAt(place);
+    this.focus = this.home;
+    this.view = { lat: this.home.lat, lon: this.home.lon, height: 1400 };
+    this.time = timeAt(this.home, introStart);
+    this.room = makeRoom(this.stage, this.stage, true);
     if (reduced) {
       this.intro = "done";
       this.time += 15;
-      this.dim = 0;
-      this.wanted = null;
+      this.spread = everywhere;
+      this.line = "shown";
     }
   }
 
+  private standAt(place: Place) {
+    const lat = Math.max(-1.15, Math.min(1.15, place.lat));
+    const near = { lat, lon: place.lon };
+    return this.land.nearest(near) ?? cellAt(near);
+  }
+
+  arrive(place: Place) {
+    if (this.intro === "done" && !this.reduced) return;
+    const { seconds } = phoneClock(this.home, this.time);
+    this.home = this.standAt(place);
+    this.focus = this.home;
+    this.time = timeAt(this.home, seconds);
+    const { lat, lon } = this.reduced
+      ? this.land.outlook(this.home)
+      : this.home;
+    this.view = { ...this.view, lat, lon };
+  }
+
   get widest() {
-    return maxHeight(this.stage.width / this.stage.height);
+    return globeHeight(this.room.share);
   }
 
   get atWidest() {
     return this.view.height > this.widest * 0.99;
+  }
+
+  get front() {
+    return this.spread >= everywhere
+      ? 1e9
+      : Math.max(1, this.spread * this.view.height);
+  }
+
+  get middle() {
+    const { phone, globe, aside } = this.room;
+    const far = smooth(0.1, 0.8, this.view.height / this.widest);
+    const x = globe.x + (aside.x - globe.x) * this.aside;
+    const y = globe.y + (aside.y - globe.y) * this.aside;
+    return {
+      x: phone.x + (x - phone.x) * far,
+      y: phone.y + (y - phone.y) * far,
+    };
   }
 
   get busy() {
@@ -100,6 +158,8 @@ export class Motion {
       this.dragging ||
       !!this.flight ||
       !!this.zoom ||
+      (this.intro === "done" && this.spread < everywhere) ||
+      (this.line === "gone" && this.aside > 0) ||
       Math.abs(this.velocity.lat) + Math.abs(this.velocity.lon) > 1e-8
     );
   }
@@ -114,35 +174,28 @@ export class Motion {
   }
 
   private get reading() {
-    return readingHeight(this.stage.height, this.scale);
-  }
-
-  private get cruise() {
-    const aspect = Math.min(1, this.stage.width / this.stage.height);
-    return (radius * 0.082) / aspect ** 0.7;
+    return readingHeight(this.stage.height, this.room.phone.scale);
   }
 
   pause(on: boolean) {
     this.paused = on;
     if (!on || !this.flight?.leaving) return;
     this.flight = null;
+    this.pop = 1;
     this.rate = 1;
   }
 
-  resize(stage: Stage) {
-    const first = this.stage.width === 1;
+  resize(stage: Stage, line: Stage, bottomFree: boolean) {
+    const rest = this.atWidest || (this.reduced && this.stage.width === 1);
     this.stage = stage;
-    this.scale = Math.min(
-      1,
-      (stage.height - 136) / phoneHeight,
-      (stage.width - 40) / phoneWidth,
-    );
+    this.room = makeRoom(stage, line, bottomFree);
     if (this.opened || (this.intro !== "done" && !this.flight)) {
       this.view.height = this.reading;
-    } else if (this.reduced && first) {
-      this.view.height = this.cruise;
+    } else if (rest) {
+      this.view.height = this.widest;
     }
     this.view.height = Math.min(this.widest, this.view.height);
+    if (this.flight?.leaving) this.flight.to.height = this.widest;
   }
 
   begin(now: number) {
@@ -151,15 +204,26 @@ export class Motion {
     this.quietSince = now;
   }
 
-  settle() {
+  touch() {
+    this.line = "gone";
+  }
+
+  private settle() {
+    this.touch();
     if (this.intro === "done") return;
     this.intro = "done";
     this.rate = 1;
-    this.wanted = null;
   }
 
   placeAt(x: number, y: number) {
-    return placeAt(this.view, x, y, this.stage);
+    const { width, height } = this.stage;
+    const { middle } = this;
+    return placeAt(
+      this.view,
+      x - middle.x + width / 2,
+      y - middle.y + height / 2,
+      this.stage,
+    );
   }
 
   private setHeight(height: number) {
@@ -169,21 +233,32 @@ export class Motion {
     );
   }
 
+  private turnTo(lat: number, lon: number) {
+    this.view.lat = clampLatitude(lat, this.view.lat);
+    this.view.lon = wrap(lon);
+  }
+
   private hold(place: Place, x: number, y: number) {
     for (let i = 0; i < 4; i++) {
       const now = this.placeAt(x, y);
       if (!now) return false;
-      this.view.lat = clampLatitude(this.view.lat + place.lat - now.lat);
-      this.view.lon = wrap(this.view.lon + wrap(place.lon - now.lon));
+      this.turnTo(
+        this.view.lat + place.lat - now.lat,
+        this.view.lon + wrap(place.lon - now.lon),
+      );
     }
     return true;
   }
 
+  private get pixel() {
+    const { altitude } = frame(this.view);
+    return (altitude * 2 * tanHalf) / this.stage.height / radius;
+  }
+
   private spin(dx: number, dy: number) {
-    const k =
-      (frame(this.view).altitude * 2 * tanHalf) / this.stage.height / radius;
-    this.view.lat = clampLatitude(this.view.lat + dy * k);
-    this.view.lon = wrap(
+    const k = this.pixel;
+    this.turnTo(
+      this.view.lat + dy * k,
       this.view.lon - (dx * k) / Math.max(0.3, Math.cos(this.view.lat)),
     );
   }
@@ -192,6 +267,7 @@ export class Motion {
     this.settle();
     this.flight = null;
     this.zoom = null;
+    this.pop = 1;
     this.velocity = { lat: 0, lon: 0 };
     this.quietSince = performance.now();
     this.release();
@@ -261,8 +337,10 @@ export class Motion {
 
   openHome() {
     this.settle();
-    this.wanted = homeCell;
-    this.opened = homeCell;
+    this.spread = everywhere;
+    this.aside = 0;
+    this.wanted = this.home;
+    this.opened = this.home;
   }
 
   close(now: number) {
@@ -291,19 +369,17 @@ export class Motion {
       land();
       return;
     }
-    const length = Math.min(2400, 650 + 330 * change + 450 * lift);
+    const length = Math.min(3200, 800 + 400 * change + 500 * lift);
     this.flight = { from, to, start: now, length, lift, leaving: false, land };
   }
 
   private leave(now: number) {
     this.intro = "done";
-    this.wanted = null;
-    const { lat, lon } = this.view;
     this.flight = {
       from: { ...this.view },
-      to: { lat: lat + 0.03, lon: lon - 0.03, height: this.cruise },
+      to: { ...this.land.outlook(this.home), height: this.widest },
       start: now,
-      length: pullLength,
+      length: pullSeconds * 1000,
       lift: 0,
       leaving: true,
       land: () => {},
@@ -321,14 +397,21 @@ export class Motion {
     this.view.lat = from.lat + (to.lat - from.lat) * travel;
     this.view.lon = wrap(from.lon + wrap(to.lon - from.lon) * travel);
     this.view.height = base * Math.exp(4 * flight.lift * k * (1 - k));
-    if (flight.leaving) {
-      this.rate = 1 + (introRate - 1) * (1 - smooth(0.1, 0.8, u));
-      this.drift = smooth(0.35, 1, u);
-    }
-    if (u >= 1) {
-      this.flight = null;
-      flight.land();
-    }
+    if (flight.leaving) this.unfold(u);
+    if (u < 1) return;
+    this.flight = null;
+    this.pop = 1;
+    flight.land();
+  }
+
+  private unfold(u: number) {
+    const seconds = u * pullSeconds;
+    const growth = smooth(0, 0.7, u - landingSeconds / pullSeconds);
+    this.rate = 1 + (introRate - 1) * (1 - smooth(0.1, 0.6, u));
+    this.drift = smooth(0.5, 1, u);
+    this.pop = settling(seconds);
+    this.spread = seconds < landingSeconds ? 0 : 0.3 * 12 ** growth;
+    if (u > 0.84 && this.line === "waiting") this.line = "shown";
   }
 
   step(now: number, dt: number) {
@@ -336,10 +419,18 @@ export class Motion {
       this.time += (dt / 1000) * this.rate;
     }
     if (this.intro === "chat" && this.running) {
-      const { transcript, seconds } = phoneClock(homeCell, this.time);
+      const { transcript, seconds } = phoneClock(this.home, this.time);
       if (transcript !== 0 || seconds > introEnd) this.leave(now);
     }
     if (this.flight) this.follow(this.flight, now);
+    const unfolding = this.intro !== "done" || this.flight?.leaving;
+    if (!unfolding && this.spread < everywhere) {
+      this.spread = Math.max(0.3, this.spread) * Math.exp(dt / 260);
+    }
+    if (this.line === "gone" && !this.pressed && this.aside > 0) {
+      const next = this.aside * Math.exp(-dt / 320);
+      this.aside = next < 0.002 || this.reduced ? 0 : next;
+    }
 
     if (this.zoom) {
       const { height, x, y } = this.zoom;
@@ -347,26 +438,25 @@ export class Motion {
       const place = this.placeAt(x, y);
       const near = Math.abs(Math.log(ratio)) < 0.004;
       this.setHeight(
-        near ? height : this.view.height * ratio ** Math.min(1, dt / 120),
+        near ? height : this.view.height * ratio ** Math.min(1, dt / 160),
       );
       if (place) this.hold(place, x, y);
       if (near) this.zoom = null;
     }
 
     if (!this.dragging && !this.flight) {
+      const { lat, lon } = this.velocity;
       const decay = Math.exp(-dt / 520);
-      this.view.lat = clampLatitude(this.view.lat + this.velocity.lat * dt);
-      this.view.lon = wrap(this.view.lon + this.velocity.lon * dt);
-      this.velocity.lat *= decay;
-      this.velocity.lon *= decay;
-      if (Math.abs(this.velocity.lat) + Math.abs(this.velocity.lon) < 1e-8) {
-        this.velocity = { lat: 0, lon: 0 };
-      }
+      const still = Math.abs(lat) + Math.abs(lon) < 1e-8;
+      this.turnTo(this.view.lat + lat * dt, this.view.lon + lon * dt);
+      this.velocity = still
+        ? { lat: 0, lon: 0 }
+        : { lat: lat * decay, lon: lon * decay };
     }
 
     this.wander(now, dt);
 
-    const target = this.wanted ? (this.intro === "done" ? 0.62 : 0.78) : 0;
+    const target = this.wanted ? 0.62 : 0;
     const moved = this.wanted && this.wanted !== this.focus;
     this.dim += ((moved ? 0 : target) - this.dim) * Math.min(1, dt / 170);
     if (moved && this.dim < 0.04) this.focus = this.wanted ?? this.focus;
@@ -379,6 +469,7 @@ export class Motion {
       this.intro === "done" &&
       !this.opened &&
       !this.dragging &&
+      !this.pressed &&
       !this.zoom &&
       !this.flight;
     if (!leaving) {
@@ -387,25 +478,26 @@ export class Motion {
       this.drift += (target - this.drift) * Math.min(1, dt / pace);
     }
     if (!this.running || this.opened || this.drift < 0.001) return;
-    const speed = 0.05 * Math.min(frame(this.view).altitude, radius * 0.9);
-    const angle = (this.drift * speed * dt) / 1000 / radius;
-    const north = Math.min(1, Math.max(0, (0.8 - this.view.lat) / 0.5));
-    const lat = angle * 0.9 * north;
-    const lon = (-angle * (1 - 0.55 * north)) / Math.cos(this.view.lat);
+    const far = Math.min(1, frame(this.view).altitude / radius / 0.9);
+    const lon = (this.drift * driftSpeed * far * dt) / 1000;
     const { flight, view: here } = this;
     const views = !flight
       ? [here]
       : flight.leaving
         ? [flight.from, flight.to]
         : [flight.from];
-    for (const view of views) {
-      view.lat = clampLatitude(view.lat + lat);
-      view.lon = wrap(view.lon + lon);
-    }
+    for (const view of views) view.lon = wrap(view.lon - lon);
   }
 
-  cellAt(x: number, y: number) {
+  cellAt(x: number, y: number, reach = 16) {
     const place = this.placeAt(x, y);
-    return place && cellAt(place);
+    if (!place) return null;
+    const cell = cellAt(place);
+    if (this.spread < 1) {
+      const { row, col } = this.home;
+      return cell.row === row && cell.col === col ? cell : null;
+    }
+    if (this.land.standing(cell.row, cell.col)) return cell;
+    return this.land.nearest(place, reach * this.pixel);
   }
 }

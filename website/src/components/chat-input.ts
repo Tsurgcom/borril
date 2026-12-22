@@ -45,13 +45,7 @@ export function listen(
 
   const open = (cell: Cell) => {
     explore(true);
-    const box = stage.getBoundingClientRect();
-    if (Math.abs(box.top) > 2) {
-      window.scrollBy({
-        top: box.top,
-        behavior: motion.reduced ? "auto" : "smooth",
-      });
-    }
+    stage.scrollIntoView({ behavior: motion.reduced ? "auto" : "smooth" });
     motion.open(cell, performance.now());
     changed();
   };
@@ -68,6 +62,8 @@ export function listen(
     const { x, y } = point(event);
     canvas.setPointerCapture(event.pointerId);
     fingers.set(event.pointerId, { x, y, startX: x, startY: y });
+    motion.touch();
+    motion.pressed = true;
     motion.stop();
     speed = { lat: 0, lon: 0 };
     last = { t: performance.now(), lat: motion.view.lat, lon: motion.view.lon };
@@ -151,6 +147,7 @@ export function listen(
       last = { ...last, t: performance.now() };
       return;
     }
+    motion.pressed = false;
     if (motion.dragging) {
       motion.dragging = false;
       motion.throw(speed.lat, speed.lon);
@@ -253,18 +250,21 @@ export function listen(
   document.addEventListener(
     "pointerdown",
     (event) => {
+      delete stage.dataset.tabbing;
       if (!stage.contains(event.target as Node)) explore(false);
     },
-    { signal },
+    { signal, capture: true },
   );
   document.addEventListener(
     "keydown",
     (event) => {
       const { target } = event;
+      if (event.key === "Tab") stage.dataset.tabbing = "";
       const here = target === document.body || stage.contains(target as Node);
       if (event.key !== "Escape" || !here) return;
       if (motion.opened) {
         motion.close(performance.now());
+        delete stage.dataset.tabbing;
         canvas.focus({ preventScroll: true });
         changed();
       } else {
