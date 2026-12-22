@@ -1,0 +1,487 @@
+{
+  "idle": {
+    "records": [
+      {
+        "copy": "cold-0.db",
+        "db_bytes": 229376,
+        "counts": [],
+        "check": "ok"
+      },
+      {
+        "copy": "cold-1000.db",
+        "db_bytes": 2445312,
+        "counts": [
+          [
+            "hibernated",
+            1000
+          ]
+        ],
+        "check": "ok"
+      },
+      {
+        "copy": "cold-10000.db",
+        "db_bytes": 22581248,
+        "counts": [
+          [
+            "hibernated",
+            10000
+          ]
+        ],
+        "check": "ok"
+      },
+      {
+        "copy": "cold-100000.db",
+        "db_bytes": 226783232,
+        "counts": [
+          [
+            "hibernated",
+            100000
+          ]
+        ],
+        "check": "ok"
+      }
+    ],
+    "guard": {
+      "elapsed": 353.93,
+      "min_available": 7376,
+      "anon_peak": 241,
+      "cgroup_peak": 420,
+      "swap_peak": 0,
+      "events": {
+        "low": 0,
+        "high": 2345,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "host_delta": {
+        "pswpin": 256,
+        "pswpout": 0,
+        "oom_kill": 0
+      }
+    }
+  },
+  "repeat": {
+    "records": [
+      {
+        "n": 0,
+        "host_swap_pages": [
+          0,
+          0
+        ],
+        "boot_ms": 6.72,
+        "profile": "production",
+        "resident": 0,
+        "active": 0,
+        "peak": 25.24,
+        "rss_pss_private_swap": [
+          25.031,
+          22.447,
+          2.867,
+          0.0
+        ]
+      },
+      {
+        "n": 100000,
+        "host_swap_pages": [
+          0,
+          0
+        ],
+        "boot_ms": 9.0,
+        "profile": "production",
+        "resident": 0,
+        "active": 0,
+        "peak": 42.48,
+        "rss_pss_private_swap": [
+          42.2635,
+          39.679500000000004,
+          6.8965,
+          0.0
+        ]
+      },
+      {
+        "verified": 100000
+      },
+      {
+        "n": 10000,
+        "host_swap_pages": [
+          0,
+          0
+        ],
+        "boot_ms": 9.62,
+        "profile": "production",
+        "resident": 0,
+        "active": 0,
+        "peak": 38.44,
+        "rss_pss_private_swap": [
+          38.117,
+          35.541,
+          3.332,
+          0.0
+        ]
+      },
+      {
+        "verified": 10000
+      },
+      {
+        "n": 1000,
+        "host_swap_pages": [
+          0,
+          0
+        ],
+        "boot_ms": 5.64,
+        "profile": "production",
+        "resident": 0,
+        "active": 0,
+        "peak": 27.35,
+        "rss_pss_private_swap": [
+          27.031,
+          24.436,
+          2.879,
+          0.0
+        ]
+      },
+      {
+        "verified": 1000
+      }
+    ],
+    "guard": {
+      "elapsed": 32.4,
+      "min_available": 9393,
+      "anon_peak": 37,
+      "cgroup_peak": 93,
+      "swap_peak": 0,
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "host_delta": {
+        "pswpin": 0,
+        "pswpout": 0,
+        "oom_kill": 0
+      }
+    }
+  },
+  "burst": {
+    "records": [
+      {
+        "profile": "production",
+        "version": "1.1.2",
+        "max_rpc": 64,
+        "width": 1000
+      },
+      {
+        "mode": "text",
+        "db": "sqlite",
+        "width": 1000,
+        "count": 1000,
+        "sec": 45.064,
+        "tps": 22.19,
+        "p50": 44958.26,
+        "p95": 45052.38,
+        "p99": 45056.22,
+        "peak": 517.54,
+        "base": 25.9,
+        "post": 427.03
+      },
+      {
+        "after_idle": 410.75,
+        "resident": 493
+      }
+    ],
+    "guard": {
+      "elapsed": 49.37,
+      "min_available": 8302,
+      "anon_peak": 525,
+      "cgroup_peak": 598,
+      "swap_peak": 0,
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "host_delta": {
+        "pswpin": 0,
+        "pswpout": 0,
+        "oom_kill": 0
+      }
+    }
+  },
+  "restart": {
+    "records": [
+      {
+        "active": 100,
+        "pending": 100,
+        "profile": "production",
+        "done": 100,
+        "blocked": 100,
+        "queued": 100,
+        "rss": 151.19
+      },
+      {
+        "reconnect_ms": 11.32,
+        "kill_to_connect_ms": 18.2
+      },
+      {
+        "verified_ms": 2753.07,
+        "kill_to_verified_ms": 2759.95,
+        "done": {
+          "turn.completed:": 100
+        },
+        "active": {
+          "turn.failed:RecoveryRequired": 100
+        },
+        "queued": {
+          "turn.completed:": 100
+        },
+        "duplicates": 0,
+        "tool_calls": 100
+      },
+      {
+        "integrity": "ok"
+      }
+    ],
+    "guard": {
+      "elapsed": 9.53,
+      "min_available": 9376,
+      "anon_peak": 155,
+      "cgroup_peak": 167,
+      "swap_peak": 0,
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "host_delta": {
+        "pswpin": 0,
+        "pswpout": 0,
+        "oom_kill": 0
+      }
+    }
+  },
+  "thousand": {
+    "records": [
+      {
+        "profile": "production",
+        "version": "1.1.2",
+        "max_rpc": 64,
+        "width": 1000
+      },
+      {
+        "entered": 0,
+        "completed": 0,
+        "rss": 82.03
+      },
+      {
+        "error": "stream_lost"
+      }
+    ],
+    "guard": {
+      "elapsed": 2.71,
+      "min_available": 8303,
+      "anon_peak": 93,
+      "cgroup_peak": 102,
+      "swap_peak": 0,
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "host_delta": {
+        "pswpin": 0,
+        "pswpout": 0,
+        "oom_kill": 0
+      }
+    }
+  },
+  "barrier": {
+    "records": [
+      {
+        "profile": "production",
+        "version": "1.1.2",
+        "max_rpc": 64,
+        "width": 1000
+      },
+      {
+        "active": 1000,
+        "pending": 1000,
+        "resident": 1000,
+        "barrier": 1000,
+        "fill_ms": 27580.6,
+        "rss": 611.63
+      },
+      {
+        "mode": "barrier",
+        "db": "sqlite",
+        "width": 1000,
+        "count": 1000,
+        "sec": 60.7337,
+        "tps": 16.47,
+        "p50": 60613.9,
+        "p95": 60724.95,
+        "p99": 60729.48,
+        "peak": 629.71,
+        "base": 28.47,
+        "post": 610.77
+      },
+      {
+        "after_idle": 582.96,
+        "resident": 798
+      }
+    ],
+    "guard": {
+      "elapsed": 66.33,
+      "min_available": 8255,
+      "anon_peak": 639,
+      "cgroup_peak": 663,
+      "swap_peak": 0,
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "host_delta": {
+        "pswpin": 8,
+        "pswpout": 0,
+        "oom_kill": 0
+      }
+    }
+  },
+  "active": {
+    "records": [
+      {
+        "profile": "production",
+        "version": "1.1.2",
+        "max_rpc": 64,
+        "width": 1000
+      },
+      {
+        "active": 1000,
+        "pending": 1000,
+        "resident": 1000,
+        "barrier": 1000,
+        "fill_ms": 32406.3,
+        "rss": 611.93
+      },
+      {
+        "mode": "barrier",
+        "db": "sqlite",
+        "width": 1000,
+        "count": 1000,
+        "sec": 70.9851,
+        "tps": 14.09,
+        "p50": 70899.43,
+        "p95": 70972.9,
+        "p99": 70981.33,
+        "peak": 628.05,
+        "base": 28.35,
+        "post": 587.67
+      },
+      {
+        "after_idle": 574.46,
+        "resident": 769
+      }
+    ],
+    "guard": {
+      "elapsed": 76.55,
+      "min_available": 8874,
+      "anon_peak": 638,
+      "cgroup_peak": 662,
+      "swap_peak": 0,
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "host_delta": {
+        "pswpin": 1197,
+        "pswpout": 0,
+        "oom_kill": 0
+      }
+    }
+  },
+  "last": {
+    "records": [
+      {
+        "profile": "production",
+        "version": "1.1.2",
+        "max_rpc": 64,
+        "width": 1000
+      },
+      {
+        "active": 1000,
+        "pending": 1000,
+        "resident": 1000,
+        "barrier": 1000,
+        "fill_ms": 27512.2,
+        "rss": 611.65
+      },
+      {
+        "mode": "barrier",
+        "db": "sqlite",
+        "width": 1000,
+        "count": 1000,
+        "sec": 57.1971,
+        "tps": 17.48,
+        "p50": 57111.06,
+        "p95": 57188.82,
+        "p99": 57193.52,
+        "peak": 635.86,
+        "base": 28.25,
+        "post": 635.86
+      },
+      {
+        "after_idle": 623.48,
+        "resident": 953
+      }
+    ],
+    "guard": {
+      "elapsed": 63.51,
+      "min_available": 8047,
+      "anon_peak": 644,
+      "cgroup_peak": 669,
+      "swap_peak": 0,
+      "events": {
+        "low": 0,
+        "high": 0,
+        "max": 0,
+        "oom": 0,
+        "oom_kill": 0,
+        "oom_group_kill": 0,
+        "sock_throttled": 0
+      },
+      "host_delta": {
+        "pswpin": 5,
+        "pswpout": 0,
+        "oom_kill": 0
+      }
+    }
+  }
+}
