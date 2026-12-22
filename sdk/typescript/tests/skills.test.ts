@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { type TestContext, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { resolveSkills, Skill } from "../src/skills.ts";
@@ -90,6 +90,9 @@ test("discover finds one skill or a collection", (t) => {
   assert.deepEqual(names(join(root, "beta", "SKILL.md")), ["beta"]);
   assert.throws(() => names(join(root, "not-a-skill")), /no SKILL\.md/);
   assert.throws(() => names(join(root, "absent")), /not a skill directory/);
+  assert.throws(() => names("./absent"), {
+    message: `${resolve("absent")}: not a skill directory`,
+  });
   assert.throws(() => Skill.fromPath(join(root, "absent")), { name: "BorrilNotFoundError" });
 });
 

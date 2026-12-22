@@ -218,7 +218,7 @@ export class Skill {
       return [Skill.fromPath(root)];
     }
     if (!isDirectory(root)) {
-      throw new BorrilValueError(`${root}: not a skill directory`);
+      throw new BorrilValueError(`${resolve(root)}: not a skill directory`);
     }
     const skills = readdirSync(root)
       .sort(compareCodePoints)
@@ -226,7 +226,7 @@ export class Skill {
       .filter((child) => isDirectory(child) && isFile(join(child, "SKILL.md")))
       .map((child) => Skill.fromPath(child));
     if (skills.length === 0) {
-      throw new BorrilValueError(`${root}: no SKILL.md found in it or its subdirectories`);
+      throw new BorrilValueError(`${resolve(root)}: no SKILL.md found in it or its subdirectories`);
     }
     return skills;
   }
