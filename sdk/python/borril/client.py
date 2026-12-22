@@ -13,6 +13,7 @@ import socket
 import stat
 import struct
 import sysconfig
+import sys
 import unicodedata
 import uuid
 from collections import deque
@@ -202,6 +203,8 @@ def _default_socket_path() -> str:
                 return str(run_user / "borril.sock")
         except OSError:
             pass
+        if sys.platform == "darwin":
+            return f"/tmp/borril-{euid}/borril.sock"
     raise RuntimeError(
         "No UDS socket path available (BORRIL_SOCKET and XDG_RUNTIME_DIR are unset). "
         "Use BorrilClient.local() / Agent(...) for embedded --stdio mode, or pass socket= explicitly."
@@ -287,14 +290,35 @@ def _verify_socket_owner(socket_path: str, trusted_uid: Optional[int] = None) ->
         )
 
 
+_SOL_LOCAL = 0
+_LOCAL_PEERCRED = 1
+_XUCRED = struct.Struct("=IIh")
+_XUCRED_SIZE = 76
+
+
+def _peer_uid(sock: Any) -> Optional[int]:
+    peercred = getattr(socket, "SO_PEERCRED", None)
+    if peercred is not None:
+        creds = sock.getsockopt(socket.SOL_SOCKET, peercred, struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", creds)
+        return int(uid)
+    if sys.platform == "darwin":
+        creds = sock.getsockopt(_SOL_LOCAL, _LOCAL_PEERCRED, _XUCRED_SIZE)
+        version, uid, _ngroups = _XUCRED.unpack_from(creds)
+        if version != 0:
+            raise PermissionError(f"unknown peer credential version {version}")
+        return int(uid)
+    return None
+
+
 def _verify_peer_uid(
     sock: Any, socket_path: str, trusted_uid: Optional[int] = None
 ) -> None:
-    peercred = getattr(socket, "SO_PEERCRED", None)
-    if sock is None or peercred is None or not hasattr(os, "geteuid"):
+    if sock is None or not hasattr(os, "geteuid"):
         return
-    creds = sock.getsockopt(socket.SOL_SOCKET, peercred, struct.calcsize("3i"))
-    _pid, uid, _gid = struct.unpack("3i", creds)
+    uid = _peer_uid(sock)
+    if uid is None:
+        return
     euid = os.geteuid() if trusted_uid is None else trusted_uid
     if uid != euid:
         raise PermissionError(
@@ -591,7 +615,8 @@ class BorrilClient:
         Args:
             socket: Path of the daemon's Unix socket. `None` uses
                 `BORRIL_SOCKET`, then `$XDG_RUNTIME_DIR/borril.sock`, then
-                `/run/user/<uid>/borril.sock` when the client connects.
+                `/run/user/<uid>/borril.sock`, and on macOS
+                `/tmp/borril-<uid>/borril.sock`, when the client connects.
             host_id: Name the client gives the daemon.
             role: `"host"`, `"client"` or `"observer"`. `None` picks `"host"`
                 when the client started its own daemon or when tools,
@@ -826,7 +851,8 @@ class BorrilClient:
 
         The client is not connected until `await connect()` or `async with`.
         With `socket_path` omitted it uses `BORRIL_SOCKET`, else
-        `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/<uid>/borril.sock`.
+        `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/<uid>/borril.sock`, and on
+        macOS `/tmp/borril-<uid>/borril.sock`.
 
         Args:
             socket_path: The daemon's Unix socket path, or `None` for the

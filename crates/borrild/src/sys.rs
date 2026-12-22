@@ -12,6 +12,10 @@ unsafe extern "C" {
     fn getppid() -> u32;
     fn umask(mask: u32) -> u32;
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    #[cfg(not(target_os = "linux"))]
+    fn getpid() -> i32;
+    #[cfg(not(target_os = "linux"))]
+    fn kill(pid: i32, sig: i32) -> i32;
     #[cfg(target_os = "linux")]
     fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
     #[cfg(target_os = "linux")]
@@ -139,11 +143,27 @@ pub fn install_parent_death_signal(expected_parent_pid: Option<u32>) -> io::Resu
 
 #[cfg(not(target_os = "linux"))]
 pub fn install_parent_death_signal(expected_parent_pid: Option<u32>) -> io::Result<bool> {
+    const SIGTERM: i32 = 15;
+    const POLL: std::time::Duration = std::time::Duration::from_millis(250);
+    let parent = current_ppid();
     if let Some(expected) = expected_parent_pid
-        && current_ppid() != expected
+        && parent != expected
     {
         return Ok(false);
     }
+    if parent <= 1 {
+        return Ok(true);
+    }
+    std::thread::Builder::new()
+        .name("borril-parent-watch".into())
+        .spawn(move || {
+            while current_ppid() == parent {
+                std::thread::sleep(POLL);
+            }
+            unsafe {
+                kill(getpid(), SIGTERM);
+            }
+        })?;
     Ok(true)
 }
 
@@ -165,6 +185,11 @@ pub fn default_socket_path() -> io::Result<PathBuf> {
         && meta.uid() == euid
     {
         return Ok(run_user.join("borril.sock"));
+    }
+    if cfg!(target_os = "macos") {
+        return Ok(PathBuf::from("/tmp")
+            .join(format!("borril-{euid}"))
+            .join("borril.sock"));
     }
     Err(io::Error::new(
         io::ErrorKind::NotFound,

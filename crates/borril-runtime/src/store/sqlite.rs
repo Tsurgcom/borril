@@ -516,6 +516,8 @@ impl SqliteStore {
         let pragmas = format!(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = {};
+             PRAGMA fullfsync = ON;
+             PRAGMA checkpoint_fullfsync = ON;
              PRAGMA foreign_keys = ON;
              PRAGMA secure_delete = ON;
              PRAGMA busy_timeout = {};
