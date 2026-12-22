@@ -90,6 +90,10 @@ struct Ui<W: Write> {
     pending_trust: Option<TrustPrompt>,
 }
 
+fn notice(text: &str, tone: Tone) -> Line {
+    Line::new(clean_line(text), tone).prose(2)
+}
+
 impl<W: Write> Ui<W> {
     fn new(
         screen: Screen<W>,
@@ -142,8 +146,7 @@ impl<W: Write> Ui<W> {
     }
 
     fn say(&mut self, text: impl Into<String>, tone: Tone) {
-        self.screen
-            .print([Line::new(clean_line(&text.into()), tone).prose(2)]);
+        self.screen.print([notice(&text.into(), tone)]);
     }
 
     fn busy(&self) -> bool {

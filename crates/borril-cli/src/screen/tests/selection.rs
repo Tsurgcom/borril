@@ -101,7 +101,7 @@ fn a_pointer_resting_past_an_edge_keeps_selecting() {
     screen.set_live(live("> ", "", 0));
     screen.print(numbered(40));
     screen.frame().unwrap();
-    screen.select_start(6, 5, false);
+    screen.select_start(6, 4, false);
     screen.select_extend(0, 0);
     for _ in 0..100 {
         let more = screen_text(&mut screen)[0] != "line 0";
@@ -156,9 +156,9 @@ fn a_selection_holds_its_text_while_output_streams() {
     screen.print(numbered(40));
     screen.frame().unwrap();
     let before = screen_text(&mut screen);
-    assert_eq!(before[6], "streaming reply");
-    screen.select_start(0, 5, false);
-    screen.select_extend(8, 6);
+    assert_eq!(before[5], "streaming reply");
+    screen.select_start(0, 4, false);
+    screen.select_extend(8, 5);
     screen.print(lines(&["streaming reply"]));
     screen.print(numbered(5));
     l.tail = lines(&["next"]);
@@ -170,7 +170,7 @@ fn a_selection_holds_its_text_while_output_streams() {
         Some("line 39\nstreaming")
     );
     assert_eq!(
-        screen_text(&mut screen)[6],
+        screen_text(&mut screen)[5],
         "next",
         "the view follows again"
     );

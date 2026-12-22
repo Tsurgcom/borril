@@ -2,6 +2,7 @@ mod approvals;
 mod conversation;
 mod dialogs;
 mod input;
+mod opening;
 mod reports;
 mod selectors;
 
@@ -210,6 +211,37 @@ impl SharedWriter {
             }
         }
         text
+    }
+}
+
+/// A runtime with the agent `chat` on a scripted provider that never answers.
+async fn chat_runtime() -> borril_runtime::BorrilRuntime {
+    borril_runtime::BorrilRuntime::builder()
+        .provider(Arc::new(borril_providers::ScriptedProvider::new(
+            "mock",
+            Vec::new(),
+        )))
+        .agent(borril_runtime::AgentDef::new("chat").model("mock/demo"))
+        .build()
+        .await
+        .unwrap()
+}
+
+fn ada(writable: bool) -> crate::identity::Who {
+    crate::identity::Who {
+        user: "ada".into(),
+        source: "test".into(),
+        writable,
+        foreign: false,
+    }
+}
+
+fn ready(runtime: &borril_runtime::BorrilRuntime, writable: bool) -> super::Ready {
+    super::Ready {
+        backend: crate::link::Backend::Local(runtime.clone()),
+        template_id: "chat".into(),
+        who: ada(writable),
+        db: ":memory:".into(),
     }
 }
 

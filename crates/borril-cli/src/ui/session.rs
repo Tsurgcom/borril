@@ -1,14 +1,17 @@
 //! Opening the agent's conversation, replaying it, and keeping its state in step.
 
-use super::Ui;
 use super::mode::Mode;
 use super::options::Ready;
+use super::{Ui, notice};
+use crate::cli::WORDMARK;
 use crate::editor::Action;
+use crate::graphemes::width;
 use crate::history;
 use crate::link::Link;
 use crate::sanitize::clean_line;
 use crate::screen::{Line, Span, Tone};
 use crate::status::{Meter, Reach, mode_name};
+use crate::terminfo::Charset;
 use crate::theme::{Hue, Style};
 use borril_kernel::{FailureCode, PermissionMode, TurnOutcome};
 use std::io::Write;
@@ -16,6 +19,12 @@ use std::time::Instant;
 
 const EXCHANGES_ON_OPEN: usize = 3;
 const REPLAY_LINES: usize = 400;
+const KEYS_HINT: &str =
+    "/ for commands · @ for files · /help for keys · Ctrl+G edits in $VISUAL or $EDITOR";
+const TITLE_ROWS: usize = 1;
+const WELCOME_ROWS: usize = 1;
+/// The gap, the input box and the status bar.
+const PINNED_ROWS: usize = 5;
 
 impl<W: Write> Ui<W> {
     pub(super) async fn load_model_status(&mut self) {
@@ -101,27 +110,50 @@ impl<W: Write> Ui<W> {
         had_messages
     }
 
-    fn welcome_lines(&self) -> Vec<Line> {
+    /// Opens the transcript with the Borril wordmark, when the terminal can draw it and has
+    /// room for it with the header and the input box below.
+    pub(super) fn show_wordmark(&mut self) {
+        let mut opening: Vec<Line> = WORDMARK
+            .lines()
+            .map(|row| Line::styled(vec![Span::new(row, Style::hue(Hue::Accent))]))
+            .collect();
+        let wide = opening
+            .iter()
+            .any(|line| width(&line.text) >= self.screen.cols());
+        if wide || self.opts.capabilities.charset != Charset::Unicode {
+            return;
+        }
+        opening.push(Line::blank());
+        let mut header: Vec<Line> = self
+            .opts
+            .notices
+            .iter()
+            .map(|line| notice(line, Tone::Dim))
+            .collect();
+        header.push(notice(KEYS_HINT, Tone::Dim));
+        let single_rows = TITLE_ROWS + WELCOME_ROWS + usize::from(self.opts.mode_name.is_some());
+        let rows = self.screen.rows_of(&opening) + self.screen.rows_of(&header) + single_rows;
+        if rows + PINNED_ROWS <= self.screen.rows() {
+            self.screen.print_opening(opening);
+        }
+    }
+
+    fn welcome(&self) -> Line {
         if !self.writable() {
-            return vec![Line::new(
+            return notice(
                 "No conversation stored yet. This view is read-only.",
                 Tone::Dim,
-            )];
+            );
         }
-        vec![
-            Line::styled(vec![
-                Span::new("● ", Style::hue(Hue::Accent)),
-                Span::new("New conversation", Style::hue(Hue::Accent).bold()),
-                Span::new(
-                    " · type a message to begin, or / for commands",
-                    Style::default(),
-                ),
-            ]),
-            Line::new(
-                "  / commands   @ files   /help keys   Ctrl+G editor",
-                Tone::Dim,
+        Line::styled(vec![
+            Span::new("● ", Style::hue(Hue::Accent)),
+            Span::new("New conversation", Style::hue(Hue::Accent).bold()),
+            Span::new(
+                " · type a message to begin, or / for commands",
+                Style::default(),
             ),
-        ]
+        ])
+        .prose(2)
     }
 
     pub(super) async fn open(&mut self) {
@@ -145,7 +177,7 @@ impl<W: Write> Ui<W> {
             Ok(Some(info)) => info,
             Ok(None) => {
                 if matches!(self.mode, Mode::Normal) {
-                    self.print(self.welcome_lines());
+                    self.print(vec![self.welcome()]);
                 }
                 return;
             }
@@ -173,7 +205,7 @@ impl<W: Write> Ui<W> {
         {
             self.show_recovery();
         } else if !history && !open && matches!(self.mode, Mode::Normal) {
-            self.print(self.welcome_lines());
+            self.print(vec![self.welcome()]);
         }
     }
 
@@ -226,7 +258,7 @@ impl<W: Write> Ui<W> {
                 Style::hue(Hue::Muted).dim(),
             ));
         }
-        self.print(vec![Line::styled(header)]);
+        self.print(vec![Line::styled(header).prose(2)]);
         self.screen.set_title(crate::terminal::title_sequence(
             &format!("borril · {} · {}", self.opts.label, who.user),
             None,
@@ -271,10 +303,7 @@ impl<W: Write> Ui<W> {
             };
             self.say(format!("mode {shown}"), Tone::Dim);
         }
-        self.say(
-            "/ for commands · @ for files · /help for keys · Ctrl+G edits in $VISUAL or $EDITOR",
-            Tone::Dim,
-        );
+        self.say(KEYS_HINT, Tone::Dim);
         if !who.writable {
             self.say(format!("read-only: {}", who.refusal()), Tone::Notice);
         } else if who.foreign {

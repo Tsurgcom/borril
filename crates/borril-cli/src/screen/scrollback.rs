@@ -38,6 +38,7 @@ pub(super) struct Scrollback {
     tail: Vec<TailLine>,
     tail_rows: usize,
     in_view: HashMap<usize, Vec<WrappedRow>>,
+    opening: usize,
     fresh_from: usize,
     scroll: Scroll,
     top: usize,
@@ -57,6 +58,7 @@ impl Scrollback {
             tail: Vec::new(),
             tail_rows: 0,
             in_view: HashMap::new(),
+            opening: 0,
             fresh_from: 0,
             scroll: Scroll::Follow,
             top: 0,
@@ -128,9 +130,20 @@ impl Scrollback {
         self.drag = None;
     }
 
-    /// The finished lines, oldest first, and how many were dropped before them.
-    pub fn finished(&self) -> (impl ExactSizeIterator<Item = &Line>, usize) {
-        (self.lines.iter(), self.first_line)
+    /// Marks every line so far as decoration that is not part of the conversation.
+    pub fn end_opening(&mut self) {
+        self.opening = self.end_line();
+    }
+
+    /// The finished lines of the conversation, oldest first, and how many were dropped before
+    /// them.
+    pub fn conversation(&self) -> (impl ExactSizeIterator<Item = &Line>, usize) {
+        (
+            self.lines
+                .iter()
+                .skip(self.opening.saturating_sub(self.first_line)),
+            self.first_line.saturating_sub(self.opening),
+        )
     }
 
     /// Whether the view follows new output at the bottom.
@@ -184,7 +197,7 @@ impl Scrollback {
 
     /// How many rows of the transcript are below the view.
     pub fn rows_below(&self) -> usize {
-        self.total_rows().saturating_sub(self.top + self.height)
+        self.shown_rows().saturating_sub(self.top + self.height)
     }
 
     /// Scrolls by `delta` rows, up when negative; reaching the bottom follows new output again.
@@ -332,7 +345,24 @@ impl Scrollback {
             .map_or(self.first_row, |index| {
                 self.starts.get(index).copied().unwrap_or(self.end_row)
             });
-        self.total_rows().saturating_sub(self.height).max(fresh)
+        self.shown_rows().saturating_sub(self.height).max(fresh)
+    }
+
+    /// Where the rows end that are worth scrolling to, before any blank lines at the end.
+    fn shown_rows(&self) -> usize {
+        let blank = |line: &Line| line.text.trim_end().is_empty();
+        if let Some(last) = self.tail.iter().rposition(|tail| !blank(&tail.line)) {
+            let last = &self.tail[last];
+            return self.end_row + last.start + last.rows.len();
+        }
+        let blanks = self
+            .lines
+            .iter()
+            .rev()
+            .take_while(|line| blank(line))
+            .count();
+        let end = self.lines.len() - blanks;
+        self.starts.get(end).copied().unwrap_or(self.end_row)
     }
 
     fn line(&self, number: usize) -> Option<&Line> {

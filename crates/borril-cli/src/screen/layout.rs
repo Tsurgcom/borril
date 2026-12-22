@@ -69,6 +69,8 @@ impl Block {
 /// Everything pinned below the transcript, and the rows left for it.
 pub(super) struct Chrome {
     pub transcript_rows: usize,
+    /// How many empty rows part the transcript from what is pinned below it.
+    pub gap: usize,
     pub dock: Vec<Row>,
     /// The menu's rows, each with the index of its line.
     pub menu: Vec<(usize, Row)>,
@@ -78,8 +80,9 @@ pub(super) struct Chrome {
 
 /// Lays out the chrome of a terminal `rows` high in `cols` columns.
 ///
-/// The input box and the status bar come first, then the menu, then the dock; the transcript
-/// gets what is left. A short terminal loses the status bar and the outline of the box.
+/// The input box, the status bar and the gap come first, then the menu, then the dock; the
+/// transcript gets what is left. A short terminal loses the gap, the outline of the box and
+/// the status bar.
 pub(super) fn chrome(live: &Live, cols: usize, rows: usize) -> Chrome {
     let status = live
         .status
@@ -89,7 +92,8 @@ pub(super) fn chrome(live: &Live, cols: usize, rows: usize) -> Chrome {
     let borders = rows >= MIN_ROWS_FOR_BORDERS;
     let max_text = if borders { rows * 2 / 5 - 2 } else { rows / 4 };
     let input = input_box(live, cols, max_text, borders);
-    let mut left = rows.saturating_sub(input.rows.len() + usize::from(status.is_some()));
+    let gap = usize::from(borders);
+    let mut left = rows.saturating_sub(input.rows.len() + usize::from(status.is_some()) + gap);
     let menu = live.menu.fit(cols, left);
     left -= menu.len();
     let dock: Vec<Row> = live
@@ -100,6 +104,7 @@ pub(super) fn chrome(live: &Live, cols: usize, rows: usize) -> Chrome {
         .collect();
     Chrome {
         transcript_rows: left - dock.len(),
+        gap,
         dock,
         menu,
         input,

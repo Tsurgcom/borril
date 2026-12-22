@@ -214,6 +214,25 @@ impl<W: Write> Screen<W> {
         }
     }
 
+    /// How many rows `lines` take in the transcript.
+    pub fn rows_of(&self, lines: &[Line]) -> usize {
+        lines
+            .iter()
+            .map(|line| wrap::row_count(line, full::text_cols(self.cols)))
+            .sum()
+    }
+
+    /// Adds lines the transcript opens with that are only decoration, so [`Screen::finish`]
+    /// leaves them out. Plain output has none.
+    pub fn print_opening(&mut self, lines: Vec<Line>) {
+        if let Some(full) = self.full() {
+            for line in lines {
+                full.scrollback.push(line);
+            }
+            full.scrollback.end_opening();
+        }
+    }
+
     /// Whether the view follows new output at the bottom of the transcript.
     pub fn following(&self) -> bool {
         match &self.view {

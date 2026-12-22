@@ -84,6 +84,7 @@ pub async fn run<W: Write>(
     screen.set_state(state.clone());
     screen.set_capabilities(opts.capabilities.clone());
     let mut ui = Ui::new(screen, opts, jobs_tx, files_tx);
+    ui.show_wordmark();
     ui.draw()?;
     let mut keys = EventStream::new();
     let mut ready_pending = true;

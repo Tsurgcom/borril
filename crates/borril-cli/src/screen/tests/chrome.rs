@@ -167,6 +167,95 @@ fn every_terminal_size_gets_a_whole_frame_with_the_cursor_inside() {
     }
 }
 
+/// The rows of a frame above the input box, and whether the one before `pinned` is empty.
+fn above(screen: &mut Screen<&mut Vec<u8>>, pinned: &str) -> (Vec<String>, bool) {
+    let mut shown = screen_text(screen);
+    let at = shown.iter().position(|row| row.contains(pinned)).unwrap();
+    shown.truncate(at);
+    let gap = shown.pop().unwrap().is_empty();
+    (shown, gap)
+}
+
+#[test]
+fn one_empty_row_parts_the_transcript_from_whatever_is_pinned() {
+    for (cols, rows) in [(80, 24), (24, 24), (80, 8), (24, 8)] {
+        let mut out = Vec::new();
+        let mut screen = rich(&mut out, cols, rows);
+        screen.print(numbered(50));
+        let mut l = live("> ", "", 0);
+        let mut shapes = vec![(l.clone(), "┌")];
+        l.menu = block(&["/help"]);
+        shapes.push((l.clone(), "/help"));
+        l.dock = block(&["● working"]);
+        shapes.push((l.clone(), "● working"));
+        for (l, pinned) in shapes {
+            screen.set_live(l);
+            screen.follow();
+            let (shown, gap) = above(&mut screen, pinned);
+            assert!(gap, "{cols}x{rows} {pinned}: {shown:?}");
+            assert_eq!(shown.last().unwrap(), "line 49", "{cols}x{rows} {pinned}");
+            screen.frame().unwrap();
+            assert_eq!(screen.hit(shown.len() as u16 - 1), Hit::Transcript);
+            assert_eq!(screen.hit(shown.len() as u16), Hit::Other);
+            screen.wheel(false);
+            let (shown, gap) = above(&mut screen, pinned);
+            assert!(gap, "{cols}x{rows} {pinned}: {shown:?}");
+            assert_eq!(shown.last().unwrap(), "line 46", "{cols}x{rows} {pinned}");
+        }
+    }
+}
+
+#[test]
+fn a_blank_line_at_the_end_does_not_widen_the_gap() {
+    let mut out = Vec::new();
+    let mut screen = rich(&mut out, 30, 12);
+    screen.set_live(live("> ", "", 0));
+    screen.print(numbered(50));
+    screen.print(lines(&["", ""]));
+    let (shown, gap) = above(&mut screen, "┌");
+    assert!(gap);
+    assert_eq!(shown.last().unwrap(), "line 49");
+    screen.scroll(-2);
+    assert!(
+        screen_text(&mut screen)[9].contains("↓ 2 more"),
+        "the blank lines are not counted"
+    );
+    screen.scroll(2);
+    assert!(screen.following());
+    let mut l = live("> ", "", 0);
+    l.tail = lines(&["reply", ""]);
+    screen.set_live(l);
+    let (shown, gap) = above(&mut screen, "┌");
+    assert!(gap);
+    assert_eq!(shown[shown.len() - 4..], ["line 49", "", "", "reply"]);
+}
+
+#[test]
+fn a_terminal_too_short_for_borders_has_no_gap() {
+    let mut out = Vec::new();
+    let mut screen = rich(&mut out, 30, 7);
+    let mut l = live("> ", "", 0);
+    l.status = Some(Line::new("model", Tone::Dim));
+    screen.set_live(l);
+    screen.print(numbered(50));
+    let shown = screen_text(&mut screen);
+    assert_eq!(shown[4], "line 49");
+    assert!(shown[5].starts_with("ada :"), "{shown:?}");
+}
+
+#[test]
+fn decoration_that_opens_the_transcript_is_not_printed_on_exit() {
+    let mut out = Vec::new();
+    let mut screen = rich(&mut out, 30, 12);
+    screen.print_opening(lines(&["ART", ""]));
+    screen.print(lines(&["header"]));
+    assert_eq!(screen_text(&mut screen)[..3], ["ART", "", "header"]);
+    screen.finish().unwrap();
+    let text = String::from_utf8(out).unwrap();
+    assert!(!text.contains("ART") && !text.contains("earlier"), "{text}");
+    assert!(text.contains("header"), "{text}");
+}
+
 #[test]
 fn a_dialog_keeps_its_selected_option_and_a_menu_its_selection_when_rows_are_short() {
     let mut out = Vec::new();

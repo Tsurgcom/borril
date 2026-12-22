@@ -83,6 +83,7 @@ impl FullScreen {
         } else if !self.scrollback.following() && below > 0 {
             chrome.input.set_label(&format!("↓ {below} more"));
         }
+        shown.extend(std::iter::repeat_n(Row::new(), chrome.gap));
         shown.extend(chrome.dock);
         let menu_from = shown.len();
         let (menu_lines, menu): (Vec<usize>, Vec<Row>) = chrome.menu.into_iter().unzip();
@@ -166,7 +167,7 @@ impl FullScreen {
             queue!(out, Print(title_reset_sequence()))?;
             self.state.set_title(false);
         }
-        let (lines, dropped) = self.scrollback.finished();
+        let (lines, dropped) = self.scrollback.conversation();
         let skipped = lines.len().saturating_sub(EXIT_LINES);
         let earlier = dropped + skipped;
         if earlier > 0 {
@@ -183,6 +184,7 @@ impl FullScreen {
     }
 }
 
-fn text_cols(cols: usize) -> usize {
+/// The columns text and the box take on a terminal `cols` wide: all but the last.
+pub(super) fn text_cols(cols: usize) -> usize {
     cols.saturating_sub(1).max(1)
 }

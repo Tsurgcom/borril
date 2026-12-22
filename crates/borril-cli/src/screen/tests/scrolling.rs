@@ -1,7 +1,7 @@
 use super::*;
 
 fn history(screen: &mut Screen<&mut Vec<u8>>) -> usize {
-    screen.full().unwrap().scrollback.finished().0.len()
+    screen.full().unwrap().scrollback.conversation().0.len()
 }
 
 #[test]
@@ -13,30 +13,30 @@ fn the_box_and_status_stay_pinned_while_the_transcript_scrolls() {
     screen.set_live(l);
     screen.print(numbered(40));
     let shown = screen_text(&mut screen);
-    assert_eq!(shown[5], "line 39");
+    assert_eq!(shown[4], "line 39");
     assert_eq!(shown[7], "│ ada : draft               │");
     assert_eq!(shown[9], "model");
     screen.page(false);
     let shown = screen_text(&mut screen);
     assert!(!screen.following());
-    assert_eq!(shown[0], "line 29");
-    assert!(shown[6].contains("↓ 5 more"), "{shown:?}");
+    assert_eq!(shown[0], "line 31");
+    assert!(shown[6].contains("↓ 4 more"), "{shown:?}");
     assert_eq!(shown[7], "│ ada : draft               │");
     screen.print(numbered(3));
     let shown = screen_text(&mut screen);
-    assert_eq!(shown[0], "line 29", "new output must not move the view");
-    assert!(shown[6].contains("↓ 8 more"), "{shown:?}");
+    assert_eq!(shown[0], "line 31", "new output must not move the view");
+    assert!(shown[6].contains("↓ 7 more"), "{shown:?}");
     screen.wheel(true);
     screen.wheel(true);
     screen.wheel(true);
     let shown = screen_text(&mut screen);
     assert!(screen.following());
-    assert_eq!(shown[5], "line 2");
+    assert_eq!(shown[4], "line 2");
     assert!(!shown[6].contains("more"));
     screen.scroll_to_top();
     assert_eq!(screen_text(&mut screen)[0], "line 0");
     screen.follow();
-    assert_eq!(screen_text(&mut screen)[5], "line 2");
+    assert_eq!(screen_text(&mut screen)[4], "line 2");
 }
 
 #[test]
@@ -101,7 +101,7 @@ fn a_resize_keeps_the_place_in_a_reply_that_is_still_streaming() {
     screen.set_live(l);
     screen.print(numbered(5));
     screen.frame().unwrap();
-    screen.scroll(-21);
+    screen.scroll(-20);
     let before = screen_text(&mut screen)[0].clone();
     assert!(before.starts_with(|c: char| c.is_ascii_digit()), "{before}");
     screen.resize(21, 10);
@@ -118,7 +118,7 @@ fn the_oldest_lines_are_dropped_past_the_limit() {
     screen.print(numbered(HISTORY_LINES + 10));
     assert_eq!(history(&mut screen), HISTORY_LINES + 10 - HISTORY_DROP);
     let shown = screen_text(&mut screen);
-    assert_eq!(shown[6], format!("line {}", HISTORY_LINES + 9));
+    assert_eq!(shown[5], format!("line {}", HISTORY_LINES + 9));
     screen.scroll_to_top();
     assert_eq!(screen_text(&mut screen)[0], format!("line {HISTORY_DROP}"));
 }
@@ -168,7 +168,7 @@ fn a_cleared_view_still_shows_new_output_once_the_cleared_lines_are_dropped() {
     screen.clear().unwrap();
     screen.print(numbered(HISTORY_LINES + 10));
     assert_eq!(
-        screen_text(&mut screen)[6],
+        screen_text(&mut screen)[5],
         format!("line {}", HISTORY_LINES + 9)
     );
 }
