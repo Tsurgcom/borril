@@ -1761,6 +1761,26 @@ describe("streams", () => {
     harness.assertReleased();
   });
 
+  test("text queued before a reconnect is not shown twice", async () => {
+    const delta = (text: string, seq: number) =>
+      event("stream.delta", "t1", { text_delta: text, stream_seq: seq });
+    const harness = streaming({
+      "instance.subscribe": () => ({
+        subscription_id: "sub",
+        active_turn: { turn_id: "t1", text: "Hel", stream_seq: 3 },
+      }),
+    });
+    const events = harness.client.subscribeStream(ALICE, { snapshot: true });
+    assert.equal((await events.next()).value?.type, "instance.subscribed");
+    const slot = harness.client._subscribers.get(ALICE)?.[0];
+    assert.ok(slot);
+    harness.client._enqueueSubscriberEvent(slot, delta("Hel", 3));
+    await harness.client._resubscribe();
+    harness.client._enqueueSubscriberEvent(slot, delta("again", 1));
+    assert.equal((await events.next()).value?.textDelta, "again");
+    await events.return();
+  });
+
   test("a closed connection ends streams with its error, and watches quietly", async () => {
     const harness = streaming();
     const lost = harness.client.subscribeStream(ALICE);

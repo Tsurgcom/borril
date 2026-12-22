@@ -556,8 +556,8 @@ function unionOf<T>(schemas: readonly Schema<unknown>[], description?: string): 
         if (only !== undefined) {
           return nullableJson(only);
         }
-        const anyOf = variants.map((v) => v.toJsonSchema()).filter((v) => !isEmpty(v));
-        return anyOf.length > 0 ? { anyOf } : {};
+        const anyOf = variants.map((v) => v.toJsonSchema());
+        return anyOf.length === 0 || anyOf.some(isEmpty) ? {} : { anyOf };
       },
       check: (name, value) => {
         if (only !== undefined) {

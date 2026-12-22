@@ -1492,7 +1492,29 @@ pub fn render_layer2_epoch(req: &ProjectedRequest) -> Option<String> {
     Some(out)
 }
 
+fn without_root_null(schema: &Value) -> Option<Value> {
+    let root = schema.as_object()?;
+    let is_null = |v: &Value| v.get("type").and_then(Value::as_str) == Some("null");
+    let variants = root.get("anyOf")?.as_array()?;
+    let (nulls, others): (Vec<&Value>, Vec<&Value>) = variants.iter().partition(|v| is_null(v));
+    let [only] = others.as_slice() else {
+        return None;
+    };
+    if nulls.is_empty() {
+        return None;
+    }
+    let mut merged = only.as_object()?.clone();
+    for (key, value) in root {
+        if key != "anyOf" && merged.insert(key.clone(), value.clone()).is_some() {
+            return None;
+        }
+    }
+    Some(Value::Object(merged))
+}
+
 pub fn prepare_strict_json_schema(schema: &Value) -> Option<Value> {
+    let unwrapped = without_root_null(schema);
+    let schema = unwrapped.as_ref().unwrap_or(schema);
     let obj = schema.as_object()?;
     if obj.get("type").and_then(|v| v.as_str()) != Some("object") {
         return None;
@@ -2200,6 +2222,16 @@ mod tests {
             false
         );
         assert_eq!(normalized["$defs"]["Meta"]["additionalProperties"], false);
+
+        let nullable = json!({
+            "description": "The answer.",
+            "anyOf": [strict_ok.clone(), { "type": "null" }]
+        });
+        let mut expected = normalized.clone();
+        expected["description"] = json!("The answer.");
+        assert_eq!(prepare_strict_json_schema(&nullable), Some(expected));
+        let two_objects = json!({ "anyOf": [strict_ok.clone(), strict_ok.clone()] });
+        assert!(prepare_strict_json_schema(&two_objects).is_none());
 
         let bad_defs = json!({
             "type": "object",

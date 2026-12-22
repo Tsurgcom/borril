@@ -1100,7 +1100,9 @@ export class SubscriberSlot {
   subscriptionId: string | null;
   limit: number;
   droppedEphemeral = 0;
-  resubscribed = false;
+  queued = 0;
+  taken = 0;
+  resumedAt: number | null = null;
   readonly streamId: string;
 
   constructor(options: SubscriberSlotOptions = {}) {
@@ -3238,7 +3240,7 @@ export abstract class BorrilConnection {
 
   async #resubscribeSlot(instanceId: string, slot: SubscriberSlot): Promise<void> {
     if (this.#awaitedStreams.has(slot.streamId)) return;
-    slot.resubscribed = true;
+    slot.resumedAt ??= slot.queued;
     let subscriptionId: string | null;
     try {
       const reply = await this.subscribe(instanceId, {
@@ -3293,11 +3295,40 @@ export abstract class BorrilConnection {
     for (const [name, plugin] of [...this._plugins]) {
       try {
         const fresh = await reloadEntry(plugin);
-        if (fresh.name === name) this.addPlugin(fresh);
+        if (fresh.name !== name) continue;
+        const taken = this.#nameTakenByEdit(plugin, fresh);
+        if (taken !== null) {
+          throw new BorrilValueError(
+            `it now has a ${taken}, but a different one already has that name`,
+          );
+        }
+        this.addPlugin(fresh);
       } catch (error) {
         this.#log("warn", `keeping plugin ${name} as last loaded: ${messageOf(error)}`);
       }
     }
+  }
+
+  #nameTakenByEdit(old: Plugin, fresh: Plugin): string | null {
+    const ownTools = new Set(old.tools.map((tool) => tool.name));
+    for (const tool of fresh.tools) {
+      const held = this._tools.get(tool.name);
+      if (!ownTools.has(tool.name) && held !== undefined && held.run !== tool.run) {
+        return `tool named '${tool.name}'`;
+      }
+    }
+    const ownSkills = new Set([...old.skills, ...old.pinnedSkills].map((skill) => skill.name));
+    for (const skill of [...fresh.skills, ...fresh.pinnedSkills]) {
+      const held = this._skills.get(skill.name);
+      if (
+        !ownSkills.has(skill.name) &&
+        held !== undefined &&
+        !isDeepStrictEqual(held.toWire(), skill.toWire())
+      ) {
+        return `skill named '${skill.name}'`;
+      }
+    }
+    return null;
   }
 
   /** @internal */
@@ -3424,9 +3455,11 @@ export abstract class BorrilConnection {
         durable: false,
       };
       slot.queue.put(new BorrilEvent({ type: "stream.gap", instanceId, turnId, data }));
+      slot.queued += 1;
       slot.droppedEphemeral = 0;
     }
     slot.queue.put(event);
+    slot.queued += 1;
   }
 
   /** @internal */

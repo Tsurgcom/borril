@@ -248,7 +248,9 @@ test("null is accepted wherever a schema includes it", async () => {
   assert.deepEqual(await read(s.object({ who: described.optional() }), { who: null }), {
     who: null,
   });
-  assert.equal(await read(s.union([s.unknown(), s.integer()]), null), null);
+  const anything = s.union([s.unknown(), s.integer()]);
+  assert.equal(await read(anything, null), null);
+  assert.deepEqual(anything.toJsonSchema(), {});
   await assert.rejects(read(s.union([s.string(), s.integer()]), null), /cannot be null/);
 });
 

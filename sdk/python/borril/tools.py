@@ -377,8 +377,7 @@ def _schema(
 
     if origin in _UNION_TYPES:
         variants = [_schema(a, dataclass_hints, definitions) for a in get_args(ann)]
-        variants = [v for v in variants if v]
-        return {"anyOf": variants} if variants else {}
+        return {"anyOf": variants} if all(variants) else {}
 
     if origin in _ARRAY_TYPES or ann in _ARRAY_TYPES:
         args = get_args(ann)

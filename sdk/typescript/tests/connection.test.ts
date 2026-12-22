@@ -555,6 +555,31 @@ describe("definitions kept for a reconnect", () => {
     assert.equal(lines.length, 1);
     assert.match(lines[0]?.[1] ?? "", /^keeping skill notes as last read: /);
   });
+
+  test("an edited plugin cannot take the name of another skill", async (t) => {
+    const directory = mkdtempSync(join(tmpdir(), "borril-ts-plugin-"));
+    t.after(() => rmSync(directory, { recursive: true, force: true }));
+    const root = join(directory, "extras");
+    const write = (name: string) => {
+      mkdirSync(join(root, "skills", name), { recursive: true });
+      writeFileSync(
+        join(root, "skills", name, "SKILL.md"),
+        `---\nname: ${name}\ndescription: From the plugin.\n---\nPlugin.`,
+      );
+    };
+    write("extra");
+    const { logger, lines } = recorder();
+    const client = new BorrilClient({ logger });
+    const own = new Skill({ name: "notes", description: "Notes.", instructions: "Own." });
+    client.addSkill(own);
+    const plugin = await Plugin.fromPath(root);
+    client.addPlugin(plugin);
+    write("notes");
+    await client._reloadFromDisk();
+    assert.equal(client._skills.get("notes"), own);
+    assert.equal(client._plugins.get(plugin.name), plugin);
+    assert.match(lines[0]?.[1] ?? "", /skill named 'notes', but a different one already has/);
+  });
 });
 
 describe("overload", () => {

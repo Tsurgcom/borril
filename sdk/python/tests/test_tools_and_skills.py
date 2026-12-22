@@ -326,6 +326,7 @@ class TestToolDescriptions(unittest.TestCase):
 
         nulls = {"who": None, "mode": None, "extra": None}
         self.assertEqual(find.validate_and_coerce(nulls), nulls)
+        self.assertEqual(find.params_schema["properties"]["extra"], {})
         with self.assertRaisesRegex(ToolArgumentError, "'strict' cannot be null"):
             find.validate_and_coerce({**nulls, "strict": None})
 

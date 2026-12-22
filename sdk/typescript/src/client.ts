@@ -2864,7 +2864,7 @@ export class BorrilClient extends BorrilConnection {
       for await (const event of events) {
         const alreadyShown =
           shownSeq > 0 &&
-          !slot.resubscribed &&
+          (slot.resumedAt === null || slot.taken <= slot.resumedAt) &&
           event.type === "stream.delta" &&
           event.turnId === shownTurn &&
           number(event.data, "stream_seq") <= shownSeq;
@@ -2913,6 +2913,7 @@ export class BorrilClient extends BorrilConnection {
           }
           throw error;
         }
+        slot.taken += 1;
         if (item instanceof StreamClosed) {
           throw item.error ?? new BorrilConnectionLost(options.closeMessage);
         }

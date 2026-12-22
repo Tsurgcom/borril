@@ -169,6 +169,58 @@ class TestReconnectState(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await stream.__anext__()).text_delta, "again")
         await stream.aclose()
 
+    async def test_text_queued_before_a_reconnect_is_not_shown_twice(self) -> None:
+        client = BorrilClient()
+        client._writer = mock.Mock()
+
+        def delta(text: str, seq: int) -> BorrilEvent:
+            return BorrilEvent(
+                type="stream.delta",
+                instance_id="a:u",
+                turn_id="t1",
+                data={"text_delta": text, "stream_seq": seq},
+            )
+
+        async def fake_rpc(method: str, params: dict[str, Any], **_kwargs: Any) -> Any:
+            return {
+                "subscription_id": "sub",
+                "active_turn": {"turn_id": "t1", "text": "Hel", "stream_seq": 3},
+            }
+
+        client._rpc = fake_rpc  # type: ignore[method-assign]
+        stream = client.subscribe_stream("a:u", snapshot=True)
+        self.assertEqual((await stream.__anext__()).type, "instance.subscribed")
+        ((slot,),) = client._subscribers.values()
+        client._enqueue_subscriber_event(slot, delta("Hel", 3))
+        await client._resubscribe()
+        client._enqueue_subscriber_event(slot, delta("again", 1))
+        self.assertEqual((await stream.__anext__()).text_delta, "again")
+        await stream.aclose()
+
+    async def test_an_edited_plugin_cannot_take_the_name_of_another_tool(self) -> None:
+        source = (
+            "from borril import tool\n\n"
+            "@tool\ndef {name}() -> str:\n    '''Say it.'''\n    return 'plugin'\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "extras")
+            root.mkdir()
+            (root / "plugin.py").write_text(source.format(name="say"))
+            client = BorrilClient()
+            own = client.add_tool(_lookup)
+            client.add_plugin(Plugin.from_path(root))
+            (root / "plugin.py").write_text(source.format(name=own.name) + "# edited\n")
+            with self.assertLogs("borril", "WARNING") as logs:
+                client._reload_from_disk()
+            self.assertIn("a different one already has that name", logs.output[0])
+            self.assertIs(client._tools[own.name], own)
+            self.assertEqual([t.name for t in client._plugins["extras"].tools], ["say"])
+            (root / "plugin.py").write_text(source.format(name="shout") + "# again\n\n")
+            client._reload_from_disk()
+            self.assertEqual(
+                [t.name for t in client._plugins["extras"].tools], ["shout"]
+            )
+
     async def test_resubscribe_ends_only_the_slot_whose_cursor_expired(
         self,
     ) -> None:

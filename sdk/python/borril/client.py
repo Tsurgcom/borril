@@ -172,7 +172,9 @@ class _SubscriberSlot:
     subscription_id: Optional[str] = None
     limit: int = 0
     dropped_ephemeral: int = 0
-    resubscribed: bool = False
+    queued: int = 0
+    taken: int = 0
+    resumed_at: Optional[int] = None
     stream_id: str = field(default_factory=lambda: uuid.uuid4().hex)
 
 
@@ -1709,7 +1711,8 @@ class BorrilClient:
                 for slot in list(slots):
                     if slot.stream_id in self._awaited_streams:
                         continue
-                    slot.resubscribed = True
+                    if slot.resumed_at is None:
+                        slot.resumed_at = slot.queued
                     try:
                         reply = await self.subscribe(
                             inst_id,
@@ -1775,8 +1778,31 @@ class BorrilClient:
             except Exception as exc:
                 _logger.warning("keeping plugin %s as last loaded: %s", name, exc)
                 continue
-            if isinstance(fresh_plugin, Plugin) and fresh_plugin.name == name:
-                self.add_plugin(fresh_plugin)
+            if not isinstance(fresh_plugin, Plugin) or fresh_plugin.name != name:
+                continue
+            taken = self._name_taken_by_edit(plugin, fresh_plugin)
+            if taken is not None:
+                _logger.warning(
+                    "keeping plugin %s as last loaded: it now has a %s, but a "
+                    "different one already has that name",
+                    name,
+                    taken,
+                )
+                continue
+            self.add_plugin(fresh_plugin)
+
+    def _name_taken_by_edit(self, old: Plugin, fresh: Plugin) -> Optional[str]:
+        own_tools = {t.name for t in old.tools}
+        for t in fresh.tools:
+            held = self._tools.get(t.name)
+            if t.name not in own_tools and held is not None and held.fn != t.fn:
+                return f"tool named {t.name!r}"
+        own_skills = {sk.name for sk in [*old.skills, *old.pinned_skills]}
+        for sk in [*fresh.skills, *fresh.pinned_skills]:
+            held_skill = self._skills.get(sk.name)
+            if sk.name not in own_skills and held_skill not in (None, sk):
+                return f"skill named {sk.name!r}"
+        return None
 
     async def close(self, *, drain_timeout: float = 2.0) -> None:
         """Closes the connection and stops a managed daemon.
@@ -3295,7 +3321,7 @@ class BorrilClient:
             ):
                 if (
                     shown_seq
-                    and not slot.resubscribed
+                    and (slot.resumed_at is None or slot.taken <= slot.resumed_at)
                     and item.type == "stream.delta"
                     and item.turn_id == shown_turn
                     and int(item.data.get("stream_seq") or 0) <= shown_seq
@@ -3317,6 +3343,7 @@ class BorrilClient:
             item = await self._next_stream_item(
                 slot.queue, instance_id, idle_timeout, slot.turn_id
             )
+            slot.taken += 1
             if isinstance(item, _StreamClosed):
                 if item.error is not None:
                     raise item.error
@@ -4990,8 +5017,10 @@ class BorrilClient:
                     },
                 )
             )
+            slot.queued += 1
             slot.dropped_ephemeral = 0
         q.put_nowait(ev)
+        slot.queued += 1
 
     def _fail_pending(self, exc: BaseException) -> None:
         if self._disconnect_event is not None:
