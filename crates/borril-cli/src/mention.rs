@@ -216,6 +216,9 @@ pub fn sniffed_image_type(bytes: &[u8]) -> Option<&'static str> {
 /// far, with its quotes and escapes taken off.
 pub fn token_at(text: &[char], cursor: usize) -> Option<(usize, String)> {
     let cursor = cursor.min(text.len());
+    if !text[..cursor].contains(&'@') {
+        return None;
+    }
     let (start, _) = spans(text, true)
         .into_iter()
         .find(|(start, end)| *start < cursor && *end == cursor)?;

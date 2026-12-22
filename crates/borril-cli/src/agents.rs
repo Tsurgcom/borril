@@ -3,6 +3,7 @@
 //! The database is opened read-only, without its file lock, migrations, a runtime or any
 //! background work, so these views are safe while a host serves the same database.
 
+use crate::graphemes;
 use crate::history::{self, Message, Speaker};
 use crate::sanitize::clean_line;
 use crate::status::{dollars, tokens};
@@ -10,7 +11,6 @@ use borril_kernel::InstanceId;
 use borril_runtime::{BorrilStore, InstanceInspection, InstanceListQuery, SqliteStore};
 use serde_json::{Value, json};
 use std::path::Path;
-use unicode_width::UnicodeWidthStr;
 
 const PAGE: usize = 500;
 
@@ -118,7 +118,7 @@ pub fn table(rows: &[InstanceInspection], now_ms: u64) -> Vec<String> {
         .map(|c| {
             cells
                 .iter()
-                .map(|r| UnicodeWidthStr::width(r[c].as_str()))
+                .map(|r| graphemes::width(&r[c]))
                 .max()
                 .unwrap_or(0)
         })
@@ -129,7 +129,7 @@ pub fn table(rows: &[InstanceInspection], now_ms: u64) -> Vec<String> {
             r.iter()
                 .zip(&widths)
                 .map(|(cell, &w)| {
-                    let pad = w.saturating_sub(UnicodeWidthStr::width(cell.as_str()));
+                    let pad = w.saturating_sub(graphemes::width(cell));
                     format!("{cell}{}", " ".repeat(pad))
                 })
                 .collect::<Vec<_>>()
@@ -337,16 +337,13 @@ mod tests {
         let lines = table(&[cjk, emoji], now);
         let column = |line: &str, needle: &str| {
             let at = line.find(needle).unwrap();
-            UnicodeWidthStr::width(&line[..at])
+            graphemes::width(&line[..at])
         };
         assert!(lines[1].starts_with("代理   ada"), "{}", lines[1]);
         assert!(lines[2].starts_with("🙂bot  bo"), "{}", lines[2]);
         assert_eq!(column(&lines[0], "USER"), column(&lines[1], "ada"));
         let at = lines[2].rfind("bo").unwrap();
-        assert_eq!(
-            column(&lines[0], "USER"),
-            UnicodeWidthStr::width(&lines[2][..at])
-        );
+        assert_eq!(column(&lines[0], "USER"), graphemes::width(&lines[2][..at]));
     }
 
     #[test]
