@@ -405,7 +405,7 @@ export class ChatField {
           slot.y + inputY * s,
           (W - inputInset * 2) * s,
           inputHeight * s,
-          8 * s,
+          20 * s,
         ),
       );
       ctx.fillStyle = palette.background;
@@ -424,7 +424,7 @@ export class ChatField {
             slot.y + sendY * s,
             32 * s,
             32 * s,
-            6 * s,
+            16 * s,
           );
         });
         ctx.fillStyle = palette.primary;
@@ -444,7 +444,9 @@ export class ChatField {
         );
       });
       ctx.fillStyle = palette.primary;
+      ctx.globalAlpha = alpha * (0.55 + 0.45 * detail);
       ctx.fill();
+      ctx.globalAlpha = alpha;
 
       ctx.beginPath();
       eachItem((slot, item) => {

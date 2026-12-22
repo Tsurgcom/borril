@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import {
   type FormEvent,
+  Fragment,
   useCallback,
   useEffect,
   useId,
@@ -34,6 +35,16 @@ import { cn } from "@/lib/cn";
 const schedule = [900, 2400, 4000, 6000, 7200];
 const finalStep = schedule.length;
 const answerAt = schedule[finalStep - 1] ?? 0;
+const earlier = [
+  {
+    ask: "Do you deliver to Ghent?",
+    answer: "Yes. Order before 17:00 and it leaves the same day.",
+  },
+  {
+    ask: "Great, I just ordered the walking boots",
+    answer: "Thanks! Your order number is 1042.",
+  },
+];
 const maxLength = 280;
 const zoomStart = 9800;
 const zoomLength = 4600;
@@ -188,7 +199,7 @@ export function ChatDemo() {
         phoneWidth,
         phoneHeight,
       };
-      e.minScale = (viewport >= 1024 ? 32 : 26) / phoneWidth;
+      e.minScale = (viewport >= 1024 ? 42 : 34) / phoneWidth;
       renderer.setGeometry(geometry);
       const mono =
         getComputedStyle(document.documentElement)
@@ -239,7 +250,7 @@ export function ChatDemo() {
       },
       { threshold: [0, 0.3] },
     );
-    intersection.observe(phoneNode);
+    intersection.observe(stageNode);
 
     const resize = new ResizeObserver(measure);
     resize.observe(stageNode);
@@ -320,6 +331,24 @@ export function ChatDemo() {
           className="flex min-h-0 flex-1 flex-col justify-end overflow-hidden px-4 pt-5 pb-4"
         >
           <div className="flex flex-col gap-4 text-[0.9375rem]">
+            {earlier.map(({ ask, answer }) => (
+              <Fragment key={ask}>
+                <Message align="end" className={before}>
+                  <MessageContent>
+                    <Bubble align="end">
+                      <BubbleContent>{ask}</BubbleContent>
+                    </Bubble>
+                  </MessageContent>
+                </Message>
+                <Message className={before}>
+                  <MessageContent>
+                    <Bubble variant="muted">
+                      <BubbleContent>{answer}</BubbleContent>
+                    </Bubble>
+                  </MessageContent>
+                </Message>
+              </Fragment>
+            ))}
             <Message align="end" className={before}>
               <MessageContent>
                 <Bubble align="end">
@@ -394,7 +423,7 @@ export function ChatDemo() {
           <label htmlFor={inputId} className="sr-only">
             Message
           </label>
-          <InputGroup>
+          <InputGroup className="rounded-full ps-1.5">
             <InputGroupInput
               id={inputId}
               value={draft}
@@ -408,7 +437,7 @@ export function ChatDemo() {
                 type="submit"
                 aria-label="Send message"
                 disabled={!draft.trim()}
-                className="bg-fd-primary text-fd-primary-foreground hover:bg-fd-primary/85 hover:text-fd-primary-foreground"
+                className="rounded-full bg-fd-primary text-fd-primary-foreground hover:bg-fd-primary/85 hover:text-fd-primary-foreground"
               >
                 <ArrowUp aria-hidden />
               </InputGroupButton>
