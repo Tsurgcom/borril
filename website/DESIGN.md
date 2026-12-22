@@ -64,8 +64,8 @@ Keep identifiers selectable and allow long names to wrap. Reserve fenced blocks 
 The introduction pairs the wordmark with a [tabbed panel](src/components/benchmarks.tsx) of measurements. The [Benchmarks docs](<content/docs/(start)/benchmarks/index.mdx>) use the same charts and explain them. Link the homepage there, not to GitHub.
 
 - Keep every figure in [benchmarks.ts](src/lib/benchmarks.ts) and take it from [the benchmark results](../benchmark/results.md).
-- Borril is solid teal. The others are dithered like the landscape.
-- One number per bar, printed at its end, and one short line under the title, or beside the link in the homepage panel. Everything else belongs in the docs text.
+- Draw charts with [Recharts](https://recharts.github.io). Borril is solid teal, the others are dithered like the landscape.
+- Show one number per bar and no labels inside a line chart. Everything else goes in the tooltip.
 - In the docs each chart sits in a card. Its title does the work of a heading, and the text around it never restates its figures.
 - Show the results where another harness is as good. A single `fx` agent is as light as a single Borril agent.
 

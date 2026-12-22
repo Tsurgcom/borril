@@ -1,5 +1,18 @@
 import { Tabs } from "@base-ui/react/tabs";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useId, useState } from "react";
+import {
+  Area,
+  AreaChart,
+  Bar,
+  CartesianGrid,
+  LabelList,
+  Legend,
+  BarChart as RechartsBarChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
 import * as data from "@/lib/benchmarks";
 import { cn } from "@/lib/cn";
 
@@ -21,13 +34,48 @@ const tabs = [
   { label: "Long history", chart: "history" },
 ] as const;
 
-const ownFill = "bg-fd-primary";
-const dithered =
-  "bg-[radial-gradient(var(--color-fd-muted-foreground)_1.05px,transparent_1.3px)] bg-size-[4px_4px]";
+const teal = "var(--color-fd-primary)";
+const muted = "var(--color-fd-muted-foreground)";
+const axis = {
+  axisLine: false,
+  tickLine: false,
+  tick: { fill: muted, fontSize: 14 },
+};
+const strokes: Record<string, { stroke: string; strokeDasharray?: string }> = {
+  Borril: { stroke: teal },
+  Codex: { stroke: muted, strokeDasharray: "8 4" },
+  "Pi Durable": { stroke: muted, strokeDasharray: "2 4" },
+  eve: { stroke: muted },
+};
+const plain = "h-full [&_.recharts-surface]:outline-none";
+
+function Dither({ id, fill }: { id: string; fill: string }) {
+  return (
+    <pattern id={id} width="4" height="4" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill={fill} />
+    </pattern>
+  );
+}
+
+function Tip({ title, rows }: { title: string; rows: [string, string][] }) {
+  return (
+    <div className="border bg-fd-popover px-3 py-2 text-sm text-fd-popover-foreground shadow-md">
+      <p className="mb-1 font-semibold">{title}</p>
+      <dl className="grid grid-cols-[auto_auto] gap-x-5 gap-y-0.5">
+        {rows.map(([name, value]) => (
+          <div key={name} className="contents">
+            <dt className="text-fd-muted-foreground">{name}</dt>
+            <dd className="text-end tabular-nums">{value}</dd>
+          </div>
+        ))}
+      </dl>
+    </div>
+  );
+}
 
 function Heading({ title, note }: { title: string; note?: string }) {
   return (
-    <figcaption>
+    <figcaption className="mb-4">
       <span className="block text-lg font-semibold">{title}</span>
       {note && (
         <span className="block text-sm text-fd-muted-foreground">{note}</span>
@@ -46,61 +94,93 @@ export function BarChart({
   className?: string;
 }) {
   const { title, note, rows } = barCharts[chart];
-  const most = Math.max(...rows.map(({ value }) => value));
+  const dither = useId();
+  const height = rows.length * 36;
   return (
-    <figure
-      className={cn(
-        "not-prose my-8 text-base leading-snug tabular-nums",
-        className,
-      )}
-    >
+    <figure className={cn("not-prose tabular-nums", className)}>
       <Heading title={title} note={hideNote ? undefined : note} />
-      <ul className="mt-5 grid gap-x-5 gap-y-3 sm:grid-cols-[auto_minmax(0,1fr)]">
-        {rows.map(({ name, detail, own, value, label }) => (
-          <li
-            key={`${name} ${detail}`}
-            className={cn(
-              "grid items-center gap-y-1 sm:col-span-full sm:grid-cols-subgrid",
-              own && "font-semibold",
-            )}
-          >
-            <span>
-              {name}
-              {detail && (
-                <span className="font-normal text-fd-muted-foreground">
-                  {" "}
-                  {detail}
-                </span>
-              )}
-            </span>
-            <span className="flex items-center gap-3 pr-20">
-              <span
-                aria-hidden="true"
-                className={cn(
-                  "h-6 min-w-0.5 shrink-0 origin-left transition-transform duration-500 ease-out starting:scale-x-0 motion-reduce:transition-none",
-                  own ? ownFill : dithered,
-                )}
-                style={{ width: `${(value / most) * 100}%` }}
-              />
-              <span className="-mr-20 whitespace-nowrap">{label}</span>
-            </span>
+      <ul className="sr-only">
+        {rows.map(({ name, label }) => (
+          <li key={name}>
+            {name}: {label}
           </li>
         ))}
       </ul>
+      <div aria-hidden="true" style={{ height }}>
+        <ResponsiveContainer initialDimension={{ width: 600, height }}>
+          <RechartsBarChart
+            data={rows}
+            layout="vertical"
+            accessibilityLayer={false}
+            barSize={24}
+            margin={{ top: 0, right: 80, bottom: 0, left: 0 }}
+            className={plain}
+          >
+            <defs>
+              <Dither id={dither} fill={muted} />
+            </defs>
+            <XAxis type="number" hide domain={[0, "dataMax"]} />
+            <YAxis
+              {...axis}
+              type="category"
+              dataKey="name"
+              width={92}
+              tick={({ y, payload }) => (
+                <text
+                  x={0}
+                  y={y}
+                  dy="0.35em"
+                  fontSize={16}
+                  fontWeight={payload.value === "Borril" ? 600 : 400}
+                  fill="var(--color-fd-foreground)"
+                >
+                  {payload.value}
+                </text>
+              )}
+            />
+            <Tooltip
+              cursor={{ fill: "var(--color-fd-accent)" }}
+              content={({ active, payload }) => {
+                const row: data.Bar | undefined = payload?.[0]?.payload;
+                return active && row ? (
+                  <Tip title={row.name} rows={row.details} />
+                ) : null;
+              }}
+            />
+            <Bar
+              dataKey="value"
+              minPointSize={4}
+              animationDuration={500}
+              shape={({ x, y, width, height, payload }) => (
+                <svg
+                  aria-hidden="true"
+                  x={Math.round(x)}
+                  y={Math.round(y)}
+                  width={width}
+                  height={height}
+                >
+                  <rect
+                    width="100%"
+                    height="100%"
+                    fill={payload.name === "Borril" ? teal : `url(#${dither})`}
+                  />
+                </svg>
+              )}
+            >
+              <LabelList
+                dataKey="label"
+                position="right"
+                offset={10}
+                fontSize={16}
+                fill="var(--color-fd-foreground)"
+              />
+            </Bar>
+          </RechartsBarChart>
+        </ResponsiveContainer>
+      </div>
     </figure>
   );
 }
-
-const labelSides = {
-  above: "-translate-y-[90%]",
-  below: "-translate-y-[15%]",
-  right: "-translate-y-1/2",
-};
-const endLabelSides = {
-  above: "-translate-x-full -translate-y-[calc(100%+0.4rem)]",
-  below: "-translate-x-full translate-y-1",
-  right: "-translate-x-full",
-};
 
 export function LineChart({
   chart,
@@ -109,108 +189,89 @@ export function LineChart({
   chart: keyof typeof lineCharts;
   className?: string;
 }) {
-  const { title, note, x, y, series } = lineCharts[chart];
-  const left = (value: number) => ((value - x.min) / (x.max - x.min)) * 100;
-  const top = (value: number) => (1 - value / y.max) * 100;
+  const { title, note, x, unit, ticks, series, points } = lineCharts[chart];
+  const dither = useId();
+  const compact = (value: number) =>
+    value >= 10_000 ? `${value / 1000}k` : value.toLocaleString("en-US");
   return (
-    <figure className={cn("not-prose @container my-8 tabular-nums", className)}>
+    <figure className={cn("not-prose tabular-nums", className)}>
       <Heading title={title} note={note} />
-      <div className="relative mt-7 mr-2 mb-8 ml-9 h-80 text-sm">
-        {y.ticks.map(({ at, label }) => (
-          <span
-            key={at}
-            className="absolute inset-x-0 border-t text-fd-muted-foreground"
-            style={{ top: `${top(at)}%` }}
-          >
-            <span className="absolute -left-9 -translate-y-1/2">{label}</span>
-          </span>
+      <ul className="sr-only">
+        {points.map((point) => (
+          <li key={point.x}>
+            {compact(point.x)} {x.unit}:{" "}
+            {series.map((name) => `${name} ${point[name]} ${unit}`).join(", ")}
+          </li>
         ))}
-        {x.ticks.map(({ at, label }) => (
-          <span
-            key={at}
-            className={cn(
-              "absolute top-full mt-2 whitespace-nowrap text-fd-muted-foreground",
-              at === x.max
-                ? "-translate-x-[calc(100%-0.5rem)]"
-                : "-translate-x-1/2",
-            )}
-            style={{ left: `${left(at)}%` }}
+      </ul>
+      <div aria-hidden="true" className="h-72">
+        <ResponsiveContainer initialDimension={{ width: 600, height: 288 }}>
+          <AreaChart
+            data={points}
+            accessibilityLayer={false}
+            margin={{ top: 8, right: 24, bottom: 0, left: 0 }}
+            className={plain}
           >
-            {label}
-          </span>
-        ))}
-        <svg
-          aria-hidden="true"
-          viewBox="0 0 100 100"
-          preserveAspectRatio="none"
-          className="absolute size-full overflow-visible fill-none"
-        >
-          {series.map(({ name, own, points }) => (
-            <polyline
-              key={name}
-              vectorEffect="non-scaling-stroke"
-              className={
-                own
-                  ? "stroke-fd-primary stroke-[2.5]"
-                  : "stroke-fd-muted-foreground stroke-[1.5] [stroke-dasharray:1_4] [stroke-linecap:round]"
-              }
-              points={points
-                .map((point) => `${left(point.x)},${top(point.y)}`)
-                .join(" ")}
+            <defs>
+              <Dither id={dither} fill={teal} />
+            </defs>
+            <CartesianGrid vertical={false} stroke="var(--color-fd-border)" />
+            <XAxis
+              {...axis}
+              type="number"
+              dataKey="x"
+              domain={[x.ticks[0], x.ticks[x.ticks.length - 1]]}
+              ticks={x.ticks}
+              tickFormatter={compact}
+              tickMargin={8}
             />
-          ))}
-        </svg>
-        {series.map(({ name, own, points, label }) => {
-          const last = points[points.length - 1];
-          const atEnd = left(last.x) > 60;
-          return (
-            <div key={name}>
-              {points.map((point) => (
-                <span
-                  key={point.x}
-                  className="group absolute grid size-6 -translate-1/2 place-items-center hover:z-10"
-                  style={{ left: `${left(point.x)}%`, top: `${top(point.y)}%` }}
-                >
-                  <span
-                    className={cn(
-                      "size-2 rounded-full ring-2 ring-fd-background",
-                      own ? ownFill : "bg-fd-muted-foreground",
-                    )}
+            <YAxis
+              {...axis}
+              width={64}
+              domain={[0, ticks[ticks.length - 1]]}
+              ticks={ticks}
+              tickFormatter={(value) => (value ? `${value}\u00a0${unit}` : "0")}
+            />
+            <Tooltip
+              cursor={{ stroke: muted, strokeDasharray: "2 4" }}
+              content={({ active, payload }) => {
+                const point: (typeof points)[number] | undefined =
+                  payload?.[0]?.payload;
+                return active && point ? (
+                  <Tip
+                    title={`${compact(point.x)} ${x.unit}`}
+                    rows={series.map((name) => [
+                      name,
+                      `${point[name]} ${unit}`,
+                    ])}
                   />
-                  <span
-                    className={cn(
-                      "pointer-events-none absolute bottom-full hidden w-max max-w-48 bg-fd-foreground px-2 py-1 text-fd-background group-hover:block",
-                      left(point.x) > 60 ? "right-0" : "left-0",
-                    )}
-                  >
-                    {name}: {point.label}
-                  </span>
-                </span>
-              ))}
-              {label && (
-                <span
-                  className={cn(
-                    "pointer-events-none absolute whitespace-nowrap bg-fd-background",
-                    own && "font-semibold",
-                    atEnd
-                      ? endLabelSides[label.side]
-                      : cn("ml-3", labelSides[label.side]),
-                  )}
-                  style={{ left: `${left(last.x)}%`, top: `${top(last.y)}%` }}
-                >
-                  {label.short === undefined ? (
-                    label.text
-                  ) : (
-                    <>
-                      <span className="@md:hidden">{label.short}</span>
-                      <span className="hidden @md:inline">{label.text}</span>
-                    </>
-                  )}
-                </span>
-              )}
-            </div>
-          );
-        })}
+                ) : null;
+              }}
+            />
+            {series.length > 1 && (
+              <Legend
+                iconType="plainline"
+                itemSorter={null}
+                wrapperStyle={{ paddingTop: 12, fontSize: 14 }}
+                formatter={(name) => (
+                  <span className="mr-3 text-fd-foreground">{name}</span>
+                )}
+              />
+            )}
+            {series.map((name) => (
+              <Area
+                key={name}
+                dataKey={name}
+                {...strokes[name]}
+                strokeWidth={name === "Borril" ? 2.5 : 1.5}
+                fill={name === "Borril" ? `url(#${dither})` : "none"}
+                fillOpacity={0.45}
+                activeDot={{ r: 4, fill: strokes[name].stroke, stroke: "none" }}
+                animationDuration={500}
+              />
+            ))}
+          </AreaChart>
+        </ResponsiveContainer>
       </div>
     </figure>
   );
@@ -238,9 +299,9 @@ export function BenchmarkPanel({ children }: { children: ReactNode }) {
           </Tabs.Tab>
         ))}
       </Tabs.List>
-      <div className="grid lg:min-h-84">
+      <div className="grid lg:min-h-88">
         {tabs.map(({ chart }) => (
-          <Tabs.Panel key={chart} value={chart} keepMounted className="min-w-0">
+          <Tabs.Panel key={chart} value={chart} className="min-w-0">
             <BarChart chart={chart} hideNote className="m-0 p-6" />
           </Tabs.Panel>
         ))}

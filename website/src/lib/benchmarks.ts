@@ -1,37 +1,93 @@
+type Detail = [name: string, value: string];
+
 export type Bar = {
   name: string;
-  detail?: string;
-  own?: boolean;
   value: number;
   label: string;
+  details: Detail[];
 };
 
 export type BarChartData = { title: string; note: string; rows: Bar[] };
 
-export type Series = {
-  name: string;
-  own?: boolean;
-  points: { x: number; y: number; label: string }[];
-  label?: { text: string; short?: string; side: "above" | "below" | "right" };
-};
-
 export type LineChartData = {
   title: string;
   note: string;
-  x: { min: number; max: number; ticks: { at: number; label: string }[] };
-  y: { max: number; ticks: { at: number; label: string }[] };
-  series: Series[];
+  x: { unit: string; ticks: number[] };
+  unit: string;
+  ticks: number[];
+  series: string[];
+  points: { x: number; [series: string]: number }[];
 };
+
+const hundred: Record<string, Detail[]> = {
+  Borril: [
+    ["Memory", "42 MiB"],
+    ["CPU per turn", "48 ms"],
+    ["Median turn", "14.3 s"],
+    ["Runs as", "one process, sandboxed"],
+  ],
+  "Pi Durable": [
+    ["Memory", "226 MiB"],
+    ["CPU per turn", "83 ms"],
+    ["Median turn", "14.0 s"],
+    ["Runs as", "one process"],
+  ],
+  Codex: [
+    ["Memory", "261 MiB"],
+    ["CPU per turn", "189 ms"],
+    ["Median turn", "14.3 s"],
+    ["Runs as", "one app-server"],
+  ],
+  fx: [
+    ["Memory", "266 MiB"],
+    ["CPU per turn", "52 ms"],
+    ["Median turn", "14.3 s"],
+    ["Runs as", "a process per turn"],
+  ],
+  eve: [
+    ["Memory", "852 MiB"],
+    ["CPU per turn", "274 ms"],
+    ["Median turn", "19.4 s"],
+    ["Runs as", "one server"],
+  ],
+};
+
+const at100 = (name: string, value: number, unit: string): Bar => ({
+  name,
+  value,
+  label: `${value}\u00a0${unit}`,
+  details: hundred[name],
+});
+
+const alone = (name: string, value: number, memory: string, cpu: string) => ({
+  name,
+  value,
+  label: `${value}\u00a0MiB`,
+  details: [
+    ["Memory", `${memory} MiB`],
+    ["CPU per turn", `${cpu} ms`],
+  ] satisfies Detail[],
+});
+
+const longHistory = (name: string, value: number, cpu: number) => ({
+  name,
+  value,
+  label: `${value}\u00a0MiB`,
+  details: [
+    ["Memory per agent", `${value} MiB`],
+    ["CPU per turn", `${cpu} ms`],
+  ] satisfies Detail[],
+});
 
 export const memory: BarChartData = {
   title: "Memory for 100 agents",
   note: "Same task on 2 CPU cores, with a simulated model",
   rows: [
-    { name: "Borril", own: true, value: 42, label: "42 MiB" },
-    { name: "Pi Durable", value: 226, label: "226 MiB" },
-    { name: "Codex app-server", value: 261, label: "261 MiB" },
-    { name: "fx", value: 266, label: "266 MiB" },
-    { name: "eve", value: 852, label: "852 MiB" },
+    at100("Borril", 42, "MiB"),
+    at100("Pi Durable", 226, "MiB"),
+    at100("Codex", 261, "MiB"),
+    at100("fx", 266, "MiB"),
+    at100("eve", 852, "MiB"),
   ],
 };
 
@@ -39,11 +95,11 @@ export const cpu: BarChartData = {
   title: "CPU time per turn",
   note: "With 100 agents running",
   rows: [
-    { name: "Borril", own: true, value: 48, label: "48 ms" },
-    { name: "fx", value: 52, label: "52 ms" },
-    { name: "Pi Durable", value: 83, label: "83 ms" },
-    { name: "Codex app-server", value: 189, label: "189 ms" },
-    { name: "eve", value: 274, label: "274 ms" },
+    at100("Borril", 48, "ms"),
+    at100("fx", 52, "ms"),
+    at100("Pi Durable", 83, "ms"),
+    at100("Codex", 189, "ms"),
+    at100("eve", 274, "ms"),
   ],
 };
 
@@ -51,28 +107,38 @@ export const single: BarChartData = {
   title: "Memory for one agent",
   note: "Highest of three or four runs",
   rows: [
-    { name: "fx", value: 5, label: "5 MiB" },
-    { name: "Borril", own: true, value: 6, label: "6 MiB" },
-    { name: "Codex", value: 47, label: "47 MiB" },
-    { name: "Pi", value: 61, label: "61 MiB" },
-    { name: "Pi Durable", value: 68, label: "68 MiB" },
-    { name: "eve", value: 212, label: "212 MiB" },
-    { name: "OpenCode", value: 274, label: "274 MiB" },
+    alone("fx", 5, "4–5", "82–106"),
+    alone("Borril", 6, "5–6", "67–80"),
+    alone("Codex", 47, "46–47", "500–1,120"),
+    alone("Pi", 61, "60–61", "646–820"),
+    alone("Pi Durable", 68, "67–68", "269–340"),
+    alone("eve", 212, "208–212", "1,007–1,398"),
+    alone("OpenCode", 274, "267–274", "2,644–3,175"),
   ],
 };
 
 export const sandboxed: BarChartData = {
   title: "Sandboxed agents on 2 CPU cores and 4 GB",
-  note: "More is better, but microVMs isolate more strongly",
+  note: "Codex uses microVMs, which isolate more strongly",
   rows: [
     {
       name: "Borril",
-      detail: "bubblewrap",
-      own: true,
       value: 1000,
       label: "1,000",
+      details: [
+        ["Sandbox", "bubblewrap"],
+        ["Memory per agent", "0.29 MiB"],
+      ],
     },
-    { name: "Codex", detail: "microVM", value: 12, label: "12" },
+    {
+      name: "Codex",
+      value: 12,
+      label: "12",
+      details: [
+        ["Sandbox", "microVM"],
+        ["Memory per agent", "274 MiB"],
+      ],
+    },
   ],
 };
 
@@ -80,131 +146,39 @@ export const history: BarChartData = {
   title: "Memory with 500,000 tokens of history",
   note: "Per agent, with 20 running",
   rows: [
-    { name: "Borril", own: true, value: 4.5, label: "4.5 MiB" },
-    { name: "Codex app-server", value: 9.3, label: "9.3 MiB" },
-    { name: "Pi Durable", value: 21.1, label: "21.1 MiB" },
-    { name: "eve", value: 45.7, label: "45.7 MiB" },
+    longHistory("Borril", 4.5, 60),
+    longHistory("Codex", 9.3, 86),
+    longHistory("Pi Durable", 21.1, 167),
+    longHistory("eve", 45.7, 560),
   ],
 };
 
 export const growth: LineChartData = {
   title: "Memory as you add agents",
-  note: "Total for all agents, in MiB",
-  x: {
-    min: 0,
-    max: 1400,
-    ticks: [
-      { at: 100, label: "100" },
-      { at: 500, label: "500" },
-      { at: 1400, label: "1,400 agents" },
-    ],
-  },
-  y: {
-    max: 900,
-    ticks: [
-      { at: 0, label: "0" },
-      { at: 300, label: "300" },
-      { at: 600, label: "600" },
-      { at: 900, label: "900" },
-    ],
-  },
-  series: [
-    {
-      name: "Borril",
-      own: true,
-      points: [
-        { x: 10, y: 9.9, label: "10 agents, 10 MiB" },
-        { x: 100, y: 41.6, label: "100 agents, 42 MiB" },
-        { x: 800, y: 240.8, label: "800 agents, 241 MiB" },
-        { x: 1000, y: 292.4, label: "1,000 agents, 292 MiB" },
-        { x: 1400, y: 391.1, label: "1,400 agents, 391 MiB" },
-      ],
-      label: { text: "1,400 Borril agents, 391 MiB", side: "above" },
-    },
-    {
-      name: "eve",
-      points: [{ x: 100, y: 852.3, label: "100 agents, 852 MiB" }],
-      label: { text: "100 on eve, 852 MiB", side: "right" },
-    },
-    {
-      name: "fx",
-      points: [{ x: 100, y: 266.1, label: "100 agents, 266 MiB" }],
-      label: {
-        text: "fx 266, Codex app-server 261",
-        short: "3 others",
-        side: "above",
-      },
-    },
-    {
-      name: "Codex app-server",
-      points: [{ x: 100, y: 260.5, label: "100 agents, 261 MiB" }],
-    },
-    {
-      name: "Pi Durable",
-      points: [{ x: 100, y: 226.3, label: "100 agents, 226 MiB" }],
-      label: { text: "Pi Durable 226", short: "", side: "below" },
-    },
+  note: "Total for all Borril agents",
+  x: { unit: "agents", ticks: [0, 500, 1000, 1400] },
+  unit: "MiB",
+  ticks: [0, 200, 400],
+  series: ["Borril"],
+  points: [
+    { x: 10, Borril: 9.9 },
+    { x: 100, Borril: 41.6 },
+    { x: 800, Borril: 240.8 },
+    { x: 1000, Borril: 292.4 },
+    { x: 1400, Borril: 391.1 },
   ],
 };
 
 export const context: LineChartData = {
   title: "Memory as conversations grow",
-  note: "Per agent, 20 agents running, in MiB",
-  x: {
-    min: 100,
-    max: 500,
-    ticks: [
-      { at: 100, label: "100k" },
-      { at: 250, label: "250k" },
-      { at: 500, label: "500k tokens" },
-    ],
-  },
-  y: {
-    max: 60,
-    ticks: [
-      { at: 0, label: "0" },
-      { at: 20, label: "20" },
-      { at: 40, label: "40" },
-      { at: 60, label: "60" },
-    ],
-  },
-  series: [
-    {
-      name: "eve",
-      points: [
-        { x: 100, y: 30.7, label: "100k tokens, 30.7 MiB" },
-        { x: 250, y: 39.2, label: "250k tokens, 39.2 MiB" },
-        { x: 500, y: 45.7, label: "500k tokens, 45.7 MiB" },
-      ],
-      label: { text: "eve 45.7", side: "above" },
-    },
-    {
-      name: "Pi Durable",
-      points: [
-        { x: 100, y: 14.4, label: "100k tokens, 14.4 MiB" },
-        { x: 250, y: 15, label: "250k tokens, 15.0 MiB" },
-        { x: 500, y: 21.1, label: "500k tokens, 21.1 MiB" },
-      ],
-      label: { text: "Pi Durable 21.1", side: "above" },
-    },
-    {
-      name: "Codex app-server",
-      points: [
-        { x: 100, y: 6.6, label: "100k tokens, 6.6 MiB" },
-        { x: 250, y: 7.9, label: "250k tokens, 7.9 MiB" },
-        { x: 500, y: 9.3, label: "500k tokens, 9.3 MiB" },
-      ],
-      label: { text: "Codex app-server 9.3", side: "above" },
-    },
-    {
-      name: "Borril",
-      own: true,
-      points: [
-        { x: 100, y: 2.2, label: "100k tokens, 2.2 MiB" },
-        { x: 250, y: 3.1, label: "250k tokens, 3.1 MiB" },
-        { x: 500, y: 4.5, label: "500k tokens, 4.5 MiB" },
-      ],
-      label: { text: "Borril 4.5", side: "below" },
-    },
+  note: "Per agent, with 20 running",
+  x: { unit: "tokens", ticks: [100_000, 250_000, 500_000] },
+  unit: "MiB",
+  ticks: [0, 25, 50],
+  series: ["eve", "Pi Durable", "Codex", "Borril"],
+  points: [
+    { x: 100_000, eve: 30.7, "Pi Durable": 14.4, Codex: 6.6, Borril: 2.2 },
+    { x: 250_000, eve: 39.2, "Pi Durable": 15, Codex: 7.9, Borril: 3.1 },
+    { x: 500_000, eve: 45.7, "Pi Durable": 21.1, Codex: 9.3, Borril: 4.5 },
   ],
 };
