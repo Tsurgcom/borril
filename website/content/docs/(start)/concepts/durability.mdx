@@ -107,7 +107,9 @@ if let TurnOutcome::Failed { code: FailureCode::RecoveryRequired, detail, .. } =
 
 The session itself is not stuck. The next message starts a normal turn.
 
-Make repeats harmless in the tools you write where you can: look up the refund before issuing it, or give the payment provider an idempotency key made of the turn ID and the call ID (<Language only="python">`ctx.turn_id` and `ctx.call_id`</Language><Language only="typescript">`ctx.turnId` and `ctx.callId`</Language><Language only="rust">`cx.turn_id` and `cx.call_id`</Language>). [Define tools](/docs/guides/tools) covers the context a tool receives.
+Make repeats harmless in the tools you write where you can: look up the refund before issuing it, or give the payment provider an idempotency key made of the turn ID and the call ID (<Language only="python">`ctx.turn_id` and `ctx.call_id`</Language><Language only="typescript">`ctx.turnId` and `ctx.callId`</Language><Language only="rust">`cx.turn_id` and `cx.call_id`</Language>).
+
+[Define tools](/docs/guides/tools) covers the context a tool receives.
 
 ## Repeated messages
 

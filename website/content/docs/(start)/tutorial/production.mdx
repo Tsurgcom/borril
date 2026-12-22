@@ -133,7 +133,9 @@ To tell the customer exactly when they can continue, read how long it is until a
 
 ## Running `borrild` as a service
 
-The agent's private daemon starts and stops with the web process. To run the daemon under a process supervisor, with its own logs and environment, start `borrild` yourself. <Language only="python rust">Install it with the [installer](/docs/installation#command-line), in the same version as the SDK:</Language><Language only="typescript">Use the one you built in the checkout, `target/release/borrild`, or for a released SDK the [installer](/docs/installation#command-line) of the same version:</Language>
+The agent's private daemon starts and stops with the web process. To run the daemon under a process supervisor, with its own logs and environment, start `borrild` yourself.
+
+<Language only="python rust">Install it with the [installer](/docs/installation#command-line), in the same version as the SDK:</Language><Language only="typescript">Use the one you built in the checkout, `target/release/borrild`, or for a released SDK the [installer](/docs/installation#command-line) of the same version:</Language>
 
 ```sh
 borrild --socket /run/fern-support/borril.sock --db /var/lib/fern-support/support.db \

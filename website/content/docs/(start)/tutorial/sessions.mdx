@@ -259,7 +259,9 @@ if (process.argv[1] === import.meta.filename) {
 }
 ```
 
-The agent talks to the daemon on the event loop, so waiting for input must not block it. <Language only="python rust">`input` blocks, so `asyncio.to_thread` runs it in a thread.</Language><Language only="typescript">`terminal` reads lines without blocking and returns `null` at the end of the input. The last block starts a chat only when you run this file, not when another file imports it.</Language>
+The agent talks to the daemon on the event loop, so waiting for input must not block it. <Language only="python rust">`input` blocks, so `asyncio.to_thread` runs it in a thread.</Language><Language only="typescript">`terminal` reads lines without blocking and returns `null` at the end of the input.</Language>
+
+The last block starts a chat only when you run this file, not when another file imports it.
 
 ## Restarting
 

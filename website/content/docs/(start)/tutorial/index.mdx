@@ -16,7 +16,11 @@ Each page adds one capability to the same program and ends with the complete fil
 
 Node.js runs the TypeScript files directly, with no build step.
 
-To write JavaScript, name the files `.js` and leave out what only TypeScript has: `interface` and `type` declarations, names marked `type` in an import, annotations such as `: Promise<void>`, and `as` casts. Everything else is the same.
+To write JavaScript, name the files `.js`, import `./support.js` instead of `./support.ts`, and leave out what only TypeScript has:
+
+- `interface` and `type` declarations, and names marked `type` in an import;
+- annotations such as `: Promise<void>` and type arguments such as `<string, string[]>`;
+- `as` casts.
 
 </Language>
 
@@ -41,8 +45,8 @@ export OPENAI_API_KEY=sk-...
 To use another provider, set `BORRIL_MODEL` to a `provider/model` reference from the [model catalog](/docs/reference/model-catalog) and export that provider's key instead. Every file reads the model from `BORRIL_MODEL` and falls back to the default.
 
 ```bash
-export BORRIL_MODEL=openai/gpt-6-luna
-export OPENAI_API_KEY=...
+export BORRIL_MODEL=anthropic/claude-opus-5-5
+export ANTHROPIC_API_KEY=sk-ant-...
 ```
 
 ## Pages
