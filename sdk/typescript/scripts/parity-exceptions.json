@@ -1,0 +1,28 @@
+{
+  "renamed": {
+    "Agent.arepl": {
+      "to": "repl",
+      "reason": "Python has a blocking repl and an awaitable arepl; in TypeScript one method returns a promise."
+    },
+    "RawEvent.type": {
+      "to": "eventType",
+      "reason": "Every TypeScript event has a literal `type` that narrows the union, so the wire type needs another name."
+    },
+    "RawEvent(type)": {
+      "to": "eventType",
+      "reason": "It fills RawEvent.eventType."
+    },
+    "TurnStream.aclose": {
+      "to": "close",
+      "reason": "The prefix marks an async method in Python; TypeScript has no such prefix."
+    }
+  },
+  "omitted": {
+    "Session()": {
+      "reason": "Agent.session() makes sessions; the constructor is marked internal."
+    },
+    "TurnStream()": {
+      "reason": "Session.stream() and its variants make streams; the constructor is marked internal."
+    }
+  }
+}

@@ -140,7 +140,7 @@ jobs:
 
   github-release:
     name: GitHub release
-    needs: [gate, binaries, image-manifest, website, python-build, python-wheels]
+    needs: [gate, binaries, image-manifest, website, python-build, python-wheels, npm-packages]
     runs-on: [self-hosted, linux, x64, sheath, borril]
     environment: release
     permissions:
@@ -168,12 +168,18 @@ jobs:
           name: python-wheels
           path: ${{ runner.temp }}/assets
 
-      - name: Checksum the Python SDK
+      - name: Download the npm packages
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/assets
+
+      - name: Checksum the Python and TypeScript SDKs
         working-directory: ${{ runner.temp }}/assets
         env:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
-          sha256sum "borril-$VERSION"-*.whl "borril-$VERSION.tar.gz" >> SHA256SUMS
+          sha256sum "borril-$VERSION"-*.whl "borril-$VERSION.tar.gz" borril-*.tgz >> SHA256SUMS
           sha256sum --check SHA256SUMS
 
       - name: Publish the release
@@ -272,6 +278,63 @@ jobs:
         with:
           name: python-wheels
           path: ${{ runner.temp }}/wheels/*
+          if-no-files-found: error
+
+  npm-packages:
+    name: npm packages
+    needs: [gate, binaries]
+    runs-on: [self-hosted, linux, x64, sheath, borril]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          clean: false
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install the TypeScript SDK's development tools
+        working-directory: sdk/typescript
+        run: npm ci --no-audit --no-fund
+
+      - name: Clear files from earlier runs
+        run: rm -rf "$RUNNER_TEMP/npm-in" "$RUNNER_TEMP/npm-bin" "$RUNNER_TEMP/npm-packages"
+
+      - name: Download the binaries
+        uses: actions/download-artifact@v8
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/npm-in
+
+      - name: Build the main package and one for each platform
+        env:
+          TAG: ${{ needs.gate.outputs.tag }}
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/npm-bin"
+          binaries=()
+          for archive in "$RUNNER_TEMP/npm-in/borril-$TAG"-*.tar.gz; do
+            tar -xzf "$archive" -C "$RUNNER_TEMP/npm-bin"
+            binaries+=(--binaries "$RUNNER_TEMP/npm-bin/$(basename "$archive" .tar.gz)/bin")
+          done
+          node sdk/typescript/scripts/platform-packages.ts "${binaries[@]}" --out "$RUNNER_TEMP/npm-packages"
+          ls -l "$RUNNER_TEMP/npm-packages"
+          test -f "$RUNNER_TEMP/npm-packages/borril-$VERSION.tgz"
+          test -f "$RUNNER_TEMP/npm-packages/borril-linux-x64-$VERSION.tgz"
+          test -f "$RUNNER_TEMP/npm-packages/borril-linux-arm64-$VERSION.tgz"
+
+      - name: Install the x86-64 packages in an empty project and run an agent turn
+        run: BORRIL_TEST_NPM_PACKAGES="$RUNNER_TEMP/npm-packages" node --test sdk/typescript/tests/platform_packages.test.ts
+
+      - name: Upload the npm packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: npm-packages
+          path: ${{ runner.temp }}/npm-packages/*.tgz
           if-no-files-found: error
 
   pypi:

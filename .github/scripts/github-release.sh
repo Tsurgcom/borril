@@ -68,7 +68,7 @@ absent() {
 	tag_exists "$tag" && found+=("tag")
 	release_exists "$tag" && found+=("release")
 	if [ "${#found[@]}" -gt 0 ]; then
-		echo "::error::$tag already exists (${found[*]}). Releases are immutable: bump the version in Cargo.toml and sdk/python/pyproject.toml and push again."
+		echo "::error::$tag already exists (${found[*]}). Releases are immutable: bump the version in Cargo.toml and the files .github/scripts/check-versions.sh compares with it, and push again."
 		return 1
 	fi
 	echo "$tag is free"

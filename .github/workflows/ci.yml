@@ -37,7 +37,7 @@ jobs:
         with:
           clean: false
 
-      - name: Check the Cargo and Python versions match
+      - name: Check the Cargo, Python and npm versions match
         run: .github/scripts/check-versions.sh
 
       - name: Setup uv
@@ -51,7 +51,7 @@ jobs:
           uvx --from shellcheck-py==0.12.0.1 shellcheck .github/scripts/*.sh
 
   borril-ci:
-    name: Borril Rust & Python CI
+    name: Borril Rust, Python & TypeScript CI
     runs-on: [self-hosted, linux, x64, sheath, borril]
     timeout-minutes: 60
 
@@ -126,6 +126,42 @@ jobs:
         env:
           BORRIL_REQUIRE_NATIVE_CLI: "1"
         run: uv run --locked --isolated --python 3.10 --project sdk/python python -m unittest discover -s sdk/python/tests -v
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install the TypeScript SDK's development tools
+        working-directory: sdk/typescript
+        run: npm ci --no-audit --no-fund
+
+      - name: Check TypeScript types, formatting and lint
+        working-directory: sdk/typescript
+        run: |
+          npm run check
+          npm run lint
+
+      - name: Build the TypeScript SDK
+        working-directory: sdk/typescript
+        run: npm run build
+
+      - name: Check the TypeScript SDK covers the Python SDK
+        working-directory: sdk/typescript
+        run: node scripts/check-parity.ts
+
+      - name: Run TypeScript SDK tests
+        working-directory: sdk/typescript
+        run: npm test
+
+      - name: Setup Node.js 22.18
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22.18.0"
+
+      - name: Run TypeScript SDK tests on Node.js 22.18
+        working-directory: sdk/typescript
+        run: npm test
 
       - name: Report disk usage
         if: always()
