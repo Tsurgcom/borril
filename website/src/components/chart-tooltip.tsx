@@ -67,7 +67,7 @@ export function ChartTooltip({
     <div
       ref={tip}
       aria-hidden="true"
-      className="pointer-events-none absolute z-50 w-max border bg-fd-popover px-3 py-2 text-sm text-fd-popover-foreground shadow-md"
+      className="pointer-events-none absolute z-50 w-max rounded-lg border bg-fd-popover px-3 py-2 text-sm text-fd-popover-foreground shadow-md"
       style={position}
     >
       <p className="mb-1 font-semibold">{title}</p>

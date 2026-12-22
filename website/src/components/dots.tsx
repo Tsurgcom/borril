@@ -18,7 +18,7 @@ export function DotPattern({ id, fill }: { id: string; fill?: string }) {
           cy={dotCell / 2}
           r="1.4"
           fill={`url(#${id}-dot)`}
-          opacity="0.85"
+          opacity="0.6"
         />
       </pattern>
     </>

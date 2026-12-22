@@ -4,16 +4,17 @@ import { Tab, Tabs } from "fumadocs-ui/components/tabs";
 import { HomeLayout } from "fumadocs-ui/layouts/home";
 import type { ReactNode } from "react";
 import { BenchmarkPanel, LineChart } from "@/components/benchmarks";
+import { ChatDemo } from "@/components/chat-demo";
 import {
   SessionComparison,
   WorkflowAnimation,
 } from "@/components/home-animations";
+import { InstallCommand } from "@/components/install-command";
 import { Landscape } from "@/components/landscape";
-import { TurnTrace } from "@/components/turn-trace";
 import { baseOptions } from "@/lib/layout.shared";
 import {
   appName,
-  appVersion,
+  appStage,
   githubUrl,
   siteDescription,
   siteTitle,
@@ -38,35 +39,51 @@ export const Route = createFileRoute("/")({
   component: HomePage,
 });
 
-const python = `from borril import Agent
+const python = `from borril import Agent, tool
+
+@tool
+def look_up_order(order_id: str) -> dict:
+    """Look up the shipping status of an order."""
+    return {"status": "shipped", "carrier": "DHL", "eta": "Thursday"}
 
 agent = Agent(
-    name="release",
-    model="anthropic/claude-sonnet-5-5",
-    db="release.db",
+    name="support",
+    model="openai/gpt-6.3-astra",
+    db="support.db",
+    tools=[look_up_order],
 )
 
 if __name__ == "__main__":
-    agent.ask(
-        "Build 728 failed in the API tests.",
-        session="build-728",
-        stream=True,
-    )`;
+    agent.ask("Where is my order 1042?", session="ana", stream=True)`;
 
 const rust = `use borril_runtime::prelude::*;
+use serde::Deserialize;
+
+/// Look up the shipping status of an order.
+#[derive(Deserialize, JsonSchema)]
+struct OrderArgs {
+    order_id: String,
+}
+
+async fn look_up_order(args: OrderArgs, _cx: ToolCx) -> Result<String, ToolError> {
+    Ok(format!("Order {} shipped with DHL, arriving Thursday", args.order_id))
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = BorrilRuntime::builder()
         .providers_from_catalog()
-        .sqlite_file("release.db")
-        .agent(AgentDef::new("release")
-            .model("anthropic/claude-sonnet-5-5"))
-        .build().await?;
+        .sqlite_file("support.db")
+        .agent(
+            AgentDef::new("support")
+                .model("openai/gpt-6.3-astra")
+                .with_tool(tool_fn("look_up_order", look_up_order)),
+        )
+        .build()
+        .await?;
 
-    let session = runtime.session("release", "build-728");
-    let reply = session.run("Build 728 failed in the API tests.").await?;
-    println!("{}", reply.text);
+    let ana = runtime.session("support", "ana");
+    println!("{}", ana.run("Where is my order 1042?").await?.text);
     runtime.shutdown().await;
     Ok(())
 }`;
@@ -102,8 +119,10 @@ const footerLinks = [
 ];
 
 const heading = `font-display text-[clamp(2.625rem,4vw,3.75rem)] leading-[0.95] text-balance`;
-const row =
-  "grid items-start gap-8 py-16 md:py-28 lg:grid-cols-[4fr_5fr] lg:gap-20";
+const section = "border-t py-16 md:py-28";
+const pair = "grid items-center gap-10 lg:gap-20";
+const primary =
+  "rounded-md bg-fd-primary px-5 py-2.5 font-medium text-fd-primary-foreground transition-colors hover:bg-fd-primary/80";
 const footerLink = "hover:text-fd-primary hover:underline underline-offset-4";
 const action =
   "font-medium text-fd-primary underline underline-offset-4 decoration-fd-primary/40 hover:decoration-current";
@@ -136,24 +155,20 @@ function HomePage() {
           id="top"
           className="relative isolate flex min-h-[85svh] items-center border-b pt-[clamp(2.5rem,4vw,4rem)] pb-[clamp(6rem,9vw,9rem)]"
         >
-          <div
-            aria-hidden="true"
-            className="absolute inset-0 -z-10 bg-dots text-fd-primary opacity-15 mask-[radial-gradient(ellipse_at_24%_30%,transparent_24%,black_78%)]"
-          />
           <Landscape
             scene="relay"
             className="absolute inset-0 -z-10 -scale-x-100"
           />
           <div className="mx-auto w-full max-w-7xl px-6">
-            <div className="grid items-center gap-x-16 gap-y-12 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
-              <div>
-                <h1 className="flex items-start gap-[0.12em] font-display text-[clamp(min(25vw,6rem),11vw,10rem)] leading-[0.8]">
+            <div className="grid gap-x-16 gap-y-12 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]">
+              <div className="min-w-0">
+                <h1 className="-mt-[0.075em] flex items-baseline gap-3 font-display text-[clamp(min(25vw,6rem),11vw,10rem)] leading-[0.7]">
                   Borril
-                  <span className="mt-[0.45em] font-(family-name:--font-finlandica) text-[clamp(1.125rem,2vw,1.75rem)] leading-none text-fd-muted-foreground">
-                    {appVersion}
+                  <span className="font-(family-name:--font-finlandica) text-[clamp(1.125rem,1.6vw,1.5rem)] font-medium leading-none text-fd-muted-foreground">
+                    {appStage}
                   </span>
                 </h1>
-                <p className="mt-8 text-[clamp(1.75rem,2.5vw,2.2rem)] font-medium leading-[1.1]">
+                <p className="mt-8 text-[clamp(1.75rem,2.5vw,2.2rem)] font-medium leading-[1.15]">
                   The world’s{" "}
                   <span className="font-display text-[1.3em] leading-[0.7] font-normal text-fd-primary">
                     lightest
@@ -163,14 +178,12 @@ function HomePage() {
                     (that scales)
                   </span>
                 </p>
-                <p className="mt-6 max-w-xl text-balance leading-relaxed">
-                  Durable AI agents inside your product, from Python or Rust.
+                <p className="mt-4 leading-relaxed">
+                  Durable AI agents inside your product.
                 </p>
-                <div className="mt-7 flex flex-wrap items-center gap-6">
-                  <DocLink
-                    to="/docs/quickstart"
-                    className="rounded-sm bg-fd-primary px-4 py-2 font-medium text-fd-primary-foreground hover:opacity-90"
-                  >
+                <InstallCommand className="mt-8" />
+                <div className="mt-6 flex flex-wrap items-center gap-6">
+                  <DocLink to="/docs/quickstart" className={primary}>
                     Quickstart
                   </DocLink>
                   <Link to="/docs" className={action}>
@@ -187,59 +200,45 @@ function HomePage() {
           </div>
         </section>
         <div className="mx-auto w-full max-w-7xl px-6">
-          <section className={row}>
-            <div className="space-y-5 leading-relaxed">
+          <section className="py-16 md:py-28">
+            <div className="mb-10 grid items-end gap-x-20 gap-y-5 lg:grid-cols-2">
               <h2 className={heading}>1,400 agents in 391 MiB</h2>
-              <p>
-                The first Borril agent takes about 6 MiB. By the thousandth,
-                each one adds roughly a quarter of a MiB, because they share one
-                process.
+              <p className="leading-relaxed">
+                They share one process, so each new agent adds about a quarter
+                of a MiB.{" "}
+                <DocLink to="/docs/benchmarks/scaling" className={action}>
+                  How Borril scales
+                </DocLink>
               </p>
-              <p>
-                All 1,400 together use less than half of what eve needed for
-                100.
-              </p>
-              <DocLink to="/docs/benchmarks/scaling" className={action}>
-                How Borril scales
-              </DocLink>
             </div>
-            <LineChart chart="growth" className="m-0" />
+            <LineChart
+              chart="growth"
+              className="m-0 rounded-xl border bg-fd-card p-6"
+            />
           </section>
-          <section className={`border-t ${row}`}>
-            <div className="space-y-5">
+          <section className={`${section} ${pair} lg:grid-cols-[4fr_5fr]`}>
+            <div className="space-y-5 leading-relaxed">
               <h2 className={heading}>What does Borril do?</h2>
-              <p className="leading-relaxed">
-                Borril runs AI agents inside your application. It sends messages
-                to the model, calls your tools when the model requests them and
-                feeds the results back until the agent has an answer.
+              <p>
+                It runs AI agents inside your app: it calls the model, runs your
+                tools and saves every step.
               </p>
-              <p className="leading-relaxed">
-                A single runtime can do that for many agents at once. Each
-                session has its own history in your database, so a long-running
-                task can pick up where it left off after a deploy.
+              <p>
+                If your server restarts halfway through, the agent carries on
+                from the last saved step.
               </p>
               <DocLink to="/docs/concepts/how-borril-works" className={action}>
                 How Borril works
               </DocLink>
             </div>
-            <TurnTrace />
+            <ChatDemo />
           </section>
-          <section className={`border-t ${row}`}>
-            <div className="space-y-5 leading-relaxed">
+          <section className={`${section} ${pair} lg:grid-cols-[5fr_4fr]`}>
+            <div className="space-y-5 leading-relaxed lg:order-last">
               <h2 className={heading}>One runtime, 100 users</h2>
               <p>
-                A team of 100 engineers can share one agent runtime. Each
-                engineer has a separate session with its own history.
-              </p>
-              <p>
-                With an always-on sandbox per engineer, all 100 environments
-                take up memory overnight. Borril lets idle sessions hibernate.
-                Their state stays in the database and the runtime releases their
-                memory.
-              </p>
-              <p>
-                Sessions keep conversations separate. A tool that runs untrusted
-                code can still use a sandbox for isolation.
+                Each user has a separate session with its own history. Idle
+                sessions leave memory and wake when a message arrives.
               </p>
               <DocLink
                 to="/docs/concepts/agents-and-sessions"
@@ -250,17 +249,12 @@ function HomePage() {
             </div>
             <SessionComparison />
           </section>
-          <section className={`border-t ${row}`}>
+          <section className={`${section} ${pair} lg:grid-cols-[4fr_5fr]`}>
             <div className="space-y-5 leading-relaxed">
               <h2 className={heading}>For workflows, too</h2>
               <p>
-                The same agents can run as part of an automated workflow. A
-                build finishing can start a release review, for instance.
-              </p>
-              <p>
-                One agent reviews the code changes, another reads the test
-                results and a third checks dependencies. They work in parallel,
-                then a lead agent combines their findings into a single report.
+                One agent can hand work to others, let them run in parallel and
+                combine what they find.
               </p>
               <DocLink to="/docs/guides/subagents" className={action}>
                 Delegate work to subagents
@@ -268,23 +262,12 @@ function HomePage() {
             </div>
             <WorkflowAnimation />
           </section>
-          <section className={`border-t ${row}`}>
-            <div className="space-y-5">
-              <h2 className={heading}>Resume a conversation</h2>
-              <p className="leading-relaxed text-fd-muted-foreground">
-                Run this example with your provider key set. Then restart it
-                with the same database and session key, and change the message
-                to “Which tests failed?”
+          <section className={section}>
+            <div className="mx-auto max-w-4xl">
+              <h2 className={`${heading} text-center`}>Your first agent</h2>
+              <p className="mt-4 mb-8 text-center leading-relaxed">
+                One tool, one model and a database file that remembers.
               </p>
-              <p className="leading-relaxed text-fd-muted-foreground">
-                The agent can answer from the conversation Borril saved in
-                SQLite.
-              </p>
-              <DocLink className={action} to="/docs/quickstart">
-                Follow the quickstart
-              </DocLink>
-            </div>
-            <div className="min-w-0">
               <Tabs items={["Python", "Rust"]}>
                 <Tab value="Python">
                   <DynamicCodeBlock lang="python" code={python} />
@@ -297,51 +280,16 @@ function HomePage() {
           </section>
         </div>
         <Landscape scene="signal" className="h-[clamp(9rem,17vw,19rem)]" />
-        <div className="mx-auto w-full max-w-7xl px-6">
-          <section className={row}>
-            <h2 className={heading}>What wakes an agent?</h2>
-            <div className="space-y-5 leading-relaxed">
-              <p>
-                A new message resumes the conversation. An{" "}
-                <DocLink to="/docs/guides/approvals" className={action}>
-                  approval
-                </DocLink>{" "}
-                lets a waiting tool call proceed, even if the process that
-                requested it has stopped.
-              </p>
-              <p>
-                A{" "}
-                <DocLink to="/docs/guides/schedules" className={action}>
-                  scheduled wake
-                </DocLink>{" "}
-                starts a turn at a time your app or the agent chose. Borril
-                stores the schedule alongside the session, so there’s no need to
-                keep a timer running for each user.
-              </p>
-            </div>
-          </section>
-          <section className={`border-t ${row}`}>
-            <div className="space-y-5">
-              <h2 className={heading}>Run it locally</h2>
-              <p className="leading-relaxed text-fd-muted-foreground">
-                Save the Python example as <code>release.py</code>. Use the
-                Borril CLI to check your setup, chat with the agent and inspect
-                its database.
-              </p>
-              <DocLink to="/docs/cli" className={action}>
-                Explore the CLI
-              </DocLink>
-            </div>
-            <div className="min-w-0">
-              <DynamicCodeBlock
-                lang="sh"
-                code={`borril doctor
-borril repl release.py
-borril agents list release.py`}
-              />
-            </div>
-          </section>
-        </div>
+        <section className="mx-auto w-full max-w-2xl px-6 py-16 text-center md:py-28">
+          <h2 className={heading}>Try Borril</h2>
+          <InstallCommand className="mt-8" />
+          <DocLink
+            to="/docs/quickstart"
+            className={`mt-6 inline-block ${primary}`}
+          >
+            Quickstart
+          </DocLink>
+        </section>
         <footer className="relative isolate border-t pt-[clamp(3rem,6vw,6rem)] pb-[clamp(13rem,24vw,26rem)]">
           <Landscape
             scene="tide"
@@ -356,7 +304,7 @@ borril agents list release.py`}
                 Borril
               </a>
               <p className="mt-2 text-base text-fd-muted-foreground">
-                {appVersion}
+                {appStage}
               </p>
             </div>
             {footerLinks.map(({ title, links }) => (
@@ -382,6 +330,12 @@ borril agents list release.py`}
               </nav>
             ))}
           </div>
+          <p className="absolute inset-x-0 bottom-6 text-center text-base">
+            made by{" "}
+            <a href="https://tsurg.com" className={action}>
+              tsurg.com
+            </a>
+          </p>
         </footer>
       </div>
     </HomeLayout>

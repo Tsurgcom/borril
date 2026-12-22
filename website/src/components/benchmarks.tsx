@@ -78,7 +78,8 @@ export function BarChart({
   const { title, note, rows } = barCharts[chart];
   const dither = useId();
   const plot = useRef<HTMLDivElement>(null);
-  const height = rows.length * 36;
+  const pitch = Math.min(56, 252 / rows.length);
+  const height = rows.length * pitch;
   return (
     <figure
       data-chart-frame
@@ -98,7 +99,7 @@ export function BarChart({
             data={rows}
             layout="vertical"
             accessibilityLayer={false}
-            barSize={24}
+            barSize={pitch > 40 ? 32 : 24}
             margin={{ top: 0, right: 80, bottom: 0, left: 0 }}
             className={plain}
           >
@@ -151,6 +152,12 @@ export function BarChart({
                   width={onGrid(width)}
                   height={onGrid(height)}
                 >
+                  <rect
+                    width="100%"
+                    height="100%"
+                    fill={muted}
+                    fillOpacity={0.14}
+                  />
                   <rect
                     width="100%"
                     height="100%"
@@ -207,7 +214,7 @@ export function LineChart({
           </li>
         ))}
       </ul>
-      <div ref={plot} aria-hidden="true" className="h-72">
+      <div ref={plot} aria-hidden="true" className="h-80">
         <ResponsiveContainer initialDimension={{ width: 600, height: 288 }}>
           <RechartsLineChart
             data={points}
@@ -287,18 +294,19 @@ export function BenchmarkPanel({ children }: { children: ReactNode }) {
       value={chart}
       onValueChange={setChart}
       data-chart-panel
-      className="min-w-0 border border-fd-foreground bg-fd-background"
+      className="flex min-w-0 flex-col overflow-hidden rounded-xl border bg-fd-card"
     >
       <Tabs.List
         aria-label="Benchmarks"
-        className="flex divide-x overflow-x-auto border-b border-fd-foreground [scrollbar-width:none]"
+        className="flex overflow-x-auto border-b px-3 text-fd-muted-foreground [scrollbar-width:none]"
       >
         {tabs.map(({ label, chart }) => (
           <Tabs.Tab
             key={chart}
             value={chart}
-            className="flex-auto cursor-pointer whitespace-nowrap px-3 py-2.5 text-[0.9375rem] font-medium -outline-offset-4 hover:bg-fd-accent focus-visible:outline-2 focus-visible:outline-fd-ring data-active:bg-fd-foreground data-active:text-fd-background"
+            className="group relative cursor-pointer whitespace-nowrap px-3 py-3 text-[0.9375rem] font-medium transition-colors -outline-offset-2 hover:text-fd-accent-foreground focus-visible:outline-2 focus-visible:outline-fd-ring data-active:text-fd-primary"
           >
+            <span className="absolute inset-x-3 bottom-0 h-px group-data-active:bg-fd-primary" />
             {label}
           </Tabs.Tab>
         ))}
@@ -310,7 +318,7 @@ export function BenchmarkPanel({ children }: { children: ReactNode }) {
           </Tabs.Panel>
         ))}
       </div>
-      <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2 px-6 pb-6 text-base">
+      <div className="mt-auto flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2 border-t px-6 py-4 text-base">
         <span className="text-sm text-fd-muted-foreground">
           {barCharts[chart].note}
         </span>

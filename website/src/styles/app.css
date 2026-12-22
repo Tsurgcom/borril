@@ -293,7 +293,7 @@ html > body[data-scroll-locked] {
 
 @utility bg-dots {
   background-image: radial-gradient(
-    color-mix(in oklab, currentColor 85%, transparent) 0.7px,
+    color-mix(in oklab, currentColor 60%, transparent) 0.7px,
     transparent 1.4px
   );
   background-size: 4px 4px;

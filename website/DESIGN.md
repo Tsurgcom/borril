@@ -44,7 +44,11 @@ The [homepage](src/routes/index.tsx) has three horizons. Each one has a job.
 
 The [repository banner](../.github/assets/borril.png) uses a tighter crop of Relay on a dark background. Keep the wordmark alone in the sky. Badges and links belong below the image.
 
-Use the homepage’s `max-w-7xl` content width and shared gutters. Pair one short explanation with one figure, then stack them in reading order on narrow screens. Separate sections with space or a fine rule. Keep the docs reading column clear of landscape art.
+Use the homepage’s `max-w-7xl` content width and shared gutters. Pair one short explanation with one figure, alternate the sides, and stack them in reading order on narrow screens. Give the growth chart and the code sample the full width. Separate sections with space or a fine rule. Keep the docs reading column clear of landscape art.
+
+Panels on the homepage follow Fumadocs: `rounded-xl border bg-fd-card`, tabs with a thin teal underline, and header or footer strips divided by a rule. The components in [ui](src/components/ui) come from shadcn/ui and use the `fd-*` tokens. In the introduction, the left column and the benchmark panel start and end on the same lines.
+
+[InstallCommand](src/components/install-command.tsx) appears in the introduction and above the footer. Mark a command that does not work yet as coming soon and leave out its copy button.
 
 ## Diagrams
 
@@ -53,7 +57,7 @@ Choose the component by the question the reader needs answered.
 | Reader’s question                 | Component                                               | Content                                             |
 | --------------------------------- | ------------------------------------------------------- | --------------------------------------------------- |
 | How do the parts connect?         | [ArchitectureDiagram](src/components/diagrams.tsx)      | The two ways into the runtime, and what it talks to |
-| What happens in a turn?           | [TurnTrace](src/components/turn-trace.tsx)              | Ordered steps, and where a restart falls            |
+| What happens in a turn?           | [ChatDemo](src/components/chat-demo.tsx)                | A chat whose turn survives a restart; plays once    |
 | How does this flow or branch?     | [Mermaid](src/components/mermaid.tsx)                   | A diagram written in the page                       |
 | How much, next to something else? | [BarChart and LineChart](src/components/benchmarks.tsx) | Measured figures                                    |
 
@@ -64,8 +68,8 @@ Keep identifiers selectable and allow long names to wrap. Reserve fenced blocks 
 The introduction pairs the wordmark with a [tabbed panel](src/components/benchmarks.tsx) of measurements. The [Benchmarks docs](<content/docs/(start)/benchmarks/index.mdx>) use the same charts and explain them. Link the homepage there, not to GitHub.
 
 - Keep every figure in [benchmarks.ts](src/lib/benchmarks.ts) and take it from [the benchmark results](../benchmark/results.md).
-- Draw charts with [Recharts](https://recharts.github.io). Borril is solid teal, the others are dithered like the landscape.
-- Draw every dot from one definition: a 4px cell with a soft-edged dot about 1.4px in radius at 85% of the colour's strength. Use `bg-dots` (from `src/styles/app.css`) on HTML and `DotPattern` (from `src/components/dots.tsx`) in SVG; tint with `text-*` and dim with `opacity-*` on the existing tokens. Size dithered areas in whole cells so no dot is cut at an edge; `bg-dots` repeats whole cells only.
+- Draw charts with [Recharts](https://recharts.github.io). Borril is solid teal, the others are dithered over a faint tint of the same grey.
+- Draw every dot from one definition: a 4px cell with a soft-edged dot about 1.4px in radius at 60% of the colour's strength. Use `bg-dots` (from `src/styles/app.css`) on HTML and `DotPattern` (from `src/components/dots.tsx`) in SVG; tint with `text-*` and dim with `opacity-*` on the existing tokens. Size dithered areas in whole cells so no dot is cut at an edge; `bg-dots` repeats whole cells only.
 - Show one number per bar and no labels inside a line chart. Everything else goes in the tooltip.
 - In the docs each chart sits in a card. Its title does the work of a heading, and the text around it never restates its figures.
 - Show the results where another harness is as good. A single `fx` agent is as light as a single Borril agent.
