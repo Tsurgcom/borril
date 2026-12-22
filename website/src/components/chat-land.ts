@@ -1,4 +1,5 @@
 import {
+  atPole,
   type Cell,
   cellCenter,
   cellsInRow,
@@ -102,6 +103,7 @@ export function* buildLand(): Work<Land> {
   const mask = yield* drawMask();
 
   const standing = (row: number, col: number) => {
+    if (atPole(row)) return false;
     const x = Math.floor(((2 * col + 1) * landWidth) / (2 * cellsInRow(row)));
     const y = Math.floor(((2 * row + 1) * landHeight) / (2 * rowCount));
     return mask[y * landWidth + x] > 127;

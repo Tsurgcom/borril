@@ -7,7 +7,7 @@ import type { Work } from "@/components/chat-work";
 
 const levels = 4;
 
-export type Sprites = { images: HTMLCanvasElement[]; faces: Pixels[][] };
+type Sprites = { images: HTMLCanvasElement[]; faces: Pixels[][] };
 
 function sheet(scale: number, often: boolean) {
   const canvas = document.createElement("canvas");

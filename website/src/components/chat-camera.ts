@@ -2,13 +2,14 @@ import { slotSeconds, transcripts } from "@/components/chat-transcripts";
 
 export const phoneWidth = 336;
 export const phoneHeight = 620;
-export const pitchX = 400;
-export const pitchY = 684;
-export const rowCount = 640;
+export const pitchX = 368;
+export const pitchY = 652;
+export const dotGap = 4;
+export const rowCount = 896;
 export const radius = (rowCount * pitchY) / Math.PI;
 export const rowAngle = Math.PI / rowCount;
 export const tanHalf = Math.tan((22 * Math.PI) / 180);
-export const maxLatitude = 1.2;
+const maxLatitude = 1.5;
 export const period = transcripts.length * slotSeconds;
 
 const cellStep = 32;
@@ -19,6 +20,8 @@ export function cellsInRow(row: number) {
   const fit = (2 * Math.PI * radius * Math.cos(edge)) / pitchX;
   return Math.max(cellStep, Math.floor(fit / cellStep) * cellStep);
 }
+
+export const atPole = (row: number) => Math.min(row, rowCount - 1 - row) < 3;
 
 export function hash(row: number, col: number) {
   let h = (Math.imul(row, 0x9e3779b1) ^ Math.imul(col, 0x85ebca77)) >>> 0;

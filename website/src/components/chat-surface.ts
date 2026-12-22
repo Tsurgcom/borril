@@ -2,6 +2,7 @@ import { activity, tintOf } from "@/components/chat-activity";
 import {
   cellsInRow,
   fromView,
+  dotGap as gap,
   hash,
   period,
   phoneHeight,
@@ -22,7 +23,6 @@ import { slotSeconds, transcripts } from "@/components/chat-transcripts";
 
 const turn = 2 * Math.PI;
 const around = turn * radius;
-const gap = 4.8;
 const [U, V, RIM, DEEP, REACHED, LIT, COS, INSIDE] = [0, 1, 2, 3, 4, 5, 6, 7];
 const [EAST_X, SOUTH_X, EAST_Y, SOUTH_Y, WIDE, TALL, COARSE] = [
   8, 9, 10, 11, 12, 13, 14,
@@ -200,7 +200,7 @@ export class Surface {
     into[at + WIDE] = wide;
     into[at + TALL] = tall;
     into[at + COARSE] = Math.max(
-      (wide / (around * Math.max(ring, 0.05))) * landWidth,
+      (wide / (around * Math.max(ring, 0.35))) * landWidth,
       (tall / (radius * Math.PI)) * landHeight,
     );
   }

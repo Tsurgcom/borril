@@ -20,8 +20,8 @@ import type { Land } from "@/components/chat-land";
 import { makeRoom, type Room } from "@/components/chat-room";
 import { slotSeconds, timelines } from "@/components/chat-transcripts";
 
-const exchangeSeconds = 4;
-const pullSeconds = 6;
+const exchangeSeconds = 7.5;
+const pullSeconds = 10;
 const landingSeconds = 0.42;
 const driftSpeed = 0.017;
 const everywhere = 40;
@@ -39,11 +39,11 @@ type Flight = {
 
 const opening = timelines[0] ?? [];
 const firstLine = opening.findIndex((event) => event.start >= 0);
-const firstAnswer = opening.findIndex(
-  (event, i) => i > firstLine && event.kind === "agent",
+const nextQuestion = opening.findIndex(
+  (event, i) => i > firstLine && event.kind === "user",
 );
 const introStart = (opening[firstLine]?.start ?? 0) - 0.15;
-const introEnd = (opening[firstAnswer]?.end ?? 4) + 0.9;
+const introEnd = (opening[nextQuestion - 1]?.end ?? 4) + 0.9;
 const introRate = (introEnd - introStart) / exchangeSeconds;
 
 export const introSeconds = introStart;
@@ -55,7 +55,7 @@ function timeAt(home: Cell, seconds: number) {
 }
 
 function glide(u: number) {
-  const v = Math.min(1, Math.max(0, u)) ** 0.8;
+  const v = Math.min(1, Math.max(0, u)) ** 0.62;
   return v * v * v * (v * (6 * v - 15) + 10);
 }
 
@@ -183,6 +183,10 @@ export class Motion {
     return !this.reduced && !this.paused && this.intro !== "wait";
   }
 
+  get opening() {
+    return this.intro !== "done" || !!this.flight?.leaving;
+  }
+
   private get reading() {
     return readingHeight(this.stage.height, this.room.phone.scale);
   }
@@ -212,6 +216,22 @@ export class Motion {
     if (this.intro !== "wait") return;
     this.intro = "chat";
     this.quietSince = now;
+  }
+
+  replay(now: number) {
+    this.take();
+    const { lat, lon } = this.home;
+    this.view = { lat, lon, height: this.reading };
+    this.time = timeAt(this.home, introStart);
+    this.focus = this.home;
+    this.dim = 0;
+    this.spread = 0;
+    this.aside = 1;
+    this.drift = 0;
+    this.rate = introRate;
+    this.line = "waiting";
+    this.intro = "wait";
+    this.begin(now);
   }
 
   touch() {
@@ -248,7 +268,8 @@ export class Motion {
     this.view.lon = wrap(lon);
   }
 
-  private hold(place: Place, x: number, y: number) {
+  private hold(place: Place, x: number, y: number, most = Math.PI) {
+    const { lon } = this.view;
     for (let i = 0; i < 4; i++) {
       const now = this.placeAt(x, y);
       if (!now) return false;
@@ -256,6 +277,10 @@ export class Motion {
         this.view.lat + place.lat - now.lat,
         this.view.lon + wrap(place.lon - now.lon),
       );
+    }
+    const turned = wrap(this.view.lon - lon);
+    if (Math.abs(turned) > most) {
+      this.view.lon = wrap(lon + Math.sign(turned) * most);
     }
     return true;
   }
@@ -291,7 +316,9 @@ export class Motion {
   }
 
   drag(place: Place | null, x: number, y: number, dx: number, dy: number) {
-    if (!place || !this.hold(place, x, y)) this.spin(dx, dy);
+    const ring = Math.max(0.1, Math.cos(this.view.lat));
+    const most = (8 * Math.hypot(dx, dy) * this.pixel) / ring;
+    if (!place || !this.hold(place, x, y, most)) this.spin(dx, dy);
     this.quietSince = performance.now();
   }
 
@@ -421,7 +448,7 @@ export class Motion {
     this.drift = smooth(0.5, 1, u);
     this.pop = settling(seconds);
     this.spread = seconds < landingSeconds ? 0 : 0.3 * 12 ** growth;
-    if (u > 0.84 && this.line === "waiting") this.line = "shown";
+    if (u > 0.76 && this.line === "waiting") this.line = "shown";
   }
 
   step(now: number, dt: number) {
@@ -433,8 +460,7 @@ export class Motion {
       if (transcript !== 0 || seconds > introEnd) this.leave(now);
     }
     if (this.flight) this.follow(this.flight, now);
-    const unfolding = this.intro !== "done" || this.flight?.leaving;
-    if (!unfolding && this.spread < everywhere) {
+    if (!this.opening && this.spread < everywhere) {
       this.spread = Math.max(0.3, this.spread) * Math.exp(dt / 260);
     }
     if (this.line === "gone" && !this.pressed && this.aside > 0) {

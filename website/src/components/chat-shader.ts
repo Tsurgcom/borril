@@ -1,4 +1,5 @@
 import {
+  dotGap,
   period,
   phoneHeight,
   phoneWidth,
@@ -27,7 +28,8 @@ const float ROW_ANGLE = ${number(rowAngle)};
 const int ROWS = ${rowCount};
 const vec2 PITCH = vec2(${number(pitchX)}, ${number(pitchY)});
 const vec2 PHONE = vec2(${number(phoneWidth)}, ${number(phoneHeight)});
-const float SLOT = ${number(slotSeconds)};
+const float DOT_GAP = ${number(dotGap)};
+const float SLOT =${number(slotSeconds)};
 const float PERIOD = ${number(period)};
 const float TILE = ${number(tile)};
 const int STEPS = ${steps};
@@ -114,7 +116,7 @@ vec2 spot(float h, float g, float lit) {
   float pulse = 0.5 + 0.5 * sin(beat(floor(24.0 + 90.0 * g)) + h * 40.0);
   float on = smoothstep(h * 0.95, h * 0.95 + 0.22, lit);
   float glow = on * (0.35 + 0.65 * pulse) * (0.5 + 0.5 * g);
-  return vec2(4.8 * uScale * (0.17 + 0.28 * glow), 0.4 + 0.6 * glow);
+  return vec2(DOT_GAP * uScale * (0.17 + 0.28 * glow), 0.4 + 0.6 * glow);
 }
 `;
 
@@ -170,7 +172,7 @@ float find(vec2 pixel) {
 
   float lat = uLat.x + asin(clamp(n.y * uLat.z - ring * uLat.y, -1.0, 1.0));
   vMap = vec2(atan(n.x, n.z) / (2.0 * PI) + uTurn.x + uTurn.y, lat / PI + 0.5);
-  vec2 texels = vec2(vFoot.x / (WIDTH * max(ring, 0.05)), vFoot.y / (R * PI)) * vec2(textureSize(uLand, 0));
+  vec2 texels = vec2(vFoot.x / (WIDTH * max(ring, 0.35)), vFoot.y / (R * PI)) * vec2(textureSize(uLand, 0));
   float coarse = max(texels.x, texels.y);
   float deep = smoothstep(90.0, 14.0, PITCH.x / (vFoot.x * uScale));
   vShade = vec4(deep, pow(1.0 - cosI, 1.6), log2(max(coarse, 1.0)), min(coarse, 1.0));
@@ -204,7 +206,7 @@ float dots(float cosI) {
   vec2 map = vec2(fract(vMap.x), vMap.y);
   vec2 foot = vFoot;
   vec4 grad = vGrad;
-  float gap = 4.8 * uScale;
+  float gap = DOT_GAP * uScale;
   float rowAt = map.y * float(ROWS);
   float arc = WIDTH / float(cellsIn(int(rowAt)));
   vec2 cell = vec2(arc * cos((map.y - 0.5) * PI), PITCH.y) / (foot * uScale);
