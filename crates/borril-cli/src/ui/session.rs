@@ -1,0 +1,416 @@
+//! Opening the agent's conversation, replaying it, and keeping its state in step.
+
+use super::Ui;
+use super::mode::Mode;
+use super::options::Ready;
+use crate::editor::Action;
+use crate::history;
+use crate::link::Link;
+use crate::sanitize::clean_line;
+use crate::screen::{Line, Span, Tone};
+use crate::status::{Meter, Reach, mode_name};
+use crate::theme::{Hue, Style};
+use borril_kernel::{FailureCode, PermissionMode, TurnOutcome};
+use std::io::Write;
+use std::time::Instant;
+
+const EXCHANGES_ON_OPEN: usize = 3;
+const REPLAY_LINES: usize = 400;
+
+impl<W: Write> Ui<W> {
+    pub(super) async fn load_model_status(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Ok(status) = session.model_status().await else {
+            return;
+        };
+        self.status.model = Some(status.current.clone());
+        self.model_status = Some(status);
+        self.sync_completions();
+    }
+
+    pub(super) async fn reload_after_clear(&mut self) {
+        self.plan = false;
+        self.status.model = None;
+        self.status.mode = None;
+        self.status.context = None;
+        self.status.turn_usd = None;
+        self.status.total_usd = 0.0;
+        self.status.subagents = 0;
+        self.model_status = None;
+        self.meter = Meter::default();
+        self.transcript.reset();
+        self.order.clear();
+        self.finished.clear();
+        self.streamed.clear();
+        self.waiting.clear();
+        self.activity.clear();
+        self.busy_since = None;
+        self.editor.set_busy(false);
+        if let Some(session) = self.session.clone() {
+            let mode = session.permission_mode().await.ok();
+            self.plan = mode == Some(PermissionMode::Plan);
+            self.status.mode = mode;
+        }
+        self.load_model_status().await;
+        self.sync_completions();
+    }
+
+    pub(super) fn show_recovery(&mut self) {
+        if matches!(self.mode, Mode::Recover) {
+            return;
+        }
+        self.say(
+            "⚠ the last turn stopped during a tool call and needs recovery: the tool may have \
+             run, and Borril never runs it twice",
+            Tone::Notice,
+        );
+        if self.writable() && matches!(self.mode, Mode::Normal) {
+            self.set_mode(Mode::Recover);
+        }
+    }
+
+    async fn replay(&mut self, session: &Link, after: Option<u64>, turn_running: bool) -> bool {
+        let entries = history::read_all(0, |after, limit| {
+            let session = session.clone();
+            async move { session.entries(after, limit).await }
+        })
+        .await
+        .unwrap_or_default();
+        let messages = history::messages(&entries);
+        let had_messages = !messages.is_empty();
+        let recent = history::last_exchanges(&messages, EXCHANGES_ON_OPEN);
+        let from = match after {
+            Some(seq) => seq,
+            None => recent.first().map_or(u64::MAX, |m| m.seq),
+        };
+        if after.is_none() && recent.len() < messages.len() {
+            self.say("┄ earlier messages not shown ┄", Tone::Dim);
+        }
+        let shown: Vec<_> = entries.into_iter().filter(|e| e.seq >= from).collect();
+        let own = self.own_label().map(str::to_string);
+        let mut lines = self
+            .transcript
+            .replay_with_label(&shown, turn_running, own.as_deref());
+        if lines.len() > REPLAY_LINES {
+            lines.drain(..lines.len() - REPLAY_LINES);
+            self.say("┄ earlier lines not shown ┄", Tone::Dim);
+        }
+        self.print(lines);
+        had_messages
+    }
+
+    fn welcome_lines(&self) -> Vec<Line> {
+        if !self.writable() {
+            return vec![Line::new(
+                "No conversation stored yet. This view is read-only.",
+                Tone::Dim,
+            )];
+        }
+        vec![
+            Line::styled(vec![
+                Span::new("● ", Style::hue(Hue::Accent)),
+                Span::new("New conversation", Style::hue(Hue::Accent).bold()),
+                Span::new(
+                    " · type a message to begin, or / for commands",
+                    Style::default(),
+                ),
+            ]),
+            Line::new(
+                "  / commands   @ files   /help keys   Ctrl+G editor",
+                Tone::Dim,
+            ),
+        ]
+    }
+
+    pub(super) async fn open(&mut self) {
+        let (Some(template), Some(backend)) = (self.template_id.clone(), self.backend.clone())
+        else {
+            return;
+        };
+        let session = backend.session(&template, self.user());
+        self.session = Some(session.clone());
+        self.set_mode(Mode::Normal);
+        self.load_model_status().await;
+        match session.events().await {
+            Ok(events) => self.events = Some(events),
+            Err(e) => self.say(format!("✗ live events: {}", clean_line(&e)), Tone::Error),
+        }
+        let mode = session.permission_mode().await.ok();
+        self.plan = mode == Some(PermissionMode::Plan);
+        self.status.mode = mode;
+        self.sync_completions();
+        let info = match session.inspect().await {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                if matches!(self.mode, Mode::Normal) {
+                    self.print(self.welcome_lines());
+                }
+                return;
+            }
+            Err(_) => return,
+        };
+        self.take_status(&info);
+        let running = info.active_turn.is_some() && info.suspended_interaction.is_none();
+        if let Some(turn) = &info.active_turn
+            && running
+        {
+            self.track(turn.turn_id.clone());
+            self.activity = "working".into();
+        }
+        if info.compaction_summary.is_some() || info.checkpoint_seq > 0 {
+            self.say("┄ earlier conversation summarized ┄", Tone::Dim);
+        }
+        let open = running || info.suspended_interaction.is_some();
+        let history = self.replay(&session, None, open).await;
+        if let Some(interaction) = info.suspended_interaction {
+            self.say("this agent is waiting for an answer:", Tone::Notice);
+            self.await_answer(interaction);
+        } else if !running
+            && let Ok(Some((_, TurnOutcome::Failed { code, .. }))) = session.last_outcome().await
+            && code == FailureCode::RecoveryRequired
+        {
+            self.show_recovery();
+        } else if !history && !open && matches!(self.mode, Mode::Normal) {
+            self.print(self.welcome_lines());
+        }
+    }
+
+    pub(super) async fn on_ready(&mut self, ready: Ready) {
+        self.backend = Some(ready.backend.clone());
+        self.template_id = Some(ready.template_id.clone());
+        self.reload_commands().await;
+        let who = ready.who;
+        if ready.db != ":memory:"
+            && let Some(dir) = borril_runtime::paths::data_dir(|name| std::env::var(name).ok())
+        {
+            let path = crate::input_history::path(&dir, &ready.template_id, &who.user, &ready.db);
+            let loaded = crate::input_history::load_checked(&path);
+            self.editor.load_history(loaded.lines);
+            self.history_path = Some(path);
+            self.history_user = Some(who.user.clone());
+            if let Some(problem) = loaded.cleanup_error {
+                self.say(format!("⚠ {}", clean_line(&problem)), Tone::Notice);
+            }
+        }
+        let attached = ready.backend.remote().is_some();
+        self.status.reach = if attached {
+            Reach::Attached
+        } else {
+            Reach::Owner
+        };
+        let title = if ready.template_id == self.opts.label {
+            self.opts.label.clone()
+        } else {
+            format!("{} · agent {}", self.opts.label, ready.template_id)
+        };
+        let muted = Style::hue(Hue::Muted).dim();
+        let mut header = vec![
+            Span::new("● ", Style::hue(Hue::Accent)),
+            Span::new(clean_line(&title), Style::hue(Hue::Accent).bold()),
+            Span::new(" · ", muted),
+            Span::new(
+                format!(
+                    "user {} ({})",
+                    clean_line(&who.user),
+                    clean_line(&who.source)
+                ),
+                Style::default(),
+            ),
+        ];
+        if !ready.db.is_empty() {
+            header.push(Span::new(" · ", muted));
+            header.push(Span::new(
+                clean_line(&ready.db),
+                Style::hue(Hue::Muted).dim(),
+            ));
+        }
+        self.print(vec![Line::styled(header)]);
+        self.screen.set_title(crate::terminal::title_sequence(
+            &format!("borril · {} · {}", self.opts.label, who.user),
+            None,
+        ));
+        if attached {
+            self.say(
+                "⇄ attached: another process holds this agent and runs its tools; turns, \
+                 approvals and answers are shared with every terminal",
+                Tone::Notice,
+            );
+        }
+        if attached && !self.opts.notices.is_empty() {
+            self.say(
+                "the process that owns this agent decides its tools and whether bash is \
+                 sandboxed; its terminal shows how",
+                Tone::Dim,
+            );
+        } else {
+            for line in self.opts.notices.clone() {
+                let tone = if line.starts_with('⚠') {
+                    Tone::Notice
+                } else {
+                    Tone::Dim
+                };
+                self.say(line, tone);
+            }
+        }
+        if let Some((paired, name)) = self.opts.mode_name.clone() {
+            let stored = ready
+                .backend
+                .session(&ready.template_id, who.user.clone())
+                .permission_mode()
+                .await
+                .ok();
+            let shown = match stored {
+                Some(PermissionMode::Ask) if self.accept_edits_on() == Some(false) => {
+                    mode_name(PermissionMode::Ask).to_string()
+                }
+                Some(mode) if mode == paired && !attached => name,
+                Some(mode) => mode_name(mode).to_string(),
+                None => name,
+            };
+            self.say(format!("mode {shown}"), Tone::Dim);
+        }
+        self.say(
+            "/ for commands · @ for files · /help for keys · Ctrl+G edits in $VISUAL or $EDITOR",
+            Tone::Dim,
+        );
+        if !who.writable {
+            self.say(format!("read-only: {}", who.refusal()), Tone::Notice);
+        } else if who.foreign {
+            self.say(
+                format!("✎ writing into {}'s conversation", who.user),
+                Tone::Notice,
+            );
+        }
+        self.who = Some(who);
+        self.open().await;
+        if let Some(prompt) = self.opts.trust.take()
+            && !prompt.trusted.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            if !self.writable() {
+                self.say(
+                    "⚠ this project's hooks are not trusted and are skipped; this view is \
+                     read-only and can't trust them",
+                    Tone::Notice,
+                );
+            } else if attached {
+                self.say(
+                    "⚠ this project's hooks are not trusted and are skipped; only the terminal \
+                     that runs the agent can trust them",
+                    Tone::Notice,
+                );
+            } else {
+                if !matches!(self.mode, Mode::Normal) {
+                    self.say(
+                        "⚠ this project's hooks are not trusted yet and are skipped; you'll be \
+                         asked about them once nothing is waiting",
+                        Tone::Notice,
+                    );
+                }
+                self.pending_trust = Some(prompt);
+            }
+        }
+        let mut held = false;
+        while let Some(action) = self.pending.pop_front() {
+            match action {
+                Action::Submit(line) | Action::Queue(line)
+                    if !matches!(self.mode, Mode::Normal) =>
+                {
+                    let draft = self.dialog_draft.get_or_insert_with(String::new);
+                    if !draft.is_empty() {
+                        draft.push('\n');
+                    }
+                    draft.push_str(&line);
+                    held = true;
+                }
+                other => self.on_action(other).await,
+            }
+        }
+        if held {
+            self.say(
+                "what you typed before the agent was ready is kept in the input until this is \
+                 answered",
+                Tone::Dim,
+            );
+        }
+    }
+
+    pub(super) fn take_status(&mut self, info: &borril_runtime::InstanceInspection) {
+        if let Some(model) = &info.model {
+            self.status.model = Some(model.clone());
+        }
+        if self.plan {
+            self.status.mode = Some(PermissionMode::Plan);
+        }
+        if info.context.is_some() {
+            self.status.context = info.context;
+        }
+        self.status.total_usd = info.usage_summary.total_cost_usd;
+        self.status.turn_usd = info.last_turn_usage.as_ref().map(|u| u.total_cost_usd);
+        self.status.subagents = info.active_subagents;
+    }
+
+    pub(super) fn track(&mut self, turn_id: String) {
+        if self.finished.contains(&turn_id) || self.order.contains(&turn_id) {
+            return;
+        }
+        if self.order.is_empty() {
+            self.activity = "thinking".into();
+            self.busy_since = Some(Instant::now());
+        }
+        self.order.push_back(turn_id);
+        self.editor.set_busy(true);
+    }
+
+    pub(super) fn settle(&mut self, turn_id: &str) {
+        self.order.retain(|t| t != turn_id);
+        if !self.order.is_empty() {
+            self.activity = "thinking".into();
+        } else {
+            self.busy_since = None;
+            self.editor.set_busy(false);
+        }
+    }
+
+    pub(super) async fn resync(&mut self) {
+        let Some(session) = self.session.clone() else {
+            return;
+        };
+        let Ok(info) = session.inspect().await else {
+            return;
+        };
+        let info = info.as_ref();
+        self.order.clear();
+        self.settle("");
+        let running =
+            info.is_some_and(|i| i.active_turn.is_some() && i.suspended_interaction.is_none());
+        if let Some(turn) = info.and_then(|i| i.active_turn.as_ref())
+            && running
+        {
+            self.track(turn.turn_id.clone());
+        }
+        self.transcript.reset();
+        self.say("┄ reloaded the last exchange from history ┄", Tone::Dim);
+        let entries = history::read_all(0, |after, limit| {
+            let session = session.clone();
+            async move { session.entries(after, limit).await }
+        })
+        .await
+        .unwrap_or_default();
+        let messages = history::messages(&entries);
+        let from = history::last_exchanges(&messages, 1).first().map(|m| m.seq);
+        let suspended = info.and_then(|i| i.suspended_interaction.clone());
+        self.replay(&session, from, running || suspended.is_some())
+            .await;
+        match suspended {
+            Some(interaction) => self.await_answer(interaction),
+            None if matches!(self.mode, Mode::Approve(..)) => self.set_mode(Mode::Normal),
+            None => {}
+        }
+    }
+
+    pub(super) fn own_label(&self) -> Option<&str> {
+        self.session.as_ref().map(Link::label)
+    }
+}
