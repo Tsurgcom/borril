@@ -85,6 +85,7 @@ import {
   RPC_INTERNAL_ERROR,
   RPC_METHOD_NOT_FOUND,
   RPC_SERVER_ERROR,
+  readBufferedFrame,
   readFrame,
   WireError,
 } from "./wire.ts";
@@ -117,6 +118,8 @@ const EXIT_TIMEOUT_MS = 3_000;
 const TERMINATE_TIMEOUT_MS = 2_000;
 const STARTUP_FAILURE_TIMEOUT_MS = 2_000;
 const LAST_LOG_LINES_TIMEOUT_MS = 100;
+const MIN_STREAM_QUEUE_SIZE = 16;
+const FRAMES_PER_TURN = MIN_STREAM_QUEUE_SIZE;
 const INSTALL_SCRIPT = "curl -fsSL https://borril.com/install.sh | sh";
 
 const REPLY_METHODS: ReadonlySet<string> = new Set([
@@ -838,15 +841,16 @@ async function settledWithin(work: Promise<unknown>, milliseconds: number): Prom
 export class AsyncQueue<T> {
   #items: T[] = [];
   #head = 0;
-  readonly #waiters: Set<(item: T) => void> = new Set();
+  #waiter: ((item: T) => void) | null = null;
 
   get size(): number {
     return this.#items.length - this.#head;
   }
 
   put(item: T): void {
-    const [waiter] = this.#waiters;
-    if (waiter === undefined) this.#items.push(item);
+    const waiter = this.#waiter;
+    this.#waiter = null;
+    if (waiter === null) this.#items.push(item);
     else waiter(item);
   }
 
@@ -854,41 +858,72 @@ export class AsyncQueue<T> {
     if (this.size === 0) return undefined;
     const item = this.#items[this.#head];
     this.#head += 1;
-    if (this.#head === this.#items.length || this.#head === 1024) {
+    if (this.#head === this.#items.length) {
+      this.#items = [];
+      this.#head = 0;
+    } else if (this.#head >= 1024 && this.#head * 2 >= this.#items.length) {
       this.#items = this.#items.slice(this.#head);
       this.#head = 0;
     }
     return item;
   }
 
-  get(options: { timeoutMs?: number | null; signal?: AbortSignal | null } = {}): Promise<T> {
-    const { timeoutMs, signal } = options;
-    if (signal?.aborted) return Promise.reject(signal.reason);
-    if (this.size > 0) return Promise.resolve(this.tryGet() as T);
+  setWaiter(waiter: ((item: T) => void) | null): void {
+    this.#waiter = waiter;
+  }
+}
+
+/** @internal */
+export class QueueReader<T> {
+  readonly #queue: AsyncQueue<T>;
+  readonly #halt: AbortSignal;
+  readonly #timeoutMs: number | null;
+  readonly #onAbort = () => this.#giveUp(this.#halt.reason);
+  #reject: ((reason: unknown) => void) | null = null;
+  #timer: NodeJS.Timeout | undefined;
+  #waitingSince = 0;
+
+  constructor(queue: AsyncQueue<T>, halt: AbortSignal, timeoutMs: number | null = null) {
+    this.#queue = queue;
+    this.#halt = halt;
+    this.#timeoutMs = timeoutMs;
+    halt.addEventListener("abort", this.#onAbort);
+  }
+
+  next(): T | Promise<T> {
+    if (this.#halt.aborted) return Promise.reject(this.#halt.reason);
+    const ready = this.#queue.tryGet();
+    if (ready !== undefined) return ready;
     return new Promise((resolve, reject) => {
-      let timer: NodeJS.Timeout | undefined;
-      const stop = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener("abort", onAbort);
-        this.#waiters.delete(onItem);
-      };
-      const onItem = (item: T) => {
-        stop();
+      this.#reject = reject;
+      this.#queue.setWaiter((item) => {
+        this.#reject = null;
         resolve(item);
-      };
-      const onAbort = () => {
-        stop();
-        reject(signal?.reason);
-      };
-      if (timeoutMs !== undefined && timeoutMs !== null) {
-        timer = startTimer(timeoutMs, () => {
-          stop();
-          reject(new BorrilTimeoutError(`no event within ${seconds(timeoutMs)}`));
-        });
-      }
-      signal?.addEventListener("abort", onAbort);
-      this.#waiters.add(onItem);
+      });
+      if (this.#timeoutMs === null) return;
+      this.#waitingSince = performance.now();
+      this.#timer ??= startTimer(this.#timeoutMs, () => this.#checkIdle(this.#timeoutMs ?? 0));
     });
+  }
+
+  close(): void {
+    this.#halt.removeEventListener("abort", this.#onAbort);
+    clearTimeout(this.#timer);
+  }
+
+  #checkIdle(timeoutMs: number): void {
+    this.#timer = undefined;
+    if (this.#reject === null) return;
+    const left = this.#waitingSince + timeoutMs - performance.now();
+    if (left < 1) this.#giveUp(new BorrilTimeoutError(`no event within ${seconds(timeoutMs)}`));
+    else this.#timer = startTimer(left, () => this.#checkIdle(timeoutMs));
+  }
+
+  #giveUp(reason: unknown): void {
+    if (this.#reject === null) return;
+    this.#queue.setWaiter(null);
+    this.#reject(reason);
+    this.#reject = null;
   }
 }
 
@@ -1742,7 +1777,7 @@ export abstract class BorrilConnection {
     this.rpcTimeoutMs = options.rpcTimeoutMs ?? 30_000;
     this.streamIdleTimeoutMs =
       options.streamIdleTimeoutMs === undefined ? 120_000 : options.streamIdleTimeoutMs;
-    this.streamQueueSize = Math.max(16, options.streamQueueSize ?? 512);
+    this.streamQueueSize = Math.max(MIN_STREAM_QUEUE_SIZE, options.streamQueueSize ?? 512);
     this.autoReconnect = options.autoReconnect ?? false;
     this.maxReconnectAttempts = attempts === null ? null : Math.max(1, attempts);
     this.reconnectTimeoutMs = options.reconnectTimeoutMs ?? 30_000;
@@ -3517,8 +3552,16 @@ export abstract class BorrilConnection {
   async #readLink(link: Link): Promise<void> {
     let closeError: Error = new BorrilConnectionLost("borrild closed connection");
     try {
-      for (;;) {
-        const message = await readFrame(link.readable);
+      for (let handled = 0; ; handled += 1) {
+        if (handled === FRAMES_PER_TURN) {
+          await new Promise((resolve) => setImmediate(resolve));
+          handled = 0;
+        }
+        let message = readBufferedFrame(link.readable);
+        if (message === null) {
+          message = await readFrame(link.readable);
+          handled = 0;
+        }
         if (message === null) break;
         if (!link.closed) this._receive(message);
       }

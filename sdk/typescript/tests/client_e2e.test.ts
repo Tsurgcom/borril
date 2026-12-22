@@ -351,10 +351,11 @@ describe("client against the daemon", DAEMON_TESTS, () => {
         client.actingAs("alice").dispatchStream("bot:team", "chat", { message: "Write." }),
       ),
     );
+    const { latestSeq } = await client.eventsSince("bot:team");
     const { turnId } = await client
       .actingAs("bob")
       .resume("bot:team", String(interaction.interaction_id), ResumeDecision.approve());
-    await client.waitTurn("bot:team", turnId);
+    await client.waitTurn("bot:team", turnId, { afterSeq: latestSeq });
     const { events } = await client.eventsSince("bot:team");
     const answered = events.filter((record) => record.type === "interaction.answered");
     assert.deepEqual(

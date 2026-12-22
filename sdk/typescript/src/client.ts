@@ -4,11 +4,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import type { CommandInfo, CommandResult } from "./commands.ts";
 import {
   _findBorrildBin,
-  type AsyncQueue,
   attachSocketPath,
   BorrilConnection,
   type ConnectionOptions,
   principalStorage,
+  QueueReader,
   StreamClosed,
   SubscriberSlot,
   WatchSlot,
@@ -2553,6 +2553,7 @@ export class BorrilClient extends BorrilConnection {
     halt: AbortSignal,
   ): AsyncGenerator<WatchEvent, void, undefined> {
     const slot = new WatchSlot();
+    const updates = new QueueReader(slot.queue, halt);
     const watching = this._watches.get(instanceId);
     if (watching) {
       watching.push(slot);
@@ -2567,7 +2568,7 @@ export class BorrilClient extends BorrilConnection {
       });
       slot.watchId = stringOrNull(reply, "watch_id");
       while (true) {
-        const event = await until(slot.queue.get(), halt);
+        const event = await updates.next();
         if (event instanceof StreamClosed) {
           slot.watchId = null;
           return;
@@ -2575,7 +2576,7 @@ export class BorrilClient extends BorrilConnection {
         yield WatchEvent.fromWire(event);
       }
     } finally {
-      slot.queue.put(new StreamClosed());
+      updates.close();
       const slots = this._watches.get(instanceId);
       const position = slots?.indexOf(slot) ?? -1;
       if (slots && position >= 0) {
@@ -2724,12 +2725,21 @@ export class BorrilClient extends BorrilConnection {
     options: { idleTimeoutMs: number | null; closeMessage: string },
     halt: AbortSignal,
   ): AsyncGenerator<BorrilEvent, void, undefined> {
+    const events = new QueueReader(slot.queue, halt, options.idleTimeoutMs);
     try {
       while (true) {
-        const item = await until(
-          this._nextStreamItem(slot.queue, instanceId, options.idleTimeoutMs, slot.turnId),
-          halt,
-        );
+        let item: BorrilEvent | StreamClosed;
+        try {
+          item = await events.next();
+        } catch (error) {
+          if (halt.aborted || !(error instanceof BorrilTimeoutError)) {
+            throw error;
+          }
+          if (await until(this._turnInProgress(instanceId, slot.turnId), halt)) {
+            continue;
+          }
+          throw error;
+        }
         if (item instanceof StreamClosed) {
           throw item.error ?? new BorrilConnectionLost(options.closeMessage);
         }
@@ -2742,26 +2752,7 @@ export class BorrilClient extends BorrilConnection {
         }
       }
     } finally {
-      if (halt.aborted) {
-        slot.queue.put(new StreamClosed());
-      }
-    }
-  }
-
-  /** @internal */
-  async _queueGet(
-    queue: AsyncQueue<BorrilEvent | StreamClosed>,
-    timeoutMs: number | null,
-  ): Promise<BorrilEvent | StreamClosed> {
-    try {
-      return await queue.get({ timeoutMs });
-    } catch (error) {
-      if (timeoutMs !== null && error instanceof BorrilTimeoutError) {
-        throw new BorrilTimeoutError(`no event within ${timeoutMs / 1000} seconds`, {
-          cause: error,
-        });
-      }
-      throw error;
+      events.close();
     }
   }
 
@@ -3064,27 +3055,6 @@ export class BorrilClient extends BorrilConnection {
         return false;
       }
       throw error;
-    }
-  }
-
-  /** @internal */
-  async _nextStreamItem(
-    queue: AsyncQueue<BorrilEvent | StreamClosed>,
-    instanceId: string,
-    idleTimeoutMs: number | null,
-    turnId: string | null = null,
-  ): Promise<BorrilEvent | StreamClosed> {
-    while (true) {
-      try {
-        return await this._queueGet(queue, idleTimeoutMs);
-      } catch (error) {
-        if (
-          !(error instanceof BorrilTimeoutError) ||
-          !(await this._turnInProgress(instanceId, turnId))
-        ) {
-          throw error;
-        }
-      }
     }
   }
 

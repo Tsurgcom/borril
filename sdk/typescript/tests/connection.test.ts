@@ -19,6 +19,7 @@ import {
   type BeforeToolInput,
   type ConnectionOptions,
   principalStorage,
+  QueueReader,
   StreamClosed,
   SubscriberSlot,
   WatchSlot,
@@ -433,23 +434,50 @@ describe("subscriber queues", () => {
 
   test("a waiting reader that gave up loses no item", async () => {
     const queue = new AsyncQueue<number>();
-    await assert.rejects(
-      queue.get({ timeoutMs: 10 }),
-      (error) => error instanceof BorrilTimeoutError && error.message.includes("0.01 seconds"),
-    );
+    const never = new AbortController().signal;
+    const impatient = new QueueReader(queue, never, 10);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await assert.rejects(
+        async () => impatient.next(),
+        (error) => error instanceof BorrilTimeoutError && error.message.includes("0.01 seconds"),
+      );
+    }
+    impatient.close();
     const stop = new AbortController();
-    const aborted = queue.get({ signal: stop.signal });
+    const stopped = new QueueReader(queue, stop.signal);
+    const aborted = stopped.next();
     stop.abort(new Error("stop"));
-    await assert.rejects(aborted, /stop/);
+    await assert.rejects(async () => aborted, /stop/);
+    await assert.rejects(async () => stopped.next(), /stop/);
     queue.put(1);
     queue.put(2);
-    assert.deepEqual([await queue.get(), await queue.get(), queue.size], [1, 2, 0]);
+    const reader = new QueueReader(queue, never);
+    assert.deepEqual([await reader.next(), await reader.next(), queue.size], [1, 2, 0]);
   });
 
-  test("the queue stays in order past its compaction threshold", async () => {
+  test("the idle timeout counts from the start of each wait", async () => {
+    const queue = new AsyncQueue<number>();
+    const reader = new QueueReader(queue, new AbortController().signal, 200);
+    for (let item = 0; item < 4; item += 1) {
+      const waiting = reader.next();
+      await sleep(80);
+      queue.put(item);
+      assert.equal(await waiting, item);
+    }
+    const started = performance.now();
+    await assert.rejects(async () => reader.next(), BorrilTimeoutError);
+    assert.ok(performance.now() - started >= 195);
+    reader.close();
+  });
+
+  test("the queue stays in order past its compaction threshold", () => {
     const queue = new AsyncQueue<number>();
     for (let i = 0; i < 5000; i += 1) queue.put(i);
-    for (let i = 0; i < 5000; i += 1) assert.equal(await queue.get(), i);
+    for (let i = 0; i < 5000; i += 1) {
+      assert.equal(queue.tryGet(), i);
+      queue.put(5000 + i);
+    }
+    for (let i = 5000; i < 10_000; i += 1) assert.equal(queue.tryGet(), i);
     assert.equal(queue.size, 0);
   });
 });
@@ -815,7 +843,10 @@ describe("tools, gates and hooks", () => {
     for (const mode of ["yolo", ""]) {
       await assert.rejects(
         client.upsertTemplate({ id: "a", model: "sp/m", permissionMode: mode as "plan" }),
-        new BorrilValueError(`'${mode}' is not a valid PermissionMode`),
+        {
+          name: "BorrilValueError",
+          message: new RegExp(`^'${mode}' is not a valid PermissionMode; use one of `),
+        },
       );
     }
     assert.equal(calls.length, 1);
@@ -1163,6 +1194,29 @@ describe("requests over a socket", () => {
     }
     assert.deepEqual(seen, [
       ...Array.from({ length: 20 }, (_, index) => `${index}`),
+      "turn.completed",
+    ]);
+  });
+
+  test("a reader that keeps up loses no delta of a burst", async (t) => {
+    const daemon = await FakeDaemon.start(t);
+    const total = 2000;
+    daemon.answers.set("instance.dispatch", ({ stream_id: streamId }, peer) => {
+      const base = { instance_id: INSTANCE, turn_id: "t1", stream_id: streamId };
+      const deltas = Array.from({ length: total }, (_, index) => ({
+        method: "stream.delta",
+        params: { ...base, text_delta: `${index}`, stream_seq: index + 1 },
+      }));
+      setImmediate(() => peer.send(...deltas, { method: "turn.completed", params: base }));
+      return { turn_id: "t1" };
+    });
+    const client = await open(t, daemon, { streamQueueSize: 16 });
+    const seen: string[] = [];
+    for await (const item of client.dispatchStream(INSTANCE, "chat", {})) {
+      seen.push(item.textDelta ?? item.type);
+    }
+    assert.deepEqual(seen, [
+      ...Array.from({ length: total }, (_, index) => `${index}`),
       "turn.completed",
     ]);
   });

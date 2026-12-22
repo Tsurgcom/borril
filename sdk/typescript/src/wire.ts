@@ -1,4 +1,4 @@
-import type { Readable, Writable } from "node:stream";
+import type { Readable } from "node:stream";
 
 /** Newest daemon protocol this SDK speaks. */
 export const PROTOCOL_VERSION = "0.18";
@@ -153,55 +153,124 @@ export function wireOptionalInt(value: unknown): number | null {
   return Number.isNaN(number) ? null : number;
 }
 
-class ByteSource {
+function bodyLength(header: Buffer): number {
+  const length = header.readUInt32BE(0);
+  if (length === 0) throw new WireError("received empty zero-length frame");
+  if (length > MAX_FRAME_BYTES) {
+    throw new WireError(`frame length ${length} exceeds max ${MAX_FRAME_BYTES} bytes`);
+  }
+  return length;
+}
+
+const NO_BYTES = Buffer.alloc(0);
+
+class FrameSource {
   readonly #reader: Readable;
+  #bytes: Buffer = NO_BYTES;
+  #offset = 0;
+  #later: Buffer[] = [];
+  #unread = 0;
+  #length: number | null = null;
   #wake: (() => void) | null = null;
   #busy = false;
 
   constructor(reader: Readable) {
     this.#reader = reader;
     for (const event of ["readable", "end", "close", "error"]) {
-      reader.on(event, () => this.wake());
+      reader.on(event, () => this.#wakeUp());
     }
   }
 
-  acquire(): void {
+  buffered(): Buffer | null {
+    return this.#busy ? null : (this.#body() ?? (this.#pull() ? this.#body() : null));
+  }
+
+  async next(timeoutMs: number | null): Promise<Buffer | null> {
     if (this.#busy) throw new BorrilError("another read is already waiting on this stream");
     this.#busy = true;
-  }
-
-  release(): void {
-    this.#busy = false;
-    this.#wake = null;
-  }
-
-  async read(size: number, expired: () => boolean): Promise<Buffer> {
     const reader = this.#reader;
-    while (true) {
-      if (expired()) throw new WireError("timed out reading frame body");
-      if (reader.errored) throw reader.errored;
-      const chunk: Buffer | null = reader.read(size);
-      if (chunk !== null) return chunk;
-      if (reader.readableEnded || reader.destroyed) return Buffer.alloc(0);
-      await new Promise<void>((resolve) => {
-        this.#wake = resolve;
-      });
+    let timer: NodeJS.Timeout | undefined;
+    let timedOut = false;
+    try {
+      while (true) {
+        const body = this.#body();
+        if (body !== null) return body;
+        if (this.#pull()) continue;
+        if (timedOut) throw new WireError("timed out reading frame body");
+        if (reader.errored) throw reader.errored;
+        const partial = this.#unread > 0 || this.#length !== null;
+        if (reader.readableEnded || reader.destroyed) {
+          if (!partial) return null;
+          const part = this.#length === null ? "length header" : "body";
+          throw new WireError(`unexpected EOF reading frame ${part}`);
+        }
+        if (partial && timeoutMs !== null) {
+          timer ??= setTimeout(() => {
+            timedOut = true;
+            this.#wakeUp();
+          }, timeoutMs);
+        }
+        await new Promise<void>((resolve) => {
+          this.#wake = resolve;
+        });
+      }
+    } finally {
+      clearTimeout(timer);
+      this.#busy = false;
+      this.#wake = null;
     }
   }
 
-  wake(): void {
+  #body(): Buffer | null {
+    if (this.#length === null) {
+      const header = this.#take(HEADER_BYTES);
+      if (header === null) return null;
+      this.#length = bodyLength(header);
+    }
+    const body = this.#take(this.#length);
+    if (body !== null) this.#length = null;
+    return body;
+  }
+
+  #take(size: number): Buffer | null {
+    if (this.#unread < size) return null;
+    if (this.#bytes.length - this.#offset < size) {
+      this.#bytes = Buffer.concat([this.#bytes.subarray(this.#offset), ...this.#later]);
+      this.#offset = 0;
+      this.#later = [];
+    }
+    const start = this.#offset;
+    this.#offset += size;
+    this.#unread -= size;
+    return this.#bytes.subarray(start, this.#offset);
+  }
+
+  #pull(): boolean {
+    const chunk: Buffer | null = this.#reader.read();
+    if (chunk === null) return false;
+    if (this.#unread === 0) {
+      this.#bytes = chunk;
+      this.#offset = 0;
+    } else {
+      this.#later.push(chunk);
+    }
+    this.#unread += chunk.length;
+    return true;
+  }
+
+  #wakeUp(): void {
     const resolve = this.#wake;
     this.#wake = null;
     resolve?.();
   }
 }
 
-const sources = new WeakMap<Readable, ByteSource>();
+const sources = new WeakMap<Readable, FrameSource>();
 
-function sourceOf(reader: Readable): ByteSource {
+function sourceOf(reader: Readable): FrameSource {
   let source = sources.get(reader);
   if (source === undefined) {
-    source = new ByteSource(reader);
+    source = new FrameSource(reader);
     sources.set(reader, source);
   }
   return source;
@@ -218,11 +287,36 @@ function messageOf(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function decodeBody(body: Buffer): Record<string, unknown> {
+  let payload: unknown;
+  try {
+    payload = JSON.parse(decoder.decode(body));
+  } catch (error) {
+    throw new WireError(`invalid frame body: ${messageOf(error)}`, { cause: error });
+  }
+  if (!isObject(payload)) {
+    throw new WireError(`invalid frame body: expected a JSON object, got ${typeName(payload)}`);
+  }
+  return payload;
+}
+
+/**
+ * Reads the next frame of a stream if all of it has already arrived.
+ *
+ * @param reader Byte stream that is read with {@link readFrame}.
+ * @returns The decoded payload, or `null` when the frame is not complete yet or another read waits.
+ * @throws {WireError} The length is zero or too large, or the body is not a UTF-8 JSON object.
+ */
+export function readBufferedFrame(reader: Readable): Record<string, unknown> | null {
+  const body = sourceOf(reader).buffered();
+  return body === null ? null : decodeBody(body);
+}
+
 /**
  * Reads one length-prefixed JSON frame from a stream.
  *
- * Bytes after the frame stay in the stream for the next call. Read a stream only through this
- * function once it has been passed here, and call it once at a time.
+ * Bytes after the frame are kept for the next call. Read a stream only through this function and
+ * {@link readBufferedFrame} once it has been passed here, and call it once at a time.
  *
  * @param reader Byte stream to read the frame header and body from.
  * @param options.bodyTimeoutMs Milliseconds allowed for the rest of the header and the body once
@@ -237,57 +331,31 @@ export async function readFrame(
 ): Promise<Record<string, unknown> | null> {
   const bodyTimeoutMs =
     options.bodyTimeoutMs === undefined ? DEFAULT_FRAME_BODY_TIMEOUT_MS : options.bodyTimeoutMs;
-  const source = sourceOf(reader);
-  source.acquire();
-  let timer: NodeJS.Timeout | undefined;
-  let timedOut = false;
-  const expired = () => timedOut;
-  let body: Buffer;
-  try {
-    const first = await source.read(1, expired);
-    if (first.length === 0) return null;
-    if (bodyTimeoutMs !== null) {
-      timer = setTimeout(() => {
-        timedOut = true;
-        source.wake();
-      }, bodyTimeoutMs);
-    }
-    const rest = await source.read(HEADER_BYTES - 1, expired);
-    if (rest.length < HEADER_BYTES - 1) {
-      throw new WireError("unexpected EOF reading frame length header");
-    }
-    const length = Buffer.concat([first, rest]).readUInt32BE(0);
-    if (length === 0) throw new WireError("received empty zero-length frame");
-    if (length > MAX_FRAME_BYTES) {
-      throw new WireError(`frame length ${length} exceeds max ${MAX_FRAME_BYTES} bytes`);
-    }
-    body = await source.read(length, expired);
-    if (body.length < length) throw new WireError("unexpected EOF reading frame body");
-  } finally {
-    clearTimeout(timer);
-    source.release();
-  }
-
-  let payload: unknown;
-  try {
-    payload = JSON.parse(decoder.decode(body));
-  } catch (error) {
-    throw new WireError(`invalid frame body: ${messageOf(error)}`, { cause: error });
-  }
-  if (!isObject(payload)) {
-    throw new WireError(`invalid frame body: expected a JSON object, got ${typeName(payload)}`);
-  }
-  return payload;
+  const body = await sourceOf(reader).next(bodyTimeoutMs);
+  return body === null ? null : decodeBody(body);
 }
 
-function rejectUnsendable(key: string, value: unknown): unknown {
-  if (typeof value === "number" && !Number.isFinite(value)) {
-    throw new RangeError(`out of range number: ${value}`);
+function rejectLoneSurrogate(value: string): void {
+  if (!value.isWellFormed()) throw new RangeError("a string holds a lone surrogate");
+}
+
+function rejectUnsendable(value: unknown): void {
+  if (typeof value === "string") {
+    rejectLoneSurrogate(value);
+  } else if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new RangeError(`out of range number: ${value}`);
+  } else if (Array.isArray(value)) {
+    for (const item of value) rejectUnsendable(item);
+  } else if (isObject(value)) {
+    if (typeof value.toJSON === "function") {
+      rejectUnsendable(value.toJSON());
+      return;
+    }
+    for (const key of Object.keys(value)) {
+      rejectLoneSurrogate(key);
+      rejectUnsendable(value[key]);
+    }
   }
-  if (!key.isWellFormed() || (typeof value === "string" && !value.isWellFormed())) {
-    throw new RangeError("a string holds a lone surrogate");
-  }
-  return value;
 }
 
 /**
@@ -303,7 +371,8 @@ function rejectUnsendable(key: string, value: unknown): unknown {
 export function encodeFrame(payload: Record<string, unknown>): Buffer {
   let raw: string;
   try {
-    raw = JSON.stringify(payload, rejectUnsendable);
+    raw = JSON.stringify(payload);
+    rejectUnsendable(payload);
   } catch (error) {
     throw new WireError(`payload cannot be sent as JSON: ${messageOf(error)}`, { cause: error });
   }
@@ -315,52 +384,4 @@ export function encodeFrame(payload: Record<string, unknown>): Buffer {
   frame.writeUInt32BE(length, 0);
   frame.write(raw, HEADER_BYTES, "utf8");
   return frame;
-}
-
-function connectionLost(writer: Writable): Error {
-  return writer.errored ?? new BorrilError("Connection lost");
-}
-
-async function writeAndDrain(writer: Writable, encoded: Buffer): Promise<void> {
-  if (!writer.writable) throw connectionLost(writer);
-  if (writer.write(encoded)) return;
-  await new Promise<void>((resolve, reject) => {
-    const settle = () => {
-      writer.off("drain", settle);
-      writer.off("close", settle);
-      writer.off("error", settle);
-      if (writer.errored || writer.destroyed) reject(connectionLost(writer));
-      else resolve();
-    };
-    writer.on("drain", settle);
-    writer.on("close", settle);
-    writer.on("error", settle);
-  });
-}
-
-const writeQueues = new WeakMap<Writable, Promise<void>>();
-
-/**
- * Encodes a frame and writes it after the frames already queued on the stream.
- *
- * Resolves once the stream has room for more, so awaiting it applies the stream's backpressure.
- * The owner of the stream listens for its `"error"` event.
- *
- * @param writer Stream to write the frame to.
- * @param payload JSON-serializable object to send.
- * @throws {WireError} The payload cannot be encoded, as {@link encodeFrame} describes. Any other
- *   error means the stream is closed or broken.
- */
-export async function writeFrame(
-  writer: Writable,
-  payload: Record<string, unknown>,
-): Promise<void> {
-  const encoded = encodeFrame(payload);
-  const previous = writeQueues.get(writer) ?? Promise.resolve();
-  const turn = previous.then(() => writeAndDrain(writer, encoded));
-  writeQueues.set(
-    writer,
-    turn.catch(() => {}),
-  );
-  await turn;
 }

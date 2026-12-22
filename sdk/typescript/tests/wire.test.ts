@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createConnection, createServer, type Socket } from "node:net";
-import { PassThrough, Writable } from "node:stream";
+import { PassThrough } from "node:stream";
 import { test } from "node:test";
 import {
   BorrilError,
@@ -11,9 +11,9 @@ import {
   BorrilValueError,
   encodeFrame,
   MAX_FRAME_BYTES,
+  readBufferedFrame,
   readFrame,
   WireError,
-  writeFrame,
 } from "../src/wire.ts";
 
 function frame(body: string | Uint8Array): Buffer {
@@ -64,6 +64,13 @@ test("values JSON cannot carry are refused", () => {
     assert.throws(() => encodeFrame({ v: [value] }), WireError);
   }
   assert.throws(() => encodeFrame({ "key-\ud800": 1 }), WireError);
+  assert.throws(() => encodeFrame({ v: { toJSON: () => [Number.NaN] } }), WireError);
+  assert.equal(
+    encodeFrame({ v: { hidden: Number.NaN, toJSON: () => 1 } })
+      .subarray(4)
+      .toString(),
+    '{"v":1}',
+  );
   assert.equal(encodeFrame({ v: "😀" }).subarray(4).toString("utf8"), '{"v":"😀"}');
 });
 
@@ -80,6 +87,23 @@ test("many frames in one chunk are read one at a time", async () => {
   assert.deepEqual(await readFrame(stream), { b: "é" });
   assert.deepEqual(await readFrame(stream), {});
   assert.equal(await readFrame(stream), null);
+  assert.equal(await readFrame(stream), null);
+});
+
+test("only a frame that has fully arrived is read without waiting", async () => {
+  const stream = new PassThrough();
+  const bytes = Buffer.concat([frame('{"a":1}'), frame('{"b":2}'), frame('{"c":3}')]);
+  assert.equal(readBufferedFrame(stream), null);
+  stream.write(bytes.subarray(0, 16));
+  assert.deepEqual(readBufferedFrame(stream), { a: 1 });
+  assert.equal(readBufferedFrame(stream), null);
+  const waiting = readFrame(stream);
+  stream.write(bytes.subarray(16));
+  assert.equal(readBufferedFrame(stream), null);
+  assert.deepEqual(await waiting, { b: 2 });
+  assert.deepEqual(readBufferedFrame(stream), { c: 3 });
+  stream.end(frame("[]"));
+  assert.throws(() => readBufferedFrame(stream), WireError);
   assert.equal(await readFrame(stream), null);
 });
 
@@ -108,9 +132,8 @@ test("frames up to the largest size pass through a socket with backpressure", as
   try {
     const big = "x".repeat(MAX_FRAME_BYTES - 16);
     const payloads = [{ v: big }, { n: 1 }, { v: big.slice(0, 3_000_000) }, { n: 2 }];
-    const writing = Promise.all(payloads.map((payload) => writeFrame(client, payload)));
+    for (const payload of payloads) client.write(encodeFrame(payload));
     for (const payload of payloads) assert.deepEqual(await readFrame(peer), payload);
-    await writing;
     client.end();
     assert.equal(await readFrame(peer), null);
   } finally {
@@ -210,56 +233,4 @@ test("two reads at once are refused", async () => {
   await assert.rejects(readFrame(stream), BorrilError);
   stream.end(frame('{"a":1}'));
   assert.deepEqual(await first, { a: 1 });
-});
-
-test("writes wait for room and keep their order", async () => {
-  const seen: Buffer[] = [];
-  const pending: (() => void)[] = [];
-  const slow = new Writable({
-    highWaterMark: 8,
-    write(chunk: Buffer, _encoding, done) {
-      seen.push(chunk);
-      pending.push(done);
-    },
-  });
-  const settled: number[] = [];
-  const writes = Array.from({ length: 20 }, (_, n) =>
-    writeFrame(slow, { n }).then(() => settled.push(n)),
-  );
-  await later();
-  assert.equal(seen.length, 1);
-  assert.deepEqual(settled, []);
-  while (settled.length < 20) {
-    pending.shift()?.();
-    await later();
-  }
-  await Promise.all(writes);
-  assert.deepEqual(
-    seen.map((bytes) => JSON.parse(bytes.subarray(4).toString()).n),
-    Array.from({ length: 20 }, (_, n) => n),
-  );
-});
-
-test("a payload that cannot be sent leaves the stream usable", async () => {
-  const stream = new PassThrough();
-  await assert.rejects(writeFrame(stream, { v: Number.NaN }), WireError);
-  await writeFrame(stream, { v: 1 });
-  assert.deepEqual(await readFrame(stream), { v: 1 });
-});
-
-test("writing to a stream that closes rejects every waiting write", async () => {
-  const stuck = new Writable({ highWaterMark: 1, write() {} });
-  stuck.on("error", () => {});
-  const writes = [writeFrame(stuck, { n: 1 }), writeFrame(stuck, { n: 2 })];
-  const results = Promise.allSettled(writes);
-  await later();
-  stuck.destroy(new Error("broken pipe"));
-  for (const result of await results) {
-    assert.equal(result.status, "rejected");
-    assert.match(String(result.reason), /broken pipe/);
-    assert.ok(!(result.reason instanceof WireError));
-  }
-  const closed = new PassThrough();
-  closed.destroy();
-  await assert.rejects(writeFrame(closed, {}), { name: "BorrilError", message: "Connection lost" });
 });
