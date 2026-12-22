@@ -6,7 +6,6 @@ on:
       - master
   pull_request:
   workflow_call:
-  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -172,7 +171,7 @@ jobs:
 
   macos:
     name: macOS (${{ matrix.arch }})
-    if: github.event_name == 'workflow_dispatch' || github.event.repository.private == false
+    if: github.event.repository.private == false
     strategy:
       fail-fast: false
       matrix:
@@ -234,12 +233,6 @@ jobs:
         env:
           BORRIL_REQUIRE_NATIVE_CLI: "1"
         run: uv run --locked --project sdk/python python -m unittest discover -s sdk/python/tests -v
-
-      - name: Build the release archive
-        uses: ./.github/actions/macos-binaries
-        with:
-          arch: ${{ matrix.arch }}
-          tag: v0.0.0-ci
 
   postgres:
     name: Postgres store tests
