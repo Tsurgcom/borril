@@ -1,16 +1,60 @@
 ---
 title: Installation
-description: Install the Borril CLI and daemon on Linux, add the Python SDK or embed the runtime in Rust.
+description: Add Borril to a Python project with one package, embed it in Rust, or install the borril command.
 ---
 
-For Python, [one package](#python-sdk) installs the SDK, the daemon and the CLI. Rust apps only need the [Rust crates](#rust-crates). To install the `borril` command on its own, on Linux (x86-64 or ARM64), run the installer:
+Python apps install [one package](#python-sdk). Rust apps add the [Rust crates](#rust-crates). To use only the `borril` command, run the [installer](#command-line).
+
+## Python SDK
+
+You need Python 3.10 or later on Linux, x86-64 or ARM64 with glibc 2.35 or newer. On other Linux systems, use the [installer](#command-line) with `--python`.
+
+```bash tab="uv"
+uv add borril
+```
+
+```bash tab="pip"
+python -m pip install borril
+```
+
+That's all: the package also brings the daemon your agents run in and the `borril` command, at the same version.
+
+To update, run `uv add --upgrade borril`.
+
+### Finding `borrild`
+
+The SDK runs your agents in the `borrild` daemon. It uses the first one it finds:
+
+1. The `borrild_bin=` argument of `Agent` or `BorrilClient.local`.
+2. The `BORRILD_BIN` environment variable.
+3. The daemon that came with the package.
+4. `borrild` on your `PATH`.
+
+Leave `BORRILD_BIN` unset unless you want a daemon you built yourself.
+
+## Rust crates
+
+```bash
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime
+cargo add schemars
+cargo add serde --features derive
+cargo add tokio --features full
+```
+
+`borril-runtime` is the only Borril crate most applications need, and its `prelude` module has the names you use day to day. `serde` and `schemars` derive the argument types of your tools. Tokio runs the runtime.
+
+The other crates are `borril-providers` (model adapters, and `ScriptedProvider` for tests), `borril-kernel`, `borril-plugins`, `borril-plugin-guest`, `borril-eval` and `borrild`. The [Rust reference](/docs/reference/rust) explains when to add each.
+
+## Command line
+
+To install the `borril` command and the `borrild` daemon on their own, on Linux x86-64 or ARM64:
 
 ```bash
 curl -fsSL https://borril.com/install.sh | sh
 borril --version
 ```
 
-The installer checks the download against `SHA256SUMS` and puts the CLI (`borril`) and daemon (`borrild`) in `~/.local/bin`. If that directory is missing from your `PATH`, follow the printed instructions.
+The installer checks the download against `SHA256SUMS` and puts both in `~/.local/bin`. If that directory is missing from your `PATH`, follow the printed instructions.
 
 <Accordions>
 <Accordion title="Installer options">
@@ -27,100 +71,11 @@ curl -fsSL https://borril.com/install.sh | sh -s -- --version v1.1.2
 | `--channel stable\|main` | `BORRIL_CHANNEL` | `stable` (the default) is the newest release. `main` is the newest development build. |
 | `--prefix DIR` | `BORRIL_PREFIX` | Where the commands go. Defaults to `~/.local/bin`. |
 | `--repo OWNER/NAME` | `BORRIL_REPO` | Download from another GitHub repository. |
-| `--project DIR` | — | Pin the matching SDK in a uv project and sync it. |
-| `--python PATH` | — | Install the SDK using a virtual environment's interpreter. |
+| `--project DIR` | — | Also add the matching `borril` package to a uv project. |
+| `--python PATH` | — | Also install the SDK into a virtual environment, using the daemon in `~/.local/bin`. |
 
 </Accordion>
 </Accordions>
-
-## Python SDK
-
-Use Python 3.10 or later on Linux (x86-64 or ARM64, glibc 2.35 or newer). In a [uv](https://docs.astral.sh/uv/) project, add the package:
-
-```bash tab="uv"
-uv add borril
-uv run borril --version
-```
-
-```bash tab="pip"
-python -m pip install borril
-borril --version
-```
-
-The package brings the SDK, the `borrild` daemon it runs your agents in, and the `borril` command, all from the same release. Nothing else needs to be installed, and the versions always match. Commit `pyproject.toml` and `uv.lock` so teammates can run `uv sync --locked`.
-
-To update, upgrade the package. The daemon and CLI inside it update with it:
-
-```bash tab="uv"
-uv add --upgrade borril
-```
-
-```bash tab="pip"
-python -m pip install --upgrade borril
-```
-
-On a platform without a package, such as Alpine Linux or an older glibc, `pip install borril` finds no matching distribution. Install the daemon with the installer above where it runs, then install the SDK from the release with `--python` or `--project`.
-
-### Finding `borrild`
-
-The SDK runs your agent through `borrild`. It uses the first daemon it finds in this order:
-
-1. The `borrild_bin=` argument of `Agent` or `BorrilClient.local`.
-2. The `BORRILD_BIN` environment variable.
-3. The daemon that came with the package.
-4. `borrild` on your `PATH`.
-
-The daemon that came with the package wins over one on your `PATH`, so a `borrild` installed earlier by the installer can't change which version a project runs. Each project's environment has its own daemon, so two projects can use different versions side by side. Set `BORRILD_BIN` only to run a daemon you built or installed yourself.
-
-A `borril` installed separately, such as in `~/.local/bin`, offers its own `borrild` to the Python agents it runs. The SDK uses it only when the package has none bundled, so a project keeps its own daemon whichever `borril` you start. To use the CLI of the project's release too, run `uv run borril`.
-
-If none of these finds a daemon, starting an agent raises `FileNotFoundError` naming the installer command for your SDK's version.
-
-### Mixing versions
-
-The SDK and the daemon agree on a protocol version when they connect. Versions from different releases work together as long as their protocol ranges overlap. When they don't, the error says which side is too old and how to update it:
-
-| Situation | What happens |
-| --- | --- |
-| `BORRILD_BIN` points at an older `borrild` | `... is too old for borril SDK ...; unset BORRILD_BIN to use the daemon bundled with the SDK` |
-| `socket=` reaches a daemon older than the SDK | `... is too old for borril SDK ...; restart it with borrild VERSION, installed by ...` with the installer command for the SDK's version |
-| The daemon is newer than the SDK | `... is newer than borril SDK ... supports; upgrade the SDK with uv add --upgrade borril` |
-| A separate `borril` of another release runs or attaches to the project's agent | The error names that `borril` and says to run the project's own with `uv run borril`, or to update it with `borril upgrade` |
-| The database was upgraded by a newer Borril | The daemon refuses to open it, and the error names the upgrade. An older Borril never writes to a newer database. |
-
-<Accordions>
-<Accordion title="Install with the installer script">
-
-The installer can also pin the SDK while it installs the commands into `~/.local/bin`. From a uv project:
-
-```bash
-curl -fsSL https://borril.com/install.sh | sh -s -- --project .
-```
-
-It adds `borril==VERSION` for the release it installs. For a standalone virtual environment, pass its interpreter instead:
-
-```bash
-python3 -m venv .venv
-curl -fsSL https://borril.com/install.sh | sh -s -- --python .venv/bin/python
-```
-
-This installs the SDK from the release without a bundled daemon; it uses the `borrild` the installer put on your `PATH`.
-
-</Accordion>
-</Accordions>
-
-## Rust crates
-
-```bash
-cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime
-cargo add schemars
-cargo add serde --features derive
-cargo add tokio --features full
-```
-
-`borril-runtime` is the only Borril crate most applications need, and its `prelude` module has the names you use day to day. `serde` and `schemars` derive the argument types of your tools. Tokio runs the runtime.
-
-The other crates are `borril-providers` (model adapters, and `ScriptedProvider` for tests), `borril-kernel`, `borril-plugins`, `borril-plugin-guest`, `borril-eval` and `borrild`. The [Rust reference](/docs/reference/rust) explains when to add each.
 
 ## Container image
 

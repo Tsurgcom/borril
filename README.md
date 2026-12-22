@@ -23,17 +23,17 @@ One runtime can serve many conversations or branches of a workflow. Each session
 
 ## Install
 
-On Linux (x86-64 or ARM64), install the CLI and daemon in `~/.local/bin`.
+For Python on Linux (x86-64 or ARM64), add the package. It includes the daemon and the CLI.
+
+```sh
+uv add borril
+```
+
+To install only the CLI and daemon in `~/.local/bin`:
 
 ```sh
 curl -fsSL https://borril.com/install.sh | sh
 borril doctor
-```
-
-For Python, run this instead from your uv project to install the matching SDK too.
-
-```sh
-curl -fsSL https://borril.com/install.sh | sh -s -- --project .
 ```
 
 <details>

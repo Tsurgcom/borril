@@ -9,7 +9,7 @@ If you use a coding assistant, [install the Borril skill](/docs/ai-agents#borril
 
 ## Requirements
 
-- Python users need Linux (x86-64 or ARM64), Python 3.10 or later and [uv](https://docs.astral.sh/uv/). The `borril` package brings the daemon and the `borril` command with it.
+- Python users need Linux (x86-64 or ARM64), Python 3.10 or later and [uv](https://docs.astral.sh/uv/).
 - Rust users need a recent stable Rust toolchain.
 - An API key from a model provider, or a local model server.
 
@@ -210,7 +210,7 @@ The new process opened `support.db`, found the session `customer-ana` of the age
 
 ### Reading the history
 
-The `borril` command can read the same file without changing it. Python projects already have it; for Rust, install it with the [installer](/docs/installation).
+The `borril` command reads the same file without changing it. The Python package includes it. For Rust, use the [installer](/docs/installation#command-line).
 
 ```bash tab="Python"
 uv run borril agents history support --user customer-ana --db support.db
