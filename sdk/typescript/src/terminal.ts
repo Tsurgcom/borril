@@ -84,7 +84,7 @@ function toJson(value: unknown): string {
 function short(value: unknown, limit: number): string {
   if (value === null || value === undefined) return "";
   const raw = typeof value === "string" ? value : toJson(value);
-  const text = stripControls(raw).split(/\s+/).filter(Boolean).join(" ");
+  const text = stripControls(raw).replace(/\s+/g, " ").trim();
   if (text.length <= limit) return text;
   const chars = Array.from(text);
   return chars.length > limit ? `${chars.slice(0, limit - 1).join("")}…` : text;
