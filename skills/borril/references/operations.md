@@ -66,13 +66,13 @@ systemctl daemon-reload && systemctl enable --now borrild
 journalctl -u borrild
 ```
 
-Key unit settings: `User=borril`, `Group=borril`, `EnvironmentFile=-/etc/borril/borrild.env`, `Environment=BORRIL_PROFILE=production`, `Environment=BORRIL_CONFIG=/etc/borril/borril.toml`, `StateDirectory=borril borril/sandbox`, `RuntimeDirectory=borril` (mode 0700), `ConfigurationDirectory=borril`, `ExecStart=/usr/local/bin/borrild`, an `ExecStartPost` loop on `borrild health`, `Restart=on-failure`. It leaves `RestrictNamespaces`/`PrivateUsers` off (bubblewrap needs user namespaces), `ProtectKernelTunables`/`ProtectKernelLogs`/`ProtectHostname` off (they cover files under `/proc`, so bwrap's `--proc` fails with `Can't mount proc on /proc: Operation not permitted`), `RestrictSUIDSGID` off (bwrap then fails with `Can't open source /: Function not implemented`) and `MemoryDenyWriteExecute` off (WASM plugins). The app must run as `borril`.
+Key unit settings: `User=borril`, `Group=borril`, `EnvironmentFile=-/etc/borril/borrild.env`, `Environment=BORRIL_PROFILE=production`, `Environment=BORRIL_CONFIG=/etc/borril/borril.toml`, `StateDirectory=borril borril/sandbox`, `RuntimeDirectory=borril` (mode 0700), `ConfigurationDirectory=borril`, `ExecStart=/usr/local/bin/borrild`, an `ExecStartPost` loop on `borrild health`, `Restart=on-failure`. It leaves `RestrictNamespaces`/`PrivateUsers` off (bubblewrap needs user namespaces), `ProtectKernelTunables`/`ProtectKernelLogs`/`ProtectHostname` off (they cover files under `/proc`, so bwrap's `--proc` fails with `Can't mount proc on /proc: Operation not permitted`) and `RestrictSUIDSGID` off (bwrap then fails with `Can't open source /: Function not implemented`). The app must run as `borril`.
 
 The built-in `python` plugin runs each call in a new `borrild` process that caps its own memory (`--python-max-memory-mib`, `[daemon] python_max_memory_mib`, default 512, Linux only) and is killed past its time limit; a call over the limit fails with a `MemoryError` tool error and the daemon keeps running. Count `--python-max-concurrency` (default 4) times that limit when sizing `MemoryMax=`.
 
 ## Docker
 
-Image `ghcr.io/tsurgcom/borrild` (tags `1.0`, `latest`): built with Postgres support, distroless, UID/GID 65532, entrypoint `borrild --profile production`, `BORRIL_CONFIG=/etc/borril/borril.toml`, volumes `/var/lib/borril` and `/run/borril`, health check `borrild health --socket /run/borril/borril.sock`. The baked config sets the socket, JSON logs and `sandbox = false` (Docker's seccomp blocks bubblewrap), and no database.
+Image `ghcr.io/tsurgcom/borrild` (tags: each release's version, such as `1.1.2`, and `latest`): built with Postgres support, distroless, UID/GID 65532, entrypoint `borrild --profile production`, `BORRIL_CONFIG=/etc/borril/borril.toml`, volumes `/var/lib/borril` and `/run/borril`, health check `borrild health --socket /run/borril/borril.sock`. The baked config sets the socket, JSON logs and `sandbox = false` (Docker's seccomp blocks bubblewrap), and no database.
 
 ```sh
 docker run -d --name borrild \
@@ -84,6 +84,8 @@ docker run -d --name borrild \
 ```
 
 The app container mounts the same `borril-run` volume, runs as `65532:65532` and sets `BORRIL_SOCKET=/run/borril/borril.sock`. The repository's `deploy/compose` runs Postgres + borrild + an app (`docker compose -p borril-deploy up -d --build`; `--profile test` adds a mock model server).
+
+In a Node image, install from the release's `.tgz` files with `npm install --omit=dev`, not `npm ci`: the lock file lists the platform package for the other CPU, which is not on npm yet, and `npm ci` stops with `Missing: @borril/linux-arm64@ from lock file`. Dockerfiles for both languages: https://borril.com/docs/guides/deployment#application-image.
 
 ## App side
 
@@ -117,6 +119,12 @@ export const agent = new Agent({
 
 `db`, `borrild_bin`, `otel_file`, `sandbox`, `profile`, `daemon_args` and `coding_secret_paths` (camelCase in TypeScript) are the daemon's: passing any of them with `socket` or `client` raises `ValueError` (`BorrilValueError`).
 
+- **Health**: answer the app's health route from `await agent.client.daemon_stats()` (`daemonStats()`), 200 when `status` is `"ok"` and 503 otherwise, including when the call fails or takes more than about 2 s. Don't restart the app when it fails: the SDK reconnects by itself.
+- **Stopping the app**: finish open requests, then close the agent. Uvicorn does this on `SIGTERM` when the agent is opened in the lifespan; add `--timeout-graceful-shutdown 20`. Node exits at once on `SIGTERM`, so handle it: `server.close(() => agent.close())`, with `server.closeAllConnections()` after a timeout.
+- **Turns and tools**: a turn goes on in the daemon after the app disconnects, but a tool call that was running fails with `host peer disconnected before completing callback`.
+- **Deploys**: stop the old app before starting the new one, or the new one fails with `-32005`.
+- **Daemon restarts**: the app stays up. The SDK reconnects, registers the agent again and resumes streams; requests wait up to 30 s (`rpc_timeout`, `reconnect_timeout`). A turn whose tool was running ends with `RecoveryRequired`.
+
 ## Production profile
 
 Choose it explicitly: `--profile production`, `BORRIL_PROFILE=production`, `profile = "production"` in the config, the `profile` option of `Agent` (`Profile.PRODUCTION`) for a private daemon, `RuntimeBuilder::profile(Profile::Production)` in Rust. Nothing infers it.
@@ -147,7 +155,7 @@ Check everything: `BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile
 
 ## Postgres
 
-- Needs a `borrild` built with the `postgres` feature (the image has it; `cargo install borrild --features postgres`).
+- Needs a `borrild` built with the `postgres` feature (the image has it; otherwise `cargo install --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borrild --features postgres`, since the crates are not on crates.io).
 - `--db postgres://borril@host:5432/borril?sslmode=require --db-password-file /etc/borril/db-password` (password never in the URL; TLS always verifies). Tables go in the first schema of the role's `search_path`, or in `--db-schema NAME` (`[daemon] db_schema`), which the daemon creates when missing so deployments can share one database; the first connection creates the tables.
 - One daemon per schema (advisory lock): a second exits with `another borrild is using this database schema`. Losing the lock connection exits with status 1: run under a supervisor.
 - Differences from SQLite: crash recovery waits one lease (60 s) before resuming turns; no attach socket (`borril repl`/`chat`/`agent` and `borril.attach()` can't join); `--sandbox-root` or `--no-sandbox` required; no automatic backup before upgrades; `borril agents` and `borril doctor --db` don't read Postgres.

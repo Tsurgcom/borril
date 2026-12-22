@@ -7,14 +7,14 @@ Contents: dependencies · complete host · tools · sessions and turns · suspen
 ## Dependencies
 
 ```sh
-cargo add borril-runtime schemars
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 --dev borril-providers   # ScriptedProvider for tests (add as a normal dependency to configure providers in code)
+cargo add schemars@1 serde_json
 cargo add serde --features derive
 cargo add tokio --features full
-cargo add serde_json
-cargo add --dev borril-providers   # ScriptedProvider for tests (add as a normal dependency to configure providers in code)
 ```
 
-- Use the same `1.0` version for every Borril crate. Cargo treats `1.x` → `2.0` as breaking.
+- The crates are not on crates.io. Use the same `tag` for every Borril crate.
 - `schemars` must be version 1. `borril_runtime::prelude::*` brings in the builder, `AgentDef`, `Session`, `TurnInput`, `TurnOutcome`, `AgentEvent`, the tool types (`tool_fn`, `ToolCx`, `ToolError`, `ToolOutput`, `Permission`), `PermissionMode`, `ResumeDecision`, `DialogAnswer`, `PendingInteraction`, `SqliteStore`, `RetentionPolicy`, `ModelProvider`, plus `JsonSchema`, `Value`, `json!`, `async_trait` and `StreamExt`. Import `Limit`, `LimitName`, `Profile`, `ReasoningEffort`, `UpgradePolicy`, `PostgresStore` and `PostgresOptions` from `borril_runtime` itself, and `PortSpec` from `borril_kernel`.
 - Features on `borril-runtime`: `postgres` (`PostgresStore`), `otel` (OTLP HTTP export), `conformance` (store test suite). All off by default.
 - Other crates: `borril-plugins` (coding, sandbox, python, web tools, WASM loader; `PythonPlugin` runs calls in-process with no memory limit unless given `.worker(PythonWorker::new(bin))`, a binary whose `main` calls `borrild::run_python_worker_if_requested()` first), `borril-eval` (recording, replay, grading), `borril-kernel` (types the prelude doesn't re-export, such as `FailureCode`, `BudgetPolicy`).
@@ -176,7 +176,7 @@ Answer with `approve`, `reject(id, reason)`, `approve_for_session(id)` (grants t
 // SQLite file (WAL). One process owns the file at a time.
 BorrilRuntime::builder().sqlite_file("support.db");
 
-// Postgres: borril-runtime = { version = "1.0", features = ["postgres"] }
+// Postgres: add features = ["postgres"] to the borril-runtime dependency
 use std::sync::Arc;
 use borril_runtime::{BorrilRuntime, PostgresOptions, PostgresStore};
 

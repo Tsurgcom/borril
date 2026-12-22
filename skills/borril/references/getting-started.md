@@ -4,7 +4,7 @@
 
 ```sh
 uv add borril                                                                            # Python: SDK, borrild and the borril CLI in one package (Linux x86-64/ARM64)
-cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime      # Rust; tests also want: cargo add --dev borril-providers
+cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime      # Rust; tests also want the same with --dev borril-providers
 ```
 
 The TypeScript SDK is not on npm yet: install it from a checkout or a GitHub release that carries it, as [typescript.md](typescript.md#install) shows.

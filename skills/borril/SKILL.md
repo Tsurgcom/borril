@@ -19,7 +19,7 @@ Borril is an agent harness you embed in your own application: you register agent
 | [references/operations.md](references/operations.md) | Deploying `borrild` |
 | [references/troubleshooting.md](references/troubleshooting.md) | Errors by symptom |
 
-This skill describes Borril 1.0; check which version the project pins before writing code.
+This skill describes Borril 1.1; check which version the project pins before writing code.
 
 ## Add an agent to an application
 
@@ -62,7 +62,7 @@ borril doctor                                     # check SDK, keys, database an
 - **Permission modes** for the runtime are `ask`, `auto` (default: a judge model reviews mutating calls), `allow_all` and `plan`. `accept-edits` exists only in the `borril agent` CLI. Only the host changes the mode; the model cannot.
 - **Tool timeouts.** `timeout_ms` (Python) and `timeoutMs` (TypeScript) default to 60 s and count from the last `await ctx.heartbeat(...)`; call it in long tools. Rust tools default to 30 s (`RuntimeBuilder::tool_timeout`), capped at 30 min.
 - **One host per daemon.** A daemon accepts one host connection (the one registering tools). A second process registering the same agent fails with RPC error `-32005`. Run the web app as one async process, or connect extra workers with the role `"client"` or `"observer"`. A SQLite database file belongs to one process at a time.
-- **Interrupted tool calls are not re-run.** A crash during a tool call ends that turn with `RecoveryRequired`; check the external effect before retrying. Make side-effecting tools idempotent where possible.
+- **Interrupted tool calls are not re-run.** A crash or restart of the daemon during a tool call ends that turn with `RecoveryRequired`; check the external effect before retrying. Make side-effecting tools idempotent where possible.
 - **Production profile** (`borrild --profile production`, `Agent(profile=Profile.PRODUCTION)`, or `BORRIL_PROFILE=production`) refuses `:memory:` databases, a temporary sandbox directory (set `--sandbox-root DIR` or `--no-sandbox`), models without credentials or price under a spend cap, and unconfirmed `allow_all`. Its default limits: 50 steps and 100 model calls (whole subagent tree) per turn, $3 per turn, $5 per user per rolling 24 h; development has unlimited steps, $15 per turn and no daily cap. Agent or config settings override them. Older database schemas need `borrild upgrade` first.
 - **Tests never call real models.** Use `ProviderSpec.scripted` (Python, TypeScript) or `ScriptedProvider` (Rust) with the real provider id (`"openai"`), keeping the agent definition unchanged.
 

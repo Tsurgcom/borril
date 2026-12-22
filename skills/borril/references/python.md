@@ -109,7 +109,7 @@ asyncio.run(main())
 ```
 
 - `run`/`stream` also take `host_truth=`, `attachments=[...]` (images or PDFs as `ContentPart`s) and `idempotency_key=` (deduplicates a retried request for the same turn).
-- Shortcuts: `await agent.run(text, session="user-42")`, `agent.stream(text, session=...)`. Synchronous scripts: `agent.ask(text, session="user-42", stream=True)` returns the text and starts the agent if needed; `agent.repl()` opens a line chat.
+- Shortcuts: `await agent.run(text, session="user-42")`, `agent.stream(text, session=...)`. Synchronous scripts: `agent.ask(text, session="user-42", stream=True)` returns the text and starts the agent if needed; `agent.repl()` opens a chat in the terminal.
 - `TurnReply`: `text`, `output`, `usage`, `cost`, `turn_id`, `instance_id`, `budget_exhausted` (the turn hit its spend, step or time limit without an answer and ended with Borril's closing message).
 - Useful `Agent` options: `fallback_model`, `utility_model`, `switchable_models`, `judge_model`, `reasoning_effort=ReasoningEffort.MEDIUM`, `permission_mode=PermissionMode.ASK`, `max_steps_per_turn`, `max_turn_spend_usd` (dollars; `None` = profile default, `UNLIMITED` = no cap), `max_context_tokens` (400,000: the most context used, even on a larger model), `compact_at_tokens` (128,000: the size at which the history is compacted; `None` = only when the window is almost full), `output_schema` (not validated by Borril), `purpose`, `surface`, `ask_user=True`, `propose_plan=True`, `notebook=True` (or `NotebookConfig(route_uploads_over_bytes=..., expand_macros=True, send_file=True)`), `profile=Profile.PRODUCTION`, `otel_file`.
 - Session methods: `run`, `stream`, `resume`, `answer`, `approve_plan`, `approve_always`, `approve_for_session`, `steer`, `cancel`, `undo`, `redo`, `edit`, `history`, `inspect`, `schedule`, `schedules`, `cancel_schedule`, `set_permission_mode`, `add_permission_rule`, `permission_rules`, `switch_model`, `set_reasoning_effort`, `compact`, `fork`, `notebook_get`, `notebook_put` (supports `expected_rev` CAS), `notebook_delete`, `notebook_list`, `notebook_pinned`, `notebook_usage`, `get_artifact`, `delete`, `export`. Streaming variants: `resume_stream`, `submit_stream`, `edit_stream`. `send_file` delivers text (`encoding="utf-8"`) or binary (`encoding="base64"`) files as `FileSent` events fetched via `session.get_artifact`; `Proactive(heartbeat_doc="heartbeat.md")` skips empty heartbeats at zero cost.
@@ -308,7 +308,7 @@ async def worker() -> None:
 
 - The instance ID is `"<name>:<session key>"`. Port `"chat"` is the Python default.
 - Only one host connection per daemon; another host fails with RPC `-32005`. Use `role="client"` (send, answer) or `role="observer"` (read, watch).
-- The socket and the daemon must belong to the same Unix user as the app; the SDK refuses others.
+- The socket and the daemon must belong to the app's own Unix user, or to the one named with `trusted_daemon_uid=`; the SDK refuses others.
 - `BorrilClient.connect_uds(...)` returns an unconnected client: use `async with` or `await client.connect()`.
 - `attach("support.db", read_only=True)` joins an app that owns a SQLite file (same user, same machine); `observer.watch("support:user-42")` follows its events.
 
@@ -384,7 +384,7 @@ if __name__ == "__main__":
 | --- | --- |
 | Agent, session, stream | `Agent`, `Session`, `TurnStream`, `TurnReply` |
 | Tools | `tool`, `Tool`, `ToolContext`, `ToolResult`, `ToolArgumentError`, `Permission`, `Concurrency`, `Trust` |
-| Events | `TextDelta`, `ReasoningDelta`, `ToolCall`, `ToolArgsDelta`, `ToolProgress`, `ToolResult`, `ToolJudged`, `CallUsage`, `Retrying`, `Compaction`, `Suspended`, `TurnCompleted`, `TurnFailed`, `Gap`, `RawEvent` |
+| Events | `TextDelta`, `ReasoningDelta`, `ToolCall`, `ToolArgsDelta`, `ToolProgress`, `ToolResult`, `ToolJudged`, `CallUsage`, `Retrying`, `Compaction`, `FileSent`, `Suspended`, `TurnCompleted`, `TurnFailed`, `Gap`, `RawEvent` |
 | Answers | `ResumeDecision`, `DialogAnswer`, `PermissionMode`, `Confirmation` |
 | Errors | `BorrilSuspendedError`, `BorrilTurnError`, `BorrilRpcError`, `BorrilDailyLimitError`, `BorrilConfirmationRequired`, `BorrilConnectionLost` |
 | Models | `ProviderSpec` (`.scripted`), `ReasoningEffort`, `ModelPricing` |
