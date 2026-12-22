@@ -8,7 +8,7 @@ bun run dev          # http://localhost:3000
 bun run build        # production build
 bun run start        # serve the production build
 python3 -m unittest test_python_reference
-bun test typescript_reference.test.ts
+bun test
 bun run types:check
 bun run lint
 ```
@@ -45,6 +45,18 @@ The docs have eight sections, shown as tabs above each page. Each is a folder wh
 | Internals      | `content/docs/internals/`            | `/docs/internals`            |
 
 A folder name in parentheses groups pages without adding to their URL. Every page must sit inside one of these folders; a page outside them would get a sidebar with every section in it. Inside a section, each subfolder is a collapsible group in the sidebar; a group in parentheses, such as `guides/(build)/`, keeps its pages' URLs unchanged. Each folder's `meta.json` lists its pages in sidebar order and sets the group's title and icon (a [Lucide](https://lucide.dev/icons) name). A section's landing page sets `sidebarTitle: Overview` in its frontmatter, so the sidebar doesn't repeat the section's name.
+
+## Languages
+
+Readers pick Python, TypeScript or Rust under the section menu. The choice is kept in the `borril-language` cookie, which the server reads, so a page arrives in the right language. `?lang=typescript` in a URL sets it. Under `/docs/reference/python/`, `typescript/` and `rust/` the URL decides, and the section menu lists only the reference of the chosen language.
+
+| Path                                    | What it does                                                                                                |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| `src/lib/language.ts`                   | The languages, the cookie and URL names, and the matching page in another reference.                        |
+| `src/lib/language-choice.tsx`           | The reader's language in React, shared between tabs.                                                        |
+| `src/lib/remark-languages.ts`           | Turns `<Language>` and language tabs into Fumadocs `<show>` conditions, which contents and headings follow. |
+| `src/components/language-select.tsx`    | The menu, and the section list for a language.                                                              |
+| `src/lib/llms.tsx`, `src/lib/search.ts` | Markdown and search results for one language with `?lang=`, or for all of them without it.                   |
 
 ## Writing
 

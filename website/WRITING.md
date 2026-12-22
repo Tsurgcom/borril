@@ -15,21 +15,25 @@ npx @fumadocs/cli@latest agent
 
 The rest of this file is only what is specific to Borril.
 
-## Python SDK reference
+## SDK references
 
-Edit the docstrings and signatures in `sdk/python/borril` for API details. Keep introductions, task groups, links and walkthroughs in `content/docs/reference/python/`. Vite runs `python_reference.py` before Fumadocs compiles these pages.
+`content/docs/reference/python/` and `content/docs/reference/typescript/` are filled in from the SDKs while the site builds. Edit signatures, parameters and descriptions in the docstrings of `sdk/python/borril` and the doc comments of `sdk/typescript/src`. Both references have the same pages.
 
-Use a heading such as ``### `ContentPart` `` or ``#### `ContentPart.image_url()` `` for each public symbol. On the client page, use the short method name under the owning class. The build checks headings against package exports and public methods. It generates the import map at `<PythonExports />` and the shared event description at `<EventFields />`.
+A new public name appears by itself, next to its neighbours in the source file, or at the end of the "Types and errors" page when its file is new. A public name without a docstring or doc comment stops the build.
 
-Run `python3 -m unittest test_python_reference` in `website/` to check the generator.
+Write in the pages what the code can't say: introductions, groups, order and links. A heading such as ``### `ModelRef` `` or ``#### `ProviderSpec.scripted()` ``, with `()` on everything callable, decides where that name is described, and text under it follows the description. Under its class, a method's heading can leave the class name out. The first mention of a public name in code formatting becomes a link.
 
-## TypeScript SDK reference
+- `<Exports />` lists every name by page.
+- `<EventFields />` describes the fields all events share.
+- In TypeScript doc comments, `@param`, `@returns`, `@throws {Type}`, `@example`, `@deprecated` and `{@link Name}` work, and any other tag stops the build. `@internal` hides a member.
+- In Python docstrings, `Args`, `Attributes`, `Returns`, `Yields`, `Raises`, `Note` and `Examples` work.
 
-It works like the Python one. Edit the doc comments and signatures in `sdk/typescript/src`, and keep the rest in `content/docs/reference/typescript/`. Vite runs `typescript_reference.ts`, which fills in `<TypeScriptExports />` and `<EventFields />`.
+`python_reference.py` and `typescript_reference.ts` read the SDKs, and `sdk_reference.ts` arranges the pages. Check them in `website/`:
 
-Write headings such as ``### `ModelRef` `` or ``#### `ProviderSpec.scripted()` ``, with `()` on everything callable. The build stops on a public name without a heading or a doc comment.
-
-Run `bun test typescript_reference.test.ts` in `website/` to check the generator.
+```bash
+python3 -m unittest test_python_reference
+bun test typescript_reference.test.ts
+```
 
 ## Readers
 
@@ -37,9 +41,20 @@ A developer who knows Python, TypeScript or Rust and has called a model API befo
 
 Internals pages are for people who work on Borril itself or need its guarantees in depth. They explain how Borril is built, which the guides leave out.
 
+## Languages
+
+Readers pick Python, TypeScript or Rust at the top of the sidebar, and every page shows only that language. Each topic has one source page.
+
+- Put `tab="Python"`, `tab="TypeScript"` and `tab="Rust"` on adjacent code blocks, in that order, then `tab="CLI"`. The page shows the block in the reader's language without tabs. `tab="CLI"` stays a visible choice beside it.
+- When a set has no block in the reader's language, the page shows the first block, labelled with its language.
+- Wrap text, headings, tables and lists that apply to some languages in `<Language only="python">`. `only` takes `python`, `typescript` and `rust`, separated by spaces. Leave a blank line after the opening tag and before the closing one.
+- Use the same tag inside a sentence, list item or table cell for a name that differs: `<Language only="python">fallback_model</Language><Language only="typescript">fallbackModel</Language>`.
+- Keep shared text outside. Give a heading the same words in every language where you can, so that its link works for all readers. A link to a heading the reader's language doesn't have opens the closest heading above it.
+- Rust embeds the runtime directly and doesn't cover everything. Where it has no counterpart, say so once and link to what exists.
+- Add `?lang=typescript` to a link to open a page in that language. It also works on `.md` URLs, which otherwise contain every language.
+
 ## Code
 
-- Show the languages with `tab="Python"`, `tab="TypeScript"` and `tab="Rust"` on adjacent code blocks, in that order, then `tab="CLI"`. Tabs with these names switch together on every page and are remembered.
 - Every Python block has a TypeScript one with the same behaviour. Show plain JavaScript only where it differs.
 - In TypeScript blocks, tool parameters and result fields keep the snake_case names of the Python block, such as `order_id`, so that output, permission rules and approvals read the same in both. Everything else is camelCase.
 - Don't use `await using`: Node.js 22 can't parse it. Call `await agent.close()`.
@@ -56,6 +71,7 @@ Besides the Fumadocs components, every page can use these:
 - `<Accordions>` and `<Accordion title>`
 - `<Files>`, `<Folder>` and `<File>`
 - `<TypeTable>`
+- `<Language only>`, described in [Languages](#languages)
 - `<ArchitectureDiagram />`, `<BarChart chart />` and `<LineChart chart />`, from `src/components/`
 
 ## Terms
