@@ -2377,12 +2377,12 @@ async fn m10_sqlite_user_version_synchronous_full_default_and_gc_retention() {
     ));
     let store_full = SqliteStore::open_file(&tmp).unwrap();
     assert_eq!(store_full.schema_version().await.unwrap(), 22);
-    assert_eq!(store_full.synchronous_mode().await.unwrap(), 2);
+    assert_eq!(store_full.synchronous(), SqliteSynchronous::Full);
     drop(store_full);
 
     let store_normal =
         SqliteStore::open_file_with_synchronous(&tmp, SqliteSynchronous::Normal).unwrap();
-    assert_eq!(store_normal.synchronous_mode().await.unwrap(), 1);
+    assert_eq!(store_normal.synchronous(), SqliteSynchronous::Normal);
 
     let id = InstanceId::new("a", "gc1");
     store_normal

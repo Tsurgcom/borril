@@ -79,7 +79,7 @@ All return `Result<_, StoreError>`.
 
 | Field | Type | Default | Does |
 | --- | --- | --- | --- |
-| `synchronous` | `SqliteSynchronous` | `Full` | `Full` syncs on every commit. `Normal` syncs less often, so a power loss may lose the last commits. |
+| `synchronous` | `SqliteSynchronous` | `Full` | `Full` syncs a commit to disk before the call returns; commits that wait together share one sync. `Normal` syncs less often, so a power loss may lose the last commits. |
 | `busy_timeout_ms` | `u32` | `5_000` | How long a write waits for a lock held by another connection. |
 | `upgrade` | `UpgradePolicy` | `Automatic` | What opening a file with an older schema does. |
 

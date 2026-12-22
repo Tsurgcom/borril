@@ -1,4 +1,5 @@
 mod erasure;
+mod group_commit;
 
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
@@ -21,7 +22,7 @@ use rusqlite::{
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 #[cfg(test)]
 use super::shared::TRACE_MODEL_CALL;
@@ -44,6 +45,34 @@ fn map_sql_err(e: rusqlite::Error) -> StoreError {
         StoreError::Busy(e.to_string())
     } else {
         StoreError::Db(e.to_string())
+    }
+}
+
+const CACHED_STATEMENTS: usize = 128;
+
+trait CachedSql {
+    fn execute_cached(&self, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<usize>;
+
+    fn query_row_cached<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T>;
+}
+
+impl CachedSql for Connection {
+    fn execute_cached(&self, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<usize> {
+        self.prepare_cached(sql)?.execute(params)
+    }
+
+    fn query_row_cached<T>(
+        &self,
+        sql: &str,
+        params: impl rusqlite::Params,
+        read: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        self.prepare_cached(sql)?.query_row(params, read)
     }
 }
 
@@ -289,7 +318,8 @@ CREATE INDEX IF NOT EXISTS idx_subagents_parent ON subagents (parent_id, created
 
 #[derive(Clone)]
 pub struct SqliteStore {
-    conn: Arc<Mutex<Connection>>,
+    executor: Arc<group_commit::Executor>,
+    synchronous: SqliteSynchronous,
     default_max_attempts: u32,
 }
 
@@ -367,7 +397,8 @@ impl SqliteStore {
             )));
         }
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            executor: Arc::new(group_commit::Executor::start(conn, None)?),
+            synchronous: SqliteSynchronous::default(),
             default_max_attempts: DEFAULT_MAILBOX_MAX_ATTEMPTS,
         })
     }
@@ -390,12 +421,9 @@ impl SqliteStore {
         .await
     }
 
-    pub async fn synchronous_mode(&self) -> Result<i64, StoreError> {
-        self.run_blocking(|conn| {
-            conn.query_row("PRAGMA synchronous", [], |r| r.get::<_, i64>(0))
-                .map_err(map_sql_err)
-        })
-        .await
+    /// How commits reach the disk, as the store was opened.
+    pub fn synchronous(&self) -> SqliteSynchronous {
+        self.synchronous
     }
 
     pub async fn enqueue_mailbox_with_max_attempts(
@@ -522,9 +550,21 @@ impl SqliteStore {
             }
         }
         migrate(&mut conn, None)?;
+        conn.set_prepared_statement_cache_capacity(CACHED_STATEMENTS);
         ensure_vault_fts_secure_delete(&mut conn)?;
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .map_err(map_sql_err)?;
+        let sync_wal = path
+            .filter(|_| options.synchronous == SqliteSynchronous::Full && journal == "wal")
+            .map(wal_path);
+        if sync_wal.is_some() {
+            conn.execute_batch("PRAGMA synchronous = NORMAL;")
+                .map_err(map_sql_err)?;
+        }
         Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
+            executor: Arc::new(group_commit::Executor::start(conn, sync_wal)?),
+            synchronous: options.synchronous,
             default_max_attempts: DEFAULT_MAILBOX_MAX_ATTEMPTS,
         })
     }
@@ -534,16 +574,14 @@ impl SqliteStore {
         F: FnOnce(&mut Connection) -> Result<T, StoreError> + Send + 'static,
         T: Send + 'static,
     {
-        let conn = self.conn.clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = conn
-                .lock()
-                .map_err(|_| StoreError::Db("sqlite mutex poisoned".into()))?;
-            f(&mut guard)
-        })
-        .await
-        .map_err(|e| StoreError::Db(format!("blocking task failed: {e}")))?
+        self.executor.run(f).await
     }
+}
+
+fn wal_path(path: &Path) -> PathBuf {
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    PathBuf::from(wal)
 }
 
 #[cfg(unix)]
@@ -1525,7 +1563,7 @@ fn verify_active_fence(
     expected_fence: u64,
 ) -> Result<(u64, u64), StoreError> {
     let row: Option<(i64, String, i64, i64)> = tx
-        .query_row(
+        .query_row_cached(
             "SELECT fence, lifecycle, next_event_seq, history_version
              FROM instances WHERE instance_id = ?1",
             params![id_str],
@@ -1943,7 +1981,7 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
 
-            let inserted = tx.execute(
+            let inserted = tx.execute_cached(
                 "INSERT OR IGNORE INTO instances
                  (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
                  VALUES (?1, ?2, 'hibernated', 0, ?3, ?3)",
@@ -1955,7 +1993,7 @@ impl BorrilStore for SqliteStore {
             }
 
             let prev_state: (String, Option<i64>, Option<String>, i64) = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT lifecycle, lease_expires_at_ms, suspended_state_json, next_event_seq
                      FROM instances WHERE instance_id = ?1",
                     params![id_str],
@@ -1973,7 +2011,7 @@ impl BorrilStore for SqliteStore {
 
             let lease_exp = now_ms.saturating_add(lease_ms);
             let updated = tx
-                .execute(
+                .execute_cached(
                     "UPDATE instances
                      SET lifecycle = 'active',
                          fence = fence + 1,
@@ -2001,7 +2039,7 @@ impl BorrilStore for SqliteStore {
             }
 
             let row = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT template_id, fence, history_version, checkpoint_seq, compaction_summary,
                             host_truth_baseline, core_profile_json, suspended_state_json,
                             core_profile_baseline_json, thinking_floor_seq,
@@ -2158,7 +2196,7 @@ impl BorrilStore for SqliteStore {
             reconcile_queued_tool_intents(&tx, &id_str, next_event_seq)?;
 
             let next: Option<(i64, String, i64, i64)> = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT id, envelope_json, attempts, max_attempts FROM mailbox
                      WHERE instance_id = ?1 AND status = 'queued'
                      ORDER BY id ASC LIMIT 1",
@@ -2173,7 +2211,7 @@ impl BorrilStore for SqliteStore {
                 return Ok(None);
             };
             let turn_started_at_ms: i64 = tx
-                .query_row(
+                .query_row_cached(
                     "UPDATE mailbox
                      SET status = 'claimed',
                          turn_started_at_ms = COALESCE(turn_started_at_ms, ?2)
@@ -2210,7 +2248,7 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
             let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE mailbox SET status = ?2 WHERE id = ?1 AND instance_id = ?3",
                 params![row_id, st, id_str],
             )
@@ -2250,7 +2288,7 @@ impl BorrilStore for SqliteStore {
                 .filter_map(|e| e.metadata.timestamp_ms)
                 .max();
             if let Some(at) = last_message_at_ms {
-                tx.execute(
+                tx.execute_cached(
                     "UPDATE instances
                      SET last_message_at_ms = MAX(COALESCE(last_message_at_ms, 0), ?2)
                      WHERE instance_id = ?1",
@@ -2262,7 +2300,7 @@ impl BorrilStore for SqliteStore {
             insert_outbox_events(&tx, &id_str, &mut next_event_seq, &events, now_ms)?;
 
             let next_frame_seq = max_seq + 1;
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances
                  SET next_frame_seq = MAX(next_frame_seq, ?2),
                      next_event_seq = ?3,
@@ -2305,7 +2343,7 @@ impl BorrilStore for SqliteStore {
         let turn_id = turn_id.to_string();
         self.run_blocking(move |conn| {
             let removed = conn
-                .execute(
+                .execute_cached(
                     "DELETE FROM mailbox
                      WHERE instance_id = ?1 AND turn_id = ?2 AND status = 'queued'",
                     params![id_str, turn_id],
@@ -2357,7 +2395,7 @@ impl BorrilStore for SqliteStore {
                 now_ms,
             )?;
             if let Some((turn_id, env_json)) = dispatch {
-                tx.execute(
+                tx.execute_cached(
                     "INSERT INTO mailbox
                      (instance_id, turn_id, idempotency_key, envelope_json, status, attempts, max_attempts, created_at_ms)
                      VALUES (?1, ?2, NULL, ?3, 'queued', 0, ?4, ?5)",
@@ -2365,7 +2403,7 @@ impl BorrilStore for SqliteStore {
                 )
                 .map_err(map_sql_err)?;
             }
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances
                  SET next_frame_seq = MAX(next_frame_seq, ?2),
                      next_event_seq = ?3,
@@ -2413,7 +2451,7 @@ impl BorrilStore for SqliteStore {
             let (mut next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence)?;
             insert_outbox_events(&tx, &id_str, &mut next_event_seq, &events, now_ms)?;
 
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances
                  SET lifecycle = 'suspended',
                      fence = fence + 1,
@@ -2461,7 +2499,7 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
             let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances
                  SET suspended_state_json = ?2,
                      updated_at_ms = ?3
@@ -2491,13 +2529,13 @@ impl BorrilStore for SqliteStore {
             let (mut next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence)?;
             if !events.is_empty() {
                 insert_outbox_events(&tx, &id_str, &mut next_event_seq, &events, now_ms)?;
-                tx.execute(
+                tx.execute_cached(
                     "UPDATE instances SET next_event_seq = ?2 WHERE instance_id = ?1",
                     params![id_str, next_event_seq as i64],
                 )
                 .map_err(map_sql_err)?;
             }
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances
                  SET suspended_state_json = NULL,
                      updated_at_ms = ?2
@@ -2505,7 +2543,7 @@ impl BorrilStore for SqliteStore {
                 params![id_str, now_ms as i64, expected_fence as i64],
             )
             .map_err(map_sql_err)?;
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE subagents SET status = 'running', updated_at_ms = ?2
                  WHERE instance_id = ?1 AND status = 'waiting'",
                 params![id_str, now_ms as i64],
@@ -2533,7 +2571,7 @@ impl BorrilStore for SqliteStore {
             let (mut next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence)?;
             let assigned = next_event_seq;
             insert_outbox_events(&tx, &id_str, &mut next_event_seq, &[event], now_ms)?;
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances SET next_event_seq = ?2 WHERE instance_id = ?1",
                 params![id_str, next_event_seq as i64],
             )
@@ -2580,14 +2618,14 @@ impl BorrilStore for SqliteStore {
                 TurnOutcome::Completed { .. } => "done",
                 _ => "failed",
             };
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE mailbox SET status = ?3
                  WHERE instance_id = ?1 AND turn_id = ?2 AND status = 'claimed'",
                 params![id_str, turn_id, mb_status],
             )
             .map_err(map_sql_err)?;
 
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances
                  SET core_profile_json = ?2,
                      core_profile_baseline_json = COALESCE(?6, core_profile_baseline_json),
@@ -2633,7 +2671,7 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
             let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances
                  SET checkpoint_seq = ?2,
                      compaction_summary = ?3,
@@ -2674,7 +2712,7 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
             let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances
                  SET lifecycle = ?2,
                      fence = fence + 1,
@@ -2686,7 +2724,7 @@ impl BorrilStore for SqliteStore {
             )
             .map_err(map_sql_err)?;
             if target == "hibernated" {
-                tx.execute(
+                tx.execute_cached(
                     "UPDATE mailbox SET status = 'queued'
                      WHERE instance_id = ?1 AND status = 'claimed'",
                     params![id_str],
@@ -2753,7 +2791,7 @@ impl BorrilStore for SqliteStore {
         let interaction_id = interaction_id.to_string();
         self.run_blocking(move |conn| {
             let row = conn
-                .query_row(ANSWER_EVENT_SQL, params![id_str, interaction_id], |r| {
+                .query_row_cached(ANSWER_EVENT_SQL, params![id_str, interaction_id], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
@@ -2824,7 +2862,7 @@ impl BorrilStore for SqliteStore {
                     )?;
                 }
 
-                tx.execute(
+                tx.execute_cached(
                     "UPDATE instances
                      SET lifecycle = ?2,
                          fence = fence + 1,
@@ -2981,7 +3019,7 @@ impl BorrilStore for SqliteStore {
     async fn vault_record_citation(&self, entry_id: &str, now_ms: u64) -> Result<(), StoreError> {
         let id = entry_id.to_string();
         self.run_blocking(move |conn| {
-            conn.execute(
+            conn.execute_cached(
                 "UPDATE vault_entries
                  SET citation_count = citation_count + 1,
                      last_cited_at_ms = ?2
@@ -3231,7 +3269,7 @@ impl BorrilStore for SqliteStore {
         let id_str = instance_id.canonical();
         self.run_blocking(move |conn| {
             let row = conn
-                .query_row(
+                .query_row_cached(
                     "SELECT template_id, lifecycle, fence, history_version, checkpoint_seq,
                             compaction_summary, core_profile_json, suspended_state_json,
                             last_active_at_ms, next_event_seq
@@ -3407,7 +3445,7 @@ impl BorrilStore for SqliteStore {
                 .map_err(map_sql_err)?;
 
             let src_row = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT lifecycle, history_version, checkpoint_seq, compaction_summary,
                             next_frame_seq, host_truth_baseline, core_profile_json,
                             core_profile_baseline_json, thinking_floor_seq
@@ -3434,7 +3472,7 @@ impl BorrilStore for SqliteStore {
                 })?;
 
             let target_exists = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT 1 FROM instances WHERE instance_id = ?1",
                     params![dst_id],
                     |_| Ok(()),
@@ -3488,7 +3526,7 @@ impl BorrilStore for SqliteStore {
                 .map_err(map_sql_err)?;
             drop(stmt);
 
-            let inserted = tx.execute(
+            let inserted = tx.execute_cached(
                 "INSERT INTO instances
                  (instance_id, template_id, lifecycle, fence, history_version, checkpoint_seq,
                   compaction_summary, next_frame_seq, next_event_seq, host_truth_baseline,
@@ -3513,7 +3551,7 @@ impl BorrilStore for SqliteStore {
             if inserted > 0 {
                 start_event_seqs(&tx, &dst_id)?;
             }
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances
                  SET (timezone, last_message_at_ms) =
                      (SELECT timezone, last_message_at_ms FROM instances WHERE instance_id = ?2)
@@ -3523,7 +3561,7 @@ impl BorrilStore for SqliteStore {
             .map_err(map_sql_err)?;
 
             for (seq, turn_id, kind_json, metadata_json, created_at_ms) in entries {
-                tx.execute(
+                tx.execute_cached(
                     "INSERT INTO frame_entries (instance_id, seq, turn_id, kind_json, metadata_json, created_at_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![dst_id, seq, turn_id, kind_json, metadata_json, created_at_ms],
@@ -3531,7 +3569,7 @@ impl BorrilStore for SqliteStore {
                 .map_err(map_sql_err)?;
             }
 
-            tx.execute(
+            tx.execute_cached(
                 "INSERT INTO notebook_files
                  (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
                  SELECT ?1, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms
@@ -3561,7 +3599,7 @@ impl BorrilStore for SqliteStore {
                 .map_err(map_sql_err)?;
             let (mut next_event_seq, _) = verify_active_fence(&tx, &id_str, expected_fence)?;
             let has_snapshot: bool = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT suspended_state_json IS NOT NULL FROM instances WHERE instance_id = ?1",
                     params![id_str],
                     |row| row.get(0),
@@ -3579,7 +3617,7 @@ impl BorrilStore for SqliteStore {
                 )?;
                 "hibernated"
             };
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances
                  SET lifecycle = ?5,
                      fence = fence + 1,
@@ -3616,7 +3654,7 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
             let row: Option<(String, Option<String>, i64)> = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT lifecycle, suspended_state_json, next_event_seq
                      FROM instances WHERE instance_id = ?1",
                     params![id_str],
@@ -3637,14 +3675,14 @@ impl BorrilStore for SqliteStore {
                 .unwrap_or_else(|| (String::new(), TokenUsage::default()));
 
             if !turn_id.is_empty() {
-                tx.execute(
+                tx.execute_cached(
                     "UPDATE mailbox SET status = 'failed'
                      WHERE instance_id = ?1 AND turn_id = ?2 AND status = 'claimed'",
                     params![id_str, turn_id],
                 )
                 .map_err(map_sql_err)?;
             } else {
-                tx.execute(
+                tx.execute_cached(
                     "UPDATE mailbox SET status = 'failed'
                      WHERE instance_id = ?1 AND status = 'claimed'",
                     params![id_str],
@@ -3663,7 +3701,7 @@ impl BorrilStore for SqliteStore {
             };
             insert_outbox_events(&tx, &id_str, &mut next_event_seq, &[ev], now_ms)?;
 
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances
                  SET lifecycle = 'hibernated',
                      suspended_state_json = NULL,
@@ -3697,7 +3735,7 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
             let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
-            tx.execute(
+            tx.execute_cached(
                 "INSERT INTO pending_steers (instance_id, turn_id, content, timestamp_ms)
                  VALUES (?1, ?2, ?3, ?4)",
                 params![id_str, turn_id, steer.content, steer.timestamp_ms as i64],
@@ -3757,7 +3795,7 @@ impl BorrilStore for SqliteStore {
             match expected_fence {
                 Some(fence) => {
                     let _ = verify_active_fence(&tx, &id_str, fence)?;
-                    tx.execute(
+                    tx.execute_cached(
                         "UPDATE instances SET model_override = ?2, updated_at_ms = ?3
                          WHERE instance_id = ?1 AND fence = ?4 AND lifecycle = 'active'",
                         params![id_str, model, now_ms as i64, fence as i64],
@@ -3765,7 +3803,7 @@ impl BorrilStore for SqliteStore {
                     .map_err(map_sql_err)?;
                 }
                 None => {
-                    let inserted = tx.execute(
+                    let inserted = tx.execute_cached(
                         "INSERT OR IGNORE INTO instances
                          (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
                          VALUES (?1, ?2, 'hibernated', 0, ?3, ?3)",
@@ -3775,7 +3813,7 @@ impl BorrilStore for SqliteStore {
                     if inserted > 0 {
                         start_event_seqs(&tx, &id_str)?;
                     }
-                    tx.execute(
+                    tx.execute_cached(
                         "UPDATE instances SET model_override = ?2, updated_at_ms = ?3
                          WHERE instance_id = ?1",
                         params![id_str, model, now_ms as i64],
@@ -3803,7 +3841,7 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
             let inserted = tx
-                .execute(
+                .execute_cached(
                     "INSERT OR IGNORE INTO instances
                  (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
                  VALUES (?1, ?2, 'hibernated', 0, ?3, ?3)",
@@ -3813,7 +3851,7 @@ impl BorrilStore for SqliteStore {
             if inserted > 0 {
                 start_event_seqs(&tx, &id_str)?;
             }
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances SET permission_mode = ?2, updated_at_ms = ?3
                  WHERE instance_id = ?1",
                 params![id_str, mode, now_ms as i64],
@@ -3842,7 +3880,7 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
             let _ = verify_active_fence(&tx, &id_str, expected_fence)?;
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances
                  SET idle_compaction_due_at_ms = ?2,
                      idle_compaction_cache_expires_at_ms = ?3,
@@ -3870,7 +3908,7 @@ impl BorrilStore for SqliteStore {
     async fn clear_idle_compaction(&self, instance_id: &InstanceId) -> Result<(), StoreError> {
         let id_str = instance_id.canonical();
         self.run_blocking(move |conn| {
-            conn.execute(
+            conn.execute_cached(
                 "UPDATE instances
                  SET idle_compaction_due_at_ms = NULL,
                      idle_compaction_cache_expires_at_ms = NULL,
@@ -3922,7 +3960,7 @@ impl BorrilStore for SqliteStore {
             };
             let mut out = Vec::with_capacity(rows.len());
             for (canonical, expires, port_id, use_fallback) in rows {
-                tx.execute(
+                tx.execute_cached(
                     "UPDATE instances
                      SET idle_compaction_due_at_ms = NULL,
                          idle_compaction_cache_expires_at_ms = NULL,
@@ -3969,7 +4007,7 @@ impl BorrilStore for SqliteStore {
             }
             if let Some(limit) = max_active {
                 let active: i64 = tx
-                    .query_row(
+                    .query_row_cached(
                         "SELECT COUNT(*) FROM schedules
                          WHERE instance_id = ?1 AND created_by = ?2 AND cancelled_at_ms IS NULL
                            AND (next_fire_at_ms IS NOT NULL OR dispatch_pending = 1)",
@@ -3984,7 +4022,7 @@ impl BorrilStore for SqliteStore {
                     });
                 }
             }
-            tx.execute(
+            tx.execute_cached(
                 "INSERT INTO schedules
                  (schedule_id, instance_id, kind, next_fire_at_ms, interval_ms, port_id, message,
                   created_by, fire_count, last_dispatch_id, dispatch_pending, cancelled_at_ms,
@@ -4046,7 +4084,7 @@ impl BorrilStore for SqliteStore {
                 let _ = verify_active_fence(&tx, &id_str, fence)?;
             }
             let changed = tx
-                .execute(
+                .execute_cached(
                     "UPDATE schedules
                      SET cancelled_at_ms = ?3, next_fire_at_ms = NULL, dispatch_pending = 0
                      WHERE schedule_id = ?1 AND instance_id = ?2 AND cancelled_at_ms IS NULL
@@ -4162,7 +4200,7 @@ impl BorrilStore for SqliteStore {
                     && let Some(previous) = last_dispatch_id.as_deref()
                 {
                     let previous_pending: bool = tx
-                        .query_row(
+                        .query_row_cached(
                             "SELECT EXISTS (SELECT 1 FROM mailbox
                              WHERE instance_id = ?1 AND idempotency_key = ?2
                                AND status IN ('queued', 'claimed'))",
@@ -4171,7 +4209,7 @@ impl BorrilStore for SqliteStore {
                         )
                         .map_err(map_sql_err)?;
                     if previous_pending {
-                        tx.execute(
+                        tx.execute_cached(
                             "UPDATE schedules SET next_fire_at_ms = ?2 WHERE schedule_id = ?1",
                             params![schedule_id, next_fire_at],
                         )
@@ -4181,7 +4219,7 @@ impl BorrilStore for SqliteStore {
                 }
                 let fire_count = fire_count.max(0) as u64 + 1;
                 let dispatch_id = format!("sched:{schedule_id}:{fire_count}");
-                tx.execute(
+                tx.execute_cached(
                     "UPDATE schedules
                      SET fire_count = ?2, last_dispatch_id = ?3, dispatch_pending = 1,
                          next_fire_at_ms = ?4
@@ -4215,7 +4253,7 @@ impl BorrilStore for SqliteStore {
         let schedule_id = schedule_id.to_string();
         let dispatch_id = dispatch_id.to_string();
         self.run_blocking(move |conn| {
-            conn.execute(
+            conn.execute_cached(
                 "UPDATE schedules SET dispatch_pending = 0
                  WHERE schedule_id = ?1 AND last_dispatch_id = ?2",
                 params![schedule_id, dispatch_id],
@@ -4240,7 +4278,7 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
             let inserted = tx
-                .execute(
+                .execute_cached(
                     "INSERT OR IGNORE INTO instances
                  (instance_id, template_id, lifecycle, fence, last_active_at_ms, updated_at_ms)
                  VALUES (?1, ?2, 'hibernated', 0, ?3, ?3)",
@@ -4250,7 +4288,7 @@ impl BorrilStore for SqliteStore {
             if inserted > 0 {
                 start_event_seqs(&tx, &id_str)?;
             }
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE instances SET timezone = ?2, updated_at_ms = ?3 WHERE instance_id = ?1",
                 params![id_str, timezone, now_ms as i64],
             )
@@ -4263,7 +4301,7 @@ impl BorrilStore for SqliteStore {
 
     async fn durable_event_cursor(&self) -> Result<u64, StoreError> {
         self.run_blocking(|conn| {
-            conn.query_row(
+            conn.query_row_cached(
                 "SELECT MAX(
                      COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'durable_events'), 0),
                      COALESCE((SELECT MAX(cursor) FROM durable_events), 0)
@@ -4279,7 +4317,7 @@ impl BorrilStore for SqliteStore {
 
     async fn event_log_id(&self) -> Result<String, StoreError> {
         self.run_blocking(|conn| {
-            conn.query_row(
+            conn.query_row_cached(
                 "SELECT value FROM store_meta WHERE key = 'event_log_id'",
                 [],
                 |r| r.get::<_, String>(0),
@@ -4291,7 +4329,7 @@ impl BorrilStore for SqliteStore {
 
     async fn renew_event_log_id(&self) -> Result<String, StoreError> {
         self.run_blocking(|conn| {
-            conn.query_row(
+            conn.query_row_cached(
                 "INSERT INTO store_meta (key, value)
                  VALUES ('event_log_id', lower(hex(randomblob(16))))
                  ON CONFLICT (key) DO UPDATE SET value = excluded.value
@@ -4368,7 +4406,7 @@ impl BorrilStore for SqliteStore {
         let id_str = instance_id.canonical();
         self.run_blocking(move |conn| {
             Ok(conn
-                .query_row(
+                .query_row_cached(
                     "SELECT timezone FROM instances WHERE instance_id = ?1",
                     params![id_str],
                     |r| r.get::<_, Option<String>>(0),
@@ -4388,7 +4426,7 @@ impl BorrilStore for SqliteStore {
         let schedule = schedule.clone();
         let message = serde_json::to_string(&schedule.message)?;
         self.run_blocking(move |conn| {
-            conn.execute(
+            conn.execute_cached(
                 "INSERT INTO schedules
                  (schedule_id, instance_id, kind, next_fire_at_ms, interval_ms, port_id, message,
                   created_by, fire_count, last_dispatch_id, dispatch_pending, cancelled_at_ms,
@@ -4473,7 +4511,7 @@ impl BorrilStore for SqliteStore {
         let id = instance_id.canonical();
         let key = idempotency_key.to_string();
         self.run_blocking(move |conn| {
-            conn.query_row(
+            conn.query_row_cached(
                 "SELECT EXISTS (SELECT 1 FROM mailbox WHERE instance_id = ?1 AND idempotency_key = ?2)",
                 params![id, key],
                 |r| r.get::<_, bool>(0),
@@ -4504,7 +4542,7 @@ impl BorrilStore for SqliteStore {
     async fn daily_spend_cap(&self, key: &str) -> Result<Option<Limit<u64>>, StoreError> {
         let key = key.to_string();
         self.run_blocking(move |conn| {
-            conn.query_row(
+            conn.query_row_cached(
                 "SELECT daily_cap_microdollars FROM spend_caps WHERE key = ?1",
                 params![key],
                 |r| r.get::<_, Option<i64>>(0),
@@ -4527,10 +4565,10 @@ impl BorrilStore for SqliteStore {
         self.run_blocking(move |conn| {
             let deleted = match cap {
                 None | Some(Limit::Unset) => conn
-                    .execute("DELETE FROM spend_caps WHERE key = ?1", params![key])
+                    .execute_cached("DELETE FROM spend_caps WHERE key = ?1", params![key])
                     .map_err(map_sql_err)?,
                 Some(cap) => {
-                    conn.execute(
+                    conn.execute_cached(
                         "INSERT INTO spend_caps (key, daily_cap_microdollars, updated_at_ms)
                          VALUES (?1, ?2, ?3)
                          ON CONFLICT (key) DO UPDATE SET
@@ -4554,7 +4592,7 @@ impl BorrilStore for SqliteStore {
         let key = key.to_string();
         self.run_blocking(move |conn| {
             let removed = conn
-                .execute("DELETE FROM spend_ledger WHERE key = ?1", params![key])
+                .execute_cached("DELETE FROM spend_ledger WHERE key = ?1", params![key])
                 .map_err(map_sql_err)?;
             if removed > 0 {
                 wal_checkpoint_truncate(conn)?;
@@ -4654,7 +4692,7 @@ impl BorrilStore for SqliteStore {
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(map_sql_err)?;
             let Some(raw) = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT message FROM schedules WHERE schedule_id = ?1",
                     params![schedule_id],
                     |r| r.get::<_, String>(0),
@@ -4680,7 +4718,7 @@ impl BorrilStore for SqliteStore {
             }
             message["period"] = Value::from(period);
             message["uses"] = Value::from(used + 1);
-            tx.execute(
+            tx.execute_cached(
                 "UPDATE schedules SET message = ?2 WHERE schedule_id = ?1",
                 params![schedule_id, serde_json::to_string(&message)?],
             )
@@ -4704,7 +4742,7 @@ impl BorrilStore for SqliteStore {
         let max = max_fire_count.min(i64::MAX as u64) as i64;
         self.run_blocking(move |conn| {
             let changed = conn
-                .execute(
+                .execute_cached(
                     "UPDATE schedules SET next_fire_at_ms = ?3
                      WHERE schedule_id = ?1 AND last_dispatch_id = ?2 AND kind = 'once'
                        AND cancelled_at_ms IS NULL AND next_fire_at_ms IS NULL
@@ -4728,7 +4766,7 @@ impl BorrilStore for SqliteStore {
         let next = next_fire_at_ms.min(i64::MAX as u64) as i64;
         self.run_blocking(move |conn| {
             let changed = conn
-                .execute(
+                .execute_cached(
                     "UPDATE schedules
                      SET next_fire_at_ms = ?3, fire_count = fire_count - 1, dispatch_pending = 0
                      WHERE schedule_id = ?1 AND last_dispatch_id = ?2 AND kind = 'once'
@@ -4754,7 +4792,7 @@ impl BorrilStore for SqliteStore {
         let next = next_fire_at_ms.min(i64::MAX as u64) as i64;
         self.run_blocking(move |conn| {
             let changed = conn
-                .execute(
+                .execute_cached(
                     "UPDATE schedules SET next_fire_at_ms = ?2
                      WHERE schedule_id = ?1 AND cancelled_at_ms IS NULL
                        AND next_fire_at_ms IS NOT NULL AND next_fire_at_ms > ?2",
@@ -4789,7 +4827,7 @@ impl BorrilStore for SqliteStore {
                 return Ok((existing, false));
             }
             let parent_exists: bool = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT EXISTS(SELECT 1 FROM instances
                      WHERE instance_id = ?1 AND lifecycle != 'deleting')",
                     params![record.parent_id],
@@ -4804,7 +4842,7 @@ impl BorrilStore for SqliteStore {
             }
             let id_str = record.instance_id().canonical();
             let taken: bool = tx
-                .query_row(
+                .query_row_cached(
                     "SELECT EXISTS(SELECT 1 FROM instances WHERE instance_id = ?1)",
                     params![id_str],
                     |r| r.get(0),
@@ -4824,7 +4862,7 @@ impl BorrilStore for SqliteStore {
                 .max(seed.checkpoint_seq)
                 + 1;
             let inserted = tx
-                .execute(
+                .execute_cached(
                     "INSERT INTO instances
                  (instance_id, template_id, lifecycle, fence, history_version, checkpoint_seq,
                   compaction_summary, next_frame_seq, next_event_seq, host_truth_baseline,
@@ -4853,7 +4891,7 @@ impl BorrilStore for SqliteStore {
                 start_event_seqs(&tx, &id_str)?;
             }
             for entry in &seed.frame_entries {
-                tx.execute(
+                tx.execute_cached(
                     "INSERT INTO frame_entries
                      (instance_id, seq, turn_id, kind_json, metadata_json, created_at_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -4941,7 +4979,7 @@ impl BorrilStore for SqliteStore {
         let subagent_id = subagent_id.to_string();
         self.run_blocking(move |conn| {
             let runs: Option<i64> = conn
-                .query_row(
+                .query_row_cached(
                     "UPDATE subagents SET status = 'running', runs = runs + 1, updated_at_ms = ?2
                      WHERE subagent_id = ?1 RETURNING runs",
                     params![subagent_id, now_ms as i64],
@@ -4985,7 +5023,7 @@ impl BorrilStore for SqliteStore {
             }
             for (_, id_str) in &doomed {
                 let leased: bool = tx
-                    .query_row(
+                    .query_row_cached(
                         "SELECT EXISTS(SELECT 1 FROM instances
                          WHERE instance_id = ?1 AND lifecycle = 'active'
                            AND lease_expires_at_ms IS NOT NULL AND lease_expires_at_ms >= ?2)",
@@ -5007,12 +5045,12 @@ impl BorrilStore for SqliteStore {
                     )
                     .map_err(map_sql_err)?;
                 }
-                tx.execute(
+                tx.execute_cached(
                     "DELETE FROM vault_entries WHERE namespace = ?1",
                     params![super::shared::vault_namespace(id_str)],
                 )
                 .map_err(map_sql_err)?;
-                tx.execute(
+                tx.execute_cached(
                     "DELETE FROM subagents WHERE subagent_id = ?1",
                     params![sub_id],
                 )
@@ -5168,7 +5206,7 @@ impl BorrilStore for SqliteStore {
     async fn notebook_put(&self, doc: &NotebookDoc) -> Result<(), StoreError> {
         let doc = doc.clone();
         self.run_blocking(move |conn| {
-            conn.execute(
+            conn.execute_cached(
                 "INSERT INTO notebook_files
                  (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -5210,7 +5248,7 @@ impl BorrilStore for SqliteStore {
         let expected = expected.to_string();
         self.run_blocking(move |conn| {
             let changed = if expected.is_empty() {
-                conn.execute(
+                conn.execute_cached(
                     "INSERT OR IGNORE INTO notebook_files
                      (instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -5228,7 +5266,7 @@ impl BorrilStore for SqliteStore {
                 )
                 .map_err(map_sql_err)?
             } else {
-                conn.execute(
+                conn.execute_cached(
                     "UPDATE notebook_files SET
                          content       = ?3,
                          byte_len      = ?4,
@@ -5265,7 +5303,7 @@ impl BorrilStore for SqliteStore {
         let path = path.to_string();
         self.run_blocking(move |conn| {
             let removed = conn
-                .execute(
+                .execute_cached(
                     "DELETE FROM notebook_files WHERE instance_id = ?1 AND path = ?2",
                     params![id_str, path],
                 )
@@ -5340,7 +5378,7 @@ impl BorrilStore for SqliteStore {
         let id_str = instance_id.canonical();
         self.run_blocking(move |conn| {
             let (count, bytes): (i64, i64) = conn
-                .query_row(
+                .query_row_cached(
                     "SELECT COUNT(*), COALESCE(SUM(byte_len), 0) FROM notebook_files
                      WHERE instance_id = ?1",
                     params![id_str],

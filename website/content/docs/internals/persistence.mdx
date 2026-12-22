@@ -130,6 +130,14 @@ PRAGMA temp_store = MEMORY;
 - WAL lets read-only connections, such as `borril agents list`, read the database while the owner writes.
 - `synchronous = FULL` is the default because an acknowledged commit must survive a power loss. `NORMAL` trades that for throughput when a host opts in.
 
+Under `FULL` the store commits in groups (`borril-runtime/src/store/sqlite/group_commit.rs`):
+
+1. One thread owns the connection and runs each call in its own transaction, which appends to the WAL without syncing it.
+2. A second thread syncs the WAL once for every commit made so far.
+3. No call returns before the commits it made, or could have read, are on disk.
+
+A thousand agents that finish a step together then share a few syncs instead of waiting for a thousand in a row. If a sync fails, every waiting call fails and the store refuses further work until it is reopened, because the disk no longer matches what the connection reads.
+
 The memory vault is indexed with an FTS5 virtual table, `vault_fts`. Recall ranks matches by BM25, adjusted by how often an entry was cited.
 
 `borrild` and the CLI hold an exclusive file lock beside the database (`<db>.lock`, in `borrild/src/sys.rs`).
