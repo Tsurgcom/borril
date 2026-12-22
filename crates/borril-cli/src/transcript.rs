@@ -1213,7 +1213,8 @@ impl Transcript {
     }
 
     /// Rebuilds the lines of stored entries, leaving out `from` lines whose sender matches
-    /// `own_label`, as the terminal that sent them leaves them out live.
+    /// `own_label`, as the terminal that sent them leaves them out live, and naming other
+    /// senders as [`crate::identity::sender_name`] does.
     pub fn replay_with_label(
         &mut self,
         entries: &[FrameEntry],
@@ -1223,13 +1224,15 @@ impl Transcript {
         let hidden = HiddenRanges::from_markers(entries);
         let mut out = Vec::new();
         for entry in entries.iter().filter(|e| !hidden.hides(e)) {
-            let sender = entry
+            let sender_name = entry
                 .metadata
                 .sender
                 .as_deref()
                 .map(str::trim)
                 .filter(|sender| !sender.is_empty())
-                .filter(|sender| Some(*sender) != own_label);
+                .filter(|sender| Some(*sender) != own_label)
+                .map(|sender| crate::identity::sender_name(sender, own_label));
+            let sender = sender_name.as_deref();
             match &entry.kind {
                 FrameEntryKind::UserInput {
                     payload,
@@ -2124,12 +2127,9 @@ mod tests {
         ];
         let lines = texts(&Transcript::new(None, true).replay(&entries, false));
         assert!(lines.contains(&"  + notes.md".to_string()), "{lines:?}");
+        assert!(lines.contains(&"  from bob".to_string()), "{lines:?}");
         assert!(
-            lines.contains(&"  from bob in terminal 7".to_string()),
-            "{lines:?}"
-        );
-        assert!(
-            lines.contains(&"↳ redirect now (from ada in terminal 9)".to_string()),
+            lines.contains(&"↳ redirect now (from ada)".to_string()),
             "{lines:?}"
         );
         let lines = texts(&Transcript::new(None, true).replay_with_label(
@@ -2137,10 +2137,16 @@ mod tests {
             false,
             Some("bob in terminal 7"),
         ));
+        assert!(!lines.contains(&"  from bob".to_string()), "{lines:?}");
+        let lines = texts(&Transcript::new(None, true).replay_with_label(
+            &entries,
+            false,
+            Some("ada in terminal 12"),
+        ));
+        assert!(lines.contains(&"  from bob".to_string()), "{lines:?}");
         assert!(
-            !lines
-                .iter()
-                .any(|line| line.contains("from bob in terminal 7"))
+            lines.contains(&"↳ redirect now (from another terminal)".to_string()),
+            "{lines:?}"
         );
         entries.clear();
     }

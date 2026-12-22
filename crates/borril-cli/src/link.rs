@@ -1200,12 +1200,15 @@ where
 
 /// The name this terminal gives itself when it attaches.
 ///
-/// The label stays within what the owner shows other terminals, 64 characters with no control
-/// characters, so the terminal still recognises its own messages when they come back.
+/// The label is the user's shown name, the one the input box shows, and this process, so
+/// other terminals can show the same name for its messages. It stays within what the owner
+/// shows other terminals, 64 characters with no control characters, so the terminal still
+/// recognises its own messages when they come back.
 pub fn terminal_label(user: &str) -> String {
     let suffix = format!(" in terminal {}", std::process::id());
     let room = 64usize.saturating_sub(suffix.chars().count());
-    let user: String = crate::sanitize::printable(user).take(room).collect();
+    let name = crate::identity::shown_name(user);
+    let user: String = crate::sanitize::printable(&name).take(room).collect();
     format!("{user}{suffix}")
 }
 
@@ -1321,9 +1324,15 @@ mod tests {
 
     #[test]
     fn a_long_or_escaped_user_still_fits_the_label_the_owner_shows() {
-        let label = terminal_label(&format!("\u{1b}[31m{}", "u".repeat(200)));
-        assert_eq!(label.chars().count(), 64);
+        let user = format!("\u{1b}[31m{}", "u".repeat(200));
+        let label = terminal_label(&user);
+        assert!(label.chars().count() <= 64);
         assert!(label.chars().all(|c| !c.is_control()));
-        assert!(label.ends_with(&format!(" in terminal {}", std::process::id())));
+        let suffix = format!(" in terminal {}", std::process::id());
+        assert_eq!(
+            label.strip_suffix(&suffix),
+            Some(crate::identity::shown_name(&user).as_str())
+        );
+        assert_eq!(terminal_label("ada"), format!("ada{suffix}"));
     }
 }
