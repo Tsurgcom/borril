@@ -15,7 +15,7 @@ import {
   rehypeModelSwap,
   transformerModelSwap,
 } from "./src/lib/rehype-model-swap";
-import { remarkLanguageTabs } from "./src/lib/remark-language-tabs";
+import { keepComponent, remarkLanguages } from "./src/lib/remark-languages";
 import { getPageImageUrl } from "./src/lib/shared";
 
 const catalogFile = new URL(
@@ -66,10 +66,11 @@ export default defineConfig({
       globalOptions: {
         mdxOptions: {
           remarkPlugins: (plugins) => [
-            remarkLanguageTabs,
+            remarkLanguages,
             ...plugins,
             remarkMdxMermaid,
           ],
+          remarkStructureOptions: { filterElement: keepComponent },
           rehypeCodeOptions: {
             ...rehypeCodeDefaultOptions,
             transformers: [

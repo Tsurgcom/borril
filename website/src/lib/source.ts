@@ -1,4 +1,4 @@
-import { llms, loader } from "fumadocs-core/source";
+import { loader } from "fumadocs-core/source";
 import { lucideIconsPlugin } from "fumadocs-core/source/plugins/lucide-icons";
 import { metaSchema, pageSchema } from "fumadocs-core/source/schema";
 import { defineDocs } from "fumadocs-mdx/macro";
@@ -36,16 +36,3 @@ export const source = loader(docs.toFumadocsSource(), {
     ],
   },
 });
-
-export const docsLlms = llms(source, {
-  renderPage: async (page) => `# ${page.data.title} (${page.url})
-
-${await page.data.getText("processed")}`,
-});
-
-export async function serveLlms({ request }: { request: Request }) {
-  return (
-    (await docsLlms.serve(new URL(request.url).pathname)) ??
-    new Response(null, { status: 404 })
-  );
-}

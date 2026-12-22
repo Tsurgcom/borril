@@ -9,7 +9,23 @@ import {
   Outlet,
   Scripts,
 } from "@tanstack/react-router";
+import { createServerFn } from "@tanstack/react-start";
+import {
+  getCookie,
+  getRequestUrl,
+  setCookie,
+} from "@tanstack/react-start/server";
 import { RootProvider } from "fumadocs-ui/provider/tanstack";
+import type { ReactNode } from "react";
+import {
+  defaultLanguage,
+  languageCookie,
+  languageCookieAge,
+  languageParam,
+  parseLanguage,
+  referenceLanguage,
+} from "@/lib/language";
+import { LanguageProvider, useLanguage } from "@/lib/language-choice";
 import { siteDescription, siteTitle } from "@/lib/shared";
 import appCss from "@/styles/app.css?url";
 
@@ -40,19 +56,45 @@ export const Route = createRootRoute({
       { rel: "stylesheet", href: appCss },
     ],
   }),
+  loader: () => readLanguage(),
+  staleTime: Infinity,
   component: RootComponent,
 });
 
+const readLanguage = createServerFn({ method: "GET" }).handler(() => {
+  const { pathname, searchParams } = getRequestUrl();
+  const stored = parseLanguage(getCookie(languageCookie));
+  const picked =
+    parseLanguage(searchParams.get(languageParam)) ??
+    (stored ? undefined : referenceLanguage(pathname));
+  if (picked) {
+    setCookie(languageCookie, picked, {
+      path: "/",
+      maxAge: languageCookieAge,
+      sameSite: "lax",
+    });
+  }
+  return picked ?? stored ?? defaultLanguage;
+});
+
+function Providers({ children }: { children: ReactNode }) {
+  const api = `/api/search?${languageParam}=${useLanguage()}`;
+  return <RootProvider search={{ options: { api } }}>{children}</RootProvider>;
+}
+
 function RootComponent() {
+  const language = Route.useLoaderData();
   return (
     <html lang="en" suppressHydrationWarning>
       <head>
         <HeadContent />
       </head>
       <body className="flex min-h-screen flex-col">
-        <RootProvider>
-          <Outlet />
-        </RootProvider>
+        <LanguageProvider initial={language}>
+          <Providers>
+            <Outlet />
+          </Providers>
+        </LanguageProvider>
         <Scripts />
       </body>
     </html>

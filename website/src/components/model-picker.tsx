@@ -3,6 +3,7 @@ import { Combobox } from "@base-ui/react/combobox";
 import { DynamicCodeBlock } from "fumadocs-ui/components/dynamic-codeblock";
 import { Check, ChevronsUpDown } from "lucide-react";
 import { type ReactNode, useEffect, useId } from "react";
+import { useLanguage } from "@/lib/language-choice";
 import {
   connectLine,
   customProviderId,
@@ -326,6 +327,7 @@ function KeyStep({ provider }: { provider: ProviderOption }) {
 
 function SdkSteps({ provider, model, reference }: Resolved) {
   const custom = !provider.builtin;
+  const rust = useLanguage() === "rust";
   return (
     <Steps>
       <Step>
@@ -350,18 +352,20 @@ function SdkSteps({ provider, model, reference }: Resolved) {
             code={catalogJson(provider, model)}
             codeblock={{ title: "borril.models.json" }}
           />
-          <p>
-            For Python and TypeScript, point the daemon at it before you start
-            the app:
-          </p>
-          <DynamicCodeBlock
-            lang="bash"
-            code="export BORRIL_MODELS=borril.models.json"
-          />
-          <p>
-            For Rust, add <code>.models_file("borril.models.json")</code> before{" "}
-            <code>.providers_from_catalog()</code>.
-          </p>
+          {rust ? (
+            <p>
+              Add <code>.models_file("borril.models.json")</code> before{" "}
+              <code>.providers_from_catalog()</code>.
+            </p>
+          ) : (
+            <>
+              <p>Point the daemon at it before you start the app:</p>
+              <DynamicCodeBlock
+                lang="bash"
+                code="export BORRIL_MODELS=borril.models.json"
+              />
+            </>
+          )}
         </Step>
       ) : null}
       <Step>

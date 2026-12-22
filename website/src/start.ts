@@ -5,6 +5,12 @@ import {
   createStart,
 } from "@tanstack/react-start";
 import { isMarkdownPreferred } from "fumadocs-core/negotiation";
+import {
+  languageParam,
+  languageUrl,
+  parseLanguage,
+  referenceLanguage,
+} from "@/lib/language";
 import { docsRoute } from "@/lib/shared";
 
 const csrfMiddleware = createCsrfMiddleware({
@@ -44,15 +50,27 @@ const requestMiddleware = createMiddleware().server(
       throw redirect({ href: url.href, statusCode: 308 });
     }
 
+    const language = parseLanguage(url.searchParams.get(languageParam));
+    const reference = referenceLanguage(url.pathname);
+    if (language && reference && language !== reference) {
+      const { source } = await import("@/lib/source");
+      if (source.getPageByUrl(url.pathname)) {
+        url.pathname = languageUrl(url.pathname, language, (page) =>
+          Boolean(source.getPageByUrl(page)),
+        );
+        throw redirect({ href: url.href, statusCode: 307 });
+      }
+    }
+
     if (
       (url.pathname === docsRoute ||
         url.pathname.startsWith(`${docsRoute}/`)) &&
       !/\.(md|txt)$/.test(url.pathname) &&
       isMarkdownPreferred(request)
     ) {
-      const { docsLlms } = await import("@/lib/source");
+      const { serveMarkdown } = await import("@/lib/llms");
       const markdownPath = `${url.pathname.replace(/\/$/, "")}.md`;
-      const response = await docsLlms.serve(markdownPath);
+      const response = await serveMarkdown(url, markdownPath);
       if (response) {
         response.headers.set("Vary", "Accept");
         return response;
