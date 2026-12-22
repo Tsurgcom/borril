@@ -51,7 +51,7 @@ def environment() -> dict[str, object]:
             "bubblewrap": output("bwrap", "--version"),
             "codex": output(CODEX, "--version"),
             "opencode": output("/usr/bin/opencode", "--version"),
-            "pi": package_version("@earendil-works/pi-coding-agent"),
+            "pi": output("/usr/bin/pi", "--version"),
             "pi-durable": package_version("@earendil-works/pi-durable"),
             "fx": output(str(FX), "--version"),
             "eve": package_version("eve", EVE_APP),

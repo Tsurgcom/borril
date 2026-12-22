@@ -28,8 +28,9 @@ NEEDS = {
     "pi-durable": MODULES / "node_modules/@earendil-works/pi-durable",
     "fx": FX,
     "eve": EVE_APP / ".output/server/index.mjs",
-    "codex-microvm": MSB_HOME / "bin/msb",
 }
+MICROVM = ["codex", "opencode", "pi", "pi-durable", "fx", "eve"]
+NEEDS |= {f"{harness}-microvm": MSB_HOME / "bin/msb" for harness in MICROVM}
 
 
 def build() -> None:
@@ -70,7 +71,7 @@ def fleet_command(
         "--port",
         str(port),
     ]
-    if harness == "codex-microvm":
-        return [*driver, "--msb-home", str(MSB_HOME)]
+    if harness.endswith("-microvm"):
+        return [*driver, "--msb-home", str(MSB_HOME), "--fx", "/usr/bin/fx"]
     installed = ["--codex", CODEX, "--fx", str(FX), "--eve-app", str(EVE_APP)]
     return [*PLAIN_PROFILE, *driver, *installed]

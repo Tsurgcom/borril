@@ -4,9 +4,10 @@ This describes the measurements in [results.md](results.md) and how to repeat th
 
 ## Setup
 
-- **Machine.** Intel Core i7-14700F, 15.4 GiB RAM, Arch Linux. Each fleet ran in a cgroup with 3,584 MiB, no swap and two efficiency cores. That stands in for a server with 2 shared vCPUs and 4 GB, less what its system uses. A rented server may have slower vCPUs, and its disk certainly differs.
-- **Model.** [`sim_model`](../crates/borril-eval/examples/sim_model.rs) serves the OpenAI Responses API outside the cgroup, on other cores. No real model is called.
-- **Versions.** Codex 0.179.0, OpenCode 2.6.6, Pi and Pi Durable 1.11.0, fx 0.0.21, eve 1.24.0, microsandbox 0.8.7, Node.js 26.13.1, bubblewrap 0.13.1.
+- **Machine.** Intel Core i7-14700F, 15.4 GiB RAM, Arch Linux. Each fleet ran in a cgroup with 3,584 MiB, no swap and four efficiency cores. That stands in for a server with 4 vCPUs and 4 GB, less what its system uses. A rented server may have slower vCPUs, and its disk certainly differs.
+- **Model.** [`sim_model`](../crates/borril-eval/examples/sim_model.rs) serves the OpenAI Responses API outside the cgroup, on the performance cores. No real model is called.
+- **One at a time.** Rows never overlap, and every row uses the same four cores, 24 to 27. They share one cluster and one kind of core, without hyperthreading. `run.py` refuses a set of cores of different kinds. Builds and tests on the machine waited for the row to end.
+- **Versions.** Codex 0.179.0, OpenCode 2.6.7, Pi 1.10.0, Pi Durable 1.11.0, fx 0.0.21, eve 1.24.0, microsandbox 0.8.7, Node.js 26.13.1, bubblewrap 0.13.1.
 
 ## Workload
 
@@ -40,7 +41,7 @@ Every harness gets a raised context window, so that it holds the history instead
 | `borril-resend-*` | Sends the whole history with every call |
 | `borril-cold-*` | Resends, and hibernates between turns, with pauses of 5 s on average |
 | `borril-small-*` | Resends, with a history of 1,000-token messages instead of 25,000 |
-| `borril-default-*` | Default window and compaction. Measured when the default window was 128,000 tokens, which compacted at 111,616. |
+| `borril-default-*` | Default window of 400,000 tokens, compacted at 128,000 |
 
 `eve` stores its messages with the provider, as the AI SDK does by default, and sends a reference to each one. The simulator looks the references up, so they count towards the context. `fx` sends the whole history.
 
@@ -55,7 +56,7 @@ The simulator counts four bytes as a token. `requests.jsonl` shows the size of e
 | `codex-server-*` | One `codex app-server` shared by all agents | None |
 | `pi-durable-*` | One Node.js process with SQLite, shared by all agents | None |
 | `eve-*` | One production build served by `eve start`, shared by all agents, with its default SQLite storage | None: `HostSandbox`, with one directory per agent |
-| `codex-microvm-*` | One microsandbox VM per agent with 1 vCPU and 512 MiB, Codex inside | A VM per agent |
+| `*-microvm-*` | One microsandbox VM per agent with 1 vCPU and up to 512 MiB, the harness inside. Pi Durable and eve run their server in each VM. `fx` accepts plain HTTP only on localhost, so its VM forwards a port with `socat`. | A VM per agent |
 
 This machine's `/etc/profile.d` adds about 17 ms to every login shell. `run.py` hides it from every harness outside a VM, which matches a plain Debian server. The VMs run Debian.
 
@@ -78,9 +79,9 @@ Each run of `run.py` writes a new folder, `benchmark/.results/<UTC time>/`, whic
 
 ## What is measured
 
-- **Memory** is the peak of the cgroup's anonymous memory plus the peak of its kernel memory. It covers sandboxes and VMs. The Python driver of the other harnesses, about 13 MiB, is subtracted. Page cache is left out because the kernel can reclaim it.
+- **Memory** is the peak of the cgroup's anonymous memory plus the peak of its kernel memory, up to the moment the fleet has finished three turns per agent. Agents hold more history with every turn, so memory only compares after the same amount of work. In the `context` suite, and in the row with pauses, it is the peak of the whole run. It covers sandboxes and VMs. The Python driver of the other harnesses, about 13 MiB, is subtracted. Page cache is left out because the kernel can reclaim it.
 - **CPU per turn** is all CPU time used in the cgroup, start-up included, divided by finished turns.
-- **Median turn** is the time from sending a message to its final answer. About 14 s of it is the simulated model.
+- **Median turn** is the time from sending a message to its final answer. About 14 s of it is the simulated model. A fleet keeps up while its median turn takes at most 29 s, twice an unloaded one.
 
 ## Files
 
@@ -88,6 +89,9 @@ Each run of `run.py` writes a new folder, `benchmark/.results/<UTC time>/`, whic
 | --- | --- |
 | [`run.py`](run.py) | The command to run |
 | [`rows.py`](rows.py) | Each row's harness, number of agents and duration |
+| [`cores.py`](cores.py) | The CPU cores of the fleet and of the simulated model |
+| [`microvm_images.py`](microvm_images.py) | Builds the images of the microVM rows |
+| [`microvm_limit.py`](microvm_limit.py) | Finds how many microVMs fit |
 | [`harnesses.py`](harnesses.py) | Where each harness is installed and how a fleet of it starts |
 | [`measure.py`](measure.py) | One row's run in its own cgroup |
 | [`report.py`](report.py) | The derived figures and the table |
@@ -99,13 +103,11 @@ Each run of `run.py` writes a new folder, `benchmark/.results/<UTC time>/`, whic
 You need Linux with cgroups v2 and a systemd user session, plus Rust, Python 3.10 or later and `bwrap`.
 
 ```sh
-python3 benchmark/run.py --rows borril-1 borril-10 borril-100 borril-1000
+python3 benchmark/run.py --rows borril-1 borril-10 borril-100
 python3 benchmark/run.py
 ```
 
-The first command runs only Borril. The second runs every row of both suites, one at a time, in about an hour and a half, and skips harnesses that are not installed. By default a fleet gets the last two CPUs and the simulator the rest. Set `--slots` and `--sim-cpus` to choose others. `--suite context` or `--suite fleet` runs one suite.
-
-Run rows of 800 agents or more alone. Two fleets of over 1,000 agents side by side slowed each other from 18 to 33 s per turn, although they had separate cores.
+The first command runs only Borril. The second runs every row of both suites and skips harnesses that are not installed. `--suite context` or `--suite fleet` runs one suite. By default the fleet gets the last four cores of one kind and the simulator the other kind; `--cpus` and `--sim-cpus` choose others.
 
 The other harnesses are expected here:
 
@@ -113,7 +115,7 @@ The other harnesses are expected here:
 - **Pi Durable:** `npm install --ignore-scripts @earendil-works/pi-durable@1.11.0 @earendil-works/pi-coding-agent@1.11.0` in `target/bench-js`.
 - **fx:** the `fx-linux-x86_64` archive of [release 0.0.21](https://github.com/vercel-labs/fx/releases/tag/v0.0.21), unpacked in `target/bench-fx/bin`. The npm package called `fx` is a different program.
 - **eve:** a copy of [`harness/eve_app`](harness/eve_app/) in `target/bench-eve`, then `npm install --ignore-scripts` and `node node_modules/eve/bin/eve.js build` there.
-- **Codex in microsandbox:** microsandbox installed in `target/bench-msb`, with an image named `borril-bench/codex:0.179.0`. Build the image from `python:3.12-slim-bookworm` with Codex at `/usr/local/bin/codex`, and `/root/.codex/config.toml` set like `CONFIG` in [`agent_fleet.py`](harness/agent_fleet.py). Load it with `docker save … | msb load`. Stopped VMs stay in `target/bench-msb` until you remove them.
+- **The microVM rows:** microsandbox installed in `target/bench-msb`, and Docker. `python3 benchmark/microvm_images.py` builds an image per harness from the programs above and loads them. `python3 benchmark/microvm_limit.py` then finds how many fit.
 
 The daemon tests need `target/release/borrild`. They cover bursts and recovery after `SIGKILL`:
 
@@ -127,9 +129,10 @@ The hibernation figures come from the [`scale_sweep`](../crates/borril-eval/exam
 
 ## Limits of the measurements
 
-- **Single runs.** Most rows with several agents are one run, and up to five rows ran at once on separate cores. The rows with 200, 400, 1,000 and 1,400 agents ran alone. Earlier runs at 800 agents gave medians of 15.3 and 17.1 s, against 15.6 s here. The rows of other harnesses from 10 agents up, except at 100, all ran alone; Pi Durable at 400, 800 and 1,000 ran twice, and its peak memory at 800 differed by 20% between the runs.
-- **Where a harness stops.** A fleet counts as overloaded when its median turn is longer than the time its workload runs. Above that most agents cannot finish a turn, so the figures describe a queue rather than a fleet. Overloaded rows are recorded in [`measurements.json`](measurements.json) but not drawn as points, and no point is drawn between measured fleets. Above 100 agents the fleet sizes are 200, 400, 800, 1,000 and 1,400, and each harness ran upward until its first overloaded size.
-- **Few turns for one agent.** Those rows have four or five turns each. In the `fleet` suite they were repeated and are given as a range.
+- **Single runs.** Each row ran once, on its own. In an earlier round, repeated rows differed by up to 20% in memory, so smaller differences mean little.
+- **Where a harness stops.** The limit lies between two measured fleet sizes: 10, 100, 200, 400, 800, 1,400, 2,000 and 2,600 for Borril, and similar steps for the others. Every harness was measured at least up to its first fleet that no longer kept up. The website's charts leave out the fleets that did not keep up.
+- **microVM limits.** `microvm_limit.py` adds one VM at a time until a run fails. All of them failed by running out of memory.
+- **Few turns for one agent.** Those rows have only a few turns each.
 - **Large messages.** Only Borril was measured with a history of small messages, which costs more to process.
 - **Earlier build.** The hibernation figures came from a build whose benchmark host differed.
 - **No TLS.** The simulator speaks plain HTTP. Real providers add encryption cost to every harness.

@@ -114,38 +114,45 @@ export const single: BarChartData = {
   ],
 };
 
+const inMicroVms = (name: string, value: number, memory: number): Bar => ({
+  name,
+  value,
+  label: `${value}`,
+  details: [
+    ["Sandbox", "microVM"],
+    ["Memory per agent", `${memory} MiB`],
+  ],
+});
+
 export const sandboxed: BarChartData = {
-  title: "Sandboxed agents on 2 CPU cores and 4 GB",
-  note: "Codex uses microVMs, which isolate more strongly",
+  title: "Sandboxed agents on 4 CPU cores and 3.5 GB",
+  note: "Others use microVMs, which isolate more strongly",
   rows: [
     {
       name: "Borril",
-      value: 1000,
-      label: "1,000",
+      value: 2000,
+      label: "2,000",
       details: [
         ["Sandbox", "bubblewrap"],
-        ["Memory per agent", "0.29 MiB"],
+        ["Memory per agent", "0.32 MiB"],
       ],
     },
-    {
-      name: "Codex",
-      value: 12,
-      label: "12",
-      details: [
-        ["Sandbox", "microVM"],
-        ["Memory per agent", "274 MiB"],
-      ],
-    },
+    inMicroVms("fx", 37, 91),
+    inMicroVms("Pi", 19, 181),
+    inMicroVms("Pi Durable", 18, 191),
+    inMicroVms("Codex", 11, 315),
+    inMicroVms("eve", 9, 375),
+    inMicroVms("OpenCode", 7, 480),
   ],
 };
 
 export const history: BarChartData = {
   title: "Memory per agent with 500,000 tokens of history",
   rows: [
-    longHistory("Borril", 4.5, 60),
-    longHistory("Codex", 9.3, 86),
-    longHistory("Pi Durable", 21.1, 167),
-    longHistory("eve", 45.7, 560),
+    longHistory("Borril", 4.8, 66),
+    longHistory("Codex", 9.9, 100),
+    longHistory("Pi Durable", 18.9, 181),
+    longHistory("eve", 43.9, 750),
   ],
 };
 
@@ -188,8 +195,8 @@ export const context: LineChartData = {
   ticks: [0, 25, 50],
   series: ["eve", "Pi Durable", "Codex", "Borril"],
   points: [
-    { x: 100_000, eve: 30.7, "Pi Durable": 14.4, Codex: 6.6, Borril: 2.2 },
-    { x: 250_000, eve: 39.2, "Pi Durable": 15, Codex: 7.9, Borril: 3.1 },
-    { x: 500_000, eve: 45.7, "Pi Durable": 21.1, Codex: 9.3, Borril: 4.5 },
+    { x: 100_000, eve: 30.3, "Pi Durable": 9.6, Codex: 7.4, Borril: 2.4 },
+    { x: 250_000, eve: 39.5, "Pi Durable": 14.6, Codex: 8.2, Borril: 3 },
+    { x: 500_000, eve: 43.9, "Pi Durable": 18.9, Codex: 9.9, Borril: 4.8 },
   ],
 };

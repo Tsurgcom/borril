@@ -3,9 +3,11 @@
 import json
 from pathlib import Path
 
+SETTLED_TURNS = 3
+
 HEADERS = {
-    "fleet": """| Row | Memory | Per agent | CPU per turn | Median turn | Failed turns |
-| --- | ---: | ---: | ---: | ---: | ---: |""",
+    "fleet": """| Row | Memory | Per agent | CPU per turn | Median turn | Turns per agent | Failed turns |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |""",
     "context": """| Row | Context sent | Memory | Per agent | CPU per turn | Outside the model | Failed turns |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |""",
 }
@@ -25,6 +27,16 @@ def median(values: list[float]) -> float | None:
 def cpu_at(samples: list[dict[str, float]], at_ms: float) -> float:
     before = [s["usage_usec"] for s in samples if s["at_ms"] <= at_ms]
     return before[-1] if before else 0
+
+
+def settled(done: list[dict[str, object]], agents: int) -> float | None:
+    """When the fleet had finished `SETTLED_TURNS` turns per agent, or None if it never did.
+
+    Agents hold more history with every turn, so memory only compares at equal work.
+    """
+    ended = sorted(t["ended_ms"] for t in done)
+    needed = SETTLED_TURNS * agents
+    return ended[needed - 1] if len(ended) >= needed else None
 
 
 def derive(result: dict[str, object], agents: int, record: Path) -> dict[str, object]:
@@ -48,6 +60,8 @@ def derive(result: dict[str, object], agents: int, record: Path) -> dict[str, ob
     driver = result.get("driver_mib", 0) * 1048576
     window = [s for s in samples if begin <= s["at_ms"] <= end] or samples
     peak = max(s["anon"] for s in window) + max(s["kernel"] for s in window) - driver
+    settled_ms = settled(done, agents)
+    early = [s for s in window if settled_ms and s["at_ms"] <= settled_ms]
     cpu_ms = (cpu_at(samples, end) - cpu_at(samples, begin)) / 1000
     calls = [
         r for r in requests if r["received_ms"] >= begin and r["outcome"] == "completed"
@@ -61,6 +75,12 @@ def derive(result: dict[str, object], agents: int, record: Path) -> dict[str, ob
         "failed_turns": sum(bool(t["failure"]) for t in turns),
         "peak_bytes": peak,
         "bytes_per_agent": peak / agents,
+        "settled_ms": settled_ms,
+        "settled_peak_bytes": max(s["anon"] for s in early)
+        + max(s["kernel"] for s in early)
+        - driver
+        if early
+        else None,
         "cpu_ms_per_turn": cpu_ms / len(done) if done else None,
         "turn_ms": {
             "median": median(took),
@@ -98,9 +118,13 @@ def table_row(name: str, result: dict[str, object], suite: str) -> str:
         why = why or result.get("stderr") or "no turn finished"
         columns = HEADERS[suite].splitlines()[1].count("|") - 2
         return f"| {name} | {' '.join(str(why).split())[:200]} |" + " |" * (columns - 1)
+    agents = derived["peak_bytes"] / derived["bytes_per_agent"]
+    peak = derived["peak_bytes"]
+    if suite == "fleet":
+        peak = derived["settled_peak_bytes"] or peak
     cells = [
-        f"{derived['peak_bytes'] / 1048576:.1f} MiB",
-        f"{derived['bytes_per_agent'] / 1048576:.2f} MiB",
+        f"{peak / 1048576:.1f} MiB",
+        f"{peak / agents / 1048576:.2f} MiB",
         f"{derived['cpu_ms_per_turn']:.0f} ms",
     ]
     if suite == "context":
@@ -109,4 +133,5 @@ def table_row(name: str, result: dict[str, object], suite: str) -> str:
         cells.append("" if outside is None else f"{outside:.0f} ms")
     else:
         cells.append(f"{derived['turn_ms']['median'] / 1000:.1f} s")
+        cells.append(f"{derived['turns'] / agents:.1f}")
     return "| " + " | ".join([name, *cells, str(derived["failed_turns"])]) + " |"

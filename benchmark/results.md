@@ -1,6 +1,6 @@
 # How many agents fit on a small VPS
 
-**On 2 vCPUs and 4 GB, Borril ran 1,000 sandboxed agents that never paused, or 2,000 whose users paused about a minute between messages. Codex with one microVM per agent stopped at 12.** No Borril run had a failed turn. The two setups do not isolate equally: see [What the comparison leaves out](#what-the-comparison-leaves-out). The [methodology](methodology.md) says how each number was measured and how to repeat it.
+**On 4 vCPUs and 4 GB, Borril kept up with 2,000 sandboxed agents that never paused, in 649 MiB. With one microVM per agent, the other harnesses fit between 7 and 37.** No run had a failed turn. The two setups do not isolate equally: see [What the comparison leaves out](#what-the-comparison-leaves-out). The [methodology](methodology.md) says how each number was measured and how to repeat it.
 
 ## One agent
 
@@ -8,110 +8,135 @@ Every harness ran the same task: four model calls and three shell commands per t
 
 | Harness | Isolation of commands | Memory | CPU per turn |
 | --- | --- | ---: | ---: |
-| Borril | bubblewrap | 5–6 MiB | 67–80 ms |
-| fx 0.0.21 | none | 4–5 MiB | 82–106 ms |
-| Codex 0.179.0 | none | 46–47 MiB | 500–1,120 ms |
-| Pi 1.11.0 | none | 60–61 MiB | 646–820 ms |
-| Pi Durable 1.11.0 | none | 67–68 MiB | 269–340 ms |
-| eve 1.24.0 | none | 208–212 MiB | 1,007–1,398 ms |
-| OpenCode 2.6.6 | none | 267–274 MiB | 2,644–3,175 ms |
-| Codex in microsandbox 0.8.7 | microVM | 298–366 MiB | 634–900 ms |
+| fx 0.0.21 | none | 3.2 MiB | 98 ms |
+| Borril | bubblewrap | 6.0 MiB | 97 ms |
+| Codex 0.179.0 | none | 46.9 MiB | 501 ms |
+| Pi 1.10.0 | none | 63.3 MiB | 645 ms |
+| Pi Durable 1.11.0 | none | 67.2 MiB | 337 ms |
+| eve 1.24.0 | none | 211.2 MiB | 1,284 ms |
+| OpenCode 2.6.7 | none | 277.8 MiB | 2,660 ms |
+| fx in microsandbox 0.8.7 | microVM | 89.7 MiB | 474 ms |
+| Pi in microsandbox 0.8.7 | microVM | 181.4 MiB | 946 ms |
+| Pi Durable in microsandbox 0.8.7 | microVM | 190.8 MiB | 579 ms |
+| Codex in microsandbox 0.8.7 | microVM | 363.8 MiB | 711 ms |
+| eve in microsandbox 0.8.7 | microVM | 380.8 MiB | 1,518 ms |
+| OpenCode in microsandbox 0.8.7 | microVM | 474.5 MiB | 3,006 ms |
 
-Each run has only four or five turns, so the figures are the range over three or four runs. Codex, Pi, OpenCode and fx start a process per turn, as their command lines do.
+These runs have only a few turns each, so treat small differences as ties. Codex, Pi, OpenCode and fx start a process per turn, as their command lines do.
 
-**For one agent, fx is as light as Borril.** It is a small native program, and its memory was slightly lower. The difference shows with many agents: every fx agent is a process of its own, while Borril agents share one.
+**For one agent, fx is lighter than Borril.** It is a small native program. The difference shows with many agents: every fx agent is a process of its own, while Borril agents share one.
 
 ## Many agents
 
 | Fleet | Memory | Memory per agent | CPU per turn | Median turn |
 | --- | ---: | ---: | ---: | ---: |
-| 10 Borril | 9.9 MiB | 0.99 MiB | 65 ms | 14.5 s |
-| 100 Borril | 41.6 MiB | 0.42 MiB | 48 ms | 14.3 s |
-| 200 Borril | 68.5 MiB | 0.34 MiB | 41 ms | 13.9 s |
-| 400 Borril | 118.8 MiB | 0.30 MiB | 39 ms | 14.1 s |
-| 800 Borril | 240.8 MiB | 0.30 MiB | 41 ms | 15.6 s |
-| 1,000 Borril | 292.4 MiB | 0.29 MiB | 40 ms | 17.9 s |
-| 1,400 Borril | 391.1 MiB | 0.28 MiB | 41 ms | 22.9 s |
-| 2,000 Borril, 60 s pauses | 286.6 MiB | 0.14 MiB | 42 ms | 14.4 s |
-| 1,000 Borril, chat without tools | 193.2 MiB | 0.19 MiB | 6 ms | 5.8 s |
-| 10 on one Pi Durable process | 118.4 MiB | 11.84 MiB | 158 ms | 14.5 s |
-| 100 on one Pi Durable process | 226.3 MiB | 2.26 MiB | 83 ms | 14.0 s |
-| 200 on one Pi Durable process | 332.8 MiB | 1.66 MiB | 74 ms | 14.1 s |
-| 400 on one Pi Durable process | 469.9–481.7 MiB | 1.20 MiB | 64–67 ms | 17.2–17.4 s |
-| 800 on one Pi Durable process | 518.4–620.3 MiB | 0.65–0.78 MiB | 60–62 ms | 28.3–29.0 s |
-| 1,000 on one Pi Durable process | 641.3–662.1 MiB | 0.66 MiB | 62 ms | 34.9–35.2 s |
-| 10 on one Codex app-server | 120.0 MiB | 12.00 MiB | 222 ms | 13.9 s |
-| 100 on one Codex app-server | 260.5 MiB | 2.60 MiB | 189 ms | 14.3 s |
-| 200 on one Codex app-server | 471.8 MiB | 2.36 MiB | 186 ms | 16.9 s |
-| 400 on one Codex app-server | 875.1 MiB | 2.19 MiB | 212 ms | 36.0 s |
-| 10 fx, a process per turn | 27.5 MiB | 2.75 MiB | 57 ms | 14.7 s |
-| 100 fx, a process per turn | 266.1 MiB | 2.66 MiB | 52 ms | 14.3 s |
-| 200 fx, a process per turn | 557.9 MiB | 2.79 MiB | 53 ms | 14.4 s |
-| 400 fx, a process per turn | 1,121.8 MiB | 2.80 MiB | 67 ms | 15.7 s |
-| 10 on one eve server | 360.9 MiB | 36.09 MiB | 441 ms | 14.6 s |
-| 100 on one eve server | 852.3 MiB | 8.52 MiB | 274 ms | 19.4 s |
-| 200 on one eve server | 985.3 MiB | 4.93 MiB | 259 ms | 31.8 s |
-| 12 Codex microVMs | 3,285.6 MiB | 274 MiB | 787 ms | 14.4 s |
+| 10 Borril | 11.5 MiB | 1.15 MiB | 64 ms | 13.4 s |
+| 100 Borril | 44.0 MiB | 0.44 MiB | 58 ms | 13.9 s |
+| 200 Borril | 71.5 MiB | 0.36 MiB | 46 ms | 14.3 s |
+| 400 Borril | 143.7 MiB | 0.36 MiB | 44 ms | 14.2 s |
+| 800 Borril | 268.9 MiB | 0.34 MiB | 43 ms | 14.2 s |
+| 1,400 Borril | 453.5 MiB | 0.32 MiB | 44 ms | 16.0 s |
+| 2,000 Borril | 648.8 MiB | 0.32 MiB | 45 ms | 22.4 s |
+| 2,600 Borril | 849.2 MiB | 0.33 MiB | 45 ms | 29.8 s |
+| 2,000 Borril, 60 s pauses | 297.1 MiB | 0.15 MiB | 49 ms | 14.4 s |
+| 1,000 Borril, chat without tools | 184.5 MiB | 0.18 MiB | 7 ms | 5.7 s |
+| 10 on one Pi Durable process | 115.6 MiB | 11.56 MiB | 146 ms | 14.4 s |
+| 100 on one Pi Durable process | 188.4 MiB | 1.88 MiB | 82 ms | 14.4 s |
+| 200 on one Pi Durable process | 361.6 MiB | 1.81 MiB | 77 ms | 13.9 s |
+| 400 on one Pi Durable process | 516.9 MiB | 1.29 MiB | 67 ms | 17.9 s |
+| 800 on one Pi Durable process | 710.6 MiB | 0.89 MiB | 67 ms | 35.0 s |
+| 1,000 on one Pi Durable process | 930.3 MiB | 0.93 MiB | 66 ms | 43.4 s |
+| 10 on one Codex app-server | 77.0 MiB | 7.70 MiB | 235 ms | 14.7 s |
+| 100 on one Codex app-server | 266.1 MiB | 2.66 MiB | 203 ms | 14.3 s |
+| 200 on one Codex app-server | 473.9 MiB | 2.37 MiB | 196 ms | 14.3 s |
+| 400 on one Codex app-server | 889.1 MiB | 2.22 MiB | 230 ms | 22.3 s |
+| 800 on one Codex app-server | 1,754.0 MiB | 2.19 MiB | 246 ms | 52.9 s |
+| 10 fx, a process per turn | 28.4 MiB | 2.84 MiB | 61 ms | 13.8 s |
+| 100 fx, a process per turn | 276.0 MiB | 2.76 MiB | 52 ms | 14.2 s |
+| 200 fx, a process per turn | 577.2 MiB | 2.89 MiB | 58 ms | 14.3 s |
+| 400 fx, a process per turn | 1,313.0 MiB | 3.28 MiB | 64 ms | 14.4 s |
+| 800 fx, a process per turn | 2,302.0 MiB | 2.88 MiB | 114 ms | 24.6 s |
+| 1,200 fx, a process per turn | 3,171.5 MiB | 2.64 MiB | 451 ms | 162.7 s |
+| 10 on one eve server | 372.3 MiB | 37.23 MiB | 428 ms | 14.1 s |
+| 100 on one eve server | 1,053.1 MiB | 10.53 MiB | 268 ms | 19.9 s |
+| 200 on one eve server | 1,057.9 MiB | 5.29 MiB | 267 ms | 39.9 s |
+| 400 on one eve server | 1,130.3 MiB | 2.83 MiB | 243 ms | 77.8 s |
 
-Where a cell gives a range, the row ran twice. No row of any harness had a failed turn or ran out of memory.
+**Where each harness stopped.** An unloaded turn takes about 14 s, nearly all of it the simulated model. A fleet keeps up while its median turn takes at most 29 s. Beyond that, CPU was the limit for every harness, though fx was also close to the memory limit at 1,200 agents:
 
-**Where each harness stopped.** A fleet counts as overloaded when its median turn takes longer than the 35 to 45 seconds the workload runs, so that most agents cannot finish a turn in it. An unloaded turn takes about 14.5 s. Every harness stopped at CPU, not memory:
+| Harness | Last fleet that kept up | Next fleet |
+| --- | ---: | ---: |
+| Borril | 2,000, median 22.4 s | 2,600, median 29.8 s |
+| fx | 800, median 24.6 s | 1,200, median 162.7 s |
+| Pi Durable | 400, median 17.9 s | 800, median 35.0 s |
+| Codex app-server | 400, median 22.3 s | 800, median 52.9 s |
+| eve | 100, median 19.9 s | 200, median 39.9 s |
 
-| Harness | Last fleet that kept up | Next fleet | What happened |
-| --- | ---: | ---: | --- |
-| Borril | 1,400, median 22.9 s | not measured | Larger fleets were measured only with pauses between turns. |
-| Pi Durable | 1,000, median 35 s | 1,400 | Median turn 47.4 s. The one Node.js process used 1.1 cores from 400 agents on, which is all one thread can use. |
-| Codex app-server | 400, median 36.0 s | 800 | Median turn 88.0 s, with both cores busy. |
-| fx | 400, median 15.7 s | 800 | Median turn 49.9 s and fewer turns than agents. Starting a process per turn kept both cores busy, and CPU per turn doubled to 137 ms. |
-| eve | 200, median 31.8 s | 400 | Median turn 68.6 s. The one Node.js process used 1.05 cores. |
+The other harnesses did not sandbox their commands in this table.
 
-- **Against Codex with microVMs,** 1,000 Borril agents used 700 to 900 times less memory per agent, depending on the run, and about 20 times less CPU per turn. All 1,000 needed about as much memory as one Codex microVM.
-- **Against Pi Durable,** the gap shrinks as fleets grow. At 100 agents Borril used 5 times less memory and about 2 times less CPU per turn. At 800 and 1,000 agents it used 2.1 to 2.6 times less memory and 1.5 times less CPU, 40 against 62 ms. Pi Durable kept up to 1,000 agents, at the edge, and Borril to 1,400. Pi Durable does not sandbox its commands.
-- **Against the Codex app-server,** 100 Borril agents used 6 times less memory and 4 times less CPU per turn. At 400 agents it was 7 times less memory. The app-server stopped keeping up between 400 and 800 agents, without sandboxing its commands.
-- **Against fx,** 100 Borril agents used about 6 times less memory and about the same CPU, 48 against 52 ms per turn. Every fx agent costs about 2.8 MiB however many run, against 0.3 MiB for Borril from 800 agents on, and starting a process per turn overloaded 2 cores at 800 agents. fx did not sandbox its commands.
-- **Against eve,** 100 Borril agents used about 20 times less memory and 6 times less CPU per turn. Its turns took 5 s longer at 100 agents and twice as long at 200: one Node.js process cannot use more than about 1.1 of the 2 cores.
-- **Without microVMs, the limit is CPU.** No harness ran out of memory before it stopped keeping up. Borril's turns slow down from about 800 agents that never pause. Most of its CPU goes to the shell commands and their sandboxes.
-- **The limit for the microVMs is memory.** The 13th VM ran out of it. So did 14 VMs limited to 256 MiB each.
+- **Against Pi Durable,** 100 Borril agents used 4.3 times less memory and 1.4 times less CPU per turn. At 400 agents it was 3.6 times less memory. Its one Node.js process can use little more than one core.
+- **Against the Codex app-server,** Borril used 6 times less memory at 100 and at 400 agents, and 3.5 to 5 times less CPU per turn.
+- **Against fx,** 100 Borril agents used 6 times less memory and about the same CPU, 58 against 52 ms per turn. At 800 agents it was 8.6 times less memory, and fx needed 2.6 times the CPU.
+- **Against eve,** 100 Borril agents used 24 times less memory and 4.6 times less CPU per turn. eve also runs in one Node.js process.
+
+## One microVM per agent
+
+Agents were added until the 3,584 MiB ran out:
+
+| Harness | Agents that fit | Memory per agent | CPU per turn |
+| --- | ---: | ---: | ---: |
+| fx | 37 | 91 MiB | 404 ms |
+| Pi | 19 | 181 MiB | 974 ms |
+| Pi Durable | 18 | 191 MiB | 634 ms |
+| Codex | 11 | 315 MiB | 937 ms |
+| eve | 9 | 375 MiB | 1,677 ms |
+| OpenCode | 7 | 480 MiB | 3,541 ms |
+
+Every limit was memory: one more VM ran out of it. For comparison, 2,000 Borril agents in bubblewrap used 0.32 MiB each and 45 ms per turn. That is about 280 times less memory per agent than fx in microVMs and 970 times less than Codex.
+
+## Other measurements
+
 - **Hibernated agents cost almost nothing.** An embedded runtime that reopened 100,000 stored agents used 28 MiB, wrote nothing to disk while idle and used 1.6% of one core.
 
 ## Long conversations
 
-**A long history does not break Borril's scaling.** With 20 agents, going from 100,000 to 500,000 tokens each took two to four times the memory and 10 to 65% more CPU per turn, so both grew more slowly than the history. No turn failed. 100 agents holding 500,000 tokens each fit in 397 MiB, or 581 MiB when every model call sends the whole history again.
+**A long history does not break Borril's scaling.** With 20 agents, going from 100,000 to 500,000 tokens each took two to four times the memory and 10 to 50% more CPU per turn, so both grew more slowly than the history. No turn failed. 100 agents holding 500,000 tokens each fit in 396 MiB, or 619 MiB when every model call sends the whole history again.
 
 20 agents on one process, each holding the given history:
 
 | Fleet | 100k tokens | 250k tokens | 500k tokens |
 | --- | ---: | ---: | ---: |
-| Borril, sending only what is new | 2.2 MiB, 55 ms | 3.1 MiB, 58 ms | 4.5 MiB, 60 ms |
-| Borril, resending everything | 2.1 MiB, 59 ms | 4.7 MiB, 64 ms | 6.0 MiB, 71 ms |
-| Borril, resending and hibernating between turns | 2.2 MiB, 55 ms | 4.2 MiB, 59 ms | 7.7 MiB, 73 ms |
-| Borril, resending a history of small messages | 2.6 MiB, 56 ms | 6.3 MiB, 64 ms | 10.3 MiB, 92 ms |
-| Codex app-server | 6.6 MiB, 88 ms | 7.9 MiB, 84 ms | 9.3 MiB, 86 ms |
-| Pi Durable | 14.4 MiB, 116 ms | 15.0 MiB, 137 ms | 21.1 MiB, 167 ms |
-| eve | 30.7 MiB, 399 ms | 39.2 MiB, 428 ms | 45.7 MiB, 560 ms |
+| Borril, sending only what is new | 2.4 MiB, 59 ms | 3.0 MiB, 63 ms | 4.8 MiB, 66 ms |
+| Borril, resending everything | 2.4 MiB, 64 ms | 4.3 MiB, 67 ms | 6.6 MiB, 77 ms |
+| Borril, resending and hibernating between turns | 2.3 MiB, 61 ms | 3.9 MiB, 71 ms | 8.1 MiB, 77 ms |
+| Borril, resending a history of small messages | 3.0 MiB, 61 ms | 7.3 MiB, 73 ms | 12.1 MiB, 92 ms |
+| Codex app-server | 7.4 MiB, 102 ms | 8.2 MiB, 100 ms | 9.9 MiB, 100 ms |
+| Pi Durable | 9.6 MiB, 129 ms | 14.6 MiB, 144 ms | 18.9 MiB, 181 ms |
+| eve | 30.3 MiB, 385 ms | 39.5 MiB, 437 ms | 43.9 MiB, 750 ms |
 
 One agent alone:
 
 | Harness | 100k tokens | 250k tokens | 500k tokens |
 | --- | ---: | ---: | ---: |
-| Borril, sending only what is new | 8.7 MiB, 75 ms | 12.0 MiB, 93 ms | 17.0 MiB, 95 ms |
-| Borril, resending everything | 9.1 MiB, 76 ms | 13.8 MiB, 95 ms | 22.9 MiB, 102 ms |
-| Borril, resending a history of small messages | 11.1 MiB, 74 ms | 18.4 MiB, 100 ms | 29.3 MiB, 101 ms |
-| fx | 5.9 MiB, 84 ms | 6.5 MiB, 117 ms | 12.9 MiB, 150 ms |
-| Codex | 55.4 MiB, 496 ms | 71.6 MiB, 507 ms | 82.6 MiB, 530 ms |
-| Pi | 63.2 MiB, 673 ms | 72.8 MiB, 719 ms | 86.7 MiB, 689 ms |
-| Pi Durable | 79.8 MiB, 276 ms | 95.6 MiB, 333 ms | 124.1 MiB, 358 ms |
-| eve | 238.9 MiB, 983 ms | 288.6 MiB, 1,101 ms | 389.8 MiB, 1,142 ms |
-| OpenCode | 275.1 MiB, 2,605 ms | 280.0 MiB, 2,930 ms | 287.2 MiB, 2,891 ms |
+| fx | 5.1 MiB, 96 ms | 7.0 MiB, 109 ms | 9.3 MiB, 142 ms |
+| Borril, sending only what is new | 9.5 MiB, 88 ms | 16.0 MiB, 98 ms | 23.3 MiB, 108 ms |
+| Borril, resending everything | 12.1 MiB, 84 ms | 18.6 MiB, 91 ms | 27.4 MiB, 105 ms |
+| Borril, resending and hibernating between turns | 11.8 MiB, 89 ms | 18.8 MiB, 98 ms | 27.9 MiB, 128 ms |
+| Borril, resending a history of small messages | 14.3 MiB, 107 ms | 29.4 MiB, 128 ms | 48.0 MiB, 112 ms |
+| Codex | 56.1 MiB, 828 ms | 59.7 MiB, 462 ms | 90.9 MiB, 356 ms |
+| Pi | 67.2 MiB, 654 ms | 76.5 MiB, 712 ms | 82.6 MiB, 820 ms |
+| Pi Durable | 79.6 MiB, 274 ms | 87.5 MiB, 310 ms | 124.5 MiB, 264 ms |
+| OpenCode | 273.6 MiB, 2,648 ms | 273.4 MiB, 2,752 ms | 295.0 MiB, 2,979 ms |
+| eve | 244.5 MiB, 875 ms | 286.5 MiB, 983 ms | 384.0 MiB, 1,068 ms |
 
 Each cell is memory per agent and CPU per turn.
 
-- **By default Borril does not get this far.** It compacts a conversation at 128,000 tokens, and in the background from 115,200, unless `compact_at_tokens` is raised. The default was 111,616 when this was measured. With 500,000 tokens written, 20 agents on default settings sent about 54,000 per call and used 2.3 MiB each.
-- **A single fx agent holds a long history in less memory than Borril,** and uses more CPU per turn for it. fx was not measured with many long conversations.
+- **By default Borril does not get this far.** It compacts a conversation at 128,000 tokens, and in the background from 115,200, unless `compact_at_tokens` is raised. With 500,000 tokens written, 20 agents on default settings sent about 54,000 per call and used 2.8 MiB each.
+- **A single fx agent holds a long history in less memory than Borril.** fx was not measured with many long conversations.
 - **Many small messages cost more than a few large ones.** The histories consist of 25,000-token messages, except in the row with small messages, which has 1,000-token messages and up to 568,000 tokens. That is the closest to a real conversation. Adding a message did not get slower as the history grew.
 - **Resending is the case to watch.** Borril continues an OpenAI response, so each call carries only new messages. Providers without that feature get the whole history, about 2 MB per call at 500,000 tokens. That traffic, not Borril's CPU, is what a busy server will notice first.
 - **Waking up is fast.** An unloaded agent with 500,000 tokens reached its first model call in 31 ms, against 21 ms when it was still loaded. This was timed once.
-- **The gap to the Codex app-server closes.** At 500,000 tokens in large messages it used 1.2 to 2 times the memory of Borril and 1.2 to 1.4 times the CPU, without sandboxing its commands. It was not measured with small messages.
+- **The gap to the Codex app-server narrows.** At 500,000 tokens in large messages it used 1.2 to 2.1 times the memory of Borril and 1.3 to 1.5 times the CPU, without sandboxing its commands. It was not measured with small messages.
 
 ## Fixed since the 1.1.2 measurements
 
@@ -139,6 +164,6 @@ The SIGKILL test was repeated with 100 finished, 100 blocked and 100 queued turn
 - **Features.** Codex, OpenCode and Pi are complete coding agents with longer prompts and more tools. The Borril host is a small one with a sandboxed shell and file tools.
 - **Durability.** Borril synced every commit to disk. Pi Durable's SQLite storage uses `synchronous = NORMAL`, which is cheaper and can lose the last commits in a power failure.
 - **TLS.** The simulator speaks plain HTTP. Real providers add encryption cost to every harness.
-- **Repetition.** Most rows with several agents are one run. The [methodology](methodology.md#limits-of-the-measurements) lists what that means for the numbers.
+- **Repetition.** Each row is one run. The [methodology](methodology.md#limits-of-the-measurements) lists what that means for the numbers.
 
 [`measurements.json`](measurements.json) holds the figures of every run named here. The raw samples stay on the machine that measured them, in `benchmark/.results/`.

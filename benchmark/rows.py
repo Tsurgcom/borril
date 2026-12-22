@@ -2,6 +2,20 @@
 
 Row = tuple[str, int, list[str]]
 
+LONG_ENOUGH = {
+    "borril": {200: 60, 400: 60, 800: 65, 1400: 80, 2000: 100, 2600: 130},
+    "pi-durable": {200: 60, 400: 120, 800: 190, 1000: 240},
+    "codex-server": {200: 70, 400: 120, 800: 240},
+    "fx": {200: 60, 400: 65, 800: 120, 1200: 190},
+    "eve": {200: 130, 400: 220},
+}
+
+
+def microvm_row(harness: str, agents: int) -> Row:
+    options = ["--seconds", "60", "--ramp-s", "8" if agents > 1 else "0"]
+    return f"{harness}-microvm", agents, options
+
+
 FLEET: dict[str, Row] = {
     "borril-1": ("borril", 1, ["--seconds", "65", "--ramp-s", "0"]),
     "borril-100": ("borril", 100, ["--seconds", "45", "--ramp-s", "10"]),
@@ -27,24 +41,32 @@ FLEET: dict[str, Row] = {
     "fx-1": ("fx", 1, ["--seconds", "65", "--ramp-s", "0"]),
     "fx-100": ("fx", 100, ["--seconds", "45", "--ramp-s", "10"]),
     "eve-1": ("eve", 1, ["--seconds", "65", "--ramp-s", "0"]),
-    "eve-100": ("eve", 100, ["--seconds", "45", "--ramp-s", "10"]),
+    "eve-100": ("eve", 100, ["--seconds", "75", "--ramp-s", "10"]),
     "pi-durable-100": ("pi-durable", 100, ["--seconds", "45", "--ramp-s", "10"]),
-    "codex-server-100": ("codex-server", 100, ["--seconds", "35", "--ramp-s", "10"]),
+    "codex-server-100": ("codex-server", 100, ["--seconds", "60", "--ramp-s", "10"]),
     **{
-        f"{harness}-{agents}": (harness, agents, options)
-        for harness in ["borril", "pi-durable", "codex-server", "fx", "eve"]
-        for agents, options in [
-            (10, ["--seconds", "50", "--ramp-s", "3"]),
-            (200, ["--seconds", "45", "--ramp-s", "12"]),
-            (400, ["--seconds", "40", "--ramp-s", "16"]),
-            (800, ["--seconds", "35", "--ramp-s", "16"]),
-            (1000, ["--seconds", "35", "--ramp-s", "16"]),
-            (1400, ["--seconds", "40", "--ramp-s", "20"]),
-        ]
+        f"{harness}-10": (harness, 10, ["--seconds", "50", "--ramp-s", "3"])
+        for harness in LONG_ENOUGH
     },
-    "codex-microvm-1": ("codex-microvm", 1, ["--seconds", "60", "--ramp-s", "0"]),
-    "codex-microvm-12": ("codex-microvm", 12, ["--seconds", "40", "--ramp-s", "8"]),
-    "codex-microvm-13": ("codex-microvm", 13, ["--seconds", "40", "--ramp-s", "8"]),
+    **{
+        f"{harness}-{agents}": (
+            harness,
+            agents,
+            ["--seconds", str(seconds), "--ramp-s", "12" if agents == 200 else "16"],
+        )
+        for harness, sizes in LONG_ENOUGH.items()
+        for agents, seconds in sizes.items()
+    },
+    **{
+        f"{harness}-microvm-1": microvm_row(harness, 1)
+        for harness in ("codex", "opencode", "pi", "pi-durable", "fx", "eve")
+    },
+}
+
+MICROVM_SIZES = {
+    f"{harness}-microvm-{agents}": microvm_row(harness, agents)
+    for harness in ("codex", "opencode", "pi", "pi-durable", "fx", "eve")
+    for agents in range(2, 41)
 }
 
 FILL_TOKENS = 25_000
@@ -109,5 +131,9 @@ for agents in (1, 20):
             small,
         )
 
-ROWS = {**FLEET, **CONTEXT}
-SUITES = {"fleet": list(FLEET), "context": list(CONTEXT), "all": list(ROWS)}
+SUITES = {
+    "fleet": [*FLEET, *MICROVM_SIZES],
+    "context": list(CONTEXT),
+}
+DEFAULT_ROWS = {"fleet": list(FLEET), "context": list(CONTEXT)}
+ROWS = {**FLEET, **MICROVM_SIZES, **CONTEXT}

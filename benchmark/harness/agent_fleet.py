@@ -1,10 +1,11 @@
 """Runs a fleet of other coding agents on the workload of `fleet_host`, for `fleet.py`.
 
 `codex`, `opencode`, `pi` and `fx` start one command-line process per turn and agent, resuming the
-agent's own session, with no isolation. `codex-microvm` gives every agent its own microsandbox
-VM with Codex inside. `codex-server` shares one `codex app-server` between all agents, also
-with no isolation between them. `eve` shares one self-hosted
-`eve start` server the same way.
+agent's own session, with no isolation. `codex-server` shares one `codex app-server` between all
+agents, also with no isolation between them. `eve` shares one self-hosted `eve start` server the
+same way. With `-microvm` added, every agent gets its own microsandbox VM with the harness inside,
+from the images that `benchmark/microvm_images.py` builds. `fx` accepts plain HTTP only on
+localhost, so its VM forwards a local port to the model.
 
     python3 benchmark/harness/fleet.py --host 0.0.0.0 -- \\
         python3 benchmark/harness/agent_fleet.py codex-microvm --agents 8 --dir {dir}
@@ -33,7 +34,7 @@ check_for_update_on_startup = false
 enabled = false
 [model_providers.sim]
 name = "sim"
-base_url = "http://127.0.0.1:%d/v1"
+base_url = "%s"
 wire_api = "responses"
 env_key = "SIM_KEY"
 """
@@ -42,28 +43,35 @@ env_key = "SIM_KEY"
 OUTPUT_TOKENS = 128_000
 CODEX_LONG_MODEL = "gpt-6.2-sol"
 CODEX_LONG_WINDOW = 872_000
+VM = "-microvm"
+VM_HOST = "host.microsandbox.internal"
+VM_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+VM_SCRIPTS = {
+    "pi-durable": ("pi_durable_fleet.mjs", "/opt/pi-durable/fleet.mjs"),
+    "eve": ("agent_fleet.py", "/opt/agent_fleet.py"),
+}
 
 
-def codex_config(port: int, window: int) -> str:
+def codex_config(url: str, window: int) -> str:
     if not window:
-        return CONFIG % port
+        return CONFIG % url
     window = min(window, CODEX_LONG_WINDOW)
     limit = window - OUTPUT_TOKENS
     sizes = (
         f"model_context_window = {window}\nmodel_auto_compact_token_limit = {limit}\n"
     )
-    return sizes + (CONFIG % port).replace("gpt-5.3-codex", CODEX_LONG_MODEL)
+    return sizes + (CONFIG % url).replace("gpt-5.3-codex", CODEX_LONG_MODEL)
 
 
-def pi_models(port: int, window: int) -> str:
-    provider: dict[str, object] = {"baseUrl": f"http://127.0.0.1:{port}/v1"}
+def pi_models(url: str, window: int) -> str:
+    provider: dict[str, object] = {"baseUrl": url}
     if window:
         provider["modelOverrides"] = {"gpt-5.5": {"contextWindow": window}}
     return json.dumps({"providers": {"openai": provider}})
 
 
-def opencode_config(port: int, window: int) -> str:
-    options = {"baseURL": f"http://127.0.0.1:{port}/v1", "apiKey": "x"}
+def opencode_config(url: str, window: int) -> str:
+    options = {"baseURL": url, "apiKey": "x"}
     provider: dict[str, object] = {"options": options}
     if window:
         limit = {"context": window, "input": window - OUTPUT_TOKENS}
@@ -74,11 +82,11 @@ def opencode_config(port: int, window: int) -> str:
     )
 
 
-def fx_settings(port: int, window: int) -> str:
+def fx_settings(url: str, window: int) -> str:
     sizes = {"context_window": window or 1_050_000, "max_output_tokens": OUTPUT_TOKENS}
     connection = {
         "protocol": "openai-responses",
-        "base_url": f"http://127.0.0.1:{port}/v1",
+        "base_url": url,
         "auth": {"type": "bearer", "env": "SIM_KEY"},
         "model_metadata": {"gpt-5.5": {**sizes, "supports_tool_use": True}},
     }
@@ -127,29 +135,37 @@ class Fleet:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
         self.dir = Path(args.dir)
+        self.harness = args.mode.removesuffix(VM)
+        self.vm = args.mode.endswith(VM)
+        forwarded = self.harness == "fx"
+        host = VM_HOST if self.vm and not forwarded else args.model_host
+        self.url = f"http://{host}:{args.port}/v1"
         self.latencies: list[float] = []
         self.failures: collections.Counter[str] = collections.Counter()
         self.create_ms: list[float] = []
 
-    def env(self, n: int) -> dict[str, str]:
+    def home(self, n: int) -> Path:
         home = self.dir / f"home-{n}"
         home.mkdir(exist_ok=True)
-        port, window = self.args.port, self.args.window
-        (home / "config.toml").write_text(codex_config(port, window))
-        (home / "models.json").write_text(pi_models(port, window))
+        url, window = self.url, self.args.window
+        (home / "config.toml").write_text(codex_config(url, window))
+        (home / "models.json").write_text(pi_models(url, window))
         fx = home / ".fx/settings.json"
         fx.parent.mkdir(exist_ok=True)
-        fx.write_text(fx_settings(port, window))
+        fx.write_text(fx_settings(url, window))
         opencode = home / ".config/opencode/opencode.json"
         opencode.parent.mkdir(parents=True, exist_ok=True)
-        opencode.write_text(opencode_config(port, window))
+        opencode.write_text(opencode_config(url, window))
+        return home
+
+    def env(self, home: str, path: str = "/usr/bin") -> dict[str, str]:
         return {
-            "PATH": "/usr/bin",
-            "HOME": str(home),
-            "CODEX_HOME": str(home),
+            "PATH": path,
+            "HOME": home,
+            "CODEX_HOME": home,
             "SIM_KEY": "x",
             "OPENAI_API_KEY": "x",
-            "PI_CODING_AGENT_DIR": str(home),
+            "PI_CODING_AGENT_DIR": home,
             "PI_OFFLINE": "1",
             "OPENCODE_DISABLE_AUTOUPDATE": "1",
             "OPENCODE_DISABLE_MODELS_FETCH": "1",
@@ -162,7 +178,7 @@ class Fleet:
         message = self.message(turn)
         resume = ["-c"] if turn else []
         model = "openai/gpt-5.5"
-        match self.args.mode:
+        match self.harness:
             case "pi":
                 return ["/usr/bin/pi", "-p", *resume, "--model", model, message]
             case "fx":
@@ -226,7 +242,7 @@ class Fleet:
     async def process_user(self, n: int, until: float) -> None:
         work = self.dir / f"work-{n}"
         work.mkdir(exist_ok=True)
-        env = self.env(n)
+        env = self.env(str(self.home(n)))
         for turn in self.turns(until):
             sent = time.monotonic()
             command = self.turn_command(turn)
@@ -243,29 +259,79 @@ class Fleet:
         env = self.msb_env()
         name = f"{self.args.prefix}-{n}"
         started = time.monotonic()
+        copies = ["--copy-dir", f"{self.home(n)}:/agent"]
+        if self.harness in VM_SCRIPTS:
+            script, target = VM_SCRIPTS[self.harness]
+            source = Path(__file__).resolve().with_name(script)
+            copies += ["--copy-file", f"{source}:{target}"]
         code, tail = await self.run(
-            msb, "create", self.args.image, "--pull", "never", "--name", name,
-            "-c", "1", "-m", self.args.vm_memory, "--net", "public,host",
+            msb, "create", f"borril-bench/{self.harness}:bench", "--pull", "never",
+            "--name", name, "-c", "1", "-m", self.args.vm_memory,
+            "--net", "public,host", *copies,
             env=env,
         )  # fmt: skip
         if code:
             self.failures[f"create: {tail}"] += 1
             return
         self.create_ms.append((time.monotonic() - started) * 1000)
-        for turn in self.turns(until):
-            sent = time.monotonic()
-            url = f"http://host.microsandbox.internal:{self.args.port}/v1"
-            command = [msb, "exec", name, "--env", "SIM_KEY=x", "--", "codex"]
-            command += ["-c", f'model_providers.sim.base_url="{url}"']
-            command += self.exec_command(turn)
-            await self.record(n, turn, sent, *await self.run(*command, env=env))
+        if self.harness == "fx":
+            port = self.args.port
+            relay = [f"TCP-LISTEN:{port},fork,reuseaddr,bind=127.0.0.1"]
+            relay += [f"TCP:{VM_HOST}:{port}"]
+            await self.run(msb, "exec", "-d", name, "--", "socat", *relay, env=env)
+        enter = [msb, "exec", name, "--workdir", "/work"]
+        for key, value in self.env("/agent", VM_PATH).items():
+            enter += ["--env", f"{key}={value}"]
+        if self.harness in VM_SCRIPTS:
+            await self.vm_server(n, [*enter, "--"], env, until)
+        else:
+            for turn in self.turns(until):
+                sent = time.monotonic()
+                command = [*enter, "--", *self.turn_command(turn)]
+                await self.record(n, turn, sent, *await self.run(*command, env=env))
         await self.run(msb, "stop", name, env=env)
+        await self.run(msb, "remove", name, env=env)
+
+    async def vm_server(
+        self, n: int, enter: list[str], env: dict[str, str], until: float
+    ) -> None:
+        """Runs a one-agent fleet inside the VM, which prints its turns as they end."""
+        options = ["--agents", "1", "--ramp-s", "0", "--dir", "/work"]
+        options += ["--seconds", str(max(1, until - time.monotonic()))]
+        options += ["--turns-log", "/dev/stdout"]
+        script = VM_SCRIPTS[self.harness][1]
+        if self.harness == "pi-durable":
+            command = ["node", script, *options, "--base-url", self.url]
+        else:
+            command = ["python3", script, "eve", *options, "--eve-app", "/opt/eve"]
+            command += ["--model-host", VM_HOST, "--port", str(self.args.port)]
+        proc = await asyncio.create_subprocess_exec(
+            *enter,
+            *command,
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        assert proc.stdout
+        tail = ""
+        async for raw in proc.stdout:
+            text = raw.decode(errors="replace").strip()
+            tail = (tail + text)[-300:]
+            line = json.loads(text) if text.startswith("{") else {}
+            if "sent_ms" in line:
+                sent = time.monotonic() - (line["ended_ms"] - line["sent_ms"]) / 1000
+                failure = line["failure"]
+                code = int(failure is not None)
+                await self.record(n, line["turn"], sent, code, str(failure))
+        if await proc.wait():
+            self.failures[f"fleet in the VM: {tail}"] += 1
 
     async def server(self, until: float) -> None:
         proc = await asyncio.create_subprocess_exec(
             self.args.codex,
             "app-server",
-            env=self.env(0),
+            env=self.env(str(self.home(0))),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             limit=1 << 26,
@@ -338,10 +404,10 @@ class Fleet:
             probe.bind(("127.0.0.1", 0))
             http = Http(probe.getsockname()[1])
         env = {
-            "PATH": "/usr/bin",
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
             "HOME": str(self.dir),
             "BENCH_DIR": str(self.dir),
-            "SIM_URL": f"http://127.0.0.1:{self.args.port}/v1",
+            "SIM_URL": self.url,
             "EVE_TELEMETRY_DISABLED": "1",
         }
         if self.args.window:
@@ -419,7 +485,7 @@ class Fleet:
 
             async def one(n: int) -> None:
                 await asyncio.sleep(self.args.ramp_s * n / self.args.agents)
-                if self.args.mode == "codex-microvm":
+                if self.vm:
                     await self.microvm_user(n, until)
                 else:
                     await self.process_user(n, until)
@@ -462,8 +528,11 @@ if __name__ == "__main__":
             "pi",
             "fx",
             "eve",
-            "codex-microvm",
             "codex-server",
+            *(
+                f"{harness}{VM}"
+                for harness in ("codex", "opencode", "pi", "pi-durable", "fx", "eve")
+            ),
         ],
     )
     parser.add_argument("--agents", type=int, default=4)
@@ -474,10 +543,10 @@ if __name__ == "__main__":
     parser.add_argument("--turns-log")
     parser.add_argument("--dir", required=True)
     parser.add_argument("--port", type=int, default=8100)
+    parser.add_argument("--model-host", default="127.0.0.1")
     parser.add_argument("--codex", default="/usr/lib/openai-codex/bin/codex")
     parser.add_argument("--fx", default="target/bench-fx/bin/fx")
     parser.add_argument("--eve-app", default="target/bench-eve")
-    parser.add_argument("--image", default="borril-bench/codex:0.179.0")
     parser.add_argument("--msb-home", default="target/bench-msb")
     parser.add_argument("--vm-memory", default="512M")
     parser.add_argument("--prefix", default=f"vm{os.getpid()}")
