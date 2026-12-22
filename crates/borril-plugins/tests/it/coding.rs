@@ -988,6 +988,7 @@ async fn a_finished_background_command_reaches_the_model_as_a_system_notice() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bash_says_so_when_the_os_sandbox_is_unavailable() {
     let dir = TempDir::new();
@@ -1633,10 +1634,11 @@ async fn plan_mode_runs_bash_read_only_in_the_os_sandbox() {
 
 #[tokio::test]
 async fn plan_mode_asks_before_bash_runs_without_the_os_sandbox() {
-    for sandbox in [
-        None,
-        Some(OsSandbox::new().bwrap_path("/nonexistent/bwrap")),
-    ] {
+    let mut sandboxes = vec![None];
+    if cfg!(target_os = "linux") {
+        sandboxes.push(Some(OsSandbox::new().bwrap_path("/nonexistent/bwrap")));
+    }
+    for sandbox in sandboxes {
         let dir = TempDir::new();
         let mut plugin = CodingPlugin::new(dir.proj());
         if let Some(sandbox) = sandbox.clone() {
@@ -2325,4 +2327,103 @@ async fn multi_edit_lines_batches_ranges_and_chains_rev() {
         dir.get("src/lib.rs"),
         "fn a2() {}\nfn c() {}\nfn d2() {}\nfn e2() {}\nfn f2() {}\n"
     );
+}
+
+#[cfg(target_os = "macos")]
+mod seatbelt {
+    use super::*;
+
+    #[tokio::test]
+    async fn seatbelt_keeps_the_project_writable_and_the_rest_read_only() {
+        let dir = TempDir::new();
+        dir.put(".git/hooks/README", "hooks\n");
+        let outside = dir.outside().join("escape.txt");
+        let command = format!(
+            "echo in > inside.txt; echo out > {}; g=.gi; echo x > ${{g}}t/hooks/pre-commit; \
+             echo scratch > \"$TMPDIR/s\" && cat \"$TMPDIR/s\"; echo done",
+            outside.display()
+        );
+        let run = run(
+            CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new()),
+            PermissionMode::AllowAll,
+            &[],
+            vec![vec![("c", "bash", json!({ "command": command }))]],
+        )
+        .await;
+        let out = ok(&run.requests, "c");
+        assert_eq!(out["sandboxed"], true, "{out}");
+        let text = out["output"].as_str().unwrap();
+        assert!(text.contains("scratch") && text.contains("done"), "{text}");
+        assert_eq!(dir.get("inside.txt"), "in\n");
+        assert!(!outside.exists());
+        assert!(!dir.proj().join(".git/hooks/pre-commit").exists());
+    }
+
+    #[tokio::test]
+    async fn seatbelt_hides_a_secret_file_from_an_unapproved_command() {
+        let dir = TempDir::new();
+        dir.put(".env", "A_SECRET=topsecretvalue\n");
+        let run = run(
+            CodingPlugin::new(dir.proj())
+                .secret_path("**/.env*")
+                .os_sandbox(OsSandbox::new()),
+            PermissionMode::AllowAll,
+            &[],
+            vec![vec![(
+                "c",
+                "bash",
+                json!({ "command": "f=.e; f=${f}nv; cat $f; echo done" }),
+            )]],
+        )
+        .await;
+        let out = ok(&run.requests, "c");
+        assert_eq!(out["sandboxed"], true, "{out}");
+        let text = out.to_string();
+        assert!(text.contains("done"), "{text}");
+        assert!(!text.contains("topsecretvalue"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn seatbelt_refuses_the_network_and_the_terminal() {
+        let dir = TempDir::new();
+        let command = "if /usr/bin/nc -z -G 3 1.1.1.1 443 2>/dev/null; then echo net-open; \
+                       else echo net-closed; fi; if : > /dev/tty 2>/dev/null; then echo tty-open; \
+                       else echo tty-closed; fi";
+        let run = run(
+            CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new()),
+            PermissionMode::AllowAll,
+            &[],
+            vec![vec![("c", "bash", json!({ "command": command }))]],
+        )
+        .await;
+        let out = ok(&run.requests, "c");
+        assert_eq!(out["sandboxed"], true, "{out}");
+        let text = out["output"].as_str().unwrap();
+        assert!(text.contains("net-closed"), "{text}");
+        assert!(text.contains("tty-closed"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn plan_mode_keeps_the_project_read_only_under_seatbelt() {
+        let dir = TempDir::new();
+        dir.put("a.txt", "one\n");
+        let run = run(
+            CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new()),
+            PermissionMode::Plan,
+            &["bash"],
+            vec![vec![(
+                "c",
+                "bash",
+                json!({ "command": "cat a.txt; echo two > a.txt; echo done" }),
+            )]],
+        )
+        .await;
+        let out = ok(&run.requests, "c");
+        assert_eq!(out["sandboxed"], true, "{out}");
+        assert!(
+            out["output"].as_str().unwrap().starts_with("one\n"),
+            "{out}"
+        );
+        assert_eq!(dir.get("a.txt"), "one\n");
+    }
 }

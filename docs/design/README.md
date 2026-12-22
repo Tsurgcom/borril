@@ -91,6 +91,7 @@ Credential masking, secret-flow checks, sandboxed commands, project tools and ch
 - [File checkpoints are restored only when asked](secrets-and-sandbox.md#file-checkpoints-are-restored-only-when-asked)
 - [Python runs in a pure-Rust interpreter with no host access](secrets-and-sandbox.md#python-runs-in-a-pure-rust-interpreter-with-no-host-access)
 - [Each Python call runs in a killable worker process](secrets-and-sandbox.md#each-python-call-runs-in-a-killable-worker-process)
+- [macOS uses Seatbelt for project commands and has no `sandbox` plugin](secrets-and-sandbox.md#macos-uses-seatbelt-for-project-commands-and-has-no-sandbox-plugin)
 
 ## [Prompts and tools](tools-and-prompts.md)
 

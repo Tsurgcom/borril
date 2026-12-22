@@ -9,6 +9,7 @@ mod output;
 pub mod process;
 pub mod python;
 pub mod sandbox;
+pub mod seatbelt;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 pub mod web;

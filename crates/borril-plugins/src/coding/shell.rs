@@ -3,6 +3,7 @@ use crate::output::{
     self, MAX_PARTIAL_LINE, ProgressMasker, StreamMasker, after_newline, progress_chunk, tail,
 };
 use crate::process::kill_group;
+use crate::seatbelt;
 use borril_kernel::{OnSteerPolicy, PendingInteraction};
 use borril_runtime::{NoticeSink, ProgressSink, ToolCx, ToolDetail, ToolError, ToolOutput};
 use serde_json::{Value, json};
@@ -24,8 +25,12 @@ const REMEMBERED_EVICTIONS: usize = 256;
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const DRAIN_GRACE: Duration = Duration::from_secs(2);
 
-/// The optional OS sandbox for `bash`: bubblewrap with the project writable and everything
-/// else read-only.
+/// The optional OS sandbox for `bash`: the project writable and everything else read-only.
+///
+/// On Linux it runs commands under bubblewrap. On macOS, an experimental port, it runs them
+/// under `sandbox-exec` with a Seatbelt profile ([`crate::seatbelt`]) that refuses the same
+/// writes, reads of secret files and network access, but cannot give a command its own
+/// process, IPC or host name space, and makes hidden files unreadable rather than empty.
 #[derive(Clone, Debug)]
 pub struct OsSandbox {
     pub(crate) network: bool,
@@ -50,6 +55,8 @@ impl OsSandbox {
     }
 
     /// Sets the `bwrap` executable, by path or by name to look up on `PATH`.
+    ///
+    /// macOS always uses `/usr/bin/sandbox-exec` and ignores it.
     pub fn bwrap_path(mut self, path: impl Into<PathBuf>) -> Self {
         self.bwrap = path.into();
         self
@@ -82,24 +89,35 @@ impl OsSandbox {
             .collect()
     }
 
-    /// Checks that bubblewrap is installed and can create a sandbox here, and returns the
-    /// `bwrap` it found.
+    /// Checks that the sandbox can run here, and returns the program that runs it: `bwrap`
+    /// on Linux, `sandbox-exec` on macOS.
     ///
     /// `bash` runs this check before its first command; a host calls it to tell the user
     /// up front whether commands will be sandboxed.
     ///
     /// # Errors
     ///
-    /// Returns why commands would run without the sandbox: `bwrap` is missing, can't start,
-    /// or can't create the namespaces it needs.
+    /// Returns why commands would run without the sandbox: the program is missing, can't
+    /// start, or can't create the namespaces or apply the profile it needs.
     pub async fn check(&self) -> Result<PathBuf, String> {
-        let bwrap = self.found()?;
-        let args: Vec<OsString> = bwrap::PROBE_ARGS.iter().map(OsString::from).collect();
-        let result = bwrap::run_probe(&bwrap, &args, false).await;
-        probe_outcome(bwrap, result)
+        let program = self.found()?;
+        let args = probe_args();
+        let result = bwrap::run_probe(&program, &args, false).await;
+        probe_outcome(program, result)
     }
 
     fn found(&self) -> Result<PathBuf, String> {
+        if cfg!(target_os = "macos") {
+            let program = PathBuf::from(seatbelt::SANDBOX_EXEC);
+            return if program.is_file() {
+                Ok(program)
+            } else {
+                Err(format!("{} was not found", seatbelt::SANDBOX_EXEC))
+            };
+        }
+        if !cfg!(target_os = "linux") {
+            return Err("this system has neither bubblewrap nor Seatbelt".into());
+        }
         bwrap::find(&self.bwrap).ok_or_else(|| {
             format!(
                 "bubblewrap was not found at '{}'; install it (apt install bubblewrap, \
@@ -110,25 +128,49 @@ impl OsSandbox {
     }
 
     pub(crate) fn check_blocking(&self) -> Result<PathBuf, String> {
-        let bwrap = self.found()?;
-        let args: Vec<OsString> = bwrap::PROBE_ARGS.iter().map(OsString::from).collect();
-        let result = bwrap::run_probe_blocking(&bwrap, &args);
-        probe_outcome(bwrap, result)
+        let program = self.found()?;
+        let args = probe_args();
+        let result = bwrap::run_probe_blocking(&program, &args);
+        probe_outcome(program, result)
     }
 }
 
+fn probe_args() -> Vec<OsString> {
+    if !cfg!(target_os = "macos") {
+        return bwrap::PROBE_ARGS.iter().map(OsString::from).collect();
+    }
+    let tmp = std::env::temp_dir();
+    let policy = seatbelt::Policy {
+        writable: vec![tmp.clone()],
+        read_only: vec![tmp.join("borril-probe-read-only")],
+        hidden: vec![tmp.join("borril-probe-hidden")],
+        network: true,
+        local_sockets: false,
+    };
+    ["-p".into(), policy.profile().into(), "/usr/bin/true".into()].to_vec()
+}
+
 fn probe_outcome(
-    bwrap: PathBuf,
+    program: PathBuf,
     result: Result<bwrap::ProbeOutput, ProbeError>,
 ) -> Result<PathBuf, String> {
+    let name = if cfg!(target_os = "macos") {
+        "sandbox-exec"
+    } else {
+        "bubblewrap"
+    };
     match result {
-        Ok(out) if out.status.success() => Ok(bwrap),
+        Ok(out) if out.status.success() => Ok(program),
+        Ok(out) if cfg!(target_os = "macos") => Err(format!(
+            "sandbox-exec could not apply the Seatbelt profile ({})",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
         Ok(out) => Err(format!(
             "bubblewrap could not create a sandbox ({}); it needs unprivileged user namespaces",
             String::from_utf8_lossy(&out.stderr).trim()
         )),
-        Err(ProbeError::Spawn(e)) => Err(format!("bubblewrap could not start: {e}")),
-        Err(ProbeError::TimedOut) => Err("bubblewrap did not start in time".into()),
+        Err(ProbeError::Spawn(e)) => Err(format!("{name} could not start: {e}")),
+        Err(ProbeError::TimedOut) => Err(format!("{name} did not start in time")),
     }
 }
 
@@ -213,6 +255,49 @@ impl Drop for EmptyFile {
     }
 }
 
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            dir: std::env::temp_dir().join(format!("borril-sandbox-{}", uuid::Uuid::new_v4())),
+        }
+    }
+
+    fn path(&self) -> PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        let _ = builder.create(&self.dir);
+        for &(_, inside) in SANDBOX_TMP_DIRS {
+            if let Ok(rest) = Path::new(inside).strip_prefix(SANDBOX_TMP_BASE) {
+                let _ = builder.create(self.dir.join(rest));
+            }
+        }
+        self.dir.clone()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn relocate_scratch(env: Vec<(OsString, OsString)>, scratch: &Path) -> Vec<(OsString, OsString)> {
+    env.into_iter()
+        .map(|(name, value)| {
+            let moved = Path::new(&value)
+                .strip_prefix(SANDBOX_TMP_BASE)
+                .ok()
+                .map(|rest| scratch.join(rest).into_os_string());
+            (name, moved.unwrap_or(value))
+        })
+        .collect()
+}
+
 fn git_dirs(root: &Path) -> Vec<PathBuf> {
     let Some(dot_git) = root
         .ancestors()
@@ -242,6 +327,7 @@ fn git_dirs(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+const SANDBOX_TMP_BASE: &str = "/tmp/borril-sandbox";
 const SANDBOX_TMP_DIRS: &[(&str, &str)] = &[
     ("TMPDIR", "/tmp/borril-sandbox/tmp"),
     ("XDG_CACHE_HOME", "/tmp/borril-sandbox/cache"),
@@ -493,6 +579,7 @@ pub(crate) struct Shell {
     counter: AtomicU64,
     probed: OnceCell<Result<PathBuf, String>>,
     empty: EmptyFile,
+    scratch: Scratch,
 }
 
 impl Drop for Shell {
@@ -547,6 +634,7 @@ impl Shell {
             counter: AtomicU64::new(0),
             probed: OnceCell::new_with(probed),
             empty: EmptyFile::new(),
+            scratch: Scratch::new(),
         }
     }
 
@@ -675,6 +763,57 @@ impl Shell {
         args
     }
 
+    fn seatbelt_policy(
+        &self,
+        sandbox: &OsSandbox,
+        command: &str,
+        cx: &SandboxCall,
+        env: &[(OsString, OsString)],
+    ) -> seatbelt::Policy {
+        let writable = sandbox.mounted_writable();
+        let mut policy = seatbelt::Policy {
+            writable: vec![self.scratch.path(), PathBuf::from("/tmp")],
+            read_only: self
+                .protected
+                .iter()
+                .filter(|p| p.exists())
+                .cloned()
+                .collect(),
+            hidden: Vec::new(),
+            network: sandbox.network && !cx.plan_mode,
+            local_sockets: !hides_bus(cx.approved_by_person),
+        };
+        if !cx.plan_mode {
+            policy.writable.push(self.root.clone());
+            policy.writable.extend(writable.iter().cloned());
+        }
+        if hides_bus(cx.approved_by_person) {
+            policy.hidden.extend(runtime_dirs(env, &self.root));
+            policy.hidden.extend(super::sealed::session_bus_paths(env));
+        }
+        policy
+            .hidden
+            .extend(self.sealed.masks().into_iter().map(|(path, _)| path));
+        if cx.approved_by_person {
+            return policy;
+        }
+        policy.read_only.extend(git_dirs(&self.root));
+        policy.read_only.extend(self.guarded.iter().cloned());
+        let shown: Vec<String> = if cx.approved {
+            self.reads(command)
+        } else {
+            Vec::new()
+        };
+        policy.hidden.extend(
+            self.secrets
+                .masks(&self.root)
+                .into_iter()
+                .map(|(path, _)| path)
+                .filter(|path| !shown.iter().any(|read| Path::new(read) == path)),
+        );
+        policy
+    }
+
     async fn command(
         &self,
         command: &str,
@@ -732,6 +871,14 @@ impl Shell {
             .map(|(s, _)| s.mounted_writable())
             .unwrap_or_default();
         let mut cmd = match sandbox {
+            Some((sandbox, program)) if cfg!(target_os = "macos") => {
+                let policy = self.seatbelt_policy(sandbox, command, call, &env);
+                let mut cmd = tokio::process::Command::new(program);
+                cmd.arg("-p")
+                    .arg(policy.profile())
+                    .args(["bash", "-c", command]);
+                cmd
+            }
             Some((sandbox, bwrap)) => {
                 let mut cmd = tokio::process::Command::new(bwrap);
                 let mut args = self.sandbox_args(sandbox, command, call, &env);
@@ -761,6 +908,11 @@ impl Shell {
                 call.plan_mode,
                 !hides_bus(call.approved_by_person),
             )
+        } else {
+            env_pairs
+        };
+        let env_pairs = if sandboxed && cfg!(target_os = "macos") {
+            relocate_scratch(env_pairs, &self.scratch.path())
         } else {
             env_pairs
         };
@@ -1264,6 +1416,57 @@ mod tests {
                 .any(|w| w[0] == "--ro-bind" && w[1] == "/")
         );
         let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
+    }
+
+    #[test]
+    fn the_seatbelt_policy_matches_the_bubblewrap_one() {
+        let (shell, key) = shell_with_secret();
+        std::fs::create_dir_all(shell.root.join(".git")).unwrap();
+        let policy_for = |plan_mode, approved, approved_by_person| {
+            shell.seatbelt_policy(
+                &OsSandbox::new().network(true),
+                "git push",
+                &SandboxCall {
+                    plan_mode,
+                    approved,
+                    approved_by_person,
+                },
+                &[],
+            )
+        };
+        let unasked = policy_for(false, false, false);
+        assert!(unasked.writable.contains(&shell.root));
+        assert!(unasked.writable.contains(&shell.scratch.path()));
+        assert!(unasked.hidden.contains(&key), "{unasked:?}");
+        assert!(unasked.read_only.contains(&shell.root.join(".git")));
+        assert!(unasked.network && !unasked.local_sockets);
+        let by_person = policy_for(false, true, true);
+        assert!(!by_person.hidden.contains(&key), "{by_person:?}");
+        assert!(by_person.read_only.is_empty());
+        assert!(by_person.local_sockets);
+        let plan = policy_for(true, false, false);
+        assert!(!plan.writable.contains(&shell.root));
+        assert!(!plan.network);
+        let profile = unasked.profile();
+        assert!(
+            profile.contains("(deny file-read* file-write*"),
+            "{profile}"
+        );
+        let _ = std::fs::remove_dir_all(shell.root.parent().unwrap());
+    }
+
+    #[test]
+    fn scratch_paths_move_into_the_scratch_directory() {
+        let scratch = std::path::Path::new("/private/var/folders/x/borril-sandbox-1");
+        let env = super::relocate_scratch(
+            vec![
+                ("TMPDIR".into(), "/tmp/borril-sandbox/tmp".into()),
+                ("HOME".into(), "/Users/me".into()),
+            ],
+            scratch,
+        );
+        assert_eq!(env[0].1, scratch.join("tmp").into_os_string());
+        assert_eq!(env[1].1, OsString::from("/Users/me"));
     }
 
     #[test]

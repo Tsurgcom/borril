@@ -47,6 +47,9 @@ const MAX_READ_BYTES: usize = 64 * 1024;
 const DEFAULT_READ_LINES: usize = 2000;
 const MAX_LIST_DEPTH: usize = 8;
 const COVERED_NOTEBOOK_TOOLS: &[&str] = &["read", "write", "edit", "list"];
+const UNSUPPORTED_PLATFORM: &str = "sandbox unavailable: the sandbox plugin isolates commands \
+     with bubblewrap and Linux namespaces, which this system doesn't have, so its bash runs \
+     only on Linux. The file tools still work. Commands are never run unsandboxed.";
 
 struct SandboxFileRoot {
     sandbox: Arc<Sandbox>,
@@ -917,6 +920,9 @@ impl Sandbox {
     }
 
     fn bwrap(&self) -> Result<PathBuf, ToolError> {
+        if !cfg!(target_os = "linux") {
+            return Err(ToolError::model(UNSUPPORTED_PLATFORM));
+        }
         let configured = &self.config.bwrap;
         bwrap::find(configured).ok_or_else(|| {
             ToolError::model(format!(

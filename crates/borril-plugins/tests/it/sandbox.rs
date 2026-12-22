@@ -342,6 +342,29 @@ async fn bash_stops_commands_that_time_out() {
     assert!(output.contains("stopped after 2 seconds"), "{output}");
 }
 
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn bash_refuses_to_run_outside_linux() {
+    let root = TempRoot::new();
+    let requests = run_turns(
+        SandboxPlugin::new(root.path()),
+        "u",
+        vec![vec![(
+            "run",
+            "bash",
+            json!({"command": "echo unsandboxed"}),
+        )]],
+    )
+    .await;
+    let (run, is_error) = result(&requests, "run");
+    assert!(is_error);
+    let text = run.to_string();
+    assert!(text.contains("runs only on Linux"), "{text}");
+    assert!(text.contains("never run unsandboxed"), "{text}");
+    assert!(!text.contains("unsandboxed\\n"), "{text}");
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bash_fails_clearly_without_bubblewrap() {
     let root = TempRoot::new();
@@ -363,6 +386,7 @@ async fn bash_fails_clearly_without_bubblewrap() {
     assert!(!text.contains("unsandboxed\\n"), "{text}");
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn bash_reports_a_bubblewrap_that_cannot_sandbox() {
     let root = TempRoot::new();
