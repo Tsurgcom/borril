@@ -176,12 +176,14 @@ pub fn load(term: &str, var: impl Fn(&str) -> Option<String>) -> Option<Terminfo
 }
 
 /// Whether the locale in `LC_ALL`, `LC_CTYPE` or `LANG`, the first one set, uses UTF-8.
+///
+/// With none of them set, as in many containers, the terminal is taken to use UTF-8.
 pub fn locale_is_utf8(var: impl Fn(&str) -> Option<String>) -> bool {
     ["LC_ALL", "LC_CTYPE", "LANG"]
         .into_iter()
         .filter_map(&var)
         .find(|value| !value.is_empty())
-        .is_some_and(|value| {
+        .is_none_or(|value| {
             let value = value.to_ascii_lowercase();
             value.contains("utf-8") || value.contains("utf8")
         })
@@ -580,16 +582,17 @@ mod tests {
             ("LC_ALL", "C"),
             ("LANG", "en_US.UTF-8")
         ])));
-        assert!(!locale_is_utf8(env(&[])));
+        assert!(locale_is_utf8(env(&[])));
         let none = |_: &str| None::<String>;
         let caps = Capabilities::detect(
             env(&[("TERM", "xterm-256color"), ("LANG", "en_US.UTF-8")]),
             |_| None,
         );
         assert!(caps.colors_256 && caps.charset == Charset::Unicode && caps.light.is_none());
-        let caps = Capabilities::detect(env(&[("TERM", "vt100"), ("COLORFGBG", "0;15")]), |_| {
-            Some(vt100())
-        });
+        let caps = Capabilities::detect(
+            env(&[("TERM", "vt100"), ("LANG", "C"), ("COLORFGBG", "0;15")]),
+            |_| Some(vt100()),
+        );
         assert!(!caps.colors_256 && matches!(caps.charset, Charset::Acs(_)));
         assert_eq!(caps.light, Some(true));
         assert_eq!(light_background("15;default;0"), Some(false));

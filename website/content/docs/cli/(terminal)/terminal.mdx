@@ -341,7 +341,7 @@ The default theme uses your terminal's own sixteen ANSI colours. To switch to a 
 
 `/theme` recolours the whole screen immediately, the conversation included.
 
-The input box's outline and placeholder use a muted colour from the theme, and typed text your terminal's own foreground. In a terminal whose locale is not UTF-8, lines are drawn with the terminal's alternate character set as its terminfo entry describes it, or with `+`, `-` and `|` when it has none, and other symbols such as `●` and `…` fall back to ASCII.
+The input box's outline and placeholder use a muted colour from the theme, and typed text your terminal's own foreground. With a locale set to something other than UTF-8, lines are drawn with the terminal's alternate character set as its terminfo entry describes it, or with `+`, `-` and `|` when it has none, and other symbols such as `●` and `…` fall back to ASCII.
 
 To set the theme at startup, pass `--theme`, set `BORRIL_THEME`, or set `theme` in the `[ui]` table of `borril.toml`. Each overrides the next.
 
