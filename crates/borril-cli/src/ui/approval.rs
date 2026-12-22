@@ -65,10 +65,8 @@ pub(super) fn approval_lines_inner(
     expand: bool,
     root: Option<&Path>,
 ) -> Vec<Line> {
-    let mut lines = vec![Line::new(
-        format!("? {}", clean_line(&interaction.prompt)),
-        Tone::Notice,
-    )];
+    let question = format!("? {}", clean_line(&interaction.prompt));
+    let mut lines = vec![Line::new(question, Tone::Notice).prose(2)];
     if is_plan_approval(interaction) {
         let plan = interaction
             .payload
@@ -100,7 +98,7 @@ pub(super) fn approval_lines_inner(
         }
         lines.push(Line::styled(header));
         for note in &preview.notes {
-            lines.push(Line::new(format!("    {note}"), Tone::Notice));
+            lines.push(Line::new(format!("    {note}"), Tone::Notice).prose(4));
         }
         for extra in &preview.extra {
             lines.push(Line::new(format!("    {extra}"), Tone::Dim));

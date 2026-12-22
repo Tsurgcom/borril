@@ -190,6 +190,15 @@ impl<W: Write> Ui<W> {
                         code: FailureCode::RecoveryRequired,
                         ..
                     } => self.show_recovery(),
+                    TurnOutcome::Failed {
+                        code: FailureCode::Cancelled,
+                        detail,
+                        ..
+                    } if self.opts.output == Output::Full
+                        && detail.starts_with("turn cancelled: ") =>
+                    {
+                        self.say("✗ interrupted", Tone::Notice);
+                    }
                     TurnOutcome::Failed { code, detail, .. } => {
                         self.say(format!("✗ {code:?}: {}", clean_line(&detail)), Tone::Error)
                     }

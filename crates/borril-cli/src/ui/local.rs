@@ -57,7 +57,7 @@ impl<W: Write> Ui<W> {
                 Style::default(),
             ));
         }
-        Line::styled(spans)
+        Line::styled(spans).prose(2)
     }
 
     pub(super) async fn show_turn_summary(&mut self) {

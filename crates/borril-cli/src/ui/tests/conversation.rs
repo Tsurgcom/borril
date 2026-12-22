@@ -831,6 +831,33 @@ async fn host_overrides_do_not_run_for_startup_or_read_only_commands_or_clear() 
 }
 
 #[tokio::test]
+async fn an_interrupted_turn_says_so_and_plain_output_keeps_the_detail() {
+    let detail = "turn cancelled: UserStop { scope: Tree }";
+    for (output, shown, hidden) in [
+        (Output::Full, "✗ interrupted", detail),
+        (
+            Output::Plain,
+            "✗ Cancelled: turn cancelled: UserStop { scope: Tree }",
+            "interrupted",
+        ),
+    ] {
+        let (mut ui, writer) = test_ui(output, 24);
+        ui.render(borril_runtime::AgentEvent::TurnFinished {
+            turn_id: "t1".into(),
+            outcome: borril_kernel::TurnOutcome::Failed {
+                code: borril_kernel::FailureCode::Cancelled,
+                detail: detail.into(),
+                usage: borril_kernel::TokenUsage::default(),
+            },
+        })
+        .await;
+        ui.screen.frame().unwrap();
+        let text = writer.text();
+        assert!(text.contains(shown) && !text.contains(hidden), "{text:?}");
+    }
+}
+
+#[tokio::test]
 async fn gate_failed_shows_diagnostics_and_the_last_draft() {
     let (mut ui, writer) = test_ui(Output::Plain, 24);
     ui.who = Some(crate::identity::Who {

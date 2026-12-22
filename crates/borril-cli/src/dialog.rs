@@ -15,6 +15,8 @@ use borril_kernel::{
     REJECT_OPTION,
 };
 
+const OPTION_INDENT: usize = 7;
+
 /// What answering a question did to a dialog.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
@@ -153,10 +155,8 @@ impl DialogView {
 
     /// The title and body, printed once when the dialog is shown.
     pub fn header(&self) -> Vec<Line> {
-        let mut lines = vec![Line::new(
-            format!("? {}", clean_line(&self.dialog.title)),
-            Tone::Notice,
-        )];
+        let title = format!("? {}", clean_line(&self.dialog.title));
+        let mut lines = vec![Line::new(title, Tone::Notice).prose(2)];
         if !self.dialog.body.trim().is_empty() {
             for line in Markdown::render(&self.dialog.body, None) {
                 lines.push(line.led_by(Span::new("  ", Style::default())));
@@ -205,7 +205,7 @@ impl DialogView {
                     Style::hue(Hue::Muted).dim(),
                 ));
             }
-            lines.push(Line::styled(spans));
+            lines.push(Line::styled(spans).prose(OPTION_INDENT));
         }
         lines
     }
@@ -225,10 +225,8 @@ impl DialogView {
         } else {
             String::new()
         };
-        let mut lines = vec![Line::new(
-            format!("  {number}{}", clean_line(&q.text)),
-            Tone::Plain,
-        )];
+        let question = format!("  {number}{}", clean_line(&q.text));
+        let mut lines = vec![Line::new(question, Tone::Plain).prose(2)];
         lines.extend(self.option_lines_at(index, cursor && index == self.question));
         lines
     }
