@@ -123,7 +123,7 @@ pub fn restore(output: Output, state: &ScreenState) {
 /// Enters raw mode again after [`restore`], such as when an external editor exits.
 ///
 /// Bracketed paste is enabled for plain output too, so a pasted block arrives as one paste
-/// instead of keys that could answer a prompt line by line. Rich output also enables keyboard
+/// instead of keys that could answer a prompt line by line. Full output also enables keyboard
 /// enhancement flags and mouse capture, so the wheel scrolls the transcript and a drag selects
 /// it; holding Shift, or Option on macOS, still selects with the terminal's own selection.
 /// Plain output writes no other escape sequences.
@@ -178,7 +178,7 @@ fn restore_escapes<W: Write>(out: &mut W, output: Output, title_shown: bool, alt
 
 impl RawTerminal {
     /// Enters raw mode with bracketed paste for both outputs and keyboard enhancement and mouse
-    /// capture for rich output, and makes a panic restore the terminal before its message is
+    /// capture for full output, and makes a panic restore the terminal before its message is
     /// printed.
     ///
     /// # Errors
@@ -221,7 +221,7 @@ pub fn output_for(no_color: Option<&str>, term: Option<&str>) -> Output {
     if no_color.is_some_and(|v| !v.is_empty()) || term == Some("dumb") {
         Output::Plain
     } else {
-        Output::Rich { color: true }
+        Output::Full
     }
 }
 
@@ -288,11 +288,8 @@ mod tests {
 
     #[test]
     fn dumb_terminals_and_no_color_get_plain_output() {
-        assert_eq!(
-            output_for(None, Some("xterm-256color")),
-            Output::Rich { color: true }
-        );
-        assert_eq!(output_for(Some(""), None), Output::Rich { color: true });
+        assert_eq!(output_for(None, Some("xterm-256color")), Output::Full);
+        assert_eq!(output_for(Some(""), None), Output::Full);
         assert_eq!(output_for(Some("1"), Some("xterm")), Output::Plain);
         assert_eq!(output_for(None, Some("dumb")), Output::Plain);
     }
@@ -317,22 +314,22 @@ mod tests {
     }
 
     #[test]
-    fn rich_output_enables_and_restores_terminal_modes_in_order() {
+    fn full_output_enables_and_restores_terminal_modes_in_order() {
         let mut setup = Vec::new();
-        enable_escapes(&mut setup, Output::Rich { color: true }).unwrap();
+        enable_escapes(&mut setup, Output::Full).unwrap();
         let setup = String::from_utf8(setup).unwrap();
         assert!(setup.contains("\x1b[?1000h"), "{setup:?}");
         assert!(setup.contains("\x1b[?2004h"), "{setup:?}");
         assert!(setup.contains("\x1b[>1u"), "{setup:?}");
 
         let mut normal = Vec::new();
-        restore_escapes(&mut normal, Output::Rich { color: true }, false, false);
+        restore_escapes(&mut normal, Output::Full, false, false);
         let normal = String::from_utf8(normal).unwrap();
         assert!(!normal.contains("\x1b]0;"), "{normal:?}");
         assert!(!normal.contains("\x1b[?1049l"), "{normal:?}");
 
         let mut full = Vec::new();
-        restore_escapes(&mut full, Output::Rich { color: true }, true, true);
+        restore_escapes(&mut full, Output::Full, true, true);
         let full = String::from_utf8(full).unwrap();
         let title = full.find(title_reset_sequence()).unwrap();
         let sync = full.find("\x1b[?2026l\x1b[0m\x1b[?25h").unwrap();

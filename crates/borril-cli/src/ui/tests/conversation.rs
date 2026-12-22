@@ -11,7 +11,7 @@ async fn a_new_conversation_syncs_its_model_into_the_status_bar_and_connect_prov
         .build()
         .await
         .unwrap();
-    let (mut ui, writer) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, writer) = test_ui(Output::Full, 24);
     ui.backend = Some(crate::link::Backend::Local(runtime.clone()));
     ui.template_id = Some("chat".into());
     ui.who = Some(crate::identity::Who {
@@ -278,7 +278,7 @@ async fn mixed_case_menu_choices_submit_canonical_ui_lines() {
         .build()
         .await
         .unwrap();
-    let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.who = Some(writable());
     ui.backend = Some(crate::link::Backend::Local(runtime.clone()));
     ui.session = Some(crate::link::Backend::Local(runtime).session("chat", "ada".into()));
@@ -293,7 +293,7 @@ async fn mixed_case_menu_choices_submit_canonical_ui_lines() {
     ui.on_action(action).await;
     assert!(ui.exit);
 
-    let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.set_commands(vec![command(
         "model",
         "Switch the model",
@@ -334,7 +334,7 @@ async fn mixed_case_menu_choices_submit_canonical_ui_lines() {
         Action::Submit("/model anthropic/sonnet low ".into())
     );
 
-    let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.set_commands(Vec::new());
     ui.editor.set_files(vec!["README.md".into()]);
     ui.editor.set_text("read @readme.MD");
@@ -411,7 +411,7 @@ async fn approvals_ask_drops_the_accept_edits_rules_and_says_so() {
         .unwrap();
     let applied = Arc::new(std::sync::Mutex::new(Vec::new()));
     let record = applied.clone();
-    let (mut ui, _) = test_ui(Output::Rich { color: true }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.opts.accept_edits = Some(super::AcceptEdits::new(
         Arc::new(std::sync::atomic::AtomicBool::new(true)),
         move |on| record.lock().unwrap().push(on),

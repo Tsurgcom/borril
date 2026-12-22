@@ -114,7 +114,7 @@ fn model_selector_marks_default_current_until_a_model_is_overridden() {
         ],
     }))
     .unwrap();
-    let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.model_status = Some(status.clone());
     assert_eq!(ui.current_model_name().as_deref(), Some("default"));
     assert!(ui.open_selector("model", ui.current_model_name().as_deref()));
@@ -191,7 +191,7 @@ fn model_effort_completion_uses_the_model_in_the_first_argument() {
         ],
     }))
     .unwrap();
-    let (mut ui, _) = test_ui(Output::Rich { color: true }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.model_status = Some(status);
     let names = |ui: &Ui<SharedWriter>| -> Vec<String> {
         ui.editor
@@ -286,11 +286,11 @@ fn selectors_need_a_visible_menu_before_changing_the_input() {
         assert!(!ui.open_selector(command, Some("ask")));
         assert_eq!(ui.editor.text(), "");
 
-        let (mut ui, _) = test_ui(Output::Rich { color: false }, 4);
+        let (mut ui, _) = test_ui(Output::Full, 4);
         assert!(!ui.open_selector(command, Some("ask")));
         assert_eq!(ui.editor.text(), "");
 
-        let (mut ui, _) = test_ui(Output::Rich { color: true }, 24);
+        let (mut ui, _) = test_ui(Output::Full, 24);
         let current = match command {
             "theme" => Some("ansi"),
             "model" => Some("default"),
@@ -344,7 +344,7 @@ async fn plain_output_handles_theme_and_approvals_without_a_menu() {
 
 #[tokio::test]
 async fn permission_mode_events_refresh_the_approval_choice_marker() {
-    let (mut ui, _) = test_ui(Output::Rich { color: true }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.render(borril_runtime::AgentEvent::PermissionModeChanged {
         mode: PermissionMode::Auto,
     })
@@ -374,7 +374,7 @@ async fn permission_mode_events_refresh_the_approval_choice_marker() {
 
 #[test]
 fn approval_selector_keeps_safety_order_and_marks_nothing_in_plan_mode() {
-    let (mut ui, _) = test_ui(Output::Rich { color: true }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.status.mode = Some(PermissionMode::Plan);
     ui.sync_completions();
     assert_eq!(ui.current_approval_name(), None);
@@ -447,7 +447,7 @@ fn bare_effort_lists_choices_when_no_selector_can_open() {
         }],
     }))
     .unwrap();
-    for (output, rows) in [(Output::Plain, 24), (Output::Rich { color: false }, 4)] {
+    for (output, rows) in [(Output::Plain, 24), (Output::Full, 4)] {
         let (mut ui, writer) = test_ui(output, rows);
         ui.model_status = Some(status.clone());
         assert!(ui.open_model_or_effort_selector("effort", Some("high")));
@@ -462,7 +462,7 @@ fn bare_effort_lists_choices_when_no_selector_can_open() {
         assert!(!text.contains('✗'), "{output:?}: {text:?}");
     }
 
-    let (mut ui, _) = test_ui(Output::Rich { color: true }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.model_status = Some(status);
     assert!(ui.open_model_or_effort_selector("effort", Some("high")));
     assert_eq!(ui.editor.text(), "/effort ");

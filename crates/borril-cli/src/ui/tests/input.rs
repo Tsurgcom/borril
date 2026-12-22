@@ -12,7 +12,7 @@ fn mouse(kind: crossterm::event::MouseEventKind, row: u16) -> crossterm::event::
 #[test]
 fn the_wheel_and_page_keys_scroll_the_transcript_and_leave_the_draft_alone() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
-    let (mut ui, writer) = test_ui(Output::Rich { color: false }, 12);
+    let (mut ui, writer) = test_ui(Output::Full, 12);
     ui.editor.set_text("half a thought");
     ui.print(
         (0..60)
@@ -59,7 +59,7 @@ fn the_wheel_and_page_keys_scroll_the_transcript_and_leave_the_draft_alone() {
 
 #[test]
 fn the_box_names_the_user_and_invites_a_message_to_the_agent() {
-    let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.who = Some(crate::identity::Who {
         user: "a-very-long-user-name-that-needs-cutting".into(),
         source: "--user".into(),
@@ -94,7 +94,7 @@ fn the_box_names_the_user_and_invites_a_message_to_the_agent() {
 
 #[tokio::test]
 async fn pasting_an_at_sign_starts_listing_the_project_files() {
-    let (mut ui, _writer) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _writer) = test_ui(Output::Full, 24);
     let (files, mut listed) = tokio::sync::mpsc::unbounded_channel::<Vec<String>>();
     ui.files = files;
     ui.on_paste("no mention here");

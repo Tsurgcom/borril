@@ -4,7 +4,7 @@ use super::*;
 async fn overlong_free_text_and_rejection_keep_the_dialog_waiting() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let long = "x".repeat(borril_kernel::dialog::MAX_ANSWER_TEXT_CHARS + 1);
-    for output in [Output::Plain, Output::Rich { color: false }] {
+    for output in [Output::Plain, Output::Full] {
         let (mut ui, writer) = test_ui(output, 24);
         let dialog = Dialog {
             id: "ask_c1".into(),
@@ -82,7 +82,7 @@ async fn overlong_free_text_and_rejection_keep_the_dialog_waiting() {
 #[test]
 fn a_short_terminal_keeps_the_selected_dialog_option_visible() {
     let interaction = tool_approval(json!({ "command": "rm -rf build" }));
-    let (mut ui, writer) = test_ui(Output::Rich { color: false }, 4);
+    let (mut ui, writer) = test_ui(Output::Full, 4);
     ui.mode = Mode::Approve(interaction.clone(), approval_view(&interaction));
     ui.refresh();
     ui.screen.frame().unwrap();
@@ -99,7 +99,7 @@ fn a_short_terminal_keeps_the_selected_dialog_option_visible() {
 fn modified_enter_does_not_submit_dialogs_or_confirmations() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let interaction = tool_approval(json!({ "command": "rm -rf build" }));
-    let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.mode = Mode::Approve(interaction.clone(), approval_view(&interaction));
     for modifiers in [
         KeyModifiers::SHIFT,
@@ -132,7 +132,7 @@ fn modified_enter_does_not_submit_dialogs_or_confirmations() {
 async fn empty_enter_answers_confirmations_and_recovery_in_rich_and_plain() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-    for output in [Output::Plain, Output::Rich { color: false }] {
+    for output in [Output::Plain, Output::Full] {
         let (mut ui, writer) = test_ui(output, 24);
         for (mode, expected) in [
             (Mode::ConfirmDelete, "kept the conversation"),
@@ -220,7 +220,7 @@ fn approvals_and_confirmations_start_on_the_safe_choice_and_arrows_move_the_high
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
     let interaction = tool_approval(json!({ "command": "rm -rf build" }));
-    let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.mode = Mode::Approve(interaction.clone(), approval_view(&interaction));
     assert_eq!(
         approval_answer(ui.dialog_view().unwrap(), "").selected,
@@ -311,7 +311,7 @@ async fn read_only_views_show_every_question_but_plain_prompts_stay_sequential()
         ],
     };
     let interaction = ask_interaction(dialog);
-    let (mut ui, writer) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, writer) = test_ui(Output::Full, 24);
     ui.who = Some(crate::identity::Who {
         user: "bob".into(),
         source: "test".into(),
@@ -349,7 +349,7 @@ async fn read_only_views_show_every_question_but_plain_prompts_stay_sequential()
 #[test]
 fn the_trust_dialog_starts_on_the_option_that_does_not_trust() {
     use std::sync::atomic::AtomicBool;
-    let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.who = Some(crate::identity::Who {
         user: "ada".into(),
         source: "test".into(),
@@ -373,7 +373,7 @@ fn the_trust_dialog_starts_on_the_option_that_does_not_trust() {
 fn dialog_answers_skip_chat_shortcuts_the_menu_and_history() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
-    let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.set_commands(Vec::new());
     ui.editor.set_text("my draft");
     ui.set_mode(Mode::ConfirmDelete);
@@ -408,7 +408,7 @@ async fn read_only_view_does_not_show_or_apply_project_trust() {
     let answered = Arc::new(AtomicBool::new(false));
     let dialog = trust_dialog();
     let prompt = trust_prompt(dialog, trusted.clone(), answered.clone());
-    let (mut ui, writer, mut jobs_rx) = test_ui_with_jobs(Output::Rich { color: false }, 24);
+    let (mut ui, writer, mut jobs_rx) = test_ui_with_jobs(Output::Full, 24);
     ui.opts.trust = Some(prompt);
     ui.on_ready(crate::ui::Ready {
         backend: crate::link::Backend::Local(runtime),
@@ -475,7 +475,7 @@ async fn read_only_sessions_print_pending_questions_and_options_once() {
         ),
         (&ask, "What now?", "1. One"),
     ] {
-        let (mut ui, writer) = test_ui(Output::Rich { color: false }, 24);
+        let (mut ui, writer) = test_ui(Output::Full, 24);
         ui.who = Some(crate::identity::Who {
             user: "bob".into(),
             source: "test".into(),
@@ -493,7 +493,7 @@ async fn read_only_sessions_print_pending_questions_and_options_once() {
     }
     for (output, interaction, question, first_option) in [
         (
-            Output::Rich { color: false },
+            Output::Full,
             &approval,
             "? Approve edit?",
             "1. Approve · Run this call once.",
@@ -547,7 +547,7 @@ fn space_only_toggles_the_current_multi_select_question() {
         ],
     };
     let interaction = ask_interaction(dialog);
-    let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.mode = Mode::Approve(interaction.clone(), approval_view(&interaction));
     assert_eq!(ui.dialog_key(key(KeyCode::Char(' '))), None);
     assert_eq!(ui.editor.handle(key(KeyCode::Char(' '))), Action::None);
@@ -569,7 +569,7 @@ fn space_only_toggles_the_current_multi_select_question() {
 
 #[test]
 fn modal_modes_save_and_restore_the_normal_input_draft() {
-    let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.editor.set_text("draft");
     ui.set_mode(Mode::ConfirmDelete);
     assert_eq!(ui.editor.text(), "");
@@ -609,7 +609,7 @@ async fn declining_a_question_restores_the_draft_and_drops_partial_text() {
         )],
     };
     let interaction = ask_interaction(dialog);
-    let (mut ui, _) = test_ui(Output::Rich { color: false }, 24);
+    let (mut ui, _) = test_ui(Output::Full, 24);
     ui.who = Some(crate::identity::Who {
         user: "me".into(),
         source: "test".into(),

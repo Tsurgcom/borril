@@ -197,8 +197,22 @@ impl std::io::Write for SharedWriter {
 }
 
 impl SharedWriter {
+    /// What was written, without the sequences that set colours and attributes.
     fn text(&self) -> String {
-        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        let written = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        let mut parts = written.split("\u{1b}[");
+        let mut text = parts.next().unwrap_or_default().to_string();
+        for part in parts {
+            let digits = part.trim_start_matches(|c: char| c.is_ascii_digit() || c == ';');
+            match digits.strip_prefix('m') {
+                Some(rest) => text.push_str(rest),
+                None => {
+                    text.push_str("\u{1b}[");
+                    text.push_str(part);
+                }
+            }
+        }
+        text
     }
 }
 

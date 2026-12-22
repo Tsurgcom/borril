@@ -22,13 +22,7 @@ fn texts(rows: &[Row]) -> Vec<String> {
 }
 
 fn rich(out: &mut Vec<u8>, cols: usize, rows: usize) -> Screen<&mut Vec<u8>> {
-    Screen::new(
-        out,
-        cols,
-        rows,
-        Output::Rich { color: true },
-        Theme::default(),
-    )
+    Screen::new(out, cols, rows, Output::Full, Theme::default())
 }
 
 fn screen_text(screen: &mut Screen<&mut Vec<u8>>) -> Vec<String> {

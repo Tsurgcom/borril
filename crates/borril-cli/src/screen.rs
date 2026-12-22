@@ -101,11 +101,8 @@ fn nearest_first(selected: usize, len: usize) -> Vec<usize> {
 /// How the screen writes to the terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Output {
-    /// Draws the full-screen view, with colours when `color` is set.
-    Rich {
-        /// Whether to use colours and attributes.
-        color: bool,
-    },
+    /// Draws the full-screen view, in colour.
+    Full,
     /// Appends text only: no colours and no cursor movement.
     Plain,
 }
@@ -631,8 +628,7 @@ impl<W: Write> Screen<W> {
     fn write_span(&mut self, span: &Span) -> std::io::Result<()> {
         let text: String = span.text.chars().filter(|c| !c.is_control()).collect();
         let style = span.style;
-        let colored =
-            matches!(self.output, Output::Rich { color: true }) && style != Style::default();
+        let colored = style != Style::default();
         if style.inverse {
             queue!(self.out, SetAttribute(Attribute::Reverse))?;
         }

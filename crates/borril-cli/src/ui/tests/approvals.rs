@@ -443,7 +443,7 @@ fn read_only_long_approval_shows_full_arguments_without_explain_hint() {
         args.insert(format!("key{i}"), json!(format!("value{i}")));
     }
     let interaction = tool_approval(serde_json::Value::Object(args));
-    let (mut ui, writer) = test_ui(Output::Rich { color: false }, 40);
+    let (mut ui, writer) = test_ui(Output::Full, 40);
     ui.who = Some(crate::identity::Who {
         user: "bob".into(),
         source: "test".into(),
