@@ -9,7 +9,6 @@ const barCharts = {
   single: data.single,
   sandboxed: data.sandboxed,
   history: data.history,
-  bursts: data.bursts,
 };
 
 const lineCharts = { growth: data.growth, context: data.context };

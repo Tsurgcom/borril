@@ -27,6 +27,16 @@ function tabValue<T extends string | undefined>(value: T): T {
   return (value?.toLowerCase().replace(/\s+/g, "-") ?? value) as T;
 }
 
+const chartCard = "my-6 rounded-xl border p-5";
+
+function BarChartCard(props: ComponentProps<typeof BarChart>) {
+  return <BarChart {...props} className={chartCard} />;
+}
+
+function LineChartCard(props: ComponentProps<typeof LineChart>) {
+  return <LineChart {...props} className={chartCard} />;
+}
+
 function CodeBlockTabs(props: ComponentProps<typeof BaseCodeBlockTabs>) {
   return (
     <BaseCodeBlockTabs
@@ -68,12 +78,12 @@ export function getMDXComponents(components?: MDXComponents) {
     Accordion,
     Accordions,
     ArchitectureDiagram,
-    BarChart,
+    BarChart: BarChartCard,
     CodeBlockTab,
     CodeBlockTabs,
     CodeBlockTabsTrigger,
     FeatureMatrix,
-    LineChart,
+    LineChart: LineChartCard,
     Mermaid,
     ModelSetup,
     ModelSwapText,

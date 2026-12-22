@@ -1,26 +1,19 @@
 ---
 title: Long conversations
-description: What happens to memory and CPU when each agent holds up to 500,000 tokens.
+description: Memory use with up to 500,000 tokens of history per agent.
 ---
-
-Five times the history took Borril about twice the memory, and 10% more CPU per turn.
 
 <LineChart chart="context" />
 
-## At 500,000 tokens
+These tests raised the compaction limit. By default, Borril [compacts](/docs/concepts/prompts-and-context#compaction) a conversation at 128,000 tokens.
 
-With OpenAI, Borril continues the previous response and sends only new messages. Other providers need the whole history on every call, which takes 6.0 MiB per agent instead of 4.5.
+## Heavier histories
 
-<BarChart chart="history" />
+The chart shows large messages and a provider that needs only the new ones, like OpenAI. At 500,000 tokens, plan for more memory in these cases:
 
-The gap to the Codex app-server is smaller here than with short conversations. A history of many small messages is heavier: Borril used 10.3 MiB and 92 ms per turn. We didn't measure the others that way.
+| Case | Memory per agent |
+| --- | ---: |
+| The provider needs the whole history on every call | 6.0 MiB |
+| The same, with a history of many small messages | 10.3 MiB |
 
-When the whole history is resent, plan for network traffic too. Each model call carries about 2 MB at 500,000 tokens.
-
-## With the default settings
-
-Your agents won't normally reach this size. Borril [compacts](/docs/concepts/prompts-and-context) a conversation at 128,000 tokens. Set `compact_at_tokens` to change when.
-
-## Waking up
-
-An idle agent with 500,000 tokens reached its first model call 31 ms after a message arrived, against 21 ms if it was still in memory. We timed this once.
+Resending the history also adds about 2 MB of network traffic to each model call.

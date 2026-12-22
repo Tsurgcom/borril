@@ -66,7 +66,7 @@ The introduction pairs the wordmark with a [tabbed panel](src/components/benchma
 - Keep every figure in [benchmarks.ts](src/lib/benchmarks.ts) and take it from [the benchmark results](../benchmark/results.md).
 - Borril is solid teal. The others are dithered like the landscape.
 - One number per bar, printed at its end, and one short line under the title, or beside the link in the homepage panel. Everything else belongs in the docs text.
-- Leave charts unframed. Only the homepage panel has a border, because it sits on the landscape.
+- In the docs each chart sits in a card. Its title does the work of a heading, and the text around it never restates its figures.
 - Show the results where another harness is as good. A single `fx` agent is as light as a single Borril agent.
 
 ## Motion

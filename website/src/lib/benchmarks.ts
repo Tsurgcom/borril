@@ -87,15 +87,6 @@ export const history: BarChartData = {
   ],
 };
 
-export const bursts: BarChartData = {
-  title: "Turns per second in a burst of 1,000 sessions",
-  note: "On 4 CPU cores, more is better",
-  rows: [
-    { name: "Borril", detail: "now", own: true, value: 939, label: "939" },
-    { name: "Borril", detail: "1.1.2", value: 30, label: "30" },
-  ],
-};
-
 export const growth: LineChartData = {
   title: "Memory as you add agents",
   note: "Total for all agents, in MiB",
