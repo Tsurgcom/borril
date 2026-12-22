@@ -78,7 +78,7 @@ Under the `borril` CLI, a registration that names one of the catalog's key varia
 
 | Variable | Read by | Default | Description |
 | --- | --- | --- | --- |
-| `XDG_RUNTIME_DIR` | borrild, SDKs | — | The default socket is `$XDG_RUNTIME_DIR/borril.sock`, and attach sockets live in `$XDG_RUNTIME_DIR/borril/`. Unset, the socket falls back to `/run/user/UID/borril.sock` and attach sockets to `/tmp/borril-UID/`. |
+| `XDG_RUNTIME_DIR` | borrild, SDKs | — | The default socket is `$XDG_RUNTIME_DIR/borril.sock`, and attach sockets live in `$XDG_RUNTIME_DIR/borril/`. Unset, the socket falls back to `/run/user/UID/borril.sock` (`/tmp/borril-UID/borril.sock` on macOS) and attach sockets to `/tmp/borril-UID/`. |
 | `XDG_DATA_HOME` | borril, borrild | — | Data directory `$XDG_DATA_HOME/borril` when `BORRIL_HOME` is unset. |
 | `XDG_CONFIG_HOME` | borril, coding plugin | — | Config folder `$XDG_CONFIG_HOME/borril` (`~/.config/borril` when unset): the CLI reads `borril.toml` there, and the coding plugin reads the user's instructions from `AGENTS.md`. |
 | `HOME` | borril, borrild, coding plugin, runtime | — | Data directory `~/.local/share/borril` when the two above are unset. Expands `~` in permission rules and secret paths. |

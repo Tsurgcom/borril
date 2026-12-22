@@ -32,6 +32,7 @@ Choose the socket path with `--socket PATH`. Without it, the daemon tries, in or
 2. `BORRIL_SOCKET`
 3. `$XDG_RUNTIME_DIR/borril.sock`
 4. `/run/user/UID/borril.sock`, when that directory exists and belongs to you
+5. `/tmp/borril-UID/borril.sock`, on macOS only
 
 With none of these, it stops and asks for `--socket`, `XDG_RUNTIME_DIR` or `--stdio`.
 

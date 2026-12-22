@@ -118,7 +118,7 @@ All `unsafe` code and libc calls in Borril live in `borrild/src/sys.rs`.
 ### Peer credentials
 
 - **Binding.** The daemon creates its socket under a `umask` of `0o077` and makes sure the parent directory exists with mode `0700`, so only the owning user can connect.
-- **Default path.** `$BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock` when that directory exists and belongs to the user.
+- **Default path.** `$BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock` when that directory exists and belongs to the user, else `/tmp/borril-UID/borril.sock` on macOS.
 - **Peer check.** On every accepted connection the daemon reads the peer's UID with `SO_PEERCRED`. By default only its own effective UID is accepted. `--allow-uid` adds UIDs for the main socket only.
 - **Single owner.** An exclusive file lock (`<db>.lock` beside the database, and one beside the socket) stops two daemons from serving the same database or socket.
 - **Parent death.** With `--stdio --parent-pid PID`, the daemon asks Linux (`PR_SET_PDEATHSIG`) to send it `SIGTERM` when its parent exits, so an SDK that crashes does not leave an orphaned daemon.

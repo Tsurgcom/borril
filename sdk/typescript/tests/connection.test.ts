@@ -1073,6 +1073,26 @@ describe("socket checks", () => {
     assert.match(attachSocketPath(db), /^\/run\/x\/borril\/attach-[0-9a-f]{16}\.sock$/);
   });
 
+  test("only macOS has a default socket without a runtime directory", async (t) => {
+    const saved = { ...process.env };
+    const platform = process.platform;
+    t.after(() => {
+      Object.defineProperty(process, "platform", { value: platform });
+      for (const name of ["BORRIL_SOCKET", "XDG_RUNTIME_DIR"]) {
+        if (saved[name] !== undefined) process.env[name] = saved[name];
+      }
+    });
+    delete process.env.BORRIL_SOCKET;
+    delete process.env.XDG_RUNTIME_DIR;
+    t.mock.method(process as { geteuid: () => number }, "geteuid", () => 4242424);
+    Object.defineProperty(process, "platform", { value: "darwin" });
+    const mac = new BorrilClient();
+    await assert.rejects(mac.connect(), BorrilNotFoundError);
+    assert.equal(mac.socketPath, "/tmp/borril-4242424/borril.sock");
+    Object.defineProperty(process, "platform", { value: "linux" });
+    await assert.rejects(new BorrilClient().connect(), /No UDS socket path available/);
+  });
+
   test("a missing binary is a typed error", async () => {
     const client = new BorrilClient();
     client._managed = { stdio: true, db: null, bin: "/nowhere/borrild", otelFile: null, args: [] };

@@ -2204,7 +2204,8 @@ export class BorrilClient extends BorrilConnection {
    * Creates a client that connects to a running `borrild` Unix socket.
    *
    * The client is not connected until `connect()`. With `socketPath` left out it uses
-   * `BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/<uid>/borril.sock`.
+   * `BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/<uid>/borril.sock`,
+   * and on macOS `/tmp/borril-<uid>/borril.sock`.
    *
    * @param socketPath The daemon's Unix socket path, or `null` for the default socket.
    * @param options The connection's settings.

@@ -162,7 +162,8 @@ export type ConnectionScope = { readonly keys: readonly string[] } | { readonly 
 export interface ConnectionOptions {
   /**
    * Path of the daemon's Unix socket. Left out, the client uses `BORRIL_SOCKET`, then
-   * `$XDG_RUNTIME_DIR/borril.sock`, then `/run/user/<uid>/borril.sock` when it connects.
+   * `$XDG_RUNTIME_DIR/borril.sock`, then `/run/user/<uid>/borril.sock`, and on macOS
+   * `/tmp/borril-<uid>/borril.sock`, when it connects.
    */
   socket?: string | URL | null;
   /** Name the client gives the daemon. Defaults to `"borril-ts"`. */
@@ -1276,6 +1277,7 @@ function defaultSocketPath(): string {
     const directory = `/run/user/${euid}`;
     const stats = statSync(directory, { throwIfNoEntry: false });
     if (stats?.isDirectory() && stats.uid === euid) return join(directory, "borril.sock");
+    if (process.platform === "darwin") return `/tmp/borril-${euid}/borril.sock`;
   }
   throw new BorrilError(
     "No UDS socket path available (BORRIL_SOCKET and XDG_RUNTIME_DIR are unset). " +

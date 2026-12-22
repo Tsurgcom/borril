@@ -44,7 +44,7 @@ borrild health --socket /run/borril/borril.sock   # exit 0 when healthy
 - Settings layer, lowest first: profile built-ins, config file, `borrild` flags, the agent's own settings. Unknown config keys and bad values stop startup with a message naming the key.
 - Besides `[daemon]` and `[<profile>.limits]`, the config file takes `models_files` and `[catalog]` (custom models and their pricing), `[permissions]` and `[<profile>.permissions]` (rules), `[mcp.NAME]` (MCP servers whose tools agents can get), and the CLI's `[agent]`, `[credentials]` and `[ui]`. The annotated example of every key is `crates/borrild/borril.example.toml` in the repository; `borrild --help` lists the flags.
 - The ready log line `listening on ... env_providers=["openai"]` lists providers with credentials. Keys must be in the daemon's environment, not the app's.
-- Socket path: `--socket`, else `BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock`. Service accounts lack the latter two: always set it.
+- Socket path: `--socket`, else `BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock` (`/tmp/borril-UID/borril.sock` on macOS). Service accounts on Linux lack the latter two: always set it.
 - `SIGTERM`/`SIGINT` shut down cleanly; a second signal exits with 130. Interrupted turns resume on the next start, except a tool call that was in flight, which ends `RecoveryRequired`.
 
 ## Socket permissions
