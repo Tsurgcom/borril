@@ -1321,6 +1321,43 @@ fn deterministic_uuidv5_crash_repair_and_idle_eviction() {
 }
 
 #[test]
+fn a_refusal_never_runs_the_tool_calls_it_was_cut_off_in() {
+    let mut state = new_instance(10, false);
+    let effects = step(&mut state, pop(sample_envelope("t_refuse", "ask")));
+    let request_id = first_call_model_id(&effects);
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id,
+            response: ModelResponse {
+                text: None,
+                structured_output: None,
+                tool_calls: vec![PendingToolCall::new("c1", "draft_curriculum", json!({}))],
+                reasoning_blocks: vec![],
+                stop_reason: StopReason::ContentFilter,
+                usage: TokenUsage::default(),
+            },
+        },
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::CommitTurn {
+            outcome: TurnOutcome::Failed {
+                code: FailureCode::ContentFiltered,
+                ..
+            },
+            ..
+        }
+    )));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::PersistToolCalls { .. }))
+    );
+}
+
+#[test]
 fn invariant_11_refusal_and_non_blind_gate() {
     let mut state = new_instance(10, false);
     let effects = step(&mut state, pop(sample_envelope("t_refuse", "ask")));

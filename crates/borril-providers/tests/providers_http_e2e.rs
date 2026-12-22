@@ -2777,6 +2777,31 @@ async fn responses_chain_resends_assistant_replies_the_chained_response_did_not_
 }
 
 #[tokio::test]
+async fn anthropic_schema_enforcement_failure_is_a_retryable_error() {
+    let sse = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c1\",\"name\":\"pay\",\"input\":{}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"schema_enforcement_failed\"},\"usage\":{\"output_tokens\":9}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    );
+    let (base_url, _seen, server) = spawn_mock_http_server(vec![MockResponse::sse_200(sse)]).await;
+    let mut cfg = AnthropicConfig::new("sk-test");
+    cfg.base_url = base_url;
+    let provider = AnthropicMessagesProvider::new(cfg);
+    let evs = collect_stream(&provider, "claude-opus-5-6").await;
+    server.await.unwrap();
+
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        ProviderEvent::Usage(usage) if usage.output_tokens == 9
+    )));
+    assert!(matches!(evs.last(), Some(ProviderEvent::Error(e)) if e.is_retryable()));
+    assert_eq!(count_terminal_events(&evs), 1);
+}
+
+#[tokio::test]
 async fn compat_refusal_streams_its_text_and_stops_as_content_filter() {
     let sse = concat!(
         "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":null,\"refusal\":\"\"},\"finish_reason\":null}]}\n\n",

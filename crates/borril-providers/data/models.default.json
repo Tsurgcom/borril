@@ -460,6 +460,41 @@
      "knowledge_cutoff": "2026-06",
      "release_date": "2026-09-22"
     },
+    "claude-opus-5-6": {
+     "name": "Claude Opus 5.6",
+     "family": "claude-opus",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 4,
+      "output": 20,
+      "cache_read": 0.2,
+      "cache_write": 5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": true,
+      "mid_convo_system": true,
+      "strict_tools": true,
+      "prompt_cache": true
+     }
+    },
     "claude-sonnet-4-5": {
      "name": "Claude Sonnet 4.5",
      "family": "claude-sonnet",
@@ -603,6 +638,41 @@
      },
      "knowledge_cutoff": "2026-06",
      "release_date": "2026-09-28"
+    },
+    "claude-sonnet-5-6": {
+     "name": "Claude Sonnet 5.6",
+     "family": "claude-sonnet",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.1,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ],
+      "adaptive_thinking": true,
+      "thinking_always_on": true,
+      "mid_convo_system": true,
+      "strict_tools": true,
+      "prompt_cache": true
+     }
     }
    }
   },

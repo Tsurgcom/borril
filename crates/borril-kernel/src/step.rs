@@ -1949,7 +1949,7 @@ fn handle_model_completed(
         );
     }
 
-    if response.stop_reason == StopReason::ContentFilter && response.tool_calls.is_empty() {
+    if response.stop_reason == StopReason::ContentFilter {
         if let Some(effects) = try_failover_to_fallback(state) {
             return effects;
         }

@@ -231,6 +231,14 @@ mod tests {
         assert_eq!(opus55.input_per_mtok_usd, 4.0);
         assert_eq!(opus55.output_per_mtok_usd, 20.0);
 
+        let opus56 = reg.lookup("anthropic", "claude-opus-5-6").unwrap();
+        assert_eq!(opus56.input_per_mtok_usd, 4.0);
+        assert_eq!(opus56.cached_read_per_mtok_usd, 0.20);
+
+        let sonnet56 = reg.lookup("anthropic", "claude-sonnet-5-6").unwrap();
+        assert_eq!(sonnet56.input_per_mtok_usd, 2.0);
+        assert_eq!(sonnet56.cached_read_per_mtok_usd, 0.10);
+
         let fable52 = reg.lookup("anthropic", "claude-fable-5-2").unwrap();
         assert_eq!(fable52.input_per_mtok_usd, 8.0);
         assert_eq!(fable52.cached_read_per_mtok_usd, 0.20);

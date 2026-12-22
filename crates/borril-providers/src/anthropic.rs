@@ -1241,6 +1241,19 @@ impl SseDialectHandler for AnthropicStreamHandler {
                 {
                     out.push(ProviderEvent::Usage(self.usage));
                 }
+                if json_val
+                    .pointer("/delta/stop_reason")
+                    .and_then(Value::as_str)
+                    == Some("schema_enforcement_failed")
+                {
+                    out.push(ProviderEvent::Error(ProviderError::TransientNetwork {
+                        detail: "the response did not match its schema (schema_enforcement_failed)"
+                            .into(),
+                    }));
+                    return StreamControl::Finished {
+                        completed_ok: false,
+                    };
+                }
             }
             "message_stop" => {
                 for (index, tb) in self.deferred_truncated_tools.drain(..) {
