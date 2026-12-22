@@ -50,6 +50,7 @@ import {
   isSchema,
   isStandardSchema,
   type Shape,
+  type ShapeOf,
   type StandardSchema,
   s,
   shown,
@@ -1781,11 +1782,11 @@ export interface AgentOptions<Output = unknown> {
    * The shape the model is asked to answer in. It is added to the prompt and requested
    * as strict structured output where the provider supports it.
    *
-   * Given an `s` schema or a Standard Schema such as a Zod object, `run` and the other
-   * calls that return a reply check `reply.output` against it, type it, and throw
-   * `BorrilOutputError` when it does not match. A plain object of `s` schemas is checked
-   * too, but only `s.object(...)` types the output. Given a plain JSON Schema, the reply
-   * is not validated, so check `reply.output` yourself. Streams never validate.
+   * Given a plain object of `s` schemas, an `s` schema or a Standard Schema such as a Zod
+   * object, `run` and the other calls that return a reply check `reply.output` against
+   * it, type it, and throw `BorrilOutputError` when it does not match. Given a plain JSON
+   * Schema, the reply is not validated, so check `reply.output` yourself. Streams never
+   * validate.
    */
   outputSchema?: StandardSchema<unknown, Output> | Record<string, unknown> | null;
   /**
@@ -2279,6 +2280,12 @@ export class Agent<Output = unknown> implements AsyncDisposable {
   private _closeRequested = false;
 
   /**
+   * Prepares an agent whose `reply.output` is typed by a plain object of `s` schemas.
+   *
+   * @param options The agent's settings, with the fields of the answer as `outputSchema`.
+   */
+  constructor(options: AgentOptions<Output> & { outputSchema: ShapeOf<Output> });
+  /**
    * Prepares the agent, its client and its configuration without connecting.
    *
    * What the daemon validates, such as model names, the time zone, subagent references
@@ -2299,6 +2306,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
    *   a `Sandbox`, `daemonArgs` or `codingSecretPaths` is not an array of strings, or
    *   another option has the wrong type.
    */
+  constructor(options: AgentOptions<Output>);
   constructor(options: AgentOptions<Output>) {
     refuseUnknownOptions("Agent", options, AGENT_NAMES);
     if (typeof options?.model !== "string") {

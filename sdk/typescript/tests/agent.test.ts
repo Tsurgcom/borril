@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
 import { inspect } from "node:util";
+import * as z from "zod";
 import { slugify } from "../src/agent.ts";
 import * as borril from "../src/index.ts";
 import {
@@ -20,6 +21,7 @@ import {
   ProviderSpec,
   ResumeDecision,
   RuleScope,
+  type Session,
   StreamMode,
   s,
   TurnReply,
@@ -321,6 +323,42 @@ test("an output schema can be a plain object of s schemas", async () => {
   });
   assert.deepEqual((await agent._checkOutput(reply({ city: "Oslo" }))).output, { city: "Oslo" });
   await assert.rejects(agent._checkOutput(reply({ city: 1 })), BorrilOutputError);
+});
+
+test("a plain object of s schemas types the output", async () => {
+  const shape = {
+    city: s.string(),
+    people: s.integer().optional(),
+    tags: s.array(s.string()).default([]),
+    at: s.object({ lat: s.number() }),
+  };
+  const agent = new Agent({ model: "scripted/x", outputSchema: shape });
+  const { output } = await agent._checkOutput(reply({ city: "Oslo", at: { lat: 59.9 } }));
+  const whole: Infer<typeof shape> = output;
+  const city: string = output.city;
+  const people: number | undefined = output.people;
+  // @ts-expect-error
+  const certain: number = output.people;
+  // @ts-expect-error
+  const missing: unknown = output.country;
+  assert.deepEqual(whole, { city: "Oslo", tags: [], at: { lat: 59.9 } });
+  assert.deepEqual([city, people, certain, missing], ["Oslo", undefined, undefined, undefined]);
+  const session: Session<{ city: string }> = agent.session("ada");
+  assert.equal(session.key, "ada");
+});
+
+test("other output schemas keep their types", async () => {
+  const typeOf = async <Output>(agent: Agent<Output>, output: unknown): Promise<Output> =>
+    (await agent._checkOutput(reply(output))).output;
+  const model = "scripted/x";
+  const fromJson = await typeOf(new Agent({ model, outputSchema: { type: "object" } }), { a: 1 });
+  // @ts-expect-error
+  assert.equal(fromJson.a, 1);
+  assert.deepEqual(fromJson as { a: number }, { a: 1 });
+  const zod = new Agent({ model, outputSchema: z.object({ a: z.number() }) });
+  const fromZod: { a: number } = await typeOf(zod, { a: 1 });
+  const fromText: string = await typeOf(new Agent({ model, outputSchema: s.string() }), "a");
+  assert.deepEqual([fromZod.a, fromText], [1, "a"]);
 });
 
 test("a missing model and misshapen lists are named", () => {

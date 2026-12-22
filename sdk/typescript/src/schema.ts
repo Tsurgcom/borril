@@ -136,6 +136,18 @@ export type InferShape<S> = Simplify<
 >;
 
 /**
+ * The shapes that describe an `Output`, for a function that works out `Output` from the shape it
+ * is given. An optional field becomes one that may be `undefined`.
+ */
+export type ShapeOf<Output> = {
+  readonly [K in keyof Output]: Schema<unknown, Presence> & FieldOf<Output[K]>;
+};
+
+interface FieldOf<Value> {
+  readonly "~standard": { readonly types?: { readonly field: Value } | undefined };
+}
+
+/**
  * The type of the values a schema produces.
  *
  * Works with `s` schemas, shapes of them, and any Standard Schema.
@@ -255,7 +267,8 @@ export class Schema<T, P extends Presence = "required"> {
   }
 
   /** The Standard Schema interface, for libraries that accept any schema. */
-  get "~standard"(): StandardSchema<T, T>["~standard"] {
+  get "~standard"(): StandardSchema<T, T>["~standard"] &
+    FieldOf<P extends "optional" ? T | undefined : T>["~standard"] {
     return {
       version: 1,
       vendor: "borril",
