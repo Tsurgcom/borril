@@ -230,6 +230,22 @@ test("a stream cancelled before its first event never starts the turn", async ()
   assert.deepEqual(sent, []);
 });
 
+test("a stream cancelled while the time zone is set never starts the turn", async () => {
+  const zone = Promise.withResolvers<object>();
+  const { agent, sent } = offline({}, () => zone.promise);
+  const stream = agent.session("u", { timezone: "UTC" }).stream("hi");
+  const next = stream.next();
+  const cancelled = stream.cancel();
+  zone.resolve({ timezone: "UTC" });
+  await cancelled;
+  assert.deepEqual(await next, { done: true, value: undefined });
+  assert.equal(stream.turnId, null);
+  assert.deepEqual(
+    sent.map((call) => call.method),
+    ["instance.set_timezone"],
+  );
+});
+
 test("rules default to the conversation", async () => {
   const { agent, sent } = offline({}, () => ({ added: true }));
   await agent.session("u").addPermissionRule("write=ask");

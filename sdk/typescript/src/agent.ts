@@ -346,6 +346,7 @@ export class TurnStream implements AsyncIterableIterator<AgentEvent, undefined>,
     try {
       await request.prepare?.();
       if (this._closed) return;
+      if (this._cancelled) return await this._finish();
       if (request.resume !== undefined) {
         const { interactionId, decision } = request.resume;
         const resumed = await client.resume(instanceId, interactionId, decision, route);
