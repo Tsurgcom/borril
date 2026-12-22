@@ -13,6 +13,7 @@ export const gitConfig = {
   user: "Tsurgcom",
   repo: "borril",
   branch: "master",
+  releaseBranch: "release",
 };
 
 export const githubUrl = `https://github.com/${gitConfig.user}/${gitConfig.repo}`;

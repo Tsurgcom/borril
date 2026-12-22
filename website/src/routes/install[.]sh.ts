@@ -6,7 +6,7 @@ export const Route = createFileRoute("/install.sh")({
     handlers: {
       GET: () =>
         Response.redirect(
-          `https://raw.githubusercontent.com/${gitConfig.user}/${gitConfig.repo}/${gitConfig.branch}/scripts/install.sh`,
+          `https://raw.githubusercontent.com/${gitConfig.user}/${gitConfig.repo}/${gitConfig.releaseBranch}/scripts/install.sh`,
           302,
         ),
     },

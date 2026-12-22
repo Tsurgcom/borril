@@ -177,14 +177,14 @@ The other crates are `borril-providers` (model adapters, and `ScriptedProvider` 
 
 ## Command line
 
-To install the `borril` command and the `borrild` daemon on their own, on Linux x86-64 or ARM64:
+To install the `borril` command and the `borrild` daemon on their own, on Linux or macOS (Intel or ARM64):
 
 ```bash
 curl -fsSL https://borril.com/install.sh | sh
 borril --version
 ```
 
-The installer checks the download against `SHA256SUMS` and puts both in `~/.local/bin`. If that directory is missing from your `PATH`, follow the printed instructions.
+The installer checks the download against `SHA256SUMS` and puts both in `~/.local/bin`. It also sets up tab completion for bash and fish. If that directory is missing from your `PATH`, follow the printed instructions.
 
 <Accordions>
 <Accordion title="Installer options">
@@ -293,13 +293,13 @@ To remove the SDK from your project, run `npm uninstall borril`, with the platfo
 If you used the installer, run `uninstall.sh`. It removes exactly the files the installer recorded, and keeps your data:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Tsurgcom/borril/master/scripts/uninstall.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Tsurgcom/borril/release/scripts/uninstall.sh | sh
 ```
 
 To delete Borril's data directories too (`$BORRIL_HOME`, `~/.local/share/borril` and `~/.config/borril`), add `--purge`. The script lists what it will delete and asks first, unless you also pass `--yes`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Tsurgcom/borril/master/scripts/uninstall.sh | sh -s -- --purge
+curl -fsSL https://raw.githubusercontent.com/Tsurgcom/borril/release/scripts/uninstall.sh | sh -s -- --purge
 ```
 
 <Callout type="warn">

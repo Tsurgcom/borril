@@ -168,6 +168,26 @@ resolve_release() {
 	[ -n "$tag" ] || die "the release response from $api has no tag_name"
 }
 
+install_completions() {
+	case ${SHELL:-} in
+	*/bash)
+		shell=bash
+		dest=${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions/borril
+		;;
+	*/fish)
+		shell=fish
+		dest=${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions/borril.fish
+		;;
+	*) return 0 ;;
+	esac
+	"$prefix/borril" completions "$shell" >"$tmp/completions" 2>/dev/null || return 0
+	grep -q '^ *complete ' "$tmp/completions" || return 0
+	mkdir -p "${dest%/*}" 2>/dev/null || return 0
+	cp "$tmp/completions" "$dest" 2>/dev/null || return 0
+	printf '%s\n' "$dest" >>"$tmp/files"
+	say "  installed $dest"
+}
+
 install_sdk() {
 	[ -n "$python" ] || [ -n "$project" ] || return 0
 	ref=$tag
@@ -335,8 +355,11 @@ main() {
 		say "  installed $dest"
 	done
 	[ -s "$tmp/files" ] || die "$archive contains no commands"
+	install_completions
 
+	updated=
 	if [ -f "$record" ]; then
+		updated=1
 		sed -n 's/^file //p' "$record" | while IFS= read -r old; do
 			if [ -e "$old" ]; then printf '%s\n' "$old"; fi
 		done >>"$tmp/files"
@@ -357,8 +380,27 @@ main() {
 	fi
 	case :${PATH:-}: in
 	*:"$prefix":*) ;;
-	*) say "warning: $prefix is not on PATH; add it, for example: export PATH=\"$prefix:\$PATH\"" ;;
+	*)
+		case ${SHELL:-} in
+		*/zsh) add="echo 'export PATH=\"$prefix:\$PATH\"' >> ~/.zshrc && exec zsh" ;;
+		*/bash) add="echo 'export PATH=\"$prefix:\$PATH\"' >> ~/.bashrc && exec bash" ;;
+		*/fish) add="fish_add_path $prefix" ;;
+		*) add="export PATH=\"$prefix:\$PATH\"" ;;
+		esac
+		say "warning: $prefix is not on PATH; to add it, run: $add"
+		;;
 	esac
+	say ""
+	if [ -n "$updated" ]; then
+		say "Congrats! borril and borrild are now on $tag."
+		say "What's new: https://github.com/$repo/releases/tag/$tag"
+		return 0
+	fi
+	say "Congrats! borril and borrild are now installed."
+	say "Next steps you could take:"
+	say "  borril connect    add a model provider's key"
+	say "  borril agent      start the coding agent in a project"
+	say "  https://borril.com/docs/quickstart    build your own agent"
 }
 
 main "$@"

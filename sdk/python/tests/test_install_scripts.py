@@ -269,6 +269,8 @@ class InstallScriptTests(unittest.TestCase):
         self.assertEqual((self.prefix / "borril").stat().st_mode & 0o777, 0o755)
         self.assertIn("borril 0.2.0 v0.2", result.stderr)
         self.assertIn("is not on PATH", result.stderr)
+        self.assertIn("borril and borrild are now installed", result.stderr)
+        self.assertIn("https://borril.com/docs/quickstart", result.stderr)
         record = (self.data / "install-manifest").read_text().splitlines()
         self.assertIn("tag v0.2", record)
         files = sorted(line[5:] for line in record if line.startswith("file "))
@@ -277,6 +279,32 @@ class InstallScriptTests(unittest.TestCase):
         )
         self.assertTrue(all(auth is None for _, auth in self.github.requests))
         self.assertEqual(list(self.prefix.glob(".*")), [])
+
+    def test_an_update_links_the_release_notes(self) -> None:
+        self.assertEqual(self.install().returncode, 0)
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("are now on v0.2", result.stderr)
+        self.assertIn(f"https://github.com/{REPO}/releases/tag/v0.2", result.stderr)
+        self.assertNotIn("Next steps", result.stderr)
+
+    def test_completions_are_installed_and_removed_again(self) -> None:
+        command = (
+            b"#!/bin/sh\n"
+            b'if [ "$1" = completions ]; then echo "complete $2 borril"; exit; fi\n'
+            b'echo "borril 0.3.0 v0.3"\n'
+        )
+        self.github.add_release("v0.3", prerelease=False, extra={"borril": command})
+        for shell, path in [
+            ("bash", ".local/share/bash-completion/completions/borril"),
+            ("fish", ".config/fish/completions/borril.fish"),
+        ]:
+            script = self.home / path
+            result = self.install(SHELL=f"/usr/bin/{shell}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(script.read_text(), f"complete {shell} borril\n")
+            self.assertEqual(self.uninstall().returncode, 0)
+            self.assertFalse(script.exists())
 
     def test_installs_every_binary_in_the_archive(self) -> None:
         self.github.add_release(
