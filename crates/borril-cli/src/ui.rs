@@ -70,6 +70,8 @@ struct Ui<W: Write> {
     finished: HashSet<String>,
     transcript: Transcript,
     streamed: HashSet<String>,
+    /// The last entry shown when this terminal joined a running turn, until it sees a reply.
+    joined: Option<u64>,
     waiting: HashMap<String, String>,
     activity: String,
     busy_since: Option<Instant>,
@@ -87,6 +89,8 @@ struct Ui<W: Write> {
     history_path: Option<PathBuf>,
     history_user: Option<String>,
     dialog_draft: Option<String>,
+    /// When a question interrupted a draft; Enter does not answer it for a moment after that.
+    interrupted: Option<Instant>,
     pending_trust: Option<TrustPrompt>,
 }
 
@@ -120,6 +124,7 @@ impl<W: Write> Ui<W> {
             order: VecDeque::new(),
             finished: HashSet::new(),
             streamed: HashSet::new(),
+            joined: None,
             waiting: HashMap::new(),
             activity: String::new(),
             busy_since: None,
@@ -137,6 +142,7 @@ impl<W: Write> Ui<W> {
             history_path: None,
             history_user: None,
             dialog_draft: None,
+            interrupted: None,
             pending_trust: None,
         }
     }

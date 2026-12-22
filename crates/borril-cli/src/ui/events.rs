@@ -71,16 +71,19 @@ impl<W: Write> Ui<W> {
                 );
             }
             AgentEvent::MessageStart { .. } => {
+                self.joined = None;
                 let lines = self.transcript.next_step();
                 self.print(lines);
                 self.activity = "writing".into();
             }
             AgentEvent::MessageDelta { item_id, delta, .. } => {
+                self.joined = None;
                 self.streamed.insert(item_id);
                 let lines = self.transcript.message_delta(&delta);
                 self.print(lines);
             }
             AgentEvent::MessageEnd { item_id, text, .. } => {
+                self.joined = None;
                 let unstreamed = !self.streamed.remove(&item_id) && !text.is_empty();
                 let lines = self
                     .transcript
@@ -183,6 +186,7 @@ impl<W: Write> Ui<W> {
                 self.finished.insert(turn_id.clone());
                 self.settle(&turn_id);
                 self.editor.files_changed();
+                self.show_missed_reply().await;
                 let lines = self.transcript.end_turn(false);
                 self.print(lines);
                 match outcome {

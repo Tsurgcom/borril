@@ -893,3 +893,55 @@ async fn clearing_the_conversation_leaves_the_editor_idle() {
     assert!(!ui.editor.is_busy());
     assert!(ui.busy_since.is_none());
 }
+
+#[tokio::test]
+async fn a_joined_turn_that_ends_unseen_still_shows_its_reply_once() {
+    let runtime = borril_runtime::BorrilRuntime::builder()
+        .provider(Arc::new(borril_providers::ScriptedProvider::new(
+            "mock",
+            vec![vec![
+                borril_providers::ProviderEvent::TextDelta("Recovered.".into()),
+                borril_providers::ProviderEvent::Completed {
+                    stop_reason: borril_kernel::StopReason::EndTurn,
+                    usage: borril_kernel::TokenUsage::default(),
+                },
+            ]],
+        )))
+        .agent(borril_runtime::AgentDef::new("chat").model("mock/demo"))
+        .build()
+        .await
+        .unwrap();
+    runtime.session("chat", "ada").run("wait").await.unwrap();
+    let session = crate::link::Backend::Local(runtime.clone()).session("chat", "ada".into());
+    let asked = session.entries(0, 100).await.unwrap()[0].seq;
+    let finished = borril_runtime::AgentEvent::TurnFinished {
+        turn_id: "t1".into(),
+        outcome: borril_kernel::TurnOutcome::Failed {
+            code: borril_kernel::FailureCode::Cancelled,
+            detail: "stand-in".into(),
+            usage: borril_kernel::TokenUsage::default(),
+        },
+    };
+    for announced in [false, true] {
+        let (mut ui, writer) = test_ui(Output::Plain, 24);
+        ui.session = Some(session.clone());
+        ui.joined = Some(asked);
+        if announced {
+            ui.render(borril_runtime::AgentEvent::MessageEnd {
+                turn_id: "t1".into(),
+                item_id: "m1".into(),
+                stream_gen: 0,
+                text: "Recovered.".into(),
+            })
+            .await;
+        }
+        ui.render(finished.clone()).await;
+        ui.screen.frame().unwrap();
+        let text = writer.text();
+        assert_eq!(
+            text.matches("Recovered.").count(),
+            1,
+            "{announced} {text:?}"
+        );
+    }
+}

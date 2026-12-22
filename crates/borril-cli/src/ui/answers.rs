@@ -15,6 +15,9 @@ use crate::screen::{Line, Output, Tone};
 use borril_kernel::{ASK_USER_KIND, DialogAnswer, PendingInteraction, is_approval_kind};
 use serde_json::Value;
 use std::io::Write;
+use std::time::Duration;
+
+const TYPING_GRACE: Duration = Duration::from_millis(700);
 
 impl<W: Write> Ui<W> {
     fn mark_waiting(&mut self, interaction: &PendingInteraction) -> Vec<Line> {
@@ -98,13 +101,22 @@ impl<W: Write> Ui<W> {
     /// Takes an empty Enter for confirmations and recovery, and in rich output the arrow
     /// keys and Space for a waiting dialog when the input is empty, so the highlight moves
     /// instead of the history. Approvals and confirmations start on the declining option, so
-    /// Enter alone never approves or applies anything.
+    /// Enter alone never approves or applies anything. An Enter meant for a draft that the
+    /// question just interrupted does nothing.
     pub(super) fn dialog_key(&mut self, key: crossterm::event::KeyEvent) -> Option<Action> {
         use crossterm::event::{KeyCode, KeyModifiers};
         if !self.editor.text().is_empty() {
             return None;
         }
         let unmodified_enter = key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE;
+        if unmodified_enter
+            && !matches!(self.mode, Mode::Normal)
+            && self
+                .interrupted
+                .is_some_and(|at| at.elapsed() < TYPING_GRACE)
+        {
+            return Some(Action::None);
+        }
         if unmodified_enter
             && matches!(
                 self.mode,

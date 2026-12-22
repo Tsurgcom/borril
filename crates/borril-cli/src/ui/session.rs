@@ -13,7 +13,7 @@ use crate::screen::{Line, Span, Tone};
 use crate::status::{Meter, Reach, mode_name};
 use crate::terminfo::Charset;
 use crate::theme::{Hue, Style};
-use borril_kernel::{FailureCode, PermissionMode, TurnOutcome};
+use borril_kernel::{FailureCode, FrameEntryKind, PermissionMode, TurnOutcome};
 use std::io::Write;
 use std::time::Instant;
 
@@ -53,6 +53,7 @@ impl<W: Write> Ui<W> {
         self.order.clear();
         self.finished.clear();
         self.streamed.clear();
+        self.joined = None;
         self.waiting.clear();
         self.activity.clear();
         self.busy_since = None;
@@ -87,6 +88,8 @@ impl<W: Write> Ui<W> {
         })
         .await
         .unwrap_or_default();
+        let last = entries.last().map_or(0, |entry| entry.seq);
+        self.joined = turn_running.then_some(last);
         let messages = history::messages(&entries);
         let had_messages = !messages.is_empty();
         let recent = history::last_exchanges(&messages, EXCHANGES_ON_OPEN);
@@ -108,6 +111,23 @@ impl<W: Write> Ui<W> {
         }
         self.print(lines);
         had_messages
+    }
+
+    /// Shows the reply of a joined turn that ended without one seen here: it was announced
+    /// before this terminal listened and stored only after it had read the history.
+    pub(super) async fn show_missed_reply(&mut self) {
+        let (Some(joined), Some(session)) = (self.joined.take(), self.session.clone()) else {
+            return;
+        };
+        let mut entries = history::read_all(joined, |after, limit| {
+            let session = session.clone();
+            async move { session.entries(after, limit).await }
+        })
+        .await
+        .unwrap_or_default();
+        entries.retain(|entry| matches!(entry.kind, FrameEntryKind::AssistantText { .. }));
+        let lines = self.transcript.replay_with_label(&entries, true, None);
+        self.print(lines);
     }
 
     /// Opens the transcript with the Borril wordmark, when the terminal can draw it and has

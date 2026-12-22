@@ -458,3 +458,27 @@ fn read_only_long_approval_shows_full_arguments_without_explain_hint() {
     assert!(text.contains("key19"), "{text:?}");
     assert!(matches!(ui.mode, Mode::Normal));
 }
+
+#[tokio::test]
+async fn an_enter_meant_for_an_interrupted_draft_does_not_answer_the_question() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+    for (draft, answers) in [("a message", false), ("", true)] {
+        let (mut ui, _) = test_ui(Output::Full, 24);
+        ui.who = Some(ada(true));
+        ui.editor.set_text(draft);
+        ui.await_answer(plan_approval());
+        let expected = if answers {
+            Action::Submit(String::new())
+        } else {
+            Action::None
+        };
+        assert_eq!(ui.dialog_key(enter), Some(expected), "{draft:?}");
+        ui.interrupted = None;
+        assert_eq!(
+            ui.dialog_key(enter),
+            Some(Action::Submit(String::new())),
+            "{draft:?}"
+        );
+    }
+}

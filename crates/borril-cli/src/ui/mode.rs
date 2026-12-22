@@ -11,6 +11,7 @@ use borril_kernel::{ASK_USER_KIND, PendingInteraction};
 use borril_runtime::RestorePlan;
 use serde_json::Value;
 use std::io::Write;
+use std::time::Instant;
 
 pub(super) enum Mode {
     Normal,
@@ -61,7 +62,9 @@ impl<W: Write> Ui<W> {
         let was_modal = !matches!(self.mode, Mode::Normal);
         let modal = !matches!(mode, Mode::Normal);
         if modal && !was_modal {
-            self.dialog_draft = Some(self.editor.text());
+            let draft = self.editor.text();
+            self.interrupted = (!draft.is_empty()).then(Instant::now);
+            self.dialog_draft = Some(draft);
             self.editor.set_text("");
         } else if modal && was_modal {
             self.editor.set_text("");
