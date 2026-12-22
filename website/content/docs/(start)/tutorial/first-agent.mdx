@@ -8,14 +8,21 @@ description: Install Borril, define a support agent for the shop and stream its 
 <Steps>
 <Step>
 
-Create a project with Python 3.10 or later on Linux, and install the package.
+Create a project on Linux:
 
-```bash
+```bash tab="Python"
 mkdir fern-support && cd fern-support
 python3 -m venv .venv && . .venv/bin/activate
 python -m pip install borril
-borril --version
 ```
+
+```bash tab="TypeScript"
+mkdir fern-support && cd fern-support
+npm init -y
+npm pkg set type=module
+```
+
+For TypeScript, then add the `borril` package as [Installation](/docs/installation#typescript-sdk) describes.
 
 </Step>
 <Step>
@@ -29,13 +36,13 @@ export OPENAI_API_KEY=sk-...
 </Step>
 </Steps>
 
-To check your setup, run `borril doctor`. [Installation](/docs/installation) covers it, other platforms and the Docker image.
+To check your setup, run `borril doctor`, or `npx borril doctor` in a Node.js project. [Installation](/docs/installation) covers it, other platforms and the Docker image.
 
 ## Asking one question
 
 Check that the model answers before you build anything. An `Agent` is a definition: the model, the instructions and, later, the tools.
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 import os
 
 from borril import Agent
@@ -51,8 +58,25 @@ agent = Agent(
 print(agent.ask("Hi! Do you ship to Ireland?"))
 ```
 
-```bash
+```ts tab="TypeScript" title="support.ts"
+import { Agent } from "borril";
+
+const agent = new Agent({
+  model: process.env.BORRIL_MODEL ?? "openai/gpt-6.3-astra",
+  instructions:
+    "You are the customer support assistant for Fern & Field, " +
+    "a small online shop that sells houseplants and pots.",
+});
+
+console.log(await agent.ask("Hi! Do you ship to Ireland?"));
+```
+
+```bash tab="Python"
 python support.py
+```
+
+```bash tab="TypeScript"
+node support.ts
 ```
 
 ```text title="Output"
@@ -63,11 +87,11 @@ Yes, Fern & Field can send orders to Ireland. Delivery times depend on ...
 
 ## Streaming the reply
 
-A support chat should show the reply as the model writes it, and `ask` blocks until the turn ends.
+A support chat should show the reply as the model writes it, and `ask` returns only when the turn ends.
 
-Switch to `agent.stream`, which yields the turn's events as they happen, and put the shop's policies in the instructions. Replace `support.py` with:
+Switch to `agent.stream`, which yields the turn's events as they happen, and put the shop's policies in the instructions. Replace the whole file with:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 import asyncio
 import os
 
@@ -98,8 +122,35 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-```bash
+```ts tab="TypeScript" title="support.ts"
+import { Agent } from "borril";
+
+const MODEL = process.env.BORRIL_MODEL ?? "openai/gpt-6.3-astra";
+
+const agent = new Agent({
+  model: MODEL,
+  instructions:
+    "You are the customer support assistant for Fern & Field, a small online " +
+    "shop that sells houseplants and pots. Answer in two or three friendly " +
+    "sentences. We ship within the EU and the UK, orders leave our " +
+    "greenhouse in two working days, and returns are free within 30 days.",
+});
+
+await agent.start();
+const stream = agent.stream("Hi! Do you ship to Ireland, and how long does it take?");
+for await (const event of stream) {
+  if (event.type === "text_delta") process.stdout.write(event.text);
+}
+console.log();
+await agent.close();
+```
+
+```bash tab="Python"
 python support.py
+```
+
+```bash tab="TypeScript"
+node support.ts
 ```
 
 ```text title="Output"
@@ -109,17 +160,17 @@ Yes, we ship to Ireland. Orders leave our greenhouse within two working days ...
 The answer now states the shop's policy, and it appears a few words at a time.
 
 - **Instructions** carry the shop's policies. Borril puts them in the agent's system prompt, after its own base rules. [Prompts and context](/docs/concepts/prompts-and-context) shows the whole prompt.
-- **`async with agent`** starts the daemon and registers the agent. Inside an `asyncio` program, use it instead of `ask`. Leaving the block stops the private daemon.
-- **`agent.stream`** yields the turn's events. `TextDelta` events carry pieces of the answer. Other events report tool calls, usage, and how the turn ended. The stream ends after the turn's last event. [Events](/docs/concepts/events) lists them all.
+- **Starting the agent** starts the daemon and registers the agent. In Python, `async with agent` does it, and leaving the block stops the private daemon; inside an `asyncio` program, use it instead of `ask`. In TypeScript, call `agent.start()`, and `agent.close()` when you are done, or the open agent keeps the program running.
+- **`agent.stream`** yields the turn's events. Text deltas carry pieces of the answer: `TextDelta` in Python, `event.type === "text_delta"` in TypeScript. Other events report tool calls, usage, and how the turn ended. The stream ends after the turn's last event. [Events](/docs/concepts/events) lists them all.
 
 The agent still forgets everything when the program exits, and it can't see any orders yet.
 
 ## Complete file
 
 <Accordions>
-<Accordion title="support.py after this page">
+<Accordion title="The support agent after this page">
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 import asyncio
 import os
 
@@ -148,6 +199,29 @@ async def main() -> None:
 
 
 asyncio.run(main())
+```
+
+```ts tab="TypeScript" title="support.ts"
+import { Agent } from "borril";
+
+const MODEL = process.env.BORRIL_MODEL ?? "openai/gpt-6.3-astra";
+
+const agent = new Agent({
+  model: MODEL,
+  instructions:
+    "You are the customer support assistant for Fern & Field, a small online " +
+    "shop that sells houseplants and pots. Answer in two or three friendly " +
+    "sentences. We ship within the EU and the UK, orders leave our " +
+    "greenhouse in two working days, and returns are free within 30 days.",
+});
+
+await agent.start();
+const stream = agent.stream("Hi! Do you ship to Ireland, and how long does it take?");
+for await (const event of stream) {
+  if (event.type === "text_delta") process.stdout.write(event.text);
+}
+console.log();
+await agent.close();
 ```
 
 </Accordion>

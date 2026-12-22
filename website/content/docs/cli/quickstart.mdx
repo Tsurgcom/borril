@@ -76,7 +76,7 @@ Each user has one conversation per project, so running `borril agent` in the sam
 
 ## Running your own agent
 
-Define an agent in a file and run one turn of it with `borril run`, which streams the turn. The simplest file is JSON, which needs no Python:
+Define an agent in a file and run one turn of it with `borril run`, which streams the turn. The simplest file is JSON, which needs no Python or Node.js:
 
 ```json title="release-notes.json"
 {
@@ -98,19 +98,22 @@ To chat with the same agent instead of running one turn, use `borril repl releas
 
 A JSON agent can also name `purpose`, `skills`, `plugins`, `switchable_models` and `max_steps`. [Agent file](/docs/reference/agent-file) describes every field.
 
-### Python agent files
+### Agents with tools
 
-`borril run` and `borril repl` load an `Agent` from a Python file when its tools are Python functions. The tools run in Python, while the terminal stays native. Take `support.py` from the [quickstart](/docs/quickstart):
+An agent whose tools are functions lives in a Python, TypeScript or JavaScript file. The tools run in Python or Node.js, while the terminal stays native. Take the `support` file from the [quickstart](/docs/quickstart):
 
-```bash
+```bash tab="Python"
 borril run support.py -m "Is order 1043 shipped yet?"
 ```
 
-The interpreter must be able to import `borril`. The CLI uses `--python`, `BORRIL_PYTHON`, the active virtual environment or `python3`, in that order.
+```bash tab="TypeScript"
+borril run support.ts -m "Is order 1043 shipped yet?"
+```
 
-With a uv project, run `source .venv/bin/activate` first, or pass `--python .venv/bin/python`.
+- **Python** must be able to import `borril`. The CLI uses `--python`, `BORRIL_PYTHON`, the active virtual environment or `python3`, in that order. With a uv project, run `source .venv/bin/activate` first, or pass `--python .venv/bin/python`.
+- **Node.js** must be 22.18 or later, and the file's project must have the [`borril` package](/docs/installation#typescript-sdk) installed. The CLI uses `--node`, `BORRIL_NODE` or `node`, in that order.
 
-`support.py` names its own database, so `borril run` uses `support.db`.
+The file names its own database, so `borril run` uses `support.db`.
 
 ### Other users
 

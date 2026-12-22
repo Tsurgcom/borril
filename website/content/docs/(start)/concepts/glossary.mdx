@@ -7,11 +7,11 @@ Each of these words has one meaning on every page.
 
 | Term | Meaning |
 | --- | --- |
-| Agent | A definition: model, instructions, tools, skills and plugins. `Agent` in Python, `AgentDef` in Rust. Its `name` identifies it across restarts. See [Agents and sessions](/docs/concepts/agents-and-sessions). |
+| Agent | A definition: model, instructions, tools, skills and plugins. `Agent` in Python and TypeScript, `AgentDef` in Rust. Its `name` identifies it across restarts. See [Agents and sessions](/docs/concepts/agents-and-sessions). |
 | Attach | Connect a second process to the owner of a database, as a client or an observer. The owner itself holds the `host` role. See [Attach to a running agent](/docs/cli/attach). |
 | Client | An attached process that can send messages, steer, cancel and answer approvals, but not define agents or tools. |
 | Compaction | Replacing older history with a summary so the conversation keeps fitting the context window. See [Prompts and context](/docs/concepts/prompts-and-context). |
-| Daemon | `borrild`, the runtime as a separate process that Python and other languages talk to. See [borrild](/docs/reference/borrild). |
+| Daemon | `borrild`, the runtime as a separate process that Python, TypeScript and other languages talk to. See [borrild](/docs/reference/borrild). |
 | Event | Something a session reports while it works, such as a text delta, a tool call or an outcome. See [Events](/docs/concepts/events). |
 | Fencing | Refusing writes from a process that lost its lease, so it can't overwrite newer state. Every write carries the writer's lease. See [Leases and fencing](/docs/concepts/durability#leases-and-fencing). |
 | Hibernate | Unload an idle session from memory. It costs nothing until its next message. See [Hibernation](/docs/concepts/agents-and-sessions#hibernation). |

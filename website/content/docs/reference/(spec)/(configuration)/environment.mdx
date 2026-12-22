@@ -1,6 +1,6 @@
 ---
 title: Environment variables
-description: Every environment variable that borril, borrild, the runtime, the providers and the Python SDK read, and what each one changes.
+description: Every environment variable that borril, borrild, the runtime, the providers and the SDKs read, and what each one changes.
 ---
 
 To set up provider keys for the first time, see [Installation](/docs/installation#api-keys).
@@ -9,11 +9,11 @@ Flags and explicit arguments always take precedence over a variable. An empty or
 
 The **Read by** column names one of these components:
 
-- **borrild**: the daemon, including the daemon that `borril` and the Python SDK start for you.
+- **borrild**: the daemon, including the daemon that `borril` and the SDKs start for you.
 - **borril**: the CLI.
 - **runtime**: `borril-runtime`, which every process above embeds. Rust hosts read these too.
 - **providers**: `borril-providers`, which builds model clients from the [model catalog](/docs/reference/model-catalog).
-- **Python SDK**: the `borril` package.
+- **SDKs**: the `borril` packages for Python and for TypeScript.
 
 ## Borril settings
 
@@ -21,8 +21,8 @@ The **Read by** column names one of these components:
 | --- | --- | --- | --- |
 | `BORRIL_CONFIG` | runtime (borrild, borril), `borril doctor` | — | Path of the [config file](/docs/reference/configuration). `borrild --config` and `borril doctor --config` take precedence. When unset, `borril agent`, interactive CLI sessions, `borril connect` and `borril doctor` read `~/.config/borril/borril.toml` when it exists; other `borril` runtimes read only `BORRIL_CONFIG`. |
 | `BORRIL_PROFILE` | runtime (borrild, borril) | — | The profile, `development` or `production`. Ranks below `--profile` and above the config file's `profile` key. Any other value stops startup. |
-| `BORRIL_DB` | borrild, Python SDK CLI host | — | The database when `--db` and the config file's `[daemon] db` are unset: a path, `sqlite://PATH`, `:memory:` or `postgres://URL`. Without any of them, development uses `borril.db` in the working directory and production refuses to start. |
-| `BORRIL_SOCKET` | borrild, Python SDK | — | The daemon's Unix socket when `--socket` is not given. The SDK connects to the same path. |
+| `BORRIL_DB` | borrild, borril (agents defined in code) | — | The database when `--db` and the config file's `[daemon] db` are unset: a path, `sqlite://PATH`, `:memory:` or `postgres://URL`. Without any of them, development uses `borril.db` in the working directory and production refuses to start. |
+| `BORRIL_SOCKET` | borrild, SDKs | — | The daemon's Unix socket when `--socket` is not given. The SDK connects to the same path. |
 | `BORRIL_MODELS` | providers (borrild, borril, Rust hosts using `ModelCatalog::from_env`) | — | Catalog files layered over the built-in catalog, separated like `PATH` (`:`). A file that fails to load is skipped with a warning. |
 | `BORRIL_OTEL_FILE` | runtime | — | Writes OpenTelemetry spans as JSON lines to this file. `borrild --otel-file` takes precedence. |
 | `BORRIL_ALLOWED_API_KEY_ENVS` | borrild | — | Comma-separated variable names a host may name as `api_key_env` in `registry.register_provider`, added to the built-in list. Same as repeating `--allow-api-key-env`. |
@@ -30,11 +30,12 @@ The **Read by** column names one of these components:
 | `BORRIL_HOME` | borril, borrild (project databases) | — | Data directory. The chat agent keeps `chat.db` there, file agents keep `STEM.borril.db` there, and the coding agent keeps one database per project under `projects/`. |
 | `BORRIL_MODEL` | borril | `anthropic/claude-sonnet-5-5` | Default model for `borril chat` and `borril agent` as `provider/model`. For `borril agent`, the config file's `[agent] model` ranks above it. |
 | `BORRIL_PYTHON` | borril | — | Python interpreter for Python agent files. Ranks below `--python`, above the active virtual environment and `python3`. |
+| `BORRIL_NODE` | borril | — | Node.js for TypeScript and JavaScript agent files, 22.18 or later. Ranks below `--node`, above `node`. |
 | `BORRIL_CREDENTIAL_STORE` | borril | — | `keychain` or `file`: forces the CLI's credential store and wins over `[credentials] store`. |
 | `BORRIL_THEME` | borril | — | Colour theme for interactive sessions when `--theme` does not set one; wins over `[ui] theme`. One of `ansi`, `borril`, `daylight`, `nord`, `dracula`, `gruvbox`, `solarized-dark`, `solarized-light` or `mono`. A non-interactive one-turn run validates only an explicit `--theme`. |
-| `BORRILD_BIN` | Python SDK | — | The `borrild` binary the SDK starts. Ranks below the `borrild_bin=` argument and above the daemon bundled with the package. When you leave it unset, `borril` sets it to the `borrild` beside itself for the Python process it starts, together with `BORRIL_CLI_BORRILD`; the SDK then uses that daemon only when the package has none. |
-| `BORRIL_CLI_BIN` | Python SDK | — | The native `borril` binary the SDK uses for the terminal chat. When it is set but not a native executable, the SDK uses its own line chat. |
-| `BORRIL_REPL` | Python SDK | — | `python` makes `Agent.repl()` use the SDK's own line chat instead of the native terminal chat. `borril` sets it for the Python process it starts. |
+| `BORRILD_BIN` | SDKs | — | The `borrild` binary the SDK starts. Ranks below the `borrild_bin=` argument (`borrildBin` in TypeScript) and above the daemon bundled with the package. When you leave it unset, `borril` sets it to the `borrild` beside itself for the Python or Node.js process it starts, together with `BORRIL_CLI_BORRILD`; the SDK then uses that daemon only when the package has none. |
+| `BORRIL_CLI_BIN` | SDKs | — | The native `borril` binary the SDK uses for the terminal chat. When it is set but not a native executable, the SDK uses its own line chat. |
+| `BORRIL_REPL` | SDKs | — | `python` makes `agent.repl()` use the SDK's own line chat instead of the native terminal chat. The TypeScript SDK also takes `line`. `borril` sets it for the Python or Node.js process it starts. |
 
 <Callout type="info">
 `borrild` reads the credentials in its own environment at startup and masks their values in tool output before the model sees it. See [Secrets](/docs/guides/secrets).
@@ -42,7 +43,7 @@ The **Read by** column names one of these components:
 
 ## Provider credentials and endpoints
 
-`borrild`, the Python SDK and Rust embedders read these variables. The `borril` CLI ignores the key variables and reads keys only from its credential store, which [`borril connect`](/docs/cli/connect) fills; `BORRIL_CREDENTIAL_STORE=keychain|file` forces the store it uses.
+`borrild`, the SDKs and Rust embedders read these variables. The `borril` CLI ignores the key variables and reads keys only from its credential store, which [`borril connect`](/docs/cli/connect) fills; `BORRIL_CREDENTIAL_STORE=keychain|file` forces the store it uses.
 
 The built-in catalog names the variables below.
 
@@ -77,17 +78,17 @@ Under the `borril` CLI, a registration that names one of the catalog's key varia
 
 | Variable | Read by | Default | Description |
 | --- | --- | --- | --- |
-| `XDG_RUNTIME_DIR` | borrild, Python SDK | — | The default socket is `$XDG_RUNTIME_DIR/borril.sock`, and attach sockets live in `$XDG_RUNTIME_DIR/borril/`. Unset, the socket falls back to `/run/user/UID/borril.sock` and attach sockets to `/tmp/borril-UID/`. |
+| `XDG_RUNTIME_DIR` | borrild, SDKs | — | The default socket is `$XDG_RUNTIME_DIR/borril.sock`, and attach sockets live in `$XDG_RUNTIME_DIR/borril/`. Unset, the socket falls back to `/run/user/UID/borril.sock` and attach sockets to `/tmp/borril-UID/`. |
 | `XDG_DATA_HOME` | borril, borrild | — | Data directory `$XDG_DATA_HOME/borril` when `BORRIL_HOME` is unset. |
 | `XDG_CONFIG_HOME` | borril, coding plugin | — | Config folder `$XDG_CONFIG_HOME/borril` (`~/.config/borril` when unset): the CLI reads `borril.toml` there, and the coding plugin reads the user's instructions from `AGENTS.md`. |
 | `HOME` | borril, borrild, coding plugin, runtime | — | Data directory `~/.local/share/borril` when the two above are unset. Expands `~` in permission rules and secret paths. |
-| `USER`, `LOGNAME` | borril, Python SDK | — | The default user for `borril chat`, `run` and `repl`, first `USER`, then `LOGNAME`. With neither, pass `--user`. |
+| `USER`, `LOGNAME` | borril, SDKs | — | The default user for `borril chat`, `run` and `repl`, first `USER`, then `LOGNAME`. With neither, pass `--user`. |
 | `VIRTUAL_ENV` | borril | — | The active virtual environment. Its Python runs Python agent files when `--python` and `BORRIL_PYTHON` are unset. |
-| `PATH` | borril, Python SDK, sandbox and coding plugins | — | Finds `borril`, `bwrap` and Python, and `borrild` when the package has none bundled. |
+| `PATH` | borril, SDKs, sandbox and coding plugins | — | Finds `borril`, `bwrap`, Python and Node.js, and `borrild` when the package has none bundled. |
 | `TMPDIR` | borrild | — | Temporary sandbox and checkpoint directories for an in-memory database. |
 | `VISUAL`, `EDITOR` | borril | — | The editor the terminal chat opens to write a message, `VISUAL` first, else `vi`. |
-| `NO_COLOR` | borril, Python SDK | — | Any non-empty value turns colour off. In `borril`, it also replaces the full-screen view with plain appended text. |
-| `FORCE_COLOR` | Python SDK | — | Any non-empty value turns colour on even when output is not a terminal. `NO_COLOR` wins. |
+| `NO_COLOR` | borril, SDKs | — | Any non-empty value turns colour off. In `borril`, it also replaces the full-screen view with plain appended text. |
+| `FORCE_COLOR` | SDKs | — | Any non-empty value turns colour on even when output is not a terminal. `NO_COLOR` wins. |
 | `TERM` | borril | — | `dumb` gives plain appended text, as `NO_COLOR` does. |
 
 ## Variables in config files

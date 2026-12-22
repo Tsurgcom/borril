@@ -5,11 +5,11 @@ description: Share tools, skills and instructions between agents, enable the bui
 
 A plugin bundles tools, skills and an instruction fragment under one name, so several agents enable it with one line instead of each wiring the same parts.
 
-Borril ships four plugins: `coding`, `sandbox`, `python` and `web`. You can also write your own in Python or Rust, compile one to WebAssembly, or mount an MCP server as one.
+Borril ships four plugins: `coding`, `sandbox`, `python` and `web`. You can also write your own in Python, TypeScript or Rust, compile one to WebAssembly, or mount an MCP server as one.
 
 Bundle a tool and its instructions into a plugin, and enable it next to a built-in one:
 
-```python
+```python tab="Python"
 from borril import Agent, Plugin, tool
 
 
@@ -36,19 +36,41 @@ agent = Agent(
 )
 ```
 
+```ts tab="TypeScript"
+import { Agent, Plugin, s, tool } from "borril";
+
+const orderStatus = tool({
+  name: "order_status",
+  description: "Look up one of the customer's orders.",
+  params: { order_id: s.string('The order number, such as "A-1042".') },
+  run: ({ order_id }) => ({ order_id, status: "shipped" }),
+});
+
+const orders = new Plugin("orders", {
+  tools: [orderStatus],
+  instructions: "Look orders up before you answer questions about them.",
+});
+
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  plugins: [orders, "python"],
+});
+```
+
 ## When to use a plugin
 
 | When | Use |
 | --- | --- |
-| Only one agent needs the tool | `tools=[...]` on the agent |
+| Only one agent needs the tool | `tools` on the agent |
 | Several agents share a capability, or tools come with skills and instructions that only make sense together | A plugin |
 
 Enabling a plugin adds its parts to the agent:
 
-- **Registered once.** A Python host registers a plugin with the daemon once per connection, however many agents enable it. A Rust host registers it once with the builder. Every agent that enables it shares the same copy, so memory doesn't grow with the number of agents or sessions.
+- **Registered once.** A Python or TypeScript host registers a plugin with the daemon once per connection, however many agents enable it. A Rust host registers it once with the builder. Every agent that enables it shares the same copy, so memory doesn't grow with the number of agents or sessions.
 - **Instructions join the agent's.** The plugin's instructions are appended to the instructions of every agent that enables it, below the agent's own.
 - **Skills join the agent's skills.** The model loads them on demand, like the agent's own. See [Skills, commands and hooks](/docs/guides/skills).
-- **Tools run like the agent's own.** A Python plugin's tools run in your process. They are part of the agent's cached prompt, so the set doesn't change during a conversation.
+- **Tools run like the agent's own.** The tools of a plugin written in Python, TypeScript or Rust run in your process. They are part of the agent's cached prompt, so the set doesn't change during a conversation.
 
 ### Versions and name clashes
 
@@ -65,7 +87,7 @@ A plugin never changes in place:
 
 A plugin tool goes through the same [permission](/docs/concepts/permissions) checks as any other tool. What it declares decides how it is reviewed:
 
-- **Effect.** A read-only tool with the default permission runs without review. A plain `@tool` or `tool_fn` is read-only. A mutating tool is reviewed by the agent's permission mode, which may ask a person or the judge.
+- **Effect.** A read-only tool with the default permission runs without review. A plain `@tool`, `tool({ ... })` or `tool_fn` is read-only. A mutating tool is reviewed by the agent's permission mode, which may ask a person or the judge.
 - **Rule subject.** Rules match the tool's name, such as `order_status=ask` or `mcp__github__*=ask`. Built-in tools also declare the argument rules match, such as a path for `edit` or the host for `web_fetch`.
 - **Trust.** Output from an untrusted tool, such as a fetched page, reaches the model marked as untrusted data, and the judge never sees it.
 - **Sends data.** A tool that sends data off the machine, such as `web_fetch` or an MCP tool, asks a person whenever a call carries a secret the conversation read. See [Secrets](/docs/guides/secrets).
@@ -82,7 +104,7 @@ To add guidance for a Rust plugin's tools to the judge's instructions, use `Plug
 | `python` | `python` | Calculations and short scripts, with no files or network |
 | `web` | `web_fetch` | Reading web pages as text |
 
-From Python, enable a built-in plugin by name, such as `plugins=["sandbox"]`. The daemon registers each one depending on its flags:
+From Python and TypeScript, enable a built-in plugin by its name in `plugins`, such as `"sandbox"`. The daemon registers each one depending on its flags:
 
 | Plugin | Registered by the daemon |
 | --- | --- |
@@ -91,7 +113,7 @@ From Python, enable a built-in plugin by name, such as `plugins=["sandbox"]`. Th
 | `sandbox-net` | Only with `--sandbox-network` |
 | `coding` | Only with `--coding-root DIR` |
 
-An agent that starts its own daemon passes these flags with `daemon_args=[...]`, or with `sandbox=Sandbox(...)` for the sandbox settings. Run `borrild --help` to list every flag; [borrild](/docs/reference/borrild) explains them.
+An agent that starts its own daemon passes these flags with `daemon_args` (`daemonArgs` in TypeScript), or a `Sandbox` as `sandbox` for the sandbox settings. Run `borrild --help` to list every flag; [borrild](/docs/reference/borrild) explains them.
 
 From Rust, register each plugin's builder from `borril_plugins` and enable it on the agent by name:
 
@@ -130,6 +152,15 @@ agent = Agent(
 )
 ```
 
+```ts tab="TypeScript"
+const agent = new Agent({
+  name: "coder",
+  model: "openai/gpt-6.3-astra",
+  plugins: ["coding"],
+  daemonArgs: ["--coding-root", "/srv/app", "--coding-sandbox"],
+});
+```
+
 ```rust tab="Rust"
 use borril_plugins::{CodingPlugin, OsSandbox};
 
@@ -162,6 +193,18 @@ agent = Agent(
 )
 ```
 
+```ts tab="TypeScript"
+import { Agent, Sandbox } from "borril";
+
+const agent = new Agent({
+  name: "analyst",
+  model: "openai/gpt-6.3-astra",
+  plugins: ["sandbox"],
+  sandbox: new Sandbox({ cpuSecs: 30, memoryMib: 512, quotaMib: 500 }),
+  db: "analyst.db",
+});
+```
+
 ```rust tab="Rust"
 use borril_plugins::{SandboxLimits, SandboxPlugin};
 use std::time::Duration;
@@ -182,7 +225,7 @@ The sandbox needs `bwrap` installed and unprivileged user namespaces. If either 
 
 - The workspace is a directory under the sandbox root, named by a hash of the session's instance ID, and mounted read-write at `/workspace`.
 - The file tools can't reach outside it through `..`, absolute paths or symbolic links. Because all they can change is the session's own workspace, the tools run without review.
-- To give the agent host directories to read, mount them read-only with `Sandbox(read_only_paths=[...])`.
+- To give the agent host directories to read, mount them read-only with the `read_only_paths` (`readOnlyPaths`) of `Sandbox`.
 - To hand the agent files or read what it made, use `await session.workspace()`, which returns the workspace directory on the host.
 
 #### Commands
@@ -194,7 +237,7 @@ The sandbox needs `bwrap` installed and unprivileged user namespaces. If either 
 
 #### Resource limits
 
-Each command runs under these limits, set with `ulimit` before it starts:
+Each command runs under these limits, set with `ulimit` before it starts. TypeScript writes the `Sandbox` fields in camel case, such as `cpuSecs`:
 
 | Limit | Default | `Sandbox` field | `borrild` flag |
 | --- | --- | --- | --- |
@@ -206,7 +249,7 @@ Each command runs under these limits, set with `ulimit` before it starts:
 
 `0` turns a limit off. When a result looks like a limit was hit, it carries a `limits` list, and the model reads the same message.
 
-These limits apply to each process separately. To cap the command as a whole, give the sandbox a delegated cgroup v2 directory with `Sandbox(cgroup=...)`, `--sandbox-cgroup` or `SandboxPlugin::cgroup`:
+These limits apply to each process separately. To cap the command as a whole, give the sandbox a delegated cgroup v2 directory with the `cgroup` field of `Sandbox`, `--sandbox-cgroup` or `SandboxPlugin::cgroup`:
 
 - Each command then runs in its own child cgroup, and one that uses too much memory is killed as a whole.
 - The directory must be writable by the daemon's user, hold no processes and enable the `memory` and `pids` controllers.
@@ -228,15 +271,26 @@ A workspace holds at most 1 GiB by default (`quota_mib`, `--sandbox-quota-mib`).
 
 ### `sandbox-net`
 
-`sandbox` never has the network. To let agents reach it, the operator starts the daemon with `--sandbox-network`, or `Sandbox(network=True)` in Python, which also registers `sandbox-net`: the same sandbox with the network on. Each agent then chooses one or the other.
+`sandbox` never has the network.
 
-```python
+To let agents reach it, the operator starts the daemon with `--sandbox-network`, or the agent's `Sandbox` sets `network`, which also registers `sandbox-net`: the same sandbox with the network on. Each agent then chooses one or the other.
+
+```python tab="Python"
 agent = Agent(
     name="researcher",
     model="openai/gpt-6.3-astra",
     plugins=["sandbox-net"],
     sandbox=Sandbox(network=True),
 )
+```
+
+```ts tab="TypeScript"
+const agent = new Agent({
+  name: "researcher",
+  model: "openai/gpt-6.3-astra",
+  plugins: ["sandbox-net"],
+  sandbox: new Sandbox({ network: true }),
+});
 ```
 
 - Without the flag, an agent that enables `sandbox-net` is rejected with an error naming the flag, and no host plugin may take that name.
@@ -264,6 +318,15 @@ agent = Agent(
     plugins=["python"],
     daemon_args=["--python-timeout-secs", "2"],
 )
+```
+
+```ts tab="TypeScript"
+const agent = new Agent({
+  name: "analyst",
+  model: "openai/gpt-6.3-astra",
+  plugins: ["python"],
+  daemonArgs: ["--python-timeout-secs", "2"],
+});
 ```
 
 ```rust tab="Rust"
@@ -378,6 +441,42 @@ A path string such as `plugins=["./plugins/orders"]` loads the folder the same w
 `plugin.py` is imported as ordinary Python and runs with your app's permissions. Load only plugins you trust.
 </Callout>
 
+### In TypeScript
+
+Build a plugin in code with `new Plugin(name, { ... })`, as at the top of this page. It takes `tools`, `skills`, `pinnedSkills`, `instructions` and `description`, under the same naming rule as in Python.
+
+A plugin folder looks as it does in Python, with `plugin.ts` in place of `plugin.py`. `plugin.mts`, `plugin.js`, `plugin.mjs` and `plugin.cjs` work too:
+
+```ts title="plugins/orders/plugin.ts"
+import { s, tool } from "borril";
+
+export const description = "Looks up orders in the shop's database.";
+
+export const orderStatus = tool({
+  name: "order_status",
+  description: "Look up one of the customer's orders.",
+  params: { order_id: s.string('The order number, such as "A-1042".') },
+  run: ({ order_id }) => ({ order_id, status: "shipped" }),
+});
+```
+
+```ts title="app.ts"
+import { Agent } from "borril";
+
+export const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  plugins: ["./plugins/orders"],
+});
+```
+
+- Every tool the module exports becomes a plugin tool. An exported `description` string gives the plugin its description. If the module exports a `Plugin`, as `plugin` or by default, that object is used as it is and nothing else is read.
+- `INSTRUCTIONS.md` and `skills/` work as in Python.
+- A folder given as a path loads when the agent starts, so a missing folder or a broken `plugin.ts` fails `start()`, not `new Agent(...)`. To load one yourself, use `await Plugin.fromPath("./plugins/orders")`.
+- Each start and reconnect imports `plugin.ts` again, so your edits to it are registered as a new version. Other files it imports are not read again until your app restarts.
+
+The module runs with your app's permissions, so load only plugins you trust.
+
 ### In Rust
 
 Implement the `Plugin` trait: give it a name, and add what it provides in `register`. Tools are ordinary `tool_fn` values, so the doc comments on the argument type become the descriptions the model sees.
@@ -440,7 +539,7 @@ To add a plugin to a running runtime, call `BorrilRuntime::register_plugin`. The
 
 Choose WebAssembly when the plugin is pure computation, such as conversions, parsers or validators, or when it comes from someone you don't fully trust.
 
-Choose a native Python or Rust plugin when tools need your app's database, files, network or state.
+Choose a native plugin, in Python, TypeScript or Rust, when tools need your app's database, files, network or state.
 
 - A WebAssembly plugin is one `.wasm` file holding a manifest and tools.
 - It runs in an interpreter inside the daemon with no files, network or WASI, under limits on instructions, memory, time and output.
@@ -467,6 +566,18 @@ github = McpServer(
 agent = Agent(name="triage", model="openai/gpt-6.3-astra", plugins=[github])
 ```
 
+```ts tab="TypeScript"
+import { Agent, McpServer } from "borril";
+
+const github = new McpServer("github", {
+  url: "https://api.githubcopilot.com/mcp/",
+  headers: { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` },
+  tools: { search_issues: "read", create_issue: "ask" },
+});
+
+const agent = new Agent({ name: "triage", model: "openai/gpt-6.3-astra", plugins: [github] });
+```
+
 ```rust tab="Rust"
 use borril_runtime::prelude::*;
 use borril_runtime::{McpClient, McpServerConfig, McpToolPolicy};
@@ -487,15 +598,15 @@ let runtime = BorrilRuntime::builder()
     .await?;
 ```
 
-| Server | Python | Rust | Good to know |
+| Server | Python and TypeScript | Rust | Good to know |
 | --- | --- | --- | --- |
 | Streamable HTTP | `url` | `McpServerConfig::http(name, url)` | Redirects are not followed, so its headers never reach another host. |
 | Stdio, started by the daemon as a subprocess | `command` with `args`, `env` and `cwd` | `McpServerConfig::stdio(name, program)` with `.arg`, `.env` and `.current_dir` | It gets only the environment you pass in `env`. |
 
 - **Only listed tools.** The server's tools are offered only when you list them, so a server that adds a tool later can't hand the agent something nobody reviewed. Mark each `"read"` for a tool that only reads and runs without approval, or `"ask"` for one that changes something and asks first. In Rust, these are `McpToolPolicy::read_only()` and `McpToolPolicy::default()`.
-- **Names.** The tools are named `mcp__NAME__TOOL`, so rules such as `"mcp__github__*=ask"` match them. The plugin is named `mcp-NAME`. `Agent(plugins=[McpServer(...)])` registers and enables it, and other agents enable it by that name.
-- **Untrusted output.** MCP servers return data written by other people, so their output is untrusted: the model sees it marked as data and the judge never sees it. Pass `trusted=True`, or `.trusted(true)` in Rust, only for a server you control. Every MCP tool counts as sending data off the machine.
-- **Failures.** A server that goes away is reconnected on the next call. Until it is back, its tools return an error the model reads. Each request times out after 15 seconds unless you set `timeout=` (`request_timeout` in Rust).
+- **Names.** The tools are named `mcp__NAME__TOOL`, so rules such as `"mcp__github__*=ask"` match them. The plugin is named `mcp-NAME`. An `McpServer` in an agent's `plugins` is registered and enabled, and other agents enable it by that name.
+- **Untrusted output.** MCP servers return data written by other people, so their output is untrusted: the model sees it marked as data and the judge never sees it. Set `trusted`, or call `.trusted(true)` in Rust, only for a server you control. Every MCP tool counts as sending data off the machine.
+- **Failures.** A server that goes away is reconnected on the next call. Until it is back, its tools return an error the model reads. Each request times out after 15 seconds unless you set `timeout` in Python, in seconds, `timeoutMs` in TypeScript or `request_timeout` in Rust.
 
 ### From a config file
 

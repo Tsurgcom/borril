@@ -3,7 +3,7 @@ title: Versioning
 description: How Borril numbers its releases, what stays stable within 1.x, and how SDKs, daemons and databases of different versions work together.
 ---
 
-Borril 1.0 is the first stable release. The CLI, daemon, Python package and Rust crates share one version number.
+Borril 1.0 is the first stable release. The CLI, daemon, Python and TypeScript packages and Rust crates share one version number.
 
 ## Release numbers
 
@@ -21,7 +21,7 @@ To install a specific release, pass its tag to the installer with `--version v1.
 
 Within 1.x, these stay compatible:
 
-- **The public Python API**: the names exported from the `borril` package, their parameters and their behaviour.
+- **The public Python and TypeScript APIs**: the names exported from the `borril` packages, their parameters and their behaviour.
 - **The public Rust API** of `borril-runtime`: the items it exports, including its `prelude`.
 - **The wire protocol** between SDKs and `borrild`, within its version range. See [Wire protocol](#wire-protocol).
 - **Your data**: a database written by an earlier release opens in a later one after an upgrade step.
@@ -36,13 +36,15 @@ In a uv project, pin the Python package to a release and commit the resulting lo
 uv add borril==1.1.2
 ```
 
+In an npm project, the release files you [install](/docs/installation#typescript-sdk) are the pin: `package.json` names them by version. Keep the two files on the same release.
+
 ## Wire protocol
 
-The `borril` package keeps the SDK and its daemon on the same release.
+The `borril` packages keep the SDK and its daemon on the same release.
 
-A daemon you reach with `socket=` is versioned separately. When you upgrade a shared daemon, upgrade it before its clients.
+A daemon you reach with the `socket` option is versioned separately. When you upgrade a shared daemon, upgrade it before its clients.
 
-A separately installed `borril` command may be on another release than a project's package. In the project, `uv run borril` runs the matching one.
+A separately installed `borril` command may be on another release than a project's package. In the project, `uv run borril` or `npx borril` runs the matching one.
 
 Each side supports a range of protocol versions:
 
@@ -50,7 +52,7 @@ Each side supports a range of protocol versions:
 | --- | --- |
 | `borrild` in Borril 1.0 and 1.1 | `0.15` to `0.17` |
 | `borrild` after 1.1 | `0.15` to `0.18` |
-| Python SDK | `0.16` and later, so it needs a `borrild` that speaks at least `0.16` |
+| Python and TypeScript SDKs | `0.16` and later, so they need a `borrild` that speaks at least `0.16` |
 
 A client sends its range in the `host.hello` handshake, and the daemon picks the highest version both support. If the major numbers differ or the ranges don't overlap, the daemon refuses the connection and names its own range:
 
@@ -58,7 +60,7 @@ A client sends its range in the `host.hello` handshake, and the daemon picks the
 unsupported protocol_version '1.0'; daemon supports '0.15'..='0.18'
 ```
 
-The Python SDK turns this into a sentence that says which side is too old and the command that updates it. See [Troubleshooting](/docs/guides/troubleshooting#daemon-too-old-or-too-new).
+The SDKs turn this into a sentence that says which side is too old and the command that updates it. See [Troubleshooting](/docs/guides/troubleshooting#daemon-too-old-or-too-new).
 
 [Wire protocol](/docs/reference/protocol) describes the handshake in full.
 

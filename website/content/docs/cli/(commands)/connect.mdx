@@ -84,7 +84,7 @@ Borril stores the key, registers the provider for the running session and, if th
 
 When the model's provider has no stored credentials and a writable `borril` runs in a terminal, it asks for the provider and key before it starts.
 
-For `borril repl`, this covers a JSON agent and a Python agent run with `--model`. A Python agent without `--model` may bring its own provider, so it starts without asking.
+For `borril repl`, this covers a JSON agent and an agent defined in code run with `--model`. An agent defined in code without `--model` may bring its own provider, so it starts without asking.
 
 A read-only view of another user's agent opens without asking for credentials.
 
@@ -111,5 +111,5 @@ The bubblewrap sandbox also hides the D-Bus session bus that the keychain is rea
 [borril doctor](/docs/cli/doctor) shows the store in use, which providers have keys, and any key variable it ignored.
 
 <Callout title="Only the borril command">
-  `borrild`, the Python SDK and Rust embedders still read provider keys from the environment. See [Models and providers](/docs/guides/models-and-providers).
+  `borrild`, the SDKs and Rust embedders still read provider keys from the environment. See [Models and providers](/docs/guides/models-and-providers).
 </Callout>

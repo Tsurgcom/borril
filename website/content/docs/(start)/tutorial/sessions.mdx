@@ -13,7 +13,7 @@ A session is one durable conversation between an agent and one user, named by a 
 
 To keep sessions after the program exits, give `Agent` a name and a database file:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 agent = Agent(
     name="support",
     model=MODEL,
@@ -23,6 +23,16 @@ agent = Agent(
 )
 ```
 
+```ts tab="TypeScript" title="support.ts"
+const agent = new Agent({
+  name: "support",
+  model: MODEL,
+  instructions: "...",
+  tools: [listOrders, lookupOrder],
+  db: "support.db",
+});
+```
+
 - `db` is the SQLite file the daemon stores conversations in. Without it, the agent keeps everything in memory and loses it when the program stops.
 - `name` identifies the agent across restarts. A restarted program with the same name finds the same stored sessions, even after you change the instructions or the tools.
 
@@ -30,7 +40,7 @@ The agent gets a second tool in the next section, so change "Look orders up with
 
 Replace the imports at the top of the file with the ones this page uses:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 import argparse
 import asyncio
 import os
@@ -47,15 +57,27 @@ from borril import (
 )
 ```
 
+```ts tab="TypeScript" title="support.ts"
+import { createInterface } from "node:readline";
+import { parseArgs } from "node:util";
+
+import { Agent, s, type Session, tool, ToolArgumentError } from "borril";
+```
+
 ## Customer-scoped tools
 
 Use the session key, the customer's ID, to decide what a tool may show.
 
-Name a tool's first parameter `ctx` or `context` to receive the call's context: `ctx.session_key` says whose conversation the call came from. The model never sees that parameter, so it can't pretend to be another customer.
+A tool can read the call's context, which says whose conversation the call came from:
+
+- In Python, name the tool's first parameter `ctx` or `context`, and read `ctx.session_key`.
+- In TypeScript, `run` gets the context as its second argument. Read `ctx.sessionKey`.
+
+The context is not part of the schema the model sees, so it can't pretend to be another customer.
 
 Add a tool that lists the customer's orders, and make `lookup_order` refuse orders that belong to someone else:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 @tool
 def list_orders(ctx: ToolContext) -> list[dict]:
     """List the customer's orders, newest first, with their status."""
@@ -86,6 +108,42 @@ def lookup_order(ctx: ToolContext, order_id: str) -> dict:
     return {"order_id": order_id, **order}
 ```
 
+```ts tab="TypeScript" title="support.ts"
+const listOrders = tool({
+  name: "list_orders",
+  description: "List the customer's orders, newest first, with their status.",
+  run: (_args, ctx) =>
+    Object.entries(ORDERS)
+      .filter(([, order]) => order.customer === ctx.sessionKey)
+      .map(([order_id, { items, status }]) => ({ order_id, items, status }))
+      .reverse(),
+});
+
+const lookupOrder = tool({
+  name: "lookup_order",
+  description:
+    "Look up one of the customer's orders: its items, total, status and dates.",
+  params: {
+    order_id: s.string('The order number from the confirmation email, such as "FF-1002".'),
+  },
+  run: (args, ctx) => {
+    const order_id = args.order_id.trim().toUpperCase();
+    if (!ORDER_NUMBER.test(order_id)) {
+      throw new ToolArgumentError(
+        `"${order_id}" is not an order number. Order numbers look like FF-1002.`,
+      );
+    }
+    const order = ORDERS[order_id];
+    if (order?.customer !== ctx.sessionKey) {
+      throw new ToolArgumentError(
+        `This customer has no order ${order_id}. Ask them to check the number.`,
+      );
+    }
+    return { order_id, ...order };
+  },
+});
+```
+
 Your code decides who the customer is and what they may see. The model only chooses which tool to call.
 
 ## Host truth
@@ -96,16 +154,23 @@ Use it for what the model shouldn't learn from the chat, where anyone can type a
 
 Add a small customer table below `MODEL`:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 CUSTOMERS = {
     "cust-ada": {"name": "Ada", "customer_since": 2024},
     "cust-grace": {"name": "Grace", "customer_since": 2026},
 }
 ```
 
-Then send each message to the customer's session with `host_truth`:
+```ts tab="TypeScript" title="support.ts"
+const CUSTOMERS: Record<string, { name: string; customer_since: number }> = {
+  "cust-ada": { name: "Ada", customer_since: 2024 },
+  "cust-grace": { name: "Grace", customer_since: 2026 },
+};
+```
 
-```python title="support.py"
+Then pass the customer's entry as host truth when you send a message to their session:
+
+```python tab="Python" title="support.py"
 async def reply(session: Session, message: str) -> None:
     customer = CUSTOMERS[session.key]
     stream = session.stream(message, host_truth={"customer": customer})
@@ -117,15 +182,29 @@ async def reply(session: Session, message: str) -> None:
     print()
 ```
 
+```ts tab="TypeScript" title="support.ts"
+async function reply(session: Session, message: string): Promise<void> {
+  const customer = CUSTOMERS[session.key];
+  for await (const event of session.stream(message, { hostTruth: { customer } })) {
+    if (event.type === "tool_call") {
+      console.log(`[${event.name} ${JSON.stringify(event.args)}]`);
+    } else if (event.type === "text_delta") {
+      process.stdout.write(event.text);
+    }
+  }
+  console.log();
+}
+```
+
 `agent.session(key)` returns a `Session`, and `session.stream` works like `agent.stream` did, for that customer only.
 
-Pass the same dict with every message: Borril sends the model only what changed since the session last saw it, so a repeat adds nothing to the context. [Prompts and context](/docs/concepts/prompts-and-context) explains where host truth appears in the model's context.
+Pass the same facts with every message: Borril sends the model only what changed since the session last saw it, so a repeat adds nothing to the context. [Prompts and context](/docs/concepts/prompts-and-context) explains where host truth appears in the model's context.
 
 ## Terminal chat
 
-To talk to one customer's session at a time, replace `main` and the `asyncio.run(main())` line with a chat loop that picks the customer from the command line:
+To talk to one customer's session at a time, replace everything below `reply` with a chat loop that picks the customer from the command line:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 async def chat(customer_id: str) -> None:
     async with agent:
         session = agent.session(customer_id)
@@ -145,14 +224,59 @@ if __name__ == "__main__":
     asyncio.run(chat(args.customer))
 ```
 
-`input` blocks, so the loop runs it in a thread with `asyncio.to_thread`. That keeps the event loop free for the daemon's tool calls.
+```ts tab="TypeScript" title="support.ts"
+type Ask = (prompt: string) => Promise<string | null>;
+
+function terminal(): Ask {
+  const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+  return async (prompt) => {
+    process.stdout.write(prompt);
+    const line = await lines.next();
+    return line.done ? null : line.value;
+  };
+}
+
+async function chat(customerId: string): Promise<void> {
+  await agent.start();
+  try {
+    const ask = terminal();
+    const session = agent.session(customerId);
+    let message = await ask("> ");
+    while (message !== null) {
+      if (message.trim()) await reply(session, message);
+      message = await ask("> ");
+    }
+  } finally {
+    await agent.close();
+  }
+}
+
+if (process.argv[1] === import.meta.filename) {
+  const { values } = parseArgs({
+    options: { customer: { type: "string", default: "cust-ada" } },
+  });
+  if (!Object.hasOwn(CUSTOMERS, values.customer)) {
+    throw new Error(`--customer must be one of ${Object.keys(CUSTOMERS).join(", ")}`);
+  }
+  await chat(values.customer);
+}
+```
+
+The daemon calls your tools on the event loop, so waiting for input must not block it:
+
+- In Python, `input` blocks, so the loop runs it in a thread with `asyncio.to_thread`.
+- In TypeScript, `terminal` reads lines without blocking and returns `null` at the end of the input.
 
 ## Restarting
 
 Talk to Ada's session, then press Ctrl-D to quit:
 
-```sh
+```sh tab="Python"
 python support.py --customer cust-ada
+```
+
+```sh tab="TypeScript"
+node support.ts --customer cust-ada
 ```
 
 ```text
@@ -163,8 +287,12 @@ Hi Ada, your fiddle-leaf fig (FF-1002) is delayed: it's held at the Dublin depot
 
 Start the program again and carry on where you stopped:
 
-```sh
+```sh tab="Python"
 python support.py --customer cust-ada
+```
+
+```sh tab="TypeScript"
+node support.ts --customer cust-ada
 ```
 
 ```text
@@ -176,8 +304,12 @@ The second run answered without calling a tool: Borril loaded Ada's session from
 
 Now try Grace:
 
-```sh
+```sh tab="Python"
 python support.py --customer cust-grace
+```
+
+```sh tab="TypeScript"
+node support.ts --customer cust-grace
 ```
 
 ```text
@@ -195,14 +327,14 @@ Keep one session per customer without counting them. Borril unloads a session fr
 ### Starting over
 
 - While you experiment, delete `support.db` to start every customer over.
-- In an application, `session.delete()` erases one customer's conversation, and `agent.delete_user(key)` erases everything stored under their key.
+- In an application, `session.delete()` erases one customer's conversation, and `agent.delete_user(key)`, or `agent.deleteUser(key)` in TypeScript, erases everything stored under their key.
 
 ## The complete file
 
 <Accordions>
-<Accordion title="support.py after this page">
+<Accordion title="The support agent after this page">
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 import argparse
 import asyncio
 import os
@@ -327,6 +459,153 @@ if __name__ == "__main__":
     parser.add_argument("--customer", choices=sorted(CUSTOMERS), default="cust-ada")
     args = parser.parse_args()
     asyncio.run(chat(args.customer))
+```
+
+```ts tab="TypeScript" title="support.ts"
+import { createInterface } from "node:readline";
+import { parseArgs } from "node:util";
+
+import { Agent, s, type Session, tool, ToolArgumentError } from "borril";
+
+const MODEL = process.env.BORRIL_MODEL ?? "openai/gpt-6.3-astra";
+
+const CUSTOMERS: Record<string, { name: string; customer_since: number }> = {
+  "cust-ada": { name: "Ada", customer_since: 2024 },
+  "cust-grace": { name: "Grace", customer_since: 2026 },
+};
+
+interface Order {
+  customer: string;
+  items: string[];
+  total_eur: number;
+  status: string;
+  delivered_on?: string;
+  carrier_note?: string;
+  expected_on?: string;
+}
+
+const ORDERS: Record<string, Order> = {
+  "FF-1001": {
+    customer: "cust-ada",
+    items: ["Monstera deliciosa, 30 cm", "Terracotta pot, 20 cm"],
+    total_eur: 54.0,
+    status: "delivered",
+    delivered_on: "2026-12-03",
+  },
+  "FF-1002": {
+    customer: "cust-ada",
+    items: ["Fiddle-leaf fig, 90 cm"],
+    total_eur: 89.0,
+    status: "delayed",
+    carrier_note: "Held at the Dublin depot after a missed delivery.",
+    expected_on: "2026-12-22",
+  },
+  "FF-1003": {
+    customer: "cust-grace",
+    items: ["Snake plant, 40 cm", "Glazed pot, 15 cm"],
+    total_eur: 42.5,
+    status: "shipped",
+    expected_on: "2026-12-19",
+  },
+};
+
+const ORDER_NUMBER = /^FF-\d{4}$/;
+
+const listOrders = tool({
+  name: "list_orders",
+  description: "List the customer's orders, newest first, with their status.",
+  run: (_args, ctx) =>
+    Object.entries(ORDERS)
+      .filter(([, order]) => order.customer === ctx.sessionKey)
+      .map(([order_id, { items, status }]) => ({ order_id, items, status }))
+      .reverse(),
+});
+
+const lookupOrder = tool({
+  name: "lookup_order",
+  description:
+    "Look up one of the customer's orders: its items, total, status and dates.",
+  params: {
+    order_id: s.string('The order number from the confirmation email, such as "FF-1002".'),
+  },
+  run: (args, ctx) => {
+    const order_id = args.order_id.trim().toUpperCase();
+    if (!ORDER_NUMBER.test(order_id)) {
+      throw new ToolArgumentError(
+        `"${order_id}" is not an order number. Order numbers look like FF-1002.`,
+      );
+    }
+    const order = ORDERS[order_id];
+    if (order?.customer !== ctx.sessionKey) {
+      throw new ToolArgumentError(
+        `This customer has no order ${order_id}. Ask them to check the number.`,
+      );
+    }
+    return { order_id, ...order };
+  },
+});
+
+const agent = new Agent({
+  name: "support",
+  model: MODEL,
+  instructions:
+    "You are the customer support assistant for Fern & Field, a small online " +
+    "shop that sells houseplants and pots. Answer in two or three friendly " +
+    "sentences. We ship within the EU and the UK, orders leave our " +
+    "greenhouse in two working days, and returns are free within 30 days. " +
+    "Look orders up with your tools before you say anything about them, " +
+    "and never guess a status or a date.",
+  tools: [listOrders, lookupOrder],
+  db: "support.db",
+});
+
+async function reply(session: Session, message: string): Promise<void> {
+  const customer = CUSTOMERS[session.key];
+  for await (const event of session.stream(message, { hostTruth: { customer } })) {
+    if (event.type === "tool_call") {
+      console.log(`[${event.name} ${JSON.stringify(event.args)}]`);
+    } else if (event.type === "text_delta") {
+      process.stdout.write(event.text);
+    }
+  }
+  console.log();
+}
+
+type Ask = (prompt: string) => Promise<string | null>;
+
+function terminal(): Ask {
+  const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+  return async (prompt) => {
+    process.stdout.write(prompt);
+    const line = await lines.next();
+    return line.done ? null : line.value;
+  };
+}
+
+async function chat(customerId: string): Promise<void> {
+  await agent.start();
+  try {
+    const ask = terminal();
+    const session = agent.session(customerId);
+    let message = await ask("> ");
+    while (message !== null) {
+      if (message.trim()) await reply(session, message);
+      message = await ask("> ");
+    }
+  } finally {
+    await agent.close();
+  }
+}
+
+if (process.argv[1] === import.meta.filename) {
+  const { values } = parseArgs({
+    options: { customer: { type: "string", default: "cust-ada" } },
+  });
+  if (!Object.hasOwn(CUSTOMERS, values.customer)) {
+    throw new Error(`--customer must be one of ${Object.keys(CUSTOMERS).join(", ")}`);
+  }
+  await chat(values.customer);
+}
 ```
 
 </Accordion>

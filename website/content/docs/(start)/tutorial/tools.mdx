@@ -1,15 +1,15 @@
 ---
 title: Give the agent tools
-description: Let the model look up orders with a typed Python function, and return errors it can correct.
+description: Let the model look up orders with a typed function, and return errors it can correct.
 ---
 
 Most customers want to know where their order is, which the assistant can't answer from its instructions. Give the model a tool that reads the shop's orders.
 
 ## Orders
 
-Fern & Field's order system is a dict for now, with two orders for Ada and one for Grace. Add it to `support.py` below `MODEL`:
+Fern & Field's order system is a variable for now, with two orders for Ada and one for Grace. Add it below `MODEL`:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 ORDERS = {
     "FF-1001": {
         "customer": "cust-ada",
@@ -36,13 +36,53 @@ ORDERS = {
 }
 ```
 
+```ts tab="TypeScript" title="support.ts"
+interface Order {
+  customer: string;
+  items: string[];
+  total_eur: number;
+  status: string;
+  delivered_on?: string;
+  carrier_note?: string;
+  expected_on?: string;
+}
+
+const ORDERS: Record<string, Order> = {
+  "FF-1001": {
+    customer: "cust-ada",
+    items: ["Monstera deliciosa, 30 cm", "Terracotta pot, 20 cm"],
+    total_eur: 54.0,
+    status: "delivered",
+    delivered_on: "2026-12-03",
+  },
+  "FF-1002": {
+    customer: "cust-ada",
+    items: ["Fiddle-leaf fig, 90 cm"],
+    total_eur: 89.0,
+    status: "delayed",
+    carrier_note: "Held at the Dublin depot after a missed delivery.",
+    expected_on: "2026-12-22",
+  },
+  "FF-1003": {
+    customer: "cust-grace",
+    items: ["Snake plant, 40 cm", "Glazed pot, 15 cm"],
+    total_eur: 42.5,
+    status: "shipped",
+    expected_on: "2026-12-19",
+  },
+};
+```
+
 ## The `lookup_order` tool
 
-A tool is a function the model can call, with a typed schema. The `@tool` decorator builds the schema from the function's signature, and its docstring becomes the description the model reads.
+A tool is a function the model can call, with a typed schema.
 
-The tool checks order numbers with `re`, and this page uses three more names from `borril`. Update the imports at the top of `support.py`:
+- In Python, the `@tool` decorator builds the schema from the function's signature, and its docstring becomes the description the model reads.
+- In TypeScript, types don't exist when the program runs, so `tool` takes the description and the schema as values. `s` describes each parameter, and `run` gets checked arguments with matching types.
 
-```python title="support.py"
+Update the imports at the top of the file:
+
+```python tab="Python" title="support.py"
 import asyncio
 import os
 import re
@@ -50,9 +90,13 @@ import re
 from borril import Agent, TextDelta, ToolArgumentError, ToolCall, tool
 ```
 
+```ts tab="TypeScript" title="support.ts"
+import { Agent, s, tool, ToolArgumentError } from "borril";
+```
+
 Then add the tool below `ORDERS`. It normalises the order number, checks its format and returns the order:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 ORDER_NUMBER = re.compile(r"FF-\d{4}")
 
 
@@ -76,36 +120,63 @@ def lookup_order(order_id: str) -> dict:
     return {"order_id": order_id, **order}
 ```
 
+```ts tab="TypeScript" title="support.ts"
+const ORDER_NUMBER = /^FF-\d{4}$/;
+
+const lookupOrder = tool({
+  name: "lookup_order",
+  description: "Look up one order: its items, total, delivery status and dates.",
+  params: {
+    order_id: s.string('The order number from the confirmation email, such as "FF-1002".'),
+  },
+  run: (args) => {
+    const order_id = args.order_id.trim().toUpperCase();
+    if (!ORDER_NUMBER.test(order_id)) {
+      throw new ToolArgumentError(
+        `"${order_id}" is not an order number. Order numbers look like FF-1002.`,
+      );
+    }
+    const order = ORDERS[order_id];
+    if (order === undefined) {
+      throw new ToolArgumentError(
+        `There is no order ${order_id}. Ask the customer to check the number.`,
+      );
+    }
+    return { order_id, ...order };
+  },
+});
+```
+
 The return value can be anything that serialises to JSON. The model reads it as the tool's result.
 
 ### Descriptions
 
-The model sees the tool's name, the first part of the docstring as its description, and each entry of `Args:` as a parameter description.
+The model sees the tool's name, its description and a description of each parameter. In Python they come from the first part of the docstring and the entries of `Args:`.
 
 Those words decide when the model calls the tool and what it passes, so write them for the model:
 
 - Say what the tool returns, so the model knows when calling it will help.
 - Describe each argument's format with an example, such as `"FF-1002"`.
-- Keep implementation details out. The model doesn't need to know the orders sit in a dict.
+- Keep implementation details out. The model doesn't need to know where the orders are stored.
 
 ### Errors the model can fix
 
-Customers type order numbers in every form: `ff 1002`, `#1002`, `FF1002`. When the model passes one that doesn't match, `lookup_order` raises `ToolArgumentError`.
+Customers type order numbers in every form: `ff 1002`, `#1002`, `FF1002`. When the model passes one that doesn't match, `lookup_order` fails with `ToolArgumentError`.
 
-Borril doesn't fail the turn: it sends the exception's message back to the model as the tool's result, marked as an error, and the model tries again.
+Borril doesn't fail the turn: it sends the error's message back to the model as the tool's result, marked as an error, and the model tries again.
 
 Write the message as an instruction the model can act on, such as "Order numbers look like FF-1002", not as a stack trace.
 
-- Any other exception a tool raises reaches the model the same way, but `ToolArgumentError` says the arguments were wrong, not the tool.
-- Borril also raises `ToolArgumentError` itself when the model's arguments don't match the function's types.
+- Any other error a tool raises reaches the model the same way, but `ToolArgumentError` says the arguments were wrong, not the tool.
+- Borril also raises `ToolArgumentError` itself when the model's arguments don't match the tool's schema.
 
 ## Registering the tool
 
-The model can only call tools the agent lists. Add the tool to `tools=` and append a sentence to the instructions that tells the model when to use it.
+The model can only call tools the agent lists. Add the tool to the agent's `tools` and append a sentence to the instructions that tells the model when to use it.
 
 To watch the model work, print each tool call as it happens:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 agent = Agent(
     model=MODEL,
     instructions=(
@@ -128,8 +199,35 @@ async def main() -> None:
         print()
 ```
 
-```bash
+```ts tab="TypeScript" title="support.ts"
+const agent = new Agent({
+  model: MODEL,
+  instructions:
+    "..." +
+    "Look orders up with lookup_order before you say anything about them, " +
+    "and never guess a status or a date.",
+  tools: [lookupOrder],
+});
+
+await agent.start();
+const stream = agent.stream("Where is my fiddle-leaf fig? The order is ff 1002.");
+for await (const event of stream) {
+  if (event.type === "tool_call") {
+    console.log(`[${event.name} ${JSON.stringify(event.args)}]`);
+  } else if (event.type === "text_delta") {
+    process.stdout.write(event.text);
+  }
+}
+console.log();
+await agent.close();
+```
+
+```bash tab="Python"
 python support.py
+```
+
+```bash tab="TypeScript"
+node support.ts
 ```
 
 ```text title="Output"
@@ -146,16 +244,16 @@ Each model call, together with the tool calls it asks for, is one step of the tu
 
 Borril writes every tool call to its database before the tool runs, so after a crash it knows which calls ran.
 
-[Tools](/docs/concepts/tools) explains schemas, concurrency and timeouts, and [Define tools](/docs/guides/tools) covers async tools, `Annotated` parameter descriptions and other options.
+[Tools](/docs/concepts/tools) explains schemas, concurrency and timeouts, and [Define tools](/docs/guides/tools) covers async tools, other ways to describe parameters and more options.
 
 Every customer still shares one conversation, and the agent can look up anyone's order.
 
 ## Complete file
 
 <Accordions>
-<Accordion title="support.py after this page">
+<Accordion title="The support agent after this page">
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 import asyncio
 import os
 import re
@@ -238,6 +336,96 @@ async def main() -> None:
 
 
 asyncio.run(main())
+```
+
+```ts tab="TypeScript" title="support.ts"
+import { Agent, s, tool, ToolArgumentError } from "borril";
+
+const MODEL = process.env.BORRIL_MODEL ?? "openai/gpt-6.3-astra";
+
+interface Order {
+  customer: string;
+  items: string[];
+  total_eur: number;
+  status: string;
+  delivered_on?: string;
+  carrier_note?: string;
+  expected_on?: string;
+}
+
+const ORDERS: Record<string, Order> = {
+  "FF-1001": {
+    customer: "cust-ada",
+    items: ["Monstera deliciosa, 30 cm", "Terracotta pot, 20 cm"],
+    total_eur: 54.0,
+    status: "delivered",
+    delivered_on: "2026-12-03",
+  },
+  "FF-1002": {
+    customer: "cust-ada",
+    items: ["Fiddle-leaf fig, 90 cm"],
+    total_eur: 89.0,
+    status: "delayed",
+    carrier_note: "Held at the Dublin depot after a missed delivery.",
+    expected_on: "2026-12-22",
+  },
+  "FF-1003": {
+    customer: "cust-grace",
+    items: ["Snake plant, 40 cm", "Glazed pot, 15 cm"],
+    total_eur: 42.5,
+    status: "shipped",
+    expected_on: "2026-12-19",
+  },
+};
+
+const ORDER_NUMBER = /^FF-\d{4}$/;
+
+const lookupOrder = tool({
+  name: "lookup_order",
+  description: "Look up one order: its items, total, delivery status and dates.",
+  params: {
+    order_id: s.string('The order number from the confirmation email, such as "FF-1002".'),
+  },
+  run: (args) => {
+    const order_id = args.order_id.trim().toUpperCase();
+    if (!ORDER_NUMBER.test(order_id)) {
+      throw new ToolArgumentError(
+        `"${order_id}" is not an order number. Order numbers look like FF-1002.`,
+      );
+    }
+    const order = ORDERS[order_id];
+    if (order === undefined) {
+      throw new ToolArgumentError(
+        `There is no order ${order_id}. Ask the customer to check the number.`,
+      );
+    }
+    return { order_id, ...order };
+  },
+});
+
+const agent = new Agent({
+  model: MODEL,
+  instructions:
+    "You are the customer support assistant for Fern & Field, a small online " +
+    "shop that sells houseplants and pots. Answer in two or three friendly " +
+    "sentences. We ship within the EU and the UK, orders leave our " +
+    "greenhouse in two working days, and returns are free within 30 days. " +
+    "Look orders up with lookup_order before you say anything about them, " +
+    "and never guess a status or a date.",
+  tools: [lookupOrder],
+});
+
+await agent.start();
+const stream = agent.stream("Where is my fiddle-leaf fig? The order is ff 1002.");
+for await (const event of stream) {
+  if (event.type === "tool_call") {
+    console.log(`[${event.name} ${JSON.stringify(event.args)}]`);
+  } else if (event.type === "text_delta") {
+    process.stdout.write(event.text);
+  }
+}
+console.log();
+await agent.close();
 ```
 
 </Accordion>

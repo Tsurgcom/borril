@@ -1,9 +1,9 @@
 ---
 title: Installation
-description: Add Borril to a Python project with one package, embed it in Rust, or install the borril command.
+description: Add Borril to a Python, TypeScript or JavaScript project, embed it in Rust, or install the borril command.
 ---
 
-Python apps install [one package](#python-sdk). Rust apps add the [Rust crates](#rust-crates). To use only the `borril` command, run the [installer](#command-line).
+Python apps install [one package](#python-sdk). TypeScript and JavaScript apps install the [npm packages](#typescript-sdk) from a release or a checkout. Rust apps add the [Rust crates](#rust-crates). To use only the `borril` command, run the [installer](#command-line).
 
 ## Python SDK
 
@@ -21,14 +21,87 @@ The package includes the daemon your agents run in and the `borril` command.
 
 To update, run `uv add --upgrade borril`.
 
-### Finding `borrild`
+## TypeScript SDK
 
-The SDK runs your agents in the `borrild` daemon. It uses the first one it finds:
+You need Node.js 22.18 or later on Linux, x86-64 or ARM64, with glibc 2.35 or newer. Node.js runs `.ts` files directly, so an agent needs no build step.
 
-1. The `borrild_bin=` argument of `Agent` or `BorrilClient.local`.
+The package is not on npm yet. Install it from a GitHub release or from a checkout, in a project whose `package.json` has `"type": "module"`:
+
+```bash
+npm init -y
+npm pkg set type=module
+```
+
+### From a GitHub release
+
+Look for `borril-VERSION.tgz` among the assets of a [release](https://github.com/Tsurgcom/borril/releases). Releases up to v1.1.2 have none, so use a checkout for those.
+
+Download that file and the one that holds the daemon and the `borril` command for your machine, then install both together:
+
+```bash tab="x86-64"
+npm install ./borril-VERSION.tgz ./borril-linux-x64-VERSION.tgz
+```
+
+```bash tab="ARM64"
+npm install ./borril-VERSION.tgz ./borril-linux-arm64-VERSION.tgz
+```
+
+### From a checkout
+
+You need a recent stable Rust toolchain to build the daemon:
+
+```bash
+git clone https://github.com/Tsurgcom/borril.git
+cd borril
+cargo build --release --bin borrild --bin borril
+cd sdk/typescript
+npm ci
+npm run build
+```
+
+Then install the folder in your project. npm links to it, and the SDK finds the daemon in the checkout's `target/` folder:
+
+```bash
+npm install /path/to/borril/sdk/typescript
+```
+
+This way has no `npx borril`. Run `target/release/borril` from the checkout, or use the [installer](#command-line).
+
+### Type checking
+
+Node.js runs TypeScript without checking it. To check your code, add the compiler and a `tsconfig.json`:
+
+```bash
+npm install --save-dev typescript @types/node
+```
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "types": ["node"],
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true
+  }
+}
+```
+
+### JavaScript
+
+The package holds compiled JavaScript with types and JSDoc. In a `.js` file, add `// @ts-check` at the top to have your editor check it. The SDK is an ES module, and `require("borril")` works in a CommonJS file.
+
+## Finding `borrild`
+
+The Python and TypeScript SDKs run your agents in the `borrild` daemon. They use the first one they find:
+
+1. The `borrild_bin=` argument of `Agent` or `BorrilClient.local`, `borrildBin` in TypeScript.
 2. The `BORRILD_BIN` environment variable.
 3. The daemon that came with the package.
 4. `borrild` on your `PATH`.
+5. The build in `target/`, for an SDK installed from a checkout.
 
 Leave `BORRILD_BIN` unset unless you want a daemon you built yourself.
 
@@ -101,9 +174,9 @@ borril connect openai
 
 The key goes into your OS keychain. When no keychain answers, it goes into a private file in Borril's data folder. See [`borril connect`](/docs/cli/connect).
 
-### Python SDK and `borrild`
+### SDKs and `borrild`
 
-When you run an agent through `borrild` or the Python SDK directly, set the provider's variable, such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY`:
+When you run an agent through `borrild` or an SDK directly, set the provider's variable, such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY`:
 
 ```bash
 export OPENAI_API_KEY=sk-...
@@ -113,7 +186,7 @@ For local servers and custom catalogs, see [Models and providers](/docs/guides/m
 
 ## Checking your setup
 
-Run `borril doctor` to check the Python interpreter and SDK, the providers that have credentials, the database, the profile and the sandbox. It names credentials and never shows their values:
+Run `borril doctor` in your project to check Python and Node.js with their SDKs, the providers that have credentials, the database, the profile and the sandbox. It names credentials and never shows their values:
 
 ```bash
 borril doctor
@@ -122,6 +195,7 @@ borril doctor
 ```text title="Output"
 borril 1.1.2 (protocol 0.18)
   python     python3 (Python 3.12.3, borril SDK protocol 0.18)
+  node       node (Node.js 24.12.0, no borril SDK in this directory)
   profile    development (from default)
   config     -
   db         ~/.local/share/borril/chat.db (from chat)
@@ -159,4 +233,4 @@ curl -fsSL https://raw.githubusercontent.com/Tsurgcom/borril/master/scripts/unin
   Databases you created yourself, such as `support.db`, and `NAME.borril.db` files beside your agent files are never touched.
 </Callout>
 
-To remove the SDK, run `pip uninstall borril` or `uv remove borril`.
+To remove the Python SDK, run `pip uninstall borril` or `uv remove borril`. For the TypeScript SDK, run `npm uninstall borril`, with the platform package if you installed it from a release: `npm uninstall borril @borril/linux-x64`.

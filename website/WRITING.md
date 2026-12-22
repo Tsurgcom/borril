@@ -23,15 +23,26 @@ Use a heading such as ``### `ContentPart` `` or ``#### `ContentPart.image_url()`
 
 Run `python3 -m unittest test_python_reference` in `website/` to check the generator.
 
+## TypeScript SDK reference
+
+It works like the Python one. Edit the doc comments and signatures in `sdk/typescript/src`, and keep the rest in `content/docs/reference/typescript/`. Vite runs `typescript_reference.ts`, which fills in `<TypeScriptExports />` and `<EventFields />`.
+
+Write headings such as ``### `ModelRef` `` or ``#### `ProviderSpec.scripted()` ``, with `()` on everything callable. The build stops on a public name without a heading or a doc comment.
+
+Run `bun test typescript_reference.test.ts` in `website/` to check the generator.
+
 ## Readers
 
-A developer who knows Python or Rust and has called a model API before, but has never used Borril. They don't know what a turn is or what `borrild` does.
+A developer who knows Python, TypeScript or Rust and has called a model API before, but has never used Borril. They don't know what a turn is or what `borrild` does.
 
 Internals pages are for people who work on Borril itself or need its guarantees in depth. They explain how Borril is built, which the guides leave out.
 
 ## Code
 
-- Show Python and Rust with `tab="Python"` and `tab="Rust"` on adjacent code blocks, Python first. Tabs named Python, Rust or CLI switch together on every page and are remembered.
+- Show the languages with `tab="Python"`, `tab="TypeScript"` and `tab="Rust"` on adjacent code blocks, in that order, then `tab="CLI"`. Tabs with these names switch together on every page and are remembered.
+- Every Python block has a TypeScript one with the same behaviour. Show plain JavaScript only where it differs.
+- In TypeScript blocks, tool parameters and result fields keep the snake_case names of the Python block, such as `order_id`, so that output, permission rules and approvals read the same in both. Everything else is camelCase.
+- Don't use `await using`: Node.js 22 can't parse it. Call `await agent.close()`.
 - The example model is `openai/gpt-6.3-astra`. Readers pick their own provider and model on the quickstart, and the site swaps three exact strings in code for their choice: `openai/gpt-6.3-astra`, `export OPENAI_API_KEY=sk-...` and `borril connect openai`. Write them exactly so. Where an Anthropic-compatible provider is set up differently, also show Anthropic with `anthropic/claude-opus-5-5`.
 - Take other model IDs from the built-in catalog in `crates/borril-providers/data/models.default.json`.
 - `borril agent` is in beta. The `borril` command never reads API keys from environment variables: show `borril connect`, and `--model` or `[agent] model` for the model.
@@ -53,7 +64,7 @@ Use these words with one meaning each, on every page.
 
 | Term      | Meaning                                                                                                                                                                            |
 | --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Agent     | A definition: model, instructions, tools, skills and plugins. `Agent` in Python, `AgentDef` in Rust. Its `name` identifies it across restarts.                                     |
+| Agent     | A definition: model, instructions, tools, skills and plugins. `Agent` in Python and TypeScript, `AgentDef` in Rust. Its `name` identifies it across restarts.                      |
 | Session   | One durable conversation between an agent and one user or scope, named by a key you choose, usually a user ID.                                                                     |
 | Key       | The string that names a session, such as `"user-42"`. The same key always reaches the same session.                                                                                |
 | Instance  | The stored state behind a session: history, approvals, schedules and memory. Use this word only where the API or protocol does (`InstanceId`, `instance.watch`), and say so.       |
@@ -62,7 +73,7 @@ Use these words with one meaning each, on every page.
 | Tool      | A function the model can call, with a typed schema.                                                                                                                                |
 | Host      | Your application: the process that registers agents and runs their tools.                                                                                                          |
 | Runtime   | The Rust engine that runs turns, `BorrilRuntime`.                                                                                                                                  |
-| Daemon    | `borrild`, the runtime as a separate process that Python and other languages talk to.                                                                                              |
+| Daemon    | `borrild`, the runtime as a separate process that Python, TypeScript and other languages talk to.                                                                                  |
 | Hibernate | Unload an idle session from memory. It costs nothing until its next message.                                                                                                       |
 | Suspend   | Pause a turn durably, for an approval, a question to a person or a long wait, and resume it later, even after a restart.                                                           |
 | Outcome   | How a turn ended: completed, suspended or failed. A failure carries a code such as `Cancelled` or `RecoveryRequired`. The full table is in [Turns](/docs/concepts/turns#outcomes). |

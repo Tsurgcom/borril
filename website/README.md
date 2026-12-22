@@ -1,6 +1,6 @@
 # borril.com
 
-The Borril website and documentation, built with [Fumadocs](https://fumadocs.dev) on TanStack Start and run with Bun. Development and builds also need Python 3.10 or later on `PATH` as `python3` to read the local SDK. The deployed site only needs Bun.
+The Borril website and documentation, built with [Fumadocs](https://fumadocs.dev) on TanStack Start and run with Bun. Development and builds also need Python 3.10 or later on `PATH` as `python3` to read the local Python SDK. The deployed site only needs Bun.
 
 ```sh
 bun install
@@ -8,6 +8,7 @@ bun run dev          # http://localhost:3000
 bun run build        # production build
 bun run start        # serve the production build
 python3 -m unittest test_python_reference
+bun test typescript_reference.test.ts
 bun run types:check
 bun run lint
 ```
@@ -30,17 +31,18 @@ bun run lint
 
 ## Sections
 
-The docs have seven sections, shown as tabs above each page. Each is a folder whose `meta.json` sets `"root": true`, so the sidebar shows only that section's pages:
+The docs have eight sections, shown as tabs above each page. Each is a folder whose `meta.json` sets `"root": true`, so the sidebar shows only that section's pages:
 
-| Section     | Folder                           | URL                      |
-| ----------- | -------------------------------- | ------------------------ |
-| Get started | `content/docs/(start)/`          | `/docs`                  |
-| Guides      | `content/docs/guides/`           | `/docs/guides`           |
-| CLI         | `content/docs/cli/`              | `/docs/cli`              |
-| Python SDK  | `content/docs/reference/python/` | `/docs/reference/python` |
-| Rust        | `content/docs/reference/rust/`   | `/docs/reference/rust`   |
-| Reference   | `content/docs/reference/(spec)/` | `/docs/reference`        |
-| Internals   | `content/docs/internals/`        | `/docs/internals`        |
+| Section        | Folder                               | URL                          |
+| -------------- | ------------------------------------ | ---------------------------- |
+| Get started    | `content/docs/(start)/`              | `/docs`                      |
+| Guides         | `content/docs/guides/`               | `/docs/guides`               |
+| CLI            | `content/docs/cli/`                  | `/docs/cli`                  |
+| Python SDK     | `content/docs/reference/python/`     | `/docs/reference/python`     |
+| TypeScript SDK | `content/docs/reference/typescript/` | `/docs/reference/typescript` |
+| Rust           | `content/docs/reference/rust/`       | `/docs/reference/rust`       |
+| Reference      | `content/docs/reference/(spec)/`     | `/docs/reference`            |
+| Internals      | `content/docs/internals/`            | `/docs/internals`            |
 
 A folder name in parentheses groups pages without adding to their URL. Every page must sit inside one of these folders; a page outside them would get a sidebar with every section in it. Inside a section, each subfolder is a collapsible group in the sidebar; a group in parentheses, such as `guides/(build)/`, keeps its pages' URLs unchanged. Each folder's `meta.json` lists its pages in sidebar order and sets the group's title and icon (a [Lucide](https://lucide.dev/icons) name). A section's landing page sets `sidebarTitle: Overview` in its frontmatter, so the sidebar doesn't repeat the section's name.
 

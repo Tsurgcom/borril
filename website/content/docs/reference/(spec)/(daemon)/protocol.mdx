@@ -3,7 +3,7 @@ title: Wire protocol
 description: The framing, handshake, methods, notifications, host callbacks and error codes that borrild speaks, for writing a client in any language.
 ---
 
-Write a client for `borrild` in any language with this protocol. The Python SDK is one such client.
+Write a client for `borrild` in any language with this protocol. The Python and TypeScript SDKs are two such clients.
 
 `borrild` speaks JSON-RPC 2.0 over its standard input and output under `--stdio`, or over a Unix socket. The current protocol version is `0.18`, and the daemon accepts clients from `0.15` to `0.18`.
 
@@ -427,7 +427,7 @@ Result: `{"ok": true, "name", "version", "description", "tools", "digest", "abi_
 
 ### `template.upsert`
 
-Strict. Registers an agent, or replaces it, from a flat description. This is what the Python SDK sends for `Agent`.
+Strict. Registers an agent, or replaces it, from a flat description. This is what the SDKs send for `Agent`.
 
 | Param | Type | Default | Description |
 | --- | --- | --- | --- |
@@ -484,7 +484,7 @@ A host's hooks outlive its connection, so a call that comes while it is away fai
 
 A host that connects again under the same `host_id` keeps them until it calls `registry.register_hooks` again; `hooks: []` drops them.
 
-The Python SDK sends its current list, empty included, every time it connects. `active_hooks` in `daemon.stats` counts these kept hooks too.
+The SDKs send their current list, empty included, every time they connect. `active_hooks` in `daemon.stats` counts these kept hooks too.
 
 ### `registry.list`
 
@@ -965,7 +965,7 @@ Events that would show a judge's internal wait are not sent. Message text, label
 - `interaction_answered` for a dialog carries `answers` in the `instance.resume` format.
 - `gap` means `missed` events were dropped on `channel`. Re-read with `instance.events_since`.
 
-The Python SDK parses these with `parse_wire_event`. See [Events](/docs/concepts/events).
+The SDKs parse these with `parse_wire_event` in Python and `parseWireEvent` in TypeScript. See [Events](/docs/concepts/events).
 
 ## Host callbacks
 

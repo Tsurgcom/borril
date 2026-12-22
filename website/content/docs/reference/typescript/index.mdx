@@ -1,0 +1,50 @@
+---
+title: TypeScript SDK
+description: The borril package for TypeScript and JavaScript at a glance, with every public name and the page that documents it.
+sidebarTitle: Overview
+---
+
+The `borril` package needs Node.js 22.18 or later and has no runtime dependencies. Follow the [installation instructions](/docs/installation#typescript-sdk) to add it to a project.
+
+The SDK [locates and starts the daemon](/docs/installation#finding-borrild) unless you connect to a running one.
+
+Import every public name from the package:
+
+```ts
+import { Agent, ProviderSpec, s, tool } from "borril";
+```
+
+The package is an ES module, and `require("borril")` works too. JavaScript uses the same API without the type annotations and type imports.
+
+## Which class to use
+
+| You want to | Use |
+| --- | --- |
+| Define an agent and run it | [`Agent`](/docs/reference/typescript/agent#agent) |
+| Hold one conversation per user | [`Session`](/docs/reference/typescript/agent#session), from `agent.session(key)` |
+| Show a turn as it runs | [`TurnStream`](/docs/reference/typescript/agent#turnstream) and the [event classes](/docs/reference/typescript/events) |
+| Give the model a function to call | [`tool`](/docs/reference/typescript/tools#tool) |
+| Describe a tool's parameters or an agent's output | [`s`](/docs/reference/typescript/tools#s), or a Zod, Valibot or ArkType schema |
+| Add instructions the model loads on demand | [`Skill`](/docs/reference/typescript/extensions#skill) |
+| Bundle tools, skills and instructions | [`Plugin`](/docs/reference/typescript/extensions#plugin), [`McpServer`](/docs/reference/typescript/extensions#mcpserver), [`WasmPlugin`](/docs/reference/typescript/extensions#wasmplugin) |
+| Let users type slash commands | [`Command`](/docs/reference/typescript/extensions#command), [`command`](/docs/reference/typescript/extensions#command-1) |
+| Schedule turns or wake the agent on its own | [`TimeSettings`](/docs/reference/typescript/time-and-dialogs#timesettings), [`Schedule`](/docs/reference/typescript/time-and-dialogs#schedule), [`Proactive`](/docs/reference/typescript/time-and-dialogs#proactive) |
+| Answer a question the agent asked a person | [`DialogAnswer`](/docs/reference/typescript/time-and-dialogs#dialoganswer), [`ResumeDecision`](/docs/reference/typescript/types#resumedecision) |
+| Use a custom endpoint or a scripted model | [`ProviderSpec`](/docs/reference/typescript/types#providerspec) |
+| Share a daemon, add hooks, or call daemon methods directly | [`BorrilClient`](/docs/reference/typescript/client#borrilclient) |
+| Join another process's agents | [`attach`](/docs/reference/typescript/client#attach) |
+
+## Import map
+
+| Page | Names |
+| --- | --- |
+<TypeScriptExports />
+
+## Conventions
+
+- `?` marks a parameter or property you can leave out. For an option, `null` means the same as leaving it out unless its description says otherwise.
+- A row such as `options.signal` is a property of the `options` argument.
+- A time given as a number is in milliseconds. `Duration` also takes text such as `"2h"`.
+- Constants such as `Permission.ASK` are strings, so `permission: "ask"` works too.
+- `await` the methods that return a `Promise`, and read an `AsyncGenerator` or a `TurnStream` with `for await`.
+- An instance ID is written `templateId:key`, such as `support:user-42`.

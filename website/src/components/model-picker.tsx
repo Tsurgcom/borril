@@ -350,7 +350,10 @@ function SdkSteps({ provider, model, reference }: Resolved) {
             code={catalogJson(provider, model)}
             codeblock={{ title: "borril.models.json" }}
           />
-          <p>For Python, point the daemon at it before you start the app:</p>
+          <p>
+            For Python and TypeScript, point the daemon at it before you start
+            the app:
+          </p>
           <DynamicCodeBlock
             lang="bash"
             code="export BORRIL_MODELS=borril.models.json"

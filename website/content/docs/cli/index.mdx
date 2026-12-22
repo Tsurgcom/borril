@@ -11,15 +11,17 @@ borril chat                          # talk to the built-in personal agent
 borril repl support.py               # chat with an agent defined in a file
 borril run support.py -m "Where is order A-1001?"
 borril agents list support.py        # what that agent's database holds
-borril doctor                        # check Python, providers, database and sandbox
+borril doctor                        # check the SDKs, providers, database and sandbox
 ```
+
+`support.ts` works in place of `support.py` everywhere.
 
 ## Subcommands
 
 | Command | What it does | Page |
 | --- | --- | --- |
 | `borril chat` | Talk to the built-in personal agent, which needs no file. | [chat](/docs/cli/chat) |
-| `borril repl FILE` | Chat with an agent defined in a `.py` or `.json` file. | [run and repl](/docs/cli/run-and-repl) |
+| `borril repl FILE` | Chat with an agent defined in a Python, TypeScript, JavaScript or JSON file. | [run and repl](/docs/cli/run-and-repl) |
 | `borril run FILE` | Run one turn of a file agent and exit, for scripts and CI. | [run and repl](/docs/cli/run-and-repl) |
 | `borril agent` | Run the coding agent in the current project. In beta. | [coding agent](/docs/cli/coding-agent) |
 | `borril agents list\|show\|history\|delete` | Inspect the agents a database holds, or delete one. | [agents](/docs/cli/agents) |
@@ -50,7 +52,7 @@ For more information, try '--help'.
 
 ## Users
 
-In the CLI an agent is a definition (a Python or JSON file, the personal preset or the coding agent) together with one user. In the runtime the user is the session [key](/docs/concepts/agents-and-sessions).
+In the CLI an agent is a definition (an agent file, the personal preset or the coding agent) together with one user. In the runtime the user is the session [key](/docs/concepts/agents-and-sessions).
 
 Each pair keeps one continuous conversation in a database. Compaction shortens it and nothing restarts it, so every `borril chat` or `borril repl support.py` continues where the last one stopped.
 

@@ -1,0 +1,554 @@
+---
+title: BorrilClient
+description: "The low-level TypeScript connection to borrild: register definitions, dispatch turns, subscribe to events and inspect stored sessions."
+---
+
+`Agent` creates a client for you. Use `BorrilClient` directly to share one connection between several agents, register hooks and gates, attach to another process's database, or call daemon methods that `Agent` and `Session` don't wrap.
+
+To serve agents from one process to many users, see [Serve an agent from a web app](/docs/guides/web-apps).
+
+## Session identifiers
+
+Methods identify a session in one of two ways. The signatures show which form each method expects.
+
+| Parameter | Example | Meaning |
+| --- | --- | --- |
+| `templateId` | `"support"` | The agent template. |
+| `key` | `"user-42"` | The conversation key within that template. |
+| `instanceId` | `"support:user-42"` | Both values joined by a colon. |
+
+Use `await` for a single reply and `for await` for an event stream. [Registration methods](#registering-definitions) starting with `add` queue definitions until connection. Their `register` counterparts send them immediately.
+
+## `BorrilClient`
+
+### Opening a connection
+
+#### `local()`
+
+#### `connectUds()`
+
+#### `connect()`
+
+#### `actingAs()`
+
+#### `close()`
+
+### Registering definitions
+
+#### `registryList()`
+
+#### `addTemplate()`
+
+#### `registerTemplate()`
+
+#### `upsertTemplate()`
+
+#### `addProvider()`
+
+#### `registerProvider()`
+
+#### `addPricing()`
+
+#### `registerPricing()`
+
+#### `addTool()`
+
+#### `registerTool()`
+
+#### `tool()`
+
+#### `toolGroup()`
+
+#### `addSkill()`
+
+#### `registerSkill()`
+
+#### `addPlugin()`
+
+#### `registerPlugin()`
+
+#### `addMcpServer()`
+
+#### `registerMcpServer()`
+
+#### `loadWasmPlugin()`
+
+### Hooks and callbacks
+
+#### `hook()`
+
+#### `registerHooks()`
+
+#### `gate()`
+
+#### `onReply()`
+
+#### `onProactive()`
+
+### Sending and resuming turns
+
+#### `dispatch()`
+
+#### `dispatchLine()`
+
+#### `dispatchStream()`
+
+#### `waitTurn()`
+
+#### `steer()`
+
+#### `cancel()`
+
+#### `resume()`
+
+#### `resumeStream()`
+
+#### `busSend()`
+
+### Following events
+
+#### `subscribe()`
+
+#### `subscribeStream()`
+
+#### `unsubscribe()`
+
+#### `watch()`
+
+#### `eventsSince()`
+
+### Managing instances
+
+#### `listInstances()`
+
+#### `prewarm()`
+
+#### `inspect()`
+
+#### `instanceHistory()`
+
+#### `instanceExport()`
+
+#### `instanceCompact()`
+
+#### `instanceDelete()`
+
+#### `instanceDeleteKey()`
+
+#### `deleteAgent()`
+
+### History and files
+
+#### `fork()`
+
+#### `edit()`
+
+#### `undo()`
+
+#### `redo()`
+
+#### `checkpoints()`
+
+#### `restoreFiles()`
+
+#### `sandboxWorkspace()`
+
+#### `listArtifacts()`
+
+#### `getArtifact()`
+
+#### `notebookList()`
+
+#### `notebookGet()`
+
+#### `notebookPut()`
+
+#### `notebookDelete()`
+
+#### `notebookPinned()`
+
+#### `notebookUsage()`
+
+### Models and commands
+
+#### `modelStatus()`
+
+#### `switchModel()`
+
+#### `resetModel()`
+
+#### `setReasoningEffort()`
+
+#### `commandList()`
+
+#### `commandInvoke()`
+
+### Permission rules
+
+#### `templatePermissionMode()`
+
+#### `setTemplatePermissionMode()`
+
+#### `permissionMode()`
+
+#### `setPermissionMode()`
+
+#### `permissionRules()`
+
+#### `addPermissionRule()`
+
+#### `removePermissionRule()`
+
+#### `suggestRule()`
+
+### Time and schedules
+
+#### `setTimezone()`
+
+#### `scheduleCreate()`
+
+#### `scheduleList()`
+
+#### `scheduleCancel()`
+
+#### `proactiveCheck()`
+
+### Delegated work
+
+#### `subagentList()`
+
+#### `subagentAnswer()`
+
+#### `subagentResume()`
+
+#### `subagentStop()`
+
+#### `subagentDiscard()`
+
+### Memory
+
+#### `vaultInsert()`
+
+#### `vaultRecall()`
+
+#### `vaultRecordCitation()`
+
+### Spend and monitoring
+
+#### `userDailySpend()`
+
+#### `userSetDailySpendCap()`
+
+#### `daemonStats()`
+
+#### `metricsSummary()`
+
+#### `queryTraces()`
+
+## `attach()`
+
+## `attachSocketPath()`
+
+## `VALID_HOOK_NAMES`
+
+## `TerminalPrinter`
+
+### `endLine()`
+
+### `handle()`
+
+### `line()`
+
+### `startTurn()`
+
+### `style()`
+
+### `write()`
+
+## Connection options
+
+### `ConnectionOptions`
+
+### `ConnectionScope`
+
+### `LocalOptions`
+
+### `ConnectUdsOptions`
+
+### `AttachOptions`
+
+### `CloseOptions`
+
+### `ConnectionHandshake`
+
+### `Logger`
+
+### `TerminalPrinterOptions`
+
+### `TextOutput`
+
+## Hook types
+
+### `HookName`
+
+### `HookHandler`
+
+### `HookOptions`
+
+### `RegisterHooksOptions`
+
+### `HookErrorPolicy`
+
+### `CallbackContext`
+
+### `HookInputs`
+
+### `HookResults`
+
+### `BeforeProviderRequestInput`
+
+### `ProviderRequestOverrides`
+
+### `BeforeToolInput`
+
+### `BeforeToolDecision`
+
+### `AfterToolInput`
+
+### `HookToolOutcome`
+
+### `HookInteraction`
+
+### `OnYieldInput`
+
+### `OnYieldDecision`
+
+### `BeforeCompactInput`
+
+### `BeforeCompactDecision`
+
+### `AfterCompactInput`
+
+### `CompactionReason`
+
+## Gate types
+
+### `GateHandler`
+
+### `GateVerdict`
+
+## Registration replies
+
+### `ProviderRegistration`
+
+### `PricingRegistration`
+
+### `ToolRegistration`
+
+### `SkillRegistration`
+
+### `PluginRegistration`
+
+### `McpServerRegistration`
+
+### `TemplateRegistration`
+
+### `SimpleTemplateRegistration`
+
+### `HooksRegistration`
+
+## Method options
+
+### `AbortOptions`
+
+### `MessageExtras`
+
+### `TurnRouting`
+
+### `TurnStreamOptions`
+
+### `DispatchOptions`
+
+### `DispatchLineOptions`
+
+### `DispatchStreamOptions`
+
+### `WaitTurnOptions`
+
+### `CancelTurnOptions`
+
+### `ResumeTurnOptions`
+
+### `SubscribeOptions`
+
+### `SubscribeStreamOptions`
+
+### `PageOptions`
+
+### `ListInstancesOptions`
+
+### `CompactOptions`
+
+### `EditTurnOptions`
+
+### `UndoOptions`
+
+### `RestoreFilesOptions`
+
+### `CheckpointTarget`
+
+### `ListArtifactsOptions`
+
+### `GetArtifactOptions`
+
+### `NotebookListOptions`
+
+### `NotebookPutOptions`
+
+### `SwitchModelOptions`
+
+### `ConfirmOptions`
+
+### `CommandListOptions`
+
+### `TemplatePermissionModeOptions`
+
+### `PermissionRuleOptions`
+
+### `SuggestRuleOptions`
+
+### `ScheduleCreateOptions`
+
+### `ProactiveCheckOptions`
+
+### `SubagentWaitOptions`
+
+### `SubagentResumeOptions`
+
+### `VaultMemory`
+
+### `VaultRecallOptions`
+
+### `MetricsFilter`
+
+### `TraceFilter`
+
+### `UpsertTemplateOptions`
+
+### `ReplyCallback`
+
+### `ProactiveCallback`
+
+## Turn and event replies
+
+### `LineResult`
+
+### `SteerResult`
+
+### `Subscription`
+
+### `UnsubscribeResult`
+
+## Instance replies
+
+### `PrewarmResult`
+
+### `DeletionReport`
+
+### `AgentDeletion`
+
+### `InstanceExport`
+
+### `ExportedMessage`
+
+### `ExportedEvent`
+
+### `ExportedState`
+
+### `RunningTurn`
+
+### `ExportedSubagent`
+
+### `ExportedArtifact`
+
+### `ProfilePatch`
+
+## History and file replies
+
+### `ForkResult`
+
+### `EditResult`
+
+### `UndoReport`
+
+### `UndoneSideEffect`
+
+### `Checkpoint`
+
+### `RestorePlan`
+
+### `FileChange`
+
+### `SkippedPath`
+
+### `ArtifactSummary`
+
+### `ArtifactLookup`
+
+### `Artifact`
+
+## Model, wake and memory replies
+
+### `ModelStatus`
+
+### `AllowedModel`
+
+### `ModelSwitch`
+
+### `ProactiveCheck`
+
+### `VaultInsertResult`
+
+### `VaultEntry`
+
+### `VaultCitationResult`
+
+## Monitoring replies
+
+### `DaemonStats`
+
+### `RegisteredCounts`
+
+### `MetricsSummary`
+
+### `MetricsTotals`
+
+### `MetricsGroup`
+
+### `TracePage`
+
+### `TraceRecord`
+
+## Registry replies
+
+### `RegistryListing`
+
+### `RegistrySection`
+
+### `RegisteredTemplate`
+
+### `RegisteredProvider`
+
+### `ProviderCapabilities`
+
+### `CatalogProvider`
+
+### `RegisteredPricing`
+
+### `RegisteredTool`
+
+### `RegisteredSkill`
+
+### `RegisteredPlugin`
+
+### `RegisteredMount`

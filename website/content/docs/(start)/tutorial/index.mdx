@@ -1,6 +1,6 @@
 ---
 title: Tutorial
-description: Build a customer-support agent for a small online shop in Python, from a first reply to a production deployment.
+description: Build a customer-support agent for a small online shop in Python or TypeScript, from a first reply to a production deployment.
 ---
 
 This tutorial builds the support assistant for Fern & Field, a small online shop that sells houseplants and pots.
@@ -9,10 +9,12 @@ Each page adds one capability to the same program and ends with the complete fil
 
 ## Requirements
 
-- Linux, with Python 3.10 or later.
+- Linux, with Python 3.10 or later, or Node.js 22.18 or later.
 - An API key for a model provider.
 
-The shop's orders live in a Python dict, so you need no database server and no account beyond your model provider. Swap the dict for your real order system and the rest of the code stays the same.
+Pick Python or TypeScript in any code block, and every page shows that language. Node.js runs the TypeScript files directly, with no build step.
+
+The shop's orders live in a variable, so you need no database server and no account beyond your model provider. Swap it for your real order system and the rest of the code stays the same.
 
 Every turn calls the model, so working through the tutorial costs a few cents. To run the same code with no key and no cost, for example in tests, see [Test agents without a model](/docs/guides/testing).
 
@@ -47,7 +49,7 @@ export OPENAI_API_KEY=...
     Ask a member of staff to approve every refund, and wait for the answer even if the program stops in between.
   </Card>
   <Card title="A web app" href="/docs/tutorial/web">
-    Serve customers and staff over HTTP with FastAPI, streaming replies as server-sent events.
+    Serve customers and staff over HTTP with FastAPI or Express, streaming replies as server-sent events.
   </Card>
   <Card title="Follow-ups" href="/docs/tutorial/schedules">
     Check a delayed order again later, and deliver what the agent finds to the customer's inbox.

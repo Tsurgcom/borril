@@ -40,7 +40,9 @@ export function ArchitectureDiagram() {
       aria-label="Two ways to connect an application to the Borril runtime"
     >
       <div className={pair}>
-        <Part name="Python SDK">Talks to borrild over stdio or a socket</Part>
+        <Part name="Python or TypeScript SDK">
+          Talks to borrild over stdio or a socket
+        </Part>
         <Part name="Rust application">Links the runtime directly</Part>
       </div>
       <Junction />

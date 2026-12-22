@@ -53,6 +53,66 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+```ts tab="TypeScript" title="refunds.ts"
+import { createInterface } from "node:readline/promises";
+import {
+  Agent,
+  type AgentReply,
+  BorrilSuspendedError,
+  Concurrency,
+  Permission,
+  ResumeDecision,
+  s,
+  tool,
+} from "borril";
+
+const refundOrder = tool({
+  name: "refund_order",
+  description: "Refund part or all of an order to the customer's card.",
+  params: {
+    order_id: s.string('Order number, such as "A-1042".'),
+    amount_eur: s.number("Amount to refund, in euros."),
+  },
+  permission: Permission.ASK,
+  concurrency: Concurrency.EXCLUSIVE,
+  run: ({ order_id, amount_eur }) =>
+    `Refunded ${amount_eur.toFixed(2)} EUR on order ${order_id}.`,
+});
+
+const agent = await new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  db: "support.db",
+  instructions: "Refund damaged orders when the customer asks.",
+  tools: [refundOrder],
+}).start();
+const terminal = createInterface({ input: process.stdin, output: process.stdout });
+
+try {
+  const session = agent.session("user-42");
+  let reply: AgentReply;
+  try {
+    reply = await session.run("My mug arrived broken, order A-1042.");
+  } catch (error) {
+    if (!(error instanceof BorrilSuspendedError)) throw error;
+    const { args } = error.payload as { args: unknown };
+    console.log(error.prompt); // Approve tool 'refund_order'?
+    console.log(args); // { amount_eur: 25, order_id: 'A-1042' }
+    const approved = (await terminal.question("Approve? [y/n] ")) === "y";
+    reply = await session.resume(
+      error.interactionId,
+      approved
+        ? ResumeDecision.approve()
+        : ResumeDecision.reject("A person declined the refund."),
+    );
+  }
+  console.log(reply.text);
+} finally {
+  terminal.close();
+  await agent.close();
+}
+```
+
 ```rust tab="Rust" title="src/main.rs"
 use borril_runtime::prelude::*;
 
@@ -106,7 +166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-- In Python, a suspended turn raises `BorrilSuspendedError`. Its `suspended` attribute is the `Suspended` event.
+- In Python and TypeScript, a suspended turn raises `BorrilSuspendedError`. Its `suspended` attribute is the `Suspended` event.
 - In Rust, `Session::run` returns normally, with `result.outcome` set to `TurnOutcome::Suspended`.
 
 Approving runs the stored call, and the model continues. Rejecting doesn't run it: the model reads your reason as the call's error result, and usually tells the user.
@@ -145,7 +205,7 @@ Together they give:
 | `ask_if_mutating`, mutating tool | person | judge, then person if unsure | runs |
 | `ask` | person | person | runs |
 
-Set the mode for every session of an agent with `Agent(permission_mode=PermissionMode.ASK)` in Python or `BorrilRuntime::set_template_permission_mode` in Rust. Set it for one session with `session.set_permission_mode(...)`.
+Set the mode for every session of an agent with `Agent(permission_mode=PermissionMode.ASK)` in Python, `new Agent({ permissionMode: PermissionMode.ASK })` in TypeScript or `BorrilRuntime::set_template_permission_mode` in Rust. Set it for one session with `session.set_permission_mode(...)`, or `session.setPermissionMode(...)` in TypeScript.
 
 [Permissions](/docs/concepts/permissions) covers the judge, argument rules and session grants in full.
 
@@ -153,13 +213,25 @@ Set the mode for every session of an agent with `Agent(permission_mode=Permissio
 
 Every question Borril puts to a person has one shape, a dialog, so your interface needs only one widget. Read it from `pending.dialog`:
 
-```python
+```python tab="Python"
 dialog = pending.dialog
 print(dialog.title)                      # Approve tool 'refund_order'?
 question = dialog.questions[0]
 print(question.text)                     # Run refund_order?
 for option in question.options:
     print(option.id, option.label)       # approve / always / reject
+```
+
+```ts tab="TypeScript"
+const { suspended: pending } = error; // the BorrilSuspendedError
+const dialog = pending.dialog;
+console.log(dialog?.title); // Approve tool 'refund_order'?
+for (const question of dialog?.questions ?? []) {
+  console.log(question.text); // Run refund_order?
+  for (const option of question.options) {
+    console.log(option.id, option.label); // approve / always / reject
+  }
+}
 ```
 
 | Option | Effect |
@@ -170,7 +242,7 @@ for option in question.options:
 
 Send what the person chose with `session.answer`:
 
-```python
+```python tab="Python"
 from borril import DialogAnswer
 
 reply = await session.answer(
@@ -179,16 +251,29 @@ reply = await session.answer(
 )
 ```
 
+```ts tab="TypeScript"
+import { DialogAnswer } from "borril";
+
+const reply = await session.answer(pending.interactionId, [
+  new DialogAnswer({
+    questionId: "decision",
+    selected: ["reject"],
+    text: "Wait for the photo first.",
+  }),
+]);
+```
+
 ### Approving with a rule
 
 To approve and allow similar calls later, pass a rule that is matched against later calls' arguments:
 
 - Python: `session.approve_always(interaction_id, rule)`, with a rule from `session.suggest_rule(pending)`.
+- TypeScript: `session.approveAlways(interactionId, rule)`, with a rule from `session.suggestRule(pending)`.
 - Rust: `Session::approve_with_rule`, with a rule from `Session::suggested_rule`.
 
 ### Approving for the session
 
-To allow the tool for the rest of the session without a rule, use `session.approve_for_session(interaction_id)` in Python or `Session::approve_for_session` in Rust.
+To allow the tool for the rest of the session without a rule, use `session.approve_for_session(interaction_id)` in Python, `session.approveForSession(interactionId)` in TypeScript or `Session::approve_for_session` in Rust.
 
 - The tool comes from the pending approval, and is granted only when that answer wins. If resuming fails, nothing is granted.
 - The grant lives in the daemon's memory. It ends when the daemon restarts or the session is cleared.
@@ -196,7 +281,7 @@ To allow the tool for the rest of the session without a rule, use `session.appro
 
 ### Approving with changed arguments
 
-Pass `ResumeDecision.edit({...})` in Python. The tool runs with the new arguments.
+Resume with `ResumeDecision.edit({...})` in Python or TypeScript. The tool runs with the new arguments.
 
 ## Resuming after a restart
 
@@ -204,7 +289,7 @@ A suspended turn is stored, so it survives the process. While it waits, the sess
 
 Ask the session what it waits on:
 
-```python
+```python tab="Python"
 async with agent:
     session = agent.session("user-42")
     state = (await session.inspect()).instance
@@ -214,7 +299,18 @@ async with agent:
         reply = await session.resume(waiting["interaction_id"], ResumeDecision.approve())
 ```
 
-In a web app, store the `interaction_id` with the conversation when you show the approval, and resume when the person clicks.
+```ts tab="TypeScript"
+await agent.start();
+const session = agent.session("user-42");
+const { instance } = await session.inspect();
+const waiting = instance?.suspendedInteraction;
+if (waiting) {
+  console.log(waiting.kind, waiting.prompt, waiting.payload);
+  const reply = await session.resume(waiting.interactionId, ResumeDecision.approve());
+}
+```
+
+In a web app, store the interaction ID with the conversation when you show the approval, and resume when the person clicks.
 
 - The first valid answer wins. If two clients answer the same approval, the second gets an error.
 - New messages to a waiting session queue behind the suspended turn. Each becomes its own turn after it ends.
@@ -225,7 +321,9 @@ A suspension waits until someone answers it. To give up on one, reject it with a
 
 ## Questions from the model
 
-`ask_user` is a built-in tool the model uses to ask one to four multiple-choice questions and wait for the answers. Turn it on with `Agent(ask_user=True)` in Python, or `.tool(ASK_USER_TOOL)` on the `AgentDef` in Rust.
+`ask_user` is a built-in tool the model uses to ask one to four multiple-choice questions and wait for the answers.
+
+Turn it on with `Agent(ask_user=True)` in Python, `new Agent({ askUser: true })` in TypeScript, or `.tool(ASK_USER_TOOL)` on the `AgentDef` in Rust.
 
 The turn suspends with kind `"ask_user"` and the dialog the model wrote:
 
@@ -246,6 +344,33 @@ async with agent:
             answers.append(DialogAnswer.choose(q.id, q.recommended or q.options[0].id))
         reply = await session.answer(err.suspended.interaction_id, answers)
     print(reply.text)
+```
+
+```ts tab="TypeScript"
+import { Agent, BorrilSuspendedError, DialogAnswer } from "borril";
+
+const agent = await new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  askUser: true,
+}).start();
+const session = agent.session("user-42");
+
+try {
+  const reply = await session.run("Please send a replacement mug.");
+  console.log(reply.text);
+} catch (error) {
+  if (!(error instanceof BorrilSuspendedError)) throw error;
+  const { dialog, interactionId } = error.suspended;
+  const answers = (dialog?.questions ?? []).map((q) => {
+    console.log(q.text, q.options.map((o) => [o.id, o.label]), q.recommended);
+    return DialogAnswer.choose(q.id, q.recommended ?? q.options[0]?.id ?? "");
+  });
+  const reply = await session.answer(interactionId, answers);
+  console.log(reply.text);
+} finally {
+  await agent.close();
+}
 ```
 
 ```rust tab="Rust"
@@ -283,11 +408,13 @@ if let TurnOutcome::Suspended { interaction, .. } = &result.outcome {
 
 Each question has two to six options, and may:
 
-- allow several choices (`multi_select`),
-- allow the person's own words (`allow_free_text`),
+- allow several choices (`multi_select`, `multiSelect` in TypeScript),
+- allow the person's own words (`allow_free_text`, `allowFreeText` in TypeScript),
 - name a `recommended` option.
 
-Answers use option ids, not labels. For free text, pass `DialogAnswer(question_id=q.id, text="...")`. To decline, resume with `ResumeDecision.reject("...")` in Python or `Session::reject` in Rust; the model reads the decline like a rejected call.
+Answers use option ids, not labels. For free text, pass `DialogAnswer(question_id=q.id, text="...")` in Python or `new DialogAnswer({ questionId: q.id, text: "..." })` in TypeScript.
+
+To decline, resume with `ResumeDecision.reject("...")` in Python and TypeScript, or `Session::reject` in Rust. The model reads the decline like a rejected call.
 
 The person's choices, with their labels, become the result of the `ask_user` call.
 
@@ -321,6 +448,32 @@ async with agent:
         reply = await session.approve_plan(err.suspended.interaction_id, mode=PermissionMode.ASK)
         # or keep planning:
         # reply = await session.resume(err.suspended.interaction_id, ResumeDecision.reject("Refund only the mug."))
+```
+
+```ts tab="TypeScript"
+import { Agent, BorrilSuspendedError, PermissionMode, ResumeDecision } from "borril";
+
+const agent = await new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  tools: [lookUpOrder, refundOrder],
+  proposePlan: true,
+  permissionMode: PermissionMode.PLAN,
+}).start();
+const session = agent.session("user-42");
+
+try {
+  await session.run("Sort out everything wrong with my last three orders.");
+} catch (error) {
+  if (!(error instanceof BorrilSuspendedError)) throw error;
+  const { plan } = error.payload as { plan: string };
+  console.log(plan);
+  await session.approvePlan(error.interactionId, { mode: PermissionMode.ASK });
+  // or keep planning:
+  // await session.resume(error.interactionId, ResumeDecision.reject("Refund only the mug."));
+} finally {
+  await agent.close();
+}
 ```
 
 ```rust tab="Rust"
@@ -365,7 +518,7 @@ Some host commands ask for confirmation before they act, without suspending anyt
 A switch asks when both are true:
 
 - the context has reached the `switch_confirm_context_tokens` limit, 100,000 tokens by default;
-- the target is a model the agent allows: its own model, its fallback, or one listed in `switchable_models`.
+- the target is a model the agent allows: its own model, its fallback, or one listed in `switchable_models` (`switchableModels` in TypeScript).
 
 The command fails with the dialog. Repeat it with the answer:
 
@@ -377,6 +530,19 @@ try:
 except BorrilConfirmationRequired as err:
     print(err.dialog.title, err.dialog.body)
     await session.switch_model("anthropic/claude-opus-4-7", confirm=err.confirm())
+```
+
+```ts tab="TypeScript"
+import { BorrilConfirmationRequired } from "borril";
+
+const target = "anthropic/claude-opus-4-7";
+try {
+  await session.switchModel(target);
+} catch (error) {
+  if (!(error instanceof BorrilConfirmationRequired)) throw error;
+  console.log(error.dialog.title, error.dialog.body);
+  await session.switchModel(target, null, { confirm: error.confirm() });
+}
 ```
 
 ```rust tab="Rust"

@@ -28,6 +28,18 @@ agent = Agent(
 )
 ```
 
+```ts tab="TypeScript"
+import { Agent } from "borril";
+
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  instructions: "You answer questions about orders for an online shop.",
+  tools: [orderStatus],
+  db: "support.db",
+});
+```
+
 ```rust tab="Rust"
 let runtime = BorrilRuntime::builder()
     .providers_from_catalog()
@@ -51,7 +63,7 @@ Every session is stored under the agent's name, so the name connects the convers
 - You can change the model, instructions and tools. Existing sessions continue under the new definition.
 - If you rename the agent, its old sessions stay in the database under the old name, and the new name starts empty.
 
-In Python, `name` is required whenever sessions can outlive the process or share a daemon: with a `db` file, a `socket` or a shared `client`.
+In Python and TypeScript, `name` is required whenever sessions can outlive the process or share a daemon: with a `db` file, a `socket` or a shared `client`.
 
 Only an agent that keeps everything in memory may leave it out, and it is then called `agent`.
 
@@ -70,16 +82,23 @@ session = agent.session("user-42")
 reply = await session.run("Where is order A-1001?")
 ```
 
+```ts tab="TypeScript"
+const session = agent.session("user-42");
+const reply = await session.run("Where is order A-1001?");
+```
+
 ```rust tab="Rust"
 let session = runtime.session("support", "user-42");
 let reply = session.run("Where is order A-1001?").await?;
 ```
 
-The same key always reaches the same session. Pass your own user ID as the key, or another stable scope such as a team or a ticket. `Agent.run` and `Agent.stream` without a `session` argument use the key `"default"`.
+The same key always reaches the same session. Pass your own user ID as the key, or another stable scope such as a team or a ticket.
+
+In Python and TypeScript, `Agent.run` and `Agent.stream` without a `session` use the key `"default"`.
 
 Creating a session object is free: nothing is loaded or written until you send it something. The first message creates the stored conversation.
 
-Borril stores a session as an *instance*, identified as `agent-name:key`, such as `support:user-42`. You meet that form where the API names it, as `session.instance_id` or in `BorrilClient` methods.
+Borril stores a session as an *instance*, identified as `agent-name:key`, such as `support:user-42`. You meet that form where the API names it, as `session.instance_id` (`session.instanceId` in TypeScript) or in `BorrilClient` methods.
 
 ### One session per user
 
@@ -93,7 +112,7 @@ A session keeps one continuous conversation. It doesn't start over between visit
 
 - `session.history()` reads the visible conversation, and `session.inspect()` reads its state without loading it.
 - `session.fork("user-42-draft")` copies the history into a new session key.
-- `session.delete()` stops the session and erases everything stored for it. `agent.delete_user(key)` does the same for a user across every agent. See [Data and privacy](/docs/guides/data-and-privacy).
+- `session.delete()` stops the session and erases everything stored for it. `agent.delete_user(key)`, or `agent.deleteUser(key)`, does the same for a user across every agent. See [Data and privacy](/docs/guides/data-and-privacy).
 
 ## Hibernation
 
@@ -107,13 +126,13 @@ Hibernation is why a deployment can hold one agent per user. A hibernated sessio
 - It still fires its schedules, because the runtime finds due work in the database.
 - A suspended turn waiting for an approval hibernates too, and resumes when the answer arrives.
 
-To change the idle time, set `idle_evict_ms` on a Python `Agent`, or call `AgentDef::idle_evict` in Rust.
+To change the idle time, set `idle_evict_ms` on a Python `Agent`, `idleEvictMs` in TypeScript, or call `AgentDef::idle_evict` in Rust.
 
 ## One owner, many processes
 
 The process that opens a database is its owner: your app, the `borrild` daemon serving it, or `borril repl`. It runs every session's turns, because the tools live in that process.
 
-A Python agent's tools are Python functions in your app. A second process opening the same database could not run them, and might run the same turn twice.
+An agent's tools are functions in your app. A second process opening the same database could not run them, and might run the same turn twice.
 
 The owner holds a lock on the database file so that this can't happen.
 
@@ -129,7 +148,7 @@ Other processes of the same OS user can still join. The owner serves a private s
 
 On the wire, the owner's connection has the `host` role. [Protocol](/docs/reference/protocol) lists what each role may call.
 
-```python
+```python tab="Python"
 from borril import attach
 
 async with attach("support.db", label="support-console") as client:
@@ -137,6 +156,21 @@ async with attach("support.db", label="support-console") as client:
         "support:user-42", "chat", {"message": "Any update on A-1001?"}
     )
     record = await client.wait_turn("support:user-42", turn_id)
+```
+
+```ts tab="TypeScript"
+import { attach } from "borril";
+
+const client = attach("support.db", { label: "support-console" });
+await client.connect();
+try {
+  const turnId = await client.dispatch("support:user-42", "chat", {
+    message: "Any update on A-1001?",
+  });
+  const record = await client.waitTurn("support:user-42", turnId);
+} finally {
+  await client.close();
+}
 ```
 
 An approval reaches every attached process. The first valid answer wins, and every process learns who gave it.

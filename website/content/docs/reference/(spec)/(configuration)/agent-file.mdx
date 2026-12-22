@@ -1,9 +1,11 @@
 ---
 title: Agent file
-description: The JSON format that defines an agent for borril run, borril repl and borril agents without any Python.
+description: The JSON format that defines an agent for borril run, borril repl and borril agents without any code.
 ---
 
-Use an agent file to run an agent without writing a host program. It is a JSON object that defines one agent: its model, instructions, skills and plugins. To run one, see [run and repl](/docs/cli/run-and-repl).
+Use a JSON agent file to run an agent without writing code. It is a JSON object that defines one agent: its model, instructions, skills and plugins. To run one, see [run and repl](/docs/cli/run-and-repl).
+
+An agent with its own tools goes in a [Python, TypeScript or JavaScript file](/docs/cli/run-and-repl#agent-files) instead.
 
 ```json title="coach.json"
 {
@@ -18,7 +20,7 @@ Use an agent file to run an agent without writing a host program. It is a JSON o
 }
 ```
 
-Pass the file wherever `borril run`, `borril repl`, `borril agents show` and `borril agents history` take `FILE.json`. `borril` recognises an agent file by its `.json` extension.
+Pass the file wherever `borril run`, `borril repl`, `borril agents show` and `borril agents history` take `FILE.json`. `borril` recognises it by its `.json` extension.
 
 ```bash
 borril run coach.json -m "I ran 8 km today and my knee hurts."

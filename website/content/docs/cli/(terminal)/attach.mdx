@@ -9,7 +9,7 @@ Open a terminal on an agent while your app is running it, to watch its conversat
 
 Start your app, then open a terminal on the same database:
 
-```python title="app.py"
+```python title="app.py" tab="Python"
 from borril import Agent
 from support import lookup_order, refund_order
 
@@ -20,6 +20,19 @@ agent = Agent(
     tools=[lookup_order, refund_order],
     db="shop.db",
 )
+```
+
+```ts title="app.ts" tab="TypeScript"
+import { Agent } from "borril";
+import { lookupOrder, refundOrder } from "./support.ts";
+
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  instructions: "You help customers of a small online shop.",
+  tools: [lookupOrder, refundOrder],
+  db: "shop.db",
+});
 ```
 
 ```sh
@@ -34,9 +47,9 @@ borril repl support.py --db shop.db
 Hello from the app.
 ```
 
-The terminal shows the conversation the app had with `ada` and can continue it. Its own Python child exits once it attaches, because the app already serves the tools.
+The terminal shows the conversation the app had with `ada` and can continue it. Its own Python or Node.js child exits once it attaches, because the app already serves the tools.
 
-From Python, `borril.attach(db_path)` returns a client of the owner. See the [client reference](/docs/reference/python/client).
+From code, `attach` returns a client of the owner. See the [Python](/docs/reference/python/client) and [TypeScript](/docs/reference/typescript/client) client references.
 
 ### The owner
 
@@ -108,7 +121,7 @@ Attaching is for one user's own terminals. To share an agent between people, go 
 
 - The owner serves an attach socket in a directory only its user can enter: `$XDG_RUNTIME_DIR/borril`, else `/tmp/borril-UID`. It must be a real directory owned by that user with mode `0700`.
 - The socket's name is a hash of the database's canonical path, so every spelling of the path finds the same socket.
-- The owner checks each peer's user ID and accepts only its own, and the client checks that the owner runs as its own user.
+- The owner checks each peer's user ID and accepts only its own, and the client checks that the owner runs as its own user. Node.js can't read the user behind a socket, so the TypeScript SDK checks who owns the socket file instead.
 
 `borrild --no-attach` turns the socket off, and `--attach-dir DIR` moves it. See the [borrild reference](/docs/reference/borrild).
 
@@ -116,15 +129,15 @@ A Postgres database has no attach socket. See [Postgres](/docs/guides/postgres).
 
 ## `borril attach`
 
-`borril attach` is the terminal half of `Agent.repl()` in Python. You don't run it yourself: Python starts it with two pipes, sends a handshake and serves the agent over them.
+`borril attach` is the terminal half of `agent.repl()` in the Python and TypeScript SDKs. You don't run it yourself: the SDK starts it with two pipes, sends a handshake and serves the agent over them.
 
-`Agent.repl()` hands over to `borril attach` only when:
+`agent.repl()` hands over to `borril attach` only when:
 
 - stdin and stdout are terminals,
 - the agent has not started and starts its own daemon, and
-- the `borril` binary is installed.
+- the `borril` binary is installed. It must be of the same release as the SDK.
 
-Otherwise, or with `BORRIL_REPL=python`, it runs the SDK's line-by-line chat.
+Otherwise, or with `BORRIL_REPL=python` (`BORRIL_REPL=line` in TypeScript), it runs the SDK's line-by-line chat.
 
 | Option | Description |
 | --- | --- |

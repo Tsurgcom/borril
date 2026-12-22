@@ -55,6 +55,58 @@ if __name__ == "__main__":
     unittest.main()
 ```
 
+```ts tab="TypeScript" title="support.test.ts"
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Agent, type AgentEvent, ProviderSpec, s, tool } from "borril";
+
+const orderStatus = tool({
+  name: "order_status",
+  description: "Look up the shipping status of an order.",
+  params: { order_id: s.string() },
+  run: ({ order_id }) => ({ order_id, status: "shipped", carrier: "DHL" }),
+});
+
+function supportAgent(provider: ProviderSpec): Agent {
+  return new Agent({
+    model: "openai/gpt-6.3-astra",
+    instructions: "Answer questions about orders. Look the order up first.",
+    tools: [orderStatus],
+    provider,
+  });
+}
+
+test("looks up the order before answering", async () => {
+  const model = ProviderSpec.scripted("openai", [
+    [["order_status", { order_id: "A-1042" }]],
+    "Order A-1042 has shipped with DHL.",
+  ]);
+  const agent = await supportAgent(model).start();
+  const events: AgentEvent[] = [];
+  try {
+    for await (const event of agent.stream("Where is A-1042?", { session: "user-42" })) {
+      events.push(event);
+    }
+  } finally {
+    await agent.close();
+  }
+
+  const calls = events.filter((event) => event.type === "tool_call");
+  const results = events.filter((event) => event.type === "tool_result");
+  const done = events.at(-1);
+
+  assert.deepEqual(calls.map((call) => call.name), ["order_status"]);
+  assert.deepEqual(calls[0]?.args, { order_id: "A-1042" });
+  assert.deepEqual(results[0]?.content, {
+    order_id: "A-1042",
+    status: "shipped",
+    carrier: "DHL",
+  });
+  assert(done?.type === "turn_completed");
+  assert.match(done.text, /shipped/);
+});
+```
+
 ```rust tab="Rust" title="tests/support.rs"
 use borril_providers::ScriptedProvider;
 use borril_runtime::prelude::*;
@@ -121,6 +173,10 @@ Run the tests:
 python -m unittest test_support.py
 ```
 
+```bash tab="TypeScript"
+node --test support.test.ts
+```
+
 ```bash tab="Rust"
 cargo test
 ```
@@ -131,10 +187,10 @@ In Rust, add `borril-providers`, `tokio` (with `macros` and `rt-multi-thread`) a
 
 Each model call takes the next reply from the script. A reply either answers with text or calls one or more tools in parallel. When the script runs out, the model answers with nothing.
 
-| Python, `ProviderSpec.scripted` | Rust, `ScriptedProvider` | The model... |
-| --- | --- | --- |
-| `"Some text."` | `ScriptedProvider::text("Some text.")` | answers and ends the turn |
-| `[("tool", {...}), ("other", {...})]` | `ScriptedProvider::tool_calls([("tool", json!({...})), ...])` | calls these tools, then gets the results in the next call |
+| Python, `ProviderSpec.scripted` | TypeScript, `ProviderSpec.scripted` | Rust, `ScriptedProvider` | The model... |
+| --- | --- | --- | --- |
+| `"Some text."` | `"Some text."` | `ScriptedProvider::text("Some text.")` | answers and ends the turn |
+| `[("tool", {...}), ("other", {...})]` | `[["tool", {...}], ["other", {...}]]` | `ScriptedProvider::tool_calls([("tool", json!({...})), ...])` | calls these tools, then gets the results in the next call |
 
 A turn with one tool call takes two replies: one that calls the tool and one that answers with its result. Plan the script as one entry per [step](/docs/concepts/turns).
 
@@ -165,16 +221,16 @@ See [providers](/docs/reference/rust/providers) for the full list.
 
 Test behaviour, not wording. The model's text comes from your script, so asserting on it only checks the script. Assert on what your code controls:
 
-- **Which tools ran, with which arguments.** Collect `ToolCall` and `ToolResult` events in Python, or `AgentEvent::ToolCallStarted` and `ToolCallFinished` in Rust.
-- **What your tool returned to the model.** `ToolResult.content` and `is_error` show whether a tool failed on the arguments the script gave it.
-- **How the turn ended.** The last event is `TurnCompleted`, `TurnFailed` or `Suspended` in Python. In Rust, `TurnResult::outcome` is a `TurnOutcome`.
+- **Which tools ran, with which arguments.** Collect `ToolCall` and `ToolResult` events in Python and TypeScript, or `AgentEvent::ToolCallStarted` and `ToolCallFinished` in Rust.
+- **What your tool returned to the model.** `ToolResult.content` and `is_error` (`isError`) show whether a tool failed on the arguments the script gave it.
+- **How the turn ended.** The last event is `TurnCompleted`, `TurnFailed` or `Suspended` in Python and TypeScript. In Rust, `TurnResult::outcome` is a `TurnOutcome`.
 - **What was stored.** Open a second agent on the same `db` file and check that the session remembers, to test [durability](/docs/concepts/durability).
 
-The [Python events reference](/docs/reference/python/events) lists every event class.
+The [Python](/docs/reference/python/events) and [TypeScript](/docs/reference/typescript/events) references list every event class.
 
 ## Approvals
 
-A tool with `permission="ask"` suspends the turn before it runs, until a person answers. In a test you are that person: check that nothing happened yet, then approve and check that it did.
+A tool whose `permission` is `"ask"` suspends the turn before it runs, until a person answers. In a test you are that person: check that nothing happened yet, then approve and check that it did.
 
 ```python tab="Python" title="test_refund.py"
 import unittest
@@ -215,6 +271,51 @@ class RefundTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(refunds, ["A-1042"])
         self.assertEqual(reply.text, "Your refund is on its way.")
+```
+
+```ts tab="TypeScript" title="refund.test.ts"
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Agent, BorrilSuspendedError, ProviderSpec, ResumeDecision, s, tool } from "borril";
+
+const refunds: string[] = [];
+
+const refundOrder = tool({
+  name: "refund_order",
+  description: "Refund an order in full.",
+  params: { order_id: s.string() },
+  permission: "ask",
+  run: ({ order_id }) => {
+    refunds.push(order_id);
+    return `Refunded ${order_id}.`;
+  },
+});
+
+test("a refund waits for approval", async () => {
+  const agent = await new Agent({
+    model: "openai/gpt-6.3-astra",
+    tools: [refundOrder],
+    provider: ProviderSpec.scripted("openai", [
+      [["refund_order", { order_id: "A-1042" }]],
+      "Your refund is on its way.",
+    ]),
+  }).start();
+  try {
+    const session = agent.session("user-42");
+    const error = await session.run("Please refund A-1042.").catch((error) => error);
+
+    assert(error instanceof BorrilSuspendedError);
+    assert.equal(error.kind, "tool_approval");
+    assert.deepEqual(refunds, []);
+
+    const reply = await session.resume(error.interactionId, ResumeDecision.approve());
+
+    assert.deepEqual(refunds, ["A-1042"]);
+    assert.equal(reply.text, "Your refund is on its way.");
+  } finally {
+    await agent.close();
+  }
+});
 ```
 
 ```rust tab="Rust" title="tests/refund.rs"
@@ -273,7 +374,7 @@ async fn refund_waits_for_approval() {
 }
 ```
 
-- **Python.** `Session.run` raises `BorrilSuspendedError` when a turn suspends.
+- **Python and TypeScript.** `Session.run` raises `BorrilSuspendedError` when a turn suspends.
 - **Rust.** `Session::run` returns the suspension as `TurnOutcome::Suspended`, and only a failed turn is an error.
 
 [Approvals](/docs/guides/approvals) covers rejecting, dialogs and plan mode.
@@ -363,7 +464,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 | `order_status` | PASS | `completed` | 1 | 7/7 | 0ms | Looks the order up once, then answers with its status |
 ```
 
-`"ask"` is the default input port of a Rust `AgentDef`; a Python `Agent`'s is `"chat"`.
+`"ask"` is the default input port of a Rust `AgentDef`; a Python or TypeScript `Agent`'s is `"chat"`.
 
 ### `RecordingProvider`
 
@@ -402,4 +503,4 @@ Run scripted tests in CI on every change. They need no API key and no network, a
 
 Keep live-model runs for comparing prompts and models, outside the gate. A gate built on a live model either flakes or gets ignored.
 
-Python tests need only the `borril` package installed.
+Python and TypeScript tests need only the `borril` package installed, which carries the daemon.

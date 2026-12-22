@@ -4,13 +4,25 @@ Start with `borril doctor` (add `--profile production --db PATH --config FILE` t
 
 Docs: https://borril.com/docs/guides/troubleshooting
 
+Messages below quote Python where the SDKs differ only in names. In TypeScript, `ValueError`, `FileNotFoundError` and `RuntimeError` are `BorrilValueError`, `BorrilNotFoundError` and `BorrilError`, and options are camelCase.
+
 ## Setup and connection
 
 | Symptom (search for this text) | Cause | Fix |
 | --- | --- | --- |
 | ``FileNotFoundError: this borril package has no bundled `borrild` ...`` | The SDK came from source or a release download, not a PyPI wheel, and no `borrild` is on `PATH`. | `uv add borril` / `pip install borril` from PyPI; or run the installer command in the message and make sure the app process's `PATH` has `borrild` (service managers have short `PATH`s); or set `BORRILD_BIN` / `Agent(borrild_bin=...)`. |
-| `BorrilRpcError: ... (protocol A..B) is too old for borril SDK X ...` / `... is newer than borril SDK X supports ...` | The SDK and the daemon it reached (user-set `BORRILD_BIN`, `socket=`, or a separately installed `borril` running the agent) share no protocol version. | Run the command at the end of the message: `uv add --upgrade borril`, restart the shared daemon at the SDK's version, `uv run borril` (the project's own CLI), `borril upgrade`, or, only when the user set it, unset `BORRILD_BIN`. |
-| `... speaks another protocol version than borril X ...` / `... different handshake than borril X ...` / `... newer than this build ...; this borril is X ...` (CLI) | A separately installed `borril` meets a project or app of another release. | `uv run borril` in the project, or `borril upgrade`. |
+| ``BorrilNotFoundError: this borril package has no bundled `borrild` ...`` (TypeScript) | No `@borril/<platform>-<arch>` package is installed (the main `.tgz` was installed alone, or optional dependencies were skipped), and no `borrild` is on `PATH`. | Install the platform package with the main one, see [typescript.md](typescript.md#install); or the installer command in the message; or set `BORRILD_BIN` / `borrildBin`. |
+| `borril: no @borril/<platform>-<arch> package is installed ...` (`npx borril`) | The same, for the command. | The same. |
+| `borril: the borril npm package is not installed for <file>; run npm install borril in that project ...` (exit 2) | `borril run`/`repl` on a `.ts` or `.js` file whose project has no `borril` package. | Install it in the file's project, not globally. |
+| `borril: cannot start node: ...; agents in .ts and .js files need Node.js 22.18 or later ...` / `... is Node.js X, and agents in .ts and .js files need 22.18 or later ...` (exit 2) | Node.js is missing or too old. | Install or upgrade it, or name another with `--node PATH` or `BORRIL_NODE`. |
+| `SyntaxError: Cannot use import statement outside a module` | The project is not an ES module. | `npm pkg set type=module`, or name the file `.mts` / `.mjs`. |
+| `SyntaxError` at `await using` | Node.js before 24. | `await agent.close()` in a `finally`. |
+| `two incompatible copies of the borril package are loaded: ...` | A dependency brings its own, incompatible `borril`. | Install one version; `npm ls borril` lists them. |
+| Tools work but `error instanceof BorrilTurnError` is false | The error comes from a second copy of the package. | The same; or test `error.name` and `event.type`. |
+| `Refusing to connect to UDS socket '...': any user can replace files in '...'` (TypeScript) | The socket's directory is world-writable without the sticky bit. | Put the socket in a directory only its user can write, such as `/run/borril`. |
+| `BorrilRpcError: ... (protocol A..B) is too old for borril SDK X ...` / `... is newer than borril SDK X supports ...` | The SDK and the daemon it reached (user-set `BORRILD_BIN`, `socket=`, or a separately installed `borril` running the agent) share no protocol version. | Run the command at the end of the message: `uv add --upgrade borril`, or `npm install borril@latest` once the package is on npm (until then install a newer release or checkout), restart the shared daemon at the SDK's version, `uv run borril` (the project's own CLI), `borril upgrade`, or, only when the user set it, unset `BORRILD_BIN`. |
+| `... speaks another protocol version than borril X ...` / `the agent's SDK speaks a different handshake than borril X ...` / `... newer than this build ...; this borril is X ...` (CLI) | A separately installed `borril` meets a project or app of another release. | The project's own `borril`: `uv run borril`, or `npx borril` when the platform package is installed; or `borril upgrade`, or upgrade the SDK. |
+| `agent.repl()` opens the plain line chat, or reports a handshake or protocol mismatch | It hands the terminal to a `borril` binary of the same release, which it finds beside `borrild`, in the package or on `PATH`. | Install the matching `borril`, or set `BORRIL_REPL=line` (`python` also works) for the line chat. |
 | `RuntimeError: borrild at ... exited at startup: ... newer than this build ...` | A newer Borril upgraded the database; older daemons never open it. | Upgrade the package (`uv add --upgrade borril`) or the daemon, as the message says. |
 | `ValueError: pass name= to an Agent with a database file, socket or client: ...` | `db`, `socket` or `client` without `name`. | Add a stable `name=`. Never rename it later: stored sessions live under it. |
 | `ValueError: db, borrild_bin, otel_file, sandbox, daemon_args, coding_secret_paths and profile configure the daemon the agent starts; ...` | Daemon options passed together with `socket=` or `client=`. | Set them on the running daemon (flags or config file). |
@@ -48,9 +60,11 @@ Docs: https://borril.com/docs/guides/troubleshooting
 | Symptom | Cause | Fix |
 | --- | --- | --- |
 | `BorrilSuspendedError: Turn suspended on interaction '...' (tool_approval): ...` | Not a failure: the turn waits for a person (`tool_approval`, `plan_approval`, `ask_user`). It is stored and survives restarts. | Store `err.interaction_id`; answer with `Session.resume(id, ResumeDecision.approve()/reject(...))`, `answer`, or `approve_plan`. In streams this is the `Suspended` event; in Rust `TurnOutcome::Suspended`. `borril agents list` shows it under `WAITING FOR`. |
+| Turns of unrelated sessions stall while one tool runs (TypeScript) | The tool is synchronous and holds the event loop. | Use async APIs, or a worker thread for heavy computation. |
+| A timeout fires at once (TypeScript) | A number was given in seconds. | Numbers are milliseconds: `rpcTimeoutMs: 30_000`; delays also take `"30s"`. |
 | Every mutating call suspends, though you expected a judge | `auto` mode with no usable judge model behaves as `ask`; `permission="ask"` tools always ask (except `allow_all`). | Set `judge_model=` / `set_template_judge_model`, or change the tool's permission or the session's mode. |
-| A state-changing tool runs without review | It is declared read-only (the default). | Declare it `Concurrency.EXCLUSIVE` / `resource_keyed(...)` (Python) or `.mutating()` / `.keyed(..)` (Rust), or set `permission="ask"`. |
-| The model sends a `ctx` argument / `ToolContext` never arrives | The context parameter isn't first or isn't named `ctx`/`context`. | Make it the first parameter, named `ctx` or `context`. |
+| A state-changing tool runs without review | It is declared read-only (the default). | Declare it `Concurrency.EXCLUSIVE` / `resource_keyed(...)` (Python; `resourceKeyed(...)` in TypeScript) or `.mutating()` / `.keyed(..)` (Rust), or set `permission="ask"`. |
+| The model sends a `ctx` argument / `ToolContext` never arrives (Python) | The context parameter isn't first or isn't named `ctx`/`context`. | Make it the first parameter, named `ctx` or `context`. |
 | `BorrilTurnError: Turn failed (RecoveryRequired): An interrupted turn may already have run tools. ...` | The process died while a tool call was in flight; Borril won't re-run it. | Check the external effect (did the refund happen?), then send a new message. Make tools idempotent. |
 | `BorrilTurnError ... (ModelFatal)` with `HTTP 401` or `billing/quota exhausted (HTTP 429)` | Provider auth or billing error; not retried, no fallback. | Fix the key/credit in the daemon's environment. Rate limits and 5xx are retried automatically. |
 | Rust: `UnknownProvider("anthropic")` | No provider registered for the model's provider id. | `providers_from_catalog()` with the key set, or `.provider(Arc::new(...))`. |
@@ -58,13 +72,14 @@ Docs: https://borril.com/docs/guides/troubleshooting
 | `reply.budget_exhausted` is `True`; the text is Borril's closing message | Turn hit `max_turn_spend_usd`, `max_steps_per_turn` or its time limit before the model answered. A model that answers during its wrap-up gives an ordinary reply. | Raise the agent's limits, or check `borril agents history` for why it needed so many calls. |
 | `TurnFailed` with code `Cancelled` | The stream was closed (client disconnect) or `cancel()` was called. | For turns that must finish unread, use `agent.client.dispatch_stream` / `dispatch`. |
 | Structured output doesn't match `output_schema` | Borril doesn't validate it. | Validate `reply.output` in your code. |
-| Scheduled messages never fire | No daemon serves the database when they are due (script exited). | Keep a host running or deploy `borrild` as a service; replies arrive via `@agent.on_reply`. |
+| Scheduled messages never fire | No daemon serves the database when they are due (script exited). | Keep a host running or deploy `borrild` as a service; replies arrive via `@agent.on_reply` (`agent.onReply(callback)`). |
 | Conversation "forgotten" after restart | `db` left at `:memory:`, `--temp`, a renamed agent `name`, or a different session key. | Use a file/Postgres `db`, keep `name` and keys stable. |
 
 ## Tests
 
 | Symptom | Fix |
 | --- | --- |
-| Test hits the network or needs an API key | Inject `provider=ProviderSpec.scripted("openai", [...])` (Python) or `.provider(Arc::new(ScriptedProvider::new("openai", ...)))` (Rust) with the model's real provider id. |
+| Test hits the network or needs an API key | Inject `ProviderSpec.scripted("openai", [...])` as `provider` (Python, TypeScript) or `.provider(Arc::new(ScriptedProvider::new("openai", ...)))` (Rust) with the model's real provider id. |
 | Turn ends with an empty answer | The script ran out: a tool call needs two entries (the call, then the answer). |
+| `node --test` never ends | A started agent was not closed: `t.after(() => agent.close())`. |
 | Python tests fail to start | The SDK in CI was not installed from PyPI (no bundled `borrild`) and none is on `PATH`/`BORRILD_BIN`. |

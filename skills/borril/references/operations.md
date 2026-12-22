@@ -1,6 +1,6 @@
 # Running borrild in production
 
-In development the Python SDK starts a private `borrild` per process over stdio. In production run one `borrild` as a service; the app connects to its Unix socket with `Agent(name=..., socket=...)`. The daemon owns the database, so conversations, approvals and schedules outlive app deploys. Rust hosts embed the runtime and need no daemon, but the profile, limits, storage and upgrade rules below apply to them too.
+In development the Python and TypeScript SDKs start a private `borrild` per process over stdio. In production run one `borrild` as a service; the app connects to its Unix socket with `Agent(name=..., socket=...)`, or `new Agent({ name, socket })`. The daemon owns the database, so conversations, approvals and schedules outlive app deploys. Rust hosts embed the runtime and need no daemon, but the profile, limits, storage and upgrade rules below apply to them too.
 
 Docs: https://borril.com/docs/guides/deployment, https://borril.com/docs/guides/production, https://borril.com/docs/guides/upgrades-and-backups, https://borril.com/docs/guides/postgres, https://borril.com/docs/guides/observability, https://borril.com/docs/reference/borrild, https://borril.com/docs/reference/configuration.
 
@@ -49,7 +49,7 @@ borrild health --socket /run/borril/borril.sock   # exit 0 when healthy
 
 ## Socket permissions
 
-The socket is the only authentication. `borrild` binds it `0600`, requires its parent directory to be owned by the daemon's user, and accepts only peers with its own UID (`SO_PEERCRED`). `--allow-uid UID` / `allowed_uids = [...]` admits others, but the Python SDK refuses a socket or daemon owned by another user, so **run the Python app as the daemon's user**. One host connection (the process registering tools) per daemon; extra processes connect with `role="client"` or `"observer"`.
+The socket is the only authentication. `borrild` binds it `0600`, requires its parent directory to be owned by the daemon's user, and accepts only peers with its own UID (`SO_PEERCRED`). `--allow-uid UID` / `allowed_uids = [...]` admits others, but the SDKs refuse a socket or daemon owned by another user unless you name its uid (`trusted_daemon_uid=`, `trustedDaemonUid`), so **run the app as the daemon's user**. Node cannot ask who is at the other end of a socket, so the TypeScript SDK checks the socket file's owner instead and trusts anyone who can write its directory, group members included: keep the directory at mode `0700`. One host connection (the process registering tools) per daemon; extra processes connect with the role `"client"` or `"observer"`.
 
 ## systemd
 
@@ -102,11 +102,24 @@ agent = Agent(
 )
 ```
 
-`db`, `borrild_bin`, `otel_file`, `sandbox`, `profile`, `daemon_args` and `coding_secret_paths` are the daemon's: passing any of them with `socket=` or `client=` raises `ValueError`.
+```ts
+import { Agent } from "borril";
+
+// lookUpOrder: a tool() as in references/typescript.md
+
+export const agent = new Agent({
+  name: "support", // stable forever: sessions are stored under it
+  model: "openai/gpt-6.3-astra",
+  tools: [lookUpOrder],
+  socket: process.env.BORRIL_SOCKET ?? "/run/borril/borril.sock",
+});
+```
+
+`db`, `borrild_bin`, `otel_file`, `sandbox`, `profile`, `daemon_args` and `coding_secret_paths` (camelCase in TypeScript) are the daemon's: passing any of them with `socket` or `client` raises `ValueError` (`BorrilValueError`).
 
 ## Production profile
 
-Choose it explicitly: `--profile production`, `BORRIL_PROFILE=production`, `profile = "production"` in the config, `Agent(profile=Profile.PRODUCTION)` for a private daemon, `RuntimeBuilder::profile(Profile::Production)` in Rust. Nothing infers it.
+Choose it explicitly: `--profile production`, `BORRIL_PROFILE=production`, `profile = "production"` in the config, the `profile` option of `Agent` (`Profile.PRODUCTION`) for a private daemon, `RuntimeBuilder::profile(Profile::Production)` in Rust. Nothing infers it.
 
 | Limit (config key) | development | production |
 | --- | --- | --- |
@@ -120,7 +133,7 @@ Choose it explicitly: `--profile production`, `BORRIL_PROFILE=production`, `prof
 
 A limit is unset (profile decides), `"unlimited"`/`UNLIMITED`/`Limit::Unlimited`, or a value. Flags: `--max-turn-spend-usd 5`, `--daily-spend-per-user-usd unlimited`, etc. The agent's own setting wins over all.
 
-Production refuses, at startup or agent registration: no database or `:memory:`; a temporary sandbox directory (set `--sandbox-root DIR` or `--no-sandbox`); an older schema (run `borrild upgrade`); a model whose provider has no key; a model unknown to the catalog; an unpriced model while a spend cap is set (add pricing or set caps `unlimited`); `allow_all` mode without `--confirm-allow-all` (a session already stored in `allow_all` runs as `ask` until it is confirmed again). Python sees `BorrilRpcError ... -32002: production profile: ...`; Rust `RuntimeError::Validation`. It also logs JSON.
+Production refuses, at startup or agent registration: no database or `:memory:`; a temporary sandbox directory (set `--sandbox-root DIR` or `--no-sandbox`); an older schema (run `borrild upgrade`); a model whose provider has no key; a model unknown to the catalog; an unpriced model while a spend cap is set (add pricing or set caps `unlimited`); `allow_all` mode without `--confirm-allow-all` (a session already stored in `allow_all` runs as `ask` until it is confirmed again). Python and TypeScript see `BorrilRpcError ... -32002: production profile: ...`; Rust `RuntimeError::Validation`. It also logs JSON.
 
 Check everything: `BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile production --db /var/lib/borril/borril.db`.
 
@@ -130,7 +143,7 @@ Check everything: `BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile
 - Procedure: install the new CLI and daemon → `borrild upgrade --db PATH --check` (safe while running) → stop the daemon → `borrild upgrade --db PATH` (backup + one transaction + integrity checks; refuses to overwrite an existing `.bak`) → start → `borril doctor`. Postgres: `pg_dump` first, add `--db-password-file`.
 - Roll back: stop, restore the `.bak` (remove `-wal`/`-shm` files beside it) or the dump, start the old build.
 - Routine SQLite backups: `sqlite3 /var/lib/borril/borril.db "VACUUM INTO '/var/backups/borril/borril-$(date +%F).db'"`, never `cp` of a live WAL database. Also back up `--sandbox-root` if agents keep work there.
-- SDK/daemon protocol: the daemon speaks `0.18` (`0.17` in 1.0 and 1.1) and accepts clients down to `0.15`; a 1.0 Python SDK needs `0.16`, so it refuses an older daemon. Upgrade the daemon first, then the SDK.
+- SDK/daemon protocol: the daemon speaks `0.18` (`0.17` in 1.0 and 1.1) and accepts clients down to `0.15`; the Python SDK since 1.0 and the TypeScript SDK need `0.16`, so they refuse an older daemon. Upgrade the daemon first, then the SDK.
 
 ## Postgres
 
@@ -143,9 +156,10 @@ Check everything: `BORRIL_CONFIG=/etc/borril/borril.toml borril doctor --profile
 
 - Logs to stderr; production JSON, development text (`--log-format`). Filter default `warn,borrild=info,borril_plugins::wasm=info`; change with `--log-level "info,borril_runtime=debug"`, `log_level`, or `RUST_LOG`.
 - OpenTelemetry spans (`chat <model>`, `execute_tool <tool>`, `compact`, GenAI attributes plus `borril.cost_usd`, no message text): `--otel-file FILE` / `BORRIL_OTEL_FILE` / `Agent(otel_file=...)` writes OTLP JSON lines; `OTEL_EXPORTER_OTLP_ENDPOINT` (+ `OTEL_EXPORTER_OTLP_HEADERS`) in the daemon's environment posts to a collector. Rust hosts need the `otel` feature for the endpoint.
-- Cost: `TurnReply.usage` / `.cost` per turn; `await agent.daily_spend(user)`.
+- Cost: `TurnReply.usage` / `.cost` per turn; `await agent.daily_spend(user)` (`agent.dailySpend(user)`).
+- SDK log messages: Python's `logging`; in TypeScript the `logger` option of `Agent` and `BorrilClient`, which prints warnings and errors to stderr by default.
 - Inspection: `borril agents list|show|history --db /var/lib/borril/borril.db` as the daemon's user.
 
 ## Data and privacy
 
-`await agent.delete_user(key)` (Python) / `runtime.delete_key(key)` (Rust) erases a user's sessions across agents; `session.export()` exports one. Restoring an old backup brings deleted data back: repeat deletions after a restore. Retention: `RetentionPolicy` with `runtime.gc(..)` in Rust. Details: https://borril.com/docs/guides/data-and-privacy.
+`await agent.delete_user(key)` (Python) / `await agent.deleteUser(key)` (TypeScript) / `runtime.delete_key(key)` (Rust) erases a user's sessions across agents; `session.export()` exports one. Restoring an old backup brings deleted data back: repeat deletions after a restore. Retention: `RetentionPolicy` with `runtime.gc(..)` in Rust. Details: https://borril.com/docs/guides/data-and-privacy.

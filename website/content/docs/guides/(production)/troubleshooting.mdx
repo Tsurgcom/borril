@@ -5,7 +5,7 @@ description: Find the error message you are seeing, learn what causes it and fix
 
 Most Borril errors name their cause and the setting to change. This page lists the common ones by where they appear, each as the exact error text, its cause and its fix.
 
-Start with `borril doctor`, which checks the Python SDK, provider credentials, the database, the profile and the sandbox in one run:
+Start with `borril doctor`, which checks the Python and TypeScript SDKs, provider credentials, the database, the profile and the sandbox in one run:
 
 ```bash
 borril doctor
@@ -24,7 +24,7 @@ some checks failed
 ```
 
 - A `fail` line stops agents from working. Fix it first.
-- A `warn` line affects only some uses, such as running `.py` agent files from the CLI.
+- A `warn` line affects only some uses, such as running `.py` or `.ts` agent files from the CLI.
 - In the `providers` table, `ready` means the provider has the credentials it needs in the `borril` command's [credential store](/docs/cli/connect). Values are never printed.
 - The CLI doesn't read key variables, so the `providers` table says nothing about a daemon's environment. The daemon's `listening on` line lists the providers it found keys for in `env_providers`.
 
@@ -66,7 +66,7 @@ This is expected. The CLI ignores key variables such as `OPENAI_API_KEY`, and re
 
 In a terminal, it offers once to import the key; otherwise run `borril connect PROVIDER`. Then unset the variable in your shell.
 
-`borrild`, the Python SDK run as `python app.py`, and Rust embedders still read keys from the environment.
+`borrild`, an SDK run as `python app.py` or `node app.ts`, and Rust embedders still read keys from the environment.
 
 ### Keychain locked or not answering
 
@@ -92,6 +92,38 @@ Run the session bus on a path socket, which most desktop sessions under systemd 
 
 The sandbox hides the session bus, through which the keychain is reached, from commands nobody approved. A bus on an abstract socket can't be hidden that way, so a sandboxed command with network access could still reach the keychain.
 
+## Agent files in the `borril` command
+
+`borril` starts `.py` agent files with Python and `.ts` and `.js` files with Node.js, using the SDK installed in the project.
+
+### Node.js missing or too old
+
+```text
+cannot start node: No such file or directory (os error 2); agents in .ts and .js files need Node.js 22.18 or later, on PATH or named with --node or BORRIL_NODE
+node is Node.js 20.11.0, and agents in .ts and .js files need 22.18 or later; upgrade it, or pick another with --node or BORRIL_NODE
+```
+
+Install Node.js 22.18 or later. If you have several versions, name the right one with `--node PATH` or `BORRIL_NODE`.
+
+### npm package missing or too old
+
+```text
+the borril npm package is not installed for support.ts; run `npm install borril` in that project (`borril doctor` checks the setup)
+the borril npm package installed for support.ts cannot host agents for this command; upgrade it with `npm install borril@latest`
+```
+
+Node.js looks for the package from the agent file's directory upwards. Install it in that project; until it is on npm, install it [from a release or a checkout](/docs/installation#typescript-sdk) instead of running the command in the error.
+
+### Different handshake
+
+```text
+the agent's SDK speaks a different handshake than borril 1.1.2; upgrade the SDK, or this borril with `borril upgrade`; in a Python project, `uv run borril` runs the one that came with its SDK
+```
+
+The `borril` on your `PATH` and the project's SDK come from releases too far apart. Upgrade the older one, or run the project's own with `uv run borril` or `npx borril`.
+
+`agent.repl()` in TypeScript opens the chat in the `borril` binary too, and needs one from the same release as the package. To chat without the binary, set `BORRIL_REPL=line`.
+
 ## SDK connection errors
 
 ### `borrild` not found
@@ -100,11 +132,11 @@ The sandbox hides the session bus, through which the keychain is reached, from c
 FileNotFoundError: this borril package has no bundled `borrild` (no wheel is built for this platform, or it was installed from source) and none is on PATH; install the daemon with `curl -fsSL https://borril.com/install.sh | sh -s -- --version v1.1.2`, or set BORRILD_BIN
 ```
 
-The SDK was installed without its daemon, for example from a source checkout. Do one of these:
+The SDK was installed without its daemon, for example from a source checkout. In TypeScript the error is a `BorrilNotFoundError`, and also appears when npm skipped the optional platform package that carries the daemon. Do one of these:
 
-- Install the package with `uv add borril`.
+- Install the Python package with `uv add borril`, or the TypeScript package together with the [platform package](/docs/installation#typescript-sdk) for your machine.
 - Run the command in the error. Make sure `borrild` is on the `PATH` of the process that runs your application, not only your shell's.
-- Set `BORRILD_BIN`, or pass `borrild_bin=` to `Agent`.
+- Set `BORRILD_BIN`, or pass `borrild_bin` (`borrildBin`) to `Agent`.
 
 ### Daemon too old or too new
 
@@ -114,7 +146,7 @@ BorrilRpcError: the borrild serving /run/user/1000/borril.sock (protocol 0.15..0
 
 Run the command at the end of the error. It updates whichever side is behind.
 
-If the error names `the borril command running this agent`, run the project's own with `uv run borril`.
+If the error names `the borril command running this agent`, run the project's own with `uv run borril` or `npx borril`.
 
 ### Daemon exits at startup
 
@@ -122,7 +154,7 @@ If the error names `the borril command running this agent`, run the project's ow
 RuntimeError: borrild at .../borril/_bin/borrild exited at startup: borrild: database error: the database has schema version 23, newer than this build's 22: ...; upgrade the SDK with `uv add --upgrade borril`
 ```
 
-A newer release of Borril already opened this database. Run the command at the end of the error, or point `db=` at another file.
+A newer release of Borril already opened this database. Run the command at the end of the error, or point `db` at another file. The TypeScript SDK names `npm install borril@latest` there.
 
 ### No socket path
 
@@ -130,7 +162,7 @@ A newer release of Borril already opened this database. Run the command at the e
 No UDS socket path available (BORRIL_SOCKET and XDG_RUNTIME_DIR are unset). Use BorrilClient.local() / Agent(...) for embedded --stdio mode, or pass socket= explicitly.
 ```
 
-A client asked to connect to a running daemon without a path, in an environment with no default. Pass `socket="/run/borril/borril.sock"` or set `BORRIL_SOCKET`.
+A client asked to connect to a running daemon without a path, in an environment with no default. Pass the path, such as `/run/borril/borril.sock`, as `socket` or set `BORRIL_SOCKET`.
 
 The daemon prints a matching error when started without `--socket` under a service account: `XDG_RUNTIME_DIR is not set and BORRIL_SOCKET is unset; pass --socket PATH, …`.
 
@@ -156,10 +188,22 @@ rejected an unauthorized UDS peer error=peer uid 1001 is not authorized to conne
 
 `borrild` accepts only processes running as its own user. Run your application as the daemon's user.
 
-`--allow-uid 1001` or `allowed_uids = [1001]` in `[daemon]` lets the daemon accept another user, but the Python SDK applies its own rule. It still raises one of these when the socket or the daemon belongs to another user:
+`--allow-uid 1001` or `allowed_uids = [1001]` in `[daemon]` lets the daemon accept another user, but the SDKs apply their own rule.
 
-- `Refusing to connect to UDS socket '…' owned by uid …`
-- `Refusing the process on UDS socket '…': it runs as uid …`
+### Socket refused by the SDK
+
+```text
+Refusing to connect to UDS socket '…' owned by uid 990 (expected 1000)
+Refusing the process on UDS socket '…': it runs as uid 990 (expected 1000)
+Refusing to connect to UDS socket '…': any user can replace files in '…'
+Refusing the process on UDS socket '…': the socket was replaced while connecting
+```
+
+- **Another user (first two):** the daemon runs as another user. Run your application as that user, or name its user ID with `trusted_daemon_uid` (`trustedDaemonUid`).
+- **Any user can replace files (TypeScript):** the socket's directory is writable by everyone. Set its mode to `0700`.
+- **Socket replaced (TypeScript):** the daemon restarted while your application connected. Connect again; if it keeps happening, find out what else writes to that directory.
+
+[Checking the daemon](/docs/guides/deployment#checking-the-daemon) lists what each SDK checks.
 
 ### Protocol mismatch
 
@@ -169,7 +213,17 @@ unsupported protocol_version '…'; daemon supports '0.15'..='0.18'
 
 The SDK and the daemon share no protocol version. Upgrade the older of the two, usually the daemon.
 
-`borril doctor` prints the protocol of the binary and of the Python SDK it finds. See [Upgrades and backups](/docs/guides/upgrades-and-backups#sdk-and-daemon-versions).
+`borril doctor` prints the protocol of the binary and of the Python and TypeScript SDKs it finds. See [Upgrades and backups](/docs/guides/upgrades-and-backups#sdk-and-daemon-versions).
+
+### Two copies of the npm package
+
+```text
+two incompatible copies of the borril package are loaded: this Tool was made by another copy (brand version 1) than the one using it (brand version 2, file:///…/borril/dist/schema.js); install a single version, `npm ls borril` lists them
+```
+
+One of your dependencies brings its own `borril` of an incompatible release, so a tool or plugin it exports can't be used by your agent.
+
+Run `npm ls borril` to see who installs which, then move them to one version. Two copies of compatible releases work together.
 
 ## Daemon startup errors
 
@@ -182,7 +236,7 @@ The SDK and the daemon share no protocol version. Upgrade the older of the two, 
 Only one process at a time owns a SQLite database. Another daemon, a host application or a `borril repl` has it open. Stop that process, or connect to it instead of opening the database again:
 
 - Applications connect to the daemon's socket.
-- Terminals attach with `borril repl FILE --db PATH`, and Python code with `borril.attach(db_path)`. See [Attach to a running agent](/docs/cli/attach).
+- Terminals attach with `borril repl FILE --db PATH`, and Python or TypeScript code with `attach` from `borril`. See [Attach to a running agent](/docs/cli/attach).
 - `borril run` and `borril chat -m` fail at once on a held database rather than attaching.
 - `borril agents` reads a held database without the lock.
 
@@ -231,7 +285,7 @@ Use the `ghcr.io/tsurgcom/borrild` image, or build with `--features postgres`.
 
 ## Agent registration errors
 
-In production, `Agent(...)` raises `BorrilRpcError` on the first call when its setup can't work:
+In production, an `Agent` raises `BorrilRpcError` on the first call when its setup can't work:
 
 ```text
 Borril RPC error -32002: production profile: agent 'support' uses provider 'openai' for its main model, which has no credentials: set OPENAI_API_KEY
@@ -249,21 +303,23 @@ Other refusals in this family name an unknown model, a model with no price while
 daily limit reached for user 'user-42': spent $5.20 of $5 in the last 24 hours, resets in 3h 12m
 ```
 
-The user spent their daily cap across all agents in the last 24 hours, so new turns are refused with `BorrilDailyLimitError` (Python) or `RuntimeError::DailySpendLimitReached` (Rust). Production sets the cap to $5 by default. To fix it, do one of these:
+The user spent their daily cap across all agents in the last 24 hours, so new turns are refused with `BorrilDailyLimitError` (Python and TypeScript) or `RuntimeError::DailySpendLimitReached` (Rust).
+
+Production sets the cap to $5 by default. To fix it, do one of these:
 
 - Show the message to the user.
-- Raise their cap with `set_daily_spend_cap`.
+- Raise their cap with `set_daily_spend_cap` (`setDailySpendCap`).
 - Raise `daily_spend_per_user_usd`.
 
 See [Daily spend per user](/docs/guides/production#daily-spend-per-user).
 
 ### Turn ended early with a closing message
 
-In Python, `reply.budget_exhausted` is `True`.
+The reply's `budget_exhausted` (`budgetExhausted` in TypeScript) is true.
 
 The turn reached its spend cap, step limit or time limit, and the model's last allowed call wrote no answer, so Borril ended the turn with a closing message that names the limit.
 
-When the model does answer during its wrap-up, the reply is its answer and `budget_exhausted` is `False`.
+When the model does answer during its wrap-up, the reply is its answer and `budget_exhausted` is false.
 
 Raise `max_turn_spend_usd` or `max_steps_per_turn` for the agent, or find out why it needs so many calls. `borril agents history` shows what it did.
 
@@ -275,10 +331,10 @@ BorrilSuspendedError
 
 The turn is waiting for a person: a tool approval, a plan approval or an `ask_user` question. This is not a failure. Borril stores the turn, and it waits as long as needed, across restarts.
 
-Answer it with the error's `interaction_id`; [Approvals](/docs/guides/approvals) shows how:
+Answer it with the error's `interaction_id` (`interactionId`); [Approvals](/docs/guides/approvals) shows how:
 
 - `Session.resume` to approve or reject
-- `Session.approve_plan`
+- `Session.approve_plan` (`approvePlan`)
 - `Session.answer`
 
 `borril agents list` shows every waiting session in its `WAITING FOR` column.

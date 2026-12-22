@@ -15,7 +15,7 @@ Use Borril when each of your users gets their own long-lived agent, such as a su
 
 ## Where it is the wrong choice
 
-- **Your backend is not Python or Rust.** There is no TypeScript SDK. Other languages must speak the [wire protocol](/docs/reference/protocol) themselves.
+- **Your backend is not Python, Node.js or Rust.** Other languages must speak the [wire protocol](/docs/reference/protocol) themselves.
 - **You don't run Linux servers.** Borril is released for Linux on x86-64 and ARM64, and nothing is hosted: you run `borrild` and its database yourself.
 - **Interrupted tools should retry on their own.** Borril never retries an interrupted tool call, even one that is safe to repeat. Your app handles `RecoveryRequired`.
 - **Your agent is a workflow.** Borril runs one agent loop per session, with [subagents](/docs/guides/subagents) for delegation. It has no graph or workflow language for branching processes.

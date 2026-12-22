@@ -26,6 +26,22 @@ agent = Agent(
 )
 ```
 
+```ts tab="TypeScript"
+import { Agent } from "borril";
+
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  purpose: "Help customers of a small online tea shop with their orders.",
+  instructions:
+    "Look orders up before answering questions about them. " +
+    "Offer a refund only for orders that arrived damaged.",
+  projectInstructions: { "shop-policy.md": "Refunds above 50 EUR need a manager." },
+  surface: "a chat widget on the shop's website",
+  db: "support.db",
+});
+```
+
 ```rust tab="Rust"
 use borril_runtime::prelude::*;
 
@@ -67,14 +83,14 @@ Without these rules, an agent given only a role and tools tends to stop after it
 
 The rules suit any kind of agent, a support desk or a coach as much as a coding agent. Coding conventions come from the coding plugin, only when an agent uses it.
 
-Choose the base with `base_prompt`:
+Choose the base with `base_prompt` (`basePrompt` in TypeScript):
 
 | Value | Base rules |
 | --- | --- |
 | `"default"` | The rules above. |
 | `"minimal"` | A short version. |
 | `"none"` | None. |
-| `CustomPrompt` in Python, `BasePrompt::Custom` in Rust | Your own text. |
+| `CustomPrompt` in Python and TypeScript, `BasePrompt::Custom` in Rust | Your own text. |
 
 ### Purpose and instructions
 
@@ -99,7 +115,7 @@ The environment block holds:
 - an explanation of the time stamps on messages, when they are on;
 - lines plugins add, such as the coding plugin's working directory and shell.
 
-Choose it with `environment`: `"default"`, `"none"`, or your own text with `CustomPrompt` in Python or `EnvironmentPrompt::Custom` in Rust.
+Choose it with `environment`: `"default"`, `"none"`, or your own text with `CustomPrompt` in Python and TypeScript or `EnvironmentPrompt::Custom` in Rust.
 
 It holds only what is stable, so the date is not in it. The stamp on the message that starts each turn carries the date, weekday, local time and time zone, fresher than any value frozen into the prompt.
 
@@ -129,6 +145,12 @@ reply = await agent.session("user-42").run(
 )
 ```
 
+```ts tab="TypeScript"
+const reply = await agent.session("user-42").run("Can I still change my delivery address?", {
+  hostTruth: { plan: "standard", open_orders: ["A-1042"] },
+});
+```
+
 ```rust tab="Rust"
 let input = TurnInput::text("Can I still change my delivery address?")
     .with_host_truth(json!({ "plan": "standard", "open_orders": ["A-1042"] }));
@@ -151,11 +173,13 @@ A model that could write authoritative state would sooner or later write a hallu
 
 ## Context window
 
-A session's context window is the smaller of the model's window from the catalog and the agent's `max_context_tokens` (400,000 by default). Everything counts against it: the system prompt, tool schemas, host truth and the conversation.
+A session's context window is the smaller of the model's window from the catalog and the agent's `max_context_tokens` (`maxContextTokens` in TypeScript, 400,000 by default). Everything counts against it: the system prompt, tool schemas, host truth and the conversation.
 
 Borril compacts the conversation before a model call would pass the **compaction threshold**, 128,000 tokens by default. A model with a small window compacts 16,384 tokens before its window is full, which leaves room for the reply.
 
-Set `compact_at_tokens` on the agent to compact earlier or later. `None` waits until the window is almost full. A longer history costs more on every model call, so raise it only for agents that need the detail.
+Set `compact_at_tokens` (`compactAtTokens`) on the agent to compact earlier or later. `None`, or `null` in TypeScript, waits until the window is almost full.
+
+A longer history costs more on every model call, so raise it only for agents that need the detail.
 
 A switch to a model with a smaller window measures the context again and compacts before the next turn if it must.
 
@@ -201,6 +225,10 @@ Ask for a summary yourself, with instructions for what to keep. It waits for a r
 
 ```python tab="Python"
 report = await agent.session("user-42").compact("Keep every order number.")
+```
+
+```ts tab="TypeScript"
+const report = await agent.session("user-42").compact("Keep every order number.");
 ```
 
 ```rust tab="Rust"

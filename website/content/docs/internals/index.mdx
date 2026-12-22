@@ -20,7 +20,7 @@ flowchart TB
   PL --> D[borrild]
   A --> C[CLI]
   D --> C
-  PY[Python SDK] -. "length-prefixed JSON-RPC" .-> D
+  SDK[Python and TypeScript SDKs] -. "length-prefixed JSON-RPC" .-> D
 ```
 
 - `borril-kernel` defines the state machine; `borril-providers` adapts model APIs.
@@ -37,7 +37,7 @@ flowchart TB
 | `borril-agent` | The coding agent that `borril agent` runs: its commands, hooks and extensions. |
 | `borril-eval` | Deterministic replay, graders and the regression suite that gates behaviour; the scale sweep. |
 
-The Python SDK is a thin client. It contains no runtime logic and talks only to `borrild`.
+The Python and TypeScript SDKs are thin clients. They contain no runtime logic and talk only to `borrild`.
 
 ## Design principles
 

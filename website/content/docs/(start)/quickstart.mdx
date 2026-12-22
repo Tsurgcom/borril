@@ -10,6 +10,7 @@ If you use a coding assistant, [install the Borril skill](/docs/ai-agents#borril
 ## Requirements
 
 - Python users need Linux (x86-64 or ARM64), Python 3.10 or later and [uv](https://docs.astral.sh/uv/).
+- TypeScript and JavaScript users need Linux (x86-64 or ARM64) and Node.js 22.18 or later.
 - Rust users need a recent stable Rust toolchain.
 - An API key from a model provider, or a local model server.
 
@@ -41,6 +42,12 @@ uv init --bare
 uv add borril
 ```
 
+```bash tab="TypeScript"
+mkdir support-desk && cd support-desk
+npm init -y
+npm pkg set type=module
+```
+
 ```bash tab="Rust"
 cargo new support-desk && cd support-desk
 cargo add --git https://github.com/Tsurgcom/borril.git --tag v1.1.2 borril-runtime
@@ -48,6 +55,8 @@ cargo add schemars
 cargo add serde --features derive
 cargo add tokio --features full
 ```
+
+For TypeScript, then add the [`borril` package](/docs/installation#typescript-sdk), which is not on npm yet.
 
 ## Writing the agent
 
@@ -88,6 +97,39 @@ agent = Agent(
 
 if __name__ == "__main__":
     agent.ask(sys.argv[1], session="customer-ana", stream=True)
+```
+
+```ts tab="TypeScript" title="support.ts"
+import { Agent, s, tool } from "borril";
+
+const ORDERS: Record<string, object> = {
+  "1042": { status: "shipped", carrier: "DHL", eta: "Thursday" },
+  "1043": { status: "packing", carrier: null, eta: "next week" },
+};
+
+const lookUpOrder = tool({
+  name: "look_up_order",
+  description: "Look up the shipping status of an order.",
+  params: { order_id: s.string('The order number, such as "1042".') },
+  run: ({ order_id }) => {
+    const order = ORDERS[order_id];
+    return order ? { order_id, found: true, ...order } : { order_id, found: false };
+  },
+});
+
+export const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  db: "support.db",
+  instructions:
+    "You are the support assistant for a small online shop. " +
+    "Use look_up_order before you answer any question about an order.",
+  tools: [lookUpOrder],
+});
+
+if (process.argv[1] === import.meta.filename) {
+  await agent.ask(process.argv[2], { session: "customer-ana", stream: true });
+}
 ```
 
 ```rust tab="Rust" title="src/main.rs"
@@ -153,16 +195,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ### Tools
 
 - In Python, `@tool` turns the function into a tool. Borril builds its schema from the type hints, and the docstring becomes the description the model reads.
+- In TypeScript, `tool` takes the schema as `params`. The model reads it with the `description`, and `run` gets checked arguments with matching types. In a `.js` file, leave out the `Record<string, object>` annotation; the rest is JavaScript.
 - In Rust, `tool_fn` turns the async function into a tool. The `///` comments on `OrderArgs` and its fields become the tool and parameter descriptions the model reads.
 
 ### Storage
 
-- `db="support.db"` in Python and `sqlite_file("support.db")` in Rust keep every session in a SQLite file. Without it, everything stays in memory and is forgotten on exit.
-- `name="support"` identifies the agent across restarts. Sessions are stored under this name, so a Python agent with a database file must have one.
+- `db` in Python and TypeScript, and `sqlite_file("support.db")` in Rust, keep every session in a SQLite file. Without it, everything stays in memory and is forgotten on exit.
+- The name `support` identifies the agent across restarts. Sessions are stored under this name, so an agent with a database file must have one.
 
 ### Providers and sessions
 
-- In Python, `agent.ask` starts a private `borrild`, sends one message to the session `customer-ana` and prints the reply as it streams.
+- In Python and TypeScript, `agent.ask` starts a private `borrild`, sends one message to the session `customer-ana` and prints the reply as it streams. In TypeScript it returns a promise.
 - In Rust, `providers_from_catalog()` registers every catalog provider that has credentials in the environment. Without the provider's key, the run fails with `UnknownProvider`, naming the provider.
 - In Rust, `runtime.session("support", "customer-ana")` names the session by agent and key. `run` sends one message and waits for the reply.
 
@@ -172,6 +215,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 uv run support.py "Hi, I'm Ana. Where is my order 1042?"
 ```
 
+```bash tab="TypeScript"
+node support.ts "Hi, I'm Ana. Where is my order 1042?"
+```
+
 ```bash tab="Rust"
 cargo run -q -- "Hi, I'm Ana. Where is my order 1042?"
 ```
@@ -179,6 +226,12 @@ cargo run -q -- "Hi, I'm Ana. Where is my order 1042?"
 The agent calls the tool, then answers:
 
 ```text tab="Python" title="Output"
+→ look_up_order(order_id="1042")
+  ← {"order_id": "1042", "found": true, "status": "shipped", "carrier": "DHL", "eta": "Thursday"}
+Hi Ana, order 1042 shipped with DHL and should arrive on Thursday.
+```
+
+```text tab="TypeScript" title="Output"
 → look_up_order(order_id="1042")
   ← {"order_id": "1042", "found": true, "status": "shipped", "carrier": "DHL", "eta": "Thursday"}
 Hi Ana, order 1042 shipped with DHL and should arrive on Thursday.
@@ -198,6 +251,10 @@ The program has exited, and nothing is running. Start it again with a question t
 uv run support.py "What was my name, and which order did I ask about?"
 ```
 
+```bash tab="TypeScript"
+node support.ts "What was my name, and which order did I ask about?"
+```
+
 ```bash tab="Rust"
 cargo run -q -- "What was my name, and which order did I ask about?"
 ```
@@ -210,10 +267,14 @@ The new process opened `support.db`, found the session `customer-ana` of the age
 
 ### Reading the history
 
-The `borril` command reads the same file without changing it. The Python package includes it. For Rust, use the [installer](/docs/installation#command-line).
+The `borril` command reads the same file without changing it. The Python package and the npm packages from a release include it. Otherwise use the [installer](/docs/installation#command-line).
 
 ```bash tab="Python"
 uv run borril agents history support --user customer-ana --db support.db
+```
+
+```bash tab="TypeScript"
+npx borril agents history support --user customer-ana --db support.db
 ```
 
 ```bash tab="Rust"
@@ -228,5 +289,5 @@ agent: You're Ana, and you asked about order 1042, which is on its way and due T
 ```
 
 <Callout type="info">
-  To run this example without an API key, give the agent a scripted model that plays back fixed replies: `ProviderSpec.scripted` in Python or `ScriptedProvider` in Rust. Tools, sessions and the database stay real. [Test agents](/docs/guides/testing) shows how.
+  To run this example without an API key, give the agent a scripted model that plays back fixed replies: `ProviderSpec.scripted` in Python and TypeScript, or `ScriptedProvider` in Rust. Tools, sessions and the database stay real. [Test agents](/docs/guides/testing) shows how.
 </Callout>

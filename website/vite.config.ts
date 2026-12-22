@@ -18,6 +18,7 @@ import {
 } from "./src/lib/rehype-model-swap";
 import { remarkLanguageTabs } from "./src/lib/remark-language-tabs";
 import { getPageImageUrl } from "./src/lib/shared";
+import { buildReference, DEFAULT_PATHS } from "./typescript_reference";
 
 const catalogFile = new URL(
   "../crates/borril-providers/data/models.default.json",
@@ -84,6 +85,30 @@ function pythonReference(): Plugin {
   };
 }
 
+function typescriptReference(): Plugin {
+  const { source, pages: docs } = DEFAULT_PATHS;
+  let pages: Promise<Record<string, string>> | undefined;
+  return {
+    name: "borril-typescript-reference",
+    watchChange(file) {
+      if (file.startsWith(source) || file.startsWith(docs)) pages = undefined;
+    },
+    transform: {
+      order: "pre",
+      filter: {
+        id: /\/content\/docs\/reference\/typescript\/[^/]+\.mdx(?:\?|$)/,
+      },
+      async handler(_, id) {
+        for (const file of globSync([`${source}/*.ts`, `${docs}/*.mdx`])) {
+          this.addWatchFile(file);
+        }
+        pages ??= buildReference();
+        return (await pages)[id.split("?")[0].slice(docs.length + 1)];
+      },
+    },
+  };
+}
+
 const ogImageRoutes = globSync("**/*.{md,mdx}", { cwd: "content/docs" }).map(
   (file) => getPageImageUrl({ slugs: getSlugs(file) }).url,
 );
@@ -94,6 +119,7 @@ export default defineConfig({
   },
   plugins: [
     pythonReference(),
+    typescriptReference(),
     fumadocsMdx({
       globalOptions: {
         mdxOptions: {

@@ -1,0 +1,276 @@
+---
+title: Agent and Session
+description: Create an agent, open a session per user, and run, stream or chat through turns in TypeScript or JavaScript.
+---
+
+- `Agent` holds a definition (model, instructions, tools, skills, plugins) and the connection to `borrild`.
+- `Session` is one durable conversation of that agent, named by a key such as a user ID.
+- `TurnStream` yields the events of one turn as it runs.
+- `Repl` chats with an agent in a terminal.
+
+For how sessions and turns behave, see [Agents and sessions](/docs/concepts/agents-and-sessions).
+
+```ts title="support.ts"
+import { Agent, s, tool } from "borril";
+
+const lookupOrder = tool({
+  name: "lookup_order",
+  description: "Looks up an order by its ID.",
+  params: { order_id: s.string('The order number, such as "A-1001".') },
+  run: ({ order_id }) => ({ order_id, status: "shipped" }),
+});
+
+const agent = await new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  instructions: "You answer questions about orders.",
+  tools: [lookupOrder],
+  db: "support.db",
+}).start();
+
+const session = agent.session("user-42");
+for await (const event of session.stream("Where is order A-1001?")) {
+  if (event.type === "text_delta") {
+    process.stdout.write(event.text);
+  } else if (event.type === "tool_result") {
+    console.log(`\n[${event.name}]`);
+  } else if (event.type === "turn_completed") {
+    console.log();
+  }
+}
+
+const reply = await session.run("Thanks!");
+console.log(reply.text);
+
+await agent.close();
+```
+
+`Agent.ask` and `Agent.repl` start the agent for you. Call `start()` before you send a message any other way.
+
+## `Agent`
+
+### Starting and stopping
+
+#### `Agent.start()`
+
+#### `Agent.session()`
+
+#### `Agent.close()`
+
+### Running a turn
+
+Use the `session` option to select a conversation. It defaults to `"default"`.
+
+#### `Agent.run()`
+
+#### `Agent.stream()`
+
+#### `Agent.print()`
+
+#### `Agent.ask()`
+
+### Terminal chat
+
+#### `Agent.repl()`
+
+### Background replies
+
+#### `Agent.onReply()`
+
+#### `Agent.onProactive()`
+
+### Spend and deletion
+
+#### `Agent.dailySpend()`
+
+#### `Agent.setDailySpendCap()`
+
+#### `Agent.deleteUser()`
+
+#### `Agent.delete()`
+
+<Callout type="warn">This cannot be undone.</Callout>
+
+## `Session`
+
+### Sending messages
+
+#### `Session.run()`
+
+#### `Session.stream()`
+
+#### `Session.print()`
+
+#### `Session.steer()`
+
+#### `Session.cancel()`
+
+#### `Session.submit()`
+
+#### `Session.submitStream()`
+
+### Answering interactions
+
+#### `Session.resume()`
+
+#### `Session.resumeStream()`
+
+#### `Session.answer()`
+
+#### `Session.approveAlways()`
+
+#### `Session.approveForSession()`
+
+#### `Session.approvePlan()`
+
+### Permission rules
+
+#### `Session.permissionMode()`
+
+#### `Session.setPermissionMode()`
+
+#### `Session.permissionRules()`
+
+#### `Session.addPermissionRule()`
+
+#### `Session.removePermissionRule()`
+
+#### `Session.suggestRule()`
+
+### Models and commands
+
+#### `Session.modelStatus()`
+
+#### `Session.switchModel()`
+
+#### `Session.resetModel()`
+
+#### `Session.setReasoningEffort()`
+
+#### `Session.commands()`
+
+#### `Session.command()`
+
+### Time and schedules
+
+#### `Session.setTimezone()`
+
+#### `Session.schedule()`
+
+#### `Session.schedules()`
+
+#### `Session.cancelSchedule()`
+
+#### `Session.checkProactive()`
+
+### Delegated work
+
+#### `Session.subagents()`
+
+#### `Session.answerSubagent()`
+
+#### `Session.resumeSubagent()`
+
+#### `Session.stopSubagent()`
+
+#### `Session.discardSubagent()`
+
+### History and recovery
+
+#### `Session.inspect()`
+
+#### `Session.history()`
+
+#### `Session.export()`
+
+#### `Session.compact()`
+
+#### `Session.fork()`
+
+#### `Session.edit()`
+
+#### `Session.editStream()`
+
+#### `Session.undo()`
+
+#### `Session.redo()`
+
+#### `Session.checkpoints()`
+
+#### `Session.restoreFiles()`
+
+#### `Session.delete()`
+
+### Notebook and files
+
+#### `Session.notebookList()`
+
+#### `Session.notebookGet()`
+
+#### `Session.notebookPut()`
+
+#### `Session.notebookDelete()`
+
+#### `Session.notebookPinned()`
+
+#### `Session.notebookUsage()`
+
+#### `Session.getArtifact()`
+
+#### `Session.workspace()`
+
+## `TurnStream`
+
+### `TurnStream.start()`
+
+### `TurnStream.next()`
+
+### `TurnStream.steer()`
+
+### `TurnStream.cancel()`
+
+### `TurnStream.close()`
+
+### `TurnStream.return()`
+
+## `Repl`
+
+### `Repl.banner()`
+
+### `Repl.run()`
+
+### `Repl.send()`
+
+## Option types
+
+### `AgentOptions`
+
+### `SessionChoice`
+
+### `TurnWaitOptions`
+
+### `RunOptions`
+
+### `StreamOptions`
+
+### `DisplayOptions`
+
+### `PrintOptions`
+
+### `AskOptions`
+
+### `SubmitOptions`
+
+### `SubmitStreamOptions`
+
+### `ResumeStreamOptions`
+
+### `EditOptions`
+
+### `EditStreamOptions`
+
+### `AgentReplOptions`
+
+### `ReplOptions`
+
+### `InputFunction`

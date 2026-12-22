@@ -2,7 +2,7 @@
 
 `borril` runs agents defined in files, inspects databases, and checks the setup. It never needs a host program, so it serves both for trying an agent while developing and for using Borril as a tool on its own. Flags below follow `--help` (v1.1.2); some descriptions are shortened. Docs: https://borril.com/docs/cli.
 
-To serve agents to programs instead of a terminal, run the daemon on its own: `borrild --db PATH --socket PATH` (see [operations.md](operations.md)). Python apps connect with `Agent(socket=...)`, and any other language speaks the wire protocol on that socket: https://borril.com/docs/reference/protocol.
+To serve agents to programs instead of a terminal, run the daemon on its own: `borrild --db PATH --socket PATH` (see [operations.md](operations.md)). Python and TypeScript apps connect with the `socket` option of `Agent`, and any other language speaks the wire protocol on that socket: https://borril.com/docs/reference/protocol.
 
 ## Commands
 
@@ -12,14 +12,14 @@ To serve agents to programs instead of a terminal, run the daemon on its own: `b
 | `borril repl FILE` | Chat with an agent file in the terminal. |
 | `borril agents list\|show\|history` | Read a database without changing it, even while a host serves it. |
 | `borril agents delete` | Delete an agent's stored conversation and memory for one user or all users. Irreversible. |
-| `borril doctor` | Check the Python SDK, provider credentials, database, profile and sandbox. |
-| `borril upgrade` | Upgrade the CLI, daemon, selected SDK and project databases. Choose `--channel stable` (default) or `--channel main`. Use `--project .` for uv, `--python .venv/bin/python` for a virtual environment or `--no-sdk` to skip Python. Use `--skip-databases` to defer migrations or `--databases-only` to retry after closing active agents. A `borril` that came with the Python package (in a virtual environment) refuses; upgrade the package with `uv add --upgrade borril` instead. |
+| `borril doctor` | Check the Python SDK, the TypeScript SDK of the current directory, provider credentials, database, profile and sandbox. |
+| `borril upgrade` | Upgrade the CLI, daemon, selected SDK and project databases. Choose `--channel stable` (default) or `--channel main`. Use `--project .` for uv, `--python .venv/bin/python` for a virtual environment or `--no-sdk` to skip Python. Use `--skip-databases` to defer migrations or `--databases-only` to retry after closing active agents. A `borril` that came with the Python package (in a virtual environment) refuses; upgrade the package with `uv add --upgrade borril` instead. One that came with the npm package (in `node_modules`) refuses too and names `npm install borril@latest`; it upgrades no npm package. |
 | `borril connect PROVIDER` | Store a provider's API key for the CLI (read from stdin). `--list`, `--remove PROVIDER`, `--base-url URL` for local providers only, refused for providers that need a key (an absolute `http://` or `https://` URL), `--store keychain\|file`. Keys with spaces, line breaks or invisible characters are refused. |
 | `borril chat` | Talk to the built-in personal agent (no file). |
 | `borril agent` | The built-in coding agent for the current project. |
 | `borril completions SHELL` | Print a completion script (`bash`, `elvish`, `fish`, `powershell`, `zsh`). |
 
-**Keys.** The CLI never reads provider keys from the environment: `OPENAI_API_KEY` and the other catalog key variables are ignored (a terminal offers a one-time import) and removed before any child process starts. Store keys with `borril connect PROVIDER` or `/connect` in the TUI; they live in the OS keychain, else in an owner-only `credentials.toml` in the data directory. A run with no stored key for its model's provider exits 2 and names the `borril connect` command. The CLI passes stored keys to the catalog providers of a Python agent file; a custom provider the file registers with `api_key_env` naming a catalog variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...) gets the stored key only for that provider's own API and origin, so a gateway needs a variable of its own, read from the environment. `borrild`, the Python SDK run directly and Rust embedders still read the environment.
+**Keys.** The CLI never reads provider keys from the environment: `OPENAI_API_KEY` and the other catalog key variables are ignored (a terminal offers a one-time import) and removed before any child process starts. Store keys with `borril connect PROVIDER` or `/connect` in the TUI; they live in the OS keychain, else in an owner-only `credentials.toml` in the data directory. A run with no stored key for its model's provider exits 2 and names the `borril connect` command. The CLI passes stored keys to the catalog providers of an agent file in code; a custom provider the file registers with `api_key_env` naming a catalog variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...) gets the stored key only for that provider's own API and origin, so a gateway needs a variable of its own, read from the environment. `borrild`, an SDK run directly and Rust embedders still read the environment.
 
 ```sh
 borril connect openai                                       # paste the key; not echoed
@@ -28,7 +28,10 @@ borril connect ollama --base-url http://127.0.0.1:11434/v1  # a local provider: 
 borril connect --list                                       # what is stored, never the values
 ```
 
-`FILE` is `FILE.py`, `FILE.py:VARIABLE` or `FILE.json`. A Python file is loaded with the interpreter from `--python`, else `$BORRIL_PYTHON`, the active virtual environment, or `python3`; that interpreter must import `borril`.
+`FILE` is a `.py`, `.ts`, `.mts`, `.js`, `.mjs`, `.cjs` or `.json` file. `FILE:NAME` picks one of several agents in a code file.
+
+- A Python file is loaded with the interpreter from `--python`, else `$BORRIL_PYTHON`, the active virtual environment, or `python3`; that interpreter must import `borril`.
+- A TypeScript or JavaScript file is loaded with Node.js from `--node`, else `$BORRIL_NODE`, or `node` on `PATH`. It needs Node 22.18 or later and the `borril` npm package installed in the file's project. The file exports the agent, `export const agent = new Agent({...})`, without starting it; an agent exported both by name and as `default` counts once, under its name. Any other extension, `.tsx` included, goes to Python.
 
 ## Users and databases
 
@@ -45,10 +48,11 @@ borril run [OPTIONS] <FILE>
       --user <ID>                The user whose agent to open (default: your login name)
       --write                    Allow sending to another user's agent
       --temp                     Keep nothing: run in memory and leave no database
-      --agent <NAME>             The Agent variable in a Python file
+      --agent <NAME>             The Agent to use: a variable of a Python file, or an export of a TypeScript or JavaScript one
       --model <PROVIDER/MODEL>   Model as provider/model, overriding the agent's
       --db <PATH>                Database to keep users in (default: the agent's own, else STEM.borril.db beside the file)
       --python <PATH>            Python interpreter (default: $BORRIL_PYTHON, the active virtual environment, or python3)
+      --node <PATH>              Node.js that runs a TypeScript or JavaScript FILE (default: $BORRIL_NODE, or node)
       --json                     Print the result as one JSON object
       --jsonl                    Stream the turn as JSON lines
       --approve                  Approve the agent's suspended tool call instead of sending a message
@@ -75,10 +79,10 @@ borril run support.py --approve                                            # or:
 
 ```text
 borril repl [OPTIONS] <FILE>
-      --user <ID> --write --temp --agent <NAME> --model <PROVIDER/MODEL> --db <PATH> --python <PATH> --no-reasoning --no-tools
+      --user <ID> --write --temp --agent <NAME> --model <PROVIDER/MODEL> --db <PATH> --python <PATH> --node <PATH> --no-reasoning --no-tools
 ```
 
-Opens the agent, shows the last exchanges and continues the conversation. If a host process already owns the database, the terminal attaches to it (same Unix user, SQLite only). The interface is full screen: the conversation scrolls above an input box and status bar pinned to the bottom (wheel, PgUp/PgDn, Ctrl+Home/Ctrl+End; dragging copies text and a double click a word, with OSC 52 or through `tmux load-buffer` inside tmux; Shift or Option keeps the terminal's own selection), and on exit the session's conversation is printed into the normal screen. `NO_COLOR` or `TERM=dumb` gives plain appended text instead.
+Opens the agent, shows the last exchanges and continues the conversation. If a host process already owns the database, the terminal attaches to it (same Unix user, SQLite only). The interface is full screen: the conversation scrolls above an input box and status bar pinned to the bottom (wheel, PgUp/PgDn, Ctrl+Home/Ctrl+End; dragging copies text and a double click a word, with OSC 52 or through `tmux load-buffer` inside tmux; Shift or Option keeps the terminal's own selection), and on exit the session's conversation is printed into the normal screen. `NO_COLOR` or `TERM=dumb` gives plain appended text instead. When input is not a terminal, an agent defined in code runs in its SDK's line chat.
 
 ## JSON agent file
 
@@ -97,14 +101,14 @@ Opens the agent, shows the last exchanges and continues the conversation. If a h
 
 `name` and `model` (with a `/`) are required. `plugins` may name `python`, `web` and `sandbox`. The file is checked strictly: an unknown key (`unknown key '…'; expected one of name, model, ...`), a wrongly typed field or a `switchable_models` entry without a `/` is an error. Full format: https://borril.com/docs/reference/agent-file.
 
-For tools of your own, write a Python file instead: any file that defines a module-level `Agent` with its `@tool` functions runs with `borril run app.py` and `borril repl app.py` unchanged (`--agent NAME` picks one when it defines several).
+For tools of your own, write the agent in code instead: a Python file that defines a module-level `Agent` with its `@tool` functions, or a TypeScript or JavaScript file that exports one, runs with `borril run` and `borril repl` unchanged (`--agent NAME` picks one when it defines several).
 
 ## borril agents
 
 ```text
-borril agents list [OPTIONS] [FILE]       --db <PATH>  --python <PATH>  --json
-borril agents show [OPTIONS] <FILE|NAME>  --user <ID>  --db <PATH>  --python <PATH>  --json
-borril agents history [OPTIONS] <FILE|NAME>  --user <ID>  --db <PATH>  --python <PATH>  --json  -n, --last <N> (default 10)
+borril agents list [OPTIONS] [FILE]       --db <PATH>  --python <PATH>  --node <PATH>  --json
+borril agents show [OPTIONS] <FILE|NAME>  --user <ID>  --db <PATH>  --python <PATH>  --node <PATH>  --json
+borril agents history [OPTIONS] <FILE|NAME>  --user <ID>  --db <PATH>  --python <PATH>  --node <PATH>  --json  -n, --last <N> (default 10)
 ```
 
 Reads without the lock and changes nothing. `NAME` is an agent name such as `support` (with `--db`) or `chat`. Example for an app's database:
@@ -125,12 +129,13 @@ borril agents history support --user user-42 --db support.db --last 5
 borril doctor [OPTIONS]
       --json              Print the report as JSON
       --python <PATH>     Python interpreter to check
+      --node <PATH>       Node.js to check
       --db <PATH>         Database path to check (default: the chat database)
       --profile <PROFILE> development or production (default: BORRIL_PROFILE, then the config file, then development)
       --config <PATH>     Config file to check (default: BORRIL_CONFIG, else ~/.config/borril/borril.toml)
 ```
 
-Prints versions and protocol (binary and Python SDK), profile, config, database schema, sandbox, effective limits with their source, the key store (`keychain` or `file`), providers (`ready`/`off` from the credential store, never values), key variables it ignored, and a `problems` list (including a `session bus` warning when D-Bus listens on an abstract socket the sandbox can't hide). `fail` lines break agents; `warn` lines affect some uses. Exits 1 when a check fails. Doctor connects to the MCP servers the config file names, so it makes network requests.
+Prints versions and protocol (binary, Python SDK, and Node.js with the TypeScript SDK of the current directory), profile, config, database schema, sandbox, effective limits with their source, the key store (`keychain` or `file`), providers (`ready`/`off` from the credential store, never values), key variables it ignored, and a `problems` list (including a `session bus` warning when D-Bus listens on an abstract socket the sandbox can't hide). `fail` lines break agents; `warn` lines affect some uses. A missing Node.js is a problem only when `--node` or `BORRIL_NODE` names one. Exits 1 when a check fails. Doctor connects to the MCP servers the config file names, so it makes network requests.
 
 ## borril chat and borril agent (briefly)
 

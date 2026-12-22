@@ -205,7 +205,7 @@ A price registered in code wins over the catalog:
 | Where | How |
 | --- | --- |
 | Rust | `RuntimeBuilder::pricing` or `BorrilRuntime::register_pricing` |
-| Python | The `pricing` argument |
+| Python and TypeScript | The `pricing` option |
 | Wire protocol | `registry.register_pricing` |
 
 Such a price applies to a model ID, or to every model whose ID starts with the pattern, longest pattern first.

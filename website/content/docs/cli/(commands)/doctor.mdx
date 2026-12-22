@@ -1,9 +1,9 @@
 ---
 title: borril doctor
-description: Check the Python SDK, model providers, database, profile limits and sandbox, and learn what to do about each problem it reports.
+description: Check the Python and TypeScript SDKs, model providers, database, profile limits and sandbox, and learn what to do about each problem it reports.
 ---
 
-Run `borril doctor` when something doesn't work, or before you deploy. It checks the Python SDK, the model providers that have credentials, the database, the profile and its limits, the config file including its `[ui]` table, and the sandbox:
+Run `borril doctor` when something doesn't work, or before you deploy. It checks the SDKs, the model providers that have credentials, the database, the profile and its limits, the config file including its `[ui]` table, and the sandbox:
 
 ```bash
 borril doctor
@@ -12,6 +12,7 @@ borril doctor
 ```text title="Output"
 borril 1.1.2 (protocol 0.18)
   python     ~/projects/support-desk/.venv/bin/python (Python 3.10.21, borril SDK protocol 0.18)
+  node       node (Node.js 24.12.0, no borril SDK in this directory)
   profile    development (from default)
   config     -
   db         ~/.local/share/borril/chat.db (from chat)
@@ -78,6 +79,7 @@ borril doctor --db /var/lib/borril/borril.db --profile production --config /etc/
 | --- | --- |
 | `--json` | Print the report as JSON. |
 | `--python PATH` | Python interpreter to check. Default: `$BORRIL_PYTHON`, the active virtual environment, or `python3`. |
+| `--node PATH` | Node.js to check. Default: `$BORRIL_NODE`, or `node`. |
 | `--db PATH` | Database path to check. Default: the chat database. |
 | `--profile PROFILE` | Profile to report: `development` or `production`. Default: `BORRIL_PROFILE`, then the config file, then `development`. |
 | `--config PATH` | Config file to check. Default: `BORRIL_CONFIG`, else the user config `borril agent` reads, `~/.config/borril/borril.toml` (or under `$XDG_CONFIG_HOME`). Doctor connects to the MCP servers the file configures, so it makes network requests. |
@@ -85,6 +87,7 @@ borril doctor --db /var/lib/borril/borril.db --profile production --config /etc/
 ## What it reports
 
 - **python**: the interpreter, its version, and the protocol version of the `borril` package it imports. Only agents in `.py` files need it.
+- **node**: Node.js, its version, and the protocol version of the `borril` package installed for the current directory. Only agents in TypeScript and JavaScript files need it, so run doctor in the project that holds them.
 - **profile** and **config**: the profile in effect, where that choice came from, and the config file read: the same file `borril agent` applies, with its limits and permission rules.
 - **db** and **schema**: the database path, where the path came from, and its schema version against the build's. A password in a Postgres URL, in its user part or a `password` or `sslpassword` query parameter, is shown as `***`.
 - **sandbox**: where `bwrap` is, for the sandbox plugin.
@@ -104,8 +107,12 @@ Each problem is a `fail` or a `warn`, with the name of the check:
 | `environment` | warn | VAR set in the environment and ignored: borril reads provider keys only from its credential store. Store a key with `borril connect PROVIDER`, then unset the variable, which any program you run can read | The CLI never reads provider keys from the environment. Store the key with `borril connect`, then unset the variable: any program you run can read it from your shell. |
 | `session bus` | warn | the D-Bus session bus listens on an abstract socket, which the sandbox cannot hide with a mount: a sandboxed command with network access can still reach the OS keychain through it. Run the session bus on a path socket, or turn the sandbox's network off | Start the session bus on a path such as `$XDG_RUNTIME_DIR/bus`, or run sandboxed commands without network. |
 | `python` | warn | PATH cannot import the borril SDK, which agents in .py files need; install it or set BORRIL_PYTHON | [Install the SDK](/docs/installation#python-sdk) into that interpreter, or point `BORRIL_PYTHON` or `--python` at one that has it. |
-| `python` | warn | PATH: error; only .json agents will run | The interpreter doesn't exist or can't start. Set `BORRIL_PYTHON`. |
+| `python` | warn | PATH: error; agents in .py files will not run | The interpreter doesn't exist or can't start. Set `BORRIL_PYTHON`. |
+| `node` | warn | cannot start PATH: error; agents in .ts and .js files need Node.js 22.18 or later, ... | The Node.js you named with `--node` or `BORRIL_NODE` doesn't exist or can't start. A missing Node.js you didn't name is not a problem. |
+| `node` | warn | PATH is Node.js X, and agents in .ts and .js files need 22.18 or later; ... | Upgrade Node.js, or name a newer one with `--node` or `BORRIL_NODE`. |
+| `node` | warn | PATH cannot load the borril npm package at HOST | [Install the package](/docs/installation#typescript-sdk) again. |
 | `protocol` | warn | the Python SDK speaks protocol X and borril Y; ... | In a project that installed the `borril` package, run its own CLI with `uv run borril`. Otherwise run `borril upgrade`. |
+| `protocol` | warn | the TypeScript SDK speaks protocol X and borril Y; ... | Upgrade the older of the two: [the npm package](/docs/installation#typescript-sdk), or `borril` with `borril upgrade`. |
 | `config` | fail | the config file's error | Fix the config file doctor reports: `--config`, `BORRIL_CONFIG` or your user config. The message names the key. |
 | `runtime` | fail | the runtime's error | The runtime could not start. The message says why. |
 | `db` | fail with `--db`, warn otherwise | the directory for database PATH does not exist; create DIR | Create the directory, or choose another path. |
@@ -141,6 +148,12 @@ Each problem is a `fail` or a `warn`, with the name of the check:
     "version": "3.10.21",
     "sdk": true,
     "sdk_protocol_version": "0.18"
+  },
+  "node": {
+    "path": "node",
+    "version": "24.12.0",
+    "sdk": false,
+    "sdk_protocol_version": null
   },
   "profile": {
     "name": "development",

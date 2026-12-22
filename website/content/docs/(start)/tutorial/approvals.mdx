@@ -9,9 +9,9 @@ The turn suspends at the refund call, a member of staff answers, and the turn re
 
 ## Refund tool
 
-Give a tool `permission=Permission.ASK` to have a person approve every call before the function runs:
+Give a tool the permission `Permission.ASK` to have a person approve every call before the function runs:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 @tool(permission=Permission.ASK)
 def refund_order(ctx: ToolContext, order_id: str, reason: str) -> dict:
     """Refund one of the customer's orders in full. A member of staff approves
@@ -28,6 +28,28 @@ def refund_order(ctx: ToolContext, order_id: str, reason: str) -> dict:
     return {"order_id": order_id, "refunded_eur": order["total_eur"]}
 ```
 
+```ts tab="TypeScript" title="support.ts"
+const refundOrder = tool({
+  name: "refund_order",
+  description:
+    "Refund one of the customer's orders in full. A member of staff approves " +
+    "every refund before it runs.",
+  permission: Permission.ASK,
+  params: {
+    order_id: s.string('The order number, such as "FF-1001".'),
+    reason: s.string("Why the customer wants the refund, in one sentence."),
+  },
+  run: ({ order_id }, ctx) => {
+    const order = ORDERS[order_id];
+    if (order?.customer !== ctx.sessionKey) {
+      throw new ToolArgumentError(`This customer has no order ${order_id}.`);
+    }
+    order.status = "refunded";
+    return { order_id, refunded_eur: order.total_eur };
+  },
+});
+```
+
 When the model calls `refund_order`, Borril stores the call, suspends the turn and reports what it is waiting for. The function body, which marks the order refunded and reports the amount, runs only after someone approves.
 
 - `Permission.ASK` applies in every permission mode except `allow_all`, which this tutorial doesn't use.
@@ -36,20 +58,70 @@ When the model calls `refund_order`, Borril stores the call, suspends the turn a
 
 [Permissions](/docs/concepts/permissions) explains the other levels and the permission modes that decide who answers.
 
-Add `Permission`, `ResumeDecision` and `Suspended` to the `from borril import (...)` list; this page uses all three. Then add the tool to `tools=`, and tell the model when a refund is appropriate:
+Update the import from `borril` with the names this page uses:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
+from borril import (
+    Agent,
+    Permission,
+    ResumeDecision,
+    Session,
+    Suspended,
+    TextDelta,
+    ToolArgumentError,
+    ToolCall,
+    ToolContext,
+    tool,
+)
+```
+
+```ts tab="TypeScript" title="support.ts"
+import {
+  Agent,
+  type PendingInteraction,
+  Permission,
+  ResumeDecision,
+  s,
+  type Session,
+  type Suspended,
+  tool,
+  ToolArgumentError,
+  type TurnStream,
+} from "borril";
+```
+
+Then add the tool to the agent, and tell the model when a refund is appropriate:
+
+```python tab="Python" title="support.py"
+agent = Agent(
+    ...
+    instructions=(
+        "..."
         "and never guess a status or a date. Offer a refund when an order "
         "arrived damaged or is more than a week late."
     ),
     tools=[list_orders, lookup_order, refund_order],
+    ...
+)
+```
+
+```ts tab="TypeScript" title="support.ts"
+const agent = new Agent({
+  // ...
+  instructions:
+    "..." +
+    "and never guess a status or a date. Offer a refund when an order " +
+    "arrived damaged or is more than a week late.",
+  tools: [listOrders, lookupOrder, refundOrder],
+  // ...
+});
 ```
 
 ## The `Suspended` event
 
-A suspended turn's stream ends with a `Suspended` event instead of a reply. Change the printing loop into a function that returns that event, or `None` when the turn completed:
+A suspended turn's stream ends with a `Suspended` event instead of a reply. Change the printing loop into a function that returns that event, or nothing when the turn completed:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 async def show(stream) -> Suspended | None:
     async for event in stream:
         if isinstance(event, ToolCall):
@@ -63,13 +135,30 @@ async def show(stream) -> Suspended | None:
     return None
 ```
 
-`Suspended.interaction_id` names what the turn is waiting on. For a tool approval, `Suspended.payload` holds the tool's name and the arguments the model chose, under `"tool_name"` and `"args"`.
+```ts tab="TypeScript" title="support.ts"
+async function show(stream: TurnStream): Promise<Suspended | null> {
+  for await (const event of stream) {
+    if (event.type === "tool_call") {
+      console.log(`[${event.name} ${JSON.stringify(event.args)}]`);
+    } else if (event.type === "text_delta") {
+      process.stdout.write(event.text);
+    } else if (event.type === "suspended") {
+      console.log();
+      return event;
+    }
+  }
+  console.log();
+  return null;
+}
+```
+
+The event's interaction ID names what the turn is waiting on. For a tool approval, its `payload` holds the tool's name and the arguments the model chose, under `"tool_name"` and `"args"`.
 
 ## Resuming with a decision
 
 In the terminal, the person at the keyboard plays the member of staff too. Add `review`, which asks them about the refund and resumes the turn with their decision, and call it from `reply` after each message:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 async def review(session: Session, pending: Suspended) -> None:
     while pending is not None:
         args = pending.payload["args"]
@@ -91,14 +180,44 @@ async def reply(session: Session, message: str) -> None:
     await review(session, pending)
 ```
 
+```ts tab="TypeScript" title="support.ts"
+async function review(
+  session: Session,
+  pending: Suspended | PendingInteraction | null,
+  ask: Ask,
+): Promise<void> {
+  while (pending !== null) {
+    const { args } = pending.payload as { args: { order_id: string; reason: string } };
+    const answer = await ask(`staff> Refund ${args.order_id} (${args.reason})? [y/N] `);
+    if (answer === null) return;
+    const decision =
+      answer.trim().toLowerCase() === "y"
+        ? ResumeDecision.approve()
+        : ResumeDecision.reject("A member of staff declined the refund.");
+    pending = await show(session.resumeStream(pending.interactionId, decision));
+  }
+}
+
+async function reply(session: Session, message: string, ask: Ask): Promise<void> {
+  const customer = CUSTOMERS[session.key];
+  const pending = await show(session.stream(message, { hostTruth: { customer } }));
+  await review(session, pending, ask);
+}
+```
+
 - `ResumeDecision.approve()` runs the call once.
 - `ResumeDecision.reject(reason)` skips it, and the model reads the reason as the tool's result, so it can tell the customer.
-- `session.resume_stream` continues the same turn and streams the rest of it. The rest may suspend again if the model asks for a second refund, so `review` loops.
+- Resuming continues the same turn and streams the rest of it. The rest may suspend again if the model asks for a second refund, so `review` loops.
+- In TypeScript, `reply` now takes `ask` too, so call `reply(session, message, ask)` in `chat`.
 
 Run the chat and report a damaged plant:
 
-```sh
+```sh tab="Python"
 python support.py --customer cust-ada
+```
+
+```sh tab="TypeScript"
+node support.ts --customer cust-ada
 ```
 
 ```text
@@ -115,9 +234,9 @@ The `[refund_order ...]` line prints after the approval, because the stream repo
 
 A suspended turn doesn't hold your program open. Borril stores it, and the session waits in the database until someone answers, whether that's in a second or tomorrow.
 
-To offer a waiting approval when the program starts, read it with `session.inspect()`, which reads a session's stored state without loading it. Its `suspended_interaction` has the same `interaction_id`, `kind` and `payload` as the event:
+To offer a waiting approval when the program starts, read it with `session.inspect()`, which reads a session's stored state without loading it. Its suspended interaction has the same ID, kind and payload as the event:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 async def waiting_approval(session: Session) -> Suspended | None:
     state = (await session.inspect()).instance
     waiting = state.suspended_interaction if state is not None else None
@@ -130,9 +249,16 @@ async def waiting_approval(session: Session) -> Suspended | None:
     )
 ```
 
+```ts tab="TypeScript" title="support.ts"
+async function waitingApproval(session: Session): Promise<PendingInteraction | null> {
+  const { instance } = await session.inspect();
+  return instance?.suspendedInteraction ?? null;
+}
+```
+
 Call it at the top of `chat`, before the loop:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 async def chat(customer_id: str) -> None:
     async with agent:
         session = agent.session(customer_id)
@@ -140,10 +266,28 @@ async def chat(customer_id: str) -> None:
         ...
 ```
 
+```ts tab="TypeScript" title="support.ts"
+async function chat(customerId: string): Promise<void> {
+  await agent.start();
+  try {
+    const ask = terminal();
+    const session = agent.session(customerId);
+    await review(session, await waitingApproval(session), ask);
+    // ...
+  } finally {
+    await agent.close();
+  }
+}
+```
+
 To try it, ask for another refund and press Ctrl-D at the `staff>` prompt instead of answering. The program exits with the turn still waiting. Start it again:
 
-```sh
+```sh tab="Python"
 python support.py --customer cust-ada
+```
+
+```sh tab="TypeScript"
+node support.ts --customer cust-ada
 ```
 
 ```text
@@ -162,9 +306,9 @@ While a turn is suspended, the session starts no new turn. A message sent to it 
 ## The complete file
 
 <Accordions>
-<Accordion title="support.py after this page">
+<Accordion title="The support agent after this page">
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 import argparse
 import asyncio
 import os
@@ -345,6 +489,217 @@ if __name__ == "__main__":
     parser.add_argument("--customer", choices=sorted(CUSTOMERS), default="cust-ada")
     args = parser.parse_args()
     asyncio.run(chat(args.customer))
+```
+
+```ts tab="TypeScript" title="support.ts"
+import { createInterface } from "node:readline";
+import { parseArgs } from "node:util";
+
+import {
+  Agent,
+  type PendingInteraction,
+  Permission,
+  ResumeDecision,
+  s,
+  type Session,
+  type Suspended,
+  tool,
+  ToolArgumentError,
+  type TurnStream,
+} from "borril";
+
+const MODEL = process.env.BORRIL_MODEL ?? "openai/gpt-6.3-astra";
+
+export const CUSTOMERS: Record<string, { name: string; customer_since: number }> = {
+  "cust-ada": { name: "Ada", customer_since: 2024 },
+  "cust-grace": { name: "Grace", customer_since: 2026 },
+};
+
+interface Order {
+  customer: string;
+  items: string[];
+  total_eur: number;
+  status: string;
+  delivered_on?: string;
+  carrier_note?: string;
+  expected_on?: string;
+}
+
+const ORDERS: Record<string, Order> = {
+  "FF-1001": {
+    customer: "cust-ada",
+    items: ["Monstera deliciosa, 30 cm", "Terracotta pot, 20 cm"],
+    total_eur: 54.0,
+    status: "delivered",
+    delivered_on: "2026-12-03",
+  },
+  "FF-1002": {
+    customer: "cust-ada",
+    items: ["Fiddle-leaf fig, 90 cm"],
+    total_eur: 89.0,
+    status: "delayed",
+    carrier_note: "Held at the Dublin depot after a missed delivery.",
+    expected_on: "2026-12-22",
+  },
+  "FF-1003": {
+    customer: "cust-grace",
+    items: ["Snake plant, 40 cm", "Glazed pot, 15 cm"],
+    total_eur: 42.5,
+    status: "shipped",
+    expected_on: "2026-12-19",
+  },
+};
+
+const ORDER_NUMBER = /^FF-\d{4}$/;
+
+const listOrders = tool({
+  name: "list_orders",
+  description: "List the customer's orders, newest first, with their status.",
+  run: (_args, ctx) =>
+    Object.entries(ORDERS)
+      .filter(([, order]) => order.customer === ctx.sessionKey)
+      .map(([order_id, { items, status }]) => ({ order_id, items, status }))
+      .reverse(),
+});
+
+const lookupOrder = tool({
+  name: "lookup_order",
+  description:
+    "Look up one of the customer's orders: its items, total, status and dates.",
+  params: {
+    order_id: s.string('The order number from the confirmation email, such as "FF-1002".'),
+  },
+  run: (args, ctx) => {
+    const order_id = args.order_id.trim().toUpperCase();
+    if (!ORDER_NUMBER.test(order_id)) {
+      throw new ToolArgumentError(
+        `"${order_id}" is not an order number. Order numbers look like FF-1002.`,
+      );
+    }
+    const order = ORDERS[order_id];
+    if (order?.customer !== ctx.sessionKey) {
+      throw new ToolArgumentError(
+        `This customer has no order ${order_id}. Ask them to check the number.`,
+      );
+    }
+    return { order_id, ...order };
+  },
+});
+
+const refundOrder = tool({
+  name: "refund_order",
+  description:
+    "Refund one of the customer's orders in full. A member of staff approves " +
+    "every refund before it runs.",
+  permission: Permission.ASK,
+  params: {
+    order_id: s.string('The order number, such as "FF-1001".'),
+    reason: s.string("Why the customer wants the refund, in one sentence."),
+  },
+  run: ({ order_id }, ctx) => {
+    const order = ORDERS[order_id];
+    if (order?.customer !== ctx.sessionKey) {
+      throw new ToolArgumentError(`This customer has no order ${order_id}.`);
+    }
+    order.status = "refunded";
+    return { order_id, refunded_eur: order.total_eur };
+  },
+});
+
+export const agent = new Agent({
+  name: "support",
+  model: MODEL,
+  instructions:
+    "You are the customer support assistant for Fern & Field, a small online " +
+    "shop that sells houseplants and pots. Answer in two or three friendly " +
+    "sentences. We ship within the EU and the UK, orders leave our " +
+    "greenhouse in two working days, and returns are free within 30 days. " +
+    "Look orders up with your tools before you say anything about them, " +
+    "and never guess a status or a date. Offer a refund when an order " +
+    "arrived damaged or is more than a week late.",
+  tools: [listOrders, lookupOrder, refundOrder],
+  db: "support.db",
+});
+
+async function show(stream: TurnStream): Promise<Suspended | null> {
+  for await (const event of stream) {
+    if (event.type === "tool_call") {
+      console.log(`[${event.name} ${JSON.stringify(event.args)}]`);
+    } else if (event.type === "text_delta") {
+      process.stdout.write(event.text);
+    } else if (event.type === "suspended") {
+      console.log();
+      return event;
+    }
+  }
+  console.log();
+  return null;
+}
+
+type Ask = (prompt: string) => Promise<string | null>;
+
+function terminal(): Ask {
+  const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+  return async (prompt) => {
+    process.stdout.write(prompt);
+    const line = await lines.next();
+    return line.done ? null : line.value;
+  };
+}
+
+async function review(
+  session: Session,
+  pending: Suspended | PendingInteraction | null,
+  ask: Ask,
+): Promise<void> {
+  while (pending !== null) {
+    const { args } = pending.payload as { args: { order_id: string; reason: string } };
+    const answer = await ask(`staff> Refund ${args.order_id} (${args.reason})? [y/N] `);
+    if (answer === null) return;
+    const decision =
+      answer.trim().toLowerCase() === "y"
+        ? ResumeDecision.approve()
+        : ResumeDecision.reject("A member of staff declined the refund.");
+    pending = await show(session.resumeStream(pending.interactionId, decision));
+  }
+}
+
+async function reply(session: Session, message: string, ask: Ask): Promise<void> {
+  const customer = CUSTOMERS[session.key];
+  const pending = await show(session.stream(message, { hostTruth: { customer } }));
+  await review(session, pending, ask);
+}
+
+export async function waitingApproval(session: Session): Promise<PendingInteraction | null> {
+  const { instance } = await session.inspect();
+  return instance?.suspendedInteraction ?? null;
+}
+
+async function chat(customerId: string): Promise<void> {
+  await agent.start();
+  try {
+    const ask = terminal();
+    const session = agent.session(customerId);
+    await review(session, await waitingApproval(session), ask);
+    let message = await ask("> ");
+    while (message !== null) {
+      if (message.trim()) await reply(session, message, ask);
+      message = await ask("> ");
+    }
+  } finally {
+    await agent.close();
+  }
+}
+
+if (process.argv[1] === import.meta.filename) {
+  const { values } = parseArgs({
+    options: { customer: { type: "string", default: "cust-ada" } },
+  });
+  if (!Object.hasOwn(CUSTOMERS, values.customer)) {
+    throw new Error(`--customer must be one of ${Object.keys(CUSTOMERS).join(", ")}`);
+  }
+  await chat(values.customer);
+}
 ```
 
 </Accordion>

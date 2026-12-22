@@ -4,22 +4,23 @@
 
 Borril is an agent harness that developers embed in their own applications. A host app registers its agents, typed tools and models in code. Borril then runs each agent's turns durably: state persists across restarts, idle agents hibernate to zero memory, and suspended turns resume where they stopped. It works with any model provider.
 
-The core idea is to keep decisions apart from I/O. A pure, deterministic kernel decides every turn transition, and a thin async runtime carries out the effects. That makes the agent loop testable without mocks and safe to recover after a crash. Rust hosts embed the runtime directly. Other languages, starting with Python, talk to the `borrild` daemon over stdio or a local Unix socket.
+The core idea is to keep decisions apart from I/O. A pure, deterministic kernel decides every turn transition, and a thin async runtime carries out the effects. That makes the agent loop testable without mocks and safe to recover after a crash. Rust hosts embed the runtime directly. Other languages, with SDKs for Python and TypeScript, talk to the `borrild` daemon over stdio or a local Unix socket.
 
 The goal is a production harness for agent products: one persistent agent per user, a developer CLI, reliable restart recovery, per-workspace permissions, and measured fleet capacity. [`docs/design/`](docs/design/README.md) explains the design decisions, and [`docs/goals/`](docs/goals/) lists what still needs to be done.
 
 ```
-crates/       Rust workspace (members listed in Cargo.toml)
-sdk/python/   Python SDK (uv project, standard library only, Python >= 3.10)
-website/      borril.com and the user documentation (Fumadocs, Bun); has its own AGENTS.md
-skills/       The `borril` agent skill for developers integrating Borril, served by the site
-docs/         Design decisions (docs/design/) and goals (docs/goals/)
-deploy/       systemd unit, container image and compose example
-scripts/      install.sh and uninstall.sh
-examples/     Wasm plugin example (a workspace member)
+crates/          Rust workspace (members listed in Cargo.toml)
+sdk/python/      Python SDK (uv project, standard library only, Python >= 3.10)
+sdk/typescript/  TypeScript SDK (npm project, ES modules, no runtime dependencies, Node.js >= 22.18)
+website/         borril.com and the user documentation (Fumadocs, Bun); has its own AGENTS.md
+skills/          The `borril` agent skill for developers integrating Borril, served by the site
+docs/            Design decisions (docs/design/) and goals (docs/goals/)
+deploy/          systemd unit, container image and compose example
+scripts/         install.sh and uninstall.sh
+examples/        Wasm plugin example (a workspace member)
 ```
 
-`borril-kernel` is at the base. `borril-providers` and `borril-runtime` build on it; `borril-plugins`, `borril-agent`, `borrild`, `borril-cli` and `borril-eval` build on the runtime. `borril-plugin-guest` is standalone and implements the guest side of the Wasm plugin ABI. The Python SDK talks only to `borrild`, or to the daemon linked into `borril`; the CLI's Python half is `sdk/python/borril/_clihost.py`.
+`borril-kernel` is at the base. `borril-providers` and `borril-runtime` build on it; `borril-plugins`, `borril-agent`, `borrild`, `borril-cli` and `borril-eval` build on the runtime. `borril-plugin-guest` is standalone and implements the guest side of the Wasm plugin ABI. The Python and TypeScript SDKs talk only to `borrild`, or to the daemon linked into `borril`; the CLI's halves in them are `sdk/python/borril/_clihost.py` and `sdk/typescript/src/clihost.ts`.
 
 ## Hard rules
 
@@ -29,6 +30,8 @@ examples/     Wasm plugin example (a workspace member)
 - `unsafe` and libc FFI live only in `crates/borrild/src/sys.rs`, except the owner-approved `unsafe extern "C"` host import declarations and `#[unsafe(no_mangle)]` exports in `crates/borril-plugin-guest/src/lib.rs`. Do not add `unsafe` anywhere else.
 - Pass `&ActorContext` or explicit handles; do not add new `task_local!` or ambient process state. Existing exceptions: the `NEXT_PROXY_TOKEN` and `NEXT_REGISTRATION` atomic counters in `crates/borril-runtime/src/subagent.rs`, the `UMASK_LOCK` mutex in `crates/borrild/src/sys.rs`, the process-wide `SHARED_BUILTIN_CATALOG` `OnceLock` in `crates/borril-providers/src/catalog.rs`, and in `crates/borril-plugin-guest/src/lib.rs` the `thread_local!` guest ABI buffers and panic slot and the function-local `INSTALL` `Once` panic-hook guard (single-threaded wasm guest).
 - The Python SDK is standard library only and targets Python 3.10 (also checked by mypy with `python_version = "3.10"`).
+- The TypeScript SDK has no runtime dependencies, only `node:` modules, and runs on Node.js 22.18. Its source runs under type stripping: erasable syntax only (no enums, namespaces or parameter properties) and `.ts` in relative imports. No `any`: use `unknown` and narrow.
+- The TypeScript SDK covers the whole public Python API. A difference needs an entry with its reason in `sdk/typescript/scripts/parity-exceptions.json`.
 - Tests never call real model APIs. Use `ScriptedProvider` or `borril-eval`'s `RecordingProvider`.
 - Licensing: the entire repository is MIT licensed.
 
@@ -37,7 +40,7 @@ examples/     Wasm plugin example (a workspace member)
 1. **Work on the base branch in the repository root**, unless a worktree is warranted (see Git).
 2. **Read before you change.** Read the `docs/design/` entry for the subsystem you are touching and the code around the change. If a goal in `docs/goals/` covers the task, follow it.
 3. **Edit files with your edit tools.** Do not rewrite files from the shell (`sed -i`, `perl -pi`, heredocs, scripts that open and write files). Diffs must be reviewable. The exception is output generated by the project's own tooling: `BORRIL_BLESS=1` goldens and schema fixtures.
-4. **Remove dead code you find.** A config field nothing reads, an enum variant nothing produces, a column nothing writes, a docstring saying "reserved": delete it in the same task, with its schema migration and Python SDK side. Do not just report it. Ask first only when embedders outside the repository could plausibly use it and removing it would silently change behaviour.
+4. **Remove dead code you find.** A config field nothing reads, an enum variant nothing produces, a column nothing writes, a docstring saying "reserved": delete it in the same task, with its schema migration and its side in both SDKs. Do not just report it. Ask first only when embedders outside the repository could plausibly use it and removing it would silently change behaviour.
 5. **Update everything the change spans** (see below), including the user docs for anything users can see.
 6. **Check what you touched**, and nothing more (see below).
 
@@ -49,8 +52,9 @@ Memory is limited. Limit build concurrency (for example `CARGO_BUILD_JOBS=2` or 
 | --- | --- |
 | A Rust crate | `cargo test --locked -p <crate>`, or one test: `cargo test -p <crate> --test it -- <module>::<name> --exact` |
 | `BorrilStore` or anything behind the `postgres` feature | `cargo check --locked -p borril-runtime -p borrild --features borril-runtime/postgres,borrild/postgres`, plus the Postgres tests below if you have a database |
-| A constant shared between Rust and Python, or the version | `./.github/scripts/check-versions.sh` |
-| The Python SDK | rebuild `cargo build --locked --bin borrild --bin borril` if Rust changed, then the four `uv run` lines from the CI list |
+| A constant shared between Rust and the SDKs, or the version | `./.github/scripts/check-versions.sh` |
+| The Python SDK | rebuild `cargo build --locked --bin borrild --bin borril` if Rust changed, then the four `uv run` lines from the CI list; after a public change also `node sdk/typescript/scripts/check-parity.ts` |
+| The TypeScript SDK | rebuild the two binaries as above if Rust changed, then the `sdk/typescript` lines from the CI list; one test file: `node --test tests/<module>.test.ts` |
 | The Wasm guest ABI, example or probe | the `wasm32-unknown-unknown` build line from the CI list, then regenerate the fixtures in `crates/borril-plugins/tests/fixtures/` |
 | `website/` | `bun run types:check` and `bun run lint` in `website/` |
 | A shell script | the matching `shellcheck` line from the CI list |
@@ -58,6 +62,7 @@ Memory is limited. Limit build concurrency (for example `CARGO_BUILD_JOBS=2` or 
 - **Goldens and snapshots.** Rerun the owning test with `BORRIL_BLESS=1`, then review the diff before keeping it.
 - **Where tests go.** `borril-kernel`, `borril-runtime`, `borril-plugins`, `borril-agent` and `borrild` keep their integration tests as modules of one binary, `tests/it/main.rs`: add a new file there as a module, not a new `tests/*.rs` binary. The only separate binaries are `crates/borril-cli/tests/agents.rs`, `crates/borril-providers/tests/providers_http_e2e.rs`, `crates/borril-eval/tests/regression_suite.rs` and `crates/borril-runtime/tests/postgres_writes.rs` (which measures server-wide WAL and must not share a process with other Postgres tests).
 - **Python tests** run `target/debug/borrild` and `target/debug/borril`. Without `BORRIL_REQUIRE_NATIVE_CLI=1` the tests needing `borril` skip; CI sets it, so they fail there. CI runs the suite on Python 3.12 and 3.10: `uv run --locked --isolated --python 3.10 --project sdk/python python -m unittest discover -s sdk/python/tests -v`. Locally, `uv run --locked --project sdk/python python sdk/python/tests/run_parallel.py` runs the same tests one per process across cores, about ten times faster.
+- **TypeScript tests** run the same two binaries from `target/debug`, and the parity check needs `python3` on `PATH`. CI runs the suite on Node.js 24 and 22.18, which cannot parse `await using`.
 - **Postgres tests** skip unless `BORRIL_TEST_POSTGRES_URL` points at a database where tests may create schemas: `BORRIL_TEST_POSTGRES_URL=postgres://… cargo test --locked -p borril-runtime -p borrild --features borril-runtime/postgres,borrild/postgres`.
 - `mcp_stdio.rs` needs `python3` on `PATH`.
 
@@ -76,6 +81,12 @@ uv run --locked --project sdk/python ruff format --check sdk/python
 uv run --locked --project sdk/python ruff check sdk/python
 uv run --locked --project sdk/python mypy --config-file sdk/python/pyproject.toml sdk/python/borril sdk/python/examples
 uv run --locked --project sdk/python python -m unittest discover -s sdk/python/tests -v
+(cd sdk/typescript && npm ci --no-audit --no-fund)
+(cd sdk/typescript && npm run check)
+(cd sdk/typescript && npm run lint)
+(cd sdk/typescript && npm run build)
+(cd sdk/typescript && node scripts/check-parity.ts)
+(cd sdk/typescript && npm test)
 ./.github/scripts/check-versions.sh
 uvx --from shellcheck-py==0.12.0.1 shellcheck -s sh scripts/install.sh scripts/uninstall.sh
 uvx --from shellcheck-py==0.12.0.1 shellcheck .github/scripts/*.sh
@@ -85,20 +96,23 @@ uvx --from shellcheck-py==0.12.0.1 shellcheck .github/scripts/*.sh
 
 - **User-visible behaviour** (CLI commands and flags, config keys, SDK and embedder APIs): update the matching page under `website/content/docs/` (read `website/WRITING.md` first) and the relevant file in `skills/borril/references/`.
 - **Config key**: `crates/borril-runtime/src/config_file.rs`, `crates/borrild/borril.example.toml`, and the configuration reference in `website/content/docs/reference/`.
-- **Wire protocol**: `crates/borrild/src/` (`wire.rs`, `methods.rs`, `server.rs`, `bridge.rs`, `agent_wire.rs`) and the Python SDK (`sdk/python/borril/wire.py`, `client.py`, `events.py`). `methods.rs` owns the `METHODS` and `NOTIFICATIONS` tables, role ACLs and notification protocol floors. `wire.rs` owns `PROTOCOL_VERSION`, `MIN_PROTOCOL_VERSION`, `MAX_FRAME_BYTES`, error codes and frame timeouts; `sdk/python/borril/wire.py` duplicates the ones the SDK needs. `.github/scripts/check-versions.sh` checks every duplicated value; extend it when you add one.
+- **Wire protocol**: `crates/borrild/src/` (`wire.rs`, `methods.rs`, `server.rs`, `bridge.rs`, `agent_wire.rs`), the Python SDK (`sdk/python/borril/wire.py`, `client.py`, `events.py`) and the TypeScript SDK (`sdk/typescript/src/wire.ts`, `connection.ts`, `client.ts`, `events.ts`). `methods.rs` owns the `METHODS` and `NOTIFICATIONS` tables, role ACLs and notification protocol floors. `wire.rs` owns `PROTOCOL_VERSION`, `MIN_PROTOCOL_VERSION`, `MAX_FRAME_BYTES`, error codes and frame timeouts; each SDK's `wire` module duplicates the ones it needs. `.github/scripts/check-versions.sh` checks every duplicated value; extend it when you add one.
 - **Store schema**: before the bump, commit fixtures of the version being replaced under `crates/borril-runtime/tests/fixtures/schema/` (`vN.sqlite.sql`, `vN.postgres.sql`; the guard test in `tests/it/schema_upgrades.rs` explains how to generate them). Then bump `SCHEMA_VERSION` in `crates/borril-runtime/src/store/shared.rs`, describe the version in `SCHEMA_STEPS` in `store/upgrade.rs`, and add the migration to `migrate` in both `store/sqlite.rs` and `store/postgres/schema.rs`. Rewrites of stored JSON shared by both backends live in `store/upgrade.rs`. The goldens under `crates/borril-runtime/tests/fixtures/stored_json/` pin blobs written by old builds so serde defaults keep reading them. Pass the upgrade suite against SQLite and Postgres.
 - **New `BorrilStore` method**: implement it for both SQLite and Postgres.
 - **Kernel event or effect**: `events.rs` and `step.rs` in the kernel, `actor.rs` and `subagent.rs` in the runtime, plus an invariant test.
-- **`AgentEvent` variant**: classify it in `crates/borrild/src/agent_wire.rs`, which decides what wire clients see. Bless the goldens in `crates/borrild/tests/fixtures/` and the `prompt_snapshots` under the `tests/it/` of `borril-runtime`, `borril-plugins` and `borril-agent`, then update the Python SDK and the CLI.
+- **`AgentEvent` variant**: classify it in `crates/borrild/src/agent_wire.rs`, which decides what wire clients see. Bless the goldens in `crates/borrild/tests/fixtures/` and the `prompt_snapshots` under the `tests/it/` of `borril-runtime`, `borril-plugins` and `borril-agent`, then update both SDKs and the CLI.
+- **Public API of the Python SDK**: the same change in `sdk/typescript/src/`, with tests in both suites. `scripts/check-parity.ts` finds what is missing.
+- **CLI handshake or `borril attach`**: `crates/borril-cli/src/host.rs`, `sdk/python/borril/_clihost.py` and `sdk/typescript/src/clihost.ts`.
 - **WebAssembly ABI**: `crates/borril-plugin-guest/src/lib.rs` is the single source of the ABI version, imports, exports and manifest constants; `crates/borril-plugins/src/wasm.rs` re-exports them and `crates/borrild/src/wasm.rs` consumes them. Keep the crate READMEs in step and regenerate the fixtures in `crates/borril-plugins/tests/fixtures/`.
 - **Docs**: `docs/` records goals and the reasons behind decisions, never current behaviour, which belongs on the website. When you change a decision, update its entry under `docs/design/` (template: `## Title`, `**Decision**`, `**Why**`, `**Consequences**`, `**Code**` links). Link to defaults, flags and tables in code instead of copying them. When you reach a goal, delete its file in `docs/goals/`.
 
 ## API documentation
 
 - Python: docstrings on names exported from `sdk/python/borril/__init__.py` and their public methods, Google style (`Args:`, `Returns:`, `Raises:`). Docstrings are developer-facing.
+- TypeScript: TSDoc (`/** */`) on everything exported from `sdk/typescript/src/index.ts`, its public methods and options, with `@param`, `@returns`, `@throws` and `@example`. Examples also run as plain JavaScript. The parity check fails on a public item without one.
 - Rust: `///` on items exported from `borril-runtime` and on the `borril-providers` types embedders build directly. Use `# Errors` and `# Examples`. Doctests run in `cargo test`, so use `ScriptedProvider` and no network.
 - The first line says what the item does, from the caller's side. IDEs show it alone.
-- Docstrings on `@tool` functions and `///` on `JsonSchema` argument fields become the model-facing tool and parameter descriptions.
+- Docstrings on `@tool` functions and `///` on `JsonSchema` argument fields become the model-facing tool and parameter descriptions. In TypeScript these are the tool's `description` and the schema's `.describe(...)`.
 
 ## Git
 

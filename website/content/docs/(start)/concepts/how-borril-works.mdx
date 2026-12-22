@@ -12,14 +12,14 @@ Your app defines the agents and tools. Borril handles model calls, tool executio
 | Part | What it does |
 | --- | --- |
 | Host | Your application. It defines agents and tools, knows who each user is, and decides which session a message goes to. Tools run in the host. |
-| Python SDK | The `borril` package. A thin client, standard library only, that starts or connects to `borrild` and runs your Python tools when the daemon asks. |
-| Daemon | `borrild`, the runtime as its own process. Python and other languages talk to it over stdio or a private Unix socket. |
+| Python and TypeScript SDKs | The `borril` packages. Thin clients without dependencies that start or connect to `borrild` and run your tools when the daemon asks. Both have the same features. |
+| Daemon | `borrild`, the runtime as its own process. The SDKs and other languages talk to it over stdio or a private Unix socket. |
 | Runtime | `BorrilRuntime`, the Rust engine that runs turns. Rust hosts link it directly; `borrild` wraps it. |
 | Kernel | The part of the runtime that decides every transition in a turn. It does no I/O at all. |
 | Store | Where sessions live: SQLite by default, or Postgres. |
 | Providers | Adapters for model APIs. Models are data in a catalog, named `provider/model`, such as `openai/gpt-6.3-astra`. |
 
-For Python, [install the SDK and daemon](/docs/installation#python-sdk) together. To share one daemon across processes, see [Deploy borrild](/docs/guides/deployment).
+[Install](/docs/installation) an SDK and the daemon together. To share one daemon across processes, see [Deploy borrild](/docs/guides/deployment).
 
 ## Decisions are separate from I/O
 
@@ -48,7 +48,7 @@ Your app sends `"Where is order A-1001?"` to the session `user-42`:
 2. **The session loads.** If it was hibernating, the runtime reads it from the store and takes a lease on it, so no other process runs its turns at the same time.
 3. **The turn starts.** The runtime emits `TurnStarted` and builds the request: the agent's layered system prompt, the conversation so far, and the new message.
 4. **The model is called.** The provider streams text back, and the runtime forwards it to you as text deltas.
-5. **The model asks for a tool.** The runtime stores the call, checks it against the agent's [permissions](/docs/concepts/permissions), then asks the host to run `order_status`. In Python, the daemon sends the call to the SDK, which runs your function and returns the result.
+5. **The model asks for a tool.** The runtime stores the call, checks it against the agent's [permissions](/docs/concepts/permissions), then asks the host to run `order_status`. In Python and TypeScript, the daemon sends the call to the SDK, which runs your function and returns the result.
 6. **The loop continues.** The runtime appends the result to the conversation and calls the model again. This time the model answers with text and no tool calls.
 7. **The turn commits.** The runtime stores the answer and the turn's usage and cost, and emits the outcome, `TurnFinished` with `Completed`. `session.run` returns.
 8. **The session goes idle.** After 30 seconds with nothing to do, it hibernates and leaves memory. Its next message loads it again.

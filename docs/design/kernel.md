@@ -89,7 +89,7 @@ A turn that fails silently at its step limit leaves the user with nothing for th
 
 ## A limit is unset, unlimited or a value
 
-**Decision.** A limit an agent leaves unset is filled from the active profile when the agent is registered, so the same code gets production caps in production. Saying "no limit" is a separate, explicit value (`Limit::Unlimited` in Rust, `UNLIMITED` in Python, `"unlimited"` in the config file). Before, "no limit" was a large number and "not set" was the absence of a field, so an agent could not opt out of a profile's cap, and a stored snapshot could not tell which was meant. Snapshots written before the change read the old maximum as unlimited.
+**Decision.** A limit an agent leaves unset is filled from the active profile when the agent is registered, so the same code gets production caps in production. Saying "no limit" is a separate, explicit value (`Limit::Unlimited` in Rust, `UNLIMITED` in Python and TypeScript, `"unlimited"` in the config file). Before, "no limit" was a large number and "not set" was the absence of a field, so an agent could not opt out of a profile's cap, and a stored snapshot could not tell which was meant. Snapshots written before the change read the old maximum as unlimited.
 
 **Code.** [crates/borril-kernel/src/limit.rs](../../crates/borril-kernel/src/limit.rs), [crates/borril-runtime/src/profile.rs](../../crates/borril-runtime/src/profile.rs)
 

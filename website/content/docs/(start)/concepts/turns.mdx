@@ -23,6 +23,27 @@ async with Agent(name="support", model="openai/gpt-6.3-astra", db="support.db") 
         print("turn failed:", err.code, err.detail)
 ```
 
+```ts tab="TypeScript"
+import { Agent, BorrilSuspendedError, BorrilTurnError } from "borril";
+
+const agent = new Agent({ name: "support", model: "openai/gpt-6.3-astra", db: "support.db" });
+const session = agent.session("user-42");
+try {
+  const reply = await session.run("Where is order A-1001?");
+  console.log(reply.text, reply.cost.totalUsd);
+} catch (error) {
+  if (error instanceof BorrilSuspendedError) {
+    console.log("waiting for a person:", error.kind, error.interactionId);
+  } else if (error instanceof BorrilTurnError) {
+    console.log("turn failed:", error.code, error.detail);
+  } else {
+    throw error;
+  }
+} finally {
+  await agent.close();
+}
+```
+
 ```rust tab="Rust"
 let session = runtime.session("support", "user-42");
 let result = session.send("Where is order A-1001?").await?.collect_result().await?;
@@ -38,7 +59,7 @@ match result.outcome {
 }
 ```
 
-To show the turn's events as they happen, use `stream` in Python or `send` in Rust. See [Events](/docs/concepts/events) and [Stream a turn](/docs/guides/streaming).
+To show the turn's events as they happen, use `stream` in Python and TypeScript or `send` in Rust. See [Events](/docs/concepts/events) and [Stream a turn](/docs/guides/streaming).
 
 ## Steps
 
@@ -76,14 +97,14 @@ The turn's state is stored, the session can hibernate, and the turn continues fr
 
 Every turn ends with exactly one outcome:
 
-| Outcome | Rust `TurnOutcome` | Python event | Python `run` | Rust `Session::run` |
+| Outcome | Python and TypeScript event | Python and TypeScript `run` | Rust `TurnOutcome` | Rust `Session::run` |
 | --- | --- | --- | --- | --- |
-| Completed | `Completed` | `TurnCompleted` | returns `TurnReply` | `Ok(TurnResult)` |
-| Ended at a spend, step or time limit with a closing message | `BudgetExhausted` | `TurnCompleted` with `budget_exhausted=True` | returns `TurnReply` | `Ok(TurnResult)` |
-| Suspended | `Suspended` | `Suspended` | raises `BorrilSuspendedError` | `Ok(TurnResult)` |
-| Cancelled | `Failed`, code `Cancelled` | `TurnFailed`, code `"Cancelled"` | raises `BorrilTurnError` | `Err(RuntimeError::TurnFailed)` |
-| Needs recovery | `Failed`, code `RecoveryRequired` | `TurnFailed`, code `"RecoveryRequired"` | raises `BorrilTurnError` | `Err(RuntimeError::TurnFailed)` |
-| Failed | `Failed` with another code, or `GateFailed` | `TurnFailed` | raises `BorrilTurnError` | `Err(RuntimeError::TurnFailed)` |
+| Completed | `TurnCompleted` | returns `TurnReply` | `Completed` | `Ok(TurnResult)` |
+| Ended at a spend, step or time limit with a closing message | `TurnCompleted` with `budget_exhausted` (`budgetExhausted`) true | returns `TurnReply` | `BudgetExhausted` | `Ok(TurnResult)` |
+| Suspended | `Suspended` | throws `BorrilSuspendedError` | `Suspended` | `Ok(TurnResult)` |
+| Cancelled | `TurnFailed`, code `"Cancelled"` | throws `BorrilTurnError` | `Failed`, code `Cancelled` | `Err(RuntimeError::TurnFailed)` |
+| Needs recovery | `TurnFailed`, code `"RecoveryRequired"` | throws `BorrilTurnError` | `Failed`, code `RecoveryRequired` | `Err(RuntimeError::TurnFailed)` |
+| Failed | `TurnFailed` | throws `BorrilTurnError` | `Failed` with another code, or `GateFailed` | `Err(RuntimeError::TurnFailed)` |
 
 A suspended turn is not finished. It ends with one of the other outcomes once it is resumed or cancelled.
 
@@ -102,17 +123,17 @@ Branch on these stable strings:
 | `GuardrailHalted` | A guardrail stopped the turn, for example a model calling the same tools in a loop. |
 | `BudgetExhausted` | A subagent's turn used up its steps, its time or its tree's model calls without writing an answer, or the tree's model calls ran out before a call could start. A root turn that reaches its step, time or spend limit without an answer ends with a closing message instead (see the table above). |
 | `UnknownPort` | The message was sent to an input port the agent does not have. |
-| `GateFailed` | The final answer did not pass the verifier gate on the agent's input port. This is a separate outcome in Rust (`TurnOutcome::GateFailed`); Python reports it as `TurnFailed` with code `"GateFailed"`. `output_schema` is not checked by Borril: it goes into the prompt and to providers that support structured output. |
+| `GateFailed` | The final answer did not pass the verifier gate on the agent's input port. This is a separate outcome in Rust (`TurnOutcome::GateFailed`); Python and TypeScript report it as `TurnFailed` with code `"GateFailed"`. An output schema given as JSON Schema is not checked by Borril: it goes into the prompt and to providers that support structured output. In TypeScript, an `s` or Standard Schema object is also checked by the SDK, which throws `BorrilOutputError`. |
 
 ## Limits
 
 A turn at its limit always ends with an answer: the user gets a reply that says what was done and what wasn't, never a silent stop.
 
-| Limit | Python | Rust | Development | Production |
-| --- | --- | --- | --- | --- |
-| Model steps | `max_steps_per_turn` | `AgentDef::max_steps` | unlimited | 50 |
-| Spend, in dollars | `max_turn_spend_usd` | `AgentDef::max_turn_spend_microdollars` | $15 | $3 |
-| Model calls across the turn's subagents | `max_turn_model_calls` | `AgentDef::max_turn_model_calls` | derived from steps | 100 |
+| Limit | Python | TypeScript | Rust | Development | Production |
+| --- | --- | --- | --- | --- | --- |
+| Model steps | `max_steps_per_turn` | `maxStepsPerTurn` | `AgentDef::max_steps` | unlimited | 50 |
+| Spend, in dollars | `max_turn_spend_usd` | `maxTurnSpendUsd` | `AgentDef::max_turn_spend_microdollars` | $15 | $3 |
+| Model calls across the turn's subagents | `max_turn_model_calls` | `maxTurnModelCalls` | `AgentDef::max_turn_model_calls` | derived from steps | 100 |
 
 In the development profile a turn ends when the model stops calling tools. [Production](/docs/guides/production) explains the profiles and how to set each limit.
 
@@ -136,6 +157,13 @@ Send a steer, and fall back to a message when it is refused:
 result = await session.steer("Only check orders from this week.")
 if not result["applied"]:
     await session.run("Only check orders from this week.")
+```
+
+```ts tab="TypeScript"
+const result = await session.steer("Only check orders from this week.");
+if (!result.applied) {
+  await session.run("Only check orders from this week.");
+}
 ```
 
 ```rust tab="Rust"
@@ -164,12 +192,25 @@ await session.cancel()              # this turn and the subagents it started
 await session.cancel(scope="turn")  # this turn only
 ```
 
+```ts tab="TypeScript"
+await session.cancel(); // this turn and the subagents it started
+await session.cancel({ scope: "turn" }); // this turn only
+```
+
 ```rust tab="Rust"
 session.cancel_with_scope(CancelScope::Turn).await; // this turn
 session.cancel().await;                              // this turn and its subagents
 ```
 
 A cancel ends the turn with the `Cancelled` code, including a suspended turn. Tool calls still running get an error result saying they were cancelled, so the history stays valid for the next turn.
+
+In TypeScript, `run` and `stream` also take a `signal`. Aborting it cancels the turn and rejects the call with the signal's reason:
+
+```ts
+const reply = await session.run("Where is order A-1001?", {
+  signal: AbortSignal.timeout(60_000),
+});
+```
 
 Only an explicit cancel cancels a turn: a restart or a deploy never does.
 
@@ -182,6 +223,13 @@ report = await session.undo(1)
 print(report["turn_ids"], report["side_effects"])
 await session.redo()
 reply = await session.edit(turn_id, "Where is order A-1002?")
+```
+
+```ts tab="TypeScript"
+const report = await session.undo(1);
+console.log(report.turnIds, report.sideEffects);
+await session.redo();
+const reply = await session.edit(turnId, "Where is order A-1002?");
 ```
 
 ```rust tab="Rust"
@@ -203,4 +251,4 @@ Otherwise they are refused, not queued. Undo also stops at the last compaction, 
 
 Only the host and the people using it can undo, redo and edit. The model can't call them, and text in a message or a tool result can't trigger them.
 
-Every method is in the [Python `Session` reference](/docs/reference/python/agent) and the [Rust `Session` reference](/docs/reference/rust/runtime).
+Every method is in the [Python](/docs/reference/python/agent), [TypeScript](/docs/reference/typescript/agent) and [Rust](/docs/reference/rust/runtime) `Session` references.

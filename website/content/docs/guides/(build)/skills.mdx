@@ -7,7 +7,7 @@ Tools and instructions are enough for one focused job.
 
 As an agent grows, add skills the model loads only when a task needs them, slash commands for the people who chat with it, and hooks that review every tool call.
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 from borril import Agent, Command, ToolContext, tool
 
 
@@ -30,6 +30,27 @@ agent = Agent(
     commands=[Command.prompt("brief", "Answer in one sentence.")],
     db="support.db",
 )
+```
+
+```ts tab="TypeScript" title="support.ts"
+import { Agent, Command, s, tool } from "borril";
+
+const orderStatus = tool({
+  name: "order_status",
+  description: "Look up one of the customer's orders.",
+  params: { order_id: s.string('The order number, such as "A-1042".') },
+  run: ({ order_id }) => ({ order_id, status: "shipped" }),
+});
+
+export const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  instructions: "You are the support assistant for a small online shop.",
+  skills: ["./skills"],
+  tools: [orderStatus],
+  commands: [Command.prompt("brief", "Answer in one sentence.")],
+  db: "support.db",
+});
 ```
 
 To share tools and instructions between agents, or to add tools from an MCP server or a WebAssembly module, see [Plugins](/docs/guides/plugins).
@@ -74,15 +95,15 @@ The file may be at most 16 KiB.
 
 ### Adding skills to an agent
 
-Pass `skills=` any of:
+Pass `skills` any of:
 
 - a skill folder;
 - a folder of skill folders;
-- a `Skill` object. `Skill.from_path` reads one folder, and `Skill.discover` reads every skill under a path.
+- a `Skill` object. `Skill.from_path` (`Skill.fromPath` in TypeScript) reads one folder, and `Skill.discover` reads every skill under a path.
 
 To build a skill in code:
 
-```python
+```python tab="Python"
 from borril import Skill
 
 tone = Skill(
@@ -90,6 +111,16 @@ tone = Skill(
     description="How the shop talks to customers. Load it before writing to a customer.",
     instructions="Write in plain English. Use the customer's first name once.",
 )
+```
+
+```ts tab="TypeScript"
+import { Skill } from "borril";
+
+const tone = new Skill({
+  name: "tone-of-voice",
+  description: "How the shop talks to customers. Load it before writing to a customer.",
+  instructions: "Write in plain English. Use the customer's first name once.",
+});
 ```
 
 In Rust, read a folder of skills with `FileSkillCatalog` and add them to the agent:
@@ -115,7 +146,7 @@ Text files under `assets/` and `references/` become the skill's resources. They 
 
 ### Pinned skills
 
-`pinned_skills=` puts a skill's instructions in the system prompt from the start. Pin a skill the agent needs in nearly every turn, and leave the rest to load on demand.
+`pinned_skills`, `pinnedSkills` in TypeScript, puts a skill's instructions in the system prompt from the start. Pin a skill the agent needs in nearly every turn, and leave the rest to load on demand.
 
 ### Loading and versions
 
@@ -134,9 +165,9 @@ A plugin bundles tools, skills and instructions under one name, so several agent
 
 Slash commands are shortcuts for the person chatting, typed at the start of a line. Every agent has built-in commands such as `/compact`, `/undo`, `/fork` and `/model`, plus one `/skill-name` per skill.
 
-Add your own with `commands=`:
+Add your own with `commands`:
 
-```python
+```python tab="Python"
 from borril import Agent, Command, command
 
 
@@ -158,24 +189,53 @@ agent = Agent(
 )
 ```
 
+```ts tab="TypeScript"
+import { Agent, Command, command, s } from "borril";
+
+const refundStatus = command({
+  name: "refund-status",
+  description: "Show the refund status of an order.",
+  params: { order_id: s.string() },
+  run: ({ order_id }) => ({ order_id, refund: "pending" }),
+});
+
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  commands: [
+    Command.prompt("brief", "Answer in one sentence."),
+    Command.skill("refunds", "refund-policy"),
+    refundStatus,
+  ],
+  disabledCommands: ["fork"],
+});
+```
+
 | Kind | Built with | What it does |
 | --- | --- | --- |
 | Prompt | `Command.prompt(name, instructions)` | Adds instructions ahead of the rest of the line, then sends it. |
 | Skill | `Command.skill(name, skill)` | Loads a skill under another name, then sends the rest of the line. |
-| Handler | `@command` on a function | Runs your function with typed arguments. The model never sees it. |
+| Handler | `@command` on a function in Python, `command({ ... })` in TypeScript | Runs your function with typed arguments. The model never sees it. |
 | UI | `Command.ui(name)` | Only listed; your interface handles it. |
 
-A command you register replaces a built-in, skill or plugin command of the same name. `disabled_commands` removes any command, built-ins included.
+A command you register replaces a built-in, skill or plugin command of the same name. `disabled_commands` (`disabledCommands`) removes any command, built-ins included.
 
 ### Running commands
 
-Send the person's text through `Session.submit` or `submit_stream` to run commands:
+Send the person's text through `Session.submit` or `submit_stream` (`submitStream`) to run commands:
 
-```python
+```python tab="Python"
 session = agent.session("user-42")
 reply = await session.submit("/brief /refunds Can I return order A-1042?")
 result = await session.submit("/refund-status A-1042")
 print(result["result"])
+```
+
+```ts tab="TypeScript"
+const session = agent.session("user-42");
+const reply = await session.submit("/brief /refunds Can I return order A-1042?");
+const answer = await session.submit("/refund-status A-1042");
+if ("result" in answer) console.log(answer.result);
 ```
 
 - Prompt and skill commands chain, as in the first line, then send the remaining text as the message.
@@ -192,12 +252,22 @@ Nothing the model, a tool, a web page or another agent writes is ever run as a c
 
 Hooks let your app review or change what happens during a turn. Register them on the agent's client before it starts:
 
-```python
+```python tab="Python"
 @agent.client.hook("before_tool")
 def block_large_refunds(call: dict) -> dict:
     if call["tool_name"] == "issue_refund" and call["args"].get("amount", 0) > 500:
         return {"action": "deny", "reason": "Refunds over 500 need a manager."}
     return {"action": "allow"}
+```
+
+```ts tab="TypeScript"
+agent.client.hook("before_tool", (call) => {
+  const { amount } = call.args as { amount?: number };
+  if (call.toolName === "issue_refund" && (amount ?? 0) > 500) {
+    return { action: "deny", reason: "Refunds over 500 need a manager." };
+  }
+  return { action: "allow" };
+});
 ```
 
 | Hook | Runs | Returns |
@@ -208,7 +278,9 @@ def block_large_refunds(call: dict) -> dict:
 | `on_yield` | When the model gives its answer | `finish`, or `continue` with a `message` to make it go on |
 | `before_compact`, `after_compact` | Around compaction | |
 
-Hooks apply in every permission mode, including `allow_all`. In Rust, implement `HookHandler` and register it with `RuntimeBuilder::hooks` or a plugin's `PluginRegistrar::hooks`.
+Hooks apply in every permission mode, including `allow_all`. The field names above are Python's; TypeScript writes them in camel case, such as `extraBody`, and `null` for `None`. The hook names and the `edit_args` action are the same.
+
+In Rust, implement `HookHandler` and register it with `RuntimeBuilder::hooks` or a plugin's `PluginRegistrar::hooks`.
 
 ### `before_tool`
 
@@ -219,13 +291,14 @@ Hooks apply in every permission mode, including `allow_all`. In Rust, implement 
 ### Handler options
 
 - A handler may be a plain or async function.
-- `timeout_ms=` bounds how long the daemon waits.
-- `on_error=` chooses `"deny"` or `"allow"` when the handler fails or times out. `before_tool` denies by default; the others allow.
+- `timeout_ms` (`timeoutMs`) bounds how long the daemon waits.
+- `on_error` (`onError`) chooses `"deny"` or `"allow"` when the handler fails or times out. `before_tool` denies by default; the others allow.
 
 <Cards>
   <Card title="Plugins" href="/docs/guides/plugins" description="Share tools, skills and instructions between agents." />
   <Card title="Define tools" href="/docs/guides/tools" description="The tools your skills tell the model to use." />
   <Card title="Writing agents" href="/docs/guides/writing-agents" description="When to use a skill instead of instructions." />
   <Card title="Extensions for borril agent" href="/docs/cli/extensions" description="Commands, skills and hooks from files." />
-  <Card title="Extensions reference" href="/docs/reference/python/extensions" />
+  <Card title="Python extensions reference" href="/docs/reference/python/extensions" />
+  <Card title="TypeScript extensions reference" href="/docs/reference/typescript/extensions" />
 </Cards>

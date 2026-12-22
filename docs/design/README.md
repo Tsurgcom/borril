@@ -45,6 +45,8 @@ The store contract, Postgres locking, write scaling, deletion and schema upgrade
 - [Deleting an agent deletes its stored sessions, never its definition](stores.md#deleting-an-agent-deletes-its-stored-sessions-never-its-definition)
 - [Schema upgrades are backed up, explicit in production, and never go backwards](stores.md#schema-upgrades-are-backed-up-explicit-in-production-and-never-go-backwards)
 - [Management reads the database without its lock](stores.md#management-reads-the-database-without-its-lock)
+- [Backends share decoding, not transactions or DDL](stores.md#backends-share-decoding-not-transactions-or-ddl)
+- [Event seqs per instance id never go backwards, even across erasure](stores.md#event-seqs-per-instance-id-never-go-backwards-even-across-erasure)
 
 ## [Runtime](runtime.md)
 
@@ -83,10 +85,12 @@ Credential masking, secret-flow checks, sandboxed commands, project tools and ch
 
 - [The model never sees a credential's value](secrets-and-sandbox.md#the-model-never-sees-a-credentials-value)
 - [A secret read stays on the machine unless a person sends it](secrets-and-sandbox.md#a-secret-read-stays-on-the-machine-unless-a-person-sends-it)
+- [The `borril` CLI keeps provider keys out of every environment](secrets-and-sandbox.md#the-borril-cli-keeps-provider-keys-out-of-every-environment)
 - [Sandboxed commands run under limits and workspaces expire](secrets-and-sandbox.md#sandboxed-commands-run-under-limits-and-workspaces-expire)
 - [Project tools work on the host, bound to a root](secrets-and-sandbox.md#project-tools-work-on-the-host-bound-to-a-root)
 - [File checkpoints are restored only when asked](secrets-and-sandbox.md#file-checkpoints-are-restored-only-when-asked)
 - [Python runs in a pure-Rust interpreter with no host access](secrets-and-sandbox.md#python-runs-in-a-pure-rust-interpreter-with-no-host-access)
+- [Each Python call runs in a killable worker process](secrets-and-sandbox.md#each-python-call-runs-in-a-killable-worker-process)
 
 ## [Prompts and tools](tools-and-prompts.md)
 
@@ -99,6 +103,8 @@ The layered prompt, tool timeouts, details, streamed arguments, deferred tools, 
 - [Deferred tools run through a fixed bridge](tools-and-prompts.md#deferred-tools-run-through-a-fixed-bridge)
 - [Web tools](tools-and-prompts.md#web-tools)
 - [MCP servers are connected tools, untrusted by default](tools-and-prompts.md#mcp-servers-are-connected-tools-untrusted-by-default)
+- [Wire projection renders multiline tool results as plain text](tools-and-prompts.md#wire-projection-renders-multiline-tool-results-as-plain-text)
+- [Dedicated revision-guarded `edit_lines`, compact non-strict schemas, `view_image`, and noise stripping](tools-and-prompts.md#dedicated-revision-guarded-edit_lines-compact-non-strict-schemas-view_image-and-noise-stripping)
 
 ## [Models and context](models-and-context.md)
 
@@ -109,26 +115,42 @@ Catalog data, model roles, model switching, compaction and idle compaction.
 - [The host or the user switches a conversation's model](models-and-context.md#the-host-or-the-user-switches-a-conversations-model)
 - [Compaction starts before the context fills](models-and-context.md#compaction-starts-before-the-context-fills)
 - [Idle agents are compacted before their cache expires](models-and-context.md#idle-agents-are-compacted-before-their-cache-expires)
+- [Staged recoverable compaction](models-and-context.md#staged-recoverable-compaction)
+- [Identical read-only observations deduplicate append-only](models-and-context.md#identical-read-only-observations-deduplicate-append-only)
 
 ## [Ownership and protocol](protocol.md)
 
-One owner with many terminals, the JSON-RPC protocol and live versus durable events.
+One owner with many terminals, the JSON-RPC protocol, the Python and TypeScript SDKs, and live versus durable events.
 
 - [One owner, many terminals](protocol.md#one-owner-many-terminals)
 - [One protocol, thin SDKs](protocol.md#one-protocol-thin-sdks)
-- [The Python package carries its own daemon](protocol.md#the-python-package-carries-its-own-daemon)
+- [The TypeScript SDK mirrors the Python SDK, and CI checks it](protocol.md#the-typescript-sdk-mirrors-the-python-sdk-and-ci-checks-it)
+- [TypeScript tools state a schema](protocol.md#typescript-tools-state-a-schema)
+- [The SDK packages carry their own daemon](protocol.md#the-sdk-packages-carry-their-own-daemon)
+- [Node checks who owns the socket, not who answers](protocol.md#node-checks-who-owns-the-socket-not-who-answers)
+- [The private daemon runs in its own session](protocol.md#the-private-daemon-runs-in-its-own-session)
+- [Old protocol versions are dropped, not emulated](protocol.md#old-protocol-versions-are-dropped-not-emulated)
 - [SDKs share defaults, except the default port name](protocol.md#sdks-share-defaults-except-the-default-port-name)
 - [Live events are ephemeral; outcomes replay](protocol.md#live-events-are-ephemeral-outcomes-replay)
+- [Each request names the person it acts for](protocol.md#each-request-names-the-person-it-acts-for)
+- [A connection never adopts the principal of the request that opened it](protocol.md#a-connection-never-adopts-the-principal-of-the-request-that-opened-it)
+- [A connection may be scoped to keys](protocol.md#a-connection-may-be-scoped-to-keys)
+- [A turn's events go where the request says, and say whether they are stored](protocol.md#a-turns-events-go-where-the-request-says-and-say-whether-they-are-stored)
+- [Overload is its own retryable error, and the limit is the operator's](protocol.md#overload-is-its-own-retryable-error-and-the-limit-is-the-operators)
+- [Two live layers for two audiences, and stored events speak the notification vocabulary](protocol.md#two-live-layers-for-two-audiences-and-stored-events-speak-the-notification-vocabulary)
+- [A cursor that cannot be served is refused, never echoed](protocol.md#a-cursor-that-cannot-be-served-is-refused-never-echoed)
 
 ## [CLI and terminal](cli.md)
 
-The native CLI, one-turn JSON lines, the runtime/Python split and terminal rendering.
+The native CLI, one-turn JSON lines, the split between the runtime and the agent's language, and terminal rendering.
 
 - [The CLI runs agents defined in code](cli.md#the-cli-runs-agents-defined-in-code)
 - [The `borril` command is one native binary with a strict parser](cli.md#the-borril-command-is-one-native-binary-with-a-strict-parser)
 - [One-turn commands stream JSON lines in the wire's event shape](cli.md#one-turn-commands-stream-json-lines-in-the-wires-event-shape)
-- [The terminal runs the runtime, and Python only hosts the agent](cli.md#the-terminal-runs-the-runtime-and-python-only-hosts-the-agent)
-- [The terminal draws inline, in frames](cli.md#the-terminal-draws-inline-in-frames)
+- [The terminal runs the runtime, and Python or Node only hosts the agent](cli.md#the-terminal-runs-the-runtime-and-python-or-node-only-hosts-the-agent)
+- [The terminal draws full screen, in frames](cli.md#the-terminal-draws-full-screen-in-frames)
+- [The terminal has named themes and width-budgeted chrome](cli.md#the-terminal-has-named-themes-and-width-budgeted-chrome)
+- [Providers are connected from the terminal, not exported](cli.md#providers-are-connected-from-the-terminal-not-exported)
 - [`borril chat` is the personal preset with no file](cli.md#borril-chat-is-the-personal-preset-with-no-file)
 - [In the CLI an agent is a definition and a user](cli.md#in-the-cli-an-agent-is-a-definition-and-a-user)
 
@@ -138,3 +160,4 @@ The `borril-agent` crate and its extensions, commands, skills and hooks.
 
 - [`borril agent` is a coding agent defined in its own crate](agent.md#borril-agent-is-a-coding-agent-defined-in-its-own-crate)
 - [The agent loads commands, skills and hooks from the user and the project, and trusts only the user](agent.md#the-agent-loads-commands-skills-and-hooks-from-the-user-and-the-project-and-trusts-only-the-user)
+- [The agent cannot change the project's `.borril` folder, and the trust dialog flags hooks that run files outside it](agent.md#the-agent-cannot-change-the-projects-borril-folder-and-the-trust-dialog-flags-hooks-that-run-files-outside-it)

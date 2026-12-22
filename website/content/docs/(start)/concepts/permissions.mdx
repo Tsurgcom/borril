@@ -21,11 +21,11 @@ Each tool declares one of three permissions:
 
 Whether a tool changes state is part of its declaration too:
 
-- In Python, a tool is mutating when its `concurrency` is `Concurrency.EXCLUSIVE` or `Concurrency.resource_keyed(...)`.
+- In Python and TypeScript, a tool is mutating when its `concurrency` is `Concurrency.EXCLUSIVE` or keyed by a resource: `Concurrency.resource_keyed(...)`, `Concurrency.resourceKeyed(...)` in TypeScript.
 - In Rust, it is mutating when its effect is `ToolEffect::Mutating` or `ToolEffect::Keyed`.
 
 <Callout type="warn">
-A tool declared with plain `@tool` or `tool_fn` is read-only, so with the default permission its calls run without review. Declare a tool that changes data as mutating, or give it `Permission.ASK`.
+A tool declared with plain `@tool`, `tool` or `tool_fn` is read-only, so with the default permission its calls run without review. Declare a tool that changes data as mutating, or give it `Permission.ASK`.
 </Callout>
 
 Here `cancel_order` follows the session's mode, and `refund_order` always waits for a person unless the session runs in `allow_all`:
@@ -53,6 +53,30 @@ def refund_order(order_id: str, amount_eur: float) -> str:
         amount_eur: The amount to refund, in euros.
     """
     return f"Refunded {amount_eur:.2f} EUR on {order_id}."
+```
+
+```ts tab="TypeScript"
+import { Concurrency, Permission, s, tool } from "borril";
+
+const cancelOrder = tool({
+  name: "cancel_order",
+  description: "Cancels an order that has not shipped yet.",
+  params: { order_id: s.string('The order number, such as "A-1042".') },
+  concurrency: Concurrency.EXCLUSIVE,
+  run: ({ order_id }) => `Order ${order_id} cancelled.`,
+});
+
+const refundOrder = tool({
+  name: "refund_order",
+  description: "Refunds part or all of an order to the customer's card.",
+  params: {
+    order_id: s.string("The order number."),
+    amount_eur: s.number("The amount to refund, in euros."),
+  },
+  permission: Permission.ASK,
+  concurrency: Concurrency.EXCLUSIVE,
+  run: ({ order_id, amount_eur }) => `Refunded ${amount_eur.toFixed(2)} EUR on ${order_id}.`,
+});
 ```
 
 ```rust tab="Rust"
@@ -123,6 +147,23 @@ async def review_everything(user_id: str) -> None:
     await session.set_permission_mode(PermissionMode.ASK)
 ```
 
+```ts tab="TypeScript"
+import { Agent, PermissionMode } from "borril";
+
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  tools: [cancelOrder, refundOrder],
+  permissionMode: PermissionMode.AUTO,
+  db: "support.db",
+});
+
+async function reviewEverything(userId: string): Promise<void> {
+  const session = agent.session(userId);
+  await session.setPermissionMode(PermissionMode.ASK);
+}
+```
+
 ```rust tab="Rust"
 use borril_runtime::prelude::*;
 
@@ -134,7 +175,7 @@ async fn review_everything(rt: &BorrilRuntime, user_id: &str) -> Result<(), Runt
 }
 ```
 
-- Passing `None` to `set_permission_mode` puts the session back on the agent's mode.
+- Passing `None`, or `null` in TypeScript, instead of a mode puts the session back on the agent's mode.
 - Undo, redo and edit leave the mode as it is.
 - An agent in `auto` whose judge model can't be resolved runs as `ask`.
 - In the production profile, registering an agent in `allow_all` is refused unless the daemon was started with `--confirm-allow-all` (`confirm_allow_all` in the config file).
@@ -145,7 +186,7 @@ async fn review_everything(rt: &BorrilRuntime, user_id: &str) -> Result<(), Runt
 In `plan`, the agent reads, searches and proposes, and changes nothing. A mutating call is refused with an error that tells the model to describe the change in its plan instead.
 
 - The refusal is never offered to a person, the judge or an allow rule, so neither a rule nor an earlier "always allow" turns planning into doing. Deny rules still apply first.
-- A tool can declare that it keeps plan mode's promise itself: in plan mode it changes nothing, or it suspends to ask a person first. Plan mode then runs it instead of refusing it. In Rust that is `FnTool::runs_in_plan_mode` or `Tool::runs_in_plan_mode`. Python tools can't declare it.
+- A tool can declare that it keeps plan mode's promise itself: in plan mode it changes nothing, or it suspends to ask a person first. Plan mode then runs it instead of refusing it. In Rust that is `FnTool::runs_in_plan_mode` or `Tool::runs_in_plan_mode`. Python and TypeScript tools can't declare it.
 - A subagent runs under the stricter of its own mode and its parent's, and `plan` is the strictest.
 
 The model can neither enter nor leave plan mode.
@@ -175,6 +216,16 @@ agent = Agent(
     judge_model="openai/gpt-6-luna",
     db="support.db",
 )
+```
+
+```ts tab="TypeScript"
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  tools: [cancelOrder],
+  judgeModel: "openai/gpt-6-luna",
+  db: "support.db",
+});
 ```
 
 ```rust tab="Rust"
@@ -227,7 +278,7 @@ The tool name may use `*`. The pattern matches the argument the tool declares as
 A pattern rule never matches a tool that declares no subject, so only bare-name rules such as `cancel_order=deny` apply to it.
 
 - In Rust, a tool declares its subject with `.rule_subject(RuleSubject::Path { .. })` and the other `RuleSubject` variants.
-- Python tools declare none, so rules on them name the tool alone.
+- Python and TypeScript tools declare none, so rules on them name the tool alone.
 
 Rules apply to the arguments as a `before_tool` hook left them.
 
@@ -280,6 +331,15 @@ await session.add_permission_rule("delete_customer=deny", scope=RuleScope.DEVELO
 print(await session.permission_rules())
 ```
 
+```ts tab="TypeScript"
+import { RuleScope } from "borril";
+
+const session = agent.session("user-42");
+await session.addPermissionRule("cancel_order");
+await session.addPermissionRule("delete_customer=deny", { scope: RuleScope.DEVELOPER });
+console.log(await session.permissionRules());
+```
+
 ```rust tab="Rust"
 use borril_runtime::prelude::*;
 
@@ -309,7 +369,7 @@ When a person answers an approval with "always allow", Borril adds a conversatio
 | Value | The exact value. |
 | None | The bare tool name. |
 
-`Session.suggest_rule` (Python) and `Session::suggested_rule` (Rust) return that rule so you can show it before adding it.
+`Session.suggest_rule` (Python), `Session.suggestRule` (TypeScript) and `Session::suggested_rule` (Rust) return that rule so you can show it before adding it.
 
 Borril suggests no rule, and approves the call once, for:
 
@@ -318,7 +378,7 @@ Borril suggests no rule, and approves the call once, for:
 - a command that runs other code, such as an interpreter, `env`, `sudo`, `xargs`, `find` or `sed`, because a prefix rule on any of them would allow arbitrary code;
 - a call whose path, value or host contains `*`, `?` or `[`, which a rule would read as a wildcard.
 
-Rust also has `Session::approve_for_session`, which approves the call and grants its tool for the rest of the session once that answer wins. A grant runs the tool without asking in every mode except `plan`.
+`approve_for_session` (`approveForSession` in TypeScript) approves the call and grants its tool for the rest of the session once that answer wins. A grant runs the tool without asking in every mode except `plan`.
 
 ## Checks that always apply
 

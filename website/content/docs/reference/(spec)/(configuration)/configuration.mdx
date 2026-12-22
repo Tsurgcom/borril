@@ -51,7 +51,7 @@ Limits are layered, lowest first:
 1. The built-in table of the active profile, listed under [Limits](#limits).
 2. The config file's `[development.limits]` or `[production.limits]`.
 3. `borrild` flags, such as `--max-steps-per-turn 80`, or the matching `RuntimeBuilder` setting.
-4. The agent's own setting: `Agent(max_steps_per_turn=...)` in Python or `AgentDef::max_steps` in Rust. An agent's own setting always wins.
+4. The agent's own setting: `max_steps_per_turn` on `Agent` in Python, `maxStepsPerTurn` in TypeScript or `AgentDef::max_steps` in Rust. An agent's own setting always wins.
 
 Run `borril doctor` to print every effective limit and where it came from.
 

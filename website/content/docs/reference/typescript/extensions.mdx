@@ -1,0 +1,122 @@
+---
+title: Skills, plugins and commands
+description: TypeScript reference for skills, plugins, MCP servers, WebAssembly plugins, slash commands, custom prompts, the sandbox and subagents.
+---
+
+These classes extend what an agent knows and can do beyond its own tools. Pass each to the matching `Agent` option:
+
+| Class | `Agent` option |
+| --- | --- |
+| `Skill` | `skills` or `pinnedSkills` |
+| `Plugin`, `McpServer`, `WasmPlugin` | `plugins` |
+| `Command` | `commands` |
+| `CustomPrompt` | `basePrompt` or `environment` |
+| `Sandbox` | `sandbox` |
+
+For how to use them, see the [Skills, commands and hooks](/docs/guides/skills), [Plugins](/docs/guides/plugins), [WebAssembly plugins](/docs/guides/wasm-plugins), [Coding agents](/docs/guides/coding-agents) and [Subagents](/docs/guides/subagents) guides.
+
+## Skills
+
+### `Skill`
+
+#### Changing a skill
+
+Registering a changed skill under the same name, for example after editing its `SKILL.md`, adds a new version on the daemon instead of changing the old one:
+
+- Agents started afterwards use the new version.
+- A session already loaded in the daemon keeps the versions it loaded with until it hibernates.
+- Instructions the model already loaded with `load_skill` stay in the conversation as they were.
+- A pinned skill is part of the prompt prefix, so a session first sees its new version when it loads again after hibernating. Earlier messages are never rewritten, but that one request can't reuse the cached prefix.
+
+#### `Skill.discover()`
+
+#### `Skill.fromPath()`
+
+#### `Skill.toWire()`
+
+### `SkillOptions`
+
+### `SkillSource`
+
+## Plugins
+
+### `Plugin`
+
+#### `Plugin.fromPath()`
+
+```text
+plugins/notes/
+    plugin.ts
+    INSTRUCTIONS.md
+    skills/note-taking/SKILL.md
+```
+
+<Callout type="warn" title="Load only plugins you trust">
+  The plugin's module is imported like any other, so it runs with the host's permissions.
+</Callout>
+
+#### `Plugin.toWire()`
+
+### `McpServer`
+
+#### `McpServer.toWire()`
+
+### `WasmPlugin`
+
+#### `WasmPlugin.toWire()`
+
+### `PluginOptions`
+
+### `McpServerOptions`
+
+### `WasmPluginOptions`
+
+### `PluginSource`
+
+### `ResolvedPlugin`
+
+## Commands
+
+### `Command`
+
+#### `Command.prompt()`
+
+#### `Command.skill()`
+
+#### `Command.ui()`
+
+#### `Command.toWire()`
+
+### `command()`
+
+### `CommandDefinition`
+
+### `RawCommandDefinition`
+
+### `CommandOptions`
+
+### `CommandInfo`
+
+### `CommandResult`
+
+### `CommandKind`
+
+## Prompts
+
+### `CustomPrompt`
+
+### `PromptChoice`
+
+## `Sandbox`
+
+### `Sandbox.toArgs()`
+
+## Subagents
+
+### `Subagent`
+
+#### `Subagent.fromWire()`
+
+### `SubagentResult`
+
+#### `SubagentResult.fromWire()`

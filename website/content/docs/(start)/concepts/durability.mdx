@@ -9,10 +9,14 @@ If the process dies, the next process that opens the database picks up each conv
 
 ## Database
 
-A session is only as durable as its store. In Python, an `Agent` keeps everything in memory unless you pass `db`. In Rust, the runtime uses an in-memory store unless you call `sqlite_file` or `store`.
+A session is only as durable as its store. In Python and TypeScript, an `Agent` keeps everything in memory unless you pass `db`. In Rust, the runtime uses an in-memory store unless you call `sqlite_file` or `store`.
 
 ```python tab="Python"
 agent = Agent(name="support", model="openai/gpt-6.3-astra", db="support.db")
+```
+
+```ts tab="TypeScript"
+const agent = new Agent({ name: "support", model: "openai/gpt-6.3-astra", db: "support.db" });
 ```
 
 ```rust tab="Rust"
@@ -71,6 +75,17 @@ except BorrilTurnError as err:
         raise
 ```
 
+```ts tab="TypeScript"
+import { BorrilTurnError } from "borril";
+
+try {
+  const reply = await session.run("Refund order A-1001.", { idempotencyKey: "refund-A-1001" });
+} catch (error) {
+  if (!(error instanceof BorrilTurnError) || error.code !== "RecoveryRequired") throw error;
+  console.log("The refund may have gone through. Check before trying again.");
+}
+```
+
 ```rust tab="Rust"
 use borril_kernel::FailureCode;
 
@@ -90,8 +105,12 @@ Make repeats harmless in the tools you write where you can: look up the refund b
 
 A host that retries a request, for example after a web request timed out, can send the same message twice. Pass an idempotency key and the session runs it once:
 
-```python
+```python tab="Python"
 reply = await session.run("Where is order A-1001?", idempotency_key="msg-7f3a")
+```
+
+```ts tab="TypeScript"
+const reply = await session.run("Where is order A-1001?", { idempotencyKey: "msg-7f3a" });
 ```
 
 In Rust, `Session::send_with_idempotency` takes the key.

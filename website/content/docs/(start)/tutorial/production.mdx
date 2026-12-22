@@ -12,9 +12,9 @@ Borril has two profiles:
 - **`development`**, the default, is lenient so you can experiment.
 - **`production`** sets tighter default limits and checks the setup when the daemon starts and when the agent registers.
 
-Add `Profile` to the `from borril import (...)` list in `support.py` and pass the profile to the agent's private daemon:
+Add `Profile` to the support agent's imports from `borril` and pass the profile to the agent's private daemon:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 agent = Agent(
     name="support",
     model=MODEL,
@@ -27,8 +27,21 @@ agent = Agent(
 )
 ```
 
+```ts tab="TypeScript" title="support.ts"
+export const agent: Agent = new Agent({
+  name: "support",
+  model: MODEL,
+  instructions: "...",
+  tools: [listOrders, lookupOrder, refundOrder, scheduleFollowUp],
+  db: process.env.SUPPORT_DB ?? "support.db",
+  profile: Profile.PRODUCTION,
+  daemonArgs: ["--no-sandbox"],
+  maxTurnSpendUsd: 0.5,
+});
+```
+
 - `db` now comes from `SUPPORT_DB`, so the deployment chooses where the file lives.
-- This agent runs no commands, so `daemon_args=["--no-sandbox"]` turns the sandbox off.
+- This agent runs no commands, so the daemon argument `--no-sandbox` turns the sandbox off.
 
 ### Setup checks
 
@@ -38,7 +51,7 @@ In production, Borril refuses a setup that would lose data or money, with a mess
 | --- | --- |
 | The daemon refuses to start | The database is in memory, because conversations, approvals and schedules would vanish on restart. |
 | The daemon refuses to start | The sandbox for command-running tools would live in a temporary directory. |
-| Registering the agent fails: `async with agent` raises `BorrilRpcError` | The model's provider has no credentials, or the catalog doesn't know the model. |
+| Registering the agent fails: starting it raises `BorrilRpcError` | The model's provider has no credentials, or the catalog doesn't know the model. |
 | Registering the agent fails | The model has no price while a spend cap is set, because the cap could never fire. |
 
 [The production profile](/docs/guides/production) lists every check.
@@ -53,7 +66,7 @@ Each limit is unset, unlimited, or a value. An agent that leaves a limit unset g
 | Spend per turn, including subagents | $15 | $3 |
 | Spend per customer per day, rolling 24 hours | none | $5 |
 
-- A support reply should cost cents, so `max_turn_spend_usd=0.50` caps each turn well below the default.
+- A support reply should cost cents, so this agent caps each turn at $0.50, well below the default.
 - When a turn reaches its cap, Borril tells the model to wrap up and gives it a small allowance to finish, so the turn usually ends with an answer instead of an error.
 - `UNLIMITED` lifts a limit explicitly.
 
@@ -65,19 +78,23 @@ The daily cap counts everything a session key spends: the customer's own turns, 
 
 To give a customer a different cap, for example on a paid tier:
 
-```python
+```python tab="Python"
 await agent.set_daily_spend_cap("cust-ada", 20.0)
 ```
 
-`agent.daily_spend(key)` returns what a customer spent and the cap that applies.
+```ts tab="TypeScript"
+await agent.setDailySpendCap("cust-ada", 20);
+```
+
+`agent.daily_spend(key)`, or `agent.dailySpend(key)` in TypeScript, returns what a customer spent and the cap that applies.
 
 ### Customers at their cap
 
 When a customer is at their cap, Borril refuses new turns with `BorrilDailyLimitError` until enough of the last 24 hours' spend leaves the window. A turn that is already running finishes.
 
-In `app.py` the error surfaces while the response streams. Add `BorrilDailyLimitError` to the `from borril import (...)` list, catch it in `events` and tell the customer:
+In the web app the error surfaces while the response streams. Import `BorrilDailyLimitError` from `borril`, catch it in `events` and tell the customer:
 
-```python title="app.py"
+```python tab="Python" title="app.py"
 async def events(stream):
     try:
         async for event in stream:
@@ -93,7 +110,26 @@ async def events(stream):
         )
 ```
 
-To tell the customer exactly when they can continue, read the error's `resets_in` attribute: the seconds until a new turn can start.
+```ts tab="TypeScript" title="app.ts"
+async function* events(stream: TurnStream): AsyncGenerator<string> {
+  try {
+    for await (const event of stream) {
+      if (event.type === "text_delta") {
+        yield sse({ type: "text", text: event.text });
+      }
+      // ...
+    }
+  } catch (error) {
+    if (!(error instanceof BorrilDailyLimitError)) throw error;
+    yield sse({
+      type: "limit",
+      text: "You've reached today's limit. Please try again tomorrow.",
+    });
+  }
+}
+```
+
+To tell the customer exactly when they can continue, read how long it is until a new turn can start: the error's `resets_in`, in seconds, or `resetsInMs`, in milliseconds, in TypeScript.
 
 ## Running `borrild` as a service
 
@@ -107,9 +143,9 @@ borrild --socket /run/fern-support/borril.sock --db /var/lib/fern-support/suppor
 - `borrild` reads provider keys from its own environment, so export `OPENAI_API_KEY` for it.
 - The daemon takes the profile's limits as flags, such as `--daily-spend-per-user-usd 2`.
 
-In `support.py`, replace `db`, `profile` and `daemon_args` with the socket. Those three configure a daemon the agent starts, so `Agent` raises `ValueError` if you pass `profile` or `daemon_args` together with `socket`:
+In the support agent, replace the database, the profile and the daemon arguments with the socket. Those three configure a daemon the agent starts, so `Agent` refuses them together with `socket`:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 agent = Agent(
     name="support",
     model=MODEL,
@@ -118,6 +154,20 @@ agent = Agent(
     socket=os.environ["BORRIL_SOCKET"],
     max_turn_spend_usd=0.50,
 )
+```
+
+```ts tab="TypeScript" title="support.ts"
+const socket = process.env.BORRIL_SOCKET;
+if (!socket) throw new Error("Set BORRIL_SOCKET to the daemon's socket.");
+
+export const agent: Agent = new Agent({
+  name: "support",
+  model: MODEL,
+  instructions: "...",
+  tools: [listOrders, lookupOrder, refundOrder, scheduleFollowUp],
+  socket,
+  maxTurnSpendUsd: 0.5,
+});
 ```
 
 Export `BORRIL_SOCKET=/run/fern-support/borril.sock` before you start the web app. The tools and the conversation logic don't change:
@@ -130,7 +180,7 @@ Export `BORRIL_SOCKET=/run/fern-support/borril.sock` before you start the web ap
 [How Borril works](/docs/concepts/how-borril-works) shows how the two fit together, and [Deploy borrild](/docs/guides/deployment) has a systemd unit, a Docker image and a Compose file.
 
 <Callout type="warn">
-The daemon stores customers' conversations and tool results. Back up the database, and erase a customer's data on request with `agent.delete_user(key)`. See [Upgrades and backups](/docs/guides/upgrades-and-backups) and [Data and privacy](/docs/guides/data-and-privacy).
+The daemon stores customers' conversations and tool results. Back up the database, and erase a customer's data on request with `agent.delete_user(key)`, or `agent.deleteUser(key)` in TypeScript. See [Upgrades and backups](/docs/guides/upgrades-and-backups) and [Data and privacy](/docs/guides/data-and-privacy).
 </Callout>
 
 ## The complete files
@@ -138,9 +188,9 @@ The daemon stores customers' conversations and tool results. Back up the databas
 These files run the agent with its private daemon, ready to deploy.
 
 <Accordions>
-<Accordion title="support.py">
+<Accordion title="The support agent">
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 import argparse
 import asyncio
 import os
@@ -348,10 +398,247 @@ if __name__ == "__main__":
     asyncio.run(chat(args.customer))
 ```
 
-</Accordion>
-<Accordion title="app.py">
+```ts tab="TypeScript" title="support.ts"
+import { createInterface } from "node:readline";
+import { parseArgs } from "node:util";
 
-```python title="app.py"
+import {
+  Agent,
+  type PendingInteraction,
+  Permission,
+  Profile,
+  ResumeDecision,
+  s,
+  type Session,
+  type Suspended,
+  tool,
+  ToolArgumentError,
+  type TurnStream,
+} from "borril";
+
+const MODEL = process.env.BORRIL_MODEL ?? "openai/gpt-6.3-astra";
+
+export const CUSTOMERS: Record<string, { name: string; customer_since: number }> = {
+  "cust-ada": { name: "Ada", customer_since: 2024 },
+  "cust-grace": { name: "Grace", customer_since: 2026 },
+};
+
+interface Order {
+  customer: string;
+  items: string[];
+  total_eur: number;
+  status: string;
+  delivered_on?: string;
+  carrier_note?: string;
+  expected_on?: string;
+}
+
+const ORDERS: Record<string, Order> = {
+  "FF-1001": {
+    customer: "cust-ada",
+    items: ["Monstera deliciosa, 30 cm", "Terracotta pot, 20 cm"],
+    total_eur: 54.0,
+    status: "delivered",
+    delivered_on: "2026-12-03",
+  },
+  "FF-1002": {
+    customer: "cust-ada",
+    items: ["Fiddle-leaf fig, 90 cm"],
+    total_eur: 89.0,
+    status: "delayed",
+    carrier_note: "Held at the Dublin depot after a missed delivery.",
+    expected_on: "2026-12-22",
+  },
+  "FF-1003": {
+    customer: "cust-grace",
+    items: ["Snake plant, 40 cm", "Glazed pot, 15 cm"],
+    total_eur: 42.5,
+    status: "shipped",
+    expected_on: "2026-12-19",
+  },
+};
+
+const ORDER_NUMBER = /^FF-\d{4}$/;
+
+const listOrders = tool({
+  name: "list_orders",
+  description: "List the customer's orders, newest first, with their status.",
+  run: (_args, ctx) =>
+    Object.entries(ORDERS)
+      .filter(([, order]) => order.customer === ctx.sessionKey)
+      .map(([order_id, { items, status }]) => ({ order_id, items, status }))
+      .reverse(),
+});
+
+const lookupOrder = tool({
+  name: "lookup_order",
+  description:
+    "Look up one of the customer's orders: its items, total, status and dates.",
+  params: {
+    order_id: s.string('The order number from the confirmation email, such as "FF-1002".'),
+  },
+  run: (args, ctx) => {
+    const order_id = args.order_id.trim().toUpperCase();
+    if (!ORDER_NUMBER.test(order_id)) {
+      throw new ToolArgumentError(
+        `"${order_id}" is not an order number. Order numbers look like FF-1002.`,
+      );
+    }
+    const order = ORDERS[order_id];
+    if (order?.customer !== ctx.sessionKey) {
+      throw new ToolArgumentError(
+        `This customer has no order ${order_id}. Ask them to check the number.`,
+      );
+    }
+    return { order_id, ...order };
+  },
+});
+
+const refundOrder = tool({
+  name: "refund_order",
+  description:
+    "Refund one of the customer's orders in full. A member of staff approves " +
+    "every refund before it runs.",
+  permission: Permission.ASK,
+  params: {
+    order_id: s.string('The order number, such as "FF-1001".'),
+    reason: s.string("Why the customer wants the refund, in one sentence."),
+  },
+  run: ({ order_id }, ctx) => {
+    const order = ORDERS[order_id];
+    if (order?.customer !== ctx.sessionKey) {
+      throw new ToolArgumentError(`This customer has no order ${order_id}.`);
+    }
+    order.status = "refunded";
+    return { order_id, refunded_eur: order.total_eur };
+  },
+});
+
+const scheduleFollowUp = tool({
+  name: "schedule_follow_up",
+  description: "Check a delayed order again later and tell the customer what changed.",
+  permission: Permission.ALLOW,
+  params: {
+    order_id: s.string('The delayed order, such as "FF-1002".'),
+    hours: s.number("How many hours from now to check, at most 72."),
+  },
+  run: async ({ order_id, hours }, ctx) => {
+    if (!(hours > 0 && hours <= 72)) {
+      throw new ToolArgumentError("hours must be more than 0 and at most 72.");
+    }
+    const schedule = await agent.session(ctx.sessionKey).schedule(
+      `Follow-up: check order ${order_id} again and tell the customer ` +
+        "in one or two sentences what changed since you last looked.",
+      { delay: `${hours}h` },
+    );
+    return { order_id, check_at: schedule.nextFireAt?.toISOString() };
+  },
+});
+
+export const agent: Agent = new Agent({
+  name: "support",
+  model: MODEL,
+  instructions:
+    "You are the customer support assistant for Fern & Field, a small online " +
+    "shop that sells houseplants and pots. Answer in two or three friendly " +
+    "sentences. We ship within the EU and the UK, orders leave our " +
+    "greenhouse in two working days, and returns are free within 30 days. " +
+    "Look orders up with your tools before you say anything about them, " +
+    "and never guess a status or a date. Offer a refund when an order " +
+    "arrived damaged or is more than a week late. When an order is delayed, " +
+    "offer to check on it again and use schedule_follow_up if they agree.",
+  tools: [listOrders, lookupOrder, refundOrder, scheduleFollowUp],
+  db: process.env.SUPPORT_DB ?? "support.db",
+  profile: Profile.PRODUCTION,
+  daemonArgs: ["--no-sandbox"],
+  maxTurnSpendUsd: 0.5,
+});
+
+async function show(stream: TurnStream): Promise<Suspended | null> {
+  for await (const event of stream) {
+    if (event.type === "tool_call") {
+      console.log(`[${event.name} ${JSON.stringify(event.args)}]`);
+    } else if (event.type === "text_delta") {
+      process.stdout.write(event.text);
+    } else if (event.type === "suspended") {
+      console.log();
+      return event;
+    }
+  }
+  console.log();
+  return null;
+}
+
+type Ask = (prompt: string) => Promise<string | null>;
+
+function terminal(): Ask {
+  const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+  return async (prompt) => {
+    process.stdout.write(prompt);
+    const line = await lines.next();
+    return line.done ? null : line.value;
+  };
+}
+
+async function review(
+  session: Session,
+  pending: Suspended | PendingInteraction | null,
+  ask: Ask,
+): Promise<void> {
+  while (pending !== null) {
+    const { args } = pending.payload as { args: { order_id: string; reason: string } };
+    const answer = await ask(`staff> Refund ${args.order_id} (${args.reason})? [y/N] `);
+    if (answer === null) return;
+    const decision =
+      answer.trim().toLowerCase() === "y"
+        ? ResumeDecision.approve()
+        : ResumeDecision.reject("A member of staff declined the refund.");
+    pending = await show(session.resumeStream(pending.interactionId, decision));
+  }
+}
+
+async function reply(session: Session, message: string, ask: Ask): Promise<void> {
+  const customer = CUSTOMERS[session.key];
+  const pending = await show(session.stream(message, { hostTruth: { customer } }));
+  await review(session, pending, ask);
+}
+
+export async function waitingApproval(session: Session): Promise<PendingInteraction | null> {
+  const { instance } = await session.inspect();
+  return instance?.suspendedInteraction ?? null;
+}
+
+async function chat(customerId: string): Promise<void> {
+  await agent.start();
+  try {
+    const ask = terminal();
+    const session = agent.session(customerId);
+    await review(session, await waitingApproval(session), ask);
+    let message = await ask("> ");
+    while (message !== null) {
+      if (message.trim()) await reply(session, message, ask);
+      message = await ask("> ");
+    }
+  } finally {
+    await agent.close();
+  }
+}
+
+if (process.argv[1] === import.meta.filename) {
+  const { values } = parseArgs({
+    options: { customer: { type: "string", default: "cust-ada" } },
+  });
+  if (!Object.hasOwn(CUSTOMERS, values.customer)) {
+    throw new Error(`--customer must be one of ${Object.keys(CUSTOMERS).join(", ")}`);
+  }
+  await chat(values.customer);
+}
+```
+
+</Accordion>
+<Accordion title="The web app">
+
+```python tab="Python" title="app.py"
 import json
 from contextlib import asynccontextmanager
 
@@ -472,6 +759,125 @@ async def read_inbox(customer_id: str) -> list[str]:
     customer_session(customer_id)
     messages, INBOX[customer_id] = INBOX[customer_id], []
     return messages
+```
+
+```ts tab="TypeScript" title="app.ts"
+import {
+  BorrilDailyLimitError,
+  BorrilRpcError,
+  ResumeDecision,
+  type TurnStream,
+} from "borril";
+import express from "express";
+
+import { agent, CUSTOMERS, waitingApproval } from "./support.ts";
+
+const app = express();
+app.use(express.json());
+
+const INBOX = new Map<string, string[]>();
+for (const customerId of Object.keys(CUSTOMERS)) INBOX.set(customerId, []);
+
+agent.onReply((reply) => {
+  if (reply.outcome === "completed" && reply.text) {
+    INBOX.get(reply.key)?.push(reply.text);
+  }
+});
+
+app.param("customerId", (_request, response, next, customerId) => {
+  if (Object.hasOwn(CUSTOMERS, customerId)) next();
+  else response.status(404).json({ error: "unknown customer" });
+});
+
+function sse(data: Record<string, string>): string {
+  return `data: ${JSON.stringify(data)}\n\n`;
+}
+
+async function* events(stream: TurnStream): AsyncGenerator<string> {
+  try {
+    for await (const event of stream) {
+      if (event.type === "text_delta") {
+        yield sse({ type: "text", text: event.text });
+      } else if (event.type === "tool_call") {
+        yield sse({ type: "tool", name: event.name });
+      } else if (event.type === "suspended") {
+        yield sse({ type: "waiting_for_staff" });
+      } else if (event.type === "turn_completed") {
+        yield sse({ type: "done" });
+      }
+    }
+  } catch (error) {
+    if (!(error instanceof BorrilDailyLimitError)) throw error;
+    yield sse({
+      type: "limit",
+      text: "You've reached today's limit. Please try again tomorrow.",
+    });
+  }
+}
+
+app.post("/customers/:customerId/messages", async (request, response) => {
+  const { text } = request.body ?? {};
+  if (typeof text !== "string") {
+    response.status(400).json({ error: "text must be a string" });
+    return;
+  }
+  const { customerId } = request.params;
+  const stream = agent.session(customerId).stream(text, {
+    hostTruth: { customer: CUSTOMERS[customerId] },
+  });
+  response.type("text/event-stream");
+  for await (const message of events(stream)) response.write(message);
+  response.end();
+});
+
+app.get("/approvals", async (_request, response) => {
+  const pending = [];
+  for (const customerId of Object.keys(CUSTOMERS)) {
+    const waiting = await waitingApproval(agent.session(customerId));
+    if (waiting === null) continue;
+    const { args } = waiting.payload as { args: unknown };
+    pending.push({
+      customer_id: customerId,
+      interaction_id: waiting.interactionId,
+      refund: args,
+    });
+  }
+  response.json(pending);
+});
+
+app.post("/customers/:customerId/approvals/:interactionId", async (request, response) => {
+  const { approve } = request.body ?? {};
+  if (typeof approve !== "boolean") {
+    response.status(400).json({ error: "approve must be true or false" });
+    return;
+  }
+  const { customerId, interactionId } = request.params;
+  const decision = approve
+    ? ResumeDecision.approve()
+    : ResumeDecision.reject("A member of staff declined the refund.");
+  try {
+    const reply = await agent.session(customerId).resume(interactionId, decision);
+    INBOX.get(customerId)?.push(reply.text);
+    response.json({ reply: reply.text });
+  } catch (error) {
+    if (!(error instanceof BorrilRpcError)) throw error;
+    response.status(409).json({ error: error.message });
+  }
+});
+
+app.get("/customers/:customerId/inbox", (request, response) => {
+  response.json(INBOX.get(request.params.customerId)?.splice(0));
+});
+
+await agent.start();
+const server = app.listen(8000);
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.once(signal, async () => {
+    server.close();
+    await agent.close();
+  });
+}
 ```
 
 </Accordion>

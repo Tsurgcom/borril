@@ -1,0 +1,70 @@
+---
+title: Time, schedules and dialogs
+description: TypeScript reference for time settings, schedules, proactive wakes, unsolicited replies, and the dialogs an agent uses to ask a person.
+---
+
+The guides are [Schedules and time](/docs/guides/schedules) and [Approvals](/docs/guides/approvals).
+
+## Time
+
+Set how an agent stamps messages, schedules turns and wakes on its own with `TimeSettings`, `Proactive` and `Schedule`. The host receives turns it did not start as `Reply` and `ProactiveEvent`.
+
+### `TimeSettings`
+
+#### `TimeSettings.toWire()`
+
+### `Proactive`
+
+#### `Proactive.toWire()`
+
+### `ProactiveEvent`
+
+#### `ProactiveEvent.fromWire()`
+
+### `Schedule`
+
+#### `Schedule.fromWire()`
+
+### `Reply`
+
+#### `Reply.fromWire()`
+
+### `Duration`
+
+## Dialogs
+
+A turn that suspends to ask a person carries a `Dialog`: from the `ask_user` tool, a plan to approve, or a command that needs confirmation. Read it from `Suspended.dialog` or `BorrilSuspendedError.suspended.dialog`, and answer with `Session.answer`.
+
+### `Dialog`
+
+#### `Dialog.fromWire()`
+
+### `DialogQuestion`
+
+#### `DialogQuestion.fromWire()`
+
+### `DialogOption`
+
+#### `DialogOption.fromWire()`
+
+### `DialogAnswer`
+
+#### `DialogAnswer.choose()`
+
+#### `DialogAnswer.fromWire()`
+
+#### `DialogAnswer.toWire()`
+
+### `Confirmation`
+
+#### `Confirmation.toWire()`
+
+### `interactionDialog()`
+
+## Constants
+
+### `ASK_USER_TOOL`
+
+### `PLAN_APPROVAL_KIND`
+
+### `PROPOSE_PLAN_TOOL`

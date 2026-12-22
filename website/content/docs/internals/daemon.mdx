@@ -3,7 +3,7 @@ title: Daemon
 description: How borrild frames JSON-RPC, assigns roles to connections, forwards tool calls to the host and lets other terminals attach to a running agent.
 ---
 
-`borrild` runs Borril in a separate process for Python and other hosts. The CLI embeds the same server. For options and messages, see the [daemon reference](/docs/reference/borrild) and the [protocol reference](/docs/reference/protocol).
+`borrild` runs Borril in a separate process for Python, Node.js and other hosts. The CLI embeds the same server. For options and messages, see the [daemon reference](/docs/reference/borrild) and the [protocol reference](/docs/reference/protocol).
 
 ## Connections
 
@@ -11,12 +11,12 @@ Two kinds of connection reach the same runtime and store:
 
 ```mermaid
 flowchart LR
-  H[Python SDK host] -- "stdio or Unix socket" --> D[borrild]
+  H[SDK host] -- "stdio or Unix socket" --> D[borrild]
   T[Attached terminal] -- separate socket --> D
   D --> R[Runtime and store]
 ```
 
-- **Host connection:** the Python SDK registers agents, tools and hooks. The daemon calls back through `bridge.rs`.
+- **Host connection:** the Python or TypeScript SDK registers agents, tools and hooks. The daemon calls back through `bridge.rs`.
 - **Attach connection:** a terminal joins as a client or observer.
 
 The runtime is written once, in Rust. Rewriting it per language would multiply bugs, so other languages get one protocol and a thin client with no runtime logic.
@@ -68,13 +68,13 @@ So a second process can never become a second host for agents whose tools live e
 
 ## The host bridge
 
-A tool defined in Python runs in the Python process, but the turn that calls it runs in the daemon. `borrild/src/bridge.rs` connects the two:
+A tool defined in Python or TypeScript runs in the host's process, but the turn that calls it runs in the daemon. `borrild/src/bridge.rs` connects the two:
 
 ```mermaid
 sequenceDiagram
   participant A as Actor
   participant B as Bridge
-  participant H as Python host
+  participant H as SDK host
   Note over A: ExecuteToolBatch
   A->>B: HostTool::call
   B->>H: host.invoke_tool
@@ -122,6 +122,7 @@ All `unsafe` code and libc calls in Borril live in `borrild/src/sys.rs`.
 - **Peer check.** On every accepted connection the daemon reads the peer's UID with `SO_PEERCRED`. By default only its own effective UID is accepted. `--allow-uid` adds UIDs for the main socket only.
 - **Single owner.** An exclusive file lock (`<db>.lock` beside the database, and one beside the socket) stops two daemons from serving the same database or socket.
 - **Parent death.** With `--stdio --parent-pid PID`, the daemon asks Linux (`PR_SET_PDEATHSIG`) to send it `SIGTERM` when its parent exits, so an SDK that crashes does not leave an orphaned daemon.
+- **Own session.** The SDKs start their stdio daemon in a session of its own, so Ctrl+C in the terminal reaches only the app, which then decides whether to stop.
 
 ### Attach sockets
 
@@ -133,7 +134,7 @@ The owner is an app embedding Borril, `borrild` serving that app, or a `borril r
 
 - The socket lives in `$XDG_RUNTIME_DIR/borril`, else `/tmp/borril-UID`. The directory must be a real directory owned by the user with mode `0700`, or the owner refuses to use it.
 - The socket's name is `attach-`, 16 hex digits of the SHA-256 of the database's canonical path, and `.sock`. Every spelling of the path finds the same socket, and the path stays within the Unix socket length limit.
-- The owner accepts only peers with its own UID, whatever `--allow-uid` grants on the main socket. The client also checks that the socket's process runs as its own user.
+- The owner accepts only peers with its own UID, whatever `--allow-uid` grants on the main socket. The client also checks that the socket's process runs as its own user; Node.js cannot read peer credentials, so the TypeScript SDK checks the owner of the socket file before and after it connects.
 - A socket left by a crashed owner is replaced by whichever process next takes the database lock, since the lock proves nothing else answers there.
 
 There is one owner because the tools live in one process. A second process that opened the database directly would run turns without the host's tools, or run the same turn twice.

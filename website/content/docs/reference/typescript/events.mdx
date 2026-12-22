@@ -1,0 +1,88 @@
+---
+title: Events
+description: Every event a TypeScript turn stream yields, the reply of a finished turn, and the usage and cost types.
+---
+
+`Session.stream` and `Agent.stream` return a `TurnStream` that yields the events on this page. Match an event on its `type`, such as `event.type === "text_delta"`, or on its class with `instanceof`. Both narrow it in TypeScript.
+
+A turn's stream ends with exactly one terminal event: `TurnCompleted`, `TurnFailed` or `Suspended`. `run` and `print` return a `TurnReply` instead.
+
+To render a stream, see [Stream a turn](/docs/guides/streaming). For how live and durable events differ, see [Events](/docs/concepts/events).
+
+## `AgentEvent`
+
+### Shared event fields
+
+<EventFields />
+
+## Streaming text
+
+### `TextDelta`
+
+### `ReasoningDelta`
+
+## Tool calls
+
+### `ToolArgsDelta`
+
+### `ToolCall`
+
+### `ToolJudged`
+
+### `ToolProgress`
+
+### `ToolResult`
+
+#### `ToolResult.toWire()`
+
+## Turn progress
+
+### `Retrying`
+
+### `Compaction`
+
+### `Gap`
+
+### `FileSent`
+
+### `RawEvent`
+
+## Terminal events
+
+### `TurnCompleted`
+
+### `TurnFailed`
+
+### `Suspended`
+
+## Replies
+
+### `TurnReply`
+
+### `AgentReply`
+
+## Usage and cost
+
+### `CallUsage`
+
+### `Usage`
+
+#### `Usage.fromWire()`
+
+### `Cost`
+
+#### `Cost.fromWire()`
+
+### `TurnSpend`
+
+## Wire events
+
+These are for code that reads events from `BorrilClient` instead of `Session.stream`.
+
+### `parseWireEvent()`
+
+### `EventPosition`
+
+### `TOOL_DETAIL_TYPES`
+
+### `BorrilEvent`

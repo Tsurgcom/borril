@@ -37,6 +37,31 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+```ts tab="TypeScript" title="support.ts"
+import { Agent } from "borril";
+
+const lead = await new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  instructions: "Answer customers. Delegate policy research to the researcher.",
+  subagents: ["researcher"],
+  db: "support.db",
+}).start();
+try {
+  await new Agent({
+    name: "researcher",
+    model: "openai/gpt-6.3-astra",
+    instructions: "Answer from the shop's policies. Quote what you rely on.",
+    client: lead.client,
+  }).start();
+  const session = lead.session("user-42");
+  const reply = await session.run("How long does shipping to Norway take?");
+  console.log(reply.text);
+} finally {
+  await lead.close();
+}
+```
+
 ```rust tab="Rust" title="src/main.rs"
 use borril_runtime::prelude::*;
 
@@ -68,9 +93,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-`subagents=["researcher"]` gives `support` a `spawn_subagent` tool whose `template_id` can only be `researcher`. The model writes a brief, the researcher runs a turn on it, and its answer comes back as the tool result.
+Listing `researcher` in `subagents` gives `support` a `spawn_subagent` tool whose `template_id` can only be `researcher`. The model writes a brief, the researcher runs a turn on it, and its answer comes back as the tool result.
 
-- **Python:** `subagents` names agents registered on the same daemon. An `Agent` object in the list contributes only its name. Start the subagent with `client=lead.client` so it shares the lead's connection.
+- **Python and TypeScript:** `subagents` names agents registered on the same daemon. An `Agent` object in the list contributes only its name. Start the subagent with the lead's `client` so it shares the lead's connection.
 - **Rust:** register both agents with the same builder.
 
 ## When to delegate
@@ -99,11 +124,11 @@ The answer reaches the parent marked as untrusted data, like a web page. Another
 
 ## Agent-managed subagents
 
-Set `manage_subagents=True` when subagents run long and the agent should pick up one that was stopped, or send a finished one a follow-up question.
+Turn on `manage_subagents` when subagents run long and the agent should pick up one that was stopped, or send a finished one a follow-up question.
 
 It adds `list_subagents`, `resume_subagent` and `discard_subagent` to the lead, which sees and changes only the subagents it spawned.
 
-```python
+```python tab="Python"
 lead = Agent(
     name="support",
     model="openai/gpt-6.3-astra",
@@ -111,6 +136,16 @@ lead = Agent(
     manage_subagents=True,
     db="support.db",
 )
+```
+
+```ts tab="TypeScript"
+const lead = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  subagents: ["researcher"],
+  manageSubagents: true,
+  db: "support.db",
+});
 ```
 
 `manage_subagents` needs at least one entry in `subagents`, or registration fails. In Rust, call `.manage_subagents(true)` on the `AgentDef`.
@@ -145,13 +180,25 @@ If the parent's turn is replayed after a crash, the same call finds the same sub
 
 The session lists and controls its subagents:
 
-```python
+```python tab="Python"
 for sub in await session.subagents():
     print(sub.id, sub.template_id, sub.status, sub.task)
 
 result = await session.resume_subagent(sub.id)
 print(result.status, result.output)
 ```
+
+```ts tab="TypeScript"
+for (const sub of await session.subagents()) {
+  console.log(sub.id, sub.templateId, sub.status, sub.task);
+  if (sub.status === "stopped") {
+    const result = await session.resumeSubagent(sub.id);
+    console.log(result.status, result.output);
+  }
+}
+```
+
+The TypeScript methods have the same names in camel case, such as `resumeSubagent(id, message)` and `cancel({ scope: "tree" })`.
 
 | Method | What it does |
 | --- | --- |
@@ -182,7 +229,7 @@ Answer it with the usual `Session.resume` on that session; see [Approvals](/docs
 
 If the parent's turn moved on, its tool call timed out, or the daemon restarted, the subagent keeps waiting with the question on its record. Find it with `session.subagents()` and answer it with `answer_subagent`:
 
-```python
+```python tab="Python"
 from borril import ResumeDecision
 
 for sub in await session.subagents():
@@ -190,6 +237,20 @@ for sub in await session.subagents():
         result = await session.answer_subagent(
             sub.id, sub.interaction["interaction_id"], ResumeDecision.approve()
         )
+```
+
+```ts tab="TypeScript"
+import { ResumeDecision } from "borril";
+
+for (const sub of await session.subagents()) {
+  if (sub.status === "waiting") {
+    await session.answerSubagent(
+      sub.id,
+      String(sub.interaction?.interaction_id),
+      ResumeDecision.approve(),
+    );
+  }
+}
 ```
 
 The subagent continues its suspended turn with that decision. `resume_subagent` without a message asks its question again on your app's session.

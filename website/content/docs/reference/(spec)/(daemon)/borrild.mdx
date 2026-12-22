@@ -3,7 +3,7 @@ title: borrild
 description: Every flag and subcommand of the Borril daemon, where it listens, how it shuts down and what its exit codes mean.
 ---
 
-`borrild` is the daemon: the Borril runtime as a separate process. Python hosts, the `borril` CLI and clients in other languages talk to it with the [wire protocol](/docs/reference/protocol), over its standard input and output or a private Unix socket.
+`borrild` is the daemon: the Borril runtime as a separate process. The SDKs, the `borril` CLI and clients in other languages talk to it with the [wire protocol](/docs/reference/protocol), over its standard input and output or a private Unix socket.
 
 Most settings can also come from the [config file](/docs/reference/configuration). A flag always wins over the file. To run the daemon in production, see [Deployment](/docs/guides/deployment).
 
@@ -42,7 +42,7 @@ With none of these, it stops and asks for `--socket`, `XDG_RUNTIME_DIR` or `--st
 
 ### Standard streams
 
-Use `--stdio` to serve one host over stdin and stdout. The Python SDK starts `borrild` this way.
+Use `--stdio` to serve one host over stdin and stdout. The SDKs start `borrild` this way.
 
 - The daemon exits when stdin closes. Logs go to stderr.
 - Under `--stdio` or `--parent-pid`, the daemon asks Linux to send it `SIGTERM` when its parent exits.
@@ -50,7 +50,7 @@ Use `--stdio` to serve one host over stdin and stdout. The Python SDK starts `bo
 
 ### Attach socket
 
-`borril repl`, `borril.attach()` from Python and other terminals join a running daemon's agents through its attach socket, as clients or observers but never as a second host.
+`borril repl`, `attach()` from the SDKs and other terminals join a running daemon's agents through its attach socket, as clients or observers but never as a second host.
 
 The daemon serves it when the database is a SQLite file. `--no-attach` turns it off.
 

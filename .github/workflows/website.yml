@@ -44,9 +44,10 @@ jobs:
           dirname "$(uv python find 3.12)" >> "$GITHUB_PATH"
           bun install --frozen-lockfile
 
-      - name: Check the Python reference, types and lint
+      - name: Check the SDK references, types and lint
         run: |
           python3 -m unittest test_python_reference
+          bun test typescript_reference.test.ts
           bun run types:check
           bun run lint
 

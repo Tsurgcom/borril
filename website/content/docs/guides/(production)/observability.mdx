@@ -44,10 +44,18 @@ An invalid `--log-level` stops startup. An invalid `RUST_LOG` is ignored with a 
 
 `borrild --otel-file FILE` (or `BORRIL_OTEL_FILE`) appends spans to a file as OTLP JSON, one export batch per line. Feed the file to an OpenTelemetry Collector with its file receiver, or read it directly.
 
-The Python SDK passes the same setting to a daemon it starts:
+The Python and TypeScript SDKs pass the same setting to a daemon they start:
 
-```python
+```python tab="Python"
 agent = Agent(name="support", model="openai/gpt-6.3-astra", otel_file="spans.jsonl")
+```
+
+```ts tab="TypeScript"
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  otelFile: "spans.jsonl",
+});
 ```
 
 ### Sending to a collector
@@ -97,11 +105,16 @@ Each span carries the attributes that apply to it:
 
 ### Per turn
 
-Every turn reports what it used and cost. In Python, `TurnReply.usage` and `TurnReply.cost` hold the totals, and streamed turns emit usage events as they go:
+Every turn reports what it used and cost. In Python and TypeScript, `TurnReply.usage` and `TurnReply.cost` hold the totals, and streamed turns emit usage events as they go:
 
-```python
+```python tab="Python"
 reply = await agent.run("Where is order 1042?", session="user-42")
 print(reply.usage, reply.cost)
+```
+
+```ts tab="TypeScript"
+const reply = await agent.run("Where is order 1042?", { session: "user-42" });
+console.log(reply.usage, reply.cost);
 ```
 
 - The cost covers the whole turn: its model calls, its subagents', the permission judge's and compaction's.
@@ -111,9 +124,16 @@ print(reply.usage, reply.cost)
 
 To see what one user spent in the last 24 hours across every agent, ask for their daily spend:
 
-```python
+```python tab="Python"
 spend = await agent.daily_spend("user-42")
 print(f"${spend.spent_usd:.2f} of {spend.cap_usd}, limit reached: {spend.limit_reached}")
+```
+
+```ts tab="TypeScript"
+const spend = await agent.dailySpend("user-42");
+console.log(
+  `$${spend.spentUsd.toFixed(2)} of ${spend.capUsd}, limit reached: ${spend.limitReached}`,
+);
 ```
 
 [Run Borril in production](/docs/guides/production#daily-spend-per-user) shows how to cap it.

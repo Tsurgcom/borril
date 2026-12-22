@@ -11,7 +11,7 @@ Borril stores the schedule in the database, so it fires even if the server resta
 
 Wrap `session.schedule` in a tool, so the model decides when a follow-up is worth it:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 @tool(permission=Permission.ALLOW)
 async def schedule_follow_up(ctx: ToolContext, order_id: str, hours: float) -> dict:
     """Check a delayed order again later and tell the customer what changed.
@@ -31,44 +31,96 @@ async def schedule_follow_up(ctx: ToolContext, order_id: str, hours: float) -> d
     return {"order_id": order_id, "check_at": schedule.next_fire_at.isoformat()}
 ```
 
+```ts tab="TypeScript" title="support.ts"
+const scheduleFollowUp = tool({
+  name: "schedule_follow_up",
+  description: "Check a delayed order again later and tell the customer what changed.",
+  permission: Permission.ALLOW,
+  params: {
+    order_id: s.string('The delayed order, such as "FF-1002".'),
+    hours: s.number("How many hours from now to check, at most 72."),
+  },
+  run: async ({ order_id, hours }, ctx) => {
+    if (!(hours > 0 && hours <= 72)) {
+      throw new ToolArgumentError("hours must be more than 0 and at most 72.");
+    }
+    const schedule = await agent.session(ctx.sessionKey).schedule(
+      `Follow-up: check order ${order_id} again and tell the customer ` +
+        "in one or two sentences what changed since you last looked.",
+      { delay: `${hours}h` },
+    );
+    return { order_id, check_at: schedule.nextFireAt?.toISOString() };
+  },
+});
+```
+
 When the schedule fires, Borril starts a turn with its message as if the customer had sent it. A hibernated session is loaded first.
 
 - **The message** is written for the model, not the customer. The model reads it as the next message in the conversation, with the earlier turns about the delay still in context.
-- **`async`**: `session.schedule` is a coroutine. Async tools run on the app's event loop.
-- **`permission=Permission.ALLOW`**: a call never needs approval, in every permission mode except plan mode, which refuses tool calls that change things. The tool already bounds the delay to 72 hours, so nobody needs to review it.
+- **The delay** is a `timedelta` in Python. In TypeScript it is a string such as `"24h"`, or a number of milliseconds.
+- **`async`**: `session.schedule` waits for the daemon. Async tools run on the app's event loop.
+- **`Permission.ALLOW`**: a call never needs approval, in every permission mode except plan mode, which refuses tool calls that change things. The tool already bounds the delay to 72 hours, so nobody needs to review it.
 - **`agent`** is the module-level `Agent` defined further down. The tool looks it up when the model calls it, by which time it exists.
 
-Add `from datetime import timedelta` to the imports, list the tool in `tools=`, and tell the model to offer follow-ups:
+In Python, add `from datetime import timedelta` to the imports. In TypeScript, declare the agent's type, because the tool and the agent now refer to each other.
 
-```python title="support.py"
+Then list the tool, and tell the model to offer follow-ups:
+
+```python tab="Python" title="support.py"
+agent = Agent(
+    ...
+    instructions=(
+        "..."
         "arrived damaged or is more than a week late. When an order is delayed, "
         "offer to check on it again and use schedule_follow_up if they agree."
     ),
     tools=[list_orders, lookup_order, refund_order, schedule_follow_up],
+    ...
+)
+```
+
+```ts tab="TypeScript" title="support.ts"
+export const agent: Agent = new Agent({
+  // ...
+  instructions:
+    "..." +
+    "arrived damaged or is more than a week late. When an order is delayed, " +
+    "offer to check on it again and use schedule_follow_up if they agree.",
+  tools: [listOrders, lookupOrder, refundOrder, scheduleFollowUp],
+  // ...
+});
 ```
 
 ### Other schedules
 
-| Call | Use |
-| --- | --- |
-| `session.schedule(message, at=...)` | Send at a fixed time. |
-| `session.schedule(message, every=...)` | Send on a repeating schedule. |
-| `session.schedules()` | List a session's schedules. |
-| `session.cancel_schedule(id)` | Cancel one. |
+| Python | TypeScript | Use |
+| --- | --- | --- |
+| `session.schedule(message, at=...)` | `session.schedule(message, { at })` | Send at a fixed time. |
+| `session.schedule(message, every=...)` | `session.schedule(message, { every })` | Send on a repeating schedule. |
+| `session.schedules()` | `session.schedules()` | List a session's schedules. |
+| `session.cancel_schedule(id)` | `session.cancelSchedule(id)` | Cancel one. |
 
 [Schedules and time](/docs/guides/schedules) covers each.
 
 ## Delivering replies
 
-When the follow-up fires, no request is waiting for its reply. Borril never contacts customers itself, so register a callback with `agent.on_reply` that decides how the reply reaches them.
+When the follow-up fires, no request is waiting for its reply. Borril never contacts customers itself, so register a callback on the agent that decides how the reply reaches them.
 
-In `app.py`, add `Reply` to the `from borril import (...)` list and register the callback below `INBOX`:
+In the web app, register it below `INBOX`. In Python, also add `Reply` to the `from borril import (...)` list:
 
-```python title="app.py"
+```python tab="Python" title="app.py"
 @agent.on_reply
 def deliver(reply: Reply) -> None:
     if reply.outcome == "completed" and reply.text:
         INBOX[reply.key].append(reply.text)
+```
+
+```ts tab="TypeScript" title="app.ts"
+agent.onReply((reply) => {
+  if (reply.outcome === "completed" && reply.text) {
+    INBOX.get(reply.key)?.push(reply.text);
+  }
+});
 ```
 
 - The callback gets every turn a schedule or a proactive check started, but not turns your code started with `stream` or `run`.
@@ -80,8 +132,12 @@ def deliver(reply: Reply) -> None:
 
 Start the server, then ask about Ada's delayed order and accept the follow-up in the same message:
 
-```sh
+```sh tab="Python"
 uvicorn app:app
+```
+
+```sh tab="TypeScript"
+node app.ts
 ```
 
 ```sh
@@ -114,20 +170,20 @@ curl localhost:8000/customers/cust-ada/inbox
 ["Quick update on FF-1002: your fiddle-leaf fig is still at the Dublin depot and still expected on 22 December."]
 ```
 
-The fig is still stuck because the shop's data is a dict. With a real order system behind `lookup_order`, the follow-up reports whatever changed.
+The fig is still stuck because the shop's data never changes. With a real order system behind `lookup_order`, the follow-up reports whatever changed.
 
 ## Built-in scheduling tools
 
-To let the model schedule without a tool of your own, `TimeSettings(scheduling=True)` gives it the built-in `schedule_wakeup`, `list_schedules` and `cancel_schedule` tools. `Proactive` wakes an agent at fixed intervals.
+To let the model schedule without a tool of your own, turn on `scheduling` in the agent's `TimeSettings`. It gives the model the built-in `schedule_wakeup`, `list_schedules` and `cancel_schedule` tools. `Proactive` wakes an agent at fixed intervals.
 
 Calls to the built-in tools are reviewed under the session's permission mode. [Schedules and time](/docs/guides/schedules) covers both, and how schedules fire and repeat.
 
 ## The complete files
 
 <Accordions>
-<Accordion title="support.py after this page">
+<Accordion title="The support agent after this page">
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 import argparse
 import asyncio
 import os
@@ -331,10 +387,243 @@ if __name__ == "__main__":
     asyncio.run(chat(args.customer))
 ```
 
-</Accordion>
-<Accordion title="app.py after this page">
+```ts tab="TypeScript" title="support.ts"
+import { createInterface } from "node:readline";
+import { parseArgs } from "node:util";
 
-```python title="app.py"
+import {
+  Agent,
+  type PendingInteraction,
+  Permission,
+  ResumeDecision,
+  s,
+  type Session,
+  type Suspended,
+  tool,
+  ToolArgumentError,
+  type TurnStream,
+} from "borril";
+
+const MODEL = process.env.BORRIL_MODEL ?? "openai/gpt-6.3-astra";
+
+export const CUSTOMERS: Record<string, { name: string; customer_since: number }> = {
+  "cust-ada": { name: "Ada", customer_since: 2024 },
+  "cust-grace": { name: "Grace", customer_since: 2026 },
+};
+
+interface Order {
+  customer: string;
+  items: string[];
+  total_eur: number;
+  status: string;
+  delivered_on?: string;
+  carrier_note?: string;
+  expected_on?: string;
+}
+
+const ORDERS: Record<string, Order> = {
+  "FF-1001": {
+    customer: "cust-ada",
+    items: ["Monstera deliciosa, 30 cm", "Terracotta pot, 20 cm"],
+    total_eur: 54.0,
+    status: "delivered",
+    delivered_on: "2026-12-03",
+  },
+  "FF-1002": {
+    customer: "cust-ada",
+    items: ["Fiddle-leaf fig, 90 cm"],
+    total_eur: 89.0,
+    status: "delayed",
+    carrier_note: "Held at the Dublin depot after a missed delivery.",
+    expected_on: "2026-12-22",
+  },
+  "FF-1003": {
+    customer: "cust-grace",
+    items: ["Snake plant, 40 cm", "Glazed pot, 15 cm"],
+    total_eur: 42.5,
+    status: "shipped",
+    expected_on: "2026-12-19",
+  },
+};
+
+const ORDER_NUMBER = /^FF-\d{4}$/;
+
+const listOrders = tool({
+  name: "list_orders",
+  description: "List the customer's orders, newest first, with their status.",
+  run: (_args, ctx) =>
+    Object.entries(ORDERS)
+      .filter(([, order]) => order.customer === ctx.sessionKey)
+      .map(([order_id, { items, status }]) => ({ order_id, items, status }))
+      .reverse(),
+});
+
+const lookupOrder = tool({
+  name: "lookup_order",
+  description:
+    "Look up one of the customer's orders: its items, total, status and dates.",
+  params: {
+    order_id: s.string('The order number from the confirmation email, such as "FF-1002".'),
+  },
+  run: (args, ctx) => {
+    const order_id = args.order_id.trim().toUpperCase();
+    if (!ORDER_NUMBER.test(order_id)) {
+      throw new ToolArgumentError(
+        `"${order_id}" is not an order number. Order numbers look like FF-1002.`,
+      );
+    }
+    const order = ORDERS[order_id];
+    if (order?.customer !== ctx.sessionKey) {
+      throw new ToolArgumentError(
+        `This customer has no order ${order_id}. Ask them to check the number.`,
+      );
+    }
+    return { order_id, ...order };
+  },
+});
+
+const refundOrder = tool({
+  name: "refund_order",
+  description:
+    "Refund one of the customer's orders in full. A member of staff approves " +
+    "every refund before it runs.",
+  permission: Permission.ASK,
+  params: {
+    order_id: s.string('The order number, such as "FF-1001".'),
+    reason: s.string("Why the customer wants the refund, in one sentence."),
+  },
+  run: ({ order_id }, ctx) => {
+    const order = ORDERS[order_id];
+    if (order?.customer !== ctx.sessionKey) {
+      throw new ToolArgumentError(`This customer has no order ${order_id}.`);
+    }
+    order.status = "refunded";
+    return { order_id, refunded_eur: order.total_eur };
+  },
+});
+
+const scheduleFollowUp = tool({
+  name: "schedule_follow_up",
+  description: "Check a delayed order again later and tell the customer what changed.",
+  permission: Permission.ALLOW,
+  params: {
+    order_id: s.string('The delayed order, such as "FF-1002".'),
+    hours: s.number("How many hours from now to check, at most 72."),
+  },
+  run: async ({ order_id, hours }, ctx) => {
+    if (!(hours > 0 && hours <= 72)) {
+      throw new ToolArgumentError("hours must be more than 0 and at most 72.");
+    }
+    const schedule = await agent.session(ctx.sessionKey).schedule(
+      `Follow-up: check order ${order_id} again and tell the customer ` +
+        "in one or two sentences what changed since you last looked.",
+      { delay: `${hours}h` },
+    );
+    return { order_id, check_at: schedule.nextFireAt?.toISOString() };
+  },
+});
+
+export const agent: Agent = new Agent({
+  name: "support",
+  model: MODEL,
+  instructions:
+    "You are the customer support assistant for Fern & Field, a small online " +
+    "shop that sells houseplants and pots. Answer in two or three friendly " +
+    "sentences. We ship within the EU and the UK, orders leave our " +
+    "greenhouse in two working days, and returns are free within 30 days. " +
+    "Look orders up with your tools before you say anything about them, " +
+    "and never guess a status or a date. Offer a refund when an order " +
+    "arrived damaged or is more than a week late. When an order is delayed, " +
+    "offer to check on it again and use schedule_follow_up if they agree.",
+  tools: [listOrders, lookupOrder, refundOrder, scheduleFollowUp],
+  db: "support.db",
+});
+
+async function show(stream: TurnStream): Promise<Suspended | null> {
+  for await (const event of stream) {
+    if (event.type === "tool_call") {
+      console.log(`[${event.name} ${JSON.stringify(event.args)}]`);
+    } else if (event.type === "text_delta") {
+      process.stdout.write(event.text);
+    } else if (event.type === "suspended") {
+      console.log();
+      return event;
+    }
+  }
+  console.log();
+  return null;
+}
+
+type Ask = (prompt: string) => Promise<string | null>;
+
+function terminal(): Ask {
+  const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]();
+  return async (prompt) => {
+    process.stdout.write(prompt);
+    const line = await lines.next();
+    return line.done ? null : line.value;
+  };
+}
+
+async function review(
+  session: Session,
+  pending: Suspended | PendingInteraction | null,
+  ask: Ask,
+): Promise<void> {
+  while (pending !== null) {
+    const { args } = pending.payload as { args: { order_id: string; reason: string } };
+    const answer = await ask(`staff> Refund ${args.order_id} (${args.reason})? [y/N] `);
+    if (answer === null) return;
+    const decision =
+      answer.trim().toLowerCase() === "y"
+        ? ResumeDecision.approve()
+        : ResumeDecision.reject("A member of staff declined the refund.");
+    pending = await show(session.resumeStream(pending.interactionId, decision));
+  }
+}
+
+async function reply(session: Session, message: string, ask: Ask): Promise<void> {
+  const customer = CUSTOMERS[session.key];
+  const pending = await show(session.stream(message, { hostTruth: { customer } }));
+  await review(session, pending, ask);
+}
+
+export async function waitingApproval(session: Session): Promise<PendingInteraction | null> {
+  const { instance } = await session.inspect();
+  return instance?.suspendedInteraction ?? null;
+}
+
+async function chat(customerId: string): Promise<void> {
+  await agent.start();
+  try {
+    const ask = terminal();
+    const session = agent.session(customerId);
+    await review(session, await waitingApproval(session), ask);
+    let message = await ask("> ");
+    while (message !== null) {
+      if (message.trim()) await reply(session, message, ask);
+      message = await ask("> ");
+    }
+  } finally {
+    await agent.close();
+  }
+}
+
+if (process.argv[1] === import.meta.filename) {
+  const { values } = parseArgs({
+    options: { customer: { type: "string", default: "cust-ada" } },
+  });
+  if (!Object.hasOwn(CUSTOMERS, values.customer)) {
+    throw new Error(`--customer must be one of ${Object.keys(CUSTOMERS).join(", ")}`);
+  }
+  await chat(values.customer);
+}
+```
+
+</Accordion>
+<Accordion title="The web app after this page">
+
+```python tab="Python" title="app.py"
 import json
 from contextlib import asynccontextmanager
 
@@ -446,6 +735,112 @@ async def read_inbox(customer_id: str) -> list[str]:
     customer_session(customer_id)
     messages, INBOX[customer_id] = INBOX[customer_id], []
     return messages
+```
+
+```ts tab="TypeScript" title="app.ts"
+import { BorrilRpcError, ResumeDecision, type TurnStream } from "borril";
+import express from "express";
+
+import { agent, CUSTOMERS, waitingApproval } from "./support.ts";
+
+const app = express();
+app.use(express.json());
+
+const INBOX = new Map<string, string[]>();
+for (const customerId of Object.keys(CUSTOMERS)) INBOX.set(customerId, []);
+
+agent.onReply((reply) => {
+  if (reply.outcome === "completed" && reply.text) {
+    INBOX.get(reply.key)?.push(reply.text);
+  }
+});
+
+app.param("customerId", (_request, response, next, customerId) => {
+  if (Object.hasOwn(CUSTOMERS, customerId)) next();
+  else response.status(404).json({ error: "unknown customer" });
+});
+
+function sse(data: Record<string, string>): string {
+  return `data: ${JSON.stringify(data)}\n\n`;
+}
+
+async function* events(stream: TurnStream): AsyncGenerator<string> {
+  for await (const event of stream) {
+    if (event.type === "text_delta") {
+      yield sse({ type: "text", text: event.text });
+    } else if (event.type === "tool_call") {
+      yield sse({ type: "tool", name: event.name });
+    } else if (event.type === "suspended") {
+      yield sse({ type: "waiting_for_staff" });
+    } else if (event.type === "turn_completed") {
+      yield sse({ type: "done" });
+    }
+  }
+}
+
+app.post("/customers/:customerId/messages", async (request, response) => {
+  const { text } = request.body ?? {};
+  if (typeof text !== "string") {
+    response.status(400).json({ error: "text must be a string" });
+    return;
+  }
+  const { customerId } = request.params;
+  const stream = agent.session(customerId).stream(text, {
+    hostTruth: { customer: CUSTOMERS[customerId] },
+  });
+  response.type("text/event-stream");
+  for await (const message of events(stream)) response.write(message);
+  response.end();
+});
+
+app.get("/approvals", async (_request, response) => {
+  const pending = [];
+  for (const customerId of Object.keys(CUSTOMERS)) {
+    const waiting = await waitingApproval(agent.session(customerId));
+    if (waiting === null) continue;
+    const { args } = waiting.payload as { args: unknown };
+    pending.push({
+      customer_id: customerId,
+      interaction_id: waiting.interactionId,
+      refund: args,
+    });
+  }
+  response.json(pending);
+});
+
+app.post("/customers/:customerId/approvals/:interactionId", async (request, response) => {
+  const { approve } = request.body ?? {};
+  if (typeof approve !== "boolean") {
+    response.status(400).json({ error: "approve must be true or false" });
+    return;
+  }
+  const { customerId, interactionId } = request.params;
+  const decision = approve
+    ? ResumeDecision.approve()
+    : ResumeDecision.reject("A member of staff declined the refund.");
+  try {
+    const reply = await agent.session(customerId).resume(interactionId, decision);
+    INBOX.get(customerId)?.push(reply.text);
+    response.json({ reply: reply.text });
+  } catch (error) {
+    if (!(error instanceof BorrilRpcError)) throw error;
+    response.status(409).json({ error: error.message });
+  }
+});
+
+app.get("/customers/:customerId/inbox", (request, response) => {
+  response.json(INBOX.get(request.params.customerId)?.splice(0));
+});
+
+await agent.start();
+const server = app.listen(8000);
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.once(signal, async () => {
+    server.close();
+    await agent.close();
+  });
+}
 ```
 
 </Accordion>

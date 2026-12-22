@@ -1,6 +1,6 @@
 ---
 title: borril run and borril repl
-description: Run one turn of an agent defined in a Python or JSON file from a script, or chat with it in a terminal.
+description: Run one turn of an agent defined in a Python, TypeScript, JavaScript or JSON file from a script, or chat with it in a terminal.
 ---
 
 Use `borril run` to send an agent one message from a script, and `borril repl` to chat with it in the [interactive terminal](/docs/cli/terminal).
@@ -9,9 +9,9 @@ Both work on an agent defined in a file and continue the same durable conversati
 
 ## Running one turn
 
-Define an agent in a Python file:
+Define an agent in a file:
 
-```python title="support.py"
+```python title="support.py" tab="Python"
 from borril import Agent, tool
 
 
@@ -35,7 +35,33 @@ agent = Agent(
 )
 ```
 
-Then send it a message:
+```ts title="support.ts" tab="TypeScript"
+import { Agent, s, tool } from "borril";
+
+export const lookupOrder = tool({
+  name: "lookup_order",
+  description: "Look up an order by its ID.",
+  params: { order_id: s.string() },
+  run: ({ order_id }) => ({ order_id, status: "shipped", carrier: "DHL" }),
+});
+
+export const refundOrder = tool({
+  name: "refund_order",
+  description: "Refund an order in full.",
+  params: { order_id: s.string(), reason: s.string() },
+  permission: "ask",
+  run: ({ order_id }) => `refunded ${order_id}`,
+});
+
+export const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  instructions: "You help customers of a small online shop.",
+  tools: [lookupOrder, refundOrder],
+});
+```
+
+Then send it a message. With `support.ts`, only the file name changes, here and in the commands below:
 
 ```sh
 borril run support.py -m "Where is order A-1001?"
@@ -53,13 +79,18 @@ The reply goes to stdout. The tool call line, reasoning and notices go to stderr
 
 ## Agent files
 
-`FILE` takes three forms:
+`FILE` takes these forms:
 
 | Form | Meaning |
 | --- | --- |
-| `FILE.py` | The one module-level `Agent` the file defines. |
-| `FILE.py:VARIABLE` | The `Agent` bound to `VARIABLE`. `--agent VARIABLE` does the same. |
-| `FILE.json` | An agent described in JSON, which runs without Python. |
+| `FILE.py` | The one module-level `Agent` a Python file defines. |
+| `FILE.ts`, `.mts`, `.js`, `.mjs` or `.cjs` | The one `Agent` a TypeScript or JavaScript file exports. |
+| `FILE.py:NAME`, `FILE.ts:NAME` | The `Agent` in that variable or export. `--agent NAME` does the same. |
+| `FILE.json` | An agent described in JSON, which runs without Python or Node.js. |
+
+A file with any other extension, `.tsx` included, is loaded as Python.
+
+`borril` starts Python or Node.js as a child process: the child loads the file, registers the agent and serves its tools, while the native binary runs the runtime and draws the output.
 
 ### Python files
 
@@ -73,9 +104,39 @@ Give each agent an explicit `name`, so the name stays the same when you rename t
 
 The file is loaded as a module, not as `__main__`, so an `if __name__ == "__main__":` block doesn't run.
 
-`borril` starts Python as a child process: the child loads the file, registers the agent and serves its tools, while the native binary runs the runtime and draws the output.
-
 The interpreter is `--python PATH`, else `$BORRIL_PYTHON`, else the active virtual environment, else `python3`. It must be able to import the `borril` package. `borril doctor` checks this.
+
+### TypeScript and JavaScript files
+
+The file must export its agent, by name or as `default`:
+
+```ts
+export const agent = new Agent({ name: "support", model: "openai/gpt-6.3-astra" });
+```
+
+If it exports several, name one. An agent exported both by name and as `default` counts once, under its name:
+
+```text
+borril: support.ts exports several agents (agent, triage); pick one with --agent NAME or support.ts:<name>
+```
+
+As in Python, an agent without a `name` gets one made from the file stem and the export, such as `support_agent`.
+
+Code that should run only when you start the file yourself goes behind this check, which is false under `borril`:
+
+```ts
+if (process.argv[1] === import.meta.filename) {
+  console.log(await agent.ask("Where is order A-1001?"));
+}
+```
+
+Node.js is `--node PATH`, else `$BORRIL_NODE`, else `node` on your `PATH`. It must be 22.18 or later, and the project the file is in must have the [`borril` package](/docs/installation#typescript-sdk) installed.
+
+| Message | What to do |
+| --- | --- |
+| `cannot start node: ...; agents in .ts and .js files need Node.js 22.18 or later, on PATH or named with --node or BORRIL_NODE` | Install Node.js, or name the one you have with `--node`. |
+| `node is Node.js 20.11.0, and agents in .ts and .js files need 22.18 or later; ...` | Upgrade Node.js, or name a newer one with `--node`. |
+| `the borril npm package is not installed for support.ts; ...` | [Install the package](/docs/installation#typescript-sdk) in the project that holds the file. |
 
 ### JSON files
 
@@ -104,7 +165,7 @@ Use a JSON file for an agent that needs only a model, a prompt, skills and built
 
 Add `*.borril.db*` to `.gitignore`. The pattern covers the database, its lock and its WAL files.
 
-A file agent keeps its users in `STEM.borril.db` beside the file, or in `$BORRIL_HOME/STEM.borril.db` when `BORRIL_HOME` is set. A Python agent can name its own database with `Agent(db=...)`, and `--db` overrides both.
+A file agent keeps its users in `STEM.borril.db` beside the file, or in `$BORRIL_HOME/STEM.borril.db` when `BORRIL_HOME` is set. An agent defined in code can name its own database with the `db` option of `Agent`, and `--db` overrides both.
 
 Every command on the same file, user and database reaches the same conversation.
 
@@ -128,15 +189,16 @@ git log --oneline v1.0..HEAD | borril run writer.json
 
 | Option | Description |
 | --- | --- |
-| `FILE` | The agent: `FILE.py`, `FILE.py:VARIABLE` or `FILE.json`. |
+| `FILE` | The [agent file](#agent-files), such as `FILE.py`, `FILE.ts:NAME` or `FILE.json`. |
 | `-m`, `--message MESSAGE` | The message. Default: read stdin. |
 | `--user ID` | The user whose agent to open. Default: your login name. |
 | `--write` | Allow sending to another user's agent. |
 | `--temp` | Keep nothing: run in memory and leave no database. |
-| `--agent NAME` | The `Agent` variable in a Python file. |
+| `--agent NAME` | The `Agent` to use: a variable of a Python file, or an export of a TypeScript or JavaScript one. |
 | `--model PROVIDER/MODEL` | Model as `provider/model`, overriding the agent's. |
 | `--db PATH` | Database to keep users in. Default: the agent's own, else `STEM.borril.db` beside the file. |
 | `--python PATH` | Python interpreter. Default: `$BORRIL_PYTHON`, the active virtual environment, or `python3`. |
+| `--node PATH` | Node.js that runs a TypeScript or JavaScript file. Default: `$BORRIL_NODE`, or `node`. |
 | `--json` | Print the result as one JSON object. |
 | `--jsonl` | Stream the turn as JSON lines. Can't be combined with `--json`. |
 | `--approve` | Approve the agent's suspended tool call instead of sending a message. |
@@ -152,7 +214,7 @@ git log --oneline v1.0..HEAD | borril run writer.json
 
 `borril run` never attaches to another process. If a terminal or an app holds the database, it exits with status 2 instead of waiting.
 
-When a Python agent's host attaches to the running owner and can't run the turn, it says:
+When the host of an agent defined in code attaches to the running owner and can't run the turn, it says:
 
 ```text
 borril: the database is held by another process; use borril chat, borril agent or borril repl for interactive use
@@ -365,31 +427,32 @@ Refunded A-1001.
 ›
 ```
 
-You can type before Python has finished loading the agent. What you type is kept until the agent is registered.
+You can type before Python or Node.js has finished loading the agent. What you type is kept until the agent is registered.
 
-To open the same terminal from your own script, call `Agent.repl()` in Python. See the [Python reference](/docs/reference/python/agent).
+To open the same terminal from your own script, call `agent.repl()`. See the [Python](/docs/reference/python/agent) and [TypeScript](/docs/reference/typescript/agent) references.
 
 ### Held databases and other users
 
-- If another process already holds the database, such as your app or another `borril repl`, this terminal attaches to it and the Python child exits, because the owner already serves the tools. If that owner exits, `repl` takes the database over and recovery resumes any turn the owner left. See [Attach to a running agent](/docs/cli/attach).
+- If another process already holds the database, such as your app or another `borril repl`, this terminal attaches to it and its Python or Node.js child exits, because the owner already serves the tools. If that owner exits, `repl` takes the database over and recovery resumes any turn the owner left. See [Attach to a running agent](/docs/cli/attach).
 - Without `--write`, `repl` opens another user's agent read-only. It opens without provider credentials, offers only the read commands, and refuses input, `/connect` and project-hook trust prompts.
 
 ### Without a terminal
 
-When stdin or stdout is not a terminal, a Python agent runs in the Python SDK's line-by-line chat instead. A JSON agent needs a terminal: use `borril run` to send it one message.
+When stdin or stdout is not a terminal, an agent defined in code runs in its SDK's line-by-line chat instead. A JSON agent needs a terminal: use `borril run` to send it one message.
 
 ### Options
 
 | Option | Description |
 | --- | --- |
-| `FILE` | The agent: `FILE.py`, `FILE.py:VARIABLE` or `FILE.json`. |
+| `FILE` | The [agent file](#agent-files), such as `FILE.py`, `FILE.ts:NAME` or `FILE.json`. |
 | `--user ID` | The user whose agent to open. Default: your login name. |
 | `--write` | Allow sending to another user's agent. |
 | `--temp` | Keep nothing: run in memory and leave no database. |
-| `--agent NAME` | The `Agent` variable in a Python file. |
+| `--agent NAME` | The `Agent` to use: a variable of a Python file, or an export of a TypeScript or JavaScript one. |
 | `--model PROVIDER/MODEL` | Model as `provider/model`, overriding the agent's. |
 | `--db PATH` | Database to keep users in. Default: the agent's own, else `STEM.borril.db` beside the file. |
 | `--python PATH` | Python interpreter. Default: `$BORRIL_PYTHON`, the active virtual environment, or `python3`. |
+| `--node PATH` | Node.js that runs a TypeScript or JavaScript file. Default: `$BORRIL_NODE`, or `node`. |
 | `--no-reasoning` | Hide the model's reasoning. |
 | `--no-tools` | Hide tool calls. |
 | `--theme THEME` | Terminal colour theme preset. Interactive sessions use `$BORRIL_THEME`, then `[ui] theme`, then `ansi` when this is omitted; one-turn runs validate only an explicit `--theme`. |

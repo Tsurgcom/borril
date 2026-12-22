@@ -1,0 +1,289 @@
+---
+title: Types and errors
+description: TypeScript reference for providers, model and budget policies, limits, constants, the low-level template types and every error the SDK throws.
+---
+
+Most applications only touch `ProviderSpec`, the constants, `ResumeDecision`, `ContentPart` and the [errors](#errors). `Template`, `Port`, `ModelPolicy` and the gate types are the low-level forms that `Agent` builds for you. To choose models and providers, see [Choose and configure models](/docs/guides/models-and-providers).
+
+## Providers and models
+
+### `ProviderSpec`
+
+#### `ProviderSpec.scripted()`
+
+#### `ProviderSpec.toWire()`
+
+### `ScriptedToolCall`
+
+### `ModelRef`
+
+#### `ModelRef.toWire()`
+
+### `ModelPolicy`
+
+#### `ModelPolicy.toWire()`
+
+### `ModelPricing`
+
+#### `ModelPricing.toWire()`
+
+### `ReasoningEffort`
+
+## Limits and spend
+
+### `BudgetPolicy`
+
+#### `BudgetPolicy.toWire()`
+
+### `UNLIMITED`
+
+### `Unlimited`
+
+### `Limit`
+
+### `MoneyLimit`
+
+### `Profile`
+
+### `DailySpend`
+
+#### `DailySpend.fromWire()`
+
+## Permissions
+
+### `PermissionMode`
+
+### `RuleScope`
+
+### `ScopedRule`
+
+## Messages
+
+### `ContentPart`
+
+#### `ContentPart.fromText()`
+
+#### `ContentPart.imageFile()`
+
+#### `ContentPart.imageBytes()`
+
+#### `ContentPart.imageUrl()`
+
+#### `ContentPart.documentFile()`
+
+#### `ContentPart.documentBytes()`
+
+#### `ContentPart.pdfFile()`
+
+#### `ContentPart.audioFile()`
+
+#### `ContentPart.audioBytes()`
+
+#### `ContentPart.toWire()`
+
+### `ContentPartType`
+
+### `MediaOptions`
+
+### `DocumentOptions`
+
+## Tool concurrency
+
+### `Concurrency`
+
+#### `Concurrency.resourceKeyed()`
+
+### `ResourceKeyed`
+
+## Suspending and resuming
+
+### `ResumeDecision`
+
+#### `ResumeDecision.approve()`
+
+#### `ResumeDecision.approveForSession()`
+
+#### `ResumeDecision.reject()`
+
+#### `ResumeDecision.edit()`
+
+#### `ResumeDecision.answer()`
+
+#### `ResumeDecision.approvePlan()`
+
+#### `ResumeDecision.toWire()`
+
+### `ResumeDecisionKind`
+
+### `ResumeResult`
+
+#### `ResumeResult.fromWire()`
+
+### `SuspendResult`
+
+#### `SuspendResult.toWire()`
+
+### `OnSteerPolicy`
+
+### `CancelResult`
+
+#### `CancelResult.fromWire()`
+
+## Session state
+
+The SDK builds these from the daemon's replies.
+
+### `InstanceInspection`
+
+#### `InstanceInspection.fromWire()`
+
+### `InstanceState`
+
+#### `InstanceState.fromWire()`
+
+### `ActiveTurn`
+
+### `PendingInteraction`
+
+### `UsageSummary`
+
+### `UsageGroup`
+
+### `ContextUsage`
+
+### `CompactionReport`
+
+### `EventRecord`
+
+#### `EventRecord.fromWire()`
+
+### `EventPage`
+
+#### `EventPage.fromWire()`
+
+### `HistoryPage`
+
+#### `HistoryPage.fromWire()`
+
+### `HistoryEntry`
+
+### `WatchEvent`
+
+#### `WatchEvent.fromWire()`
+
+### `NotebookConfig`
+
+#### `NotebookConfig.toWire()`
+
+### `NotebookDoc`
+
+#### `NotebookDoc.fromWire()`
+
+### `NotebookEntry`
+
+#### `NotebookEntry.fromWire()`
+
+### `NotebookUsage`
+
+#### `NotebookUsage.fromWire()`
+
+## Templates and gates
+
+Most applications use `new Agent(...)`, which builds these for you.
+
+### `Template`
+
+#### `Template.toWire()`
+
+### `TemplateTool`
+
+### `Port`
+
+#### `Port.toWire()`
+
+### `StreamMode`
+
+### `CoreProfileSchema`
+
+#### `CoreProfileSchema.toWire()`
+
+### `CoreProfileSlot`
+
+#### `CoreProfileSlot.toWire()`
+
+### `GateContext`
+
+### `GateResult`
+
+#### `GateResult.pass()`
+
+#### `GateResult.fail()`
+
+#### `GateResult.toWire()`
+
+## Errors
+
+Every error the SDK defines extends `BorrilError`. A wrong argument type throws the built-in `TypeError`.
+
+| Error | Thrown when |
+| --- | --- |
+| `BorrilRpcError` | The daemon returns an error. `BorrilDailyLimitError` and `BorrilConfirmationRequired` are subclasses. |
+| `BorrilConnectionLost` | The connection drops and cannot be restored. |
+| `BorrilProtocolError` | The daemon's protocol is too old for a feature. |
+| `BorrilTurnError` | A turn fails. |
+| `BorrilSuspendedError` | A turn waits for a person. |
+| `BorrilOutputError` | A reply does not match the agent's `outputSchema`. |
+
+### `BorrilError`
+
+### `BorrilRpcError`
+
+### `BorrilDailyLimitError`
+
+### `BorrilConfirmationRequired`
+
+#### `BorrilConfirmationRequired.confirm()`
+
+### `BorrilConnectionLost`
+
+### `BorrilProtocolError`
+
+### `BorrilTurnError`
+
+### `BorrilSuspendedError`
+
+### `BorrilOutputError`
+
+### `BorrilValueError`
+
+### `BorrilTimeoutError`
+
+### `BorrilPermissionError`
+
+### `BorrilNotFoundError`
+
+## Error codes
+
+`BorrilRpcError.code` holds one of these, or another JSON-RPC error code.
+
+### `RPC_INVALID_PARAMS`
+
+### `ROLE_FORBIDDEN_CODE`
+
+### `OUT_OF_SCOPE_CODE`
+
+### `OVERLOADED_CODE`
+
+### `ALREADY_ANSWERED_CODE`
+
+### `INTERACTION_NOT_PENDING_CODE`
+
+### `CONFIRMATION_REQUIRED_CODE`
+
+### `DAILY_SPEND_LIMIT_CODE`
+
+### `IDEMPOTENCY_CONFLICT_CODE`
+
+### `CURSOR_EXPIRED_CODE`
+
+### `CURSOR_INVALID_CODE`

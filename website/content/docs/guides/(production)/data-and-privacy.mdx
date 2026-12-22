@@ -7,8 +7,16 @@ Borril keeps everything about a session in its database so a conversation surviv
 
 To erase everything one user has, across every agent:
 
-```python
+```python tab="Python"
 deleted = await agent.delete_user("user-42")
+```
+
+```ts tab="TypeScript"
+const deleted = await agent.deleteUser("user-42");
+```
+
+```rust tab="Rust"
+let deleted = runtime.delete_key("user-42").await?;
 ```
 
 ## Stored data
@@ -44,6 +52,13 @@ for report in deleted:
     print(report["instance_id"], report["history_entries"], report["traces"])
 ```
 
+```ts tab="TypeScript"
+const deleted = await agent.deleteUser("user-42");
+for (const report of deleted) {
+  console.log(report.instanceId, report.historyEntries, report.traces);
+}
+```
+
 ```rust tab="Rust"
 let deleted = runtime.delete_key("user-42").await?;
 for report in &deleted {
@@ -51,14 +66,31 @@ for report in &deleted {
 }
 ```
 
-`delete_user` deletes the session with that key in every agent the daemon has registered, and in every agent the database still holds data for, not only the agent you call it on.
+The call deletes the session with that key in every agent the daemon has registered, and in every agent the database still holds data for, not only the agent you call it on.
 
 It returns one report for each session that had data:
 
-```python title="Output"
+```python tab="Python" title="Output"
 [{'instance_id': 'support:user-42', 'existed': True, 'history_entries': 4,
   'messages': 2, 'events': 2, 'vault_entries': 0, 'artifacts': 0,
   'traces': 2, 'schedules': 0, 'subagents': []}]
+```
+
+```js tab="TypeScript" title="Output"
+[
+  {
+    instanceId: 'support:user-42',
+    existed: true,
+    historyEntries: 4,
+    messages: 2,
+    events: 2,
+    vaultEntries: 0,
+    artifacts: 0,
+    traces: 2,
+    schedules: 0,
+    subagents: []
+  }
+]
 ```
 
 The session stays usable: its next message starts a new, empty conversation. No tombstone keeps the key, so you can reuse it.
@@ -69,10 +101,14 @@ Forks (`Session.fork`) and sessions copied to another key are independent, and a
 
 ### Deleting one session
 
-To delete one session only, call `delete()` on it (Python) or `delete_instance` (Rust):
+To delete one session only, call `delete()` on it, or `delete_instance` in Rust:
 
-```python
+```python tab="Python"
 await agent.session("user-42").delete()
+```
+
+```ts tab="TypeScript"
+await agent.session("user-42").delete();
 ```
 
 ### Deletion steps
@@ -103,6 +139,15 @@ if export is not None:
         json.dump(export, f)
 ```
 
+```ts tab="TypeScript"
+import { writeFile } from "node:fs/promises";
+
+const exported = await agent.session("user-42").export();
+if (exported !== null) {
+  await writeFile("user-42-support.json", JSON.stringify(exported.raw));
+}
+```
+
 ```rust tab="Rust"
 use borril_kernel::InstanceId;
 
@@ -122,6 +167,10 @@ Delete everything an agent has stored, for every user, with its name. This canno
 
 ```python tab="Python"
 result = await agent.delete()
+```
+
+```ts tab="TypeScript"
+const result = await agent.delete();
 ```
 
 ```rust tab="Rust"

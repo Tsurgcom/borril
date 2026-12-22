@@ -1,7 +1,7 @@
 import type { Code, Root } from "mdast";
 import { visit } from "unist-util-visit";
 
-const languageTab = /(?:^|\s)tab=["'](?:Python|Rust|CLI)["']/;
+const languageTab = /(?:^|\s)tab=["'](?:Python|TypeScript|Rust|CLI)["']/;
 
 export function remarkLanguageTabs() {
   return (tree: Root) => {

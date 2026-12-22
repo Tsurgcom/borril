@@ -5,7 +5,7 @@ description: Choose an agent's purpose, instructions, prompt layers, skills and 
 
 An agent is mostly text the model reads: a purpose, instructions, tool names and descriptions, and the results your tools return. This agent for an online shop shows each part:
 
-```python title="support.py"
+```python tab="Python" title="support.py"
 from typing import Annotated
 
 from borril import Agent, ToolArgumentError, tool
@@ -39,6 +39,43 @@ Never promise a delivery date the order data doesn't show.
 Keep replies under 80 words. The widget shows plain text, so don't use markdown.""",
     tools=[look_up_order],
 )
+```
+
+```ts tab="TypeScript" title="support.ts"
+import { Agent, s, ToolArgumentError, tool } from "borril";
+
+const ORDERS: Record<string, { status: string; items: string[]; total_eur: number }> = {
+  "A-1042": { status: "delivered", items: ["mug"], total_eur: 25 },
+};
+
+export const lookUpOrder = tool({
+  name: "look_up_order",
+  description: `Look up an order's status, items, total and delivery date.
+
+Use it before answering any question about a specific order.`,
+  params: { order_id: s.string('Order number, such as "A-1042".') },
+  run: ({ order_id }) => {
+    const order = ORDERS[order_id.toUpperCase()];
+    if (!order) {
+      throw new ToolArgumentError(`no order '${order_id}'; order numbers look like 'A-1042'`);
+    }
+    return { order_id: order_id.toUpperCase(), ...order };
+  },
+});
+
+export const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  purpose: "Answer customers' questions about their orders at Harbour Ceramics, an online shop.",
+  surface: "the chat widget on the shop's website",
+  instructions: `Customers write in English, French or German. Reply in their language.
+
+Refunds: offer one only for items that arrived damaged, and only after looking up the order.
+Never promise a delivery date the order data doesn't show.
+
+Keep replies under 80 words. The widget shows plain text, so don't use markdown.`,
+  tools: [lookUpOrder],
+});
 ```
 
 ## What the model already reads
@@ -81,7 +118,7 @@ So "use your tools until you're done", "don't make things up", "retry on errors"
 - **State policies as rules with their conditions.** "Offer a refund only for items that arrived damaged" is followed. "Be careful with refunds" is not.
 - **Say when to call a tool in its description, not here.** The model reads tool descriptions at the moment it chooses tools. Keep the instructions for rules that span tools, such as "look the order up before refunding it".
 - **Describe the reader and the output:** language, length, tone, and what the surface can render ("plain text, no markdown").
-- **Pass per-user facts as [host truth](/docs/concepts/prompts-and-context).** The customer's name, plan or open tickets change per user and per turn. Pass them as `host_truth={...}` on `run` or `stream`. The model treats them as true.
+- **Pass per-user facts as [host truth](/docs/concepts/prompts-and-context).** The customer's name, plan or open tickets change per user and per turn. Pass them as `host_truth` (`hostTruth` in TypeScript) on `run` or `stream`. The model treats them as true.
 - **Leave the date out.** Each message that starts a turn carries a stamp with the date, local time and time zone, and the environment block tells the model how to read it. A date in the instructions would be wrong tomorrow.
 
 Keep the system prompt stable: it is fixed for one version of the agent, which lets the provider cache it across turns and users. Per-turn facts go in the message or host truth.
@@ -92,14 +129,14 @@ Set `surface` to where the agent is used, such as `"the chat widget on the shop'
 
 It appears in the environment block as `Surface: ...`, so the model matches its formatting and length to the place without a rule from you.
 
-- `environment="none"` drops the block.
-- `CustomPrompt("...")` in Python or `EnvironmentPrompt::Custom` in Rust replaces it with your text.
+- Setting `environment` to `"none"` drops the block.
+- `CustomPrompt("...")` in Python, `new CustomPrompt("...")` in TypeScript or `EnvironmentPrompt::Custom` in Rust replaces it with your text.
 
 Plugins add their own lines to the block, such as the coding plugin's working directory and shell.
 
 ## Base prompt
 
-`base_prompt` picks the first layer. In Rust the choices are `BasePrompt::Default`, `Minimal`, `None` and `Custom(String)`.
+`base_prompt`, `basePrompt` in TypeScript, picks the first layer. In Rust the choices are `BasePrompt::Default`, `Minimal`, `None` and `Custom(String)`.
 
 | Choice | What the model gets | Use it when |
 | --- | --- | --- |
@@ -134,12 +171,16 @@ description: Handle a claim that an item arrived broken or damaged. Use when a c
    Items of 30 EUR or more: open a claim with the carrier first.
 ```
 
-```python
+```python tab="Python"
 agent = Agent(..., skills=["./skills"])
 ```
 
+```ts tab="TypeScript"
+const agent = new Agent({ ...options, skills: ["./skills"] });
+```
+
 - **Write the description for the moment of choice.** The model decides to load the skill from that text alone.
-- **Pin what always applies.** `pinned_skills=[...]` puts a skill's instructions in the prompt permanently. That works like instructions, but one skill file can be shared across agents.
+- **Pin what always applies.** `pinned_skills` (`pinnedSkills` in TypeScript) puts a skill's instructions in the prompt permanently. That works like instructions, but one skill file can be shared across agents.
 - **Keep reference material as resources.** Files under a skill's `references/` or `assets/` stay out of the prompt. The model reads one with `read_skill_resource` when it needs it.
 
 [Skills, commands and hooks](/docs/guides/skills) covers the file format, and [Plugins](/docs/guides/plugins) covers bundling skills with tools.
@@ -158,7 +199,7 @@ The model chooses tools from their names, descriptions and parameter schemas, an
 
 Start with what the tool does. Then add what the model can't infer: when to use it, what it returns, and its limits.
 
-```python
+```python tab="Python"
 @tool
 def search_products(query: str, max_price_eur: float | None = None) -> list[dict]:
     """Search the shop's catalogue by name, colour or material.
@@ -172,24 +213,45 @@ def search_products(query: str, max_price_eur: float | None = None) -> list[dict
     """
 ```
 
+```ts tab="TypeScript"
+const searchProducts = tool({
+  name: "search_products",
+  description: `Search the shop's catalogue by name, colour or material.
+
+Returns at most 10 products in stock, cheapest first. Use it before
+recommending a product; never recommend one it didn't return.`,
+  params: {
+    query: s.string('Words to search for, such as "blue stoneware mug".'),
+    max_price_eur: s
+      .number("Only return products at or below this price, in euros.")
+      .optional(),
+  },
+  run: ({ query, max_price_eur }) => catalogue.search(query, max_price_eur),
+});
+```
+
 ### Parameters
 
 - **Describe every parameter**, with an example of a valid value: `Order number, such as "A-1042".` The model copies the format.
-- **Constrain with types.** `Literal["pdf", "csv"]`, an `Enum`, `bool` and `int` become schema constraints the model follows and Borril checks. A free string invites invalid values.
+- **Constrain with types.** `Literal["pdf", "csv"]`, an `Enum`, `bool` and `int` in Python, or `s.enum`, `s.boolean` and `s.integer` in TypeScript, become schema constraints the model follows and Borril checks. A free string invites invalid values.
 - **Give defaults** to optional parameters so the model can leave them out.
-- **Take the user from the context, not from an argument.** Read `ctx.session_key` in Python or `cx.session.key` in Rust to know whose data to use. A `customer_id` argument lets the model, or text it read, ask for someone else's orders.
+- **Take the user from the context, not from an argument.** Read `ctx.session_key` in Python, `ctx.sessionKey` in TypeScript or `cx.session.key` in Rust to know whose data to use. A `customer_id` argument lets the model, or text it read, ask for someone else's orders.
 
 ### Errors
 
 Say what was wrong and what a valid call looks like, because the base rules tell the model to read a tool error and try again:
 
-```python
+```python tab="Python"
 raise ToolArgumentError(f"no order {order_id!r}; order numbers look like 'A-1042'")
+```
+
+```ts tab="TypeScript"
+throw new ToolArgumentError(`no order '${order_id}'; order numbers look like 'A-1042'`);
 ```
 
 A model that gets `KeyError: '1042'` guesses. A model that gets the message above calls again with `A-1042`.
 
-- In Python, any exception's message reaches the model, so write messages for it and keep internals out of them.
+- In Python and TypeScript, the message of anything a tool throws reaches the model, so write messages for it and keep internals out of them.
 - In Rust, return `ToolError::model(...)` for mistakes the model can fix. Return `ToolError::fatal(...)` for ones it can't, such as missing configuration; these end the turn.
 
 Not finding something is often a result, not an error: "No orders in the last 90 days" tells the model what to say.
@@ -206,8 +268,8 @@ Every result goes into the conversation and stays in context for later turns.
 
 ### Safety settings
 
-- Declare every tool that changes something as mutating (`Concurrency.EXCLUSIVE` in Python, `.mutating()` in Rust), so its calls are reviewed.
-- Use `permission="ask"` for calls a person must decide, such as moving money.
+- Declare every tool that changes something as mutating (`Concurrency.EXCLUSIVE` in Python and TypeScript, `.mutating()` in Rust), so its calls are reviewed.
+- Use the `ask` permission for calls a person must decide, such as moving money.
 - Mark tools that return outside text, such as web pages, emails or reviews, as untrusted.
 
 [Define tools](/docs/guides/tools#call-settings) lists the settings, and [Ask a person before acting](/docs/guides/approvals) shows the approval flow.
@@ -216,7 +278,7 @@ Every result goes into the conversation and stays in context for later turns.
 
 Give the agent an output schema when code reads its answer:
 
-```python
+```python tab="Python"
 TRIAGE = {
     "type": "object",
     "properties": {
@@ -238,11 +300,29 @@ reply = await triage.run(email_body, session=f"email-{email_id}")
 ticket = reply.output   # {"category": "refund", "urgent": True, "summary": "..."}
 ```
 
+```ts tab="TypeScript"
+const triage = new Agent({
+  name: "triage",
+  model: "openai/gpt-6.3-astra",
+  purpose: "Sort incoming support emails for the shop's support team.",
+  outputSchema: s.object({
+    category: s.enum(["refund", "delivery", "product", "other"]),
+    urgent: s.boolean(),
+    summary: s.string("One sentence for the support team."),
+  }),
+});
+
+const reply = await triage.run(emailBody, { session: `email-${emailId}` });
+const { category, urgent, summary } = reply.output;
+```
+
 `reply.output` is the parsed JSON, and `reply.text` the raw text. When the answer is not valid JSON, `reply.output` holds the text.
 
 <Callout type="warn">
-Borril does not validate the answer against the schema. Check `reply.output` before you rely on it.
+In Python, in Rust and with a plain JSON Schema in TypeScript, Borril does not validate the answer. Check `reply.output` before you rely on it.
 </Callout>
+
+In TypeScript, an `s`, Zod, Valibot or ArkType schema also types `reply.output`. `run` checks the answer against it and throws `BorrilOutputError` when it doesn't match; `error.reply` holds the reply. A stream is never checked.
 
 - Borril adds the schema to the system prompt, with an instruction to answer with one JSON value that matches it.
 - For a schema whose top level is an object with properties, and without a top-level `anyOf`, `oneOf` or `allOf`, Borril also asks the provider for strict structured output. The provider enforces it when it supports the schema.
@@ -256,7 +336,7 @@ It tests your side of the contract: tools are described as you intended, a bad c
 
 Only runs against a real model tell whether it follows your instructions.
 
-Each entry in the script is one model call: a string answers with text, and a list of `(tool_name, args)` pairs calls those tools. In Rust, `ScriptedProvider::tool_calls` and `ScriptedProvider::text` build one reply each.
+Each entry in the script is one model call: a string answers with text, and a list of tool name and argument pairs calls those tools. In Rust, `ScriptedProvider::tool_calls` and `ScriptedProvider::text` build one reply each.
 
 Use the real provider's id, `"openai"` here, so the agent's model stays the same.
 
@@ -300,6 +380,45 @@ class LookUpOrderTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+```
+
+```ts tab="TypeScript" title="support.test.ts"
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Agent, ProviderSpec, type ToolResult } from "borril";
+import { lookUpOrder } from "./support.ts";
+
+test("description and schema", () => {
+  assert.match(lookUpOrder.description, /^Look up an order's status/);
+  assert.deepEqual(lookUpOrder.paramsSchema.properties, {
+    order_id: { type: "string", description: 'Order number, such as "A-1042".' },
+  });
+});
+
+test("a bad order number is an error the model can retry", async () => {
+  const model = ProviderSpec.scripted("openai", [
+    [["look_up_order", { order_id: "1042" }]],
+    [["look_up_order", { order_id: "A-1042" }]],
+    "Order A-1042 was delivered.",
+  ]);
+  const agent = await new Agent({
+    model: "openai/gpt-6.3-astra",
+    provider: model,
+    tools: [lookUpOrder],
+  }).start();
+  const results: ToolResult[] = [];
+  let reply = "";
+  try {
+    for await (const event of agent.stream("Where is order 1042?", { session: "user-42" })) {
+      if (event.type === "tool_result") results.push(event);
+      else if (event.type === "turn_completed") reply = event.text;
+    }
+  } finally {
+    await agent.close();
+  }
+  assert.deepEqual(results.map((result) => result.isError), [true, false]);
+  assert.equal(reply, "Order A-1042 was delivered.");
+});
 ```
 
 ```rust tab="Rust" title="tests/support.rs"

@@ -1,15 +1,15 @@
 ---
 title: Introduction
-description: Build agents in Python or Rust that remember conversations, wait for approvals and resume after a restart.
+description: Build agents in Python, TypeScript or Rust that remember conversations, wait for approvals and resume after a restart.
 ---
 
 Borril is an open-source runtime for agents you embed in your application. You define the model, instructions and tools. Borril runs each conversation and, with SQLite or Postgres, saves its progress across restarts.
 
 <Cards>
-  <Card title="Build your first agent" href="/docs/quickstart" description="Give a support agent an order lookup tool in Python or Rust." />
+  <Card title="Build your first agent" href="/docs/quickstart" description="Give a support agent an order lookup tool in Python, TypeScript or Rust." />
   <Card title="Try the CLI" href="/docs/cli/quickstart" description="Chat from a terminal or run a project agent." />
-  <Card title="Follow the Python tutorial" href="/docs/tutorial" description="Build a support app with approvals, reminders and a web interface." />
-  <Card title="Install Borril" href="/docs/installation" description="Set up the CLI, Python SDK or Rust crates." />
+  <Card title="Follow the tutorial" href="/docs/tutorial" description="Build a support app in Python or TypeScript, with approvals, reminders and a web interface." />
+  <Card title="Install Borril" href="/docs/installation" description="Set up the CLI, Python SDK, TypeScript SDK or Rust crates." />
 </Cards>
 
 ## Sessions
@@ -26,7 +26,7 @@ Borril records each tool call before running it. If your app crashes before savi
 
 ## Architecture
 
-Python apps use the SDK to start or connect to `borrild`. Rust apps embed the runtime directly. In both cases your tools run in your application. [How Borril works](/docs/concepts/how-borril-works) follows a message through each component.
+Python, TypeScript and JavaScript apps use an SDK to start or connect to `borrild`. Rust apps embed the runtime directly. In both cases your tools run in your application. [How Borril works](/docs/concepts/how-borril-works) follows a message through each component.
 
 ## Where Borril fits
 

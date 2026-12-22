@@ -20,7 +20,7 @@ import { ArchitectureDiagram } from "./diagrams";
 import { Mermaid } from "./mermaid";
 import { ModelSetup, ModelSwapText } from "./model-picker";
 
-const languages = new Set(["Python", "Rust", "CLI"]);
+const languages = new Set(["Python", "TypeScript", "Rust", "CLI"]);
 
 function tabValue<T extends string | undefined>(value: T): T {
   return (value?.toLowerCase().replace(/\s+/g, "-") ?? value) as T;

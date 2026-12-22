@@ -3,7 +3,9 @@ title: Deploy borrild
 description: Run the Borril daemon as a system service or a container, and connect your application to it over a Unix socket.
 ---
 
-In development, the Python SDK starts a private `borrild` for each process and talks to it over stdio. In production, you run one `borrild` yourself under a supervisor, and every process of your application connects to its Unix socket.
+In development, the Python and TypeScript SDKs start a private `borrild` for each process and talk to it over stdio.
+
+In production, you run one `borrild` yourself under a supervisor, and every process of your application connects to its Unix socket.
 
 The daemon owns the database, so conversations, approvals and schedules outlive every application process that connects. Each setup below uses the production profile, which [Run Borril in production](/docs/guides/production) describes.
 
@@ -85,9 +87,9 @@ The socket is the daemon's only authentication. Anything that can connect to it 
 - It checks each connecting process's user ID with `SO_PEERCRED` and accepts only its own, unless you add more with `--allow-uid UID` (repeatable) or `allowed_uids = [1000]` in `[daemon]`.
 - It refuses any other peer and logs the warning `rejected an unauthorized UDS peer` with `error=peer uid 1001 is not authorized to connect to this borrild instance`.
 
-Run your application as the same user as the daemon. A Python application must: the Python SDK refuses a socket or daemon owned by another user (see [Connecting your application](#connecting-your-application)).
+Run your application as the same user as the daemon. The Python and TypeScript SDKs refuse a daemon of another user, unless you name that user (see [Checking the daemon](#checking-the-daemon)).
 
-`--allow-uid` lets a client running as another user connect if it can reach the socket's directory. The Python SDK's own check still applies.
+`--allow-uid` lets a client running as another user connect if it can reach the socket's directory. The SDK's own check still applies.
 
 ### Socket path
 
@@ -300,11 +302,28 @@ The `borrild` service runs with a read-only root filesystem, a `tmpfs` on `/tmp`
 
 See [Use Postgres](/docs/guides/postgres) for what changes with a Postgres database.
 
+### Node.js application image
+
+To run a TypeScript or JavaScript application beside the daemon, build it on a Node.js image and run it as UID 65532. The second `COPY` brings the [release files](/docs/installation#typescript-sdk) you installed `borril` from:
+
+```dockerfile title="Dockerfile"
+FROM node:24-bookworm-slim
+WORKDIR /opt/app
+COPY package.json package-lock.json ./
+COPY *.tgz ./
+RUN npm ci --omit=dev
+COPY . .
+USER 65532:65532
+CMD ["node", "app.ts"]
+```
+
+In the Compose file, put it in place of the sample `app` service and keep that service's `user`, `BORRIL_SOCKET`, volume and `depends_on`.
+
 ## Connecting your application
 
 Pass the socket path to `Agent`. The agent registers itself with the running daemon instead of starting its own:
 
-```python title="app.py"
+```python tab="Python" title="app.py"
 import os
 
 from borril import Agent
@@ -319,9 +338,56 @@ agent = Agent(
 print(agent.ask("Where is order 1042?", session="user-42"))
 ```
 
+```ts tab="TypeScript" title="app.ts"
+import { Agent } from "borril";
+
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  instructions: "You help customers of a small online shop with their orders.",
+  socket: process.env.BORRIL_SOCKET ?? "/run/borril/borril.sock",
+});
+
+console.log(await agent.ask("Where is order 1042?", { session: "user-42" }));
+```
+
 - Give every agent a `name`. The name identifies the agent's stored conversations across restarts and deploys, so a renamed agent starts with no history.
 - Set the API keys where `borrild` runs. With a socket, the daemon's environment decides which providers exist, not your application's.
-- The SDK checks the daemon's side too: before it sends anything, it refuses a socket file owned by another user, and a daemon process running as another user.
+
+### Checking the daemon
+
+Before it sends anything, each SDK checks that the socket belongs to the user your application runs as:
+
+| | Python | TypeScript |
+| --- | --- | --- |
+| Owner of the socket file | Checked | Checked, following symbolic links |
+| User of the daemon process | Checked | Not checked: Node.js can't read it |
+| Directory of the socket | Not checked | Refused when every user can write to it, unless its sticky bit is set as on `/tmp` |
+| Socket replaced while connecting | Covered by the process check | Refused |
+
+<Callout type="warn" title="Directories a group can write">
+The TypeScript SDK accepts a socket in a directory its group can write to, so it trusts every member of that group: one of them could swap the socket for the moment your application connects. Keep the socket's directory at mode `0700`, as the systemd unit does, or `0750`.
+</Callout>
+
+If the daemon runs as another user and lets yours in with `--allow-uid`, name the daemon's user ID, here 990:
+
+```python tab="Python"
+agent = Agent(
+    name="support",
+    model="openai/gpt-6.3-astra",
+    socket="/run/borril/borril.sock",
+    trusted_daemon_uid=990,
+)
+```
+
+```ts tab="TypeScript"
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  socket: "/run/borril/borril.sock",
+  trustedDaemonUid: 990,
+});
+```
 
 ### Several processes
 
@@ -329,13 +395,20 @@ One process connects as the host, which registers the agents and runs their tool
 
 ### Admin scripts
 
-To talk to the daemon without defining an agent, such as from an admin script, create a client with `BorrilClient.connect_uds` and connect it:
+To talk to the daemon without defining an agent, such as from an admin script, create a `BorrilClient` for the socket and connect it:
 
-```python
+```python tab="Python"
 from borril import BorrilClient
 
 client = BorrilClient.connect_uds("/run/borril/borril.sock")
 await client.connect()
 ```
 
-See [BorrilClient](/docs/reference/python/client) for its methods.
+```ts tab="TypeScript"
+import { BorrilClient } from "borril";
+
+const client = BorrilClient.connectUds("/run/borril/borril.sock");
+await client.connect();
+```
+
+See `BorrilClient` in the [Python](/docs/reference/python/client) or [TypeScript](/docs/reference/typescript/client) reference for its methods.

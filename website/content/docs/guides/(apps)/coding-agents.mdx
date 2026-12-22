@@ -40,6 +40,32 @@ if __name__ == "__main__":
     agent.repl(session="user-42")
 ```
 
+```ts tab="TypeScript" title="coder.ts"
+import { resolve } from "node:path";
+import { Agent, PermissionMode } from "borril";
+
+const project = process.argv[2];
+if (!project) throw new Error("usage: node coder.ts <project-dir>");
+
+export const agent = new Agent({
+  name: "coder",
+  model: "openai/gpt-6.3-astra",
+  instructions:
+    "You are a careful software engineer. Read code before you change it. " +
+    "Run the tests before you call a task done.",
+  plugins: ["coding", "web"],
+  daemonArgs: ["--coding-root", project, "--coding-sandbox"],
+  codingSecretPaths: ["**/.env*"],
+  permissionMode: PermissionMode.ASK,
+  maxStepsPerTurn: 60,
+  db: resolve("coder.db"),
+});
+
+if (process.argv[1] === import.meta.filename) {
+  await agent.repl({ session: "user-42" });
+}
+```
+
 ```rust tab="Rust" title="src/main.rs"
 use borril_plugins::{Checkpoints, CodingPlugin, OsSandbox, WebPlugin};
 use borril_runtime::prelude::*;
@@ -85,10 +111,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Run the Python agent on a project:
+Run the agent on a project:
 
-```bash
+```bash tab="Python"
 OPENAI_API_KEY=sk-... python coder.py ~/projects/support-desk
+```
+
+```bash tab="TypeScript"
+OPENAI_API_KEY=sk-... node coder.ts ~/projects/support-desk
+```
+
+```bash tab="Rust"
+OPENAI_API_KEY=sk-... cargo run -- ~/projects/support-desk
 ```
 
 The agent gets `read`, `view_image`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list` and `bash`, all bound to the project directory.
@@ -160,9 +194,9 @@ Bubblewrap needs Linux with unprivileged user namespaces. Install the `bubblewra
 borril doctor
 ```
 
-| Setting | Python or `borrild` | Rust |
+| Setting | Python, TypeScript or `borrild` | Rust |
 | --- | --- | --- |
-| Hide secret files from commands nobody approved | `coding_secret_paths`, `--coding-secret-path` | `CodingPlugin::secret_path` |
+| Hide secret files from commands nobody approved | `coding_secret_paths`, `codingSecretPaths`, `--coding-secret-path` | `CodingPlugin::secret_path` |
 | Turn the network back on | `--sandbox-network` | `OsSandbox::network(true)` |
 | Add a writable directory, such as a build cache | | `writable_path` |
 
@@ -189,7 +223,7 @@ The plugin loads `AGENTS.md` files into the agent's prompt, in this order:
 
 Undo, redo and edit move only the conversation. To put the files back too, preview a restore, show the dry run to the person, then apply it:
 
-```python
+```python tab="Python"
 session = agent.session("user-42")
 await session.undo()
 
@@ -200,16 +234,26 @@ if not plan["conflicts"]:
     await session.restore_files()
 ```
 
-`restore_files()` with no target makes the files match the conversation's head, which after an undo is the state before the undone turn. In Rust, `Session::checkpoints` and `Session::restore_files(RestoreRequest { .. })` do the same.
+```ts tab="TypeScript"
+const session = agent.session("user-42");
+await session.undo();
+
+const plan = await session.restoreFiles({ dryRun: true });
+console.log(plan.changes, plan.conflicts);
+
+if (plan.conflicts.length === 0) await session.restoreFiles();
+```
+
+A restore with no target makes the files match the conversation's head, which after an undo is the state before the undone turn. In Rust, `Session::checkpoints` and `Session::restore_files(RestoreRequest { .. })` do the same.
 
 | Case | What happens |
 | --- | --- |
 | A file the agent changed | Restored. A restore touches only these. |
-| A file that also changed outside the agent since | A conflict. Nothing is restored until you list each conflict in `force=[...]`. |
+| A file that also changed outside the agent since | A conflict. Nothing is restored until you list each conflict in `force`. |
 | A file the agent didn't create | Never deleted. If one sits in a directory that has to become a file again, the restore fails and changes nothing. |
 
 - To restore to an earlier turn, list the turns that can be restored, with the files each changed, with `session.checkpoints()`.
-- To restore before you edit an earlier message, pass `to={"turn_id": ..., "side": "before"}` first, because an edit starts its new turn at once.
+- To restore before you edit an earlier message, pass `to={"turn_id": ..., "side": "before"}` first, or `to: { turnId, side: "before" }` in TypeScript, because an edit starts its new turn at once.
 
 ### How checkpoints are kept
 
@@ -229,7 +273,7 @@ Snapshots use `git` in a directory of their own, so they never touch the project
 
 For code your users ask for, give each session its own Linux workspace instead of your files:
 
-```python title="workspace.py"
+```python tab="Python" title="workspace.py"
 import sys
 from datetime import timedelta
 
@@ -253,6 +297,27 @@ if __name__ == "__main__":
     agent.repl(session=sys.argv[1] if len(sys.argv) > 1 else "scratch")
 ```
 
+```ts tab="TypeScript" title="workspace.ts"
+import { Agent, Sandbox, TimeSettings } from "borril";
+
+export const agent = new Agent({
+  name: "coder",
+  model: "openai/gpt-6.3-astra",
+  instructions:
+    "You are a careful software engineer working in your own Linux workspace. " +
+    "Run your code and its tests before you call a task done.",
+  plugins: ["sandbox"],
+  sandbox: new Sandbox({ cpuSecs: 60, memoryMib: 1024, quotaMib: 500 }),
+  time: new TimeSettings({ turnBudget: "10m" }),
+  maxStepsPerTurn: 60,
+  db: "coder.db",
+});
+
+if (process.argv[1] === import.meta.filename) {
+  await agent.repl({ session: process.argv[2] ?? "scratch" });
+}
+```
+
 - Each session gets a workspace under `coder.db.sandbox/`, mounted at `/workspace`.
 - It is kept between turns and restarts, and removed after 7 days unused.
 - `bash` runs there in bubblewrap, offline, under limits on CPU time, memory, processes, file size and open files.
@@ -264,17 +329,26 @@ The sandbox needs `bwrap` installed and unprivileged user namespaces. Without th
 
 To hand the agent files, or read what it made, use the workspace directory on the host:
 
-```python
+```python tab="Python"
 workspace = await session.workspace()
 (workspace / "orders.csv").write_text(export_orders())
 await session.run("Summarise orders.csv by week")
 ```
 
+```ts tab="TypeScript"
+import { writeFile } from "node:fs/promises";
+import { join } from "node:path";
+
+const workspace = await session.workspace();
+await writeFile(join(workspace, "orders.csv"), exportOrders());
+await session.run("Summarise orders.csv by week");
+```
+
 | To | Use |
 | --- | --- |
-| Mount host directories read-only, such as a project the agent may copy but not change | `Sandbox(read_only_paths=[...])`. The Rust example in the repository, `crates/borril-plugins/examples/coding_agent.rs`, does this with `SandboxPlugin::new(root).read_only_path(project)`. |
-| Put some agents online | Start the daemon with `--sandbox-network`, or `Sandbox(network=True)` in Python, and enable `sandbox-net` on those agents. With the network on, `bash` is reviewed like any other mutating tool. The `sandbox` plugin itself never has the network. |
-| Cap memory and processes for a whole command instead of per process | A delegated cgroup v2 directory, `Sandbox(cgroup=...)`. |
+| Mount host directories read-only, such as a project the agent may copy but not change | `Sandbox(read_only_paths=[...])`, or `new Sandbox({ readOnlyPaths: [...] })` in TypeScript. The Rust example in the repository, `crates/borril-plugins/examples/coding_agent.rs`, does this with `SandboxPlugin::new(root).read_only_path(project)`. |
+| Put some agents online | Start the daemon with `--sandbox-network`, `Sandbox(network=True)` in Python or `new Sandbox({ network: true })` in TypeScript, and enable `sandbox-net` on those agents. With the network on, `bash` is reviewed like any other mutating tool. The `sandbox` plugin itself never has the network. |
+| Cap memory and processes for a whole command instead of per process | A delegated cgroup v2 directory, the `cgroup` setting of `Sandbox`. |
 
 [Plugins](/docs/reference/rust/plugins) lists every limit and its default.
 
@@ -282,8 +356,12 @@ await session.run("Summarise orders.csv by week")
 
 To give the agent a Python interpreter for calculations, data processing and short scripts, enable the `python` plugin:
 
-```python
+```python tab="Python"
 agent = Agent(model="openai/gpt-6.3-astra", plugins=["python"])
+```
+
+```ts tab="TypeScript"
+const agent = new Agent({ model: "openai/gpt-6.3-astra", plugins: ["python"] });
 ```
 
 It runs in an interpreter linked into the daemon, with no files, network or environment, and starts in microseconds. It needs no bubblewrap and no installed Python.

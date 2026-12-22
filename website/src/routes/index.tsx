@@ -56,6 +56,24 @@ agent = Agent(
 if __name__ == "__main__":
     agent.ask("Where is my order 1042?", session="ana", stream=True)`;
 
+const typescript = `import { Agent, s, tool } from "borril";
+
+const lookUpOrder = tool({
+  name: "look_up_order",
+  description: "Look up the shipping status of an order.",
+  params: { order_id: s.string() },
+  run: () => ({ status: "shipped", carrier: "DHL", eta: "Thursday" }),
+});
+
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  db: "support.db",
+  tools: [lookUpOrder],
+});
+
+await agent.ask("Where is my order 1042?", { session: "ana", stream: true });`;
+
 const rust = `use borril_runtime::prelude::*;
 use serde::Deserialize;
 
@@ -102,6 +120,7 @@ const footerLinks = [
     title: "Reference",
     links: [
       ["Python SDK", "/docs/reference/python"],
+      ["TypeScript SDK", "/docs/reference/typescript"],
       ["Rust runtime", "/docs/reference/rust"],
       ["Command line", "/docs/cli"],
       ["Model providers", "/docs/concepts/models"],
@@ -267,9 +286,16 @@ function HomePage() {
               <h2 className={`${heading} mb-8 text-center`}>
                 Your first agent
               </h2>
-              <Tabs items={["Python", "Rust"]}>
+              <Tabs
+                groupId="language"
+                persist
+                items={["Python", "TypeScript", "Rust"]}
+              >
                 <Tab value="Python">
                   <DynamicCodeBlock lang="python" code={python} />
+                </Tab>
+                <Tab value="TypeScript">
+                  <DynamicCodeBlock lang="ts" code={typescript} />
                 </Tab>
                 <Tab value="Rust">
                   <DynamicCodeBlock lang="rust" code={rust} />

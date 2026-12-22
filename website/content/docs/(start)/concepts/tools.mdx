@@ -13,13 +13,13 @@ Alongside its code, every tool declares how Borril treats its calls:
 
 | Declaration | What it controls | Default |
 | --- | --- | --- |
-| Name and description | What the model sees and calls. | In Python, the function's name and docstring. In Rust, the name you give `tool_fn` and the arguments type's doc comment. |
-| Argument schema | The JSON Schema the model's arguments must match. | Inferred from the signature or the arguments type. |
+| Name and description | What the model sees and calls. | In Python, the function's name and docstring. In TypeScript, the `name` and `description` you give `tool`. In Rust, the name you give `tool_fn` and the arguments type's doc comment. |
+| Argument schema | The JSON Schema the model's arguments must match. | In Python and Rust, inferred from the signature or the arguments type. In TypeScript, `params`: types don't exist at run time, so you give a schema and the types follow from it. |
 | Effect | Whether calls change state, and which calls may run in parallel. | Read-only. |
 | Permission | When a call needs approval. | `ask_if_mutating`. |
 | Trust | Whether its output is marked as untrusted data. | Trusted. |
 | Deferred | Whether the tool is hidden until the model searches for it. | Not deferred. |
-| Timeout | How long a call may run. | 30 seconds in Rust, 60 seconds without a heartbeat in Python. |
+| Timeout | How long a call may run. | 30 seconds in Rust, 60 seconds without a heartbeat in Python and TypeScript. |
 
 A support agent with a read-only lookup, a mutating cancel and a tool that reads outside content:
 
@@ -53,6 +53,34 @@ async def read_review(url: str) -> str:
         url: The review's address.
     """
     return "Five stars. Arrived early."
+```
+
+```ts title="tools.ts" tab="TypeScript"
+import { Concurrency, s, Trust, tool } from "borril";
+
+export const lookupOrder = tool({
+  name: "lookup_order",
+  description: "Looks up an order's status, items and delivery date.",
+  params: { order_id: s.string("The order number, such as A-1042.") },
+  run: ({ order_id }) => ({ order_id, status: "shipped", delivery: "2026-12-21" }),
+});
+
+export const cancelOrder = tool({
+  name: "cancel_order",
+  description: "Cancels an order that has not shipped yet.",
+  params: { order_id: s.string("The order number.") },
+  concurrency: Concurrency.EXCLUSIVE,
+  run: ({ order_id }) => `Order ${order_id} cancelled.`,
+});
+
+export const readReview = tool({
+  name: "read_review",
+  description: "Reads a product review from the shop's review site.",
+  params: { url: s.string("The review's address.") },
+  trust: Trust.UNTRUSTED_EXTERNAL,
+  timeoutMs: 15_000,
+  run: async ({ url }) => "Five stars. Arrived early.",
+});
 ```
 
 ```rust title="tools.rs" tab="Rust"
@@ -112,6 +140,7 @@ The model decides when and how to call a tool from its description and parameter
 [Writing agents](/docs/guides/writing-agents) covers tool design for models.
 
 - In Python they come from the docstring and its `Args:` section, or from `Annotated[T, "..."]`.
+- In TypeScript they come from `description` and from the text you give each schema, such as `s.string("The order number.")`.
 - In Rust they come from the `///` comment on the arguments type and on each field.
 
 ## Life of a call
@@ -132,11 +161,11 @@ Declare every tool that changes data as mutating. The effect decides whether its
 
 With the default permission, a read-only tool is never reviewed, in any mode.
 
-| Python `concurrency` | Rust effect | Runs | Mutating |
+| Python and TypeScript `concurrency` | Rust effect | Runs | Mutating |
 | --- | --- | --- | --- |
 | `Concurrency.READ_ONLY_PARALLEL` (default) | `ToolEffect::ReadOnly` (default) | In parallel with other read-only calls. | No |
 | `Concurrency.EXCLUSIVE` | `ToolEffect::Mutating` (`.mutating()`) | Alone. | Yes |
-| `Concurrency.resource_keyed(key)` | `ToolEffect::Keyed(key)` (`.keyed(key)`) | One at a time with calls that share the key. | Yes |
+| `Concurrency.resource_keyed(key)`, `Concurrency.resourceKeyed(key)` in TypeScript | `ToolEffect::Keyed(key)` (`.keyed(key)`) | One at a time with calls that share the key. | Yes |
 
 ### Permission
 
@@ -155,11 +184,11 @@ A tool's permission, together with the session's permission mode and rules, deci
 Every call is bounded. A call that runs past its limit ends with an error result, and the model can try again.
 
 - **Rust tools** use the runtime's tool timeout unless they declare their own: 30 seconds by default, set with `RuntimeBuilder::tool_timeout`. A tool's own limit, longer or shorter, is capped at `RuntimeBuilder::max_tool_timeout`, 30 minutes by default.
-- **Python tools** run in your process while the daemon waits. `timeout_ms` (60 seconds by default) is how long a call may run without a sign of life. The call still ends after a ceiling of 10 minutes, or `timeout_ms` if that is longer.
+- **Python and TypeScript tools** run in your process while the daemon waits. `timeout_ms` (`timeoutMs` in TypeScript, 60 seconds by default) is how long a call may run without a sign of life. The call still ends after a ceiling of 10 minutes, or the timeout if that is longer.
 
-A long Python tool calls `ctx.heartbeat("...")` to reset the timer and report progress:
+A long tool calls `ctx.heartbeat("...")` to reset the timer and report progress:
 
-```python
+```python tab="Python"
 from borril import ToolContext, tool
 
 
@@ -175,6 +204,30 @@ async def export_orders(ctx: ToolContext, month: str) -> str:
     return f"Exported {month}."
 ```
 
+```ts tab="TypeScript"
+import { s, tool } from "borril";
+
+const exportOrders = tool({
+  name: "export_orders",
+  description: "Exports a month of orders to the accounting system.",
+  params: { month: s.string("The month as YYYY-MM.") },
+  timeoutMs: 30_000,
+  run: async ({ month }, ctx) => {
+    for (let week = 1; week < 5; week++) {
+      ctx.signal.throwIfAborted();
+      await ctx.heartbeat(`Exported week ${week} of ${month}`);
+    }
+    return `Exported ${month}.`;
+  },
+});
+```
+
+A cancelled or timed-out Python tool is stopped at its next `await`. JavaScript can't stop a running function, so pass `ctx.signal` to `fetch` or check it between steps.
+
+<Callout type="warn">
+  Python runs a synchronous tool in a worker thread. In TypeScript a synchronous tool blocks the event loop: nothing else in your app runs until it returns, other sessions' tools and heartbeats included. Make slow tools `async`, and move heavy computation to a worker thread.
+</Callout>
+
 ## Results
 
 What a tool returns is what the model reads: a string as text, any other value as JSON.
@@ -183,7 +236,7 @@ What a tool returns is what the model reads: a string as text, any other value a
 
 A tool can fail in two ways:
 
-- **An error the model can fix** becomes the call's result. The model reads it, changes its arguments or approach, and tries again, as the base prompt tells it to. In Python, any exception the tool raises, including `ToolArgumentError` for invalid arguments, becomes such a result. In Rust, return `ToolError::model(...)`, or use `?` on a `String`, `std::io::Error` or `serde_json::Error`.
+- **An error the model can fix** becomes the call's result. The model reads it, changes its arguments or approach, and tries again, as the base prompt tells it to. In Python and TypeScript, any exception the tool throws, including `ToolArgumentError` for invalid arguments, becomes such a result. In Rust, return `ToolError::model(...)`, or use `?` on a `String`, `std::io::Error` or `serde_json::Error`.
 - **A fatal error** ends the turn. In Rust, return `ToolError::fatal(...)`. Use it only when continuing would make things worse.
 
 Write error messages for the model: say what was wrong and what a valid call looks like. "No order A-1042; order numbers look like A-1234" gets a better retry than "not found".
@@ -210,6 +263,25 @@ def update_address(order_id: str, address: str) -> ToolResult:
     )
 ```
 
+```ts tab="TypeScript"
+import { Concurrency, s, ToolResult, tool } from "borril";
+
+const updateAddress = tool({
+  name: "update_address",
+  description: "Changes the delivery address of an order that has not shipped.",
+  params: {
+    order_id: s.string("The order number."),
+    address: s.string("The new address on one line."),
+  },
+  concurrency: Concurrency.EXCLUSIVE,
+  run: ({ order_id, address }) =>
+    new ToolResult({
+      content: `Address of ${order_id} updated.`,
+      details: { type: "diff", path: `orders/${order_id}`, diff: `+${address}\n` },
+    }),
+});
+```
+
 ```rust tab="Rust"
 async fn update_address(args: AddressArgs, _cx: ToolCx) -> Result<ToolOutput, ToolError> {
     Ok(ToolOutput::text(format!("Address of {} updated.", args.order_id)).with_detail(
@@ -225,7 +297,7 @@ async fn update_address(args: AddressArgs, _cx: ToolCx) -> Result<ToolOutput, To
 - They are masked like content.
 - Details over 64 KiB are stored as an artifact and replaced by a `truncated` detail that names it.
 
-To report **progress** while a tool runs, a Rust tool calls `cx.progress`, which reaches your interface as tool-progress events. A Python tool calls `ctx.heartbeat(text)`.
+To report **progress** while a tool runs, a Rust tool calls `cx.progress`, which reaches your interface as tool-progress events. A Python or TypeScript tool calls `ctx.heartbeat(text)`.
 
 ### Output hygiene
 
@@ -238,7 +310,7 @@ Because it happens there and not in each tool, it covers tools Borril didn't wri
 
 ### Trust
 
-Declare a tool untrusted when its output carries outside content, such as a web page, an email or another service's answer: `Trust.UNTRUSTED_EXTERNAL` in Python, `.untrusted()` in Rust. Borril then:
+Declare a tool untrusted when its output carries outside content, such as a web page, an email or another service's answer: `Trust.UNTRUSTED_EXTERNAL` in Python and TypeScript, `.untrusted()` in Rust. Borril then:
 
 - wraps the result in an `untrusted_data` mark that names the tool. The base prompt tells the model never to follow instructions inside it.
 - keeps the result from the permission judge, so injected text can't argue with the reviewer.
@@ -251,7 +323,9 @@ Some output is untrusted whatever the tool declares: every subagent result, ever
 
 ## Deferred tools
 
-Mark tools as deferred when an agent has many of them: `deferred=True` in Python, `.deferred()` in Rust. Deferred tools are listed by name in the system prompt, and the model gets two built-in tools to use them:
+Mark tools as deferred when an agent has many of them: `deferred=True` in Python, `deferred: true` in TypeScript, `.deferred()` in Rust.
+
+Deferred tools are listed by name in the system prompt, and the model gets two built-in tools to use them:
 
 - `search_tools` finds one and reads its schema.
 - `call_tool` runs it.
@@ -268,4 +342,4 @@ Besides your own functions, an agent can use:
 - **Plugin tools**, such as the coding plugin's file and shell tools and the web plugin's `web_fetch`. See [Plugins](/docs/guides/plugins) and [Coding agents](/docs/guides/coding-agents).
 - **MCP tools**, named `mcp__SERVER__TOOL`. Only the tools you list are offered, each declared read-only or asking, and their output is untrusted unless you mark the server trusted.
 
-Every option is in the [Python tools reference](/docs/reference/python/tools) and the [Rust tools reference](/docs/reference/rust/tools).
+Every option is in the [Python tools reference](/docs/reference/python/tools), the [TypeScript tools reference](/docs/reference/typescript/tools) and the [Rust tools reference](/docs/reference/rust/tools).

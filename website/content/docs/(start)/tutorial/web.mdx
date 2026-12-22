@@ -1,25 +1,30 @@
 ---
 title: Serve it from a web app
-description: Put the support agent behind FastAPI, stream replies as server-sent events, and give staff an endpoint to approve refunds.
+description: Put the support agent behind FastAPI or Express, stream replies as server-sent events, and give staff an endpoint to approve refunds.
 ---
 
-A terminal chat serves one customer at a time. `app.py`, a FastAPI app, serves every customer at once, each in their own session. `support.py` stays as it is and still works as a terminal chat.
+A terminal chat serves one customer at a time. A web app serves every customer at once, each in their own session. The support agent's file still works as a terminal chat.
 
 ## Installation
 
-Install FastAPI and the Uvicorn server:
+Install a web framework, FastAPI with the Uvicorn server or Express:
 
-```sh
+```sh tab="Python"
 pip install fastapi uvicorn
 ```
 
-Any async web framework works the same way, with the Borril calls you used in `support.py`.
+```sh tab="TypeScript"
+npm install express
+npm install --save-dev @types/express
+```
+
+Any async web framework works the same way, with the Borril calls you already used.
 
 ## Starting the agent with the app
 
-Create `app.py` next to `support.py`. Start the agent in FastAPI's lifespan, so the daemon runs exactly as long as the web server:
+Create the app next to the support agent. Start the agent with the web server, in FastAPI's lifespan or before Express listens, so the daemon runs exactly as long as the server:
 
-```python title="app.py"
+```python tab="Python" title="app.py"
 import json
 from contextlib import asynccontextmanager
 
@@ -48,9 +53,33 @@ async def lifespan(app: FastAPI):
 app = FastAPI(lifespan=lifespan)
 ```
 
-The imports cover everything this page uses. `support.py` only starts a chat when you run it as a script, so importing it gives you the agent and the shop's data without the terminal loop.
+```ts tab="TypeScript" title="app.ts"
+import { BorrilRpcError, ResumeDecision, type TurnStream } from "borril";
+import express from "express";
 
-Add the request bodies for a customer's message and a staff decision:
+import { agent, CUSTOMERS, waitingApproval } from "./support.ts";
+
+const app = express();
+app.use(express.json());
+
+await agent.start();
+const server = app.listen(8000);
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.once(signal, async () => {
+    server.close();
+    await agent.close();
+  });
+}
+```
+
+The imports cover everything this page uses. The support agent only starts a chat when you run its file as a script, so importing it gives you the agent and the shop's data without the terminal loop.
+
+In TypeScript, put `export` before `agent`, `CUSTOMERS` and `waitingApproval` in `support.ts`, and add the rest of this page above `await agent.start()`.
+
+### Request bodies
+
+A customer posts a message and staff post a decision. In Express, the routes below check the fields themselves. In FastAPI, describe the bodies as models:
 
 ```python title="app.py"
 class Message(BaseModel):
@@ -65,7 +94,7 @@ class Decision(BaseModel):
 
 A customer's browser posts a message and reads the reply as server-sent events. `events` turns the turn's events into small JSON messages for the page:
 
-```python title="app.py"
+```python tab="Python" title="app.py"
 def sse(data: dict) -> str:
     return f"data: {json.dumps(data)}\n\n"
 
@@ -91,28 +120,70 @@ async def send_message(customer_id: str, message: Message) -> StreamingResponse:
     return StreamingResponse(events(stream), media_type="text/event-stream")
 ```
 
+```ts tab="TypeScript" title="app.ts"
+function sse(data: Record<string, string>): string {
+  return `data: ${JSON.stringify(data)}\n\n`;
+}
+
+async function* events(stream: TurnStream): AsyncGenerator<string> {
+  for await (const event of stream) {
+    if (event.type === "text_delta") {
+      yield sse({ type: "text", text: event.text });
+    } else if (event.type === "tool_call") {
+      yield sse({ type: "tool", name: event.name });
+    } else if (event.type === "suspended") {
+      yield sse({ type: "waiting_for_staff" });
+    } else if (event.type === "turn_completed") {
+      yield sse({ type: "done" });
+    }
+  }
+}
+
+app.post("/customers/:customerId/messages", async (request, response) => {
+  const { text } = request.body ?? {};
+  if (typeof text !== "string") {
+    response.status(400).json({ error: "text must be a string" });
+    return;
+  }
+  const { customerId } = request.params;
+  const stream = agent.session(customerId).stream(text, {
+    hostTruth: { customer: CUSTOMERS[customerId] },
+  });
+  response.type("text/event-stream");
+  for await (const message of events(stream)) response.write(message);
+  response.end();
+});
+```
+
 Send only what the customer should see: tool arguments and results stay on the server. The page shows `tool` events as "Looking up your order…" and `waiting_for_staff` as "A member of our team will review this."
 
-Add `customer_session`, which turns the URL's customer ID into a session and rejects IDs the shop doesn't know:
+Reject customer IDs the shop doesn't know. In Express, `app.param` runs this check before every route with a `:customerId`:
 
-```python title="app.py"
+```python tab="Python" title="app.py"
 def customer_session(customer_id: str):
     if customer_id not in CUSTOMERS:
         raise HTTPException(status_code=404, detail="unknown customer")
     return agent.session(customer_id)
 ```
 
+```ts tab="TypeScript" title="app.ts"
+app.param("customerId", (_request, response, next, customerId) => {
+  if (Object.hasOwn(CUSTOMERS, customerId)) next();
+  else response.status(404).json({ error: "unknown customer" });
+});
+```
+
 <Callout type="warn">
-In this tutorial the customer ID comes from the URL, so anyone can post as any customer. In your app, take it from the logged-in user. Borril has no authentication of its own: the session key you pass is the user, and every tool trusts `ctx.session_key`.
+In this tutorial the customer ID comes from the URL, so anyone can post as any customer. In your app, take it from the logged-in user. Borril has no authentication of its own: the session key you pass is the user, and every tool trusts it.
 </Callout>
 
 ## Staff approvals
 
 ### Waiting refunds
 
-List the refunds waiting for a decision with `waiting_approval` from `support.py`, for each customer:
+List the refunds waiting for a decision, reading each customer's session with the function from the previous page:
 
-```python title="app.py"
+```python tab="Python" title="app.py"
 @app.get("/approvals")
 async def list_approvals() -> list[dict]:
     pending = []
@@ -129,21 +200,43 @@ async def list_approvals() -> list[dict]:
     return pending
 ```
 
+```ts tab="TypeScript" title="app.ts"
+app.get("/approvals", async (_request, response) => {
+  const pending = [];
+  for (const customerId of Object.keys(CUSTOMERS)) {
+    const waiting = await waitingApproval(agent.session(customerId));
+    if (waiting === null) continue;
+    const { args } = waiting.payload as { args: unknown };
+    pending.push({
+      customer_id: customerId,
+      interaction_id: waiting.interactionId,
+      refund: args,
+    });
+  }
+  response.json(pending);
+});
+```
+
 ### Decisions
 
 A decision resumes the customer's turn. The customer's request ended when the turn suspended, so nobody reads a stream for the rest of the turn.
 
 Wait for the whole reply with `session.resume` instead, and put it in the customer's inbox, which their page polls.
 
-Put `INBOX` right below `app = FastAPI(...)`:
+Put `INBOX` near the top, right below the lines that create `app`:
 
-```python title="app.py"
+```python tab="Python" title="app.py"
 INBOX: dict[str, list[str]] = {customer_id: [] for customer_id in CUSTOMERS}
+```
+
+```ts tab="TypeScript" title="app.ts"
+const INBOX = new Map<string, string[]>();
+for (const customerId of Object.keys(CUSTOMERS)) INBOX.set(customerId, []);
 ```
 
 Then add the decision and inbox endpoints:
 
-```python title="app.py"
+```python tab="Python" title="app.py"
 @app.post("/customers/{customer_id}/approvals/{interaction_id}")
 async def decide(customer_id: str, interaction_id: str, decision: Decision) -> dict:
     session = customer_session(customer_id)
@@ -166,16 +259,46 @@ async def read_inbox(customer_id: str) -> list[str]:
     return messages
 ```
 
+```ts tab="TypeScript" title="app.ts"
+app.post("/customers/:customerId/approvals/:interactionId", async (request, response) => {
+  const { approve } = request.body ?? {};
+  if (typeof approve !== "boolean") {
+    response.status(400).json({ error: "approve must be true or false" });
+    return;
+  }
+  const { customerId, interactionId } = request.params;
+  const decision = approve
+    ? ResumeDecision.approve()
+    : ResumeDecision.reject("A member of staff declined the refund.");
+  try {
+    const reply = await agent.session(customerId).resume(interactionId, decision);
+    INBOX.get(customerId)?.push(reply.text);
+    response.json({ reply: reply.text });
+  } catch (error) {
+    if (!(error instanceof BorrilRpcError)) throw error;
+    response.status(409).json({ error: error.message });
+  }
+});
+
+app.get("/customers/:customerId/inbox", (request, response) => {
+  response.json(INBOX.get(request.params.customerId)?.splice(0));
+});
+```
+
 When two members of staff answer the same refund, the first answer wins. `session.resume` raises `BorrilRpcError` when the turn isn't waiting on that interaction, and the endpoint returns 409 Conflict to the second.
 
-A real shop keeps the inbox in its database or sends an email. The dict keeps the tutorial self-contained.
+A real shop keeps the inbox in its database or sends an email. The variable keeps the tutorial self-contained.
 
 ## Running the app
 
-Start the server with one worker process, since the agent's private daemon owns `support.db`. The [last page](/docs/tutorial/production) shows how several processes share one daemon instead.
+Start the server as one process, since the agent's private daemon owns `support.db`. The [last page](/docs/tutorial/production) shows how to run the daemon on its own instead.
 
-```sh
+```sh tab="Python"
 uvicorn app:app
+```
+
+```sh tab="TypeScript"
+node app.ts
 ```
 
 In a second terminal, play Ada. `curl -N` prints the events as they arrive:
@@ -225,12 +348,12 @@ One `Agent` object serves every customer. Requests for different customers run c
 
 ## The complete files
 
-`support.py` is unchanged from the [previous page](/docs/tutorial/approvals#the-complete-file).
+The support agent's file is the one from the [previous page](/docs/tutorial/approvals#the-complete-file).
 
 <Accordions>
-<Accordion title="app.py after this page">
+<Accordion title="The web app after this page">
 
-```python title="app.py"
+```python tab="Python" title="app.py"
 import json
 from contextlib import asynccontextmanager
 
@@ -335,6 +458,106 @@ async def read_inbox(customer_id: str) -> list[str]:
     customer_session(customer_id)
     messages, INBOX[customer_id] = INBOX[customer_id], []
     return messages
+```
+
+```ts tab="TypeScript" title="app.ts"
+import { BorrilRpcError, ResumeDecision, type TurnStream } from "borril";
+import express from "express";
+
+import { agent, CUSTOMERS, waitingApproval } from "./support.ts";
+
+const app = express();
+app.use(express.json());
+
+const INBOX = new Map<string, string[]>();
+for (const customerId of Object.keys(CUSTOMERS)) INBOX.set(customerId, []);
+
+app.param("customerId", (_request, response, next, customerId) => {
+  if (Object.hasOwn(CUSTOMERS, customerId)) next();
+  else response.status(404).json({ error: "unknown customer" });
+});
+
+function sse(data: Record<string, string>): string {
+  return `data: ${JSON.stringify(data)}\n\n`;
+}
+
+async function* events(stream: TurnStream): AsyncGenerator<string> {
+  for await (const event of stream) {
+    if (event.type === "text_delta") {
+      yield sse({ type: "text", text: event.text });
+    } else if (event.type === "tool_call") {
+      yield sse({ type: "tool", name: event.name });
+    } else if (event.type === "suspended") {
+      yield sse({ type: "waiting_for_staff" });
+    } else if (event.type === "turn_completed") {
+      yield sse({ type: "done" });
+    }
+  }
+}
+
+app.post("/customers/:customerId/messages", async (request, response) => {
+  const { text } = request.body ?? {};
+  if (typeof text !== "string") {
+    response.status(400).json({ error: "text must be a string" });
+    return;
+  }
+  const { customerId } = request.params;
+  const stream = agent.session(customerId).stream(text, {
+    hostTruth: { customer: CUSTOMERS[customerId] },
+  });
+  response.type("text/event-stream");
+  for await (const message of events(stream)) response.write(message);
+  response.end();
+});
+
+app.get("/approvals", async (_request, response) => {
+  const pending = [];
+  for (const customerId of Object.keys(CUSTOMERS)) {
+    const waiting = await waitingApproval(agent.session(customerId));
+    if (waiting === null) continue;
+    const { args } = waiting.payload as { args: unknown };
+    pending.push({
+      customer_id: customerId,
+      interaction_id: waiting.interactionId,
+      refund: args,
+    });
+  }
+  response.json(pending);
+});
+
+app.post("/customers/:customerId/approvals/:interactionId", async (request, response) => {
+  const { approve } = request.body ?? {};
+  if (typeof approve !== "boolean") {
+    response.status(400).json({ error: "approve must be true or false" });
+    return;
+  }
+  const { customerId, interactionId } = request.params;
+  const decision = approve
+    ? ResumeDecision.approve()
+    : ResumeDecision.reject("A member of staff declined the refund.");
+  try {
+    const reply = await agent.session(customerId).resume(interactionId, decision);
+    INBOX.get(customerId)?.push(reply.text);
+    response.json({ reply: reply.text });
+  } catch (error) {
+    if (!(error instanceof BorrilRpcError)) throw error;
+    response.status(409).json({ error: error.message });
+  }
+});
+
+app.get("/customers/:customerId/inbox", (request, response) => {
+  response.json(INBOX.get(request.params.customerId)?.splice(0));
+});
+
+await agent.start();
+const server = app.listen(8000);
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.once(signal, async () => {
+    server.close();
+    await agent.close();
+  });
+}
 ```
 
 </Accordion>

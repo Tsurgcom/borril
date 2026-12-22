@@ -29,7 +29,7 @@ flowchart LR
 
 | Type | Use |
 | --- | --- |
-| `ScriptedProvider` (`borril-providers`) | Returns a fixed sequence of `ProviderEvent`s per call. Doctests and the Python SDK's `ProviderSpec.scripted` use it. |
+| `ScriptedProvider` (`borril-providers`) | Returns a fixed sequence of `ProviderEvent`s per call. Doctests and `ProviderSpec.scripted` in the SDKs use it. |
 | `RecordingProvider` (`borril-eval/src/runner.rs`) | Adds what a gate needs, described below. |
 | `RecordingTool` | Records each call a tool receives, so a test can assert on the arguments the runtime actually passed. |
 

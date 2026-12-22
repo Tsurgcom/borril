@@ -16,9 +16,11 @@ borrild upgrade --db /var/lib/borril/borril.db --check
 
 Use [borril upgrade](/docs/cli/upgrade) to replace the CLI and daemon and update the Python SDK. It migrates the local project databases managed by `borril agent` unless you pass `--skip-databases`. For a separate production database, follow the `borrild upgrade` steps below.
 
+For the TypeScript SDK, install the [newer package](/docs/installation#typescript-sdk) in each project. It brings its own `borril` and `borrild`, so `borril upgrade` refuses to run from inside `node_modules`.
+
 ## Upgrade rules
 
-- **Development upgrades on open.** A development `borrild`, `borril repl` or Python agent that opens an older SQLite file first copies it to `<db>.v<old>.bak`, checks the copy, then upgrades the file.
+- **Development upgrades on open.** A development `borrild`, `borril repl` or an SDK's own daemon that opens an older SQLite file first copies it to `<db>.v<old>.bak`, checks the copy, then upgrades the file.
 - **Production refuses an older database** and names the command to run:
 
   ```text
@@ -184,7 +186,7 @@ A restored backup also restores data you deleted after it was taken, such as a u
 
 Upgrade the daemon first, then the SDK in your applications.
 
-The Python SDK and `borrild` talk over a versioned protocol. `borrild` speaks `0.18` and accepts clients down to `0.15`.
+The SDKs and `borrild` talk over a versioned protocol. `borrild` speaks `0.18` and accepts clients down to `0.15`.
 
 When they connect, the client and the daemon agree on the highest version both support, so an SDK and a daemon from different releases work together as long as their ranges overlap.
 
@@ -194,4 +196,4 @@ When they don't, the daemon refuses the connection:
 unsupported protocol_version '1.0'; daemon supports '0.15'..='0.18'
 ```
 
-`borril doctor` prints both versions: `borril 1.1.2 (protocol 0.18)` for the binary and `borril SDK protocol 0.18` for the Python package it finds. [Versioning](/docs/reference/versioning) explains what 1.x keeps stable.
+`borril doctor` prints both versions: `borril 1.1.2 (protocol 0.18)` for the binary and `borril SDK protocol 0.18` for the Python and npm packages it finds. [Versioning](/docs/reference/versioning) explains what 1.x keeps stable.

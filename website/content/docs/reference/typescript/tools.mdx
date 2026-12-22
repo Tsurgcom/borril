@@ -1,0 +1,122 @@
+---
+title: Tools
+description: Define the functions a model can call in TypeScript or JavaScript, with their schemas, trust and permission settings.
+---
+
+Make a tool with `tool()` and pass it to `new Agent({ tools: [...] })`. Its `params` become the JSON Schema the model sees, the checks on each call and the types of `run`'s arguments.
+
+The [Tools guide](/docs/guides/tools) walks through writing one. [Tools in Concepts](/docs/concepts/tools) explains how trust levels and permissions behave.
+
+## `tool()`
+
+### `ToolDefinition`
+
+### `RawToolDefinition`
+
+### `ToolOptions`
+
+## `Tool`
+
+### `Tool.call()`
+
+### `Tool.invoke()`
+
+### `Tool.validateAndCoerce()`
+
+## `ToolContext`
+
+### `ToolContext.heartbeat()`
+
+### `ToolContext.suspend()`
+
+### `SuspendOptions`
+
+### `ToolContextOptions`
+
+### `HeartbeatFn`
+
+## `ToolArgumentError`
+
+## `Trust`
+
+## `Permission`
+
+<Callout type="warn" title="Tools that write memory">
+  Declare them mutating, with an `EXCLUSIVE` or `resourceKeyed` concurrency, and use `ASK_IF_MUTATING` or `ASK`. The daemon refuses a memory write from a call that was not reviewed or allowed.
+</Callout>
+
+## `ToolGroup`
+
+### `ToolGroup.tool()`
+
+## Schemas
+
+### `s`
+
+#### `s.string()`
+
+#### `s.number()`
+
+#### `s.integer()`
+
+#### `s.boolean()`
+
+#### `s.enum()`
+
+#### `s.literal()`
+
+#### `s.array()`
+
+#### `s.object()`
+
+#### `s.record()`
+
+#### `s.tuple()`
+
+#### `s.union()`
+
+#### `s.nullable()`
+
+#### `s.unknown()`
+
+### `Schema`
+
+#### `Schema.describe()`
+
+#### `Schema.optional()`
+
+#### `Schema.default()`
+
+#### `Schema.toJsonSchema()`
+
+### `inferToolParamsSchema()`
+
+### `ToolParams`
+
+### `Shape`
+
+### `Presence`
+
+### `Infer`
+
+### `InferShape`
+
+### `JsonSchema`
+
+### `StandardSchema`
+
+### `StandardResult`
+
+### `StandardIssue`
+
+## Helper types
+
+### `ToolSource`
+
+### `AnyTool`
+
+### `AnyToolDefinition`
+
+### `ToolArgs`
+
+### `ToolRun`
