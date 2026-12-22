@@ -744,7 +744,7 @@ class DailySpend:
             otherwise "built-in", "config file" or "flag".
         limit_reached: Whether new turns are refused for the user.
         resets_in: When the limit is reached, seconds until new turns can
-            start; otherwise None.
+            start; otherwise `None`.
     """
 
     key: str
@@ -1109,7 +1109,7 @@ class ModelPolicy:
         utility: The model that summarizes a transcript when the prompt cache has
             expired or the context overflowed. When omitted, the daemon uses the
             cheap model its catalog names for the primary's provider, such as
-            ``claude-haiku-5-5`` on ``anthropic``. Pass the primary model to
+            `claude-haiku-5-5` on `anthropic`. Pass the primary model to
             summarize on it instead.
         fallback: The model a turn switches to when the primary fails.
     """
@@ -1380,7 +1380,7 @@ class BudgetPolicy:
         max_model_retries: Retries after a transient model error.
         max_context_tokens: The most context the agent uses, even on larger models.
         compact_at_tokens: Context size at which the agent compacts, when that
-            comes before the end of the window. None compacts only when the
+            comes before the end of the window. `None` compacts only when the
             window, less `compact_reserve_tokens`, is full.
         idle_evict_ms: Idle time before the agent hibernates.
         compact_reserve_tokens: Room kept free below the context limit. A turn
@@ -1392,7 +1392,7 @@ class BudgetPolicy:
             still warm, as a percentage of `compact_at_tokens` or of the context
             window if that is smaller. 0 turns background compaction off.
         idle_compaction_min_tokens: Smallest context, in estimated tokens, that an idle
-            agent summarizes shortly before the prompt cache expires. None turns
+            agent summarizes shortly before the prompt cache expires. `None` turns
             idle compaction off.
     """
 
@@ -1495,8 +1495,8 @@ class NotebookConfig:
         max_file_bytes: Maximum UTF-8 byte length of one notebook document.
         max_total_bytes: Maximum combined bytes across all documents of one session.
         max_files: Maximum number of documents in one session's notebook.
-        max_pinned_bytes: Maximum combined bytes of pinned documents frozen into
-            each epoch's Layer 2 session context.
+        max_pinned_bytes: Maximum combined bytes of pinned documents, which stay
+            in the agent's context.
         route_uploads_over_bytes: When set, inbound UTF-8 text uploads of at
             least this many bytes are saved under `%/uploads/...` and replaced
             with a compact pointer. `None` disables upload routing.
@@ -1544,7 +1544,7 @@ class NotebookDoc:
         content: Full UTF-8 document text.
         byte_len: UTF-8 byte length of `content`.
         rev: 8-character lowercase hex revision token.
-        pinned: Whether this document is pinned into Layer 2 epoch baselines.
+        pinned: Whether the document stays in the agent's context at all times.
         last_writer: Provenance of the latest write: `"user"` or `"model"`.
         created_at_ms: Creation time in epoch milliseconds.
         updated_at_ms: Last modification time in epoch milliseconds.
@@ -1584,7 +1584,7 @@ class NotebookEntry:
         path: Normalized relative path inside the notebook.
         byte_len: UTF-8 byte length of the document.
         rev: 8-character lowercase hex revision token.
-        pinned: Whether this document is pinned into Layer 2 epoch baselines.
+        pinned: Whether the document stays in the agent's context at all times.
         last_writer: Provenance of the latest write: `"user"` or `"model"`.
         created_at_ms: Creation time in epoch milliseconds.
         updated_at_ms: Last modification time in epoch milliseconds.

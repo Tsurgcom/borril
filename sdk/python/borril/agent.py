@@ -601,7 +601,8 @@ class Session:
             interaction_id: The approval to answer.
             rule: The rule to add, usually from `suggest_rule`.
             scope: Where the rule applies.
-            timeout: Seconds to wait for the next event before giving up.
+            timeout: Seconds the turn's stream may stay silent before checking
+                that it is still running.
 
         Returns:
             The reply of the resumed turn.
@@ -636,7 +637,8 @@ class Session:
 
         Args:
             interaction_id: The tool approval to answer.
-            timeout: Seconds to wait for the next event before giving up.
+            timeout: Seconds the turn's stream may stay silent before checking
+                that it is still running.
 
         Returns:
             The reply of the resumed turn.
@@ -671,7 +673,8 @@ class Session:
         Args:
             interaction_id: The interaction to answer.
             answers: One answer per question of the dialog.
-            timeout: Seconds to wait for the next event before giving up.
+            timeout: Seconds the turn's stream may stay silent before checking
+                that it is still running.
 
         Returns:
             The reply of the resumed turn.
@@ -701,7 +704,8 @@ class Session:
             interaction_id: The plan approval to answer.
             mode: The mode the session continues in. `None` follows the
                 agent's mode, or `ask` when that is plan.
-            timeout: Seconds to wait for the next event before giving up.
+            timeout: Seconds the turn's stream may stay silent before checking
+                that it is still running.
 
         Returns:
             The reply of the resumed turn.
@@ -1270,7 +1274,8 @@ class Session:
             message: The new message, as for `run`.
             attachments: Files or images sent with the message.
             host_truth: The host's current state for the model.
-            timeout: Seconds without an event before giving up.
+            timeout: Seconds the turn's stream may stay silent before checking
+                that it is still running.
 
         Returns:
             The reply of the new turn. `edit_stream` also gives the report of the
@@ -1382,8 +1387,8 @@ class Session:
             The created schedule.
 
         Raises:
-            ValueError: If both `at` and `delay` are given, or none of the three.
-            BorrilRpcError: If the daemon rejects the schedule.
+            ValueError: Both `at` and `delay` are given, or none of the three.
+            BorrilRpcError: The daemon rejected the schedule.
         """
         await self._apply_pending_timezone()
         return await self._agent.client.schedule_create(
@@ -1443,7 +1448,7 @@ class Session:
             `"suspended"` or `"disabled"`) or `"failed"` (with `error`).
 
         Raises:
-            BorrilRpcError: If the agent is not registered with the daemon or
+            BorrilRpcError: The agent is not registered with the daemon or
                 `context` is too long.
         """
         return await self._agent.client.proactive_check(
@@ -1643,14 +1648,15 @@ class Session:
         pinned: bool = False,
         expected_rev: Optional[str] = None,
     ) -> NotebookDoc:
-        """Creates or replaces a document in this session's notebook as the user/host.
+        """Creates or replaces a document in this session's notebook as the user or host.
 
         Args:
             path: Document path inside the notebook, with or without `%/`.
-            content: Full UTF-8 document text.
-            pinned: Whether to pin this document into Layer 2 epoch baselines.
-            expected_rev: Optional optimistic concurrency guard. Pass `""` for
-                create-only or a prior `rev` to fail on concurrent edits.
+            content: The whole document text.
+            pinned: Keep the document in the agent's context at all times.
+            expected_rev: Store only when the document is still at this
+                revision. `""` only creates and fails if the document exists;
+                the `rev` of an earlier read fails if the document changed since.
 
         Returns:
             The stored `NotebookDoc`.
@@ -1675,10 +1681,10 @@ class Session:
         return await self._agent.client.notebook_delete(self.instance_id, path)
 
     async def notebook_list(self, prefix: Optional[str] = None) -> list[NotebookEntry]:
-        """Lists notebook document metadata for this session in path order.
+        """Lists the documents of this session's notebook in path order, without their text.
 
         Args:
-            prefix: Optional directory or path prefix to filter by.
+            prefix: Only documents under this directory or path prefix.
 
         Returns:
             Matching `NotebookEntry` objects.
@@ -1690,7 +1696,7 @@ class Session:
         return await self._agent.client.notebook_pinned(self.instance_id)
 
     async def notebook_usage(self) -> NotebookUsage:
-        """Returns aggregate document count and byte usage for this session's notebook."""
+        """Returns how many documents this session's notebook holds and how large they are."""
         return await self._agent.client.notebook_usage(self.instance_id)
 
     async def get_artifact(
@@ -1919,14 +1925,13 @@ class Agent:
                 support it, as a `ReasoningEffort` value:
                 `ReasoningEffort.NONE` (off, or the lowest supported level),
                 `LOW`, `MEDIUM`, `HIGH`, `MAX` (highest), or `ADAPTIVE` (the
-                provider's adaptive mode; maps to medium where serialization
-                needs it, though validation may reject it for models without
-                adaptive support). `None` uses the model's default. Pass a
-                `ReasoningEffort`, not a string. This setting applies to the
-                primary and fallback models and pins the input port's effort,
-                so `Session.set_reasoning_effort` and per-session effort
-                switching are refused; leave it `None` if sessions should
-                change effort themselves.
+                provider's adaptive mode, for models that support it). `None`
+                uses the model's default. Pass a `ReasoningEffort`, not a
+                string. This setting applies to the primary and fallback models
+                and pins the input port's effort, so
+                `Session.set_reasoning_effort` and per-session effort switching
+                are refused; leave it `None` if sessions should change effort
+                themselves.
             port_id: Name of the agent's input port. The default `"chat"` is
                 right for a single conversational agent; change it only when
                 the host registers and routes several ports itself.
@@ -2006,7 +2011,7 @@ class Agent:
             sandbox: Limits, quota, expiry, workspace root, read-only mounts
                 and network for the daemon's built-in sandbox (see `Sandbox`).
                 It configures every agent on that private daemon; it does not
-                enable the sandbox for this agent—also pass
+                enable the sandbox for this agent: also pass
                 `plugins=["sandbox"]` or `plugins=["sandbox-net"]` (the latter
                 needs `Sandbox(network=True)`). `None` keeps daemon defaults
                 (offline). Cannot be combined with `socket` or `client`.
@@ -2552,7 +2557,7 @@ class Agent:
 
         Args:
             key: Session key, such as a user id.
-            cap_usd: The cap in dollars, `UNLIMITED` to lift it, or None to
+            cap_usd: The cap in dollars, `UNLIMITED` to lift it, or `None` to
                 remove the override so the daemon's limit applies again.
 
         Returns:

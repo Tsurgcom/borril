@@ -237,7 +237,8 @@ class WasmPlugin:
             because the daemon may run in another directory.
         fuel: Fuel for one call, roughly the number of WebAssembly
             instructions it may run, including the module's start function.
-            The daemon accepts 1 to 10**12 and defaults to 10**9.
+            The daemon accepts 1 to 1,000,000,000,000 and defaults to
+            1,000,000,000.
         memory_mb: Largest linear memory of one call, in MiB, up to 4096.
             Defaults to 64.
         timeout: Longest one call may run, in seconds or as a `timedelta`,
