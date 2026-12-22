@@ -6,6 +6,7 @@ on:
       - master
   pull_request:
   workflow_call:
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -168,6 +169,77 @@ jobs:
         run: |
           df -h .
           du -sh target 2>/dev/null || true
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    if: github.event_name == 'workflow_dispatch' || github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: amd64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.12.5"
+
+      - name: Setup Python 3.12
+        run: |
+          uv python install 3.12
+          dirname "$(uv python find 3.12)" >> "$GITHUB_PATH"
+
+      - name: Check Rust lint
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run cargo test
+        run: cargo test --locked --workspace
+
+      - name: Run the Seatbelt and sandbox tests on their own
+        run: |
+          cargo test --locked -p borril-plugins seatbelt
+          cargo test --locked -p borril-plugins --test it -- coding::seatbelt sandbox::bash_refuses_to_run_outside_linux
+
+      - name: Build borrild and borril
+        run: cargo build --locked --bin borrild --bin borril
+
+      - name: Smoke-test the daemon on its default socket
+        run: |
+          unset XDG_RUNTIME_DIR
+          target/debug/borrild --version
+          target/debug/borril --version
+          target/debug/borrild > "$RUNNER_TEMP/borrild.log" 2>&1 &
+          pid=$!
+          sock="/tmp/borril-$(id -u)/borril.sock"
+          for _ in $(seq 1 50); do [ -S "$sock" ] && break; sleep 0.2; done
+          test -S "$sock" || { cat "$RUNNER_TEMP/borrild.log"; exit 1; }
+          stat -f '%Lp' "$sock" | grep -qx 600
+          kill -TERM "$pid"
+          wait "$pid" || true
+
+      - name: Run Python SDK tests
+        env:
+          BORRIL_REQUIRE_NATIVE_CLI: "1"
+        run: uv run --locked --project sdk/python python -m unittest discover -s sdk/python/tests -v
+
+      - name: Build the release archive
+        uses: ./.github/actions/macos-binaries
+        with:
+          arch: ${{ matrix.arch }}
+          tag: v0.0.0-ci
 
   postgres:
     name: Postgres store tests
