@@ -2,13 +2,13 @@
 //! provider keys the CLI finds in its environment and refuses to use.
 
 use crate::credentials::{Credentials, Loaded, Removal, StoreKind, check_base_url, check_key};
+use crate::graphemes;
 use crate::sanitize::clean_line;
 use borril_providers::{ModelCatalog, ModelProvider, ProviderInfo, build_provider};
 use borril_runtime::BorrilRuntime;
 use borrild::{GivenCredentials, ProviderCredentials};
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::Arc;
-use unicode_width::UnicodeWidthStr;
 
 /// Names, comma-separated, the provider key variables the CLI removed from its own
 /// environment when it started; set by the CLI on itself, never a value.
@@ -391,19 +391,8 @@ pub fn model_for(catalog: &ModelCatalog, provider: &str) -> Option<String> {
         .map(|(m, _)| format!("{provider}/{m}"))
 }
 
-/// Loads the stored credentials for a runtime the CLI starts, printing what the keychain
-/// could not give.
-///
-/// # Errors
-///
-/// Returns why the store could not be opened or read.
-pub fn load_for_runtime() -> Result<Loaded, String> {
-    let creds = Credentials::from_env(|n| std::env::var(n).ok())?;
-    let loaded = creds.load()?;
-    for problem in &loaded.problems {
-        eprintln!("borril: {problem}");
-    }
-    Ok(loaded)
+fn load_for_runtime() -> Result<Loaded, String> {
+    Credentials::from_env(|n| std::env::var(n).ok())?.load()
 }
 
 /// The line that tells someone a provider key in the environment is ignored.
@@ -604,12 +593,12 @@ fn list(catalog: &ModelCatalog, creds: &Credentials, loaded: &Loaded) -> String 
     }
     let width = rows
         .iter()
-        .map(|(id, _)| UnicodeWidthStr::width(id.as_str()))
+        .map(|(id, _)| graphemes::width(id))
         .max()
         .unwrap_or(0)
         .max(14);
     for (id, state) in rows {
-        let pad = width.saturating_sub(UnicodeWidthStr::width(id.as_str()));
+        let pad = width.saturating_sub(graphemes::width(&id));
         lines.push(format!("  {id}{} {state}", " ".repeat(pad)));
     }
     if missing_key {
@@ -619,16 +608,22 @@ fn list(catalog: &ModelCatalog, creds: &Credentials, loaded: &Loaded) -> String 
 }
 
 /// Launches a runtime with the providers in Borril's credential store, never the
-/// environment's keys, and records each stored key as a secret of the runtime.
+/// environment's keys, and records each stored key as a secret of the runtime. Once it runs,
+/// `report` gets a line for each stored key that could not be used.
 ///
 /// # Errors
 ///
 /// Returns why the store could not be read or the runtime could not start.
 pub async fn launch_with_store(
     opts: borrild::launch::DaemonOptions,
+    report: impl Fn(String),
 ) -> Result<borrild::launch::Launched, Box<dyn std::error::Error>> {
     let loaded = tokio::task::spawn_blocking(load_for_runtime).await??;
-    launch_with_loaded(opts, &loaded).await
+    let launched = launch_with_loaded(opts, &loaded).await?;
+    for problem in &loaded.problems {
+        report(format!("borril: {problem}"));
+    }
+    Ok(launched)
 }
 
 /// Launches a runtime for read-only observation, never reading the credential store or

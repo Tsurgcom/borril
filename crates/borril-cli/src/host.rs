@@ -101,11 +101,13 @@ async fn wait_registered(
 ///
 /// `ready` resolves once the host's template is registered. `closed` is cancelled when
 /// the host disconnects; cancelling `shutdown` disconnects it. The agent opens for `who`,
-/// else for the user the handshake names, else for the login name.
+/// else for the user the handshake names, else for the login name. What the start has to say
+/// goes to `output`, because the interface may be drawing on the terminal already.
 pub async fn serve_host<R, W>(
     reader: R,
     writer: W,
     who: Option<Who>,
+    output: mpsc::UnboundedSender<String>,
     shutdown: CancellationToken,
     ready: oneshot::Sender<Result<Ready, String>>,
     closed: CancellationToken,
@@ -166,12 +168,14 @@ pub async fn serve_host<R, W>(
     let opened = open_or_attach_opt(db.as_deref(), !who.writable, &label, || {
         let args = daemon_args.clone();
         let read_only = !who.writable;
+        let output = output.clone();
         async move {
             let opts = daemon_options(args).map_err(Box::<dyn std::error::Error>::from)?;
             if read_only {
                 crate::connect::launch_read_only(opts).await
             } else {
-                crate::connect::launch_with_store(opts).await
+                let report = |line| drop(output.send(line));
+                crate::connect::launch_with_store(opts, report).await
             }
         }
     })
@@ -464,6 +468,7 @@ impl PythonHost {
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let (out_tx, output) = mpsc::unbounded_channel();
+        let reports = out_tx.clone();
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
@@ -479,6 +484,7 @@ impl PythonHost {
             stdout,
             stdin,
             target.who.clone(),
+            reports,
             shutdown.clone(),
             ready_tx,
             closed.clone(),
@@ -530,11 +536,12 @@ pub fn attach(read_fd: i32, write_fd: i32) -> std::io::Result<(HostLink, Cancell
     let (ready_tx, ready) = oneshot::channel();
     let closed = CancellationToken::new();
     let shutdown = CancellationToken::new();
-    let (_out_tx, output) = mpsc::unbounded_channel();
+    let (reports, output) = mpsc::unbounded_channel();
     tokio::spawn(serve_host(
         reader,
         writer,
         None,
+        reports,
         shutdown.clone(),
         ready_tx,
         closed.clone(),

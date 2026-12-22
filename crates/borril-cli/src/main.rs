@@ -458,7 +458,7 @@ async fn open_local(
     if read_only {
         borril_cli::connect::launch_read_only(opts).await
     } else {
-        borril_cli::connect::launch_with_store(opts).await
+        borril_cli::connect::launch_with_store(opts, |line| eprintln!("{line}")).await
     }
 }
 
