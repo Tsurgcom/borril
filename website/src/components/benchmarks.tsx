@@ -1,5 +1,5 @@
 import { Tabs } from "@base-ui/react/tabs";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
 import * as data from "@/lib/benchmarks";
 import { cn } from "@/lib/cn";
 
@@ -26,20 +26,24 @@ const ownFill = "bg-fd-primary";
 const dithered =
   "bg-[radial-gradient(var(--color-fd-muted-foreground)_1.05px,transparent_1.3px)] bg-size-[4px_4px]";
 
-function Heading({ title, note }: { title: string; note: string }) {
+function Heading({ title, note }: { title: string; note?: string }) {
   return (
     <figcaption>
       <span className="block text-lg font-semibold">{title}</span>
-      <span className="block text-sm text-fd-muted-foreground">{note}</span>
+      {note && (
+        <span className="block text-sm text-fd-muted-foreground">{note}</span>
+      )}
     </figcaption>
   );
 }
 
 export function BarChart({
   chart,
+  hideNote = false,
   className,
 }: {
   chart: keyof typeof barCharts;
+  hideNote?: boolean;
   className?: string;
 }) {
   const { title, note, rows } = barCharts[chart];
@@ -51,7 +55,7 @@ export function BarChart({
         className,
       )}
     >
-      <Heading title={title} note={note} />
+      <Heading title={title} note={hideNote ? undefined : note} />
       <ul className="mt-5 grid gap-x-5 gap-y-3 sm:grid-cols-[auto_minmax(0,1fr)]">
         {rows.map(({ name, detail, own, value, label }) => (
           <li
@@ -214,9 +218,11 @@ export function LineChart({
 }
 
 export function BenchmarkPanel({ children }: { children: ReactNode }) {
+  const [chart, setChart] = useState<(typeof tabs)[number]["chart"]>("memory");
   return (
     <Tabs.Root
-      defaultValue="memory"
+      value={chart}
+      onValueChange={setChart}
       className="min-w-0 border border-fd-foreground bg-fd-background"
     >
       <Tabs.List
@@ -233,14 +239,19 @@ export function BenchmarkPanel({ children }: { children: ReactNode }) {
           </Tabs.Tab>
         ))}
       </Tabs.List>
-      <div className="grid lg:min-h-90">
+      <div className="grid lg:min-h-84">
         {tabs.map(({ chart }) => (
           <Tabs.Panel key={chart} value={chart} keepMounted className="min-w-0">
-            <BarChart chart={chart} className="m-0 p-6" />
+            <BarChart chart={chart} hideNote className="m-0 p-6" />
           </Tabs.Panel>
         ))}
       </div>
-      <div className="px-6 pb-6 text-base">{children}</div>
+      <div className="flex flex-wrap items-baseline justify-between gap-x-6 gap-y-2 px-6 pb-6 text-base">
+        <span className="text-sm text-fd-muted-foreground">
+          {barCharts[chart].note}
+        </span>
+        {children}
+      </div>
     </Tabs.Root>
   );
 }
