@@ -73,7 +73,8 @@ export function remarkLanguages(this: { parse: (source: string) => unknown }) {
       .map(({ id }) => id)
       .filter((id) => !present.includes(id));
     const onlyLanguages = present.length === codes.length;
-    return codes.map((code, index) => {
+    const switched = onlyLanguages && present.length > 1;
+    const nodes = codes.map((code, index) => {
       if (!onlyLanguages && !code.meta?.includes("tab-group=")) {
         code.meta = `${code.meta} tab-group="language"`;
       }
@@ -83,8 +84,8 @@ export function remarkLanguages(this: { parse: (source: string) => unknown }) {
       let child: RootContent = code;
       if (onlyLanguages) {
         code.meta = code.meta?.replace(tabAttribute, "").trim() || null;
-        if (fallback) {
-          child = element(`<LanguageCode language="${language}" />`, [
+        if (fallback && !switched) {
+          child = element(`<LanguageCode only="${language}" />`, [
             code,
           ]) as RootContent;
         }
@@ -93,6 +94,9 @@ export function remarkLanguages(this: { parse: (source: string) => unknown }) {
       (node as Element).children = [child] as Element["children"];
       return node;
     });
+    if (!switched) return nodes;
+    const only = present.join(" ");
+    return [element(`<LanguageCode only="${only}" />`, nodes) as RootContent];
   };
 
   const visit = (parent: Parents, file: VFile) => {

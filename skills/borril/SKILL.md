@@ -116,6 +116,7 @@ The full docs are at https://borril.com/docs, in forms an agent can fetch:
 | https://borril.com/llms.txt | An index of every page with its title, description and URL, grouped by section |
 | https://borril.com/llms-full.txt | The full text of every page in one file; each section also has its own, such as https://borril.com/docs/guides/llms-full.txt |
 | Any page URL plus `.md` | That page as Markdown, such as https://borril.com/docs/quickstart.md |
+| The same with `/python`, `/typescript` or `/rust` in front of the path | Only that language, such as https://borril.com/typescript/docs/quickstart.md or https://borril.com/typescript/llms.txt. Prefer this once you know the project's language |
 | https://borril.com/api/mcp | An MCP server (streamable HTTP, no auth) with `search`, `list_pages` and `get_page` tools over the same docs |
 | https://borril.com/skills/borril/SKILL.md | This skill; its reference files are under https://borril.com/skills/borril/references/ |
 

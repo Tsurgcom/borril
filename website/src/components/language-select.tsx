@@ -4,12 +4,20 @@ import type { Folder, Node, Root } from "fumadocs-core/page-tree";
 import { getLayoutTabs, type LayoutTab } from "fumadocs-ui/layouts/shared";
 import { type MouseEvent, useMemo } from "react";
 import {
+  firstUrl,
   forLanguage,
   type Language,
+  languageParam,
   languages,
   languageUrl,
+  referenceLanguage,
 } from "@/lib/language";
-import { setLanguage, showHere, useLanguage } from "@/lib/language-choice";
+import {
+  setLanguage,
+  showHere,
+  useLanguage,
+  usePickLanguage,
+} from "@/lib/language-choice";
 
 const logos: Record<Language, string> = {
   python:
@@ -41,19 +49,21 @@ function languageFolders(section: Folder, language: Language): Folder {
   };
 }
 
-function sectionsOf(nodes: Node[]): Folder[] {
+function referencesOf(nodes: Node[]): Folder[] {
   return nodes.flatMap((node) => {
     if (node.type !== "folder") return [];
-    return node.root ? [node] : sectionsOf(node.children);
+    if (!node.root) return referencesOf(node.children);
+    return referenceLanguage(firstUrl(node)) ? [node] : [];
   });
 }
 
 function nest(nodes: Node[], language: Language): Node[] {
   return nodes.map((node) => {
     if (node.type !== "folder") return node;
-    return node.root
+    if (!node.root) return { ...node, children: nest(node.children, language) };
+    return referenceLanguage(firstUrl(node))
       ? languageFolders(node, language)
-      : { ...node, children: nest(node.children, language) };
+      : node;
   });
 }
 
@@ -95,7 +105,7 @@ export function useLanguageNavigation(pageTree: Root) {
     });
     const tabs: LayoutTab[] = [
       ...getLayoutTabs({ ...pageTree, children }, { transform: (tab) => tab }),
-      ...sectionsOf(children).flatMap((section) =>
+      ...referencesOf(children).flatMap((section) =>
         languageFolders(section, language).children.map((folder, index) => {
           const { id, ...choice } = choices[index];
           return { ...choice, $folder: folder as Folder };
@@ -111,4 +121,30 @@ export function useLanguageNavigation(pageTree: Root) {
       tabs,
     };
   }, [pageTree, language, pathname, navigate]);
+}
+
+export function LanguageSwitch() {
+  const language = useLanguage();
+  const pathname = usePathname();
+  const pick = usePickLanguage();
+  return (
+    <nav aria-label="Language" className="mt-4 flex flex-wrap gap-1 text-sm">
+      {languages.map(({ id, name }) => (
+        <a
+          key={id}
+          href={`${pathname}?${languageParam}=${id}`}
+          aria-current={id === language || undefined}
+          onClick={(event) => {
+            if (event.metaKey || event.ctrlKey || event.shiftKey) return;
+            event.preventDefault();
+            pick(id);
+          }}
+          className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 font-medium text-fd-muted-foreground transition-colors hover:text-fd-accent-foreground aria-current:bg-fd-primary/10 aria-current:text-fd-primary [&_svg]:size-3.5"
+        >
+          <LanguageLogo language={id} />
+          {name}
+        </a>
+      ))}
+    </nav>
+  );
 }

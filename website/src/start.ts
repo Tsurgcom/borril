@@ -10,6 +10,7 @@ import {
   languageUrl,
   parseLanguage,
   referenceLanguage,
+  splitLanguage,
 } from "@/lib/language";
 import { docsRoute } from "@/lib/shared";
 
@@ -48,6 +49,24 @@ const requestMiddleware = createMiddleware().server(
     if (destination) {
       url.pathname = destination;
       throw redirect({ href: url.href, statusCode: 308 });
+    }
+
+    const prefixed = splitLanguage(url.pathname);
+    if (prefixed.language) {
+      if (/\.(md|txt)$/.test(prefixed.pathname)) {
+        const { serveMarkdown } = await import("@/lib/llms");
+        const response = await serveMarkdown(
+          url,
+          prefixed.pathname,
+          prefixed.language,
+        );
+        return response ?? new Response(null, { status: 404 });
+      }
+      if (/^\/docs(\/|$)/.test(prefixed.pathname)) {
+        url.pathname = prefixed.pathname;
+        url.searchParams.set(languageParam, prefixed.language);
+        throw redirect({ href: url.href, statusCode: 308 });
+      }
     }
 
     const language = parseLanguage(url.searchParams.get(languageParam));

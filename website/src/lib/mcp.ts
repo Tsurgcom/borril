@@ -1,7 +1,12 @@
 import { createMcpHandler, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { version } from "../../package.json";
-import { languageParam, languages, parseLanguage } from "./language";
+import {
+  languageParam,
+  languages,
+  parseLanguage,
+  splitLanguage,
+} from "./language";
 import { docsLlms } from "./llms";
 import { searchServer } from "./search";
 import { siteUrl } from "./shared";
@@ -35,8 +40,10 @@ export const mcpHandler = createMcpHandler(() => {
       inputSchema: z.object({ url: z.string(), language }),
     },
     async ({ url, language }) => {
-      const { pathname, searchParams } = new URL(url, siteUrl);
-      const linked = parseLanguage(searchParams.get(languageParam));
+      const link = new URL(url, siteUrl);
+      const { language: prefix, pathname } = splitLanguage(link.pathname);
+      const linked =
+        prefix ?? parseLanguage(link.searchParams.get(languageParam));
       const page = await docsLlms(language ?? linked).serve(
         `${pathname.replace(/\/$|\.md$/, "")}.md`,
       );

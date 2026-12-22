@@ -24,8 +24,8 @@ const Unwrap = ({ children }: { children?: ReactNode }) =>
   asMarkdown() ? children : null;
 const htmlComponents = {
   Language: Children,
-  LanguageCode: ({ language, children }: Record<string, ReactNode>) =>
-    createElement("section", { "data-language": language }, children),
+  LanguageCode: ({ only, children }: Record<string, ReactNode>) =>
+    createElement("section", { "data-only": only }, children),
   CodeBlockTabs: Children,
   CodeBlockTabsList: ({ children }: { children?: ReactNode }) =>
     createElement("nav", null, children),
@@ -175,21 +175,30 @@ test("Markdown without a language labels every variant", async () => {
 const block = (tab: string) =>
   `\`\`\`text title="${tab}.txt" tab="${tab}"\n${tab} code\n\`\`\`\n`;
 
-test("a language without a block falls back to the first one", async () => {
+test("code in several languages shows one of them in a switch", async () => {
   const source = block("Python") + block("TypeScript");
   const python = await render(source, "python");
   const typescript = await render(source, "typescript");
   const rust = await render(source, "rust");
   assert.equal(
     typescript.html,
-    '<pre><code class="language-text">TypeScript code\n</code></pre>',
+    '<section data-only="python typescript"><pre><code class="language-text">TypeScript code\n</code></pre></section>',
   );
   assert.match(python.html, /Python code/);
   assert.doesNotMatch(python.html, /TypeScript code/);
-  assert.match(rust.html, /<section data-language="python">/);
+  assert.match(rust.html, /Python code/);
   assert.doesNotMatch(rust.html, /TypeScript code/);
   assert.equal(rust.markdown, block("Python").trim());
   assert.match((await render(source)).markdown, /tab="TypeScript"/);
+});
+
+test("a single block is labelled for readers of another language", async () => {
+  const source = block("Python");
+  const python = await render(source, "python");
+  const rust = await render(source, "rust");
+  assert.match(rust.html, /<section data-only="python">.*Python code/s);
+  assert.match(python.html, /Python code/);
+  assert.equal(rust.markdown, source.trim());
 });
 
 test("the CLI stays a visible choice beside the language", async () => {

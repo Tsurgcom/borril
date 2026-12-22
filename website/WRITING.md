@@ -43,15 +43,15 @@ Internals pages are for people who work on Borril itself or need its guarantees 
 
 ## Languages
 
-Readers pick Python, TypeScript or Rust at the top of the sidebar, and every page shows only that language. Each topic has one source page.
+Readers pick Python, TypeScript or Rust under a page's title or on any code block, and every page shows only that language. The SDK references have the choice at the top of the sidebar instead. Each topic has one source page.
 
-- Put `tab="Python"`, `tab="TypeScript"` and `tab="Rust"` on adjacent code blocks, in that order, then `tab="CLI"`. The page shows the block in the reader's language without tabs. `tab="CLI"` stays a visible choice beside it.
-- When a set has no block in the reader's language, the page shows the first block, labelled with its language.
+- Put `tab="Python"`, `tab="TypeScript"` and `tab="Rust"` on adjacent code blocks, in that order, then `tab="CLI"`. The page shows the block in the reader's language, with tabs that switch the whole page. With `tab="CLI"` in the set, the tabs are the reader's language and the CLI.
+- When a set has no block in the reader's language, the page shows the first block, under its language's tab.
 - Wrap text, headings, tables and lists that apply to some languages in `<Language only="python">`. `only` takes `python`, `typescript` and `rust`, separated by spaces. Leave a blank line after the opening tag and before the closing one.
 - Use the same tag inside a sentence, list item or table cell for a name that differs: `<Language only="python">fallback_model</Language><Language only="typescript">fallbackModel</Language>`.
 - Keep shared text outside. Give a heading the same words in every language where you can, so that its link works for all readers. A link to a heading the reader's language doesn't have opens the closest heading above it.
 - Rust embeds the runtime directly and doesn't cover everything. Where it has no counterpart, say so once and link to what exists.
-- Add `?lang=typescript` to a link to open a page in that language. It also works on `.md` URLs, which otherwise contain every language.
+- Add `?lang=typescript` to a link to open a page in that language. A `.md` URL contains every language; `/typescript/docs/quickstart.md` has one.
 
 ## Code
 

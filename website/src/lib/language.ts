@@ -20,6 +20,30 @@ export function parseLanguage(value: unknown): Language | undefined {
   return languages.find(({ id }) => id === value)?.id;
 }
 
+const languagePath = new RegExp(
+  `^/(${languages.map(({ id }) => id).join("|")})(/.+)$`,
+);
+
+export function splitLanguage(pathname: string) {
+  const [, prefix, rest] = languagePath.exec(pathname) ?? [];
+  return { language: parseLanguage(prefix), pathname: rest ?? pathname };
+}
+
+const languageContent = /<Language only=|\btab="(?:Python|TypeScript|Rust)"/;
+
+export function variesByLanguage(markdown: string) {
+  return languageContent.test(markdown);
+}
+
+const docsLink = /(\]\(|\bhref=")(\/docs(?:\/[^)\s"#?]*)?)(\?[^)\s"#]*)?/g;
+
+export function linkLanguage(markdown: string, language: Language) {
+  return markdown.replace(docsLink, (_, before, page, query) => {
+    const linked = new URLSearchParams(query).get(languageParam);
+    return `${before}/${parseLanguage(linked) ?? language}${page.replace(/\/$/, "")}.md`;
+  });
+}
+
 const referencePage = /^\/docs\/reference\/([^/]+)(\/.*)?$/;
 
 export function referenceLanguage(pathname: string): Language | undefined {
@@ -30,7 +54,7 @@ export function hasLanguage(url: string, language: Language) {
   return (referenceLanguage(url) ?? language) === language;
 }
 
-function firstUrl({ index, children }: Folder) {
+export function firstUrl({ index, children }: Folder) {
   const page = index ?? children.find((node) => node.type === "page");
   return page?.type === "page" ? page.url : "";
 }

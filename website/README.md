@@ -48,15 +48,15 @@ A folder name in parentheses groups pages without adding to their URL. Every pag
 
 ## Languages
 
-Readers pick Python, TypeScript or Rust under the section menu. The choice is kept in the `borril-language` cookie, which the server reads, so a page arrives in the right language. `?lang=typescript` in a URL sets it. Under `/docs/reference/python/`, `typescript/` and `rust/` the URL decides, and the section menu lists only the reference of the chosen language. The homepage sample uses the same choice. `llms.txt` and `llms-full.txt` take `?lang=` and the MCP tools take `language`, which also leaves out the other references.
+Readers pick Python, TypeScript or Rust under the title of a page that differs by language, or on its code blocks. In the SDK references the choice is under the section menu. It is kept in the `borril-language` cookie, which the server reads, so a page arrives in the right language. `?lang=typescript` in a URL sets it. Under `/docs/reference/python/`, `typescript/` and `rust/` the URL decides, and the section menu lists only the reference of the chosen language. The homepage sample uses the same choice. A language in front of a plain-text path, as in `/typescript/docs/quickstart.md`, `/typescript/llms.txt` and `/typescript/llms-full.txt`, gives that language alone, leaves out the other references and links to pages in the same language. `?lang=` does the same, and the MCP tools take `language`. In front of a docs page, it redirects to the page with `?lang=`.
 
 | Path                                    | What it does                                                                                                |
 | --------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
 | `src/lib/language.ts`                   | The languages, the cookie and URL names, and the matching page in another reference.                        |
 | `src/lib/language-choice.tsx`           | The reader's language in React, shared between tabs.                                                        |
 | `src/lib/remark-languages.ts`           | Turns `<Language>` and language tabs into Fumadocs `<show>` conditions, which contents and headings follow. |
-| `src/components/language-select.tsx`    | The menu, and the section list for a language.                                                              |
-| `src/lib/llms.tsx`, `src/lib/search.ts` | Markdown and search results for one language with `?lang=`, or for all of them without it.                  |
+| `src/components/language-select.tsx`    | The switch on pages, the menu in the references, and the section list for a language.                       |
+| `src/lib/llms.tsx`, `src/lib/search.ts` | Markdown and search results for one language, or for all of them.                                           |
 
 ## Writing
 

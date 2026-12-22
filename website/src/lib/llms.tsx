@@ -5,7 +5,9 @@ import {
   type Language,
   languageParam,
   languages,
+  linkLanguage,
   parseLanguage,
+  variesByLanguage,
 } from "./language";
 import { docsRoute } from "./shared";
 import { languageSource, source } from "./source";
@@ -20,12 +22,13 @@ function createLlms(language?: Language) {
     : {};
   return llms(language ? languageSource(language) : source, {
     renderUrl: ({ url }) =>
-      language && url.startsWith(docsRoute)
-        ? `${url}?${languageParam}=${language}`
+      language && (url.startsWith(docsRoute) || url.endsWith(".txt"))
+        ? `/${language}${url}`
         : url,
     renderPage: async (page) => {
       const { data } = source.getPage(page.slugs, { props }) ?? page;
-      const text = await data.getText("processed");
+      const processed = await data.getText("processed");
+      const text = language ? linkLanguage(processed, language) : processed;
       return `# ${data.title} (${page.url})
 
 ${text.replace(/\n(?:[ \t]*\n){2,}/g, "\n\n")}`;
@@ -41,9 +44,20 @@ export function docsLlms(language?: Language) {
   return (language && languageLlms.get(language)) ?? everyLanguage;
 }
 
-export async function serveMarkdown(url: URL, pathname = url.pathname) {
-  const language = parseLanguage(url.searchParams.get(languageParam));
-  return docsLlms(language).serve(pathname);
+export async function serveMarkdown(
+  url: URL,
+  pathname = url.pathname,
+  language = parseLanguage(url.searchParams.get(languageParam)),
+) {
+  const response = await docsLlms(language).serve(pathname);
+  if (!response || language) return response;
+  const text = await response.text();
+  const varies = pathname.endsWith(".txt") || variesByLanguage(text);
+  const links = languages.map(({ id, name }) => `[${name}](/${id}${pathname})`);
+  return new Response(
+    varies ? `> One language only: ${links.join(", ")}\n\n${text}` : text,
+    { headers: response.headers },
+  );
 }
 
 export async function serveLlms({ request }: { request: Request }) {

@@ -10,10 +10,16 @@ import {
   ViewOptionsPopover,
 } from "fumadocs-ui/layouts/spacious/page";
 import { Suspense, use, useEffect } from "react";
+import { LanguageSwitch } from "@/components/language-select";
 import { getMDXComponents } from "@/components/mdx";
 import { ModelSwap } from "@/components/model-picker";
 import { NotFoundContent } from "@/components/not-found";
-import { languageParam, languages } from "@/lib/language";
+import {
+  languageParam,
+  languages,
+  referenceLanguage,
+  variesByLanguage,
+} from "@/lib/language";
 import { useLanguage } from "@/lib/language-choice";
 import { appName, getPageImageUrl, gitConfig, siteUrl } from "@/lib/shared";
 import { docsClient, source } from "@/lib/source";
@@ -73,6 +79,9 @@ const serverLoader = createServerFn({
       full: page.data.full,
       intro: page.slugs.length === 0,
       url: page.url,
+      varies:
+        !referenceLanguage(page.url) &&
+        variesByLanguage(await page.data.getText("processed")),
       imageUrl: getPageImageUrl(page).url,
     };
   });
@@ -97,6 +106,7 @@ function Content({
   full,
   intro,
   url,
+  varies,
 }: {
   path: string;
   title: string;
@@ -104,6 +114,7 @@ function Content({
   full?: boolean;
   intro: boolean;
   url: string;
+  varies: boolean;
 }) {
   const language = useLanguage();
   const page = docsClient.getPage(path);
@@ -116,32 +127,19 @@ function Content({
   const toc =
     variants[languages.findIndex(({ id }) => id === language)]?.toc ?? [];
   const MDX = page.body;
-  const query = `?${languageParam}=${language}`;
+  const markdownUrl = `${varies ? `/${language}` : ""}${url}.md`;
+  const query = varies ? `?${languageParam}=${language}` : "";
   useHiddenHeading(everyHeading);
 
   return (
     <DocsPage toc={toc} full={full} breadcrumb={{ enabled: !intro }}>
-      <noscript>
-        <nav aria-label="Language" className="flex gap-4 text-sm">
-          {languages.map(({ id, name }) => (
-            <a
-              key={id}
-              href={`${url}?${languageParam}=${id}`}
-              aria-current={id === language || undefined}
-              className="text-fd-muted-foreground underline underline-offset-4 aria-current:text-fd-primary"
-            >
-              {name}
-            </a>
-          ))}
-        </nav>
-      </noscript>
       <header className={intro ? "docs-intro" : "border-b pb-5"}>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <DocsTitle>{title}</DocsTitle>
           <div className="flex items-center gap-2">
-            <MarkdownCopyButton markdownUrl={`${url}.md${query}`} />
+            <MarkdownCopyButton markdownUrl={markdownUrl} />
             <ViewOptionsPopover
-              markdownUrl={`${url}.md${query}`}
+              markdownUrl={markdownUrl}
               pageUrl={`${siteUrl}${url}${query}`}
               githubUrl={`https://github.com/${gitConfig.user}/${gitConfig.repo}/blob/${gitConfig.branch}/website/content/docs/${encodeURI(path)}`}
             />
@@ -152,6 +150,7 @@ function Content({
             {description}
           </DocsDescription>
         )}
+        {varies && <LanguageSwitch />}
       </header>
       <DocsBody>
         <MDX components={getMDXComponents()} language={language} />

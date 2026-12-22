@@ -1,8 +1,13 @@
-import { type RouterState, useRouterState } from "@tanstack/react-router";
+import {
+  type RouterState,
+  useNavigate,
+  useRouterState,
+} from "@tanstack/react-router";
 import {
   createContext,
   type ReactNode,
   use,
+  useCallback,
   useEffect,
   useSyncExternalStore,
 } from "react";
@@ -51,6 +56,17 @@ export const showHere = {
   resetScroll: false,
   hashScrollIntoView: false,
 } as const;
+
+export function usePickLanguage() {
+  const navigate = useNavigate();
+  return useCallback(
+    (language: Language) => {
+      setLanguage(language);
+      navigate({ to: ".", search: {}, ...showHere });
+    },
+    [navigate],
+  );
+}
 
 function shownLocation({ isLoading, resolvedLocation, location }: RouterState) {
   return (isLoading && resolvedLocation) || location;
