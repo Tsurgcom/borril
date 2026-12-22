@@ -130,6 +130,7 @@ Opens the store, registers providers, tools, plugins and agents, recovers instan
 | Error | When |
 | --- | --- |
 | `RuntimeError::UnknownProvider` | An agent's model names a provider that is not registered. |
+| `RuntimeError::ProviderNotSetUp` | The provider of an agent's model has no API key or base URL. The message names the variable to set. |
 | `RuntimeError::Validation` | An agent names an unknown tool or plugin, two tools of one name differ, a time zone is unknown, or the production profile has no durable store. |
 | `RuntimeError::Store` | The store can't be opened. |
 
@@ -230,6 +231,7 @@ These do at run time what the builder methods do at build: `register_provider`, 
 | --- | --- |
 | `UnknownTemplate(String)` | No agent of that name is registered. |
 | `UnknownProvider(String)` | A model names a provider that is not registered. |
+| `ProviderNotSetUp { provider, remedy }` | A model's provider is known but has no API key or base URL. `remedy` says what to set. |
 | `Validation(String)` | Registration or input is invalid. The message says what. |
 | `SubagentNotAllowed { parent, child }` | An agent spawned a subagent its definition doesn't allow. |
 | `SubagentDepthExceeded { depth, max_depth }` | Subagents nested too deep. |

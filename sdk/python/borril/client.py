@@ -4360,9 +4360,7 @@ class BorrilClient:
         is deleted as `instance_delete` deletes one, with its subagents, even
         when no host has registered the agent. Running turns end without a
         result. The agent's registration is kept, so a later message starts a
-        new, empty conversation. Data that may belong to another agent whose
-        name extends this one with a colon, such as `support:vip`, is left
-        alone.
+        new, empty conversation.
 
         Args:
             agent: The agent's template id, such as `support`.

@@ -74,7 +74,7 @@ It returns one report for each session that had data<Language only="rust">, as a
 ```python tab="Python" title="Output"
 [{'instance_id': 'support:user-42', 'existed': True, 'history_entries': 4,
   'messages': 2, 'events': 2, 'vault_entries': 0, 'artifacts': 0,
-  'traces': 2, 'schedules': 0, 'subagents': []}]
+  'notebook_documents': 0, 'traces': 2, 'schedules': 0, 'subagents': []}]
 ```
 
 ```js tab="TypeScript" title="Output"
@@ -87,6 +87,7 @@ It returns one report for each session that had data<Language only="rust">, as a
     events: 2,
     vaultEntries: 0,
     artifacts: 0,
+    notebookDocuments: 0,
     traces: 2,
     schedules: 0,
     subagents: []
@@ -122,7 +123,7 @@ runtime.session("support", "user-42").delete().await?;
 2. It stops the session and every subagent, and waits for them to end.
 3. It marks them as being deleted in the store.
 4. Each plugin removes what it keeps outside the store, such as the sandbox workspace.
-5. One transaction removes every row of the session and its subagents: history, messages, approvals, schedules, memories and their search index, artifacts, events, traces and subagent records.
+5. One transaction removes every row of the session and its subagents: history, messages, approvals, schedules, memories and their search index, notebook documents, artifacts, events, traces and subagent records.
 
 On SQLite, Borril enables `secure_delete` and FTS5 `secure-delete` so deleted rows and search-index terms are overwritten on disk, and checkpoints and truncates the WAL after erasure. On Postgres, deleted tuples remain in table and index files until `VACUUM` runs.
 
@@ -162,8 +163,7 @@ if let Some(export) = runtime.export_instance(&id).await? {
 }
 ```
 
-- The export holds the session's state, full history, messages, events, memories, schedules, artifacts with their content and traces, and the same for each subagent, as JSON-serialisable data.
-- Notebook documents aren't included. If your agent uses a notebook, read them through the session: list the documents, then get each one.
+- The export holds the session's state, full history, messages, events, memories, schedules, notebook documents, artifacts with their content and traces, and the same for each subagent, as JSON-serialisable data.
 - Files a plugin keeps outside the store, such as a sandbox workspace, aren't included.
 - Export is per session. Repeat it for each agent that holds data for the user.
 

@@ -84,6 +84,7 @@ async fn look_up_order(args: LookupArgs, _cx: ToolCx) -> Result<Value, ToolError
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
         .agent(
             AgentDef::new("support")
                 .model("openai/gpt-6.3-astra")

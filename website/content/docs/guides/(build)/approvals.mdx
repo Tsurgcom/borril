@@ -136,6 +136,7 @@ async fn refund_order(args: RefundArgs, _cx: ToolCx) -> Result<String, ToolError
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
         .sqlite_file("support.db")
         .agent(
             AgentDef::new("support")
@@ -482,6 +483,7 @@ use borril_runtime::interaction_dialog;
 use borril_runtime::prelude::*;
 
 let runtime = BorrilRuntime::builder()
+    .providers_from_catalog()
     .agent(
         AgentDef::new("support")
             .model("openai/gpt-6.3-astra")
@@ -584,6 +586,7 @@ use borril_runtime::PROPOSE_PLAN_TOOL;
 use borril_runtime::prelude::*;
 
 let runtime = BorrilRuntime::builder()
+    .providers_from_catalog()
     .agent(
         AgentDef::new("support")
             .model("openai/gpt-6.3-astra")

@@ -231,6 +231,8 @@ const agent = new Agent({
 ```
 
 ```rust tab="Rust"
+use borril_runtime::skills::FileSkillCatalog;
+
 let agent = AgentDef::new("support")
     .model("openai/gpt-6.3-astra")
     .file_skills(&FileSkillCatalog::discover("skills")?)?;

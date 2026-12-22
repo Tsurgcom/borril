@@ -3744,8 +3744,7 @@ export class BorrilClient extends BorrilConnection {
    * This is destructive and cannot be undone. Each of the agent's sessions is deleted as
    * `instanceDelete` deletes one, with its subagents, even when no host has registered the agent.
    * Running turns end without a result. The agent's registration is kept, so a later message
-   * starts a new, empty conversation. Data that may belong to another agent whose name extends
-   * this one with a colon, such as `support:vip`, is left alone.
+   * starts a new, empty conversation.
    *
    * @param agent The agent's template id, such as `support`.
    * @returns One deletion report for each session that had data stored, ordered by instance id.

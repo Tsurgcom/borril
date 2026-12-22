@@ -241,7 +241,7 @@ For plain JavaScript, name the file `support.js` and leave out `: Record<string,
 - **`tool_fn`** turns the async function into a tool. The `///` comments on `OrderArgs` and its fields become the tool and parameter descriptions the model reads.
 - **`sqlite_file`** keeps every conversation in a SQLite file. Without it, everything stays in memory and is forgotten on exit.
 - **`AgentDef::new("support")`** names the agent. Conversations are stored under this name, so keep it stable across restarts.
-- **`providers_from_catalog`** registers every built-in provider that has credentials in the environment. Without a key for the agent's provider, `build` fails with `UnknownProvider`.
+- **`providers_from_catalog`** registers every built-in provider that has credentials in the environment. Without a key for the agent's provider, `build` fails and names the variable to set.
 - **`runtime.session`** picks the agent and the conversation, here Ana's: you choose the key, usually your own user ID. `run` sends one message and waits for the reply.
 
 </Language>

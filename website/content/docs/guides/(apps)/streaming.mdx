@@ -90,6 +90,7 @@ use std::io::Write;
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
         .sqlite_file("support.db")
         .agent(AgentDef::new("support").model("openai/gpt-6.3-astra"))
         .build()
