@@ -14,7 +14,7 @@ import {
 import { TypeTable } from "fumadocs-ui/components/type-table";
 import defaultMdxComponents from "fumadocs-ui/mdx";
 import type { MDXComponents } from "mdx/types";
-import type { ComponentProps } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { BarChart, LineChart } from "./benchmarks";
 import { ArchitectureDiagram } from "./diagrams";
 import { Mermaid } from "./mermaid";
@@ -71,6 +71,10 @@ function Tabs(props: TabsProps) {
   );
 }
 
+function Language({ children }: { only: string; children: ReactNode }) {
+  return children;
+}
+
 export function getMDXComponents(components?: MDXComponents) {
   return {
     ...defaultMdxComponents,
@@ -81,6 +85,7 @@ export function getMDXComponents(components?: MDXComponents) {
     CodeBlockTab,
     CodeBlockTabs,
     CodeBlockTabsTrigger,
+    Language,
     LineChart: LineChartCard,
     Mermaid,
     ModelSetup,
