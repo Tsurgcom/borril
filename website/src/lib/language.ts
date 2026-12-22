@@ -1,3 +1,5 @@
+import type { Folder, Node } from "fumadocs-core/page-tree";
+
 export const languages = [
   { id: "python", name: "Python" },
   { id: "typescript", name: "TypeScript" },
@@ -22,6 +24,23 @@ const referencePage = /^\/docs\/reference\/([^/]+)(\/.*)?$/;
 
 export function referenceLanguage(pathname: string): Language | undefined {
   return parseLanguage(referencePage.exec(pathname)?.[1]);
+}
+
+export function hasLanguage(url: string, language: Language) {
+  return (referenceLanguage(url) ?? language) === language;
+}
+
+function firstUrl({ index, children }: Folder) {
+  const page = index ?? children.find((node) => node.type === "page");
+  return page?.type === "page" ? page.url : "";
+}
+
+export function forLanguage(nodes: Node[], language: Language): Node[] {
+  return nodes.flatMap((node): Node[] => {
+    if (node.type !== "folder") return [node];
+    if (node.root) return hasLanguage(firstUrl(node), language) ? [node] : [];
+    return [{ ...node, children: forLanguage(node.children, language) }];
+  });
 }
 
 export function languageUrl(

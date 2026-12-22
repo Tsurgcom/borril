@@ -4,21 +4,21 @@ import {
   languageParam,
   languages,
   parseLanguage,
-  referenceLanguage,
 } from "./language";
-import { source } from "./source";
+import { languageSource, source } from "./source";
 
-export const searchServer = createFromSource(source);
+const everyLanguage = createFromSource(source);
 
 function createLanguageSearch(language: Language) {
+  const pages = languageSource(language);
   return createFromSource({
-    ...source,
+    ...pages,
     getPages: () =>
-      source.getPages().flatMap((page) => {
-        const reference = referenceLanguage(page.url);
-        if (reference && reference !== language) return [];
-        return source.getPage(page.slugs, { props: { language } }) ?? [];
-      }),
+      pages
+        .getPages()
+        .flatMap(
+          ({ slugs }) => source.getPage(slugs, { props: { language } }) ?? [],
+        ),
   });
 }
 
@@ -26,10 +26,12 @@ const languageSearch = new Map(
   languages.map(({ id }) => [id, createLanguageSearch(id)]),
 );
 
+export function searchServer(language?: Language) {
+  return (language && languageSearch.get(language)) ?? everyLanguage;
+}
+
 export function serveSearch({ request }: { request: Request }) {
-  const language = parseLanguage(
-    new URL(request.url).searchParams.get(languageParam),
-  );
-  const server = (language && languageSearch.get(language)) ?? searchServer;
-  return server.GET(request);
+  const { searchParams } = new URL(request.url);
+  const language = parseLanguage(searchParams.get(languageParam));
+  return searchServer(language).GET(request);
 }

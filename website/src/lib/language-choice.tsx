@@ -40,11 +40,17 @@ function subscribe(listener: () => void) {
 }
 
 export function setLanguage(language: Language) {
-  // biome-ignore lint/suspicious/noDocumentCookie: the Cookie Store API is missing outside secure contexts
   document.cookie = `${languageCookie}=${language}; Path=/; Max-Age=${languageCookieAge}; SameSite=Lax`;
   channel?.postMessage(language);
   change(language);
 }
+
+export const showHere = {
+  hash: true,
+  replace: true,
+  resetScroll: false,
+  hashScrollIntoView: false,
+} as const;
 
 function shownLocation({ isLoading, resolvedLocation, location }: RouterState) {
   return (isLoading && resolvedLocation) || location;

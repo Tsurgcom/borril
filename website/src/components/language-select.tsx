@@ -4,12 +4,12 @@ import type { Folder, Node, Root } from "fumadocs-core/page-tree";
 import { getLayoutTabs, type LayoutTab } from "fumadocs-ui/layouts/shared";
 import { type MouseEvent, useMemo } from "react";
 import {
+  forLanguage,
   type Language,
   languages,
   languageUrl,
-  referenceLanguage,
 } from "@/lib/language";
-import { setLanguage, useLanguage } from "@/lib/language-choice";
+import { setLanguage, showHere, useLanguage } from "@/lib/language-choice";
 
 const logos: Record<Language, string> = {
   python:
@@ -27,11 +27,6 @@ function LanguageLogo({ language }: { language: Language }) {
   );
 }
 
-function sectionUrl(folder: Folder) {
-  const page = folder.index ?? folder.children.find((n) => n.type === "page");
-  return page?.type === "page" ? page.url : "";
-}
-
 function languageFolders(section: Folder, language: Language): Folder {
   const { index, children, ...rest } = section;
   return {
@@ -44,17 +39,6 @@ function languageFolders(section: Folder, language: Language): Folder {
       ...(id === language ? { index, children } : { children: [] }),
     })),
   };
-}
-
-function forLanguage(nodes: Node[], language: Language): Node[] {
-  return nodes.flatMap((node): Node[] => {
-    if (node.type !== "folder") return [node];
-    if (!node.root) {
-      return [{ ...node, children: forLanguage(node.children, language) }];
-    }
-    const reference = referenceLanguage(sectionUrl(node));
-    return reference && reference !== language ? [] : [node];
-  });
 }
 
 function sectionsOf(nodes: Node[]): Folder[] {
@@ -104,17 +88,7 @@ export function useLanguageNavigation(pageTree: Root) {
             event.preventDefault();
             setLanguage(id);
             const [to] = url.split("?");
-            navigate(
-              to === pathname
-                ? {
-                    to,
-                    hash: true,
-                    replace: true,
-                    resetScroll: false,
-                    hashScrollIntoView: false,
-                  }
-                : { to },
-            );
+            navigate(to === pathname ? { to, ...showHere } : { to });
           },
         },
       };

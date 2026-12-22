@@ -1,6 +1,11 @@
-import { createFileRoute, Link } from "@tanstack/react-router";
+import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { DynamicCodeBlock } from "fumadocs-ui/components/dynamic-codeblock";
-import { Tab, Tabs } from "fumadocs-ui/components/tabs";
+import {
+  TabsContent,
+  TabsList,
+  TabsTrigger,
+} from "fumadocs-ui/components/tabs";
+import { Tabs } from "fumadocs-ui/components/ui/tabs";
 import { HomeLayout } from "fumadocs-ui/layouts/home";
 import type { ReactNode } from "react";
 import { BenchmarkPanel, LineChart } from "@/components/benchmarks";
@@ -11,6 +16,8 @@ import {
 } from "@/components/home-animations";
 import { InstallCommand } from "@/components/install-command";
 import { Landscape } from "@/components/landscape";
+import { languages, parseLanguage } from "@/lib/language";
+import { setLanguage, showHere, useLanguage } from "@/lib/language-choice";
 import { baseOptions } from "@/lib/layout.shared";
 import {
   appName,
@@ -166,6 +173,40 @@ function DocLink({
   );
 }
 
+function FirstAgent() {
+  const language = useLanguage();
+  const navigate = useNavigate();
+  return (
+    <Tabs
+      className="my-4 flex flex-col overflow-hidden rounded-xl border bg-fd-secondary"
+      value={language}
+      onValueChange={(value) => {
+        const picked = parseLanguage(value);
+        if (!picked) return;
+        setLanguage(picked);
+        navigate({ to: "/", ...showHere });
+      }}
+    >
+      <TabsList>
+        {languages.map(({ id, name }) => (
+          <TabsTrigger key={id} value={id}>
+            {name}
+          </TabsTrigger>
+        ))}
+      </TabsList>
+      <TabsContent value="python">
+        <DynamicCodeBlock lang="python" code={python} />
+      </TabsContent>
+      <TabsContent value="typescript">
+        <DynamicCodeBlock lang="ts" code={typescript} />
+      </TabsContent>
+      <TabsContent value="rust">
+        <DynamicCodeBlock lang="rust" code={rust} />
+      </TabsContent>
+    </Tabs>
+  );
+}
+
 function HomePage() {
   return (
     <HomeLayout {...baseOptions()}>
@@ -286,21 +327,7 @@ function HomePage() {
               <h2 className={`${heading} mb-8 text-center`}>
                 Your first agent
               </h2>
-              <Tabs
-                groupId="language"
-                persist
-                items={["Python", "TypeScript", "Rust"]}
-              >
-                <Tab value="Python">
-                  <DynamicCodeBlock lang="python" code={python} />
-                </Tab>
-                <Tab value="TypeScript">
-                  <DynamicCodeBlock lang="ts" code={typescript} />
-                </Tab>
-                <Tab value="Rust">
-                  <DynamicCodeBlock lang="rust" code={rust} />
-                </Tab>
-              </Tabs>
+              <FirstAgent />
             </div>
           </section>
         </div>

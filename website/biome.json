@@ -44,6 +44,14 @@
           "security": { "noDangerouslySetInnerHtml": "off" }
         }
       }
+    },
+    {
+      "includes": ["src/lib/language-choice.tsx"],
+      "linter": {
+        "rules": {
+          "suspicious": { "noDocumentCookie": "off" }
+        }
+      }
     }
   ],
   "assist": {

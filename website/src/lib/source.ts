@@ -3,6 +3,7 @@ import { lucideIconsPlugin } from "fumadocs-core/source/plugins/lucide-icons";
 import { metaSchema, pageSchema } from "fumadocs-core/source/schema";
 import { defineDocs } from "fumadocs-mdx/macro";
 import { z } from "zod";
+import { forLanguage, hasLanguage, type Language } from "./language";
 import { docsRoute } from "./shared";
 
 const docs = defineDocs({
@@ -36,3 +37,15 @@ export const source = loader(docs.toFumadocsSource(), {
     ],
   },
 });
+
+export function languageSource(language: Language): typeof source {
+  return {
+    ...source,
+    getPageTree: () => {
+      const tree = source.getPageTree();
+      return { ...tree, children: forLanguage(tree.children, language) };
+    },
+    getPages: () =>
+      source.getPages().filter(({ url }) => hasLanguage(url, language)),
+  };
+}
