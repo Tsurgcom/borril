@@ -386,15 +386,18 @@ export class Motion {
       const pace = target ? 2200 : 160;
       this.drift += (target - this.drift) * Math.min(1, dt / pace);
     }
-    if (!this.running || this.drift < 0.001) return;
+    if (!this.running || this.opened || this.drift < 0.001) return;
     const speed = 0.05 * Math.min(frame(this.view).altitude, radius * 0.9);
     const angle = (this.drift * speed * dt) / 1000 / radius;
     const north = Math.min(1, Math.max(0, (0.8 - this.view.lat) / 0.5));
     const lat = angle * 0.9 * north;
     const lon = (-angle * (1 - 0.55 * north)) / Math.cos(this.view.lat);
-    const views = this.flight
-      ? [this.flight.from, this.flight.to]
-      : [this.view];
+    const { flight, view: here } = this;
+    const views = !flight
+      ? [here]
+      : flight.leaving
+        ? [flight.from, flight.to]
+        : [flight.from];
     for (const view of views) {
       view.lat = clampLatitude(view.lat + lat);
       view.lon = wrap(view.lon + lon);

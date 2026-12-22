@@ -138,7 +138,7 @@ export function ChatDemo() {
         type="button"
         onClick={goOn}
         className={cn(
-          "absolute bottom-4 left-1/2 inline-flex h-10 -translate-x-1/2 items-center gap-1.5 rounded-lg border bg-fd-background px-3.5 text-sm font-medium",
+          "absolute bottom-4 left-4 inline-flex h-10 items-center sm:left-1/2 sm:-translate-x-1/2 gap-1.5 rounded-lg border bg-fd-background px-3.5 text-sm font-medium",
           quiet,
         )}
       >
