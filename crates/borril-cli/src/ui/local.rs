@@ -3,7 +3,7 @@
 use super::Ui;
 use super::approval::{approval_choices, parse_approval_mode};
 use super::commands::{LocalAction, command_spec};
-use super::help::help_lines;
+use super::help::{command_help, help_lines};
 use super::jobs::Job;
 use super::mode::Mode;
 use crate::link::Backend;
@@ -72,27 +72,19 @@ impl<W: Write> Ui<W> {
 
     pub(super) fn help(&mut self, rest: &str) {
         let cols = self.screen.cols().saturating_sub(1).max(20);
-        if !rest.trim().is_empty() {
-            let raw = rest.trim().trim_start_matches('/');
-            let lookup = raw.to_ascii_lowercase();
-            let name = if lookup == "quit" {
-                "exit"
-            } else {
-                lookup.as_str()
-            };
-            if let Some(command) = self.commands.iter().find(|c| c.name == name) {
-                let lines = help_lines(std::slice::from_ref(command), cols);
-                let end = lines
-                    .iter()
-                    .position(|line| line.text == "Keys")
-                    .unwrap_or(lines.len());
-                self.print(lines.into_iter().take(end).collect());
-                return;
-            }
-            self.say(format!("✗ unknown command /{raw}"), Tone::Error);
+        let raw = rest.trim().trim_start_matches('/');
+        if raw.is_empty() {
+            self.print(help_lines(&self.commands, cols));
             return;
         }
-        self.print(help_lines(&self.commands, cols));
+        let name = match raw.to_ascii_lowercase() {
+            quit if quit == "quit" => "exit".to_string(),
+            name => name,
+        };
+        match self.commands.iter().find(|c| c.name == name) {
+            Some(command) => self.print(command_help(&[command], cols)),
+            None => self.say(format!("✗ unknown command /{raw}"), Tone::Error),
+        }
     }
 
     pub(super) fn expand(&mut self, back: usize) {

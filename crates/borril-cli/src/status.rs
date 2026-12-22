@@ -1,10 +1,12 @@
+//! The status bar and the `/status` report, and how counts, times and costs are written.
+
+use crate::graphemes;
 use crate::sanitize::{clean_line, truncate_width};
 use crate::screen::{Line, Span};
 use crate::theme::{Hue, Style};
 use borril_kernel::state::ContextUsage;
 use borril_kernel::{ModelRef, PermissionMode};
 use borril_runtime::{InstanceInspection, MetricsSummary};
-use unicode_width::UnicodeWidthStr;
 
 /// Formats a token count compactly: `950`, `12.3k`, `1.2M`.
 pub fn tokens(n: u64) -> String {
@@ -445,7 +447,10 @@ pub fn bar(info: &Bar, width: usize) -> Line {
         parts.push((KEEP_SUBAGENTS, Span::new(text, Style::hue(Hue::Accent))));
     }
     let fits = |parts: &[(u8, Span)]| {
-        let text: usize = parts.iter().map(|(_, s)| s.text.width()).sum();
+        let text: usize = parts
+            .iter()
+            .map(|(_, part)| graphemes::width(&part.text))
+            .sum();
         text + parts.len().saturating_sub(1) * 3 <= width
     };
     while !fits(&parts) && parts.len() > 1 {
@@ -457,30 +462,19 @@ pub fn bar(info: &Bar, width: usize) -> Line {
             .unwrap_or(0);
         parts.remove(worst);
     }
-    if parts.is_empty() {
-        return Line::styled(Vec::new());
+    if let [(_, only)] = &mut parts[..]
+        && graphemes::width(&only.text) > width
+    {
+        only.text = truncate_width(&only.text, width);
     }
-    if parts.len() == 1 && parts[0].1.text.width() > width {
-        parts[0].1.text = truncate_width(&parts[0].1.text, width);
-    }
-    let mut spans = Vec::with_capacity(parts.len() * 2 - 1);
-    for (i, (_, span)) in parts.into_iter().enumerate() {
-        if i > 0 {
+    let mut spans = Vec::with_capacity(parts.len() * 2);
+    for (_, span) in parts {
+        if !spans.is_empty() {
             spans.push(Span::new(" · ", muted));
         }
         spans.push(span);
     }
-    let mut line = Line::styled(spans);
-    if line.text.width() > width {
-        let text = truncate_width(&line.text, width);
-        if line.spans.len() == 1 {
-            line.spans[0].text = text.clone();
-            line.text = text;
-        } else {
-            line = Line::styled(vec![Span::new(text, Style::default())]);
-        }
-    }
-    line
+    Line::styled(spans)
 }
 
 #[cfg(test)]
