@@ -82,12 +82,35 @@ class PythonReferenceTests(unittest.TestCase):
                 value = reference.annotation(written)
                 self.assertEqual(reference.type_link(value, "Agent"), shown)
 
+    def test_attributes_set_in_init_have_types(self):
+        found = bodies()
+        for name, field, cell in (
+            ("Session", "template_id", "`str`"),
+            ("Command", "skill_id", r"`str \| None`"),
+            ("Repl", "total_cost", "[`Cost`](ref:Cost)"),
+            ("BorrilTurnError", "code", "`str`"),
+            ("BorrilDailyLimitError", "spent_usd", "`float`"),
+        ):
+            with self.subTest(name):
+                self.assertIn(f"| `{field}` | {cell} |", found[name])
+
+    def test_code_is_kept_as_it_is_written(self):
+        for code in ('`{"a",\n"b"}`', "`` {`a`} ``"):
+            with self.subTest(code):
+                self.assertEqual(reference.prose(code), code)
+
+    def test_a_generator_shows_what_it_yields(self):
+        self.assertIn(
+            "**Yields** [`BorrilEvent`](ref:BorrilEvent)",
+            bodies()["BorrilClient.dispatch_stream"],
+        )
+
     def test_every_public_name_has_an_entry(self):
         entries = reference.build()["entries"]
         keys = [entry["key"] for entry in entries]
         self.assertEqual(sorted(keys), sorted(reference.NAMES))
         for entry in entries:
             with self.subTest(entry["key"]):
-                self.assertNotIn("<factory>", entry["body"])
+                self.assertNotRegex(entry["body"], "<factory>|<object ")
                 self.assertIn(entry["key"].partition(".")[0], reference.sdk.__all__)
         self.assertIn("SkillSource = Skill | str", bodies()["Agent"])

@@ -22,6 +22,12 @@ MODULES = {
     path.name: ast.parse(path.read_text()).body
     for path in sorted(Path(sdk.__file__).parent.glob("*.py"))
 }
+CLASSES = {
+    node.name: node.body
+    for body in MODULES.values()
+    for node in body
+    if isinstance(node, ast.ClassDef)
+}
 ALIASES = {
     node.targets[0].id: node.value
     for body in MODULES.values()
@@ -55,7 +61,7 @@ NAMES = set(public_names())
 
 
 def prose(value):
-    parts = re.split(r"(```[\s\S]*?```|``[^`\n]*``|`[^`\n]+`)", value)
+    parts = re.split(r"(```[\s\S]*?```|``[^\n]+?``|`(?:[^`\n]|\n(?!\n))+`)", value)
     for i in range(0, len(parts), 2):
         parts[i] = (
             parts[i].replace("{", "&#123;").replace("}", "&#125;").replace("<", "&lt;")
@@ -145,7 +151,7 @@ def literal(value):
         return value.__name__
     if isinstance(value, str):
         return json.dumps(value, ensure_ascii=False)
-    return repr(value)
+    return "..." if type(value) is object else repr(value)
 
 
 def signature(obj):
@@ -222,6 +228,50 @@ def field_type(obj, name):
         found = inspect.get_annotations(cls).get(name)
         if found is not None:
             return found
+    return assigned_type(obj, name)
+
+
+def parameter_types(function):
+    arguments = [*function.args.args, *function.args.kwonlyargs]
+    return {
+        a.arg: ast.unparse(a.annotation).strip("'") for a in arguments if a.annotation
+    }
+
+
+def value_type(value, parameters):
+    """Works out the type of a value `__init__` stores, or `EMPTY` if unsure."""
+    if isinstance(value, ast.JoinedStr):
+        return "str"
+    if isinstance(value, ast.Constant) and value.value is not None:
+        return type(value.value).__name__
+    if isinstance(value, ast.Name):
+        return parameters.get(value.id, EMPTY)
+    if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+        return value.func.id if value.func.id[0].isupper() else EMPTY
+    if isinstance(value, ast.Attribute) and isinstance(value.value, ast.Name):
+        owner = getattr(sdk, parameters.get(value.value.id, ""), None)
+        return field_type(owner, value.attr) if inspect.isclass(owner) else EMPTY
+    if isinstance(value, ast.BoolOp) and isinstance(value.op, ast.Or):
+        first = value_type(value.values[0], parameters)
+        return EMPTY if first is EMPTY else re.sub(r"^Optional\[(.*)\]$", r"\1", first)
+    return EMPTY
+
+
+def assigned_type(obj, name):
+    """Finds the type of an attribute that only `__init__` assigns."""
+    body = CLASSES.get(getattr(obj, "__name__", None), [])
+    for function in body:
+        if getattr(function, "name", None) != "__init__":
+            continue
+        parameters = parameter_types(function)
+        for node in ast.walk(function):
+            targets = getattr(node, "targets", [getattr(node, "target", None)])
+            if not any(ast.unparse(t) == f"self.{name}" for t in targets if t):
+                continue
+            if isinstance(node, ast.AnnAssign):
+                return ast.unparse(node.annotation)
+            if isinstance(node, ast.Assign):
+                return value_type(node.value, parameters)
     return EMPTY
 
 
@@ -249,7 +299,9 @@ def table(name, obj, sig, section, body, parameters):
                 if in_signature
                 else field_type(obj, field)
             )
-            cell = type_link(value, name) if value else "—"
+            if not value:
+                raise ValueError(f"the type of {field} is unknown; annotate it")
+            cell = type_link(value, name)
         cells = [f"`{key}`", cell, description]
         rows.append("| " + " | ".join(c.replace("|", r"\|") for c in cells) + " |")
     return "\n".join(rows) if len(rows) > 2 else ""
@@ -313,7 +365,10 @@ def render(name):
         elif label in ("Note", "Examples"):
             output.append(("**Note** " if label == "Note" else "") + prose(body))
         else:
-            link = type_link(annotation(sig.return_annotation), name) if sig else ""
+            result = annotation(sig.return_annotation) if sig else ""
+            if label == "Yields":
+                result = re.sub(r"^\w+\[(.*), None\]$", r"\1", result)
+            link = type_link(result, name) if result else ""
             start = f"{link}: " if "](ref:" in link else ""
             output.append(f"**{label}** {start}{prose(body)}")
     if sig:

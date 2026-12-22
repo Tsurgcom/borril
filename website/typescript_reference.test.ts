@@ -1,8 +1,16 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  globSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { getTableOfContents } from "fumadocs-core/content/toc";
 import { buildPages, buildPython, buildTypeScript } from "./sdk_reference";
 import { readTypeScript } from "./typescript_reference";
 
@@ -310,6 +318,105 @@ test("a public name without a doc comment stops the build", async () => {
       new RegExp(`${name} has no doc comment`),
     );
   }
+});
+
+test("a member without a heading comes before a type nested in its class", async () => {
+  const [page = ""] = await build(
+    SOURCE,
+    "---\ntitle: Client\n---\n\n## `Client`\n\n### `SendOptions`\n",
+  );
+  assert.deepEqual(headings(page).slice(0, 5), [
+    "## `Client`",
+    "### `Client.send()`",
+    "### `Client.close()`",
+    "### `Client.either()`",
+    "### `SendOptions`",
+  ]);
+});
+
+test("code in a doc comment is kept as it is written", async () => {
+  const [page = ""] = await build(
+    SOURCE.replace(
+      "How to send it.",
+      "Such as `` { a: `b` } `` and `{ c,\n   *   d }`.",
+    ).replace("Closes the client.", "Closes `{ e,\n   * f }`."),
+    CLIENT,
+  );
+  includes(page, "Such as `` { a: `b` } `` and `{ c, d }`.", "`{ e,\nf }`");
+});
+
+test("options picked from another type keep their types", async () => {
+  const [page = ""] = await build(
+    `${SOURCE}
+/** A job. */
+export interface Job {
+  /** Does the work. */
+  run(input: string): number;
+}
+
+/** Part of a job. */
+export interface JobPart extends Pick<Job, "run"> {}
+
+/**
+ * Starts a job.
+ *
+ * @param part The job.
+ */
+export function start(part: JobPart): void {}
+`,
+    CLIENT,
+  );
+  includes(
+    page,
+    "| `part.run` | `(input: string) => number` | Does the work. |",
+  );
+});
+
+test("an option without a description stops the build", async () => {
+  await assert.rejects(
+    build(
+      SOURCE.replace(
+        "options: SendOptions = {}",
+        "options: SendOptions & { retry?: boolean } = {}",
+      ),
+      CLIENT,
+    ),
+    /Client\.send: options\.retry has no description/,
+  );
+});
+
+test("links to the SDK references point at headings", async () => {
+  const pages = {
+    python: await buildPython(),
+    typescript: await buildTypeScript(),
+  };
+  const anchors = new Set<string>();
+  for (const [language, built] of Object.entries(pages)) {
+    for (const [file, content] of Object.entries(built)) {
+      const page = `/docs/reference/${language}/${file.replace(".mdx", "")}`;
+      for (const { url } of getTableOfContents(content)) {
+        anchors.add(page + url);
+      }
+    }
+  }
+  const files = [
+    ...globSync("content/docs/**/*.mdx", { cwd: import.meta.dirname }),
+    ...globSync("../skills/**/*.md", { cwd: import.meta.dirname }),
+  ].map((file) => readFileSync(join(import.meta.dirname, file), "utf8"));
+  const built = Object.values(pages).flatMap((page) => Object.values(page));
+  const links = new Set(
+    [...files, ...built].flatMap(
+      (content) =>
+        content.match(
+          /\/docs\/reference\/(?:python|typescript)\/[\w-]+#[\w-]+/g,
+        ) ?? [],
+    ),
+  );
+  assert.ok(links.size > 0);
+  assert.deepEqual(
+    [...links].filter((link) => !anchors.has(link)),
+    [],
+  );
 });
 
 test("every page of the SDK references has resolved content", async () => {

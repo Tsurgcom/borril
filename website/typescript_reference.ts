@@ -3,6 +3,7 @@ import {
   isClassDeclaration,
   isConstructorDeclaration,
   isInterfaceDeclaration,
+  isMethodSignatureDeclaration,
   isTypeAliasDeclaration,
   isVariableDeclaration,
   type Node,
@@ -252,10 +253,9 @@ class Reader {
     const node = await this.node(symbol);
     if (!node) return undefined;
     const optional = (symbol.flags & SymbolFlags.Optional) !== 0;
-    const { type, initializer, parameters } = node as Node & {
+    const { type, initializer } = node as Node & {
       type?: Node;
       initializer?: Node;
-      parameters?: readonly Node[];
     };
     let text: string;
     if (mapped || (!type && !initializer)) {
@@ -268,8 +268,8 @@ class Reader {
       if (optional) text = text.replace(/ \| undefined$/, "");
     } else {
       text = oneLine((type ?? initializer)?.getText() ?? "");
-      if (symbol.flags & SymbolFlags.Method) {
-        const list = (parameters ?? []).map((p) => oneLine(p.getText()));
+      if (isMethodSignatureDeclaration(node)) {
+        const list = node.parameters.map((p) => oneLine(p.getText()));
         text = `(${list.join(", ")}) => ${text}`;
       }
     }
@@ -774,7 +774,9 @@ class Renderer {
 
   prose(text: string): string {
     return text
-      .split(/(```[\s\S]*?```|`[^`\n]+`|\{@link [\w.]+\})/)
+      .split(
+        /(```[\s\S]*?```|``[^\n]+?``|`(?:[^`\n]|\n(?!\n))+`|\{@link [\w.]+\})/,
+      )
       .map((part, index) => {
         if (index % 2 === 0) {
           return part
@@ -838,10 +840,10 @@ class Renderer {
         const path = `${name}.${field.name}`;
         known.add(path);
         const text = doc.params.get(path) ?? field.doc;
-        if (text === "" && doc.params.get(name) === undefined) {
+        if (text === "") {
           throw new Error(`${key}: ${path} has no description`);
         }
-        if (text !== "") rows.push({ ...field, name: path, doc: text });
+        rows.push({ ...field, name: path, doc: text });
       }
     }
     for (const name of doc.params.keys()) {
@@ -885,8 +887,11 @@ class Renderer {
     const blocks = overloads.map((overload) => {
       const rows = this.parameterRows(key, overload).filter((row) => {
         const [parameter, field] = row.name.split(".");
-        const id = `${field ?? parameter} ${row.type} ${row.doc}`;
-        const repeated = field !== undefined && shown.has(id);
+        const id = `${field ?? parameter} ${row.type}`;
+        const repeated =
+          field !== undefined &&
+          shown.has(id) &&
+          !overload.doc.params.has(row.name);
         shown.add(id);
         return !repeated;
       });
