@@ -11,12 +11,14 @@ from test_tools_and_skills import text_reply, tool_use
 
 from borril import (
     Agent,
+    BorrilClient,
     BorrilRpcError,
     Command,
     Proactive,
     ProviderSpec,
     Reply,
     TimeSettings,
+    TurnStream,
     command,
     tool,
 )
@@ -343,6 +345,39 @@ class TestUndoRedoEdit(unittest.IsolatedAsyncioTestCase):
         last = json.dumps(mock.seen_bodies[-1])
         self.assertIn("edited question", last)
         self.assertNotIn("first question", last)
+
+
+class TestCancelDuringAReconnect(unittest.IsolatedAsyncioTestCase):
+    async def test_a_cancel_is_sent_though_the_connection_is_down(self) -> None:
+        async def cancel(stream: TurnStream) -> None:
+            await stream.cancel()
+
+        async def interrupt(stream: TurnStream) -> None:
+            task = asyncio.ensure_future(stream.__anext__())
+            await asyncio.sleep(0)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            await asyncio.sleep(0)
+
+        for stop in (cancel, interrupt):
+            with self.subTest(stop.__name__):
+                client = BorrilClient("/nonexistent.sock")
+                calls: list[tuple[str, dict]] = []
+
+                async def rpc(method: str, params: dict, **_: object) -> dict:
+                    calls.append((method, params))
+                    return {"turn_id": "t1", "cancelled": True}
+
+                client._rpc = rpc  # type: ignore[method-assign]
+                stream = TurnStream(client, "a:u", port_id="chat", payload={})
+                await stream._ensure_started()
+                self.assertIsNone(client._writer)
+                await stop(stream)
+                self.assertEqual(
+                    [params["turn_id"] for name, params in calls if "cancel" in name],
+                    ["t1"],
+                )
 
 
 if __name__ == "__main__":

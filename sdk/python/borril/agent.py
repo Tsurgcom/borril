@@ -282,11 +282,7 @@ class TurnStream:
             await self._send_cancel()
 
     async def _send_cancel(self) -> None:
-        if (
-            self.turn_id is not None
-            and self._client._writer is not None
-            and not self._client._closing
-        ):
+        if self.turn_id is not None and not self._client._closing:
             try:
                 await self._client.cancel(
                     self._instance_id, scope=self._cancel_scope, turn_id=self.turn_id
@@ -431,17 +427,7 @@ class TurnStream:
             self._closed = True
             if not self._terminal_seen and not self._cancelled:
                 self._cancelled = True
-                if (
-                    self.turn_id is not None
-                    and self._client._writer is not None
-                    and not self._client._closing
-                ):
-                    try:
-                        asyncio.get_running_loop().create_task(
-                            self._client.cancel(self._instance_id, turn_id=self.turn_id)
-                        )
-                    except RuntimeError:
-                        pass
+                asyncio.get_running_loop().create_task(self._send_cancel())
             await self._cleanup_slot()
             raise
         except BaseException:
