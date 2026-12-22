@@ -155,7 +155,13 @@ class Pages {
       this.found.get(this.entries.get(owner)) ??
       this.sections.find(({ page }) => page === fallback);
     if (!parent) throw new Error(`There is no page for ${entry.key}`);
-    this.insert(this.after(parent), entry, {
+    const end = this.after(parent);
+    const nested = this.sections.findIndex(
+      (section, index) =>
+        index > this.sections.indexOf(parent) && section.entry !== undefined,
+    );
+    const isNested = owner !== "" && nested !== -1 && nested < end;
+    this.insert(isNested ? nested : end, entry, {
       page: parent.page,
       depth: Math.max(parent.depth + 1, 2),
     });

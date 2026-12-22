@@ -9,29 +9,17 @@ Most applications only touch `ProviderSpec`, the enums, `ResumeDecision`, `Conte
 
 ### `ProviderSpec`
 
-#### `ProviderSpec.scripted()`
-
-#### `ProviderSpec.to_wire()`
-
 ### `ModelRef`
-
-#### `ModelRef.to_wire()`
 
 ### `ModelPolicy`
 
-#### `ModelPolicy.to_wire()`
-
 ### `ModelPricing`
-
-#### `ModelPricing.to_wire()`
 
 ### `ReasoningEffort`
 
 ## Limits and spend
 
 ### `BudgetPolicy`
-
-#### `BudgetPolicy.to_wire()`
 
 ### `UNLIMITED`
 
@@ -40,8 +28,6 @@ Most applications only touch `ProviderSpec`, the enums, `ResumeDecision`, `Conte
 ### `Profile`
 
 ### `DailySpend`
-
-#### `DailySpend.from_wire()`
 
 ## Permissions
 
@@ -55,75 +41,29 @@ Most applications only touch `ProviderSpec`, the enums, `ResumeDecision`, `Conte
 
 ### `ContentPart`
 
-#### `ContentPart.from_text()`
-
-#### `ContentPart.image_file()`
-
-#### `ContentPart.image_bytes()`
-
-#### `ContentPart.document_file()`
-
-#### `ContentPart.document_bytes()`
-
-#### `ContentPart.audio_file()`
-
-#### `ContentPart.audio_bytes()`
-
-#### `ContentPart.image_url()`
-
-#### `ContentPart.pdf_file()`
-
-#### `ContentPart.to_wire()`
-
-## Tools
+## Tool concurrency
 
 ### `Concurrency`
-
-#### `Concurrency.resource_keyed()`
 
 ## Suspending and resuming
 
 ### `ResumeDecision`
 
-#### `ResumeDecision.approve()`
-
-#### `ResumeDecision.approve_for_session()`
-
-#### `ResumeDecision.reject()`
-
-#### `ResumeDecision.edit()`
-
-#### `ResumeDecision.answer()`
-
-#### `ResumeDecision.approve_plan()`
-
-#### `ResumeDecision.to_wire()`
-
 ### `ResumeResult`
 
-#### `ResumeResult.from_wire()`
-
 ### `SuspendResult`
-
-#### `SuspendResult.to_wire()`
 
 ### `OnSteerPolicy`
 
 ### `CancelResult`
 
-#### `CancelResult.from_wire()`
-
 ## Session state
 
-Each class in this section is frozen and built from the daemon's reply by its `from_wire(raw)` classmethod.
+The SDK builds these from the daemon's replies.
 
 ### `InstanceInspection`
 
-#### `InstanceInspection.from_wire()`
-
 ### `InstanceState`
-
-#### `InstanceState.from_wire()`
 
 ### `UsageSummary`
 
@@ -133,39 +73,19 @@ Each class in this section is frozen and built from the daemon's reply by its `f
 
 ### `EventRecord`
 
-#### `EventRecord.from_wire()`
-
-#### `EventRecord.ends_turn`
-
 ### `EventPage`
-
-#### `EventPage.from_wire()`
-
-#### `EventPage.next_cursor`
 
 ### `HistoryPage`
 
-#### `HistoryPage.from_wire()`
-
 ### `WatchEvent`
-
-#### `WatchEvent.from_wire()`
 
 ### `NotebookConfig`
 
-#### `NotebookConfig.to_wire()`
-
 ### `NotebookDoc`
-
-#### `NotebookDoc.from_wire()`
 
 ### `NotebookEntry`
 
-#### `NotebookEntry.from_wire()`
-
 ### `NotebookUsage`
-
-#### `NotebookUsage.from_wire()`
 
 ## Templates and gates
 
@@ -173,31 +93,17 @@ Most applications use `Agent(...)`, which builds these for you.
 
 ### `Template`
 
-#### `Template.to_wire()`
-
 ### `Port`
-
-#### `Port.to_wire()`
 
 ### `StreamMode`
 
 ### `CoreProfileSchema`
 
-#### `CoreProfileSchema.to_wire()`
-
 ### `CoreProfileSlot`
-
-#### `CoreProfileSlot.to_wire()`
 
 ### `GateContext`
 
 ### `GateResult`
-
-#### `GateResult.pass_()`
-
-#### `GateResult.fail()`
-
-#### `GateResult.to_wire()`
 
 ## Errors
 
@@ -214,8 +120,6 @@ Most applications use `Agent(...)`, which builds these for you.
 ### `BorrilDailyLimitError`
 
 ### `BorrilConfirmationRequired`
-
-#### `BorrilConfirmationRequired.confirm()`
 
 ### `BorrilConnectionLost`
 

@@ -33,10 +33,6 @@ To render a stream, see [Stream a turn](/docs/guides/streaming). For how live an
 
 ### `ToolResult`
 
-#### `ToolResult.output`
-
-#### `ToolResult.to_wire()`
-
 ## Turn progress
 
 ### `Retrying`
@@ -57,9 +53,9 @@ To render a stream, see [Stream a turn](/docs/guides/streaming). For how live an
 
 ### `Suspended`
 
-#### `Suspended.dialog`
+## Replies
 
-## `TurnReply`
+### `TurnReply`
 
 ## Usage and cost
 
@@ -67,11 +63,7 @@ To render a stream, see [Stream a turn](/docs/guides/streaming). For how live an
 
 ### `Usage`
 
-#### `Usage.from_wire()`
-
 ### `Cost`
-
-#### `Cost.from_wire()`
 
 ## Wire events
 
@@ -82,17 +74,3 @@ These are for code that reads events from `BorrilClient` instead of `Session.str
 ### `TOOL_DETAIL_TYPES`
 
 ### `BorrilEvent`
-
-#### `BorrilEvent.cost`
-
-#### `BorrilEvent.event_seq`
-
-#### `BorrilEvent.durable`
-
-#### `BorrilEvent.is_terminal`
-
-#### `BorrilEvent.reasoning_delta`
-
-#### `BorrilEvent.text_delta`
-
-#### `BorrilEvent.usage`

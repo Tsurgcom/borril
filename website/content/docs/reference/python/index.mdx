@@ -41,5 +41,5 @@ from borril import Agent, ProviderSpec, tool
 
 - Parameters after `*` are keyword-only.
 - `Limit` is a number, `UNLIMITED` or `None`, and `MoneyLimit` is the same in dollars. `None` leaves the value to the daemon's profile.
-- `await` the methods marked `async def`, and read an `AsyncIterator` or a `TurnStream` with `async for`.
+- `await` the methods marked `async def`, and read an `AsyncGenerator` or a `TurnStream` with `async for`.
 - An instance ID is written `template_id:key`, such as `support:user-42`.

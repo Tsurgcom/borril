@@ -11,19 +11,7 @@ The [Tools guide](/docs/guides/tools) walks through writing one. [Tools in Conce
 
 ## `Tool`
 
-### `Tool.approval`
-
-### `Tool.invoke()`
-
-### `Tool.validate_and_coerce()`
-
 ## `ToolContext`
-
-### `ToolContext.heartbeat()`
-
-### `ToolContext.session_key`
-
-### `ToolContext.suspend()`
 
 ## `ToolArgumentError`
 
@@ -33,10 +21,4 @@ The [Tools guide](/docs/guides/tools) walks through writing one. [Tools in Conce
 
 ## `Permission`
 
-<Callout type="warn" title="Tools that write memory">
-  Declare them mutating, with an `EXCLUSIVE` or `resource_keyed` concurrency, and use `ASK_IF_MUTATING` or `ASK`. The daemon refuses a memory write from a call that was not reviewed or allowed.
-</Callout>
-
 ## `ToolGroup`
-
-### `ToolGroup.tool()`

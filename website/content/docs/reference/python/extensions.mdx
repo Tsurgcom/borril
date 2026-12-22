@@ -11,6 +11,7 @@ These classes extend what an agent knows and can do beyond its own tools. Pass e
 | `Plugin`, `McpServer`, `WasmPlugin` | `plugins` |
 | `Command` | `commands` |
 | `CustomPrompt` | `base_prompt` or `environment` |
+| `Sandbox` | `sandbox` |
 
 For how to use them, see the [Skills, commands and hooks](/docs/guides/skills), [Plugins](/docs/guides/plugins), [WebAssembly plugins](/docs/guides/wasm-plugins), [Coding agents](/docs/guides/coding-agents) and [Subagents](/docs/guides/subagents) guides.
 
@@ -26,14 +27,6 @@ Registering a changed skill under the same name, for example after editing its `
 - A session already loaded in the daemon keeps the versions it loaded with until it hibernates.
 - Instructions the model already loaded with `load_skill` stay in the conversation as they were.
 - A pinned skill is part of the prompt prefix, so a session first sees its new version when it loads again after hibernating. Earlier messages are never rewritten, but that one request can't reuse the cached prefix.
-
-#### `Skill.discover()`
-
-#### `Skill.from_path()`
-
-#### `Skill.sha256`
-
-#### `Skill.to_wire()`
 
 ## Plugins
 
@@ -52,29 +45,13 @@ plugins/notes/
   `plugin.py` is imported as a regular module, so it runs with the host's permissions.
 </Callout>
 
-#### `Plugin.to_wire()`
-
 ### `McpServer`
 
-#### `McpServer.plugin_name`
-
-#### `McpServer.to_wire()`
-
 ### `WasmPlugin`
-
-#### `WasmPlugin.to_wire()`
 
 ## Commands
 
 ### `Command`
-
-#### `Command.prompt()`
-
-#### `Command.skill()`
-
-#### `Command.ui()`
-
-#### `Command.to_wire()`
 
 ### `command()`
 
@@ -82,11 +59,11 @@ plugins/notes/
 
 ### `CommandResult`
 
-## `CustomPrompt`
+## Prompts
+
+### `CustomPrompt`
 
 ## `Sandbox`
-
-### `Sandbox.to_args()`
 
 ## Subagents
 
