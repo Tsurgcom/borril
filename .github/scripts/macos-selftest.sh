@@ -68,11 +68,11 @@ tag=${name#borril-}
 tag=${tag%-darwin-*}
 bin=$work/$name/bin
 
-if [ "$arch" = arm64 ]; then
+if [ "$arch" = amd64 ] && ! codesign -d "$bin/borril" 2>/dev/null; then
+	skip "code signature" "this Intel build is unsigned, which Intel Macs allow"
+else
 	check "borril and borrild carry a valid ad-hoc signature" sh -c \
 		'codesign --verify --strict "$1/borril" && codesign --verify --strict "$1/borrild"' sh "$bin"
-else
-	skip "code signature" "the Intel build is unsigned, which Intel Macs allow"
 fi
 check "borril --version runs" "$bin/borril" --version
 check "borrild --version runs" "$bin/borrild" --version

@@ -1,0 +1,75 @@
+name: macOS binaries
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The commit or branch to build
+        default: master
+        type: string
+      tag:
+        description: The tag the archives are named after
+        default: v0.0.0-test
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.arch }})
+    if: ${{ !github.event.repository.private }}
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: amd64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      ARCH: ${{ matrix.arch }}
+      TAG: ${{ inputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.12.5"
+
+      - name: Setup Python 3.12
+        run: |
+          uv python install 3.12
+          dirname "$(uv python find 3.12)" >> "$GITHUB_PATH"
+
+      - name: Build and package
+        run: .github/scripts/macos-build.sh "$ARCH" "$TAG" "$RUNNER_TEMP/dist"
+
+      - name: Test the installer, wheel, agent turn and sandbox on this Mac
+        run: |
+          .github/scripts/macos-bundle.sh "$RUNNER_TEMP/dist" "$RUNNER_TEMP/bundle.tar.gz"
+          tar -xzf "$RUNNER_TEMP/bundle.tar.gz" -C "$RUNNER_TEMP"
+          sh "$RUNNER_TEMP/borril-macos-selftest/selftest.sh"
+
+      - name: Upload the archive
+        uses: actions/upload-artifact@v7
+        with:
+          name: binaries-darwin-${{ matrix.arch }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error

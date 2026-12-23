@@ -148,26 +148,13 @@ jobs:
           tags: sha-${{ needs.gate.outputs.short }} nightly
 
   macos-binaries:
-    name: macOS binaries (${{ matrix.arch }})
+    name: macOS binaries
     needs: gate
     if: needs.gate.outputs.new == 'true'
-    strategy:
-      matrix:
-        arch: [arm64, amd64]
-    runs-on: ${{ fromJSON(needs.gate.outputs.runner) }}
-    timeout-minutes: 90
-    steps:
-      - name: Checkout the commit CI passed
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.gate.outputs.sha }}
-          clean: false
-
-      - name: Cross-build and package
-        uses: ./.github/actions/macos-binaries
-        with:
-          arch: ${{ matrix.arch }}
-          tag: ${{ needs.gate.outputs.tag }}
+    uses: ./.github/workflows/macos.yml
+    with:
+      ref: ${{ needs.gate.outputs.sha }}
+      tag: ${{ needs.gate.outputs.tag }}
 
   github-release:
     name: GitHub pre-release

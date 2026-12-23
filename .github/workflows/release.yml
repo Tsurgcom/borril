@@ -71,24 +71,12 @@ jobs:
           tag: ${{ needs.gate.outputs.tag }}
 
   macos-binaries:
-    name: macOS binaries (${{ matrix.arch }})
+    name: macOS binaries
     needs: [gate, ci]
-    strategy:
-      matrix:
-        arch: [arm64, amd64]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
-    timeout-minutes: 90
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v7
-        with:
-          clean: false
-
-      - name: Cross-build and package
-        uses: ./.github/actions/macos-binaries
-        with:
-          arch: ${{ matrix.arch }}
-          tag: ${{ needs.gate.outputs.tag }}
+    uses: ./.github/workflows/macos.yml
+    with:
+      ref: ${{ github.sha }}
+      tag: ${{ needs.gate.outputs.tag }}
 
   image:
     name: Image (${{ matrix.arch }})

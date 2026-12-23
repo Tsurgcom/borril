@@ -92,7 +92,7 @@ Credential masking, secret-flow checks, sandboxed commands, project tools and ch
 - [Python runs in a pure-Rust interpreter with no host access](secrets-and-sandbox.md#python-runs-in-a-pure-rust-interpreter-with-no-host-access)
 - [Each Python call runs in a killable worker process](secrets-and-sandbox.md#each-python-call-runs-in-a-killable-worker-process)
 - [macOS uses Seatbelt for project commands and has no `sandbox` plugin](secrets-and-sandbox.md#macos-uses-seatbelt-for-project-commands-and-has-no-sandbox-plugin)
-- [macOS binaries are linked on Linux against stubs we write](secrets-and-sandbox.md#macos-binaries-are-linked-on-linux-against-stubs-we-write)
+- [macOS binaries are built and tested on hosted Macs](secrets-and-sandbox.md#macos-binaries-are-built-and-tested-on-hosted-macs)
 
 ## [Prompts and tools](tools-and-prompts.md)
 
