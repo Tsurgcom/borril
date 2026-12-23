@@ -417,6 +417,7 @@ async fn approvals_ask_drops_the_accept_edits_rules_and_says_so() {
         move |on| record.lock().unwrap().push(on),
     ));
     ui.on_ready(crate::ui::Ready {
+        clients: Default::default(),
         backend: crate::link::Backend::Local(runtime.clone()),
         template_id: "chat".into(),
         who: crate::identity::Who {
@@ -477,6 +478,7 @@ async fn read_only_connect_is_refused_without_mutation() {
     ui.history_path = Some(history.clone());
     ui.pending.push_back(Action::Submit("/connect".into()));
     ui.on_ready(crate::ui::Ready {
+        clients: Default::default(),
         backend: crate::link::Backend::Local(runtime.clone()),
         template_id: "chat".into(),
         who: crate::identity::Who {
@@ -525,6 +527,7 @@ async fn pending_connect_before_ready_requests_the_connect_flow() {
     let (mut ui, _) = test_ui(Output::Plain, 24);
     ui.pending.push_back(Action::Submit("/connect".into()));
     ui.on_ready(crate::ui::Ready {
+        clients: Default::default(),
         backend: crate::link::Backend::Local(runtime),
         template_id: "chat".into(),
         who: crate::identity::Who {
@@ -555,6 +558,7 @@ async fn lines_typed_before_ready_never_answer_a_dialog_they_did_not_see() {
     ui.pending.push_back(Action::Submit("y".into()));
     ui.pending.push_back(Action::Queue("later".into()));
     ui.on_ready(crate::ui::Ready {
+        clients: Default::default(),
         backend: crate::link::Backend::Local(runtime),
         template_id: "chat".into(),
         who: crate::identity::Who {

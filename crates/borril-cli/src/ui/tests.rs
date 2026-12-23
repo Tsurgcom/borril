@@ -239,6 +239,7 @@ fn ada(writable: bool) -> crate::identity::Who {
 fn ready(runtime: &borril_runtime::BorrilRuntime, writable: bool) -> super::Ready {
     super::Ready {
         backend: crate::link::Backend::Local(runtime.clone()),
+        clients: Default::default(),
         template_id: "chat".into(),
         who: ada(writable),
         db: ":memory:".into(),
@@ -276,6 +277,7 @@ fn test_ui_with_jobs(
         accept_edits: None,
         secrets: crate::mention::SecretFiles::default(),
         hand_off: HandOff::new(),
+        opened: super::Opened::default(),
         capabilities: crate::terminfo::Capabilities::default(),
         tmux: false,
     };

@@ -114,7 +114,13 @@ pub fn table(rows: &[InstanceInspection], now_ms: u64) -> Vec<String> {
                 .map_or_else(|| "-".into(), |p| clean_line(&p.kind)),
         ]);
     }
-    let widths: Vec<usize> = (0..header.len())
+    aligned(&cells)
+}
+
+/// Pads the cells of each row so the columns line up.
+pub(crate) fn aligned(cells: &[Vec<String>]) -> Vec<String> {
+    let columns = cells.first().map_or(0, Vec::len);
+    let widths: Vec<usize> = (0..columns)
         .map(|c| {
             cells
                 .iter()

@@ -18,6 +18,8 @@ use tokio_util::sync::CancellationToken;
 pub struct Ready {
     /// The process that runs the agent: this one, or the one this terminal attached to.
     pub backend: Backend,
+    /// Counts the terminals attached to this process, when it runs the agent.
+    pub clients: borrild::attach::AttachedClients,
     /// Template of the agent.
     pub template_id: String,
     /// The user whose agent to open, and whether it may be written to.
@@ -100,11 +102,37 @@ pub struct UiOptions {
     pub secrets: mention::SecretFiles,
     /// Marks when the terminal is handed to `/connect` or an external editor.
     pub hand_off: HandOff,
+    /// Called once the agent is ready.
+    pub opened: Opened,
     /// What the terminal can draw: its character set, colour depth and background.
     pub capabilities: crate::terminfo::Capabilities,
     /// Whether the terminal is a tmux pane. tmux ignores the clipboard sequence programs
     /// write unless its `set-clipboard` is `on`, so copied text goes through `tmux` itself.
     pub tmux: bool,
+}
+
+type OnReady = dyn Fn(&Ready) -> bool + Send + Sync;
+
+/// What to do with the agent once it is ready, beside showing it.
+#[derive(Clone, Default)]
+pub struct Opened(Option<Arc<OnReady>>);
+
+impl Opened {
+    /// Calls `then` when the agent is ready. It returns whether this process can go on
+    /// running the agent without the terminal.
+    pub fn new(then: impl Fn(&Ready) -> bool + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(then)))
+    }
+
+    pub(super) fn call(&self, ready: &Ready) -> bool {
+        self.0.as_ref().is_some_and(|then| then(ready))
+    }
+}
+
+impl std::fmt::Debug for Opened {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Opened").field(&self.0.is_some()).finish()
+    }
 }
 
 const HAND_OFF_GRACE_MS: u64 = 1_000;

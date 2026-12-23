@@ -101,6 +101,8 @@ impl<W: Write> Ui<W> {
         };
         match action {
             LocalAction::Exit => self.exit = true,
+            LocalAction::Detach => self.detach(),
+            LocalAction::Agents => self.agents_command(rest).await,
             LocalAction::Help => self.help(rest),
             LocalAction::Status => self.show_status().await,
             LocalAction::Expand => self.expand(rest.trim().parse().unwrap_or(1)),
@@ -163,6 +165,52 @@ impl<W: Write> Ui<W> {
             LocalAction::Notebook => self.notebook_command(rest).await,
         }
         true
+    }
+
+    fn detach(&mut self) {
+        let attached = self.backend.as_ref().is_some_and(|b| b.remote().is_some());
+        if !attached && !self.can_detach {
+            self.say(
+                "✗ /detach needs an agent other terminals can attach to: not a --temp one, a \
+                 read-only view or one on Postgres",
+                Tone::Error,
+            );
+            return;
+        }
+        self.detach = true;
+        self.exit = true;
+    }
+
+    async fn agents_command(&mut self, rest: &str) {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        let running = crate::background::running().await;
+        match words[..] {
+            [] => {
+                let now = borril_runtime::time::now_epoch_ms();
+                let mut lines: Vec<Line> = crate::background::table(&running, now)
+                    .into_iter()
+                    .map(|row| Line::new(row, Tone::Dim))
+                    .collect();
+                if running.is_empty() {
+                    lines = vec![Line::new("no agent is running", Tone::Dim)];
+                }
+                self.report(lines);
+            }
+            ["stop", id] => {
+                let outcome = match crate::background::choose(&running, id) {
+                    Ok(one) if u32::try_from(one.pid) == Ok(std::process::id()) => {
+                        Err("that is this agent; leave it with /exit".to_string())
+                    }
+                    Ok(one) => crate::background::stop(one).await.map(|()| one.id.clone()),
+                    Err(e) => Err(e),
+                };
+                match outcome {
+                    Ok(id) => self.say(format!("stopped {id}"), Tone::Dim),
+                    Err(e) => self.say(format!("✗ {}", clean_line(&e)), Tone::Error),
+                }
+            }
+            _ => self.say("✗ /agents takes nothing, or stop ID", Tone::Error),
+        }
     }
 
     pub(super) fn theme_command(&mut self, arg: &str) {

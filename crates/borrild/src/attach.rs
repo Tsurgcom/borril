@@ -13,6 +13,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::UnixStream;
 use tokio_util::sync::CancellationToken;
 
@@ -47,6 +48,30 @@ pub fn socket_path_in(dir: &Path, db: &Path) -> io::Result<PathBuf> {
 /// Returns an error when `db` does not exist.
 pub fn socket_path(db: &Path) -> io::Result<PathBuf> {
     socket_path_in(&default_dir(), db)
+}
+
+/// How many processes are attached to the one that serves an attach socket.
+#[derive(Clone, Debug, Default)]
+pub struct AttachedClients(Arc<AtomicUsize>);
+
+impl AttachedClients {
+    /// The number of connections open now.
+    pub fn count(&self) -> usize {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    fn joined(&self) -> AttachedClient {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        AttachedClient(self.0.clone())
+    }
+}
+
+struct AttachedClient(Arc<AtomicUsize>);
+
+impl Drop for AttachedClient {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Creates `dir` private to this user, or checks that it already is.
@@ -146,13 +171,18 @@ pub fn serve(
                 continue;
             }
             let (reader, writer) = stream.into_split();
-            tasks.spawn(serve_connection_as(
+            let client = state.config.attached_clients.joined();
+            let serving = serve_connection_as(
                 reader,
                 writer,
                 state.clone(),
                 connections.clone(),
                 PeerRole::Client,
-            ));
+            );
+            tasks.spawn(async move {
+                serving.await;
+                drop(client);
+            });
         }
         drop(listener);
         let _ = std::fs::remove_file(&socket);

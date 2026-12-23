@@ -1051,6 +1051,18 @@ impl Remote {
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.request(method, params).await.map_err(|e| e.message)
     }
+
+    /// The agents of the attached process, most recently active first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the process's refusal, or why it can't be reached.
+    pub async fn instances(&self) -> Result<Vec<InstanceInspection>, String> {
+        let reply = self
+            .call(method_name(Method::InstanceList), json!({ "limit": 50 }))
+            .await?;
+        decode(reply.get("instances").cloned().unwrap_or(Value::Null))
+    }
 }
 
 /// How long a terminal keeps trying to reach, or take over, an agent whose database another

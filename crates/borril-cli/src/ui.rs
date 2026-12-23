@@ -24,7 +24,7 @@ mod tests;
 
 pub use approval::{Decision, approval_lines};
 pub use commands::ui_command_names;
-pub use options::{AcceptEdits, HandOff, HostLink, Ready, TrustPrompt, UiOptions};
+pub use options::{AcceptEdits, HandOff, HostLink, Opened, Ready, TrustPrompt, UiOptions};
 pub use run::run;
 
 use crate::editor::{Action, Editor};
@@ -52,6 +52,9 @@ const PROMPT: &str = "› ";
 /// What [`run`] returns when the process this terminal attached to went away, so the caller
 /// can take the agent over or attach to whoever did.
 pub const OWNER_GONE: i32 = -1;
+
+/// What [`run`] returns when the person asked to leave the agent running.
+pub const DETACHED: i32 = -2;
 
 struct Ui<W: Write> {
     backend: Option<Backend>,
@@ -89,6 +92,8 @@ struct Ui<W: Write> {
     note: Option<(&'static str, Instant)>,
     errand: Option<Errand>,
     exit: bool,
+    detach: bool,
+    can_detach: bool,
     history_path: Option<PathBuf>,
     history_user: Option<String>,
     dialog_draft: Option<String>,
@@ -146,6 +151,8 @@ impl<W: Write> Ui<W> {
             note: None,
             errand: None,
             exit: false,
+            detach: false,
+            can_detach: false,
             history_path: None,
             history_user: None,
             dialog_draft: None,

@@ -12,6 +12,8 @@ pub(super) struct MenuText {
 #[derive(Clone, Copy)]
 pub(super) enum LocalAction {
     Exit,
+    Detach,
+    Agents,
     Help,
     Status,
     Expand,
@@ -203,12 +205,34 @@ pub(super) const COMMANDS: &[CommandSpec] = &[
         .read_only()
         .action(LocalAction::Help),
     CommandSpec::new("exit")
-        .menu("Leave the chat", None)
+        .menu(
+            "Leave the chat; a running turn goes on in the background until it ends",
+            None,
+        )
         .added()
         .ui()
         .offline()
         .read_only()
         .action(LocalAction::Exit),
+    CommandSpec::new("detach")
+        .menu(
+            "Leave the terminal and keep the agent running in the background",
+            None,
+        )
+        .added()
+        .ui()
+        .read_only()
+        .action(LocalAction::Detach),
+    CommandSpec::new("agents")
+        .menu(
+            "List the agents that run now, or stop one",
+            Some("[stop ID]"),
+        )
+        .added()
+        .ui()
+        .offline()
+        .read_only()
+        .action(LocalAction::Agents),
     CommandSpec::new("status")
         .menu("Show model, mode, context, cache and cost", None)
         .added()

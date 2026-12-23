@@ -14,8 +14,9 @@ unsafe extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     #[cfg(not(target_os = "linux"))]
     fn getpid() -> i32;
-    #[cfg(not(target_os = "linux"))]
     fn kill(pid: i32, sig: i32) -> i32;
+    fn setsid() -> i32;
+    fn dup2(from: i32, to: i32) -> i32;
     #[cfg(target_os = "linux")]
     fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
     #[cfg(target_os = "linux")]
@@ -95,6 +96,78 @@ pub fn current_euid() -> u32 {
 
 pub fn current_ppid() -> u32 {
     unsafe { getppid() }
+}
+
+/// A signal one of this user's `borril` processes sends another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProcessSignal {
+    /// Stop now, after putting running turns where the next start picks them up.
+    Stop,
+    /// Stop if nothing is running and no terminal is attached.
+    StopIfIdle,
+}
+
+/// Sends `signal` to the process `pid`.
+///
+/// # Errors
+///
+/// Returns an error when `pid` is not a single other process, no longer runs, or belongs to
+/// another user.
+pub fn signal_process(pid: i32, signal: ProcessSignal) -> io::Result<()> {
+    const SIGTERM: i32 = 15;
+    const SIGUSR1: i32 = if cfg!(target_os = "linux") { 10 } else { 30 };
+    if pid <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{pid} does not name one process"),
+        ));
+    }
+    let number = match signal {
+        ProcessSignal::Stop => SIGTERM,
+        ProcessSignal::StopIfIdle => SIGUSR1,
+    };
+    if unsafe { kill(pid, number) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Leaves the terminal: starts a session of its own and points the standard streams at
+/// `/dev/null`, so closing the terminal no longer ends this process.
+///
+/// # Errors
+///
+/// Returns an error when this process leads a process group, as one a shell started does, or
+/// `/dev/null` can't be opened.
+pub fn leave_terminal() -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let null = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")?;
+    if unsafe { setsid() } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for stream in 0..3 {
+        if unsafe { dup2(null.as_raw_fd(), stream) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Lets children this process starts from now on inherit `fd`.
+///
+/// # Errors
+///
+/// Returns an error when the descriptor's flags can't be changed.
+pub fn pass_to_children(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    const F_SETFD: i32 = 2;
+    if unsafe { fcntl(fd.as_raw_fd(), F_SETFD, 0) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Takes ownership of a file descriptor the parent process passed down, such as a pipe.

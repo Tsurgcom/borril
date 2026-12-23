@@ -411,6 +411,7 @@ async fn read_only_view_does_not_show_or_apply_project_trust() {
     let (mut ui, writer, mut jobs_rx) = test_ui_with_jobs(Output::Full, 24);
     ui.opts.trust = Some(prompt);
     ui.on_ready(crate::ui::Ready {
+        clients: Default::default(),
         backend: crate::link::Backend::Local(runtime),
         template_id: "chat".into(),
         who: crate::identity::Who {

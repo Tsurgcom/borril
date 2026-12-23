@@ -121,12 +121,12 @@ pub enum Command {
         after_help = format!("{AGENT_MODES}\n\n{EXIT_STATUS}")
     )]
     Agent(CodingArgs),
-    /// Inspect the agents a database holds, or delete one
+    /// Manage running agents, and inspect or delete stored ones
     #[command(
         subcommand,
-        long_about = "Inspect the agents a database holds, or delete one.\n\n\
-            list, show and history change nothing and read the database without its lock, \
-            so they work while a host serves it. delete is the one subcommand that writes."
+        long_about = "Manage running agents, and inspect or delete stored ones.\n\n\
+            running, attach and stop deal with the agents that run now. list, show and history change nothing and read the database without its lock, \
+            so they work while a host serves it. delete is the one subcommand that changes a database."
     )]
     Agents(AgentsCommand),
     /// Check the setup, without showing secrets
@@ -409,6 +409,37 @@ pub enum AgentsCommand {
             --db, else the chat database."
     )]
     List(ListArgs),
+    /// List the agents that run now, in a terminal, in the background or in an app
+    #[command(
+        long_about = "List the agents that run now: the ones in the background, in a terminal, \
+            and those an app or a borrild serves.\n\n\
+            An agent goes on in the background when you leave it with /detach, or with /exit \
+            while a turn runs. After /exit it ends by itself once nothing runs."
+    )]
+    Running {
+        /// Print JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Open a running agent in this terminal
+    Attach {
+        /// Its id from `borril agents running`, or its directory's name
+        #[arg(value_name = "ID")]
+        id: String,
+    },
+    /// Stop running agents that borril started
+    #[command(
+        long_about = "Stop running agents that borril started. A turn that was running is \
+            picked up again when the agent is next opened. An app's own agents are left alone."
+    )]
+    Stop {
+        /// Ids from `borril agents running`, or directory names
+        #[arg(value_name = "ID", required_unless_present = "all")]
+        ids: Vec<String>,
+        /// Stop every agent in the background
+        #[arg(long, conflicts_with = "ids")]
+        all: bool,
+    },
     /// Show one agent's status, usage and pending approval
     Show(AgentRef),
     /// Print an agent's recent conversation

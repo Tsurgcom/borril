@@ -4,6 +4,7 @@ use borril_agent::hooks::{
 };
 use borril_cli::agent_file;
 use borril_cli::agents;
+use borril_cli::background::{self, Announced, Terminal, Watch, executables};
 use borril_cli::cli::{
     AgentArgs, AgentRef, AgentsCommand, AttachArgs, ChatArgs, Cli, CodingArgs, Command,
     DisplayArgs, DoctorArgs, HistoryArgs, ListArgs, ReplArgs, RunArgs, Source, TurnArgs, UserArgs,
@@ -34,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tokio_util::sync::CancellationToken;
 
 const EXIT_COMPLETED: u8 = 0;
 const EXIT_FAILED: u8 = 1;
@@ -523,6 +525,7 @@ async fn own_or_attach(
             check_attached(&remote, template_id, &shown).await?;
             let mut link = HostLink::ready(Ready {
                 backend: Backend::Remote(remote.clone()),
+                clients: Default::default(),
                 template_id: template_id.to_string(),
                 db: shown,
                 who: who.clone(),
@@ -541,6 +544,7 @@ fn owner(launched: Launched, template_id: String, who: Who) -> (Started, HostLin
     };
     let link = HostLink::ready(Ready {
         backend: Backend::Local(launched.runtime.clone()),
+        clients: launched.config.attached_clients.clone(),
         template_id,
         db: borril_cli::input_history::display_db(&launched.db.to_string()),
         who,
@@ -1019,6 +1023,7 @@ async fn agent_command(args: CodingArgs) -> Result<ExitCode, ExitCode> {
         project_root: Some(coding.root.clone()),
         accept_edits: None,
         secrets: mention::SecretFiles::from_config(&coding.config),
+        opened: ui::Opened::default(),
     };
     Ok(exit_code(
         interactive_until_exit(
@@ -1106,6 +1111,7 @@ struct Banner {
     project_root: Option<PathBuf>,
     accept_edits: Option<ui::AcceptEdits>,
     secrets: mention::SecretFiles,
+    opened: ui::Opened,
 }
 
 fn accept_edits_switch(
@@ -1351,6 +1357,7 @@ async fn interactive_until_exit(
         target
     };
     let edits_on = Arc::new(AtomicBool::new(true));
+    let shell = Terminal::from_env();
     loop {
         let (started, link) = start(target.clone(), who.clone(), true).await?;
         if matches!(started, Started::Attached) && !banner.owner_only.is_empty() {
@@ -1358,7 +1365,7 @@ async fn interactive_until_exit(
             return Err(format!(
                 "{} can't change this project's agent: another process runs it and owns its \
                  mode and sandbox. Run borril agent without {}, use /plan in this terminal, \
-                 or quit the other terminal first",
+                 or stop the other one first: `borril agents running` lists it",
                 banner.owner_only.join(" and "),
                 if banner.owner_only.len() == 1 {
                     "it"
@@ -1369,18 +1376,99 @@ async fn interactive_until_exit(
         }
         let mut shown = banner.clone();
         shown.accept_edits = accept_edits_switch(&target, &started, &edits_on);
-        let code = interactive(
-            link,
-            display.into(),
-            Some(selected_theme.clone()),
-            label.clone(),
-            shown,
-        )
-        .await;
+        let open = OpenAgent::default();
+        shown.opened = open.watcher(shell.clone());
+        let closed = link.closed.clone();
+        let code = tokio::select! {
+            code = interactive(
+                link,
+                display.into(),
+                Some(selected_theme.clone()),
+                label.clone(),
+                shown,
+            ) => code,
+            () = shell.lost() => Ok(129),
+        };
+        let code = match code {
+            Ok(code @ (0 | ui::DETACHED)) => {
+                open.leave(code == ui::DETACHED, &shell, closed).await;
+                Ok(0)
+            }
+            code => code,
+        };
         started.stop().await;
+        drop(open);
         if code != Ok(ui::OWNER_GONE) {
             return code;
         }
+    }
+}
+
+/// The agent this terminal shows, once it is ready, and this process's description when it
+/// is the one that runs it.
+#[derive(Clone, Default)]
+struct OpenAgent(Arc<std::sync::Mutex<Option<(Ready, Option<Announced>)>>>);
+
+impl OpenAgent {
+    fn watcher(&self, shell: Terminal) -> ui::Opened {
+        let open = self.clone();
+        ui::Opened::new(move |ready| {
+            let announced = match &ready.backend {
+                Backend::Local(_) if ready.who.writable => {
+                    borril_cli::link::attach_socket(&ready.db).and_then(|socket| {
+                        Announced::new(&socket, &ready.template_id, &ready.who.user, &ready.db)
+                            .ok()
+                    })
+                }
+                _ => None,
+            };
+            let can_detach = announced.is_some() && shell.can_leave();
+            *open.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((ready.clone(), announced));
+            can_detach
+        })
+    }
+
+    /// Leaves the agent the person is done with: runs on without the terminal while a turn
+    /// does, or for as long as it takes when they asked to `detach`.
+    async fn leave(&self, detach: bool, shell: &Terminal, closed: CancellationToken) {
+        let taken = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some((ready, announced)) = taken else {
+            return;
+        };
+        let runtime = match &ready.backend {
+            Backend::Local(runtime) => runtime.clone(),
+            Backend::Remote(_) => {
+                if !detach {
+                    background::left(&ready.db).await;
+                }
+                return;
+            }
+        };
+        let Some(mut announced) = announced.filter(|_| shell.can_leave()) else {
+            return;
+        };
+        if !detach && !background::is_working(&runtime).await {
+            return;
+        }
+        let id = borril_cli::link::attach_socket(&ready.db)
+            .and_then(|socket| background::id_of(&socket))
+            .unwrap_or_default();
+        println!(
+            "{} · borril agents attach {id} opens it again · borril agents stop {id} ends it",
+            if detach {
+                "the agent runs in the background"
+            } else {
+                "the agent finishes its turn in the background"
+            }
+        );
+        let watch = Watch::new(runtime, ready.clients.clone());
+        let stopped = stop_signals(None);
+        if let Err(e) = shell.leave() {
+            eprintln!("borril: cannot leave the terminal: {e}; stopping the agent");
+            return;
+        }
+        let _ = announced.detached();
+        watch.until_done(detach, closed, stopped).await;
     }
 }
 
@@ -1427,6 +1515,7 @@ async fn interactive(
         accept_edits: banner.accept_edits,
         secrets: banner.secrets,
         hand_off: hand_off.clone(),
+        opened: banner.opened,
         capabilities: borril_cli::terminfo::Capabilities::current(),
         tmux: in_tmux,
     };
@@ -2582,12 +2671,94 @@ fn config_rules(
     .unwrap_or_default()
 }
 
+async fn agents_running(json: bool) {
+    let running = background::running().await;
+    if json {
+        let rows: Vec<Value> = running.iter().map(background::json_of).collect();
+        println!("{}", Value::Array(rows));
+    } else if running.is_empty() {
+        println!("no agent is running");
+    } else {
+        for line in background::table(&running, borril_runtime::time::now_epoch_ms()) {
+            println!("{line}");
+        }
+    }
+}
+
+async fn agents_stop(ids: &[String], all: bool) -> Result<(), String> {
+    let running = background::running().await;
+    let targets = if all {
+        running.iter().filter(|r| r.is_detached()).collect()
+    } else {
+        ids.iter()
+            .map(|id| background::choose(&running, id))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    if targets.is_empty() {
+        println!("no agent runs in the background");
+    }
+    let mut failed = Vec::new();
+    for target in targets {
+        match background::stop(target).await {
+            Ok(()) => println!("stopped {}", target.id),
+            Err(e) => failed.push(e),
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(failed.join("; "))
+    }
+}
+
+/// Runs a command that opens the interface in a process that can leave the terminal.
+/// `None` means the command runs in this one.
+fn detachable(command: &Command) -> Option<ExitCode> {
+    if let Command::Agents(AgentsCommand::Attach { id }) = command {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return Some(usage_error("borril agents attach needs a terminal"));
+        }
+        let runtime = match tokio::runtime::Runtime::new() {
+            Ok(runtime) => runtime,
+            Err(e) => return Some(usage_error(&format!("cannot start: {e}"))),
+        };
+        let running = runtime.block_on(background::running());
+        let record = match background::choose(&running, id) {
+            Ok(one) => match &one.record {
+                Some(record) => record,
+                None => {
+                    return Some(usage_error(&format!(
+                        "{} runs inside another program; open it with borril repl FILE",
+                        one.id
+                    )));
+                }
+            },
+            Err(e) => return Some(usage_error(&e)),
+        };
+        return background::run_detachable(&background::reopen_args(record), Some(&record.cwd))
+            .map(ExitCode::from);
+    }
+    if !is_interactive(command) || Terminal::is_child() {
+        return None;
+    }
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    background::run_detachable(&args, None).map(ExitCode::from)
+}
+
 async fn cmd_agents(command: AgentsCommand) -> ExitCode {
     let result = match command {
         AgentsCommand::List(args) => agents_list(args).await,
         AgentsCommand::Show(args) => agents_show(args).await,
         AgentsCommand::History(args) => agents_history(args).await,
         AgentsCommand::Delete(args) => return agents_delete(args).await,
+        AgentsCommand::Running { json } => {
+            agents_running(json).await;
+            Ok(())
+        }
+        AgentsCommand::Stop { ids, all } => agents_stop(&ids, all).await,
+        AgentsCommand::Attach { .. } => {
+            Err("cannot start a second borril process to open the agent".into())
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -3346,10 +3517,12 @@ fn completions(shell: clap_complete::Shell) -> ExitCode {
 }
 
 fn offers_import(command: &Command) -> bool {
-    let terminal = std::io::stdin().is_terminal()
+    std::io::stderr().is_terminal() && is_interactive(command)
+}
+
+fn is_interactive(command: &Command) -> bool {
+    std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
-        && std::io::stderr().is_terminal();
-    terminal
         && match command {
             Command::Agent(args) => !is_one_turn(&args.message, &args.turn, output_of(&args.turn)),
             Command::Chat(args) => !is_one_turn(&args.message, &args.turn, output_of(&args.turn)),
@@ -3461,7 +3634,7 @@ fn drop_provider_keys(command: &Command) {
         }
     }
     let mut errors = Vec::new();
-    for exe in restart_candidates(std::env::current_exe()) {
+    for exe in executables(std::env::current_exe()) {
         let mut args = std::env::args_os();
         let mut restart = std::process::Command::new(&exe);
         if let Some(arg0) = args.next() {
@@ -3482,16 +3655,6 @@ fn drop_provider_keys(command: &Command) {
         errors.join("; "),
         names.join(", ")
     );
-}
-
-fn restart_candidates(current: std::io::Result<PathBuf>) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let proc_exe = Path::new("/proc/self/exe");
-    if cfg!(target_os = "linux") && proc_exe.exists() {
-        out.push(proc_exe.to_path_buf());
-    }
-    out.extend(current.ok());
-    out
 }
 
 mod upgrade;
@@ -3610,6 +3773,9 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let Some(code) = detachable(&cli.command) {
+        return code;
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -3648,8 +3814,8 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        abstract_bus_warning, chat_db, check_read_only_owner_only, ensure_provider,
-        finish_interrupted_output, owner_only_flags, resolve_cli_theme_with, restart_candidates,
+        abstract_bus_warning, chat_db, check_read_only_owner_only, ensure_provider, executables,
+        finish_interrupted_output, owner_only_flags, resolve_cli_theme_with,
     };
     use borril_cli::cli::{Cli, Command};
     use borril_cli::identity::Who;
@@ -3690,9 +3856,9 @@ mod tests {
     #[test]
     fn the_restart_falls_back_to_the_current_exe_and_never_requires_one() {
         let current = PathBuf::from("/usr/local/bin/borril");
-        let found = restart_candidates(Ok(current.clone()));
+        let found = executables(Ok(current.clone()));
         assert_eq!(found.last(), Some(&current));
-        let none = restart_candidates(Err(std::io::Error::other("gone")));
+        let none = executables(Err(std::io::Error::other("gone")));
         assert!(!none.contains(&current));
     }
 

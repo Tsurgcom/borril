@@ -230,6 +230,7 @@ impl<W: Write> Ui<W> {
     }
 
     pub(super) async fn on_ready(&mut self, ready: Ready) {
+        self.can_detach = self.opts.opened.call(&ready);
         self.backend = Some(ready.backend.clone());
         self.template_id = Some(ready.template_id.clone());
         self.reload_commands().await;

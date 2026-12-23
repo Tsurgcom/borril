@@ -225,6 +225,7 @@ pub async fn serve_host<R, W>(
     if wait_registered(&runtime, &handshake.template_id, &gone).await {
         let _ = ready.send(Ok(Ready {
             backend: Backend::Local(runtime),
+            clients: launched.config.attached_clients.clone(),
             template_id: handshake.template_id,
             who,
             db,
@@ -261,6 +262,7 @@ async fn attached(
     }
     let _ = ready.send(Ok(Ready {
         backend: Backend::Remote(remote.clone()),
+        clients: Default::default(),
         template_id,
         who,
         db: shown,
@@ -695,9 +697,7 @@ impl AgentHost {
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                if out_tx.send(line).is_err() {
-                    break;
-                }
+                let _ = out_tx.send(line);
             }
         });
         let (ready_tx, ready) = oneshot::channel();

@@ -157,6 +157,8 @@ pub struct DaemonConfig {
     /// The attach socket to serve beside the host's connection, so other processes can join
     /// the agents of the database this daemon holds. `None` serves none.
     pub attach_socket: Option<std::path::PathBuf>,
+    /// Counts the processes joined through the attach socket.
+    pub attached_clients: crate::attach::AttachedClients,
     /// Where provider API keys come from, for the catalog's providers and for a host that
     /// registers a provider by naming its key's variable.
     pub credentials: crate::ProviderCredentials,
@@ -174,6 +176,7 @@ impl Default for DaemonConfig {
             wasm_limits: borril_plugins::WasmLimits::default(),
             sandbox_root: None,
             attach_socket: None,
+            attached_clients: crate::attach::AttachedClients::default(),
             credentials: crate::ProviderCredentials::default(),
         }
     }

@@ -9,6 +9,7 @@
 
 pub mod agent_file;
 pub mod agents;
+pub mod background;
 pub mod cli;
 pub mod completions;
 pub mod connect;

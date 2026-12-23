@@ -4,7 +4,7 @@ use super::files::external_edit;
 use super::input::scroll_key;
 use super::jobs::{Done, Job, run_job};
 use super::live::DOT_FRAME;
-use super::{HostLink, OWNER_GONE, Ui, UiOptions};
+use super::{DETACHED, HostLink, OWNER_GONE, Ui, UiOptions};
 use crate::connect::Connected;
 use crate::editor::Action;
 use crate::link::Backend;
@@ -54,7 +54,7 @@ async fn wake_at(at: Option<Instant>) {
 /// Runs the interactive terminal interface until the user exits or the host goes away.
 ///
 /// Returns the process exit status: 0 when the user exited, 1 when the host failed or
-/// exited first, and [`OWNER_GONE`] when the process this terminal attached to went away.
+/// exited first, [`DETACHED`] after `/detach`, and [`OWNER_GONE`] when the process this terminal attached to went away.
 ///
 /// A change is drawn at once unless the last frame is less than 16 ms old, so a fast stream
 /// or a burst of keys redraws the screen at most about 60 times a second, and an idle
@@ -183,6 +183,9 @@ pub async fn run<W: Write>(
     ui.print(lines);
     let _ = ui.screen.finish();
     worker.abort();
+    if ui.detach && code == 0 {
+        code = DETACHED;
+    }
     Ok(code)
 }
 
