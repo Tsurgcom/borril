@@ -40,7 +40,10 @@ struct Daemon {
 
 impl Daemon {
     async fn start(tls: bool) -> Self {
-        let dir = std::env::temp_dir().join(format!("borril-tcp-{}", Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!(
+            "tcp_{}",
+            &Uuid::new_v4().simple().to_string()[..12]
+        ));
         std::fs::create_dir_all(&dir).unwrap();
         let token_file = dir.join("token");
         std::fs::write(&token_file, format!("{TOKEN}\n")).unwrap();
