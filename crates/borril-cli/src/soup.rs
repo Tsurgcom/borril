@@ -968,7 +968,7 @@ mod tests {
 
     impl Dir {
         fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!("borril-soup-{}", uuid::Uuid::new_v4()));
+            let dir = PathBuf::from(format!("/tmp/borril-soup-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }

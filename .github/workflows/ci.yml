@@ -302,6 +302,11 @@ jobs:
           cargo test --locked -p borril-plugins seatbelt
           cargo test --locked -p borril-plugins --test it -- coding::seatbelt sandbox::bash_refuses_to_run_outside_linux
 
+      - name: Run the provider-soup tests
+        if: ${{ !cancelled() }}
+        working-directory: provider-soup
+        run: cargo test --locked --no-fail-fast
+
       - name: Build borrild and borril
         if: ${{ !cancelled() }}
         run: cargo build --locked --bin borrild --bin borril

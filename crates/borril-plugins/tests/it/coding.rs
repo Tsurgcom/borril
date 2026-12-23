@@ -2571,7 +2571,7 @@ mod seatbelt {
         let dir = TempDir::new();
         let mut reached = Vec::new();
         for (name, seal) in [("open", false), ("shut", true)] {
-            let folder = dir.proj().join(name);
+            let folder = PathBuf::from(format!("/tmp/{name}-{}", uuid::Uuid::new_v4().simple()));
             std::fs::create_dir_all(&folder).unwrap();
             let socket = folder.join("s");
             let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
@@ -2592,6 +2592,7 @@ mod seatbelt {
             assert!(!failed && value.to_string().contains("done"), "{value}");
             assert_eq!(value["sandboxed"], true, "{value}");
             reached.push(listener.accept().is_ok());
+            std::fs::remove_dir_all(&folder).unwrap();
         }
         assert_eq!(reached, [true, false]);
     }
