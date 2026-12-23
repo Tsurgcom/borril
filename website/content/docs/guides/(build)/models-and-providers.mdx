@@ -181,11 +181,19 @@ Files merge field by field over the built-in catalog. A file can change one thin
 - <Language only="python typescript">A provider that needs no key and has its own `base_url` is always registered. For an `openai_responses` server without a key, set `"api_key_env": []`.</Language><Language only="rust">`providers_from_catalog()` registers a provider only once one of its `api_key_env` or `base_url_env` variables is set. Otherwise, register it with `provider(...)`.</Language>
 - `anthropic_messages` providers, and `openai_responses` providers with `api_key_env` configured, require a key.
 
-<Language only="python typescript">
-
 ### From code
 
-`ProviderSpec` registers a provider for one agent without a file:
+<Language only="python typescript">
+
+`ProviderSpec` registers a provider for one agent without a catalog file:
+
+</Language>
+
+<Language only="rust">
+
+Build an adapter from `borril-providers` (`OpenAiCompatProvider`, `OpenAiResponsesProvider`, or `AnthropicMessagesProvider`) and pass it to `RuntimeBuilder::provider`:
+
+</Language>
 
 ```python tab="Python"
 from borril import Agent, ProviderSpec
@@ -208,6 +216,29 @@ const agent = new Agent({
   }),
 });
 ```
+
+```rust tab="Rust"
+use borril_providers::{OpenAiCompatConfig, OpenAiCompatProvider};
+use borril_runtime::prelude::*;
+use std::sync::Arc;
+
+let mut cfg = OpenAiCompatConfig::vllm("http://127.0.0.1:8000/v1");
+cfg.id = "local".into();
+
+let runtime = BorrilRuntime::builder()
+    .provider(Arc::new(OpenAiCompatProvider::new(cfg)))
+    .agent(AgentDef::new("coder").model("local/qwen3-coder-32b"))
+    .build()
+    .await?;
+```
+
+<Language only="rust">
+
+See the [Rust providers reference](/docs/reference/rust/providers) for `AnthropicMessagesProvider`, `OpenAiResponsesProvider`, `OpenAiCompatProvider`, and implementing custom `ModelProvider` adapters.
+
+</Language>
+
+<Language only="python typescript">
 
 | Field | Meaning |
 | --- | --- |

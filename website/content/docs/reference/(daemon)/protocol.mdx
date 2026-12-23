@@ -112,6 +112,53 @@ daemon.stdin.end();
 await once(daemon, "exit");
 ```
 
+```rust tab="Rust" title="hello.rs"
+use serde_json::{Value, json};
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
+
+fn send(stdin: &mut impl Write, message: &Value) -> std::io::Result<()> {
+    let body = serde_json::to_vec(message)?;
+    stdin.write_all(&(body.len() as u32).to_be_bytes())?;
+    stdin.write_all(&body)?;
+    stdin.flush()
+}
+
+fn receive(stdout: &mut impl Read) -> std::io::Result<Value> {
+    let mut header = [0u8; 4];
+    stdout.read_exact(&mut header)?;
+    let len = u32::from_be_bytes(header) as usize;
+    let mut body = vec![0u8; len];
+    stdout.read_exact(&mut body)?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+fn main() -> std::io::Result<()> {
+    let mut daemon = Command::new("borrild")
+        .args(["--stdio", "--db", ":memory:", "--no-sandbox"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut stdin = daemon.stdin.take().unwrap();
+    let mut stdout = daemon.stdout.take().unwrap();
+
+    send(&mut stdin, &json!({
+        "jsonrpc": "2.0", "id": 1, "method": "host.hello",
+        "params": { "protocol_version": "0.18", "host_id": "support-desk" }
+    }))?;
+    println!("{}", receive(&mut stdout)?["result"]["role"].as_str().unwrap());
+
+    send(&mut stdin, &json!({
+        "jsonrpc": "2.0", "id": 2, "method": "daemon.health", "params": {}
+    }))?;
+    println!("{}", receive(&mut stdout)?["result"]["status"].as_str().unwrap());
+
+    drop(stdin);
+    daemon.wait()?;
+    Ok(())
+}
+```
+
 ```text title="Output"
 host
 ok

@@ -120,7 +120,15 @@ The file may be at most 16 KiB.
 
 <Language only="python typescript">
 
-Pass `skills` the path of a skill folder, the path of a folder of skill folders, or a `Skill` built in code:
+Pass `skills` the path of a skill folder, a folder containing multiple skill folders, or a `Skill` constructed in code:
+
+</Language>
+
+<Language only="rust">
+
+Define a skill inline with `SkillSummary` and `AgentDef::available_skill`, or discover `SKILL.md` folders from disk with `FileSkillCatalog::discover`:
+
+</Language>
 
 ```python tab="Python"
 from borril import Skill
@@ -142,13 +150,33 @@ const tone = new Skill({
 });
 ```
 
-To read skills yourself, use <Language only="python">`Skill.from_path`</Language><Language only="typescript">`Skill.fromPath`</Language> for one folder and `Skill.discover` for every skill under a path.
+```rust tab="Rust"
+use borril_kernel::SkillSummary;
+use borril_runtime::prelude::*;
+use borril_runtime::skills::FileSkillCatalog;
+
+let tone = SkillSummary {
+    id: "tone-of-voice".into(),
+    summary: "How the shop talks to customers. Load it before writing to a customer.".into(),
+    body_md: Some("Write in plain English. Use the customer's first name once.".into()),
+};
+
+let from_disk = FileSkillCatalog::discover("./skills")?;
+let agent = AgentDef::new("support")
+    .model("openai/gpt-6.3-astra")
+    .available_skill(tone)
+    .file_skills(&from_disk)?;
+```
+
+<Language only="python typescript">
+
+To load skills explicitly, use <Language only="python">`Skill.from_path`</Language><Language only="typescript">`Skill.fromPath`</Language> for a single folder or `Skill.discover` for every skill under a directory.
 
 </Language>
 
 <Language only="rust">
 
-`FileSkillCatalog::discover` reads a folder of skill folders, and `file_skills` adds every skill in it to load on demand. To choose, add them one at a time with `file_skill(&skills, name)`. Adding the same skill twice is an error.
+Use `file_skill(&from_disk, name)` to add individual skills from a `FileSkillCatalog` instead of loading every skill in the directory. Adding the same skill twice returns an error.
 
 </Language>
 

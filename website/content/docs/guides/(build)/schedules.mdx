@@ -382,23 +382,36 @@ agent.onProactive((event) => {
 });
 ```
 
+```rust tab="Rust"
+use borril_runtime::{ProactiveEvent, ProactiveOutcome};
+
+let mut sub = runtime.subscribe_proactive();
+while let Some(event) = sub.recv().await {
+    if let ProactiveEvent::Checked {
+        instance_id,
+        outcome: ProactiveOutcome::Failed { error, .. },
+    } = event
+    {
+        println!("proactive check for {} failed: {error}", instance_id.key);
+    }
+}
+```
+
 <Language only="python typescript">
 
-The other kinds are `"turn_started"`, `"turn_suspended"` and `"turn_finished"`.
+The other kinds are `"turn_started"`, `"turn_suspended"`, and `"turn_finished"`.
 
 </Language>
 
 <Language only="rust">
 
-`runtime.subscribe_proactive()` gives a live feed of these events, including each check's outcome.
+`runtime.subscribe_proactive()` streams `ProactiveEvent::Checked`, `TurnStarted`, `TurnSuspended`, and `TurnFinished` across every session in the runtime.
 
 </Language>
 
 ## Delivering unrequested replies
 
-A scheduled or proactive turn has nobody waiting for its answer, and Borril never contacts users itself. Your app receives each reply and decides whether it becomes a push notification, an email or a chat message.
-
-<Language only="python typescript">
+A scheduled or proactive turn has no active caller waiting for its reply, and Borril never contacts users directly. Your app receives each outcome and decides whether to send a push notification, email, or chat message.
 
 ```python tab="Python"
 @agent.on_reply
@@ -419,6 +432,30 @@ agent.onReply(async (reply) => {
 });
 ```
 
+```rust tab="Rust"
+use borril_kernel::HostEvent;
+use borril_runtime::prelude::*;
+
+let mut cursor = runtime.proactive_boot_cursor().await?;
+for entry in runtime.proactive_events_after(Some("assistant"), cursor, 100).await? {
+    cursor = entry.cursor;
+    let key = &entry.record.instance_id.key;
+    match entry.record.event {
+        HostEvent::TurnFinished { outcome: TurnOutcome::Completed { output, .. }, .. } => {
+            if let Some(text) = output.as_str() {
+                push_to_user(key, text).await;
+            }
+        }
+        HostEvent::TurnSuspended { interaction, .. } => {
+            ask_user_to_approve(key, &interaction).await;
+        }
+        _ => {}
+    }
+}
+```
+
+<Language only="python typescript">
+
 The two functions it calls stand for your own code. Turns your app started itself never reach the callback.
 
 | `Reply` field | Meaning |
@@ -436,10 +473,8 @@ The two functions it calls stand for your own code. Turns your app started itsel
 
 <Language only="rust">
 
-The example at the top of this page reads the records with `proactive_events_after(template_id, cursor, limit)`:
-
-- Start from `proactive_boot_cursor()` to read what happened since the runtime started, or from the last `cursor` you handled and saved, so that no reply is lost while your app is busy or restarting.
-- `is_scheduled_turn` and `is_proactive_turn` tell the sources apart by turn ID.
+- Start from `proactive_boot_cursor()` to process everything since the runtime booted, or pass the last `cursor` you persisted so no reply is lost across restarts.
+- `is_scheduled_turn` and `is_proactive_turn` distinguish scheduled turns from proactive wakes by turn ID.
 
 </Language>
 

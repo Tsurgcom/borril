@@ -211,6 +211,8 @@ Your tools run in your host process while the daemon waits. <Language only="pyth
 
 Long-running tools can call `ctx.heartbeat("...")` to reset the inactivity timer and stream progress updates:
 
+</Language>
+
 ```python tab="Python"
 from borril import ToolContext, tool
 
@@ -245,7 +247,29 @@ const exportOrders = tool({
 });
 ```
 
-</Language>
+```rust tab="Rust"
+use borril_runtime::prelude::*;
+use std::time::Duration;
+
+/// Exports a month of orders to the accounting system.
+#[derive(serde::Deserialize, JsonSchema)]
+struct ExportArgs {
+    /// The month as YYYY-MM.
+    month: String,
+}
+
+async fn export_orders(args: ExportArgs, cx: ToolCx) -> Result<String, ToolError> {
+    for week in 1..=4 {
+        if cx.cancel.is_cancelled() {
+            return Err(ToolError::model("export cancelled"));
+        }
+        cx.progress.send_text(format!("Exported week {week} of {}", args.month));
+    }
+    Ok(format!("Exported {}.", args.month))
+}
+
+let tool = tool_fn("export_orders", export_orders).timeout(Duration::from_secs(30));
+```
 
 <Language only="python">
 

@@ -162,11 +162,19 @@ An event your version of the SDK doesn't know arrives as a `RawEvent`, with its 
 - **`details` are for people.** A tool's display details, such as a diff, arrive on the finished event and never reach the model. See [Define tools](/docs/guides/tools#results).
 - **A cancelled turn** ends with <Language only="python typescript">a `TurnFailed` whose `code` is `"Cancelled"`</Language><Language only="rust">a failed `TurnOutcome`</Language>.
 
-<Language only="python typescript">
-
 ## Terminal output
 
-`TerminalPrinter` renders an event stream as a readable transcript: answer text, dimmed reasoning, tool calls with arrows, retries, failures and approvals.
+<Language only="python typescript">
+
+`TerminalPrinter` renders an event stream as a readable transcript: answer text, dimmed reasoning, tool calls with arrows, retries, failures, and approvals.
+
+</Language>
+
+<Language only="rust">
+
+In Rust, match on `AgentEvent` as it arrives from `session.send(...)` to render text, tool calls, and usage:
+
+</Language>
 
 ```python tab="Python"
 from borril import TerminalPrinter
@@ -191,6 +199,23 @@ for await (const event of session.stream("Find me a blue mug under 20 EUR.")) {
 }
 ```
 
+```rust tab="Rust"
+let mut stream = session.send("Find me a blue mug under 20 EUR.").await?;
+while let Some(event) = stream.next().await {
+    match event {
+        AgentEvent::ToolCallStarted { tool_name, args, .. } => {
+            println!("→ {tool_name}({args})");
+        }
+        AgentEvent::ToolCallFinished { result, .. } => println!("  ← {result}"),
+        AgentEvent::MessageDelta { delta, .. } => print!("{delta}"),
+        AgentEvent::Usage { usage, cost_usd, .. } => {
+            println!("\n{} in · {} out · ${cost_usd:.4}", usage.input_tokens, usage.output_tokens);
+        }
+        _ => {}
+    }
+}
+```
+
 ```text title="Output"
 → search_products(query="blue mug")
   ← Harbour mug, 14 EUR, in stock in blue
@@ -198,13 +223,17 @@ The Harbour mug is 14 EUR and comes in blue.
 1,204 in · 38 out · $0.0042
 ```
 
+<Language only="python typescript">
+
 To print a turn in one call, use `await session.print(message)`, which returns the reply too. <Language only="python">`agent.ask(message, stream=True)` does it from synchronous code.</Language><Language only="typescript">`await agent.ask(message, { stream: true })` also starts the agent if needed, and lets the script exit when it is done.</Language>
 
-The printer uses color when the output is a terminal, honours `NO_COLOR` and `FORCE_COLOR`, and strips control characters from model text.
+The printer uses color when the output is a terminal, honors `NO_COLOR` and `FORCE_COLOR`, and strips control characters from model text.
+
+</Language>
 
 ## Web pages
 
-Send a turn to the browser as server-sent events, one HTTP response that the page reads as it arrives. This example uses <Language only="python">Starlette</Language><Language only="typescript">Express</Language>; any framework with a streaming response works the same way.
+Stream a turn to the browser as server-sent events (SSE). This example uses <Language only="python">Starlette</Language><Language only="typescript">Express</Language><Language only="rust">Axum</Language>; any framework with streaming HTTP responses works the same way.
 
 ```python tab="Python" title="app.py"
 import json
@@ -313,6 +342,85 @@ app.post("/chat", async (request, response) => {
 app.listen(8000);
 ```
 
+```rust tab="Rust" title="src/main.rs"
+use axum::{
+    Json, Router,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::sse::{Event, Sse},
+    routing::post,
+};
+use borril_runtime::prelude::*;
+use futures::Stream;
+use std::convert::Infallible;
+
+#[derive(serde::Deserialize)]
+struct ChatBody {
+    message: String,
+}
+
+fn sse_frame(event: AgentEvent) -> Option<Event> {
+    match event {
+        AgentEvent::MessageDelta { delta, stream_gen, .. } => {
+            Some(Event::default().event("text").data(json!({ "text": delta, "gen": stream_gen }).to_string()))
+        }
+        AgentEvent::ToolCallStarted { tool_name, args, .. } => {
+            Some(Event::default().event("tool").data(json!({ "name": tool_name, "args": args }).to_string()))
+        }
+        AgentEvent::ToolCallFinished { tool_name, is_error, .. } => {
+            Some(Event::default().event("tool_done").data(json!({ "name": tool_name, "error": is_error }).to_string()))
+        }
+        AgentEvent::Suspended { interaction, .. } => Some(
+            Event::default()
+                .event("approval")
+                .data(json!({ "id": interaction.interaction_id, "prompt": interaction.prompt }).to_string()),
+        ),
+        AgentEvent::TurnFinished { outcome: TurnOutcome::Completed { output, .. }, .. } => {
+            Some(Event::default().event("done").data(json!({ "text": output }).to_string()))
+        }
+        AgentEvent::TurnFinished { outcome: TurnOutcome::Failed { code, detail, .. }, .. } => Some(
+            Event::default()
+                .event("error")
+                .data(json!({ "code": format!("{code:?}"), "detail": detail }).to_string()),
+        ),
+        _ => None,
+    }
+}
+
+async fn chat(
+    State(runtime): State<BorrilRuntime>,
+    headers: HeaderMap,
+    Json(body): Json<ChatBody>,
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, StatusCode> {
+    let user_id = headers
+        .get("x-user-id")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .to_owned();
+    let turn = runtime
+        .session("support", user_id)
+        .send(body.message)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let stream = turn.filter_map(|event| async move { sse_frame(event).map(Ok) });
+    Ok(Sse::new(stream))
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = BorrilRuntime::builder()
+        .providers_from_catalog()
+        .sqlite_file("support.db")
+        .agent(AgentDef::new("support").model("openai/gpt-6.3-astra"))
+        .build()
+        .await?;
+    let app = Router::new().route("/chat", post(chat)).with_state(runtime);
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:8000").await?;
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+```
+
 ```text title="Response"
 event: tool
 data: {"name": "look_up_order", "args": {"order_id": "A-1042"}}
@@ -327,19 +435,21 @@ event: done
 data: {"text": "Your order A-1042 was delivered."}
 ```
 
-One `Agent` serves every user: each request opens its own stream on its own session.
+One <Language only="python typescript">`Agent`</Language><Language only="rust">`BorrilRuntime`</Language> serves every user: each request opens its own stream on its own session.
 
-Read the user id from your own authentication, not from a header the browser sets. It is the session key, so it decides whose conversation the message joins.
+Read the user ID from your own authentication rather than a client-supplied header. Because it is the session key, it determines whose conversation the message joins.
+
+<Language only="python typescript">
 
 <Callout type="warn">
 Closing a stream cancels its turn if it has not finished, so the turn here stops when the browser disconnects. [Serve an agent from a web app](/docs/guides/web-apps#disconnects) shows how to let turns finish without a listener.
 </Callout>
 
+</Language>
+
 ### Approvals
 
-When the stream sends `approval`, the page shows the question and posts the answer to another route. That route calls <Language only="python">`session.resume_stream(...)`</Language><Language only="typescript">`session.resumeStream(...)`</Language> and streams the rest of the turn the same way. See [Ask a person before acting](/docs/guides/approvals).
-
-</Language>
+When the stream sends `approval`, show the question in your UI and post the user's answer to another route. That route calls <Language only="python">`session.resume_stream(...)`</Language><Language only="typescript">`session.resumeStream(...)`</Language><Language only="rust">`session.approve(...)` or `session.resume(...)`</Language> and streams the rest of the turn the same way. See [Ask a person before acting](/docs/guides/approvals).
 
 ## Steering
 

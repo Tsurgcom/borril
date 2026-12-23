@@ -223,6 +223,14 @@ try {
 }
 ```
 
+```rust tab="Rust"
+match runtime.session("support", "user-42").run("Summarize my open orders.").await {
+    Ok(reply) => println!("{}", reply.text),
+    Err(err @ RuntimeError::DailySpendLimitReached { .. }) => println!("{err}"),
+    Err(err) => return Err(err.into()),
+}
+```
+
 ```text title="Output"
 daily limit reached for user 'user-42': spent $5.20 of $5 in the last 24 hours, resets in 3h 12m
 ```

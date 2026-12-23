@@ -78,6 +78,44 @@ Keep replies under 80 words. The widget shows plain text, so don't use markdown.
 });
 ```
 
+```rust tab="Rust" title="support.rs"
+use borril_runtime::prelude::*;
+
+/// Look up an order's status, items, total and delivery date.
+///
+/// Use it before answering any question about a specific order.
+#[derive(serde::Deserialize, JsonSchema)]
+struct LookupArgs {
+    /// Order number, such as "A-1042".
+    order_id: String,
+}
+
+async fn look_up_order(args: LookupArgs, _cx: ToolCx) -> Result<Value, ToolError> {
+    let id = args.order_id.to_uppercase();
+    if id != "A-1042" {
+        return Err(ToolError::model(format!(
+            "no order '{}'; order numbers look like 'A-1042'",
+            args.order_id
+        )));
+    }
+    Ok(json!({ "order_id": id, "status": "delivered", "items": ["mug"], "total_eur": 25.0 }))
+}
+
+fn support_agent() -> AgentDef {
+    AgentDef::new("support")
+        .model("openai/gpt-6.3-astra")
+        .purpose("Answer customers' questions about their orders at Harbour Ceramics, an online shop.")
+        .surface("the chat widget on the shop's website")
+        .instructions(
+            "Customers write in English, French or German. Reply in their language.\n\n\
+             Refunds: offer one only for items that arrived damaged, and only after looking up the order.\n\
+             Never promise a delivery date the order data doesn't show.\n\n\
+             Keep replies under 80 words. The widget shows plain text, so don't use markdown.",
+        )
+        .with_tool(tool_fn("look_up_order", look_up_order))
+}
+```
+
 ## What the model already reads
 
 Borril assembles the system prompt in this fixed order:
@@ -282,6 +320,25 @@ recommending a product; never recommend one it didn't return.`,
   },
   run: ({ query, max_price_eur }) => catalogue.search(query, max_price_eur),
 });
+```
+
+```rust tab="Rust"
+/// Search the shop's catalog by name, color, or material.
+///
+/// Returns at most 10 products in stock, cheapest first. Use it before
+/// recommending a product; never recommend one it didn't return.
+#[derive(serde::Deserialize, JsonSchema)]
+struct SearchProductsArgs {
+    /// Words to search for, such as "blue stoneware mug".
+    query: String,
+    /// Only return products at or below this price, in euros.
+    #[serde(default)]
+    max_price_eur: Option<f64>,
+}
+
+async fn search_products(args: SearchProductsArgs, _cx: ToolCx) -> Result<Value, ToolError> {
+    Ok(json!(catalog.search(&args.query, args.max_price_eur)))
+}
 ```
 
 ### Parameters

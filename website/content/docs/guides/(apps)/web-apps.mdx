@@ -297,9 +297,19 @@ Aborting the signal ends the loop with an `AbortError`, which the example ignore
 
 To start a turn without reading it at all, use `agent.client.dispatch`, which returns its turn ID. <Language only="python">`agent.client.wait_turn`</Language><Language only="typescript">`agent.client.waitTurn`</Language> waits for that turn to finish or suspend.
 
+</Language>
+
+<Language only="rust">
+
+### Disconnects
+
+The runtime owns the turn. When a disconnect drops the handler or the `TurnStream` it reads, the turn keeps running and its reply is stored in the session. To stop it instead, call `session.cancel()`.
+
+</Language>
+
 ### Following a session from any request
 
-Keep one subscription per open page instead of one stream per message, to let a browser reconnect mid-turn or show a turn some other request started:
+Keep one subscription per open page instead of one stream per message so browsers can reconnect mid-turn or display turns triggered by another request:
 
 ```python tab="Python"
 async for event in agent.client.subscribe_stream(
@@ -328,6 +338,21 @@ for await (const event of events) {
 }
 ```
 
+```rust tab="Rust"
+let session = runtime.session("support", user_id);
+// Subscribe to live events first, then replay any stored events missed while disconnected.
+let mut live = session.events();
+for record in runtime.events_since(session.instance_id(), cursor, 100).await? {
+    cursor = record.event_seq;
+    // forward record.event to the client
+}
+while let Some(event) = live.recv().await {
+    // forward live AgentEvent updates to the client
+}
+```
+
+<Language only="python typescript">
+
 - **Resume by cursor.** Send the page the sequence number of each stored event; live events such as text deltas have none. On reconnect, pass the last one back to replay what was missed, each event once and in order.
 - **Start with the snapshot.** The first event carries `active_turn`: the running turn, its tool call and the text written so far, or nothing when idle.
 - **Handle a stale cursor.** It fails with a `BorrilRpcError` whose code is `CURSOR_INVALID_CODE`, or `CURSOR_EXPIRED_CODE` when its events are gone. Reload the page from history and start again from `0`.
@@ -339,17 +364,13 @@ The repository has a complete HTTP gateway built this way, <Language only="pytho
 
 <Language only="rust">
 
-### Disconnects
-
-The runtime owns the turn. When a disconnect drops the handler, or the `TurnStream` it reads, the turn keeps running and its reply is stored in the session. To stop it instead, call `session.cancel()`.
-
-To follow every turn of a session, whatever started it, use [`Session::events`](/docs/reference/rust/runtime).
+`session.events()` streams live `AgentEvent` updates for every turn on that session (regardless of what started it), while `runtime.events_since` replays durable `HostEvent` records after your last processed `event_seq`.
 
 </Language>
 
-<Language only="python typescript">
-
 ## Host process
+
+<Language only="python typescript">
 
 A daemon accepts one host: the process that registered the agent's tools and runs them. A second process that starts the same `Agent` against the same daemon fails:
 
@@ -374,9 +395,27 @@ Run the web app as a single process and let its event loop handle concurrency:
 
 A database file also belongs to one process at a time: a private daemon holds its lock for as long as the agent runs.
 
+</Language>
+
+<Language only="rust">
+
+With SQLite, one Rust process owns the database file and runs all sessions in-process on Tokio. For multiple application nodes, back the runtime with [Postgres](/docs/guides/postgres).
+
+</Language>
+
 ### Several agents in one process
 
+<Language only="python typescript">
+
 Start the first agent and pass its connection to the others:
+
+</Language>
+
+<Language only="rust">
+
+Register multiple `AgentDef`s on the same `BorrilRuntime::builder()`:
+
+</Language>
 
 ```python tab="Python"
 support = Agent(name="support", model="openai/gpt-6.3-astra", db="shop.db")
@@ -399,6 +438,20 @@ const billing = await new Agent({
 }).start();
 await billing.run("Is invoice 7781 paid?", { session: "user-42" });
 ```
+
+```rust tab="Rust"
+let runtime = BorrilRuntime::builder()
+    .providers_from_catalog()
+    .sqlite_file("shop.db")
+    .agent(AgentDef::new("support").model("openai/gpt-6.3-astra"))
+    .agent(AgentDef::new("billing").model("openai/gpt-6.3-astra"))
+    .build()
+    .await?;
+
+let reply = runtime.session("billing", "user-42").run("Is invoice 7781 paid?").await?;
+```
+
+<Language only="python typescript">
 
 ## Shared daemon
 

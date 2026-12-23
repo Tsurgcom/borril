@@ -242,11 +242,19 @@ Test behaviour, not wording. The model's text comes from your script, so asserti
 - **How the turn ended.** <Language only="python typescript">The last event is `TurnCompleted`, `TurnFailed` or `Suspended`.</Language><Language only="rust">`TurnResult::outcome` is a `TurnOutcome`.</Language>
 - **What was stored.** Open a second agent on the same database file and check that the session remembers, to test [durability](/docs/concepts/durability).
 
-<Language only="python typescript">
-
 ### Testing a tool alone
 
-A tool stays callable, so you can test its logic without an agent:
+<Language only="python typescript">
+
+A tool stays directly callable, so you can unit-test its logic without starting an agent:
+
+</Language>
+
+<Language only="rust">
+
+Because `ToolCx` is constructed by the runtime, keep your business logic in a plain function and call it directly in unit tests (using `ScriptedProvider` when you want to test the full tool wrapper):
+
+</Language>
 
 ```python tab="Python"
 status = await order_status("A-1042")
@@ -258,7 +266,17 @@ const status = await orderStatus.call({ order_id: "A-1042" });
 assert.equal(status.status, "shipped");
 ```
 
-</Language>
+```rust tab="Rust"
+fn lookup_order_status(order_id: &str) -> Result<Value, ToolError> {
+    Ok(json!({ "order_id": order_id, "status": "shipped" }))
+}
+
+#[test]
+fn returns_shipped_status() {
+    let status = lookup_order_status("A-1042").unwrap();
+    assert_eq!(status["status"], "shipped");
+}
+```
 
 ## Approvals
 

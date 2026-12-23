@@ -78,7 +78,17 @@ The runtime logs through the `tracing` crate, so your application's own subscrib
 
 `borrild --otel-file FILE` (or `BORRIL_OTEL_FILE`) appends spans to a file as OTLP JSON, one export batch per line. Feed the file to an OpenTelemetry Collector with its file receiver, or read it directly.
 
+<Language only="python typescript">
+
 If the SDK starts the daemon for you, give the file to `Agent`:
+
+</Language>
+
+<Language only="rust">
+
+In Rust, configure `TelemetryConfig::jsonl_path` and pass the exporter to `RuntimeBuilder::telemetry`:
+
+</Language>
 
 ```python tab="Python"
 agent = Agent(name="support", model="openai/gpt-6.3-astra", otel_file="spans.jsonl")
@@ -90,6 +100,23 @@ const agent = new Agent({
   model: "openai/gpt-6.3-astra",
   otelFile: "spans.jsonl",
 });
+```
+
+```rust tab="Rust"
+use borril_runtime::prelude::*;
+use borril_runtime::{TelemetryConfig, TelemetryExporter};
+
+let exporter = TelemetryExporter::new(TelemetryConfig {
+    jsonl_path: Some("spans.jsonl".into()),
+    ..TelemetryConfig::default()
+});
+
+let runtime = BorrilRuntime::builder()
+    .providers_from_catalog()
+    .telemetry(exporter)
+    .agent(AgentDef::new("support").model("openai/gpt-6.3-astra"))
+    .build()
+    .await?;
 ```
 
 ### Sending to a collector
