@@ -157,6 +157,16 @@ pub enum Command {
             borril connect --list\n  borril connect --remove anthropic"
     )]
     Connect(ConnectArgs),
+    /// Update the list of models and prices, or go back to the built-in one
+    #[command(
+        subcommand,
+        long_about = "Update the list of models and prices, or go back to the built-in one.\n\n\
+            Borril ships with a list of models and their prices, which it uses to count spend. \
+            An update adds the models released since and applies price changes. It takes effect \
+            in every session, daemon and SDK app of this user that starts afterwards. It never \
+            changes where requests go, and a newer Borril release replaces it."
+    )]
+    Models(ModelsCommand),
     /// Print a shell completion script
     #[command(long_about = "Print a completion script for SHELL to stdout.\n\n\
             For example: borril completions bash > ~/.local/share/bash-completion/completions/borril")]
@@ -489,6 +499,22 @@ pub struct HistoryArgs {
     /// How many recent exchanges to print
     #[arg(short = 'n', long = "last", value_name = "N", default_value_t = 10)]
     pub last: usize,
+}
+
+/// A `borril models` command.
+#[derive(Debug, Subcommand)]
+pub enum ModelsCommand {
+    /// Download new models and prices from models.dev
+    Update {
+        /// Show what would change and keep the current list
+        #[arg(long)]
+        dry_run: bool,
+        /// Read a saved copy of https://models.dev/api.json instead of downloading it
+        #[arg(long, value_name = "FILE", value_hint = ValueHint::FilePath)]
+        from: Option<PathBuf>,
+    },
+    /// Go back to the built-in list
+    Reset,
 }
 
 /// Flags of `borril upgrade`.

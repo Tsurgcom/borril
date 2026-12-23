@@ -4,7 +4,9 @@
 
 **Why.** New models appear every week. Adding one, or pointing at a local server with negotiated prices, shouldn't need a release. A capability the catalog records but no request respects is a promise the docs make and the provider breaks: a provider that rejects a schema format or an image fails every turn, where the prompt alone would have worked. Falling back quietly costs a stricter answer format or an image the model couldn't read anyway; an unlisted model keeps the old behaviour because the catalog knows nothing about it. Providers publish dated snapshots and gateways prefix their own names long before a catalog lists them, and refusing or leaving them unpriced would break production agents on every release; the cost is that a fine-tune named after its base model is priced as the base until someone lists it, which the reference states.
 
-**Code.** [crates/borril-providers/src/catalog.rs](../../crates/borril-providers/src/catalog.rs), [crates/borril-providers/data/models.default.json](../../crates/borril-providers/data/models.default.json)
+**Updates.** The built-in list is refreshed from models.dev by a script before a release, and by `borril models update` on a user's machine. Nothing downloads it in the background, because prices feed the spend caps and must not change unseen: models.dev has listed a price rise before the day it took effect, and disagreed with itself about one model. An update carries models only, never a provider's URL, wire format or key variable, so a bad entry can't send a key elsewhere. A paid model never becomes free through one. The file is dated, and a release with a newer built-in list ignores it.
+
+**Code.** [crates/borril-providers/src/catalog.rs](../../crates/borril-providers/src/catalog.rs), [crates/borril-providers/src/models_dev.rs](../../crates/borril-providers/src/models_dev.rs), [crates/borril-providers/data/models.default.json](../../crates/borril-providers/data/models.default.json), [scripts/update-models.py](../../scripts/update-models.py)
 
 ## Two model roles and a fallback
 

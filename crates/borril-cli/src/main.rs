@@ -139,6 +139,7 @@ fn preflight_theme(command: &Command) -> Result<(), ExitCode> {
         }
         Command::Doctor(_)
         | Command::Upgrade(_)
+        | Command::Models(_)
         | Command::Agents(_)
         | Command::Completions { .. } => Ok(()),
     }
@@ -3625,6 +3626,16 @@ fn main() -> ExitCode {
             Command::Attach(args) => cmd_attach(args).await,
             Command::Doctor(args) => cmd_doctor(args).await,
             Command::Upgrade(args) => cmd_upgrade(args),
+            Command::Models(command) => match borril_cli::models::command(command).await {
+                Ok(report) => {
+                    print!("{report}");
+                    ExitCode::SUCCESS
+                }
+                Err(message) => {
+                    eprintln!("borril: {message}");
+                    ExitCode::FAILURE
+                }
+            },
             Command::Agents(command) => cmd_agents(command).await,
             Command::Completions { shell } => completions(shell),
             Command::Connect(_) => ExitCode::SUCCESS,

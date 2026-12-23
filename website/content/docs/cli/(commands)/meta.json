@@ -7,6 +7,7 @@
     "coding-agent",
     "agents",
     "connect",
+    "models",
     "doctor",
     "upgrade"
   ]

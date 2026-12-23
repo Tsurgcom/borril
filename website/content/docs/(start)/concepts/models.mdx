@@ -47,6 +47,8 @@ A model the catalog doesn't match at all takes its defaults: a 128,000-token win
 
 ### Your own catalog files
 
+Run [`borril models update`](/docs/cli/models) to get models released after your Borril release.
+
 Set `BORRIL_MODELS` to a list of catalog files, separated like `PATH`, to layer them on top of the built-in catalog. Each file overrides fields of the same provider or model and adds new ones.
 
 The [model catalog reference](/docs/reference/model-catalog) describes the format and lists the built-in models.

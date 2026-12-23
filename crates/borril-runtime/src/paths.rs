@@ -17,6 +17,9 @@ pub const CONFIG_FILE: &str = "borril.toml";
 /// The name of the file that records which project hooks the user trusts.
 pub const TRUSTED_HOOKS_FILE: &str = "trusted-hooks.json";
 
+/// The name of the file `borril models update` writes.
+pub const MODELS_UPDATE_FILE: &str = "models-update.json";
+
 fn env_value(var: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
     var(name)
         .map(|value| value.trim().to_owned())
@@ -74,6 +77,12 @@ pub fn user_config_file(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf>
 /// Returns the path of the file that records the user's trusted project hooks.
 pub fn trusted_hooks_path(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     data_dir(var).map(|dir| dir.join(TRUSTED_HOOKS_FILE))
+}
+
+/// Returns the path of the model list `borril models update` downloaded, which the CLI and the
+/// daemon layer over the built-in catalog.
+pub fn models_update_path(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    data_dir(var).map(|dir| dir.join(MODELS_UPDATE_FILE))
 }
 
 #[cfg(test)]

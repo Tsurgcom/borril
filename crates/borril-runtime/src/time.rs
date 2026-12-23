@@ -12,6 +12,13 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Returns the UTC date of a time in milliseconds since the Unix epoch, as `YYYY-MM-DD`.
+pub fn utc_date(epoch_ms: u64) -> String {
+    let millis = i64::try_from(epoch_ms).unwrap_or(i64::MAX);
+    let time = Timestamp::from_millisecond(millis).unwrap_or(Timestamp::MAX);
+    TimeZone::UTC.to_datetime(time).date().to_string()
+}
+
 fn lookup(name: &str) -> Result<TimeZone, RuntimeError> {
     let trimmed = name.trim();
     if trimmed.is_empty() {

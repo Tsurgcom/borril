@@ -1,0 +1,42 @@
+---
+title: borril models
+description: Get new models and prices between Borril releases.
+---
+
+Borril ships with a list of models and their prices. To add the models released since, run:
+
+```bash
+borril models update
+```
+
+It downloads the list from [models.dev](https://models.dev), which needs no API key, and prints the new models and changed prices. Sessions and daemons that are already running keep the old list until they restart.
+
+To see the changes without applying them, add `--dry-run`.
+
+## What an update changes
+
+- **Listed models** get the limits and prices from models.dev.
+- **New models** are added for the providers Borril already lists, when they can call tools, answer in text and have a price.
+- **Providers** stay as they are. An update never changes where requests and API keys go.
+
+Borril counts spend with these prices. models.dev can be early or wrong, so check a price that matters against the provider's own page. To set one yourself, use a [catalog file](/docs/reference/model-catalog), which wins over an update.
+
+## Where the list is kept
+
+The update is saved as `models-update.json` in the Borril data directory: `$BORRIL_HOME`, then `$XDG_DATA_HOME/borril`, then `~/.local/share/borril`. The CLI reads it, and so does every `borrild` that runs with the same data directory, including the one an SDK starts.
+
+A Borril release with a newer built-in list ignores the file.
+
+To go back to the built-in list:
+
+```bash
+borril models reset
+```
+
+## Updating without internet access
+
+Copy `https://models.dev/api.json` to the machine and pass the file:
+
+```bash
+borril models update --from api.json
+```

@@ -1,6 +1,7 @@
 pub mod anthropic;
 pub mod catalog;
 pub mod http_common;
+pub mod models_dev;
 pub mod openai_compat;
 pub mod openai_responses;
 pub mod pricing;

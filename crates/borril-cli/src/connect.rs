@@ -16,14 +16,16 @@ use std::sync::Arc;
 /// environment when it started; set by the CLI on itself, never a value.
 pub const IGNORED_ENV: &str = "BORRIL_IGNORED_KEY_ENVS";
 
-/// The catalog the CLI's runtime starts with: the built-in one, `BORRIL_MODELS` files and
-/// the user's config file.
+/// The catalog the CLI's runtime starts with: the built-in one, what `borril models update`
+/// downloaded, `BORRIL_MODELS` files and the user's config file.
 ///
 /// # Errors
 ///
 /// Returns why the user's config file could not be read.
 pub fn cli_catalog(var: impl Fn(&str) -> Option<String>) -> Result<ModelCatalog, String> {
-    let (catalog, _) = ModelCatalog::from_env();
+    let (catalog, _) = ModelCatalog::from_env_with_update(
+        borril_runtime::paths::models_update_path(&var).as_deref(),
+    );
     if let Some(path) = borril_runtime::paths::user_config_file(var) {
         let file = borril_runtime::ConfigFile::load(&path).map_err(|e| e.to_string())?;
         file.apply_catalog(&catalog).map_err(|e| e.to_string())?;

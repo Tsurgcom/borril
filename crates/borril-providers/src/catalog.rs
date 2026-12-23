@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
-const BUILTIN_CATALOG_JSON: &str = include_str!("../data/models.default.json");
+pub(crate) const BUILTIN_CATALOG_JSON: &str = include_str!("../data/models.default.json");
 
 pub(crate) const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 pub(crate) const DEFAULT_ANTHROPIC_API_VERSION: &str = "2026-10-21";
@@ -656,6 +656,9 @@ impl ProviderPatch {
 #[serde(default)]
 pub struct CatalogDocument {
     pub version: Option<u32>,
+    /// The day its models and prices were last checked, as `YYYY-MM-DD`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
     pub model_defaults: Option<ModelPatch>,
     pub providers: BTreeMap<String, ProviderPatch>,
 }
@@ -664,6 +667,9 @@ impl CatalogDocument {
     pub fn merge_from(&mut self, other: &CatalogDocument) {
         if other.version.is_some() {
             self.version = other.version;
+        }
+        if other.updated.is_some() {
+            self.updated = other.updated.clone();
         }
         if let Some(ref md) = other.model_defaults {
             self.model_defaults
@@ -842,8 +848,20 @@ impl ModelCatalog {
     }
 
     pub fn from_env() -> (Self, Vec<String>) {
+        Self::from_env_with_update(None)
+    }
+
+    /// Builds the catalog from the built-in one, the update file at `update` and then the
+    /// files in `BORRIL_MODELS`. Returns a warning for each file that failed.
+    pub fn from_env_with_update(update: Option<&Path>) -> (Self, Vec<String>) {
         let catalog = Self::with_builtin_defaults();
         let mut warnings = Vec::new();
+
+        if let Some(path) = update
+            && let Err(e) = catalog.merge_update_file(path)
+        {
+            warnings.push(format!("model update {}: {e}", path.display()));
+        }
 
         if let Ok(paths_val) = std::env::var("BORRIL_MODELS") {
             for path in std::env::split_paths(&paths_val) {

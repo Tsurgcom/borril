@@ -265,6 +265,7 @@ The catalog maps provider and model names to API kinds, limits, capabilities and
 | `ModelCatalog::builtin_shared()` | The same, shared process-wide. |
 | `ModelCatalog::empty()` | No providers or models. |
 | `ModelCatalog::from_env()` | The built-in catalog with the files in `BORRIL_MODELS` merged. Returns warnings for files that failed. |
+| `ModelCatalog::from_env_with_update(Option<&Path>)` | The same, with the file `borril models update` wrote merged before `BORRIL_MODELS`. `borril_runtime::paths::models_update_path` finds it. |
 | `merge_file(path)`, `merge_json_str(json)`, `merge_document(&CatalogDocument)` | Merge a catalog file. Later entries override earlier ones field by field. |
 | `upsert_provider(id, ProviderPatch)`, `upsert_model(...)`, `upsert_model_info(ModelInfo)` | Change one entry. |
 | `provider(id) -> Option<ProviderInfo>`, `providers()` | Provider entries. |

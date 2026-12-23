@@ -1,6 +1,7 @@
 {
  "$comment": "Borril built-in model catalog. Curated from a models.dev snapshot plus Claude API capability flags. Override any field with a user file (BORRIL_MODELS) or a remote source.",
  "version": 1,
+ "updated": "2026-12-23",
  "model_defaults": {
   "context_window": 128000,
   "max_output_tokens": 16384,
@@ -493,7 +494,9 @@
       "mid_convo_system": true,
       "strict_tools": true,
       "prompt_cache": true
-     }
+     },
+     "knowledge_cutoff": "2026-10",
+     "release_date": "2026-12-21"
     },
     "claude-sonnet-4-5": {
      "name": "Claude Sonnet 4.5",
@@ -672,7 +675,9 @@
       "mid_convo_system": true,
       "strict_tools": true,
       "prompt_cache": true
-     }
+     },
+     "knowledge_cutoff": "2026-10",
+     "release_date": "2026-12-21"
     }
    }
   },
@@ -2055,9 +2060,9 @@
      "context_window": 1048576,
      "max_output_tokens": 65536,
      "pricing": {
-      "input": 0.75,
-      "output": 3.75,
-      "cache_read": 0.075
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.15
      },
      "capabilities": {
       "reasoning": true,
@@ -2281,9 +2286,9 @@
      "context_window": 1048576,
      "max_output_tokens": 65536,
      "pricing": {
-      "input": 0.75,
-      "output": 3.75,
-      "cache_read": 0.075
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.15
      },
      "capabilities": {
       "reasoning": true,
@@ -2314,9 +2319,9 @@
      "context_window": 1048576,
      "max_output_tokens": 65536,
      "pricing": {
-      "input": 0.75,
-      "output": 3.75,
-      "cache_read": 0.075
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.15
      },
      "capabilities": {
       "reasoning": true,
@@ -2347,9 +2352,9 @@
      "context_window": 1048576,
      "max_output_tokens": 65536,
      "pricing": {
-      "input": 0.75,
-      "output": 3.75,
-      "cache_read": 0.075
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.15
      },
      "capabilities": {
       "reasoning": true,
@@ -2509,9 +2514,9 @@
      "context_window": 1048576,
      "max_output_tokens": 65536,
      "pricing": {
-      "input": 0.75,
-      "output": 3.75,
-      "cache_read": 0.075
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.15
      },
      "capabilities": {
       "reasoning": true,
@@ -2566,6 +2571,39 @@
      },
      "knowledge_cutoff": "2026-03",
      "release_date": "2026-07-21"
+    },
+    "gemini-helium": {
+     "name": "Gemini Helium",
+     "family": "gemini",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.075
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "minimal",
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ],
+      "prompt_cache": true
+     },
+     "release_date": "2026-12-18"
     },
     "gemini-pro-latest": {
      "name": "Gemini Pro Latest",
@@ -3066,6 +3104,38 @@
      "knowledge_cutoff": "2026-06",
      "release_date": "2026-09-22"
     },
+    "anthropic/claude-opus-5.6": {
+     "name": "Claude Opus 5.6",
+     "family": "claude-opus",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 4,
+      "output": 20,
+      "cache_read": 0.2,
+      "cache_write": 5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-10",
+     "release_date": "2026-12-21"
+    },
     "anthropic/claude-sonnet-4.6": {
      "name": "Claude Sonnet 4.6",
      "family": "claude-sonnet",
@@ -3163,14 +3233,46 @@
      "knowledge_cutoff": "2026-06",
      "release_date": "2026-09-28"
     },
+    "anthropic/claude-sonnet-5.6": {
+     "name": "Claude Sonnet 5.6",
+     "family": "claude-sonnet",
+     "context_window": 1000000,
+     "max_output_tokens": 128000,
+     "pricing": {
+      "input": 2,
+      "output": 10,
+      "cache_read": 0.1,
+      "cache_write": 2.5
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "pdf"
+      ],
+      "temperature": false,
+      "reasoning_efforts": [
+       "low",
+       "medium",
+       "high",
+       "xhigh",
+       "max"
+      ]
+     },
+     "knowledge_cutoff": "2026-10",
+     "release_date": "2026-12-21"
+    },
     "deepseek/deepseek-v4-pro": {
      "name": "DeepSeek V4 Pro",
      "family": "deepseek-pro",
      "context_window": 1048576,
      "max_output_tokens": 393216,
      "pricing": {
-      "input": 0.89,
-      "output": 1.5069,
+      "input": 0.802754,
+      "output": 1.5581,
       "cache_read": 0.2
      },
      "capabilities": {
@@ -3189,6 +3291,33 @@
      },
      "knowledge_cutoff": "2025-05",
      "release_date": "2026-04-24"
+    },
+    "deepseek/deepseek-v4-pro-0813": {
+     "name": "DeepSeek V4 Pro 0813",
+     "family": "deepseek-pro",
+     "context_window": 1048576,
+     "max_output_tokens": 393216,
+     "pricing": {
+      "input": 0.66,
+      "output": 1.98,
+      "cache_read": 0.022
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "none",
+       "low",
+       "high",
+       "max"
+      ]
+     },
+     "release_date": "2026-08-13"
     },
     "google/gemini-2.5-flash-lite": {
      "name": "Gemini 2.5 Flash-Lite",
@@ -3385,7 +3514,8 @@
       ]
      },
      "knowledge_cutoff": "2026-03",
-     "release_date": "2026-07-21"
+     "release_date": "2026-07-21",
+     "deprecated": true
     },
     "google/gemini-3.8-flash": {
      "name": "Gemini 3.8 Flash",
@@ -3519,6 +3649,38 @@
      },
      "knowledge_cutoff": "2026-03",
      "release_date": "2026-11-18"
+    },
+    "google/gemini-helium": {
+     "name": "Gemini Helium",
+     "family": "gemini",
+     "context_window": 1048576,
+     "max_output_tokens": 65536,
+     "pricing": {
+      "input": 1.5,
+      "output": 7.5,
+      "cache_read": 0.075
+     },
+     "capabilities": {
+      "reasoning": true,
+      "tool_call": true,
+      "structured_output": true,
+      "input_modalities": [
+       "text",
+       "image",
+       "video",
+       "audio",
+       "pdf"
+      ],
+      "temperature": true,
+      "reasoning_efforts": [
+       "minimal",
+       "low",
+       "medium",
+       "high",
+       "xhigh"
+      ]
+     },
+     "release_date": "2026-12-18"
     },
     "openai/gpt-5.2": {
      "name": "GPT-5.2",

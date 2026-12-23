@@ -16,7 +16,7 @@ website/         borril.com and the user documentation (Fumadocs, Bun); has its 
 skills/          The `borril` agent skill for developers integrating Borril, served by the site
 docs/            Design decisions (docs/design/) and goals (docs/goals/)
 deploy/          systemd unit, container image and compose example
-scripts/         install.sh and uninstall.sh
+scripts/         install.sh, uninstall.sh and maintenance scripts
 examples/        Wasm plugin example (a workspace member)
 ```
 
@@ -96,6 +96,7 @@ uvx --from shellcheck-py==0.12.0.1 shellcheck .github/scripts/*.sh
 
 - **User-visible behaviour** (CLI commands and flags, config keys, SDK and embedder APIs): update the matching page under `website/content/docs/` (read `website/WRITING.md` first) and the relevant file in `skills/borril/references/`.
 - **Config key**: `crates/borril-runtime/src/config_file.rs`, `crates/borrild/borril.example.toml`, and the configuration reference in `website/content/docs/reference/`.
+- **Built-in models**: run `scripts/update-models.py` before a release. It updates `crates/borril-providers/data/models.default.json` and the table in the model catalog reference from models.dev. Check each price change against the provider's own page, and hold back a wrong one with `--keep PROVIDER/MODEL`. After an edit by hand, run it with `--docs-only`; `check-versions.sh` fails when the table is stale.
 - **Wire protocol**: `crates/borrild/src/` (`wire.rs`, `methods.rs`, `server.rs`, `bridge.rs`, `agent_wire.rs`), the Python SDK (`sdk/python/borril/wire.py`, `client.py`, `events.py`) and the TypeScript SDK (`sdk/typescript/src/wire.ts`, `connection.ts`, `client.ts`, `events.ts`). `methods.rs` owns the `METHODS` and `NOTIFICATIONS` tables, role ACLs and notification protocol floors. `wire.rs` owns `PROTOCOL_VERSION`, `MIN_PROTOCOL_VERSION`, `MAX_FRAME_BYTES`, error codes and frame timeouts; each SDK's `wire` module duplicates the ones it needs. `.github/scripts/check-versions.sh` checks every duplicated value; extend it when you add one.
 - **Store schema**: before the bump, commit fixtures of the version being replaced under `crates/borril-runtime/tests/fixtures/schema/` (`vN.sqlite.sql`, `vN.postgres.sql`; the guard test in `tests/it/schema_upgrades.rs` explains how to generate them). Then bump `SCHEMA_VERSION` in `crates/borril-runtime/src/store/shared.rs`, describe the version in `SCHEMA_STEPS` in `store/upgrade.rs`, and add the migration to `migrate` in both `store/sqlite.rs` and `store/postgres/schema.rs`. Rewrites of stored JSON shared by both backends live in `store/upgrade.rs`. The goldens under `crates/borril-runtime/tests/fixtures/stored_json/` pin blobs written by old builds so serde defaults keep reading them. Pass the upgrade suite against SQLite and Postgres.
 - **New `BorrilStore` method**: implement it for both SQLite and Postgres.

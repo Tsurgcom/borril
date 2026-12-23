@@ -44,10 +44,11 @@ With this file, `local/qwen-coder` becomes a model, and `anthropic/claude-sonnet
 The catalog is built from layers, each merged field by field over the one before:
 
 1. The built-in catalog, compiled into every binary. Its models are listed [below](#built-in-models).
-2. Files named in `BORRIL_MODELS`, separated by `:`.
-3. The config file's `models_file`, `models_files` and `[catalog]` table. See [Configuration](/docs/reference/configuration#catalog).
-4. `[daemon] models` files, then `borrild --models` files.
-5. In Rust, documents you merge with `ModelCatalog::merge_file`, `merge_document` or `refresh_remote`.
+2. What [`borril models update`](/docs/cli/models) downloaded, in the CLI and `borrild`.
+3. Files named in `BORRIL_MODELS`, separated by `:`.
+4. The config file's `models_file`, `models_files` and `[catalog]` table. See [Configuration](/docs/reference/configuration#catalog).
+5. `[daemon] models` files, then `borrild --models` files.
+6. In Rust, documents you merge with `ModelCatalog::merge_file`, `merge_document` or `refresh_remote`.
 
 A later layer changes only the fields it sets. A provider or model it doesn't name stays as it was.
 
@@ -56,6 +57,7 @@ A later layer changes only the fields it sets. A provider or model it doesn't na
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
 | `version` | number | — | The format version. The built-in catalog is version `1`. |
+| `updated` | string | — | The day the models and prices were last checked, as `YYYY-MM-DD`. |
 | `model_defaults` | model | — | Fields every model gets unless its provider or the model sets them. |
 | `providers` | object | — | Providers by ID. The ID is the `provider` part of `provider/model`. |
 
@@ -303,22 +305,23 @@ This table is generated from the built-in catalog. Context and output are in tok
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `gemini/gemini-2.5-flash` | 1.04858M | 65K | 0.3 | 2.5 | 0.03 | 0.3 | deprecated |
 | `gemini/gemini-2.5-flash-lite` | 1.04858M | 65K | 0.1 | 0.4 | 0.01 | 0.1 |  |
-| `gemini/gemini-2.5-pro` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.75 | deprecated |
+| `gemini/gemini-2.5-pro` | 1.04858M | 65K | 1.5 | 7.5 | 0.15 | 1.5 | deprecated |
 | `gemini/gemini-3-flash-preview` | 1.04858M | 65K | 0.5 | 3 | 0.05 | 0.5 |  |
 | `gemini/gemini-3.1-flash-lite` | 1.04858M | 65K | 0.25 | 1.5 | 0.025 | 0.25 | deprecated |
 | `gemini/gemini-3.1-pro-preview` | 1.04858M | 65K | 2 | 12 | 0.2 | 2 |  |
 | `gemini/gemini-3.1-pro-preview-customtools` | 1.04858M | 65K | 2 | 12 | 0.2 | 2 |  |
 | `gemini/gemini-3.5-flash` | 1.04858M | 65K | 1.5 | 9 | 0.15 | 1.5 | deprecated |
 | `gemini/gemini-3.5-flash-lite` | 1.04858M | 65K | 0.3 | 2.5 | 0.03 | 0.3 |  |
-| `gemini/gemini-3.6-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.75 |  |
-| `gemini/gemini-3.7-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.75 | deprecated |
-| `gemini/gemini-3.8-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.75 |  |
+| `gemini/gemini-3.6-flash` | 1.04858M | 65K | 1.5 | 7.5 | 0.15 | 1.5 |  |
+| `gemini/gemini-3.7-flash` | 1.04858M | 65K | 1.5 | 7.5 | 0.15 | 1.5 | deprecated |
+| `gemini/gemini-3.8-flash` | 1.04858M | 65K | 1.5 | 7.5 | 0.15 | 1.5 |  |
 | `gemini/gemini-4-argon` | 1.04858M | 32K | 4 | 20 | 0.2 | 4 | deprecated |
 | `gemini/gemini-4-carbon` | 1.04858M | 32K | 4 | 20 | 0.2 | 4 |  |
 | `gemini/gemini-4-hydrogen` | 1.04858M | 65K | 1.5 | 7.5 | 0.075 | 1.5 |  |
 | `gemini/gemini-4-neon` | 1.04858M | 65K | 3 | 15 | 0.15 | 3 |  |
-| `gemini/gemini-flash-latest` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.75 |  |
+| `gemini/gemini-flash-latest` | 1.04858M | 65K | 1.5 | 7.5 | 0.15 | 1.5 |  |
 | `gemini/gemini-flash-lite-latest` | 1.04858M | 65K | 0.3 | 2.5 | 0.03 | 0.3 |  |
+| `gemini/gemini-helium` | 1.04858M | 65K | 1.5 | 7.5 | 0.075 | 1.5 |  |
 | `gemini/gemini-pro-latest` | 1.04858M | 65K | 2 | 12 | 0.2 | 2 |  |
 
 ### DeepSeek (`deepseek`)
@@ -344,20 +347,24 @@ This table is generated from the built-in catalog. Context and output are in tok
 | `openrouter/anthropic/claude-opus-4.8` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
 | `openrouter/anthropic/claude-opus-5` | 1M | 128K | 5 | 25 | 0.5 | 6.25 |  |
 | `openrouter/anthropic/claude-opus-5.5` | 1M | 128K | 4 | 20 | 0.2 | 5 |  |
+| `openrouter/anthropic/claude-opus-5.6` | 1M | 128K | 4 | 20 | 0.2 | 5 |  |
 | `openrouter/anthropic/claude-sonnet-4.6` | 1M | 128K | 3 | 15 | 0.3 | 3.75 |  |
 | `openrouter/anthropic/claude-sonnet-5` | 1M | 128K | 2 | 10 | 0.2 | 2.5 |  |
 | `openrouter/anthropic/claude-sonnet-5.5` | 1M | 128K | 2 | 10 | 0.1 | 2.5 |  |
-| `openrouter/deepseek/deepseek-v4-pro` | 1.04858M | 393K | 0.89 | 1.5069 | 0.2 | 0.89 |  |
+| `openrouter/anthropic/claude-sonnet-5.6` | 1M | 128K | 2 | 10 | 0.1 | 2.5 |  |
+| `openrouter/deepseek/deepseek-v4-pro` | 1.04858M | 393K | 0.802754 | 1.5581 | 0.2 | 0.802754 |  |
+| `openrouter/deepseek/deepseek-v4-pro-0813` | 1.04858M | 393K | 0.66 | 1.98 | 0.022 | 0.66 |  |
 | `openrouter/google/gemini-2.5-flash-lite` | 1.04858M | 65K | 0.1 | 0.4 | 0.01 | 0.083333 |  |
 | `openrouter/google/gemini-3-flash-preview` | 1.04858M | 65K | 0.5 | 3 | 0.05 | 0.083333 |  |
 | `openrouter/google/gemini-3.1-pro-preview` | 1.04858M | 65K | 2 | 12 | 0.2 | 0.375 |  |
 | `openrouter/google/gemini-3.1-pro-preview-customtools` | 1.04858M | 65K | 2 | 12 | 0.2 | 0.375 |  |
 | `openrouter/google/gemini-3.5-flash-lite` | 1.04858M | 65K | 0.3 | 2.5 | 0.03 | 0.083333 |  |
-| `openrouter/google/gemini-3.6-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.041667 |  |
+| `openrouter/google/gemini-3.6-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.041667 | deprecated |
 | `openrouter/google/gemini-3.8-flash` | 1.04858M | 65K | 0.75 | 3.75 | 0.075 | 0.041667 |  |
 | `openrouter/google/gemini-4-carbon` | 1.04858M | 65K | 4 | 20 | 0.2 | 0.375 |  |
 | `openrouter/google/gemini-4-hydrogen` | 1.04858M | 65K | 1.5 | 7.5 | 0.075 | 0.083333 |  |
 | `openrouter/google/gemini-4-neon` | 1.04858M | 65K | 3 | 15 | 0.15 | 0.083333 |  |
+| `openrouter/google/gemini-helium` | 1.04858M | 65K | 1.5 | 7.5 | 0.075 | 1.5 |  |
 | `openrouter/openai/gpt-5.2` | 400K | 128K | 1.75 | 14 | 0.175 | 1.75 | max input 272K |
 | `openrouter/openai/gpt-5.2-pro` | 400K | 128K | 21 | 168 | 21 | 21 | max input 272K |
 | `openrouter/openai/gpt-5.4` | 1.05M | 128K | 2.5 | 15 | 0.25 | 2.5 | max input 922K |

@@ -615,7 +615,9 @@ async fn launch_with_mode(
         .into_iter()
         .map(|p| p.id)
         .collect();
-    let (catalog, catalog_warnings) = ModelCatalog::from_env();
+    let (catalog, catalog_warnings) = ModelCatalog::from_env_with_update(
+        borril_runtime::paths::models_update_path(|name| std::env::var(name).ok()).as_deref(),
+    );
     for warn in catalog_warnings {
         tracing::warn!("catalog: {warn}");
     }

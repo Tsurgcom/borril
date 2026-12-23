@@ -94,7 +94,7 @@ max_output_tokens = 4096
 pricing = { input = 0.10, output = 0.40 }
 ```
 
-The catalog is built in this order: the built-in catalog, then `BORRIL_MODELS`, then `models_file` and `models_files`, then `[catalog]`, then `[daemon] models` files, then `borrild --models` files.
+The catalog is built in this order: the built-in catalog, then what [`borril models update`](/docs/cli/models) downloaded, then `BORRIL_MODELS`, then `models_file` and `models_files`, then `[catalog]`, then `[daemon] models` files, then `borrild --models` files.
 
 ### Limits
 

@@ -344,5 +344,8 @@ check_prerelease_tag_pattern() {
 
 check_prerelease_tag_pattern
 
+python3 -I scripts/update-models.py --check ||
+	fail "the model table in the docs does not match the built-in catalog"
+
 [ "$failed" = 0 ] || exit 1
 echo "$cargo_version"
