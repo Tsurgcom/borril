@@ -18,7 +18,8 @@ Without that record it removes borril and borrild from the prefix, only when the
   --prefix DIR  where to look when there is no install record
                 (env BORRIL_PREFIX, default ~/.local/bin)
   --purge       also delete Borril's data: $BORRIL_HOME, ${XDG_DATA_HOME:-~/.local/share}/borril
-                and ${XDG_CONFIG_HOME:-~/.config}/borril, after asking
+                and ${XDG_CONFIG_HOME:-~/.config}/borril, and the provider keys that
+                `borril connect` saved in the system keychain, after asking
   --yes         with --purge, delete without asking
   -h, --help    show this help
 
@@ -59,6 +60,57 @@ confirm() {
 	return 1
 }
 
+remove_commands() {
+	if [ -f "$record" ]; then
+		sed -n 's/^file //p' "$record" | while IFS= read -r file; do
+			if [ -e "$file" ] || [ -L "$file" ]; then
+				rm -f "$file"
+				say "removed $file"
+				case $file in
+				*/completions/borril | */completions/borril.fish)
+					say "Terminals that are already open keep Tab completion for borril until you close them."
+					;;
+				esac
+			else
+				say "already gone: $file"
+			fi
+		done
+		rm -f "$record"
+	else
+		say "No install record at $record; looking for Borril commands in $prefix."
+		for name in borril borrild; do
+			file=$prefix/$name
+			if is_borril "$file" "$name"; then
+				rm -f "$file"
+				say "removed $file"
+			elif [ -e "$file" ]; then
+				say "left $file in place: its --version output is not Borril's"
+			fi
+		done
+	fi
+}
+
+keychain_providers() {
+	[ -f "$1" ] || return 0
+	awk '
+		/^\[/ { p = "" }
+		/^\[providers\./ { p = $0; sub(/^\[providers\./, "", p); sub(/\][ \t]*$/, "", p); gsub(/"/, "", p) }
+		p != "" && /^keychain[ \t]*=[ \t]*true/ { print p }' "$1"
+}
+
+forget_key() {
+	if is_borril "$cli" borril && "$cli" connect --remove "$1" >/dev/null 2>&1 </dev/null; then
+		return 0
+	fi
+	if command -v secret-tool >/dev/null 2>&1; then
+		secret-tool clear service borril username "$1" >/dev/null 2>&1 </dev/null
+	elif command -v security >/dev/null 2>&1; then
+		security delete-generic-password -s borril -a "$1" >/dev/null 2>&1 </dev/null
+	else
+		return 1
+	fi
+}
+
 main() {
 	prefix=${BORRIL_PREFIX:-}
 	purge=0
@@ -80,29 +132,6 @@ main() {
 	configdir=${XDG_CONFIG_HOME:-$HOME/.config}/borril
 	record=$datadir/install-manifest
 
-	if [ -f "$record" ]; then
-		sed -n 's/^file //p' "$record" | while IFS= read -r file; do
-			if [ -e "$file" ] || [ -L "$file" ]; then
-				rm -f "$file"
-				say "removed $file"
-			else
-				say "already gone: $file"
-			fi
-		done
-		rm -f "$record"
-	else
-		say "No install record at $record; looking for Borril commands in $prefix."
-		for name in borril borrild; do
-			file=$prefix/$name
-			if is_borril "$file" "$name"; then
-				rm -f "$file"
-				say "removed $file"
-			elif [ -e "$file" ]; then
-				say "left $file in place: its --version output is not Borril's"
-			fi
-		done
-	fi
-
 	data_dirs=
 	if [ -n "${BORRIL_HOME:-}" ] && [ -n "$(printf '%s' "$BORRIL_HOME" | tr -d ' ')" ]; then
 		data_dirs=$BORRIL_HOME
@@ -112,6 +141,7 @@ $datadir
 $configdir"
 
 	if [ "$purge" = 0 ]; then
+		remove_commands
 		printf '%s\n' "$data_dirs" | while IFS= read -r dir; do
 			if [ -n "$dir" ] && [ -d "$dir" ]; then
 				say "kept data in $dir (run with --purge to delete it)"
@@ -135,9 +165,13 @@ $configdir"
 	done
 
 	if [ ! -s "$list" ]; then
+		remove_commands
 		say "No Borril data directories found."
 		return 0
 	fi
+	keydir=${BORRIL_HOME:-}
+	[ -n "$(printf '%s' "$keydir" | tr -d ' ')" ] || keydir=$datadir
+	providers=$(keychain_providers "$keydir/credentials.toml")
 	say "--purge will delete:"
 	while IFS= read -r dir; do
 		say "  $dir"
@@ -147,11 +181,24 @@ $configdir"
 			fi
 		done
 	done <"$list"
+	for provider in $providers; do
+		say "  the $provider key in the system keychain"
+	done
 	say "Left in place: databases beside agent files (NAME.borril.db) outside these directories, and --db paths."
 	if [ "$yes" = 0 ] && ! confirm; then
 		say "Nothing was deleted."
 		return 0
 	fi
+	cli=$(sed -n 's/^file \(.*\/borril\)$/\1/p' "$record" 2>/dev/null | grep -v /completions/ | head -n 1) || cli=
+	[ -n "$cli" ] || cli=$prefix/borril
+	for provider in $providers; do
+		if forget_key "$provider"; then
+			say "deleted the $provider key from the system keychain"
+		else
+			say "could not delete the $provider key: remove the \"$provider\" entry of service \"borril\" from your system keychain"
+		fi
+	done
+	remove_commands
 	while IFS= read -r dir; do
 		rm -rf "$dir"
 		say "deleted $dir"

@@ -303,8 +303,10 @@ class InstallScriptTests(unittest.TestCase):
             result = self.install(SHELL=f"/usr/bin/{shell}")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(script.read_text(), f"complete {shell} borril\n")
-            self.assertEqual(self.uninstall().returncode, 0)
+            result = self.uninstall()
+            self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(script.exists())
+            self.assertIn("until you close them", result.stderr)
 
     def test_installs_every_binary_in_the_archive(self) -> None:
         self.github.add_release(
@@ -673,6 +675,48 @@ class InstallScriptTests(unittest.TestCase):
         self.assertTrue(self.data.exists() and self.config.exists())
         self.purge_on_terminal(b"y\n")
         self.assertFalse(self.data.exists() or self.config.exists())
+
+    def fake_keychain(self, status: int = 0) -> Path:
+        log = self.tmp / "keychain.log"
+        tool = self.bin / "secret-tool"
+        tool.write_text(f'#!/bin/sh\necho "$@" >>{log}\nexit {status}\n')
+        tool.chmod(0o755)
+        (self.data / "credentials.toml").write_text(
+            '[providers.codex]\nkeychain = true\n\n[providers.plain]\nkey = "k"\n\n'
+            '[providers."my.proxy"]\nkeychain = true\n'
+        )
+        return log
+
+    def test_purge_deletes_the_keys_in_the_system_keychain(self) -> None:
+        self.make_data()
+        log = self.fake_keychain()
+        result = self.uninstall("--purge", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            log.read_text().splitlines(),
+            [
+                "clear service borril username codex",
+                "clear service borril username my.proxy",
+            ],
+        )
+        self.assertIn("deleted the codex key", result.stderr)
+        self.assertFalse(self.data.exists())
+
+    def test_purge_names_a_key_it_could_not_delete(self) -> None:
+        self.make_data()
+        self.fake_keychain(status=1)
+        result = self.uninstall("--purge", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not delete the codex key", result.stderr)
+
+    def test_declining_a_purge_keeps_the_commands_and_keys(self) -> None:
+        self.assertEqual(self.install().returncode, 0)
+        self.make_data()
+        log = self.fake_keychain()
+        output = self.purge_on_terminal(b"n\n")
+        self.assertIn("the codex key in the system keychain", output)
+        self.assertTrue((self.prefix / "borril").exists())
+        self.assertFalse(log.exists())
 
     def test_help_prints_usage(self) -> None:
         for script in (INSTALL, UNINSTALL):

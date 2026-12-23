@@ -268,7 +268,7 @@ If you used the shell installer, run `uninstall.sh`. It removes only the files t
 curl -fsSL https://borril.com/uninstall.sh | sh
 ```
 
-Pass `--purge` to also delete Borril's data directories (`$BORRIL_HOME`, `~/.local/share/borril`, and `~/.config/borril`). It lists everything it's about to remove and prompts for confirmation unless you also pass `--yes`:
+Pass `--purge` to also delete Borril's data directories (`$BORRIL_HOME`, `~/.local/share/borril`, and `~/.config/borril`) and the provider keys `borril connect` saved in your system keychain. It lists everything it's about to remove and prompts for confirmation unless you also pass `--yes`:
 
 ```bash
 curl -fsSL https://borril.com/uninstall.sh | sh -s -- --purge
