@@ -1,5 +1,15 @@
 # CI and releases
 
+## One trunk and one release branch
+
+**Decision.** `master` takes all work and every pull request, and each push to it that passes CI publishes a pre-release. `release` holds what users have: it only fast-forwards to a commit of `master`, and a push to it publishes that version. There is no integration branch between the two.
+
+**Why.** GitHub points pull requests at the default branch, so contributors land in the right place without being told. A separate `dev` branch had ended up as a second copy of `master` that somebody had to keep in step. `release` stays a branch instead of a tag because the installer on borril.com serves its script from there, so users get the script that belongs to the published version.
+
+**Consequences.** `master` has to stay fit for a pre-release, so risky work waits on its own branch. A push to `release` without a new version number stops at the first job.
+
+**Code.** [.github/workflows/release.yml](../../.github/workflows/release.yml), [.github/workflows/prerelease.yml](../../.github/workflows/prerelease.yml), [website/src/lib/shared.ts](../../website/src/lib/shared.ts)
+
 ## Pull requests never reach our own runners
 
 **Decision.** Everything except a production release runs on GitHub's hosted runners once the repository is public: pull requests, pushes to `master` and master pre-releases. Only `release.yml`, on the `release` branch, and the weekly prune of its build cache ask for the self-hosted runners. While the repository is private, pushes to `master` and pre-releases use the self-hosted runners and pull requests run nothing. Each runner host also runs `runner-guard.sh` before every job and refuses any event but a push, schedule, manual run or follow-up run on `master` or `release`.
