@@ -335,7 +335,7 @@ fn secure_dir(dir: &Path, create: bool) -> io::Result<()> {
             format!("{} is not owned by you", dir.display()),
         ));
     }
-    if owned && meta.permissions().mode() & 0o077 != 0 {
+    if history_dir && owned && meta.permissions().mode() & 0o077 != 0 {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
@@ -1247,20 +1247,39 @@ mod tests {
         std::fs::set_permissions(parent2, std::fs::Permissions::from_mode(0o500)).unwrap();
         let loaded = load_checked(&path2);
         assert_eq!(loaded.lines, ["hello"]);
-        assert!(
-            loaded
-                .cleanup_error
-                .as_deref()
-                .is_some_and(|e| e.contains("could not be removed from disk")),
-            "{:?}",
-            loaded.cleanup_error
-        );
-        assert!(
-            std::fs::read_to_string(&path2)
-                .unwrap()
-                .contains("sk-legacy-secret")
-        );
+        if current_uid() != Some(0) {
+            assert!(
+                loaded
+                    .cleanup_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("could not be removed from disk")),
+                "{:?}",
+                loaded.cleanup_error
+            );
+            assert!(
+                std::fs::read_to_string(&path2)
+                    .unwrap()
+                    .contains("sk-legacy-secret")
+            );
+        }
         std::fs::set_permissions(parent2, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shared_parent_directory_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("borril-history-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let file = dir.join("history.jsonl");
+        append(&file, "hello").unwrap();
+        assert_eq!(load(&file), ["hello"]);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o1777);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
