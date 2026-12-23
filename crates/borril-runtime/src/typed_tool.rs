@@ -4,8 +4,8 @@ use crate::schema::{format_validation_error, validate_json_schema};
 use crate::tools::ToolHandler;
 use async_trait::async_trait;
 use borril_kernel::{
-    ConcurrencyClass, ContentPart, InstanceId, PendingInteraction, ProfilePatch, RuleSubject,
-    ScopedRule, ToolDetail, ToolExecutionOutcome, ToolSpec, TrustLevel,
+    ConcurrencyClass, ContentPart, InstanceId, PendingInteraction, ProfilePatch, Recovery,
+    RuleSubject, ScopedRule, ToolDetail, ToolExecutionOutcome, ToolSpec, TrustLevel,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -766,6 +766,12 @@ pub trait Tool: Send + Sync + 'static {
         None
     }
 
+    /// Returns what a restart does with a call that was interrupted before its result was
+    /// stored. Defaults to [`Recovery::Manual`]: the turn ends with `RecoveryRequired`.
+    fn recovery(&self) -> Recovery {
+        Recovery::Manual
+    }
+
     /// Returns the longest a call may run, or `None` to use the runtime's
     /// [`tool_timeout`](crate::RuntimeBuilder::tool_timeout).
     ///
@@ -827,6 +833,10 @@ impl<T: Tool> Tool for Arc<T> {
         self.as_ref().rule_subject()
     }
 
+    fn recovery(&self) -> Recovery {
+        self.as_ref().recovery()
+    }
+
     fn timeout(&self) -> Option<std::time::Duration> {
         self.as_ref().timeout()
     }
@@ -875,6 +885,7 @@ pub struct ToolRegistrationMeta {
     pub runs_in_plan_mode: bool,
     pub sends_data: bool,
     pub rule_subject: Option<RuleSubject>,
+    pub recovery: Recovery,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -884,6 +895,7 @@ pub(crate) struct ToolAttributes {
     pub(crate) runs_in_plan_mode: bool,
     pub(crate) sends_data: bool,
     pub(crate) rule_subject: Option<RuleSubject>,
+    pub(crate) recovery: Recovery,
 }
 
 impl ToolAttributes {
@@ -894,6 +906,7 @@ impl ToolAttributes {
             runs_in_plan_mode: tool.runs_in_plan_mode(),
             sends_data: tool.sends_data(),
             rule_subject: tool.rule_subject(),
+            recovery: tool.recovery(),
         }
     }
 }
@@ -906,6 +919,7 @@ impl ToolRegistrationMeta {
             runs_in_plan_mode: self.runs_in_plan_mode,
             sends_data: self.sends_data,
             rule_subject: self.rule_subject.clone(),
+            recovery: self.recovery,
         }
     }
 }
@@ -1095,6 +1109,7 @@ impl<T: Tool> TypedToolAdapter<T> {
             runs_in_plan_mode: attributes.runs_in_plan_mode,
             sends_data: attributes.sends_data,
             rule_subject: attributes.rule_subject,
+            recovery: attributes.recovery,
         }
     }
 }

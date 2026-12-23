@@ -8402,3 +8402,203 @@ fn invariant_stage1_pruning_prioritizes_superseded_sandbox_and_moved_reads() {
     assert_eq!(selected[1].call_id, "c_moved_read");
     assert_eq!(selected[1].reason, PruneReason::Superseded);
 }
+
+fn restarted(state: &InstanceState) -> InstanceState {
+    let mut next = new_instance(10, false);
+    next.hydrate(Hydration {
+        history_version: state.history_version,
+        checkpoint_seq: 0,
+        compaction_summary: None,
+        host_truth_baseline: state.host_truth_baseline.clone(),
+        core_profile: state.core_profile.clone(),
+        core_profile_baseline: None,
+        thinking_floor_seq: 0,
+        suspended: None,
+        frame: state.frame.clone(),
+        last_message_at_ms: None,
+    });
+    next.permissions = state.permissions.clone();
+    next
+}
+
+fn interrupted_after_intent(recovery: Option<Recovery>) -> (InstanceState, Vec<Effect>) {
+    let mut state = new_instance(10, false);
+    if let Some(recovery) = recovery {
+        state
+            .permissions
+            .recovery
+            .insert("check_sympy".into(), recovery);
+    }
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
+    let request_id = first_call_model_id(&effects);
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id,
+            response: tool_response(vec![PendingToolCall::new("c1", "check_sympy", json!({}))]),
+        },
+    );
+    (state, effects)
+}
+
+#[test]
+fn invariant_15a_a_tool_call_entry_records_what_a_restart_may_do_with_each_call() {
+    let (_, effects) = interrupted_after_intent(Some(Recovery::Rerun));
+    let stamped = effects.iter().find_map(|e| match e {
+        Effect::PersistToolCalls {
+            assistant_entry, ..
+        } => Some(assistant_entry.metadata.recovery.clone()),
+        _ => None,
+    });
+    assert_eq!(stamped, Some([("c1".to_string(), Recovery::Rerun)].into()));
+    let (_, effects) = interrupted_after_intent(None);
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::PersistToolCalls { assistant_entry, .. } if assistant_entry.metadata.recovery.is_empty()
+    )));
+}
+
+#[test]
+fn invariant_15b_an_open_undeclared_call_ends_the_restarted_turn_needing_recovery() {
+    let (state, _) = interrupted_after_intent(None);
+    let mut next = restarted(&state);
+    let effects = step(&mut next, pop(sample_envelope("t1", "ask")));
+    assert!(
+        !effects.iter().any(|e| matches!(
+            e,
+            Effect::ExecuteToolBatch { .. } | Effect::CallModel { .. }
+        )),
+        "{effects:?}"
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::CommitTurn {
+            outcome: TurnOutcome::Failed { code: FailureCode::RecoveryRequired, detail, .. },
+            ..
+        } if detail == RECOVERY_REQUIRED_DETAIL
+    )));
+}
+
+#[test]
+fn invariant_15c_a_rerun_call_runs_again_with_its_call_id_and_no_new_intent() {
+    let (state, _) = interrupted_after_intent(Some(Recovery::Rerun));
+    let mut next = restarted(&state);
+    let effects = step(&mut next, pop(sample_envelope("t1", "ask")));
+    assert!(!effects.iter().any(|e| matches!(
+        e,
+        Effect::PersistToolCalls { .. } | Effect::CallModel { .. }
+    )));
+    let rerun = effects.iter().find_map(|e| match e {
+        Effect::ExecuteToolBatch { calls, .. } => Some(calls.clone()),
+        _ => None,
+    });
+    assert!(
+        matches!(&rerun, Some(calls) if calls.len() == 1 && calls[0].call_id == "c1"),
+        "{effects:?}"
+    );
+    assert_eq!(next.active_turn.as_ref().unwrap().step_index, 1);
+}
+
+#[test]
+fn invariant_15d_a_report_call_gets_an_interrupted_result_and_the_turn_goes_on() {
+    let (state, _) = interrupted_after_intent(Some(Recovery::Report));
+    let mut next = restarted(&state);
+    let effects = step(&mut next, pop(sample_envelope("t1", "ask")));
+    let stored = effects.iter().find_map(|e| match e {
+        Effect::PersistFrameAppend { entries, .. } => {
+            entries.iter().find_map(|entry| match &entry.kind {
+                FrameEntryKind::ToolResult(res) => Some((res.clone(), entry.metadata.interrupted)),
+                _ => None,
+            })
+        }
+        _ => None,
+    });
+    let (result, interrupted) = stored.expect("an interrupted result is stored");
+    assert_eq!(result.call_id, "c1");
+    assert!(result.is_error && interrupted && result.denial_source.is_none());
+    assert_eq!(result.content, json!({ "error": INTERRUPTED_CALL_RESULT }));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CallModel { .. }))
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::ExecuteToolBatch { .. }))
+    );
+}
+
+#[test]
+fn invariant_15e_a_declaration_withdrawn_before_the_restart_needs_recovery() {
+    let (state, _) = interrupted_after_intent(Some(Recovery::Rerun));
+    let mut next = restarted(&state);
+    next.permissions.recovery.clear();
+    let effects = step(&mut next, pop(sample_envelope("t1", "ask")));
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::CommitTurn {
+            outcome: TurnOutcome::Failed {
+                code: FailureCode::RecoveryRequired,
+                ..
+            },
+            ..
+        }
+    )));
+    assert!(
+        !effects
+            .iter()
+            .any(|e| matches!(e, Effect::ExecuteToolBatch { .. }))
+    );
+}
+
+#[test]
+fn invariant_15f_a_turn_with_every_result_stored_resumes_with_a_model_call() {
+    let (mut state, effects) = interrupted_after_intent(None);
+    let batch_id = first_batch_id(&effects);
+    step(&mut state, KernelEvent::ToolCallsPersisted { batch_id });
+    let effects = step(
+        &mut state,
+        KernelEvent::ToolCallFinished {
+            now_ms: 1_000,
+            batch_id,
+            call_id: "c1".into(),
+            outcome: ToolExecutionOutcome::Ok {
+                details: None,
+                content: json!({"ok": true}),
+                raw_byte_len: 12,
+                profile_patch: None,
+                trust: TrustLevel::Trusted,
+                attachments: Vec::new(),
+            },
+        },
+    );
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CallModel { .. }))
+    );
+    let mut next = restarted(&state);
+    let effects = step(&mut next, pop(sample_envelope("t1", "ask")));
+    assert!(
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::CallModel { .. })),
+        "{effects:?}"
+    );
+    assert!(!effects.iter().any(|e| matches!(
+        e,
+        Effect::ExecuteToolBatch { .. }
+            | Effect::CommitTurn { .. }
+            | Effect::PersistToolCalls { .. }
+    )));
+    let users = next
+        .frame
+        .entries()
+        .iter()
+        .filter(|e| matches!(e.kind, FrameEntryKind::UserInput { .. }))
+        .count();
+    assert_eq!(users, 1, "the resumed turn keeps its one message");
+    assert_eq!(next.active_turn.as_ref().unwrap().step_index, 2);
+}

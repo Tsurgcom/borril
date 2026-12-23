@@ -37,6 +37,50 @@ impl PermissionMode {
     }
 }
 
+/// What a restart does with a call of a tool that was interrupted before its result was stored.
+///
+/// A crash or a restart can stop a turn after a call started and before its result was
+/// stored, so nobody knows whether the call took effect. Only the tool's author can say
+/// whether running it again is safe, so a tool that declares nothing stays
+/// [`Manual`](Self::Manual) whatever else it declares, read-only included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recovery {
+    /// The turn ends with `RecoveryRequired`, so the host or a person decides. The default.
+    #[default]
+    Manual,
+    /// The call runs again with the same call ID, after the usual permission checks. Declare it
+    /// only for a tool whose repeated calls have no further effect, such as one that dedupes on
+    /// the call ID; MCP calls this `idempotentHint`.
+    Rerun,
+    /// The model gets an error result saying the call was interrupted and may have taken
+    /// effect, and the turn goes on. For unattended runs where the model can check the outcome
+    /// itself.
+    Report,
+}
+
+impl Recovery {
+    /// Returns the stricter of two declarations: `Manual` over `Report` over `Rerun`.
+    pub fn stricter(self, other: Self) -> Self {
+        fn rank(r: Recovery) -> u8 {
+            match r {
+                Recovery::Rerun => 0,
+                Recovery::Report => 1,
+                Recovery::Manual => 2,
+            }
+        }
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
+
+    pub fn is_manual(&self) -> bool {
+        *self == Self::Manual
+    }
+}
+
 /// When a tool's calls need approval before they run.
 ///
 /// Who approves depends on the permission mode: the judge in `auto`, a person in `ask`, and
@@ -74,6 +118,10 @@ pub struct PermissionSettings {
     pub plan_safe: BTreeSet<String>,
     #[serde(default)]
     pub egress: BTreeSet<String>,
+    /// What a restart does with an interrupted call of each tool that declares more than
+    /// [`Recovery::Manual`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recovery: BTreeMap<String, Recovery>,
     /// Values the conversation read from secret files, each with where it was read. Kept
     /// in memory only, never stored.
     #[serde(skip)]
@@ -90,6 +138,10 @@ impl PermissionSettings {
 
     pub fn tool(&self, tool_name: &str) -> Permission {
         self.tools.get(tool_name).copied().unwrap_or_default()
+    }
+
+    pub fn recovery(&self, tool_name: &str) -> Recovery {
+        self.recovery.get(tool_name).copied().unwrap_or_default()
     }
 
     pub fn rule_verdict(&self, tool_name: &str, args: &Value) -> RuleVerdict {

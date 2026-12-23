@@ -464,6 +464,31 @@ impl ScriptedProvider {
         events
     }
 
+    /// Returns one scripted model reply that never answers, so a test can stop the runtime in
+    /// the middle of a model call and check how the next runtime recovers the turn.
+    ///
+    /// The runtime treats a [shutdown](https://borril.com/docs/concepts/durability) mid-turn
+    /// as it treats a crash. Every reply before this one has been stored once the provider is
+    /// asked for it, which [`seen_requests`](Self::seen_requests) shows.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_providers::ScriptedProvider;
+    /// use serde_json::json;
+    ///
+    /// let provider = ScriptedProvider::from_turns(
+    ///     "scripted",
+    ///     vec![
+    ///         ScriptedProvider::tool_calls([("order_status", json!({"order_id": "A-1"}))]).into(),
+    ///         ScriptedProvider::hold(),
+    ///     ],
+    /// );
+    /// ```
+    pub fn hold() -> ScriptedTurn {
+        ScriptedTurn::HoldAfterDeltas { deltas: Vec::new() }
+    }
+
     pub fn push_script(&self, events: Vec<ProviderEvent>) {
         self.push_turn(ScriptedTurn::Immediate(events));
     }

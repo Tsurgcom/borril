@@ -123,7 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - Return `Result<T, ToolError>` where `T: Serialize` (JSON), `String` (text) or `ToolOutput` (`ToolOutput::text(..).with_details(json!(..))`; details go to people, never the model).
 - `ToolError::model(msg)` (or `?` on `String`, `&str`, `io::Error`, `serde_json::Error`): the model reads it and can retry. `ToolError::fatal(msg)`: ends the turn. Arguments that don't deserialize go back to the model without calling the function.
 - `ToolCx`: `cx.session.key` (scope data by user), `cx.cancel` (cancellation token), `cx.progress.send_text(..)`, `cx.notices.send(..)`, `cx.approved`, `cx.plan_mode`.
-- Modifiers on `tool_fn(..)`: `.read_only()` (default), `.mutating()`, `.keyed(key)`, `.permission(Permission::AskIfMutating | Allow | Ask)`, `.timeout(Duration)` (default 30 s via `RuntimeBuilder::tool_timeout`, capped by `max_tool_timeout`, 30 min), `.untrusted()`, `.deferred()`, `.speculative_safe()`, `.sends_data()`, `.runs_in_plan_mode()`.
+- Modifiers on `tool_fn(..)`: `.read_only()` (default), `.mutating()`, `.keyed(key)`, `.permission(Permission::AskIfMutating | Allow | Ask)`, `.recovery(Recovery::Manual | Rerun | Report)` (what a restart does with a call whose result was never stored; `Manual` default ends the turn with `RecoveryRequired`, `Rerun` reruns it with the same `call_id`, `Report` gives the model an "interrupted, may have run" error), `.timeout(Duration)` (default 30 s via `RuntimeBuilder::tool_timeout`, capped by `max_tool_timeout`, 30 min), `.untrusted()`, `.deferred()`, `.speculative_safe()`, `.sends_data()`, `.runs_in_plan_mode()`.
 - A mutating tool with the default permission is reviewed per the session's permission mode (`auto` default: judge model; `ask`: person; `allow_all`: runs; `plan`: refused). Not marking a state-changing tool as mutating means it runs unreviewed.
 - Closures capture shared state:
 
@@ -286,7 +286,7 @@ async fn refund_waits_for_approval_across_restart() {
 ```
 
 - `[dev-dependencies]`: `borril-providers`, `tokio` (`macros`, `rt-multi-thread`), `serde`.
-- Script entries: `ScriptedProvider::text(..)` answers; `ScriptedProvider::tool_calls([(name, json!(..)), ..])` calls tools. Use the real provider id. `seen_requests()` returns what the model received (system prompt, tools, history). Also: `with_judge_scripts(..)`, `with_context_window(model, tokens)`, `with_token_delay(d)`.
+- Script entries: `ScriptedProvider::text(..)` answers; `ScriptedProvider::tool_calls([(name, json!(..)), ..])` calls tools. Use the real provider id. `seen_requests()` returns what the model received (system prompt, tools, history). Also: `with_judge_scripts(..)`, `with_context_window(model, tokens)`, `with_token_delay(d)`. Crash test: `ScriptedProvider::from_turns(id, vec![.., ScriptedProvider::hold()])` never answers that call; wait for `seen_requests()`, `runtime.shutdown().await` (a mid-turn shutdown leaves the turn as a crash would), build a second runtime on the same `sqlite_file` and `send_with_idempotency` the same key to get the recovered outcome.
 - For graded CI suites use `borril-eval` (`RecordingProvider`, `EvalExpects`, `grade_record`, `SuiteReport::exit_code()`): https://borril.com/docs/guides/testing.
 
 ## Reference

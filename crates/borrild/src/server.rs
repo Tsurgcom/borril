@@ -15,14 +15,14 @@ use crate::wire::{
 use borril_kernel::{
     ActiveHours, Answerer, BudgetPolicy, CancelScope, ConcurrencyClass, ContentPart,
     CoreProfileSchema, DenialSource, DialogAnswer, HostEvent, InstanceId, Limit, ModelPolicy,
-    ModelRef, PermissionRule, PortSpec, ProactiveSettings, ReasoningEffort, ResumeDecision,
-    RuleScope, SkillSummary, StreamMode, TemplateSpec, TimeSettings, ToolSpec, TrustLevel,
-    TurnOutcome,
+    ModelRef, PermissionRule, PortSpec, ProactiveSettings, ReasoningEffort, Recovery,
+    ResumeDecision, RuleScope, SkillSummary, StreamMode, TemplateSpec, TimeSettings, ToolSpec,
+    TrustLevel, TurnOutcome,
 };
 use borril_providers::{
     AnthropicConfig, AnthropicMessagesProvider, ModelCatalog, ModelPricing, ModelProvider,
     OpenAiCompatConfig, OpenAiCompatProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
-    ScriptedProvider,
+    ScriptedProvider, ScriptedTurn,
 };
 pub use borril_providers::{DEFAULT_ALLOWED_API_KEY_BASE_URLS, DEFAULT_ALLOWED_API_KEY_ENVS};
 use borril_runtime::event_channel;
@@ -241,6 +241,7 @@ struct HostToolSettings {
     timeout_ms: u64,
     max_wall_ms: u64,
     permission: Permission,
+    recovery: Recovery,
 }
 
 #[derive(Clone)]
@@ -252,7 +253,7 @@ struct HostPluginRecord {
 struct HostPlugin {
     name: String,
     description: String,
-    tools: Vec<(ToolSpec, Arc<dyn ToolHandler>, Permission)>,
+    tools: Vec<(ToolSpec, Arc<dyn ToolHandler>, HostToolSettings)>,
     skills: Vec<SkillSummary>,
     pinned_skills: Vec<SkillSummary>,
     resources: SkillResources,
@@ -269,8 +270,13 @@ impl Plugin for HostPlugin {
     }
 
     fn register(&self, plugin: &mut PluginRegistrar) {
-        for (spec, handler, permission) in &self.tools {
-            plugin.raw_tool_with_permission(spec.clone(), handler.clone(), *permission);
+        for (spec, handler, settings) in &self.tools {
+            plugin.raw_tool_with_settings(
+                spec.clone(),
+                handler.clone(),
+                settings.permission,
+                settings.recovery,
+            );
         }
         for skill in &self.skills {
             plugin.skill(skill.clone());
@@ -1803,6 +1809,8 @@ struct ScriptedReply {
     text: Option<String>,
     #[serde(default)]
     tool_calls: Vec<ScriptedToolCall>,
+    #[serde(default)]
+    crash: bool,
 }
 
 #[derive(Deserialize)]
@@ -1814,28 +1822,33 @@ struct ScriptedToolCall {
 }
 
 fn scripted_provider(id: &str, replies: Vec<ScriptedReply>) -> Result<ScriptedProvider, RpcError> {
-    let mut script = Vec::with_capacity(replies.len());
+    let mut script: Vec<ScriptedTurn> = Vec::with_capacity(replies.len());
     for reply in replies {
-        match (reply.text, reply.tool_calls.is_empty()) {
-            (Some(text), true) => script.push(ScriptedProvider::text(text)),
-            (None, false) => script.push(ScriptedProvider::tool_calls(
-                reply.tool_calls.into_iter().map(|call| {
+        match (reply.text, reply.tool_calls.is_empty(), reply.crash) {
+            (None, true, true) => script.push(ScriptedTurn::Dynamic(Arc::new(|_| {
+                tracing::error!("a scripted reply crashed the daemon, as the test asked");
+                std::process::abort()
+            }))),
+            (Some(text), true, false) => script.push(ScriptedProvider::text(text).into()),
+            (None, false, false) => script.push(
+                ScriptedProvider::tool_calls(reply.tool_calls.into_iter().map(|call| {
                     let args = if call.args.is_null() {
                         json!({})
                     } else {
                         call.args
                     };
                     (call.name, args)
-                }),
-            )),
+                }))
+                .into(),
+            ),
             _ => {
                 return Err(RpcError::validation(
-                    "each scripted reply needs either `text` or `tool_calls`",
+                    "each scripted reply needs exactly one of `text`, `tool_calls` or `crash`",
                 ));
             }
         }
     }
-    Ok(ScriptedProvider::new(id, script))
+    Ok(ScriptedProvider::from_turns(id, script))
 }
 
 fn builtin_provider_base_url(id: &str) -> Option<String> {
@@ -2075,6 +2088,8 @@ struct RegisterToolParams {
     approval: Option<bool>,
     #[serde(default)]
     permission: Option<Permission>,
+    #[serde(default)]
+    recovery: Recovery,
 }
 
 fn default_obj_schema() -> Value {
@@ -2157,6 +2172,7 @@ async fn handle_register_tool(
         timeout_ms: tool.timeout_ms,
         max_wall_ms: tool.max_wall_ms,
         permission,
+        recovery: p.recovery,
     };
     state
         .tool_specs
@@ -2178,7 +2194,7 @@ async fn handle_register_tool(
     state.registry_write_pause.point().await;
     state
         .runtime
-        .register_tool_with_permission(spec, handler, permission)
+        .register_tool_with_settings(spec, handler, permission, p.recovery)
         .await;
 
     Ok(json!({ "ok": true, "name": p.name }))
@@ -2741,8 +2757,9 @@ async fn handle_register_plugin(state: &DaemonState, params: Value) -> Result<Va
                         "timeout_ms": settings.timeout_ms,
                         "max_wall_ms": settings.max_wall_ms,
                         "permission": settings.permission,
+                        "recovery": settings.recovery,
                     }));
-                    tools.push((spec.clone(), handler.clone(), settings.permission));
+                    tools.push((spec.clone(), handler.clone(), *settings));
                 }
                 _ => {
                     return Err(RpcError::validation(format!(
@@ -3471,6 +3488,7 @@ async fn handle_registry_list(
                         Permission::Ask => true,
                     },
                     "permission": settings.permission,
+                    "recovery": settings.recovery,
                     "timeout_ms": settings.timeout_ms,
                 })
             })

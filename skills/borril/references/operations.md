@@ -45,7 +45,7 @@ borrild health --socket /run/borril/borril.sock   # exit 0 when healthy
 - Besides `[daemon]` and `[<profile>.limits]`, the config file takes `models_files` and `[catalog]` (custom models and their pricing), `[permissions]` and `[<profile>.permissions]` (rules), `[mcp.NAME]` (MCP servers whose tools agents can get), and the CLI's `[agent]`, `[credentials]` and `[ui]`. The annotated example of every key is `crates/borrild/borril.example.toml` in the repository; `borrild --help` lists the flags.
 - The ready log line `listening on ... env_providers=["openai"]` lists providers with credentials. Keys must be in the daemon's environment, not the app's.
 - Socket path: `--socket`, else `BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock` (`/tmp/borril-UID/borril.sock` on macOS). Service accounts on Linux lack the latter two: always set it.
-- `SIGTERM`/`SIGINT` shut down cleanly; a second signal exits with 130. Interrupted turns run again on the next start, except those that had already called a tool, which end with `RecoveryRequired`.
+- `SIGTERM`/`SIGINT` shut down cleanly; a second signal exits with 130. Interrupted turns carry on at the next start from what was stored, except those with a tool call whose result was never stored and whose tool declares no `recovery`, which end with `RecoveryRequired`.
 
 ## TCP listener
 
@@ -128,7 +128,7 @@ export const agent = new Agent({
 - **Turns and tools**: a turn goes on in the daemon after the app disconnects, but a tool call that was running fails with `host peer disconnected before completing callback`.
 - **Deploys**: stop the old app before starting the new one, or the new one fails with `-32005`.
 - **Several workers** (`gunicorn -w 4`, `node:cluster`): one tool-host process starts the `Agent`; each worker opens one `role="client"` connection (scoped with `key_prefix`) and dispatches to `"support:<key>"`. Tool calls still run in the tool host.
-- **Daemon restarts**: the app stays up. The SDK reconnects, registers the agent again and resumes streams; requests wait up to 30 s (`rpc_timeout`, `reconnect_timeout`). A turn that had already called a tool ends with `RecoveryRequired`.
+- **Daemon restarts**: the app stays up. The SDK reconnects, registers the agent again and resumes streams; requests wait up to 30 s (`rpc_timeout`, `reconnect_timeout`). A turn interrupted before an undeclared tool call's result was stored ends with `RecoveryRequired`; one whose results were all stored resumes.
 
 ## Production profile
 

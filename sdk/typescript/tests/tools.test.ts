@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { z } from "zod";
 import { type Schema, type StandardSchema, s, ToolArgumentError } from "../src/schema.ts";
 import { type AnyTool, normalizeTool, Tool, tool } from "../src/tools.ts";
-import { Concurrency, Permission, type ToolContext, Trust } from "../src/types.ts";
+import { Concurrency, Permission, Recovery, type ToolContext, Trust } from "../src/types.ts";
 import { BorrilValueError } from "../src/wire.ts";
 import { getWeather, wrongField } from "./tools-checked.js";
 
@@ -210,6 +210,19 @@ test("permission accepts constants, strings and older spellings", () => {
   });
   assert.deepEqual(keyed.concurrency, { resource_keyed: "db" });
   assert.equal(keyed.approval, true);
+});
+
+test("recovery is declared per tool and defaults to manual", () => {
+  const plain = tool({ name: "plain", run: () => 1 });
+  const refresh = tool({ name: "refresh", recovery: Recovery.RERUN, run: () => 1 });
+  assert.equal(plain.recovery, Recovery.MANUAL);
+  assert.equal(refresh.recovery, Recovery.RERUN);
+  assert.equal(tool(refresh, { name: "again" }).recovery, Recovery.RERUN);
+  assert.equal(tool(plain, { recovery: Recovery.REPORT }).recovery, Recovery.REPORT);
+  assert.throws(() => tool(plain, { recovery: "always" as Recovery }), {
+    name: "BorrilValueError",
+    message: "unknown recovery 'always'; use one of manual, rerun, report",
+  });
 });
 
 test("sync and async functions run with their context", async () => {

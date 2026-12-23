@@ -25,7 +25,7 @@ Each term below is used consistently across the documentation.
 | Lease | A time-bounded ownership lock held by the process running a session, ensuring only one process drives its turns at a time. |
 | Mailbox | The durable queue of incoming messages waiting to run on a session. |
 | Message | Text sent to a session by a user or host; queued as its own turn after any currently running turn. |
-| Needs recovery | A turn that failed with `RecoveryRequired` because the process died after the turn had called a tool, preventing automatic re-execution. See [Durability](/docs/concepts/durability#handling-a-turn-that-needs-recovery). |
+| Needs recovery | A turn that failed with `RecoveryRequired` because the process died before a tool call's result was stored, and the tool did not declare it safe to run again. See [Durability](/docs/concepts/durability#handling-a-turn-that-needs-recovery). |
 | Observer | A read-only attached process that inspects history and watches events. |
 | Outcome | How a turn ended: completed, suspended, or failed (with a stable failure code like `Cancelled` or `RecoveryRequired`). See [Outcomes](/docs/concepts/turns#outcomes). |
 | Owner | The process holding a database lock and executing turns for its sessions. |

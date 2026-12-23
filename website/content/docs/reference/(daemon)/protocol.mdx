@@ -482,6 +482,7 @@ Registers a tool whose calls the daemon sends to this host as [`host.invoke_tool
 | `max_wall_ms` | number | `600000`, or `timeout_ms` if larger | A hard ceiling on the call, heartbeats or not. |
 | `permission` | string | `"ask_if_mutating"` | `"allow"`, `"ask_if_mutating"` or `"ask"`. |
 | `approval` | boolean | — | Older form of `permission`, used when `permission` is absent: `true` means `"ask"`, `false` means `"allow"`. |
+| `recovery` | string | `"manual"` | What a restart does with a call whose result was never stored: `"manual"` ends the turn with `RecoveryRequired`, `"rerun"` sends the call again with the same `call_id`, `"report"` gives the model an error result saying the call may have run. |
 
 Result: `{"ok": true, "name": "…"}`.
 

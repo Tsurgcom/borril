@@ -21,7 +21,7 @@ use borril_kernel::{
 use borril_runtime::text_edit::{LineRange, TextReplacement};
 use borril_runtime::{
     FileRoot, FileRootContent, NotebookGrep, NotebookGrepMode, Permission, Plugin, PluginRegistrar,
-    ToolCx, ToolError, ToolOutput, is_notebook_path, tool_fn,
+    Recovery, ToolCx, ToolError, ToolOutput, is_notebook_path, tool_fn,
 };
 use files::{LineReplacement, Replacement};
 use paths::{Project, Refusal};
@@ -1161,6 +1161,7 @@ impl Plugin for CodingPlugin {
                 }
             })
             .read_only()
+            .recovery(Recovery::Rerun)
             .untrusted()
             .rule_subject(path_subject(&root, "path", false, ask_outside)),
         );
@@ -1182,6 +1183,7 @@ impl Plugin for CodingPlugin {
                 }
             })
             .read_only()
+            .recovery(Recovery::Rerun)
             .untrusted()
             .rule_subject(path_subject(&root, "path", false, ask_outside)),
         );
@@ -1440,6 +1442,7 @@ impl Plugin for CodingPlugin {
                 }
             })
             .read_only()
+            .recovery(Recovery::Rerun)
             .rule_subject(path_subject(&root, "path", false, ask_outside)),
         );
 
@@ -1496,6 +1499,7 @@ impl Plugin for CodingPlugin {
                 }
             })
             .read_only()
+            .recovery(Recovery::Rerun)
             .untrusted()
             .rule_subject(path_subject(&root, "path", false, ask_outside)),
         );
@@ -1528,6 +1532,7 @@ impl Plugin for CodingPlugin {
                 }
             })
             .read_only()
+            .recovery(Recovery::Rerun)
             .rule_subject(path_subject(&root, "path", false, ask_outside)),
         );
 

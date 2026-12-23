@@ -428,9 +428,11 @@ An interrupted turn may already have run tools. Verify external outcomes before 
 
 The turn's error code is `RecoveryRequired`. Check the tool's effect in your own system, such as whether the refund went through, then send a new message if work remains.
 
-The process running the turn stopped, by a restart, a crash or a kill, after the turn had called a tool. Running the turn again could repeat what the tool did, so Borril doesn't do it on its own.
+The process running the turn stopped, by a restart, a crash or a kill, before a tool call's result was stored. Running the call again could repeat what the tool did, so Borril doesn't do it on its own.
 
-Turns interrupted before their first tool call run again by themselves on the next start. [Durability](/docs/concepts/durability) explains why.
+A tool that is safe to run again, or whose agent runs unattended, can [declare its recovery](/docs/concepts/durability#declaring-a-tool-safe-to-recover) so the turn carries on.
+
+Turns interrupted before their first tool call, or after all their tool results were stored, carry on by themselves on the next start. [Durability](/docs/concepts/durability) explains why.
 
 ### Request rejected by the provider
 

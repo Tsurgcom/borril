@@ -1542,3 +1542,36 @@ test("invalid time settings are rejected at start", async (t) => {
     });
   }
 });
+
+test("a crash with every result stored resumes the turn", async (t) => {
+  const dir = tempDir(t);
+  const lookedUp: string[] = [];
+  const lookup = tool({
+    name: "lookup",
+    description: "Looks up an item.",
+    params: { item: s.string("Item to look up.") },
+    run: ({ item }) => {
+      lookedUp.push(item);
+      return "found it";
+    },
+  });
+  const make = (replies: Parameters<typeof ProviderSpec.scripted>[1]) => {
+    const agent = new Agent({
+      name: "recovering",
+      model: SCRIPTED,
+      tools: [lookup],
+      db: join(dir, "agent.db"),
+      provider: scripted(...replies),
+      borrildBin: BORRILD_BIN,
+    });
+    t.after(() => agent.close());
+    return agent;
+  };
+  const first = await make([[["lookup", { item: "A-1" }]], ProviderSpec.CRASH]).start();
+  await assert.rejects(first.session("ada").run("Find A-1.", { idempotencyKey: "find-a-1" }));
+  await first.close();
+  const second = await make(["Resumed after the crash."]).start();
+  const reply = await second.session("ada").run("Find A-1.", { idempotencyKey: "find-a-1" });
+  assert.equal(reply.text, "Resumed after the crash.");
+  assert.deepEqual(lookedUp, ["A-1"]);
+});

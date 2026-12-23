@@ -33,8 +33,8 @@ use crate::tools::{
 use crate::typed_tool::{Permission, Tool, ToolRegistrationMeta, TypedToolAdapter};
 use borril_kernel::{
     CALL_TOOL_NAME, CancelReason, CancelScope, ContentPart, Envelope, FrameEntry, HostEvent,
-    InstanceId, ModelRef, PermissionMode, PermissionRule, ResumeDecision, SEARCH_TOOLS_NAME,
-    SenderRef, SteerMessage, TemplateSpec, ToolSpec, TurnOutcome,
+    InstanceId, ModelRef, PermissionMode, PermissionRule, Recovery, ResumeDecision,
+    SEARCH_TOOLS_NAME, SenderRef, SteerMessage, TemplateSpec, ToolSpec, TurnOutcome,
 };
 use borril_providers::{
     ModelCatalog, ModelPricing, ModelProvider, PricingEntry, PricingRegistry, ProviderCapabilities,
@@ -2142,11 +2142,29 @@ impl BorrilRuntime {
         handler: Arc<dyn ToolHandler>,
         permission: Permission,
     ) {
+        self.register_tool_with_settings(spec, handler, permission, Recovery::Manual)
+            .await;
+    }
+
+    /// Registers a tool from its spec and handler, with the permission its calls need and what
+    /// a restart does with a call that was interrupted before its result was stored.
+    ///
+    /// Like [`register_tool_with_permission`](Self::register_tool_with_permission), which
+    /// declares [`Recovery::Manual`]. A turn uses the stricter of the declaration in force when
+    /// the call was made and the one in force when the turn resumes.
+    pub async fn register_tool_with_settings(
+        &self,
+        spec: ToolSpec,
+        handler: Arc<dyn ToolHandler>,
+        permission: Permission,
+        recovery: Recovery,
+    ) {
         let mut tools = self.inner.tools.write().await;
         let name = spec.name.clone();
         let meta = tools.meta.entry(name.clone()).or_default();
         meta.spec = Some(spec);
         meta.permission = permission;
+        meta.recovery = recovery;
         tools.handlers.insert(name, handler);
         drop(tools);
         self.inner.bump_registry_generation();

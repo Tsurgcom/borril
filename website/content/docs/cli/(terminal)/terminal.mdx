@@ -349,9 +349,9 @@ A read-only view shows all of a multi-question dialog's questions and choices bu
 
 ## Recovery
 
-If a turn stopped during a tool call, for example because the process was killed, the tool may or may not have run.
+If a turn stopped before a tool call's result was stored, for example because the process was killed, the tool may or may not have run.
 
-The turn fails with the code `RecoveryRequired`, and Borril never runs the call twice. The terminal says so and asks what to do:
+Unless the tool declared it safe to run again, the turn fails with the code `RecoveryRequired` and Borril doesn't run the call twice. A turn whose tool results were all stored resumes instead. The terminal says so and asks what to do:
 
 - `c` or `continue` sends the agent a message asking it to check the tool's effects and carry on.
 - `d`, `dismiss`, or Enter with the input empty (in rich or plain output) leaves the turn as it ended.

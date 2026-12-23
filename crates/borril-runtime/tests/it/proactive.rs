@@ -823,7 +823,11 @@ async fn recovery_reports_the_proactive_turns_it_ends() {
                 turn_id: turn_id.into(),
                 kind: FrameEntryKind::AssistantToolCalls {
                     text: None,
-                    calls: Vec::new(),
+                    calls: vec![borril_kernel::PendingToolCall::new(
+                        "call-1",
+                        "send_email",
+                        json!({}),
+                    )],
                     reasoning_blocks: Vec::new(),
                 },
                 metadata: EntryMetadata::default(),

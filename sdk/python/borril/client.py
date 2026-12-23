@@ -2791,6 +2791,7 @@ class BorrilClient:
                 "deferred": tool_obj.deferred,
                 "timeout_ms": tool_obj.timeout_ms,
                 "permission": tool_obj.permission.value,
+                "recovery": tool_obj.recovery.value,
             },
         )
 

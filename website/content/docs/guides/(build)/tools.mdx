@@ -670,6 +670,7 @@ The model sees only their names in the system prompt, finds one with the built-i
 | `concurrency` | `Concurrency.READ_ONLY_PARALLEL` runs alongside other read-only calls. `Concurrency.EXCLUSIVE` runs alone. `Concurrency.resource_keyed("orders")` runs one at a time with calls that share the key. | `READ_ONLY_PARALLEL` |
 | `permission` | `Permission.ALLOW`, `Permission.ASK_IF_MUTATING`, `Permission.ASK`, or their values `"allow"`, `"ask_if_mutating"`, `"ask"` | `ASK_IF_MUTATING` |
 | `timeout_ms` | Milliseconds a call may run without a heartbeat before it fails. However often it heartbeats, a call ends after 10 minutes, or after `timeout_ms` when that is longer. | `60_000` |
+| `recovery` | What a restart does with a call whose result was never stored: `Recovery.MANUAL` ends the turn with `RecoveryRequired`, `Recovery.RERUN` runs the call again with the same call ID, `Recovery.REPORT` tells the model it may have run. See [Durability](/docs/concepts/durability#declaring-a-tool-safe-to-recover). | `MANUAL` |
 | `trust` | `Trust.TRUSTED` or `Trust.UNTRUSTED_EXTERNAL` | `TRUSTED` |
 | `deferred` | `True` hides the tool until the model finds it with `search_tools` | `False` |
 
@@ -682,6 +683,7 @@ The model sees only their names in the system prompt, finds one with the built-i
 | `concurrency` | `Concurrency.READ_ONLY_PARALLEL` runs alongside other read-only calls. `Concurrency.EXCLUSIVE` runs alone. `Concurrency.resourceKeyed("orders")` runs one at a time with calls that share the key. | `READ_ONLY_PARALLEL` |
 | `permission` | `Permission.ALLOW`, `Permission.ASK_IF_MUTATING`, `Permission.ASK`, or their values `"allow"`, `"ask_if_mutating"`, `"ask"` | `ASK_IF_MUTATING` |
 | `timeoutMs` | Milliseconds a call may run without a heartbeat before it fails. However often it heartbeats, a call ends after 10 minutes, or after `timeoutMs` when that is longer. | `60_000` |
+| `recovery` | What a restart does with a call whose result was never stored: `Recovery.MANUAL` ends the turn with `RecoveryRequired`, `Recovery.RERUN` runs the call again with the same call ID, `Recovery.REPORT` tells the model it may have run. See [Durability](/docs/concepts/durability#declaring-a-tool-safe-to-recover). | `MANUAL` |
 | `trust` | `Trust.TRUSTED` or `Trust.UNTRUSTED_EXTERNAL` | `TRUSTED` |
 | `deferred` | `true` hides the tool until the model finds it with `search_tools` | `false` |
 
@@ -695,6 +697,7 @@ The model sees only their names in the system prompt, finds one with the built-i
 | `.mutating()` | Calls change state: they run one at a time and, unless the permission is `Allow`, are reviewed as the session's permission mode says. |
 | `.keyed(key)` | Calls run one at a time with calls that share `key`. Counts as mutating. |
 | `.permission(p)` | `Permission::AskIfMutating` (the default), `Allow` or `Ask`. |
+| `.recovery(r)` | What a restart does with a call whose result was never stored: `Recovery::Manual` (the default) ends the turn with `RecoveryRequired`, `Rerun` runs it again with the same call ID, `Report` tells the model it may have run. See [Durability](/docs/concepts/durability#declaring-a-tool-safe-to-recover). |
 | `.timeout(d)` | Longest a call may run, in place of the runtime's `tool_timeout` (30 seconds by default), capped at `max_tool_timeout` (30 minutes by default). Both are set on `RuntimeBuilder`. |
 | `.untrusted()` | Output is untrusted external content. |
 | `.deferred()` | Listed by name only, found with `search_tools`. |

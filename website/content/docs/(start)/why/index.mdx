@@ -21,7 +21,7 @@ A provider SDK is enough until you need a session to keep, an approval to wait f
 ## What it does well
 
 - **One durable session per user.** Sessions live in SQLite or Postgres and survive restarts. You pass a key such as a user ID, and the same key always reaches the same conversation.
-- **No accidental double-execution.** Every tool call is persisted before it runs and is never re-executed automatically. If a crash interrupts a tool call, the turn ends with `RecoveryRequired` so your app can verify what happened. See [Durability](/docs/concepts/durability).
+- **No accidental double-execution.** Every tool call is persisted before it runs and is never re-executed automatically unless its tool declares that safe. If a crash interrupts a tool call, the turn ends with `RecoveryRequired` so your app can verify what happened. A turn whose tool results were all stored resumes. See [Durability](/docs/concepts/durability).
 - **Approvals that can wait days.** Turns waiting on an [approval](/docs/guides/approvals) or a user reply are suspended to the database, so you don't need to keep a process alive while waiting.
 - **Schedules in the session.** [Reminders and repeating tasks](/docs/guides/schedules) start turns when they are due, set by your app or by the agent.
 - **Built-in safety controls.** You get [permission rules](/docs/concepts/permissions) scoped by tool and argument, an optional judge model, [spend caps](/docs/guides/production) per turn and per user per day, [credential masking](/docs/guides/secrets) on tool output, and a bubblewrap sandbox for shell tools.
@@ -33,7 +33,7 @@ A provider SDK is enough until you need a session to keep, an approval to wait f
 
 - **Your backend isn't Python, Node.js, or Rust.** Other languages have to implement the [wire protocol](/docs/reference/protocol) directly.
 - **You don't run Linux servers.** Borril targets Linux (x86-64 and ARM64) and is self-hosted, so you run `borrild` and its database yourself.
-- **You want interrupted tools to retry automatically.** Borril never retries an interrupted tool call on its own, even idempotent ones. Your app handles `RecoveryRequired`.
+- **You want every interrupted tool to retry automatically.** Borril retries an interrupted tool call only when its tool declares it safe to run again. For the rest, your app handles `RecoveryRequired`.
 - **You need a visual or graph-based workflow engine.** Borril runs a standard agent loop per session with [subagents](/docs/guides/subagents) for delegation, rather than a DAG or workflow DSL.
 - **You want hosted channels or a built-in HTTP API.** `borrild` only talks over stdio or a local Unix socket. Slack integrations, web chat, and HTTP endpoints live in your app.
 - **You need cron expressions.** [Schedules](/docs/guides/schedules) support one-off timers and fixed intervals, not cron syntax.

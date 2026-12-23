@@ -71,7 +71,7 @@ def read_review(url: str) -> str:
 - Supported annotations: `str`, `int`, `float`, `bool`, `list[T]`, `tuple`, `set`, `dict[str, T]`, `Optional`, unions, `Literal`, `Enum`, dataclasses, Pydantic models. Parameters without defaults are required; a required `Optional[T]` lets the model pass `null`. `params_schema=` supplies your own schema; `tool.params_schema` shows the generated one.
 - `ctx`/`context` must be the first parameter. `ToolContext` has `session_key`, `call_id`, `turn_id`, `depth`, `approved`, `heartbeat()`.
 - Sync tools run in a worker thread; async tools on the event loop. Return any JSON-serializable value, a dataclass, Pydantic model, enum or date, or `ToolResult(content=..., details=...)`.
-- Options: `concurrency` (`READ_ONLY_PARALLEL` default, `EXCLUSIVE`, `Concurrency.resource_keyed("orders")`; the last two are mutating), `permission` (`ASK_IF_MUTATING` default, `ALLOW`, `ASK`), `timeout_ms` (60 000, measured from the last heartbeat), `trust` (`TRUSTED`, `UNTRUSTED_EXTERNAL`: output is wrapped so the model treats it as data), `deferred=True` (found through `search_tools`).
+- Options: `concurrency` (`READ_ONLY_PARALLEL` default, `EXCLUSIVE`, `Concurrency.resource_keyed("orders")`; the last two are mutating), `permission` (`ASK_IF_MUTATING` default, `ALLOW`, `ASK`), `timeout_ms` (60 000, measured from the last heartbeat), `recovery` (what a restart does with a call whose result was never stored: `Recovery.MANUAL` default ends the turn with `RecoveryRequired`, `RERUN` reruns it with the same `call_id`, `REPORT` tells the model it may have run), `trust` (`TRUSTED`, `UNTRUSTED_EXTERNAL`: output is wrapped so the model treats it as data), `deferred=True` (found through `search_tools`).
 - Python tools cannot declare rule subjects, `sends_data` or `runs_in_plan_mode`; in plan mode their mutating calls are refused.
 - Plain functions in `tools=[...]` are wrapped with `tool` automatically.
 
@@ -377,7 +377,7 @@ if __name__ == "__main__":
 
 - Each script entry is one model call: `"text"` answers, `[("tool", {...}), ...]` calls tools in parallel. A tool call needs two entries (the call, then the answer). When the script runs out the model answers with nothing.
 - Use the agent's real provider id (`"openai"` for `openai/gpt-6.3-astra`). Keep the production agent definition and inject `provider=` (or `providers=[...]` with `socket=`).
-- Tests need only the installed package (it bundles `borrild`) and no network. Persistence test: use a temp `db`, a `name`, close the agent, open a second `Agent` on the same file, check `await session.history()` or resume a stored suspension.
+- Tests need only the installed package (it bundles `borrild`) and no network. Persistence test: use a temp `db`, a `name`, close the agent, open a second `Agent` on the same file, check `await session.history()` or resume a stored suspension. Crash test: end the first agent's script with `ProviderSpec.CRASH` (kills the daemon at that model call; the run raises `ConnectionError`), then run the same message with the same `idempotency_key` on a second agent to get the recovered turn's outcome.
 
 ## API map
 

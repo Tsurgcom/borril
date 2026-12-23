@@ -1,6 +1,6 @@
 use borril_kernel::{
     EntryMetadata, Envelope, FailureCode, FrameEntry, FrameEntryKind, HostEvent, InstanceId,
-    SenderRef, StopReason, TokenUsage, TurnOutcome,
+    PendingToolCall, SenderRef, StopReason, TokenUsage, TurnOutcome,
 };
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::{AgentDef, BorrilRuntime, BorrilStore, SqliteStore};
@@ -155,7 +155,7 @@ async fn recovery_required_is_durable_and_the_protected_turn_is_not_replayed() {
                 turn_id: turn_id.into(),
                 kind: FrameEntryKind::AssistantToolCalls {
                     text: None,
-                    calls: Vec::new(),
+                    calls: vec![PendingToolCall::new("call-1", "send_email", json!({}))],
                     reasoning_blocks: Vec::new(),
                 },
                 metadata: EntryMetadata::default(),

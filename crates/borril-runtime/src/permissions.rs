@@ -183,6 +183,11 @@ pub(crate) fn permission_settings(
         home: home_dir(),
         plan_safe: policies.plan_safe.iter().cloned().collect(),
         egress: policies.egress.iter().cloned().collect(),
+        recovery: policies
+            .recovery
+            .iter()
+            .map(|(name, recovery)| (name.clone(), *recovery))
+            .collect(),
         secrets,
     }
 }

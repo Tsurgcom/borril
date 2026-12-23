@@ -1,6 +1,6 @@
 use crate::runtime::{GlobalTools, TemplateEntry};
 use crate::typed_tool::{Permission, ToolAttributes};
-use borril_kernel::{ConcurrencyClass, RuleSubject, TemplateSpec, ToolSpec, TrustLevel};
+use borril_kernel::{ConcurrencyClass, Recovery, RuleSubject, TemplateSpec, ToolSpec, TrustLevel};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -30,6 +30,7 @@ pub(crate) struct ToolPolicies {
     pub(crate) speculative_safe: HashSet<String>,
     pub(crate) plan_safe: HashSet<String>,
     pub(crate) egress: HashSet<String>,
+    pub(crate) recovery: HashMap<String, Recovery>,
     pub(crate) schema_conflicts: HashMap<String, String>,
     pub(crate) identities: HashMap<String, String>,
     pub(crate) subjects: HashMap<String, RuleSubject>,
@@ -115,13 +116,14 @@ pub(crate) fn tool_policies(
     let mut speculative_safe = HashSet::new();
     let mut plan_safe = HashSet::new();
     let mut egress = HashSet::new();
+    let mut recovery = HashMap::new();
     let mut schema_conflicts = HashMap::new();
     let mut identities = HashMap::new();
     let mut subjects = HashMap::new();
     for spec in &base.tools {
         let mut effective = spec.clone();
         let builtin = crate::builtins::builtin_metadata(&spec.name);
-        let (mut permission, mut safe, mut in_plan, mut sends, mut subject) =
+        let (mut permission, mut safe, mut in_plan, mut sends, mut subject, mut rerun) =
             match pinned.get(&spec.name) {
                 Some(p) => (
                     p.permission,
@@ -129,12 +131,20 @@ pub(crate) fn tool_policies(
                     p.runs_in_plan_mode,
                     p.sends_data,
                     p.rule_subject.clone(),
+                    p.recovery,
                 ),
                 None => {
-                    let (plan_safe, sends_data) = builtin
-                        .map(|meta| (meta.plan_safe, meta.sends_data))
-                        .unwrap_or((false, false));
-                    (Permission::default(), false, plan_safe, sends_data, None)
+                    let (plan_safe, sends_data, recovery) = builtin
+                        .map(|meta| (meta.plan_safe, meta.sends_data, meta.recovery))
+                        .unwrap_or_default();
+                    (
+                        Permission::default(),
+                        false,
+                        plan_safe,
+                        sends_data,
+                        None,
+                        recovery,
+                    )
                 }
             };
         if let Some(global) = globals.meta.get(&spec.name) {
@@ -143,6 +153,7 @@ pub(crate) fn tool_policies(
             safe &= global_attributes.speculative_safe;
             in_plan &= global_attributes.runs_in_plan_mode;
             sends |= global_attributes.sends_data;
+            rerun = rerun.stricter(global_attributes.recovery);
             if subject.is_none() {
                 subject.clone_from(&global_attributes.rule_subject);
             }
@@ -168,6 +179,7 @@ pub(crate) fn tool_policies(
                 safe &= newer_attributes.speculative_safe;
                 in_plan &= newer_attributes.runs_in_plan_mode;
                 sends |= newer_attributes.sends_data;
+                rerun = rerun.stricter(newer_attributes.recovery);
                 if subject.is_none() {
                     subject.clone_from(&newer_attributes.rule_subject);
                 }
@@ -181,6 +193,9 @@ pub(crate) fn tool_policies(
         }
         if sends {
             egress.insert(spec.name.clone());
+        }
+        if !rerun.is_manual() && !schema_conflicts.contains_key(&spec.name) {
+            recovery.insert(spec.name.clone(), rerun);
         }
         permissions.insert(spec.name.clone(), permission);
         identities.insert(
@@ -206,6 +221,7 @@ pub(crate) fn tool_policies(
         speculative_safe,
         plan_safe,
         egress,
+        recovery,
         schema_conflicts,
         identities,
         subjects,

@@ -15,7 +15,7 @@ use crate::frame::{
 use crate::guardrails::{OutcomeObservation, PreExecVerdict, ResultStubDecision};
 use crate::permissions::{
     Decision, InputOrigin, JudgeDecision, JudgeRequest, JudgeVerdict, PLAN_MODE_REFUSAL,
-    PermissionMode, decide,
+    PermissionMode, Recovery, decide,
 };
 use crate::rewind;
 use crate::state::{
@@ -478,7 +478,127 @@ fn start_turn(
     turn.observe_clock(now_ms);
     state.active_turn = Some(turn);
 
-    effects.extend(advance_from_preparing(state));
+    if already_has_user_input {
+        effects.extend(resume_interrupted_turn(state));
+    } else {
+        effects.extend(advance_from_preparing(state));
+    }
+    effects
+}
+
+/// The detail of a turn that ends with `RecoveryRequired` because a call whose tool declares
+/// [`Recovery::Manual`] was interrupted before its result was stored.
+pub const RECOVERY_REQUIRED_DETAIL: &str =
+    "An interrupted turn may already have run tools. Verify external outcomes before retrying.";
+
+/// The error result the model gets for an interrupted call whose tool declares
+/// [`Recovery::Report`].
+pub const INTERRUPTED_CALL_RESULT: &str = "This call was interrupted by a restart before its result was stored, so it may or may not have taken effect. Check its outcome before calling it again.";
+
+fn effective_tool_name(state: &InstanceState, call: &PendingToolCall) -> String {
+    state
+        .template
+        .resolve_tool_call(&call.tool_name, &call.args)
+        .map_or_else(
+            |_| call.tool_name.clone(),
+            |resolved| resolved.name.to_string(),
+        )
+}
+
+fn resume_interrupted_turn(state: &mut InstanceState) -> Vec<Effect> {
+    let Some(turn_id) = state.active_turn.as_ref().map(|t| t.turn_id.clone()) else {
+        return Vec::new();
+    };
+    let mut steps = 0u32;
+    let mut settled = std::collections::HashSet::new();
+    let mut open: Vec<(PendingToolCall, Recovery)> = Vec::new();
+    for entry in state
+        .frame
+        .entries()
+        .iter()
+        .filter(|e| e.turn_id == turn_id)
+    {
+        match &entry.kind {
+            FrameEntryKind::AssistantToolCalls { calls, .. } => {
+                steps = steps.saturating_add(1);
+                for call in calls {
+                    let declared = entry
+                        .metadata
+                        .recovery
+                        .get(&call.call_id)
+                        .copied()
+                        .unwrap_or_default();
+                    open.push((call.clone(), declared));
+                }
+            }
+            FrameEntryKind::ToolResult(res) => {
+                settled.insert(res.call_id.clone());
+            }
+            _ => {}
+        }
+    }
+    open.retain(|(call, _)| !settled.contains(&call.call_id));
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.step_index = turn.step_index.max(steps);
+    }
+    if open.is_empty() {
+        return advance_from_preparing(state);
+    }
+    let open: Vec<(PendingToolCall, Recovery)> = open
+        .into_iter()
+        .map(|(call, declared)| {
+            let current = state
+                .permissions
+                .recovery(&effective_tool_name(state, &call));
+            (call, declared.stricter(current))
+        })
+        .collect();
+    if open.iter().any(|(_, recovery)| recovery.is_manual()) {
+        return fail_active_turn(
+            state,
+            FailureCode::RecoveryRequired,
+            RECOVERY_REQUIRED_DETAIL,
+        );
+    }
+
+    let mut effects = Vec::new();
+    let mut entries = Vec::new();
+    let mut rerun = Vec::new();
+    for (call, recovery) in open {
+        if recovery == Recovery::Rerun {
+            rerun.push(call);
+            continue;
+        }
+        let result =
+            ToolCallResult::error(&call, json!({ "error": INTERRUPTED_CALL_RESULT }), None);
+        effects.push(Effect::EmitHostEvent(HostEvent::ToolSettled {
+            turn_id: turn_id.clone(),
+            call_id: result.call_id.clone(),
+            tool_name: result.tool_name.clone(),
+            result: result.content.clone(),
+            is_error: true,
+        }));
+        entries.push(push_tool_result(state, &turn_id, result, true));
+    }
+    if !entries.is_empty() {
+        effects.push(Effect::PersistFrameAppend {
+            fence: state.fence,
+            entries,
+        });
+    }
+    if rerun.is_empty() {
+        effects.extend(advance_from_preparing(state));
+        return effects;
+    }
+    let batch_id = state.alloc_batch_id();
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.phase = TurnPhase::PersistingToolCalls {
+            batch_id,
+            assistant_text: None,
+            calls: rerun,
+        };
+    }
+    effects.extend(handle_tool_calls_persisted(state, batch_id));
     effects
 }
 
@@ -2004,6 +2124,16 @@ fn handle_model_completed(
             (turn.turn_id.clone(), turn.stream_gen)
         };
 
+        let recovery = response
+            .tool_calls
+            .iter()
+            .filter_map(|call| {
+                let recovery = state
+                    .permissions
+                    .recovery(&effective_tool_name(state, call));
+                (!recovery.is_manual()).then(|| (call.call_id.clone(), recovery))
+            })
+            .collect();
         let assistant_entry = state.frame.push(
             turn_id.clone(),
             FrameEntryKind::AssistantToolCalls {
@@ -2011,7 +2141,10 @@ fn handle_model_completed(
                 calls: response.tool_calls.clone(),
                 reasoning_blocks: response.reasoning_blocks.clone(),
             },
-            EntryMetadata::default(),
+            EntryMetadata {
+                recovery,
+                ..Default::default()
+            },
         );
         state.history_version += 1;
 

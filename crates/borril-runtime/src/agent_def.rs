@@ -435,6 +435,7 @@ impl AgentDef {
             runs_in_plan_mode: attributes.runs_in_plan_mode,
             sends_data: attributes.sends_data,
             rule_subject: attributes.rule_subject,
+            recovery: attributes.recovery,
         };
         let tool = Arc::new(tool);
         let register: ToolRegistration = Arc::new(move |rt: BorrilRuntime| {

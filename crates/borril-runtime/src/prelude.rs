@@ -21,7 +21,7 @@ pub use crate::typed_tool::{
 pub use async_trait::async_trait;
 pub use borril_kernel::{
     ASK_USER_KIND, ActiveHours, CancelScope, Dialog, DialogAnswer, DialogOption, DialogQuestion,
-    InstanceId, PendingInteraction, PermissionMode, PermissionRule, ProactiveSettings,
+    InstanceId, PendingInteraction, PermissionMode, PermissionRule, ProactiveSettings, Recovery,
     ResumeDecision, RuleAction, RuleScope, RuleSubject, TimeSettings, TokenUsage, ToolDetail,
     TrustLevel, TurnOutcome,
 };

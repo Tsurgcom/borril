@@ -10,11 +10,13 @@ from typing import (
     Any,
     Awaitable,
     Callable,
+    ClassVar,
     Mapping,
     Optional,
     Sequence,
     TypedDict,
     Union,
+    cast,
 )
 
 from .dialogs import (
@@ -104,6 +106,33 @@ class Permission(str, Enum):
     ALLOW = "allow"
     ASK_IF_MUTATING = "ask_if_mutating"
     ASK = "ask"
+
+
+class Recovery(str, Enum):
+    """What a restart does with a tool call it interrupted before the result was stored.
+
+    A crash or restart can stop a turn after a call started and before its
+    result was stored, so nobody knows whether the call took effect. Only the
+    tool's author can say whether running it again is safe, so a tool that
+    declares nothing is `MANUAL`, read-only tools included. A call whose
+    result was stored never runs again: the turn resumes with its next model
+    call.
+
+    Attributes:
+        MANUAL: The turn ends with `RecoveryRequired`, so the host or a person
+            decides. The default.
+        RERUN: The call runs again with the same `ToolContext.call_id`, after
+            the usual permission checks. Declare it only for a tool whose
+            repeated calls have no further effect, such as one that dedupes
+            on the call ID; MCP calls this `idempotentHint`.
+        REPORT: The model gets an error result saying the call was
+            interrupted and may have taken effect, and the turn goes on. For
+            unattended runs where the model can check the outcome itself.
+    """
+
+    MANUAL = "manual"
+    RERUN = "rerun"
+    REPORT = "report"
 
 
 PROPOSE_PLAN_TOOL = "propose_plan"
@@ -1181,6 +1210,11 @@ class ModelPricing:
         return out
 
 
+class _ScriptedCrash:
+    def __repr__(self) -> str:
+        return "ProviderSpec.CRASH"
+
+
 @dataclass(frozen=True)
 class ProviderSpec:
     """A model provider the daemon registers and uses for model calls.
@@ -1215,9 +1249,13 @@ class ProviderSpec:
             registered when the provider is registered. Patterns match
             case-insensitively against `provider:model` or `model`.
         replies: Raw scripted replies when `kind="scripted"`: each entry is
-            `{"text": "..."}` or `{"tool_calls": [{"name": ..., "args": {...}}]}`.
-            Prefer `ProviderSpec.scripted` to build these.
+            `{"text": "..."}`, `{"tool_calls": [{"name": ..., "args": {...}}]}`
+            or `{"crash": true}`. Prefer `ProviderSpec.scripted` to build these.
+        CRASH: A scripted reply that kills the daemon process at that model
+            call, to test how a turn recovers from a crash.
     """
+
+    CRASH: ClassVar[object] = _ScriptedCrash()
 
     id: str
     kind: str
@@ -1234,7 +1272,7 @@ class ProviderSpec:
     def scripted(
         cls,
         id: str,
-        replies: Sequence[str | Sequence[tuple[str, dict[str, Any]]]],
+        replies: Sequence[str | Sequence[tuple[str, dict[str, Any]]] | object],
     ) -> "ProviderSpec":
         """Returns a provider that plays back fixed model replies, with no network.
 
@@ -1248,10 +1286,15 @@ class ProviderSpec:
                 Use the real provider's id, such as `"anthropic"`, to keep the
                 agent's model unchanged.
             replies: One entry per model call: a string answers with that
-                text, and a list of `(tool_name, args)` pairs calls those tools.
+                text, a list of `(tool_name, args)` pairs calls those tools,
+                and `ProviderSpec.CRASH` kills the daemon process there, as a
+                crash would, with every earlier reply's tool results stored.
 
         Returns:
             The provider, to pass as `Agent(provider=...)`.
+
+        Raises:
+            ValueError: A reply calls no tools.
 
         Examples:
             ```python
@@ -1260,14 +1303,21 @@ class ProviderSpec:
                 [[("get_weather", {"city": "Paris"})], "Paris is sunny."],
             )
             agent = Agent(model="anthropic/claude-sonnet-5-5", provider=offline)
+
+            crashes = ProviderSpec.scripted(
+                "anthropic", [[("get_weather", {"city": "Paris"})], ProviderSpec.CRASH]
+            )
             ```
         """
         wire: list[dict[str, Any]] = []
         for reply in replies:
-            if isinstance(reply, str):
+            if reply is ProviderSpec.CRASH:
+                wire.append({"crash": True})
+            elif isinstance(reply, str):
                 wire.append({"text": reply})
             else:
-                calls = [{"name": name, "args": dict(args)} for name, args in reply]
+                pairs = cast("Sequence[tuple[str, dict[str, Any]]]", reply)
+                calls = [{"name": name, "args": dict(args)} for name, args in pairs]
                 if not calls:
                     raise ValueError("a scripted reply needs text or tool calls")
                 wire.append({"tool_calls": calls})

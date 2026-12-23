@@ -7,7 +7,7 @@ Most agent frameworks can persist a conversation. Where they differ is what happ
 
 | Tool | If a crash interrupts a tool call |
 | --- | --- |
-| Borril | Never re-executed automatically. The turn ends with `RecoveryRequired` so your app can decide. |
+| Borril | Never re-executed unless the tool declares it safe. A tool can instead have the model told the call may have run. Otherwise the turn ends with `RecoveryRequired` so your app can decide. A turn whose tool results were all stored resumes. |
 | eve | Skipped if its start was logged. The model is told the call may have run and decides whether to retry. |
 | Temporal | The activity is retried according to its retry policy. |
 | Pydantic AI on a durable engine | The interrupted step is retried. |

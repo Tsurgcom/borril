@@ -22,7 +22,7 @@ from typing import (
     overload,
 )
 
-from .types import Concurrency, Permission, Trust
+from .types import Concurrency, Permission, Recovery, Trust
 
 
 class ToolArgumentError(ValueError):
@@ -733,16 +733,20 @@ class Tool:
         approval: Older spelling of `permission`: `True` means
             `Permission.ASK` and `False` means `Permission.ALLOW`. Ignored
             when `permission` is given.
+        recovery: What a restart does with a call it interrupted before the
+            result was stored, as a `Recovery` or its value. Defaults to
+            `Recovery.MANUAL`, which ends the turn with `RecoveryRequired`.
 
     Attributes:
         name: Tool name shown to the model.
         description: Tool description shown to the model.
         params_schema: JSON Schema of the tool's arguments.
         permission: When a call needs approval.
+        recovery: What a restart does with an interrupted call.
         fn: The wrapped function.
 
     Raises:
-        ValueError: `permission` is not a known permission.
+        ValueError: `permission` or `recovery` is not a known value.
         TypeError: The annotation of a parameter the model sees, or of a
             field of a dataclass it takes, names a type that cannot be found,
             or a dataclass it takes contains itself and `params_schema` is
@@ -762,6 +766,7 @@ class Tool:
         timeout_ms: int = 60_000,
         permission: Permission | str | None = None,
         approval: Optional[bool] = None,
+        recovery: Recovery | str = Recovery.MANUAL,
     ) -> None:
         self.fn = fn
         self.name = name or fn.__name__
@@ -781,6 +786,13 @@ class Tool:
         self.deferred = deferred
         self.timeout_ms = timeout_ms
         self.permission = _permission_of(permission, approval)
+        try:
+            self.recovery = Recovery(recovery)
+        except ValueError:
+            choices = ", ".join(r.value for r in Recovery)
+            raise ValueError(
+                f"unknown recovery {recovery!r}; use one of {choices}"
+            ) from None
 
         self.__name__ = self.name
         self.__doc__ = fn.__doc__
@@ -899,6 +911,7 @@ def tool(
     timeout_ms: int = 60_000,
     permission: Permission | str | None = None,
     approval: Optional[bool] = None,
+    recovery: Recovery | str = Recovery.MANUAL,
 ) -> Callable[[Callable[..., Any]], Tool]: ...
 
 
@@ -914,7 +927,7 @@ def tool(fn: Optional[Callable[..., Any]] = None, **options: Any) -> Any:
             `Tool` keeps its settings and applies only the given options.
         **options: Keyword options of `Tool`: `name`, `description`,
             `params_schema`, `concurrency`, `trust`, `deferred`, `timeout_ms`,
-            `permission` and `approval`.
+            `permission`, `approval` and `recovery`.
 
     Returns:
         The `Tool`, or a decorator that makes one when called with options.
@@ -933,6 +946,10 @@ def tool(fn: Optional[Callable[..., Any]] = None, **options: Any) -> Any:
         @tool(permission=Permission.ASK, concurrency=Concurrency.EXCLUSIVE)
         async def delete_note(title: Annotated[str, "Exact note title."]) -> str:
             '''Deletes a note.'''
+
+        @tool(recovery=Recovery.RERUN)
+        def order_status(order_id: str) -> str:
+            '''Looks up where an order is.'''
         ```
     """
 
@@ -950,6 +967,7 @@ def tool(fn: Optional[Callable[..., Any]] = None, **options: Any) -> Any:
             "deferred": target.deferred,
             "timeout_ms": target.timeout_ms,
             "permission": target.permission,
+            "recovery": target.recovery,
         }
         if "approval" in options and "permission" not in options:
             settings.pop("permission")

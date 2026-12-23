@@ -2447,6 +2447,7 @@ export abstract class BorrilConnection {
       deferred: registered.deferred,
       timeout_ms: registered.timeoutMs,
       permission: registered.permission,
+      recovery: registered.recovery,
     };
     const reply = await this.#keepUnlessRejected(
       () => this._rpc("registry.register_tool", params),

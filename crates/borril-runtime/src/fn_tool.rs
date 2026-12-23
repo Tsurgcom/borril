@@ -2,7 +2,7 @@ use crate::typed_tool::{
     IntoToolOutput, Permission, Tool, ToolCx, ToolEffect, ToolError, ToolOutput,
 };
 use async_trait::async_trait;
-use borril_kernel::{RuleSubject, TrustLevel};
+use borril_kernel::{Recovery, RuleSubject, TrustLevel};
 use futures::future::BoxFuture;
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -28,6 +28,7 @@ pub struct FnTool<A> {
     runs_in_plan_mode: bool,
     sends_data: bool,
     rule_subject: Option<RuleSubject>,
+    recovery: Recovery,
     timeout: Option<std::time::Duration>,
     handler: Handler<A>,
 }
@@ -45,6 +46,7 @@ impl<A> Clone for FnTool<A> {
             runs_in_plan_mode: self.runs_in_plan_mode,
             sends_data: self.sends_data,
             rule_subject: self.rule_subject.clone(),
+            recovery: self.recovery,
             timeout: self.timeout,
             handler: self.handler.clone(),
         }
@@ -182,6 +184,7 @@ where
         runs_in_plan_mode: false,
         sends_data: false,
         rule_subject: None,
+        recovery: Recovery::Manual,
         timeout: None,
         handler,
     }
@@ -289,6 +292,35 @@ impl<A> FnTool<A> {
         self.timeout = Some(timeout);
         self
     }
+
+    /// Declares what a restart does with a call that was interrupted before its result was
+    /// stored. Defaults to [`Recovery::Manual`], which ends the turn with `RecoveryRequired`.
+    ///
+    /// [`Recovery::Rerun`] runs the call again with the same
+    /// [`ToolCx::call_id`](crate::ToolCx::call_id), so declare it only for a tool whose repeated
+    /// calls have no further effect. [`Recovery::Report`] tells the model the call may have run
+    /// and lets the turn go on.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use borril_runtime::{Recovery, tool_fn};
+    ///
+    /// #[derive(serde::Deserialize, schemars::JsonSchema)]
+    /// struct Lookup {
+    ///     /// Order to look up.
+    ///     order_id: String,
+    /// }
+    ///
+    /// let tool = tool_fn("order_status", |args: Lookup, _cx| async move {
+    ///     Ok(format!("{} has shipped", args.order_id))
+    /// })
+    /// .recovery(Recovery::Rerun);
+    /// ```
+    pub fn recovery(mut self, recovery: Recovery) -> Self {
+        self.recovery = recovery;
+        self
+    }
 }
 
 #[async_trait]
@@ -336,6 +368,10 @@ where
 
     fn rule_subject(&self) -> Option<RuleSubject> {
         self.rule_subject.clone()
+    }
+
+    fn recovery(&self) -> Recovery {
+        self.recovery
     }
 
     fn timeout(&self) -> Option<std::time::Duration> {

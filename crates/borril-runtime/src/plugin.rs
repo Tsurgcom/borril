@@ -169,10 +169,23 @@ impl PluginRegistrar {
         handler: Arc<dyn ToolHandler>,
         permission: Permission,
     ) -> &mut Self {
+        self.raw_tool_with_settings(spec, handler, permission, borril_kernel::Recovery::Manual)
+    }
+
+    /// Adds an untyped tool whose calls need approval according to `permission`, and whose
+    /// calls a restart interrupted are handled as `recovery` says.
+    pub fn raw_tool_with_settings(
+        &mut self,
+        spec: ToolSpec,
+        handler: Arc<dyn ToolHandler>,
+        permission: Permission,
+        recovery: borril_kernel::Recovery,
+    ) -> &mut Self {
         self.tools.push(PendingTool {
             spec,
             attributes: crate::typed_tool::ToolAttributes {
                 permission,
+                recovery,
                 ..Default::default()
             },
             handler: PendingHandler::Ready(handler),

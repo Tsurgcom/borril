@@ -1,6 +1,6 @@
 //! Names and specs of the runtime's built-in tools.
 
-use borril_kernel::ToolSpec;
+use borril_kernel::{Recovery, ToolSpec};
 
 pub use borril_kernel::{CALL_TOOL_NAME, SEARCH_TOOLS_NAME};
 
@@ -38,6 +38,7 @@ pub(crate) struct BuiltinMetadata {
     pub(crate) plan_safe: bool,
     pub(crate) sends_data: bool,
     pub(crate) host_listable: bool,
+    pub(crate) recovery: Recovery,
 }
 
 const fn metadata(plan_safe: bool, sends_data: bool, host_listable: bool) -> BuiltinMetadata {
@@ -45,25 +46,36 @@ const fn metadata(plan_safe: bool, sends_data: bool, host_listable: bool) -> Bui
         plan_safe,
         sends_data,
         host_listable,
+        recovery: Recovery::Manual,
+    }
+}
+
+const fn rerun(metadata: BuiltinMetadata) -> BuiltinMetadata {
+    BuiltinMetadata {
+        recovery: Recovery::Rerun,
+        ..metadata
     }
 }
 
 const BUILTIN_TOOLS: &[(&str, BuiltinMetadata)] = &[
-    (READ_ARTIFACT_TOOL, metadata(false, false, true)),
-    (RECALL_VAULT_TOOL, metadata(false, false, true)),
-    (LOAD_SKILL_TOOL, metadata(false, false, false)),
+    (READ_ARTIFACT_TOOL, rerun(metadata(false, false, true))),
+    (RECALL_VAULT_TOOL, rerun(metadata(false, false, true))),
+    (LOAD_SKILL_TOOL, rerun(metadata(false, false, false))),
     (SPAWN_SUBAGENT_TOOL, metadata(true, false, false)),
-    (LIST_SUBAGENTS_TOOL, metadata(false, false, false)),
+    (LIST_SUBAGENTS_TOOL, rerun(metadata(false, false, false))),
     (RESUME_SUBAGENT_TOOL, metadata(true, false, false)),
     (DISCARD_SUBAGENT_TOOL, metadata(false, false, false)),
-    (READ_SKILL_RESOURCE_TOOL, metadata(false, false, false)),
+    (
+        READ_SKILL_RESOURCE_TOOL,
+        rerun(metadata(false, false, false)),
+    ),
     (WEB_SEARCH_TOOL, metadata(false, true, true)),
     (PROPOSE_PLAN_TOOL, metadata(false, false, true)),
     (ASK_USER_TOOL, metadata(false, false, true)),
     (SCHEDULE_WAKEUP_TOOL, metadata(false, false, false)),
-    (LIST_SCHEDULES_TOOL, metadata(false, false, false)),
+    (LIST_SCHEDULES_TOOL, rerun(metadata(false, false, false))),
     (CANCEL_SCHEDULE_TOOL, metadata(false, false, false)),
-    (SEARCH_TOOLS_NAME, metadata(false, false, false)),
+    (SEARCH_TOOLS_NAME, rerun(metadata(false, false, false))),
     (CALL_TOOL_NAME, metadata(false, false, false)),
 ];
 

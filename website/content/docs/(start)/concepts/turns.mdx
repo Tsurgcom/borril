@@ -136,7 +136,7 @@ Use these stable strings to branch on failure types:
 | Code | Meaning |
 | --- | --- |
 | `Cancelled` | The host or user explicitly cancelled the turn. |
-| `RecoveryRequired` | The process stopped after the turn had called a tool. Because the tool may already have had side effects, Borril won't run the turn again automatically. See [Durability](/docs/concepts/durability). |
+| `RecoveryRequired` | The process stopped before a tool call's result was stored. Because the tool may already have had side effects, Borril won't run it again unless the tool declares that safe. See [Durability](/docs/concepts/durability#tool-calls). |
 | `PoisonMessage` | The same message crashed the process five times in a row, so Borril stopped retrying it. |
 | `ModelFatal` | The provider returned a non-retryable error, such as an invalid API key. |
 | `ContentFiltered` | The provider's safety filter blocked the response. |

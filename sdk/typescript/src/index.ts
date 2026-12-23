@@ -324,6 +324,7 @@ export {
   PROPOSE_PLAN_TOOL,
   ProviderSpec,
   ReasoningEffort,
+  Recovery,
   type ResourceKeyed,
   ResumeDecision,
   type ResumeDecisionKind,

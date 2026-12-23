@@ -63,6 +63,11 @@ pub struct EntryMetadata {
     /// `a client`, `a schedule`, `a proactive check` or the sending agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender: Option<String>,
+    /// On a tool-call entry, what a restart may do with each call whose result was never
+    /// stored, by call ID, as its tool declared when the call was made. A call left out is
+    /// [`Recovery::Manual`](crate::Recovery::Manual).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub recovery: std::collections::BTreeMap<String, crate::Recovery>,
 }
 
 /// A notice Borril adds to a turn as it nears or reaches a limit.

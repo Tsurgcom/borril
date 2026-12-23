@@ -302,6 +302,27 @@ export const Permission = {
 /** When a tool's calls need someone's approval before they run. */
 export type Permission = (typeof Permission)[keyof typeof Permission];
 
+/**
+ * What Borril does with a call to a tool whose result was never stored when the turn's process
+ * stopped, for example in a crash.
+ */
+export const Recovery = {
+  /** The turn ends needing recovery so a person checks the outcome. The default. */
+  MANUAL: "manual",
+  /**
+   * The call runs again with the same `callId`, so declare it only for a tool that is safe to
+   * repeat or that dedupes on `callId`.
+   */
+  RERUN: "rerun",
+  /**
+   * The model gets an error result saying the call was interrupted and may have taken effect, and
+   * the turn continues.
+   */
+  REPORT: "report",
+} as const;
+/** What Borril does with a call that was interrupted before its result was stored. */
+export type Recovery = (typeof Recovery)[keyof typeof Recovery];
+
 /** Name of the built-in tool the model presents its plan with in plan mode. */
 export const PROPOSE_PLAN_TOOL = "propose_plan";
 
@@ -1878,9 +1899,15 @@ export class ProviderSpec {
   readonly pricing: Readonly<Record<string, ModelPricing>>;
   /**
    * Raw scripted replies when `kind` is `"scripted"`: each entry is `{ text: "..." }` or
-   * `{ tool_calls: [{ name, args }] }`. Prefer `ProviderSpec.scripted` to build these.
+   * `{ tool_calls: [{ name, args }] }` or `{ crash: true }`. Prefer `ProviderSpec.scripted` to build these.
    */
   readonly replies: readonly Readonly<Record<string, unknown>>[];
+
+  /**
+   * A scripted reply that kills the daemon process at that model call, to test how a turn recovers
+   * from a crash.
+   */
+  static readonly CRASH: unique symbol = Symbol("ProviderSpec.CRASH");
 
   /**
    * Creates a provider description.
@@ -1923,8 +1950,9 @@ export class ProviderSpec {
    *
    * @param id Provider id, the part of the agent's model before the `/`. Use the real provider's
    *   id, such as `"anthropic"`, to keep the agent's model unchanged.
-   * @param replies One entry per model call: a string answers with that text, and a list of
-   *   `[toolName, args]` pairs calls those tools.
+   * @param replies One entry per model call: a string answers with that text, a list of
+   *   `[toolName, args]` pairs calls those tools, and `ProviderSpec.CRASH` kills the daemon process
+   *   there, as a crash would, with every earlier reply's tool results stored.
    * @returns The provider, to pass as `new Agent({ provider })`.
    * @throws {BorrilValueError} A reply is an empty list.
    * @throws {TypeError} `replies` is not an array.
@@ -1935,17 +1963,23 @@ export class ProviderSpec {
    *   "Paris is sunny.",
    * ]);
    * const agent = new Agent({ model: "anthropic/claude-sonnet-5-5", provider: offline });
+   *
+   * const crashes = ProviderSpec.scripted("anthropic", [
+   *   [["get_weather", { city: "Paris" }]],
+   *   ProviderSpec.CRASH,
+   * ]);
    * ```
    */
   static scripted(
     id: string,
-    replies: readonly (string | readonly ScriptedToolCall[])[],
+    replies: readonly (string | readonly ScriptedToolCall[] | typeof ProviderSpec.CRASH)[],
   ): ProviderSpec {
     const given: unknown = replies;
     if (!Array.isArray(given)) {
       throw new TypeError(`scripted replies must be an array, got ${shown(given)}`);
     }
-    const wire = replies.map((reply) => {
+    const wire = replies.map((reply): Record<string, unknown> => {
+      if (reply === ProviderSpec.CRASH) return { crash: true };
       if (typeof reply === "string") return { text: reply };
       if (reply.length === 0) {
         throw new BorrilValueError("a scripted reply needs text or tool calls");

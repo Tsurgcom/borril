@@ -195,6 +195,7 @@ Each model call takes the next reply from the script. A reply either answers wit
 | --- | --- |
 | <Language only="python typescript">`"Some text."`</Language><Language only="rust">`ScriptedProvider::text("Some text.")`</Language> | answers and ends the turn |
 | <Language only="python">`[("tool", {...}), ("other", {...})]`</Language><Language only="typescript">`[["tool", {...}], ["other", {...}]]`</Language><Language only="rust">`ScriptedProvider::tool_calls([("tool", json!({...})), ...])`</Language> | calls these tools, then gets the results in the next call |
+| <Language only="python typescript">`ProviderSpec.CRASH`</Language><Language only="rust">`ScriptedProvider::hold()`</Language> | <Language only="python typescript">kills the daemon, as a crash would</Language><Language only="rust">never answers, so the test can stop the runtime mid-call</Language>; see [Crashes](#crashes) |
 
 A turn with one tool call takes two replies: one that calls the tool and one that answers with its result. Plan the script as one entry per [step](/docs/concepts/turns).
 
@@ -207,6 +208,126 @@ The first argument is the provider ID. Use the real provider of the agent's mode
 The script belongs to the process, not to the database.
 
 A test that restarts the agent on the same database, to check that a session or a suspended turn survives, gives the second agent a new scripted provider that holds only the replies still to come.
+
+### Crashes
+
+To check how a turn [recovers from a crash](/docs/concepts/durability#tool-calls), end the script with a crash point.
+
+<Language only="python typescript">
+
+`ProviderSpec.CRASH` kills the daemon at that model call, as a real crash would, with the results of every earlier reply stored. The interrupted call fails with a connection error.
+
+</Language>
+
+<Language only="rust">
+
+`ScriptedProvider::hold()` is a model call that never answers. Wait until the provider has seen it, then shut the runtime down. Borril leaves a turn stopped by a shutdown exactly as a crash would.
+
+</Language>
+
+Then start a second agent on the same database and send the same message with the same idempotency key. That returns the recovered turn's outcome.
+
+```python tab="Python"
+def support(db: str, replies: list[object]) -> Agent:
+    return Agent(
+        name="support",
+        model="openai/gpt-6.3-astra",
+        tools=[order_status],
+        db=db,
+        provider=ProviderSpec.scripted("openai", replies),
+    )
+
+async def test_resumes_after_a_crash(self) -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        db = str(Path(tmp) / "support.db")
+        crashing = support(db, [[("order_status", {"order_id": "A-1042"})], ProviderSpec.CRASH])
+        with self.assertRaises(ConnectionError):
+            async with crashing:
+                await crashing.session("user-42").run("Where is A-1042?", idempotency_key="m-1")
+
+        async with support(db, ["Order A-1042 has shipped."]) as agent:
+            reply = await agent.session("user-42").run("Where is A-1042?", idempotency_key="m-1")
+        self.assertEqual(reply.text, "Order A-1042 has shipped.")
+```
+
+```ts tab="TypeScript"
+const support = (db: string, replies: Parameters<typeof ProviderSpec.scripted>[1]) =>
+  new Agent({
+    name: "support",
+    model: "openai/gpt-6.3-astra",
+    tools: [orderStatus],
+    db,
+    provider: ProviderSpec.scripted("openai", replies),
+  });
+
+test("resumes after a crash", async () => {
+  const db = join(mkdtempSync(join(tmpdir(), "support-")), "support.db");
+  const crashing = await support(db, [
+    [["order_status", { order_id: "A-1042" }]],
+    ProviderSpec.CRASH,
+  ]).start();
+  await assert.rejects(crashing.session("user-42").run("Where is A-1042?", { idempotencyKey: "m-1" }));
+  await crashing.close();
+
+  const agent = await support(db, ["Order A-1042 has shipped."]).start();
+  try {
+    const reply = await agent.session("user-42").run("Where is A-1042?", { idempotencyKey: "m-1" });
+    assert.equal(reply.text, "Order A-1042 has shipped.");
+  } finally {
+    await agent.close();
+  }
+});
+```
+
+```rust tab="Rust"
+#[tokio::test]
+async fn resumes_after_a_crash() {
+    let db = std::env::temp_dir().join(format!("support-crash-{}.db", std::process::id()));
+    let boot = |model: ScriptedProvider| {
+        let db = db.clone();
+        async move {
+            BorrilRuntime::builder()
+                .sqlite_file(&db)
+                .provider(Arc::new(model))
+                .tool(tool_fn("order_status", order_status))
+                .agent(AgentDef::new("support").model("openai/gpt-6.3-astra").tool("order_status"))
+                .build()
+                .await
+                .unwrap()
+        }
+    };
+
+    let model = ScriptedProvider::from_turns(
+        "openai",
+        vec![
+            ScriptedProvider::tool_calls([("order_status", json!({ "order_id": "A-1042" }))]).into(),
+            ScriptedProvider::hold(),
+        ],
+    );
+    let first = boot(model.clone()).await;
+    first.session("support", "user-42").send_with_idempotency("Where is A-1042?", "m-1").await.unwrap();
+    while model.seen_requests().len() < 2 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    first.shutdown().await;
+
+    let second = boot(ScriptedProvider::new("openai", vec![ScriptedProvider::text("Order A-1042 has shipped.")])).await;
+    let result = second
+        .session("support", "user-42")
+        .send_with_idempotency("Where is A-1042?", "m-1")
+        .await
+        .unwrap()
+        .collect_result()
+        .await
+        .unwrap();
+    assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+    second.shutdown().await;
+}
+```
+
+Here every tool result was stored before the crash, so the turn resumes and `order_status` runs once.
+
+A crash before a tool call's result is stored makes the turn follow that tool's [recovery declaration](/docs/concepts/durability#declaring-a-tool-safe-to-recover), and by default fail with `RecoveryRequired`.<Language only="rust"> To test that, shut the runtime down while the tool is still running, for example from a tool that waits on a channel the test controls.</Language>
 
 <Language only="python typescript">
 

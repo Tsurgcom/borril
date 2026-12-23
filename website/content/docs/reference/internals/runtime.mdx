@@ -121,7 +121,8 @@ A popped row stays `claimed` until its turn commits, which is what makes recover
 | The process dies | On recovery |
 | --- | --- |
 | Before the turn recorded a tool call | The row is still claimed. The next owner redelivers it and the turn runs again. Each crash counts as an attempt. After five (`DEFAULT_MAILBOX_MAX_ATTEMPTS`) the row is dead-lettered and the turn fails with `PoisonMessage`. |
-| At any point after that, a later model call included | Appending the assistant entry that holds tool calls also marks the row `tool_intent_recorded`, in the same transaction. On recovery the row is dead-lettered and the turn fails with `RecoveryRequired`. A tool may already have acted, and Borril never runs it twice. |
+| After every recorded tool call has a stored result | Appending the assistant entry that holds tool calls also marks the row `tool_intent_recorded`, in the same transaction. A step's results are appended together, before the next model call. On recovery the store finds no open call, so it redelivers the row and the turn resumes from its stored frame with a new model call. Crashes still count as attempts; at the cap the turn fails with `PoisonMessage`. |
+| While a recorded tool call has no stored result | Each call is stamped with its tool's `Recovery` when the model makes it. If any open call is `Manual`, or the row predates the stamps, the store dead-letters the row at once and the turn fails with `RecoveryRequired`: a tool may already have acted. Otherwise it redelivers the row, and the kernel re-checks each open call against the stricter of the stamped and the registered declaration: `Rerun` runs the call again with its call ID, through the usual permission checks, and `Report` stores an error result saying the call was interrupted. At the cap, the turn fails with `RecoveryRequired`. |
 
 A clean shutdown in the middle of a turn, such as a deploy, leaves the turn as a crash would and releases the lease, so the next owner recovers it immediately.
 
@@ -155,6 +156,6 @@ Recovery wakes an instance only when its template is registered in this process,
 
 - **One writer per instance.** Two processes can both believe they own an instance for at most one lease period, and only the one with the current fence can commit.
 - **No lost decisions.** Every decision that leads to a side effect is in the store before the side effect starts.
-- **No repeated tools.** A turn interrupted after its tool calls were recorded fails with `RecoveryRequired`. The host decides whether to retry. Borril does not guess whether an external action happened.
+- **No repeated tools.** A turn interrupted while a tool call had no stored result fails with `RecoveryRequired`, unless that tool declared `Rerun` or `Report`. The host decides whether to retry. Borril does not guess whether an external action happened. A turn whose calls all have results resumes.
 - **Model calls may repeat.** A turn interrupted while calling the model runs again, so a crash can cost a second model call.
 - **Notices are memory only.** A host notice that arrives while a turn waits on an approval is held in memory until it is written. A restart in between loses it.

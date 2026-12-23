@@ -1,7 +1,7 @@
 //! The store contract shared by the SQLite and PostgreSQL backends.
 
 use borril_kernel::{
-    CoreProfile, Envelope, FailureCode, FrameEntry, HiddenRanges, InstanceId,
+    CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, InstanceId,
     JUDGE_INTERACTION_KIND, Limit, ModelRef, PendingInteraction, PermissionMode, SteerMessage,
     SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
@@ -465,7 +465,65 @@ pub(crate) fn vault_namespace(instance_id: &str) -> String {
 pub(crate) fn interrupted_tool_outcome() -> TurnOutcome {
     TurnOutcome::Failed {
         code: FailureCode::RecoveryRequired,
-        detail: "An interrupted turn may already have run tools. Verify external outcomes before retrying.".into(),
+        detail: borril_kernel::RECOVERY_REQUIRED_DETAIL.into(),
+        usage: TokenUsage::default(),
+    }
+}
+
+pub(crate) const TURN_TOOL_ENTRIES_FILTER: &str =
+    "(kind_json LIKE '{\"AssistantToolCalls\":%' OR kind_json LIKE '{\"ToolResult\":%')";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InterruptedTurn {
+    Resumable { open_calls: bool },
+    RecoveryRequired,
+}
+
+pub(crate) fn interrupted_turn(entries: &[FrameEntry]) -> InterruptedTurn {
+    let settled: std::collections::HashSet<&str> = entries
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            FrameEntryKind::ToolResult(res) => Some(res.call_id.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut open_calls = false;
+    let mut intents = 0usize;
+    for entry in entries {
+        let FrameEntryKind::AssistantToolCalls { calls, .. } = &entry.kind else {
+            continue;
+        };
+        intents += 1;
+        for call in calls
+            .iter()
+            .filter(|c| !settled.contains(c.call_id.as_str()))
+        {
+            open_calls = true;
+            if entry
+                .metadata
+                .recovery
+                .get(&call.call_id)
+                .is_none_or(|recovery| recovery.is_manual())
+            {
+                return InterruptedTurn::RecoveryRequired;
+            }
+        }
+    }
+    if intents == 0 {
+        return InterruptedTurn::RecoveryRequired;
+    }
+    InterruptedTurn::Resumable { open_calls }
+}
+
+pub(crate) fn crash_limit_outcome(attempts: u32, open_calls: bool) -> TurnOutcome {
+    if open_calls {
+        return interrupted_tool_outcome();
+    }
+    TurnOutcome::Failed {
+        code: FailureCode::PoisonMessage,
+        detail: format!(
+            "Turn dead-lettered after {attempts} crash restarts (poison message protection)"
+        ),
         usage: TokenUsage::default(),
     }
 }

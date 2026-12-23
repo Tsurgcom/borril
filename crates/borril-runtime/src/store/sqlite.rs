@@ -28,11 +28,12 @@ use std::sync::Arc;
 use super::shared::TRACE_MODEL_CALL;
 use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
-    INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS,
-    NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS, SCHEMA_VERSION,
-    SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, artifact_from_row,
-    artifact_summary_from_row, cap_from_sql, cap_to_sql, event_turn_id, frame_from_row,
-    interrupted_tool_outcome, model_override_text, next_interval_fire, notebook_doc_from_row,
+    INSTANCE_DATA_TABLES, InterruptedTurn, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS,
+    MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS,
+    SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS,
+    TURN_TOOL_ENTRIES_FILTER, artifact_from_row, artifact_summary_from_row, cap_from_sql,
+    cap_to_sql, crash_limit_outcome, event_turn_id, frame_from_row, interrupted_tool_outcome,
+    interrupted_turn, model_override_text, next_interval_fire, notebook_doc_from_row,
     notebook_entry_from_row, parse_model_override, parse_permission_mode, permission_mode_text,
     reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical,
     split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
@@ -1455,9 +1456,9 @@ fn reconcile_queued_tool_intents(
 ) -> Result<(), StoreError> {
     let mut stmt = tx
         .prepare(
-            "UPDATE mailbox SET status = 'dead_letter'
-         WHERE instance_id = ?1 AND status = 'queued' AND tool_intent_recorded = 1
-         RETURNING id, turn_id, envelope_json",
+            "SELECT id, turn_id, envelope_json FROM mailbox
+             WHERE instance_id = ?1 AND status = 'queued' AND tool_intent_recorded = 1
+             ORDER BY id ASC",
         )
         .map_err(map_sql_err)?;
     let rows = stmt
@@ -1468,12 +1469,25 @@ fn reconcile_queued_tool_intents(
                 row.get::<_, String>(2)?,
             ))
         })
+        .map_err(map_sql_err)?
+        .collect::<Result<Vec<_>, _>>()
         .map_err(map_sql_err)?;
+    drop(stmt);
     let mut events = Vec::new();
-    for row in rows {
-        let (row_id, turn_id, envelope) = row.map_err(map_sql_err)?;
+    for (row_id, turn_id, envelope) in rows {
+        let turn_id = resolve_mailbox_turn_id(row_id, turn_id, &envelope);
+        if interrupted_turn(&turn_tool_entries(tx, id_str, &turn_id)?)
+            != InterruptedTurn::RecoveryRequired
+        {
+            continue;
+        }
+        tx.execute(
+            "UPDATE mailbox SET status = 'dead_letter' WHERE id = ?1",
+            params![row_id],
+        )
+        .map_err(map_sql_err)?;
         events.push(HostEvent::TurnFinished {
-            turn_id: resolve_mailbox_turn_id(row_id, turn_id, &envelope),
+            turn_id,
             outcome: interrupted_tool_outcome(),
         });
     }
@@ -1487,6 +1501,22 @@ fn reconcile_queued_tool_intents(
         .map_err(map_sql_err)?;
     }
     Ok(())
+}
+
+fn turn_tool_entries(
+    tx: &rusqlite::Transaction<'_>,
+    id_str: &str,
+    turn_id: &str,
+) -> Result<Vec<FrameEntry>, StoreError> {
+    let mut stmt = tx
+        .prepare(&format!(
+            "SELECT seq, turn_id, kind_json, metadata_json FROM frame_entries
+             WHERE instance_id = ?1 AND turn_id = ?2 AND {TURN_TOOL_ENTRIES_FILTER}
+             ORDER BY seq ASC"
+        ))
+        .map_err(map_sql_err)?;
+    let rows = stmt.query(params![id_str, turn_id]).map_err(map_sql_err)?;
+    decode_rows(rows, |r| frame_from_row(r))
 }
 
 fn reconcile_claimed_mailbox_rows(
@@ -1525,29 +1555,29 @@ fn reconcile_claimed_mailbox_rows(
     {
         let attempts = (attempts_raw.max(0) as u32).saturating_add(u32::from(counts_attempt));
         let max_attempts = max_attempts_raw.max(1) as u32;
-        if tool_intent_recorded || (counts_attempt && attempts >= max_attempts) {
+        let turn_id = resolve_mailbox_turn_id(row_id, turn_id, &env_json);
+        let verdict = if tool_intent_recorded {
+            interrupted_turn(&turn_tool_entries(tx, id_str, &turn_id)?)
+        } else {
+            InterruptedTurn::Resumable { open_calls: false }
+        };
+        let outcome = match verdict {
+            InterruptedTurn::RecoveryRequired => Some(interrupted_tool_outcome()),
+            InterruptedTurn::Resumable { open_calls }
+                if counts_attempt && attempts >= max_attempts =>
+            {
+                Some(crash_limit_outcome(attempts, open_calls))
+            }
+            InterruptedTurn::Resumable { .. } => None,
+        };
+        if let Some(outcome) = outcome {
             tx.execute(
                 "UPDATE mailbox SET status = 'dead_letter', attempts = ?2
                  WHERE id = ?1",
                 params![row_id, attempts as i64],
             )
             .map_err(map_sql_err)?;
-
-            let outcome = if tool_intent_recorded {
-                interrupted_tool_outcome()
-            } else {
-                TurnOutcome::Failed {
-                    code: FailureCode::PoisonMessage,
-                    detail: format!(
-                        "Turn dead-lettered after {attempts} crash restarts (poison message protection)"
-                    ),
-                    usage: TokenUsage::default(),
-                }
-            };
-            let ev = HostEvent::TurnFinished {
-                turn_id: resolve_mailbox_turn_id(row_id, turn_id, &env_json),
-                outcome,
-            };
+            let ev = HostEvent::TurnFinished { turn_id, outcome };
             insert_outbox_events(tx, id_str, next_event_seq, &[ev], now_ms)?;
         } else {
             tx.execute(

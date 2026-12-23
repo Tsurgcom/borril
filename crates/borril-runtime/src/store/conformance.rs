@@ -67,6 +67,7 @@ pub async fn run_conformance<B: ConformanceBackend>(backend: &B) {
         mailbox_dedupes_by_idempotency_key_across_restarts,
         mailbox_poison_pill_dead_letters_after_max_attempts,
         a_clean_stop_never_counts_toward_poison_but_a_crash_does,
+        an_interrupted_turn_resumes_unless_an_undeclared_call_is_open,
         approval_snapshot_survives_interruption_until_cleared,
         recovery_lists_unclaimed_work_and_suspensions_can_be_cancelled,
         a_schedule_fires_exactly_once_across_a_crash_between_record_and_dispatch,
@@ -2807,6 +2808,139 @@ async fn a_clean_stop_never_counts_toward_poison_but_a_crash_does<B: Conformance
             }
         )
     ));
+}
+
+async fn crash_turn<S: BorrilStore + ?Sized>(
+    store: &S,
+    id: &InstanceId,
+    now: u64,
+    entries: &[FrameEntry],
+) -> Option<u32> {
+    let hydrated = store
+        .claim_and_hydrate(id, &format!("boot-{now}"), 30_000, now)
+        .await
+        .expect("claim");
+    let popped = store
+        .pop_mailbox_fenced(id, hydrated.fence)
+        .await
+        .expect("pop")?;
+    if !entries.is_empty() {
+        store
+            .append_frame_fenced(id, hydrated.fence, entries, &[], None, 30_000, now)
+            .await
+            .expect("append");
+    }
+    store
+        .release_lease_on_crash_fenced(id, hydrated.fence, now + 1, true)
+        .await
+        .expect("crash");
+    Some(popped.attempts)
+}
+
+async fn finished_outcomes<S: BorrilStore + ?Sized>(
+    store: &S,
+    id: &InstanceId,
+) -> Vec<FailureCode> {
+    store
+        .events_since(id, 0, 10)
+        .await
+        .expect("events")
+        .into_iter()
+        .filter_map(|rec| match rec.event {
+            HostEvent::TurnFinished {
+                outcome: TurnOutcome::Failed { code, .. },
+                ..
+            } => Some(code),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn an_interrupted_turn_resumes_unless_an_undeclared_call_is_open<B: ConformanceBackend>(
+    _backend: &B,
+    store: B::Store,
+    _location: &B::Location,
+) {
+    let max = DEFAULT_MAILBOX_MAX_ATTEMPTS;
+    let stored = |seq, turn: &str, call_id: &str| FrameEntry {
+        seq,
+        turn_id: turn.into(),
+        kind: FrameEntryKind::ToolResult(borril_kernel::ToolCallResult::error(
+            &PendingToolCall::new(call_id, "fixture_write", json!({})),
+            json!("written"),
+            None,
+        )),
+        metadata: EntryMetadata::default(),
+    };
+    let declared = |seq, turn: &str, call_id: &str, recovery| {
+        let mut entry = tool_call_entry(seq, turn, call_id);
+        entry.metadata.recovery.insert(call_id.into(), recovery);
+        entry
+    };
+    let cases: [(&str, Vec<FrameEntry>, Option<FailureCode>); 4] = [
+        (
+            "every-result-stored",
+            vec![tool_call_entry(1, "t", "c1"), stored(2, "t", "c1")],
+            Some(FailureCode::PoisonMessage),
+        ),
+        ("undeclared-open", vec![tool_call_entry(1, "t", "c1")], None),
+        (
+            "rerun-open",
+            vec![declared(1, "t", "c1", borril_kernel::Recovery::Rerun)],
+            Some(FailureCode::RecoveryRequired),
+        ),
+        (
+            "earlier-batch-stored-later-undeclared-open",
+            vec![
+                declared(1, "t", "c1", borril_kernel::Recovery::Report),
+                stored(2, "t", "c1"),
+                tool_call_entry(3, "t", "c2"),
+            ],
+            None,
+        ),
+    ];
+    for (key, entries, at_limit) in cases {
+        let id = InstanceId::new("assistant", key);
+        store
+            .enqueue_mailbox(&id, &sample_envelope("t", 1_000), None)
+            .await
+            .expect("enqueue");
+        let first = crash_turn(&store, &id, 10_000, &entries).await;
+        assert_eq!(first, Some(0), "{key}");
+        let Some(code) = at_limit else {
+            assert_eq!(
+                finished_outcomes(&store, &id).await,
+                vec![FailureCode::RecoveryRequired],
+                "{key}: an undeclared call that may have run is never run again"
+            );
+            assert_eq!(crash_turn(&store, &id, 20_000, &[]).await, None, "{key}");
+            continue;
+        };
+        assert!(finished_outcomes(&store, &id).await.is_empty(), "{key}");
+        for attempt in 1..max {
+            let now = 10_000 + 10_000 * u64::from(attempt);
+            assert_eq!(
+                crash_turn(&store, &id, now, &[]).await,
+                Some(attempt),
+                "{key}: a resumable turn is delivered again and counts each crash"
+            );
+        }
+        assert_eq!(
+            finished_outcomes(&store, &id).await,
+            vec![code],
+            "{key}: the crash limit still ends a resumed turn"
+        );
+        let insp = store
+            .inspect_instance(&id)
+            .await
+            .expect("inspect")
+            .expect("exists");
+        assert_eq!(
+            (insp.mailbox_queued, insp.mailbox_dead_letter),
+            (0, 1),
+            "{key}"
+        );
+    }
 }
 
 async fn mailbox_poison_pill_dead_letters_after_max_attempts<B: ConformanceBackend>(

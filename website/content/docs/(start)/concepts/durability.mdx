@@ -40,22 +40,75 @@ let runtime = BorrilRuntime::builder()
 | Accepted steers | Preserved. Included in the next model call. |
 | Schedules | Preserved. Each scheduled firing runs once, even across restarts. |
 | Turn interrupted before it called any tool | Runs again from the start (the interrupted model call is re-run and billed again). |
-| Turn interrupted after it called a tool | Ends with `RecoveryRequired`, even if every tool had finished and the model was writing. No tool is re-executed. |
+| Turn interrupted after every tool call's result was stored | Resumes from the stored results with a new model call. No tool is re-executed. |
+| Turn interrupted while a tool call had no stored result | Ends with `RecoveryRequired`, unless the tool declared what to do instead: run the call again, or tell the model it was interrupted. |
 | Live events (text deltas, tool progress, per-call usage) | Not persisted. Reconnecting clients read the stored turn outcome instead. |
 | Unread notices from tools or the host | Dropped, since they refer to state from the dead process. |
 
 ## Tool calls
 
-After a crash, a turn runs again only if it hasn't called a tool yet. Tool calls run at most once.
+After a crash, a turn carries on from what was stored. A tool call runs again only if its tool says that is safe.
 
 ### Persist before execute
 
-When the model requests tools, the runtime writes those calls to the database *before* executing them. That ordering makes crash recovery unambiguous:
+When the model requests tools, the runtime writes those calls to the database *before* executing them. Once every call of that step has finished, it writes their results together, before the next model call. That ordering makes crash recovery unambiguous:
 
 - If the process dies **before** the turn's first tool call is persisted, nothing ran. Borril runs the turn again from the start and lets the model decide again.
-- If it dies at any point **after** that, a tool may already have produced an external side effect (sent an email, issued a refund, deleted a file). Running the turn again could repeat it, so Borril ends the turn instead. This also applies when the tool's result was already saved and the process died during a later model call.
+- If it dies after a step's results were stored, for example while the model was writing its answer, every tool call has a known outcome. Borril resumes the turn: it calls the model again with the stored history, and no tool runs again.
+- If it dies while a step's calls were running, their results were never stored, so a tool may already have produced an external side effect (sent an email, issued a refund, deleted a file). Running it again could repeat that, so by default Borril ends the turn instead. The calls of one step are stored together, so this applies to every call of that step, even one that had finished.
 
-In the second case, the turn ends with `RecoveryRequired` and the detail message: `"An interrupted turn may already have run tools. Verify external outcomes before retrying."`
+In the last case, the turn ends with `RecoveryRequired` and the detail message: `"An interrupted turn may already have run tools. Verify external outcomes before retrying."`
+
+### Declaring a tool safe to recover
+
+A tool can tell Borril what to do with a call that a crash interrupted before its result was stored. Without a declaration, the turn ends with `RecoveryRequired`.
+
+| <Language only="python">`recovery`</Language><Language only="typescript">`recovery`</Language><Language only="rust">`Recovery`</Language> | After a crash |
+| --- | --- |
+| Manual (the default) | The turn ends with `RecoveryRequired`. |
+| Rerun | The call runs again with the same call ID, after the usual approval checks. Declare it for a tool that only reads, or that dedupes on the call ID. |
+| Report | The model gets an error result saying the call was interrupted and may have taken effect, and the turn continues. The model decides whether to check or call it again, so use it for unattended agents whose tools let them check. |
+
+```python tab="Python"
+from borril import Recovery, tool
+
+@tool(recovery=Recovery.RERUN)
+def order_status(order_id: str) -> str:
+    """Looks up the status of an order."""
+    return orders.status(order_id)
+```
+
+```ts tab="TypeScript"
+import { Recovery, s, tool } from "borril";
+
+const orderStatus = tool({
+  name: "order_status",
+  description: "Looks up the status of an order.",
+  params: { order_id: s.string("Order ID, such as A-1001.") },
+  recovery: Recovery.RERUN,
+  run: ({ order_id }) => orders.status(order_id),
+});
+```
+
+```rust tab="Rust"
+use borril_runtime::prelude::*;
+
+/// Looks up the status of an order.
+#[derive(serde::Deserialize, JsonSchema)]
+struct OrderStatus {
+    /// Order ID, such as A-1001.
+    order_id: String,
+}
+
+let order_status = tool_fn("order_status", |args: OrderStatus, _cx| async move {
+    Ok(orders.status(&args.order_id))
+})
+.recovery(Recovery::Rerun);
+```
+
+If one interrupted step mixes tools, the strictest declaration wins: one Manual call ends the turn with `RecoveryRequired`. Borril also compares the declaration stored with the call to the one registered now and uses the stricter, so a tool that drops its declaration is never re-run.
+
+Built-in tools that only read, such as `read_artifact` and `load_skill`, and the coding plugin's `read`, `glob` and `grep` declare Rerun. MCP tools stay Manual whatever their annotations say.
 
 ### Handling a turn that needs recovery
 
@@ -105,7 +158,9 @@ if let TurnOutcome::Failed { code: FailureCode::RecoveryRequired, detail, .. } =
 
 This doesn't wedge the session; the next incoming message starts a fresh turn as normal.
 
-Whenever possible, make your tools idempotent anyway: check whether a refund already exists before issuing one, or pass your payment provider an idempotency key derived from the turn ID and call ID (<Language only="python">`ctx.turn_id` and `ctx.call_id`</Language><Language only="typescript">`ctx.turnId` and `ctx.callId`</Language><Language only="rust">`cx.turn_id` and `cx.call_id`</Language>).
+Whenever possible, make your tools idempotent anyway: check whether a refund already exists before issuing one, or pass your payment provider an idempotency key derived from the turn ID and call ID (<Language only="python">`ctx.turn_id` and `ctx.call_id`</Language><Language only="typescript">`ctx.turnId` and `ctx.callId`</Language><Language only="rust">`cx.turn_id` and `cx.call_id`</Language>). A tool that dedupes that way can declare Rerun.
+
+To check how your agent recovers before it runs in production, crash it in a test, as [Testing](/docs/guides/testing#crashes) shows.
 
 See [Define tools](/docs/guides/tools) for everything available on the tool context.
 
@@ -137,7 +192,7 @@ let reply = session
 
 ### A message that keeps crashing the process
 
-To prevent a poison message from causing an infinite crash loop, Borril tracks consecutive crashes per message (clean shutdowns don't count). After five crashes, it fails the turn with `PoisonMessage` and moves on to the next queued message.
+To prevent a poison message from causing an infinite crash loop, Borril tracks consecutive crashes per message (clean shutdowns don't count). A resumed turn counts too. After five crashes, it fails the turn and moves on to the next queued message: with `RecoveryRequired` if a tool call still has no stored result, otherwise with `PoisonMessage`.
 
 ## Processes
 
@@ -157,7 +212,8 @@ Leases last 60 seconds by default<Language only="rust"> (configurable via `Runti
 Borril treats a clean shutdown the same way as a crash. If `borrild` or your app shuts down mid-turn, it releases its leases and leaves the turn in its current state so the next process can recover it right away:
 
 - A turn that hasn't called a tool yet runs again from the start.
-- A turn that has called a tool finishes with `RecoveryRequired`.
+- A turn whose tool results were all stored resumes with a new model call.
+- A turn with a call that has no stored result follows its tool's declaration, and by default finishes with `RecoveryRequired`.
 
 Deploying or restarting never cancels a turn. Only an explicit cancel from your host or a user does, so rolling deploys don't discard in-progress work.
 

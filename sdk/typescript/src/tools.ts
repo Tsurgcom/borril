@@ -21,7 +21,7 @@ import {
   type ToolParams,
   typeName,
 } from "./schema.ts";
-import { Concurrency, Permission, type ToolContext, Trust } from "./types.ts";
+import { Concurrency, Permission, Recovery, type ToolContext, Trust } from "./types.ts";
 import { BorrilValueError, isObject } from "./wire.ts";
 
 export { inferToolParamsSchema, ToolArgumentError, type ToolParams };
@@ -83,6 +83,11 @@ export interface ToolOptions {
    * means `Permission.ALLOW`. Ignored when `permission` is given.
    */
   readonly approval?: boolean | null;
+  /**
+   * What a restart does with a call it interrupted before the result was stored. Defaults to
+   * `Recovery.MANUAL`, which ends the turn with `RecoveryRequired`.
+   */
+  readonly recovery?: Recovery | null;
 }
 
 /** What `tool` takes to make a tool. */
@@ -149,6 +154,7 @@ const OPTION_NAMES: OptionNames<ToolOptions> = {
   timeoutMs: true,
   permission: true,
   approval: true,
+  recovery: true,
 };
 const DEFINITION_NAMES: OptionNames<AnyToolDefinition> = {
   ...OPTION_NAMES,
@@ -183,6 +189,20 @@ function permissionOf(
   return known;
 }
 
+function recoveryOf(recovery: string | null | undefined): Recovery {
+  if (recovery === undefined || recovery === null) {
+    return Recovery.MANUAL;
+  }
+  const choices = Object.values(Recovery);
+  const known = choices.find((choice) => choice === recovery);
+  if (known === undefined) {
+    throw new BorrilValueError(
+      `unknown recovery ${repr(recovery)}; use one of ${choices.join(", ")}`,
+    );
+  }
+  return known;
+}
+
 /**
  * A function the model can call.
  *
@@ -202,6 +222,8 @@ export class Tool<Args = Record<string, unknown>, Result = unknown> {
   readonly paramsSchema: JsonSchema;
   /** When a call needs approval. */
   readonly permission: Permission;
+  /** What a restart does with an interrupted call. */
+  readonly recovery: Recovery;
   /** How calls may overlap, in the form the daemon takes. */
   readonly concurrency: Concurrency;
   /** Whether results carry outside content. */
@@ -225,7 +247,7 @@ export class Tool<Args = Record<string, unknown>, Result = unknown> {
    * Creates a tool; prefer `tool`, which infers the argument types.
    *
    * @param definition - The tool's name, parameters, function and options.
-   * @throws {BorrilValueError} `permission` is not a known permission.
+   * @throws {BorrilValueError} `permission` or `recovery` is not a known value.
    * @throws {TypeError} The name or function is missing, the description is not
    *   text, `params` is not a schema of an object, or its library provides no JSON
    *   Schema and `paramsSchema` is not given.
@@ -258,6 +280,7 @@ export class Tool<Args = Record<string, unknown>, Result = unknown> {
     this.deferred = definition.deferred ?? false;
     this.timeoutMs = definition.timeoutMs ?? 60_000;
     this.permission = permissionOf(definition.permission, definition.approval);
+    this.recovery = recoveryOf(definition.recovery);
     this.run = definition.run as ToolRun<Args, Result>;
     this._receiver = definition;
   }
@@ -420,6 +443,14 @@ function issueMessage(tool: string, issue: StandardIssue): string {
  *   concurrency: Concurrency.EXCLUSIVE,
  *   run: ({ title }) => notes.delete(title),
  * });
+ *
+ * const findNote = tool({
+ *   name: "find_note",
+ *   description: "Finds a note by title.",
+ *   params: { title: s.string("Exact note title.") },
+ *   recovery: Recovery.RERUN,
+ *   run: ({ title }) => notes.get(title),
+ * });
  * ```
  */
 export function tool<Result, P extends ToolParams = Record<never, never>>(
@@ -483,6 +514,7 @@ export function tool(source: ToolSource, options: ToolOptions = {}): AnyTool {
     deferred: source.deferred,
     timeoutMs: source.timeoutMs,
     permission: changed.approval === undefined ? source.permission : null,
+    recovery: source.recovery,
     run: source.run,
     ...changed,
     name: changed.name ?? source.name,

@@ -97,7 +97,7 @@ export const readReview = tool({
 - `s` has `string`, `number`, `integer`, `boolean`, `enum`, `literal`, `array`, `object`, `record`, `tuple`, `union`, `nullable`, `unknown`, each with `.describe()`, `.optional()` and `.default()`. A required `nullable` field lets the model pass `null`. Leave `params` out for a tool without arguments.
 - `params` also takes a Zod 4, Valibot or ArkType object schema (Standard Schema). A library version that cannot produce JSON Schema needs `paramsSchema` too. `paramsSchema` alone is a raw JSON Schema: `run` then gets an unchecked `Record<string, unknown>`. `tool.paramsSchema` shows the result.
 - Return any JSON-serializable value, a `Date`, `Map`, `Set` or bigint, or `new ToolResult({ content, details })`.
-- Options: `concurrency` (`READ_ONLY_PARALLEL` default, `EXCLUSIVE`, `Concurrency.resourceKeyed("orders")`; the last two are mutating), `permission` (`ASK_IF_MUTATING` default, `ALLOW`, `ASK`), `timeoutMs` (60 000, measured from the last heartbeat), `trust` (`TRUSTED`, `UNTRUSTED_EXTERNAL`: output is wrapped so the model treats it as data), `deferred: true` (found through `search_tools`).
+- Options: `concurrency` (`READ_ONLY_PARALLEL` default, `EXCLUSIVE`, `Concurrency.resourceKeyed("orders")`; the last two are mutating), `permission` (`ASK_IF_MUTATING` default, `ALLOW`, `ASK`), `timeoutMs` (60 000, measured from the last heartbeat), `recovery` (what a restart does with a call whose result was never stored: `Recovery.MANUAL` default ends the turn with `RecoveryRequired`, `RERUN` reruns it with the same `callId`, `REPORT` tells the model it may have run), `trust` (`TRUSTED`, `UNTRUSTED_EXTERNAL`: output is wrapped so the model treats it as data), `deferred: true` (found through `search_tools`).
 - These tools cannot declare rule subjects, `sends_data` or `runs_in_plan_mode`; in plan mode their mutating calls are refused.
 - `tools: [...]` also accepts the plain object that `tool()` takes, but then the arguments of `run` have no types.
 
@@ -405,7 +405,7 @@ test("a refund waits for approval", async (t) => {
 - Run with `node --test`. Close every started agent, or the test process does not exit.
 - Each script entry is one model call: `"text"` answers, `[["tool", {...}], ...]` calls tools in parallel. A tool call needs two entries (the call, then the answer). When the script runs out the model answers with nothing.
 - Use the agent's real provider id (`"openai"` for `openai/gpt-6.3-astra`). Keep the production agent definition and inject `provider` (or `providers: [...]` with `socket`).
-- Tests need a `borrild` the SDK can find and no network. Persistence test: use a temp `db`, a `name`, close the agent, open a second `Agent` on the same file, check `await session.history()` or resume a stored suspension.
+- Tests need a `borrild` the SDK can find and no network. Persistence test: use a temp `db`, a `name`, close the agent, open a second `Agent` on the same file, check `await session.history()` or resume a stored suspension. Crash test: end the first agent's script with `ProviderSpec.CRASH` (kills the daemon at that model call; the run rejects), then run the same message with the same `idempotencyKey` on a second agent to get the recovered turn's outcome.
 
 ## API map
 

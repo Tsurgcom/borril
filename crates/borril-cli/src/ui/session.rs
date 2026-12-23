@@ -105,8 +105,8 @@ impl<W: Write> Ui<W> {
             return;
         }
         self.say(
-            "⚠ the last turn stopped during a tool call and needs recovery: the tool may have \
-             run, and Borril never runs it twice",
+            "⚠ the last turn stopped before a tool call's result was stored and needs recovery: \
+             the tool may have run, and Borril runs it again only if it declares that safe",
             Tone::Notice,
         );
         if self.writable() && matches!(self.mode, Mode::Normal) {
