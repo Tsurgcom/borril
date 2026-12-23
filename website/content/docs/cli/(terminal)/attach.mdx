@@ -71,7 +71,7 @@ A SQLite database has one owner: the process that holds its lock, runs the agent
 
 - Your app.
 - `borrild` serving your app.
-- A `borril repl`, `chat` or `agent` that opened the database itself.
+- A `borril repl`, `chat` or `agent` that opened the database itself, in a terminal or [in the background](/docs/cli/agents#running-agents).
 
 Any other terminal that opens the same database attaches to the owner instead of failing on the lock.
 
@@ -83,7 +83,8 @@ Any other terminal that opens the same database attaches to the owner instead of
 | `borril chat` in a terminal | Attaches. |
 | `borril agent` in a terminal | Attaches. It refuses `--plan`, `--mode` and `--no-sandbox` when attached or when the view is read-only, because the owner holds the mode and the sandbox. `/plan` works from any writable terminal. |
 | `borril run`, `chat -m`, `agent -m` | Exit with status 2 at once. |
-| `borril agents` | Reads the database without attaching. See [borril agents](/docs/cli/agents). |
+| `borril agents attach ID` | Attaches to a [running agent](/docs/cli/agents#running-agents). |
+| `borril agents list`, `show`, `history` | Read the database without attaching. See [borril agents](/docs/cli/agents). |
 
 One-turn commands don't attach. A script relies on their exit status and JSON report, which they build from a runtime they hold. They fail at once rather than return a partial answer or block behind someone's terminal.
 

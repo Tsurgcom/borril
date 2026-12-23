@@ -10,6 +10,7 @@ To serve agents to programs instead of a terminal, run the daemon on its own: `b
 | --- | --- |
 | `borril run FILE` | Run one turn of an agent file and exit. Scriptable. |
 | `borril repl FILE` | Chat with an agent file in the terminal. |
+| `borril agents running\|attach\|stop` | List the agents that run now in terminals, in the background and in apps; open one; stop ones `borril` started. |
 | `borril agents list\|show\|history` | Read a database without changing it, even while a host serves it. |
 | `borril agents delete` | Delete an agent's stored conversation and memory for one user or all users. Irreversible. |
 | `borril doctor` | Check the Python SDK, the TypeScript SDK of the current directory, provider credentials, database, profile and sandbox. |
@@ -85,7 +86,7 @@ borril repl [OPTIONS] <FILE>
 
 Opens the agent, shows the last exchanges and continues the conversation. If a host process already owns the database, the terminal attaches to it (same Unix user, SQLite only). The interface is full screen: the conversation scrolls above an input box and status bar pinned to the bottom (wheel, PgUp/PgDn, Ctrl+Home/Ctrl+End; dragging copies text and a double click a word, with OSC 52 or through `tmux load-buffer` inside tmux; Shift or Option keeps the terminal's own selection), and on exit the session's conversation is printed into the normal screen. `NO_COLOR` or `TERM=dumb` gives plain appended text instead. When input is not a terminal, an agent defined in code runs in its SDK's line chat.
 
-In the input box, `/` at the start of a message lists commands, `@path` attaches a file and `%path` a notebook document; Tab completes all three. `/clear` starts a new chat and keeps the agent's memory and notebook; `/clear all` erases them too.
+In the input box, `/` at the start of a message lists commands, `@path` attaches a file and `%path` a notebook document; Tab completes all three. `/clear` starts a new chat and keeps the agent's memory and notebook; `/clear all` erases them too. `/detach` leaves the terminal and keeps the agent running; `/exit` during a turn lets it finish in the background, and otherwise ends the agent. `/agents` lists running agents. A saved config file, stored key or project `.borril` file reaches a running agent within seconds.
 
 ## JSON agent file
 
@@ -109,6 +110,9 @@ For tools of your own, write the agent in code instead: a Python file that defin
 ## borril agents
 
 ```text
+borril agents running [--json]
+borril agents attach <ID>
+borril agents stop <ID>... | --all
 borril agents list [OPTIONS] [FILE]       --db <PATH>  --python <PATH>  --node <PATH>  --json
 borril agents show [OPTIONS] <FILE|NAME>  --user <ID>  --db <PATH>  --python <PATH>  --node <PATH>  --json
 borril agents history [OPTIONS] <FILE|NAME>  --user <ID>  --db <PATH>  --python <PATH>  --node <PATH>  --json  -n, --last <N> (default 10)
@@ -124,7 +128,7 @@ borril agents history support --user user-42 --db support.db --last 5
 
 `list` columns: `AGENT USER STATUS LAST ACTIVE ENTRIES COST WAITING FOR`. A suspended session shows `waiting` and the interaction kind. Postgres databases are not supported here.
 
-`borril agents delete <FILE|NAME> [--user ID --write | --all-users] [-y]` is the one subcommand that writes. It deletes the agent's conversation, memory, schedules, approvals, artifacts, usage records and subagents, never the agent file, and cannot be undone. It asks first; pass `--yes` when stdin is not a terminal. When another process holds the database, it deletes through that process if it runs the agent, otherwise it exits 2.
+`borril agents delete <FILE|NAME> [--user ID --write | --all-users] [-y]` is the one subcommand that changes a database. It deletes the agent's conversation, memory, schedules, approvals, artifacts, usage records and subagents, never the agent file, and cannot be undone. It asks first; pass `--yes` when stdin is not a terminal. When another process holds the database, it deletes through that process if it runs the agent, otherwise it exits 2.
 
 ## borril doctor
 

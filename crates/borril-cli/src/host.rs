@@ -682,6 +682,9 @@ impl AgentHost {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if !check {
+            command.process_group(0);
+        }
         apply_target_args(&mut command, target);
         if target.who.as_ref().is_some_and(|who| !who.writable) {
             command.arg("--read-only");

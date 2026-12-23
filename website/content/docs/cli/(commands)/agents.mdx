@@ -1,6 +1,6 @@
 ---
 title: borril agents
-description: List the agents a database holds, show one agent's status and pending approval, print its recent conversation, or delete it.
+description: List, open and stop the agents that run now, and inspect or delete the ones a database holds.
 ---
 
 Use `borril agents` to see which users wait for an approval, what an agent last said, or what a user has cost. It reads a SQLite database, even while your app or `borrild` serves it:
@@ -16,15 +16,51 @@ support  ada   waiting  just now     14       $0.0006  tool_approval
 
 Each row is one agent and one user, which is the session [key](/docs/concepts/agents-and-sessions).
 
-Only [`agents delete`](#agents-delete) writes. The other subcommands open the file read-only, with no lock, no schema upgrade, no runtime and no background work.
+Only [`agents delete`](#agents-delete) writes to a database. `list`, `show` and `history` open the file read-only, with no lock, no schema upgrade, no runtime and no background work.
 
 The commands refuse a database whose schema differs from the build's. For an older database they name `borrild upgrade`. See [Upgrades and backups](/docs/guides/upgrades-and-backups).
 
 Cancelling a turn, or deleting an agent for every user, belongs to the host that serves it. Deleting one user's agent goes through that host when it answers.
 
+## Running agents
+
+`borril agents running` lists the agents that run now, in every terminal, in the background and in your apps:
+
+```bash
+borril agents running
+```
+
+```text title="Output"
+ID      AGENT  USER  STATE    WHERE       STARTED  COST     DIRECTORY
+3f9a1c  agent  ada   working  background  12m ago  $0.4210  /home/ada/shop
+b07e52  chat   ada   idle     terminal    2h ago   $0.0312  /home/ada
+```
+
+An agent goes to the background in two ways:
+
+| You type | What happens |
+| --- | --- |
+| `/detach` | The agent keeps running, with its background commands, until you stop it or leave it with `/exit`. |
+| `/exit` while a turn runs | The turn finishes, then the agent ends. |
+
+`/exit` with nothing running ends the agent at once, also when you had detached it before. A turn that waits for your answer is stored, so it doesn't keep the agent running. Closing the terminal window stops the agent; the next start resumes the turn.
+
+| Command | What it does |
+| --- | --- |
+| `borril agents running [--json]` | List the running agents. |
+| `borril agents attach ID` | Open one in this terminal. |
+| `borril agents stop ID...` | Stop the ones you name. |
+| `borril agents stop --all` | Stop every agent in the background. Agents in a terminal go on. |
+
+`ID` is the start of an id, or the name of the agent's directory, such as `shop`. In the chat, `/agents` shows the same list and `/agents stop ID` stops one.
+
+Stopping an agent during a turn is safe: the turn continues when you next open the agent. Agents that an app or `borrild` serves are listed with `app` under `WHERE`, and `stop` leaves them alone.
+
+The list covers your own user on this machine. A `--temp` agent, a read-only view and an agent on Postgres have no attach socket, so they aren't listed and can't be detached.
+
 ## Choosing the database
 
-Each subcommand finds its database the same way:
+`list`, `show`, `history` and `delete` find their database the same way:
 
 1. `--db PATH`, if given.
 2. The database of the agent file you name: the one the agent sets with its `db` option, else `STEM.borril.db` beside the file (or under `BORRIL_HOME`).
@@ -149,6 +185,7 @@ The `status` line shows the one-word state. When it differs from the stored life
   "compaction_summary": null,
   "last_turn_usage": { "total_calls": 2, "total_cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0, "…": "…" },
   "usage_summary": { "total_calls": 10, "total_cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0, "…": "…" },
+  "chat_usage": { "total_calls": 4, "total_cost_usd": 0.0, "tokens_in": 0, "tokens_out": 0, "…": "…" },
   "…": "…"
 }
 ```

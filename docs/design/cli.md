@@ -22,6 +22,26 @@
 
 **Code.** [crates/borril-cli/src/jsonl.rs](../../crates/borril-cli/src/jsonl.rs), [crates/borril-cli/src/main.rs](../../crates/borril-cli/src/main.rs)
 
+## An agent can outlive its terminal, and nothing outlives its work by itself
+
+**Decision.** An interactive command starts itself a second time. The first process keeps the shell waiting; the second runs the agent and draws the chat. To detach, the second starts a session of its own, closes the terminal and tells the first to exit, and goes on serving the attach socket it already had. `/detach` keeps it until someone stops it. `/exit` keeps it only while a turn or subagent runs. A file beside each attach socket records the command line, directory, agent and user, and `borril agents running` lists the sockets that answer.
+
+**Why.** A process with threads can't fork itself into the background, and moving a running turn to another process would interrupt its tool calls. The process that owns the database and tools therefore stays the same one, and only the terminal goes. A resident daemon for every project would leave processes behind that nobody asked for, so `/exit` with nothing running ends everything, as it did before.
+
+**Consequences.** `stop` signals only the process id the socket's peer reports, never one read from the record, and never a process without a record, because that is somebody's app. A turn waiting for an answer is stored and doesn't keep a process alive. Closing the window still stops the agent, because a lost terminal is not a request to go on unseen.
+
+**Code.** [crates/borril-cli/src/background.rs](../../crates/borril-cli/src/background.rs), [crates/borril-cli/src/main.rs](../../crates/borril-cli/src/main.rs), [crates/borrild/src/attach.rs](../../crates/borrild/src/attach.rs)
+
+## Changed settings reach running agents
+
+**Decision.** The process that runs an agent looks at its settings files every second. When one changed it resolves the settings again as a start would, flags included, registers the agent in place, and asks the runtime to reload its idle instances. Settings that don't resolve change nothing.
+
+**Why.** An agent in the background has no restart its user would think of, and a setting that silently doesn't apply is worse than one that needs a restart. Polling a handful of files costs little and works on every file system, which file notifications don't.
+
+**Consequences.** A turn keeps the definition it started with. Background commands, checkpoints and the record of read files belong to a `CodingState` that the replacing plugin takes over, because dropping them would kill commands the agent still waits for. The project's `.borril` folder can be followed because the agent can't write to it, and its hooks still need the user's trust. A connected MCP server is not replaced, since a turn may be using it.
+
+**Code.** [crates/borril-cli/src/sync.rs](../../crates/borril-cli/src/sync.rs), [crates/borril-plugins/src/coding/mod.rs](../../crates/borril-plugins/src/coding/mod.rs)
+
 ## The terminal runs the runtime, and Python or Node only hosts the agent
 
 **Decision.** The `borril` command is a native binary that links the daemon and draws the chat itself. For an agent in code it starts Python or Node as a child, and that child is the daemon's host: it loads the file, registers the agent and serves its tools over the child's stdin and stdout. Before loading the file the child sets those descriptors aside and points stdout at stderr, whose lines the chat shows dimmed. The child's first line is a handshake that names the template, the user and the daemon flags the `Agent` would have started `borrild` with, such as its database. The handshake is the same from both SDKs and carries its own version. `agent.repl()` runs the same arrangement the other way round: the SDK starts `borril attach` with two descriptors, sends the same handshake and serves the agent. It hands over only when both streams are terminals, the agent has not started and starts its own daemon, and the binary is installed. Otherwise, or with `BORRIL_REPL=line`, the SDK's own line chat runs. An agent in a JSON file, or one embedded in a Rust host, needs neither language.

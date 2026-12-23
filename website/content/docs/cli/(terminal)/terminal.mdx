@@ -164,7 +164,9 @@ Keys
 | --- | --- |
 | `/help` | List the commands and keys (agent commands under their own heading); `/help NAME` shows one command. |
 | `/theme [NAME]` | Open the colour-theme selector with no argument, switch to a named preset, or list the presets with `/theme list`. |
-| `/exit`, `/quit` | Leave. |
+| `/exit`, `/quit` | Leave. A running turn finishes in the background; with nothing running, the agent ends. |
+| `/detach` | Leave the terminal and keep the agent running in the background. |
+| `/agents [stop ID]` | List the [running agents](/docs/cli/agents#running-agents), or stop one. |
 | `/status` | Print a labeled report of the model, permission mode, context, cache timers, tokens and costs. |
 | `/model [model [effort]]` | Open the model selector with no argument (a plain list in plain output), including `default` to go back to the agent's own model; `/model default` takes no effort, and `/model NAME [effort]` switches this conversation to `provider/model`. |
 | `/connect` | Choose a provider with the arrow keys or by typing part of its name, then enter its API key, which is not shown. Esc or Ctrl+C at any of its prompts cancels it and returns to the session. Borril stores the key, registers the provider for this session and, if the current model has no credentials, switches to one of the provider's models. It never takes the key as an argument and refuses in a terminal attached to another process or in a read-only view. See [borril connect](/docs/cli/connect). |
@@ -216,7 +218,7 @@ Each agent keeps one conversation per user, so `/new`, `/fork`, `/sessions`, `/r
 
 ### Read-only views
 
-On another user's agent without `--write`, only the read commands work: `/help`, `/exit`, `/quit`, `/status`, `/reasoning`, `/model` without arguments, `/theme`, `/export`, `/checkpoints`, `/notebook` (`list` and `read`) and `/expand`.
+On another user's agent without `--write`, only the read commands work: `/help`, `/exit`, `/quit`, `/agents`, `/status`, `/reasoning`, `/model` without arguments, `/theme`, `/export`, `/checkpoints`, `/notebook` (`list` and `read`) and `/expand`.
 
 Read-only views also refuse `/connect`, `/plan`, `/clear`, typing text, and interrupting a running turn with Esc or Ctrl+C. They skip untrusted project hooks without asking.
 

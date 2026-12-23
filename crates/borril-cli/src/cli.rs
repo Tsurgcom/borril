@@ -18,8 +18,8 @@ Run, chat with and inspect Borril agents.
 An agent is a definition (a Python, TypeScript, JavaScript or JSON file, or the built-in
 personal agent) plus a user, and it keeps one continuous conversation in a database. Start
 with `borril chat`, the coding agent in a project with `borril agent`, or an agent file with
-`borril repl FILE`. Nothing runs between invocations unless a borrild daemon or a host
-application keeps serving that database.
+`borril repl FILE`. Leave a chat with /detach to keep its agent running in the background, and
+list what runs with `borril agents running`.
 
 Examples:
   borril connect anthropic

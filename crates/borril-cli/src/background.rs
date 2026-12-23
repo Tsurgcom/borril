@@ -31,10 +31,11 @@ const REACH_PATIENCE: Duration = Duration::from_secs(2);
 const STOP_PATIENCE: Duration = Duration::from_secs(15);
 
 /// Runs `borril` with `args`, in `cwd` when given, in a second process that can leave the
-/// terminal, and waits until it ends or detaches. Returns the exit code to pass on, or `None` when the caller
-/// should run the command itself because no second process could be started.
+/// terminal, and waits until it ends or detaches. Returns the exit code to pass on, or
+/// `None` when the caller should run the command itself because no second process could be
+/// started.
 ///
-/// Signals the terminal sends reach both processes, and only the second acts on them.
+/// Signals that ask the first process to stop are passed on, and the second acts on them.
 pub fn run_detachable(args: &[OsString], cwd: Option<&Path>) -> Option<u8> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -47,10 +48,21 @@ async fn watch_detachable(args: &[OsString], cwd: Option<&Path>) -> Option<u8> {
     use std::os::unix::process::ExitStatusExt;
     use tokio::io::AsyncReadExt;
     use tokio::signal::unix::{SignalKind, signal};
-    let _interrupt = signal(SignalKind::interrupt()).ok()?;
-    let _quit = signal(SignalKind::quit()).ok()?;
-    let _hangup = signal(SignalKind::hangup()).ok()?;
-    let mut terminate = signal(SignalKind::terminate()).ok()?;
+    let mut signals = [
+        (SignalKind::interrupt(), ProcessSignal::Interrupt),
+        (SignalKind::quit(), ProcessSignal::Quit),
+        (SignalKind::hangup(), ProcessSignal::HangUp),
+        (SignalKind::terminate(), ProcessSignal::Stop),
+    ]
+    .into_iter()
+    .map(|(kind, passed_on)| Some((signal(kind).ok()?, passed_on)))
+    .collect::<Option<Vec<_>>>()?;
+    let mut asked_to_stop = std::pin::pin!(futures::future::poll_fn(move |cx| {
+        signals
+            .iter_mut()
+            .find_map(|(signal, passed_on)| signal.poll_recv(cx).is_ready().then_some(*passed_on))
+            .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
+    }));
     let (ours, theirs) = UnixStream::pair().ok()?;
     ours.set_nonblocking(true).ok()?;
     let mut ours = tokio::net::UnixStream::from_std(ours).ok()?;
@@ -75,9 +87,9 @@ async fn watch_detachable(args: &[OsString], cwd: Option<&Path>) -> Option<u8> {
     let heard = loop {
         tokio::select! {
             heard = ours.read(&mut said) => break heard,
-            _ = terminate.recv() => {
+            asked = &mut asked_to_stop => {
                 if let Some(pid) = child.id().and_then(|pid| i32::try_from(pid).ok()) {
-                    let _ = sys::signal_process(pid, ProcessSignal::Stop);
+                    let _ = sys::signal_process(pid, asked);
                 }
             }
         }
@@ -221,7 +233,10 @@ impl Announced {
                 user: user.into(),
                 db: db.into(),
                 cwd: std::env::current_dir()?,
-                args: std::env::args().skip(1).collect(),
+                args: std::env::args_os()
+                    .skip(1)
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect(),
                 started_at_ms: borril_runtime::time::now_epoch_ms(),
                 detached_at_ms: None,
             },

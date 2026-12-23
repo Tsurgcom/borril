@@ -41,6 +41,7 @@ Rust agents compile into your own binary rather than running from a script file,
 | `borril repl FILE` | Start an interactive session with a Python, TypeScript, JavaScript, or JSON agent file. | [run and repl](/docs/cli/run-and-repl) |
 | `borril run FILE` | Run a single turn of an agent file and exit (ideal for scripts and CI). | [run and repl](/docs/cli/run-and-repl) |
 | `borril agent` | Run the coding agent in the current directory (beta). | [coding agent](/docs/cli/coding-agent) |
+| `borril agents running\|attach\|stop` | List the agents that run now, open one, or stop it. | [agents](/docs/cli/agents#running-agents) |
 | `borril agents list\|show\|history\|delete` | Inspect or delete sessions stored in a database. | [agents](/docs/cli/agents) |
 | `borril doctor` | Verify SDKs, credentials, database state, and sandbox setup without printing secrets. | [doctor](/docs/cli/doctor) |
 | `borril models update\|reset` | Pull updated model definitions and pricing between releases. | [models](/docs/cli/models) |
@@ -125,6 +126,8 @@ Borril's data directory resolves to `$BORRIL_HOME`, then `$XDG_DATA_HOME/borril`
 If you open an interactive `chat`, `repl`, or `agent` session against a database another terminal already has open, `borril` attaches to that running instance automatically instead of failing on the database lock.
 
 The process holding the database lock is the owner (host): it executes tools and exposes an attach socket next to the database file.
+
+An agent can also run without a terminal. `/detach` leaves it running, and `/exit` during a turn lets the turn finish first. `borril agents running` lists every running agent. See [Running agents](/docs/cli/agents#running-agents).
 
 One-shot commands (`borril run`, `chat -m`, `agent -m`) never attach automatically and fail immediately instead, so scripts never block behind an open terminal. See [Attach to a running agent](/docs/cli/attach).
 

@@ -73,6 +73,23 @@ To see the config file Borril found, the agent's config file and every effective
 borril doctor
 ```
 
+### Changes while an agent runs
+
+A running agent picks up a saved file within a few seconds, in a terminal or in the background, and says what changed:
+
+```text title="Output"
+settings changed: model anthropic/claude-opus-5-5, mode
+```
+
+This covers the config file, the keys that `borril connect` stores, and your and the project's `.borril` rules, hooks, commands and skills. A running turn finishes with the settings it started with.
+
+- Flags such as `--model` still win, and so does a `/model` or `/approvals` choice made in the conversation.
+- If the new settings have an error, the agent shows it and keeps the ones it has.
+- A new or removed MCP server takes effect at once. Changes to a server that is already connected, a new `profile` and the `[daemon]` table wait until the agent starts again.
+- After `borril connect --remove`, a running agent keeps the key until it ends. Stop it with [`borril agents stop`](/docs/cli/agents#running-agents).
+- Changed project hooks don't run until you start `borril` again and trust them.
+- `borril chat` and `borril repl` follow only the file that `BORRIL_CONFIG` names, as they do at start.
+
 ### Which commands read it
 
 `BORRIL_CONFIG` names another file. When it is set, the file must be readable; without it, the default path is read only when it exists.

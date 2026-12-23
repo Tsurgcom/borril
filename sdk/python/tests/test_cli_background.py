@@ -8,6 +8,7 @@ import pty
 import select
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -302,6 +303,29 @@ sandbox = false
             screen.type("hello")
             screen.expect("all done")
         self.assertEqual(self.model.models, ["two"])
+
+    def test_a_detached_agent_file_keeps_its_python_process(self) -> None:
+        self.model.release.set()
+        self.env["BORRIL_PYTHON"] = sys.executable
+        self.env["PYTHONPATH"] = str(ROOT / "sdk" / "python")
+        (self.project / "support.py").write_text(
+            "from borril import Agent\n\n"
+            'agent = Agent(name="support", model="fake/one")\n'
+        )
+        with self.screen("repl", "support.py") as screen:
+            screen.expect("New conversation")
+            screen.type("/detach")
+            self.assertEqual(screen.wait(), 0)
+        time.sleep(1)
+        (row,) = self.running()
+        self.assertEqual((row["agent"], row["where"]), ("support", "background"))
+        with self.screen("agents", "attach", row["id"], cwd=self.home) as screen:
+            screen.expect("attached")
+            screen.type("hello")
+            screen.expect("all done")
+            screen.type("/exit")
+            self.assertEqual(screen.wait(), 0)
+        self.until(lambda: self.running() == [], "the agent and its host end")
 
 
 if __name__ == "__main__":

@@ -95,6 +95,8 @@ Moving or renaming the project folder starts a new conversation. The old one sta
 
 Running `borril agent` in a project that another terminal already serves attaches to that process instead of opening the database again. Both terminals see the same conversation, and either can type. See [Attach to a running agent](/docs/cli/attach).
 
+To close the terminal and let the agent go on, type `/detach`. See [Running agents](/docs/cli/agents#running-agents).
+
 A one-turn run, such as `-m`, does not attach. It fails at once while another process holds the project.
 
 ## Tools
@@ -156,7 +158,7 @@ The names match the [runtime's permission modes](/docs/concepts/permissions#perm
 - `allow-all` is the runtime's `allow_all` mode.
 - `accept-edits` is the runtime's `ask` mode plus rules that allow the file tools inside the project.
 
-When the terminal that runs the agent started in `accept-edits`, `/approvals` offers it as a fourth choice. Choosing any other mode drops those rules until you choose `accept-edits` again.
+In the terminal that runs the agent, `/approvals` offers `accept-edits` as a fourth choice. Choosing any other mode drops those rules until you choose `accept-edits` again.
 
 ### Decisions in every mode
 
@@ -344,7 +346,7 @@ borril: ~/.config/borril/borril.toml: unknown key 'agent.mood'; expected one of 
 
 `--plan`, `--mode` and `--no-sandbox` change the process that runs the agent.
 
-A terminal attached to an agent another terminal runs refuses them, because the mode and the sandbox belong to that process. Use `/plan` in any terminal instead, or quit the other terminal first.
+A terminal attached to an agent another terminal runs refuses them, because the mode and the sandbox belong to that process. Use `/plan` in any terminal instead, or stop the other process first: `borril agents running` lists it.
 
 A read-only view of another user's agent refuses them too. Pass `--write` to change that agent.
 

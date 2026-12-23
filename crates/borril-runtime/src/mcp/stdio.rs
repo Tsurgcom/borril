@@ -131,6 +131,7 @@ impl Connection {
             .env_clear()
             .envs(env)
             .kill_on_drop(true)
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(if *inherit_stderr {

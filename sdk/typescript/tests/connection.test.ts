@@ -1558,7 +1558,7 @@ describe("reconnecting", () => {
     assert.deepEqual([again?.after_seq, again?.stream_id], [1, slot.streamId]);
     send(2);
     assert.equal((await stream.next()).value?.eventSeq, 2);
-    assert.equal(slot.subscriptionId, "s2");
+    await until(() => slot.subscriptionId === "s2");
     await stream.return();
   });
 

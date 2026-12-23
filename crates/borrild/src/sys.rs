@@ -105,6 +105,12 @@ pub enum ProcessSignal {
     Stop,
     /// Stop if nothing is running and no terminal is attached.
     StopIfIdle,
+    /// Stop as on an interrupt from the keyboard.
+    Interrupt,
+    /// Stop as on a quit from the keyboard.
+    Quit,
+    /// Stop because the terminal is gone.
+    HangUp,
 }
 
 /// Sends `signal` to the process `pid`.
@@ -114,6 +120,9 @@ pub enum ProcessSignal {
 /// Returns an error when `pid` is not a single other process, no longer runs, or belongs to
 /// another user.
 pub fn signal_process(pid: i32, signal: ProcessSignal) -> io::Result<()> {
+    const SIGHUP: i32 = 1;
+    const SIGINT: i32 = 2;
+    const SIGQUIT: i32 = 3;
     const SIGTERM: i32 = 15;
     const SIGUSR1: i32 = if cfg!(target_os = "linux") { 10 } else { 30 };
     if pid <= 1 {
@@ -125,6 +134,9 @@ pub fn signal_process(pid: i32, signal: ProcessSignal) -> io::Result<()> {
     let number = match signal {
         ProcessSignal::Stop => SIGTERM,
         ProcessSignal::StopIfIdle => SIGUSR1,
+        ProcessSignal::Interrupt => SIGINT,
+        ProcessSignal::Quit => SIGQUIT,
+        ProcessSignal::HangUp => SIGHUP,
     };
     if unsafe { kill(pid, number) } != 0 {
         return Err(io::Error::last_os_error());
