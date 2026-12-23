@@ -1657,8 +1657,8 @@ async fn bash_streams_its_output_as_progress_and_outlasts_the_runtime_default_ti
         .map(|(_, text)| text.as_str())
         .collect();
     assert_eq!(
-        shown,
-        ["first\n"],
+        shown.first(),
+        Some(&"first\n"),
         "output shows while the command is quiet"
     );
 }

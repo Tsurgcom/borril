@@ -178,7 +178,8 @@ class PlatformWheelTests(unittest.TestCase):
         home.mkdir(exist_ok=True)
         true = shutil.which("true", path="/bin:/usr/bin")
         assert true is not None
-        shutil.copy2(true, home / "borril")
+        shutil.copyfile(true, home / "borril")
+        (home / "borril").chmod(0o755)
         fake = home / "borrild"
         fake.write_text(f"#!/bin/sh\ntouch {home}/ran\nexit 3\n")
         fake.chmod(0o755)

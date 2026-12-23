@@ -7,6 +7,7 @@ import os
 import shutil
 import socketserver
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -20,6 +21,7 @@ from test_cli_background import BORRIL, Screen, require_native_cli
 ENTRY = "Connect more providers via provider-soup"
 MODEL = "soup/router/vendor/large"
 KEY = "sk-soup-test-0123456789"
+READY = "/help for keys"
 REAL = Path(__file__).parents[3] / "provider-soup/target/debug/provider-soup"
 
 PROGRAM = """#!/bin/sh
@@ -345,6 +347,7 @@ class ProviderSoup(unittest.TestCase):
         self.soup.unavailable = [{"provider": "router", "message": failed}]
         for _ in range(2):
             with self.screen("chat", "--model", "soup/local/tiny") as screen:
+                screen.expect(READY)
                 self.say(screen, "again")
                 self.until_stored(lambda models: "router/built-in" in models)
                 self.told_by_model(screen, "could not list the models of router")
@@ -363,6 +366,7 @@ class ProviderSoup(unittest.TestCase):
         self.soup.models = [{"id": "local/tiny"}]
         self.soup.unavailable = [{"provider": "other", "message": "It is down."}]
         with self.screen("chat", "--model", "soup/local/tiny") as screen:
+            screen.expect(READY)
             self.say(screen, "again")
             self.until_stored(lambda models: "vendor/large" not in models)
             screen.type("/exit")
@@ -404,6 +408,7 @@ class ProviderSoup(unittest.TestCase):
         self.real("stop")
         (self.state / "running").unlink()
         with self.screen("chat", "--model", keep) as screen:
+            screen.expect(READY)
             self.told_by_model(screen, "could not list the models of ollama")
             screen.type("/exit")
             self.assertEqual(screen.wait(), 0)
@@ -519,6 +524,7 @@ class ProviderSoup(unittest.TestCase):
             self.screen("agent", "--model", model) as two,
         ):
             for screen in (one, two):
+                screen.expect(READY)
                 screen.type("hello")
             for screen in (one, two):
                 screen.expect("from soup")
@@ -530,14 +536,19 @@ class ProviderSoup(unittest.TestCase):
 
     def serving(self) -> int:
         """Counts the real servers of this test's own settings folder."""
-        home = f"PROVIDER_SOUP_HOME={self.env['PROVIDER_SOUP_HOME']}".encode()
-        count = 0
-        for process in Path("/proc").glob("[0-9]*"):
-            with contextlib.suppress(OSError):
-                words = (process / "cmdline").read_bytes().split(b"\0")
-                if words[:2] == [str(REAL).encode(), b"serve"]:
-                    count += home in (process / "environ").read_bytes().split(b"\0")
-        return count
+        home = f"PROVIDER_SOUP_HOME={self.env['PROVIDER_SOUP_HOME']}"
+        shown = subprocess.run(
+            ["ps", "-axEww" if sys.platform == "darwin" else "axeww", "-o", "command="],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=True,
+            timeout=60,
+        )
+        return sum(
+            line.startswith(f"{REAL} serve") and home in line.split()
+            for line in shown.stdout.splitlines()
+        )
 
     def test_it_is_started_again_in_the_middle_of_a_session(self) -> None:
         self.connected()
