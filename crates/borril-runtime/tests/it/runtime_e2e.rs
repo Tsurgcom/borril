@@ -744,7 +744,12 @@ async fn e2e_persistent_provider_session_reuse_and_reset_on_transient_error() {
     let id = InstanceId::new("tutor", "session_reuse:physics");
 
     rt.prewarm(&id).await.unwrap();
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    for _ in 0..500 {
+        if provider.open_session_count() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(provider.open_session_count(), 1);
 
     let (_, mut rx1) = rt

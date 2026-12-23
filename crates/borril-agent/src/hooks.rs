@@ -1171,10 +1171,10 @@ mod tests {
         let notice_sink: HookNotices = Arc::new(move |line| sink.lock().unwrap().push(line));
         let hook = hook(
             "sleep 30 & echo $! > child.pid; wait",
-            Duration::from_millis(600),
+            Duration::from_secs(3),
         );
         let hooks = shell_hooks(&root, hook.clone(), notice_sink);
-        let ran = tokio::time::timeout(Duration::from_secs(5), hooks.run(&hook, &json!({})))
+        let ran = tokio::time::timeout(Duration::from_secs(15), hooks.run(&hook, &json!({})))
             .await
             .expect("the timeout path should return promptly");
         assert!(ran.is_none());

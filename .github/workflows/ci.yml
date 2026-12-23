@@ -270,14 +270,17 @@ jobs:
         run: cargo test --locked --workspace --no-fail-fast
 
       - name: Run the Seatbelt and sandbox tests on their own
+        if: ${{ !cancelled() }}
         run: |
           cargo test --locked -p borril-plugins seatbelt
           cargo test --locked -p borril-plugins --test it -- coding::seatbelt sandbox::bash_refuses_to_run_outside_linux
 
       - name: Build borrild and borril
+        if: ${{ !cancelled() }}
         run: cargo build --locked --bin borrild --bin borril
 
       - name: Smoke-test the daemon on its default socket
+        if: ${{ !cancelled() }}
         run: |
           unset XDG_RUNTIME_DIR
           target/debug/borrild --version
@@ -292,6 +295,7 @@ jobs:
           wait "$pid" || true
 
       - name: Run Python SDK tests
+        if: ${{ !cancelled() }}
         env:
           BORRIL_REQUIRE_NATIVE_CLI: "1"
         run: uv run --locked --project sdk/python python -m unittest discover -s sdk/python/tests -v

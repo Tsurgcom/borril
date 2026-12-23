@@ -17,7 +17,7 @@ on:
         type: string
       tag:
         description: The tag the archives are named after
-        default: v0.0.0-test
+        default: v0.0.0000000
         type: string
 
 permissions:
@@ -28,6 +28,7 @@ jobs:
     name: Build and test (${{ matrix.arch }})
     if: ${{ !github.event.repository.private }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - arch: arm64

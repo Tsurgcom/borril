@@ -185,6 +185,10 @@ async fn builtin_python_plugin_runs_with_configured_limits() {
 }
 
 #[tokio::test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS does not enforce the memory limit"
+)]
 async fn a_worker_call_over_its_memory_limit_fails_and_the_next_call_runs() {
     let provider = Arc::new(ScriptedProvider::new(
         "scripted",

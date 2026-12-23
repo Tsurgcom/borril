@@ -422,6 +422,7 @@ async fn deleting_a_conversation_removes_its_snapshots_from_the_object_store() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "APFS refuses names that are not UTF-8")]
 async fn a_file_name_that_is_not_utf8_is_reported_and_never_renamed() {
     use std::os::unix::ffi::OsStrExt;
     let dir = TempDir::new();
@@ -557,6 +558,7 @@ async fn large_files_are_left_out_and_binary_files_are_restored() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[cfg_attr(target_os = "macos", ignore = "APFS refuses names that are not UTF-8")]
 async fn a_large_file_whose_name_is_not_utf8_is_left_out_as_too_large() {
     use std::os::unix::ffi::OsStrExt;
     let dir = TempDir::new();
