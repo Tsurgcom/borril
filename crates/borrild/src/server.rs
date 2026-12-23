@@ -656,7 +656,7 @@ impl ConnSession {
         if self.role() == PeerRole::Host {
             url.to_string()
         } else {
-            without_credentials(url)
+            url_origin(url)
         }
     }
 
@@ -770,15 +770,14 @@ impl PostReplyForward {
     }
 }
 
-fn without_credentials(url: &str) -> String {
-    let shown = url.find(['?', '#']).map_or(url, |end| &url[..end]);
-    let Some((scheme, rest)) = shown.split_once(':') else {
-        return shown.to_string();
+fn url_origin(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return String::new();
     };
     let rest = rest.trim_start_matches(['/', '\\']);
-    let authority_end = rest.find(['/', '\\']).unwrap_or(rest.len());
-    let host = rest[..authority_end].rfind('@').map_or(0, |at| at + 1);
-    format!("{scheme}://{}", &rest[host..])
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+    let host = authority.rfind('@').map_or(0, |at| at + 1);
+    format!("{scheme}://{}", &authority[host..])
 }
 
 async fn write_frame_safe<W: AsyncWrite + Unpin>(
@@ -8033,23 +8032,22 @@ mod tests {
     }
 
     #[test]
-    fn a_listed_url_keeps_its_place_but_not_its_credentials() {
+    fn a_listed_url_shows_only_its_origin() {
         for (url, shown) in [
-            ("https://host.example/v1", "https://host.example/v1"),
-            ("http://127.0.0.1:8080/mcp", "http://127.0.0.1:8080/mcp"),
+            ("https://host.example/v1", "https://host.example"),
+            ("http://127.0.0.1:8080/mcp", "http://127.0.0.1:8080"),
             (
                 "https://u:p@host.example/v1?key=k#f",
-                "https://host.example/v1",
+                "https://host.example",
             ),
+            ("https://host.example?key=k@x", "https://host.example"),
             ("https://u:p@x@host.example", "https://host.example"),
-            ("https:/u:p@host.example/v1", "https://host.example/v1"),
-            ("https:\\\\u:p@host.example/v1", "https://host.example/v1"),
-            (
-                "https://host.example/@scope/mcp",
-                "https://host.example/@scope/mcp",
-            ),
+            ("https:/u:p@host.example/v1", "https://host.example"),
+            ("https:\\\\u:p@host.example/v1", "https://host.example"),
+            ("https://host.example/s/t0ken/mcp", "https://host.example"),
+            ("no-scheme/t0ken", ""),
         ] {
-            assert_eq!(without_credentials(url), shown, "{url}");
+            assert_eq!(url_origin(url), shown, "{url}");
         }
     }
 

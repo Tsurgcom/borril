@@ -972,8 +972,8 @@ async fn registry_list_shows_url_credentials_only_to_a_host() {
         assert_eq!(
             listed(shown),
             (
-                json!(format!("http://{addr}/mcp")),
-                json!("https://models.example.com/v1")
+                json!(format!("http://{addr}")),
+                json!("https://models.example.com")
             )
         );
     }

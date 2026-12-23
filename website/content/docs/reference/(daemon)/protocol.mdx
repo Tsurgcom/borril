@@ -587,7 +587,7 @@ The SDKs send their current list, empty included, every time they connect. `acti
 
 Param `include`: a list of sections to return, out of `providers`, `skills`, `tools`, `mounts`, `templates`, `plugins`, `pricing`, `hooks` and `catalog`. Unset, all of them except `catalog`, which is large and returned only when named.
 
-An unknown section name is refused with `-32602`. The result has one key per section. A provider's `base_url` and an HTTP mount's `target` are complete for a host; a client or observer gets them without user name, password, query and fragment.
+An unknown section name is refused with `-32602`. The result has one key per section. A provider's `base_url` and an HTTP mount's `target` are complete for a host; a client or observer gets only scheme, host and port, because the rest can hold a token.
 
 ## Turns
 
