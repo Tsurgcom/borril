@@ -667,7 +667,10 @@ async fn a_session_started_on_one_member_spreads_to_members_that_join_later() {
 #[tokio::test]
 async fn verifier_gates_spread_across_pool_members() {
     const SESSIONS: usize = 8;
-    let script: Vec<_> = (0..SESSIONS).map(|_| text(r#"{"valid": true}"#)).collect();
+    const SURVIVOR_SESSIONS: usize = 6;
+    let script: Vec<_> = (0..SESSIONS + SURVIVOR_SESSIONS)
+        .map(|_| text(r#"{"valid": true}"#))
+        .collect();
     let provider = Arc::new(ScriptedProvider::new("scripted", script));
     let (shutdown, sock) = start(provider).await;
     let tutor = json!({
@@ -718,6 +721,67 @@ async fn verifier_gates_spread_across_pool_members() {
         members[call.member].reply(call).await;
     }
     all_completed(&mut client, turns).await;
+
+    members.pop().unwrap().kill();
+    let mut turns = BTreeSet::new();
+    for i in 0..SURVIVOR_SESSIONS {
+        turns.extend(
+            dispatch_on(
+                &mut client,
+                &format!("tutor:v{i}"),
+                "solve",
+                json!({"q": "?"}),
+            )
+            .await,
+        );
+    }
+    let gates = take_calls(&mut calls, SURVIVOR_SESSIONS).await;
+    assert!(
+        gates
+            .iter()
+            .all(|c| c.method == "host.invoke_gate" && c.member != 3),
+        "gates go to the members still live once the last to register is gone"
+    );
+    for call in &gates {
+        members[call.member].reply(call).await;
+    }
+    all_completed(&mut client, turns).await;
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn hooks_and_tool_calls_keep_running_when_the_last_member_to_register_is_killed() {
+    const TURNS: usize = 6;
+    let script: Vec<_> = (0..TURNS)
+        .flat_map(|i| [tool_call(&format!("z{i}")), text("done")])
+        .collect();
+    let provider = Arc::new(ScriptedProvider::new("scripted", script));
+    let (shutdown, sock) = start(provider).await;
+    let (mut members, mut calls) = pool_of_four(&sock, &["before_tool"]).await;
+    members[3].take().unwrap().kill();
+    let mut client = Conn::open(&sock, json!({"role": "client"})).await.unwrap();
+
+    let mut hooks = 0;
+    let mut tools = 0;
+    for _ in 0..TURNS {
+        let turns = run_turn(&mut client, "shop:last").await;
+        for _ in 0..2 {
+            let call = take_calls(&mut calls, 1).await.remove(0);
+            assert_ne!(call.member, 3, "{} went to the killed member", call.method);
+            match call.method.as_str() {
+                "host.invoke_hook" => hooks += 1,
+                _ => tools += 1,
+            }
+            members[call.member].as_mut().unwrap().reply(&call).await;
+        }
+        all_completed(&mut client, turns).await;
+    }
+    assert_eq!(
+        (hooks, tools),
+        (TURNS, TURNS),
+        "before_tool still runs on every call"
+    );
     shutdown.cancel();
     let _ = std::fs::remove_file(&sock);
 }
