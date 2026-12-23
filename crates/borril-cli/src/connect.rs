@@ -502,8 +502,7 @@ pub async fn apply(
     keys: &ShellKeys,
 ) -> Result<(), String> {
     if connected.provider == soup::PROVIDER {
-        let url = connected.base_url.as_deref().unwrap_or_default();
-        return soup::register(runtime, url, keys).await;
+        return soup::register(runtime, keys).await;
     }
     let catalog = runtime.catalog();
     let mut info = catalog
@@ -674,7 +673,7 @@ pub fn command(
     let connected = match args.provider.as_deref() {
         Some(soup::PROVIDER) if args.base_url.is_some() || args.store.is_some() => {
             return Err(usage(format!(
-                "{} keeps its own keys and says where it runs, so it takes no --base-url or \
+                "{} runs on this machine and keeps its own keys, so it takes no --base-url or \
                  --store",
                 soup::PROGRAM
             )));
@@ -823,6 +822,15 @@ fn list(catalog: &ModelCatalog, creds: &Credentials, loaded: &Loaded) -> String 
     let mut missing_key = false;
     for info in catalog.providers() {
         let id = clean_line(&info.id);
+        if info.id == soup::PROVIDER {
+            let state = if loaded.soup {
+                "connected"
+            } else {
+                "not connected"
+            };
+            rows.push((id, state.into()));
+            continue;
+        }
         let stored = loaded.stored.iter().find(|s| s.provider == info.id);
         let state = match stored.map(|s| (s.key_in, &s.base_url)) {
             Some((Some(kind), Some(url))) => {
@@ -891,18 +899,22 @@ pub async fn launch_read_only(
     opts.config.credentials = ProviderCredentials::Given(GivenCredentials::new());
     opts.builtin_plugins
         .coding_sealed_paths
-        .extend(key_files(|n| std::env::var(n).ok()));
+        .extend(sealed_paths(|n| std::env::var(n).ok()));
     opts.builtin_plugins
         .coding_sealed_keychain_services
         .push(crate::credentials::SERVICE.to_string());
     borrild::launch::launch_read_only(opts).await
 }
 
-/// The files that hold provider keys, which no tool of an agent may read: Borril's own and
-/// the one of provider-soup.
-pub fn key_files(var: impl Fn(&str) -> Option<String>) -> Vec<std::path::PathBuf> {
-    let files = [crate::credentials::file_path(&var), soup::keys_path(&var)];
-    files.into_iter().flatten().collect()
+/// What no tool of an agent may reach: the files that hold provider keys, Borril's own and
+/// the one of provider-soup, and the folder of provider-soup's socket.
+pub fn sealed_paths(var: impl Fn(&str) -> Option<String>) -> Vec<std::path::PathBuf> {
+    let paths = [
+        crate::credentials::file_path(&var),
+        soup::keys_path(&var),
+        soup::socket_dir(&var),
+    ];
+    paths.into_iter().flatten().collect()
 }
 
 /// Launches the daemon with credentials the caller already loaded, sealed and masked the
@@ -925,7 +937,7 @@ pub async fn launch_with_loaded(
     }
     opts.builtin_plugins
         .coding_sealed_paths
-        .extend(key_files(|n| std::env::var(n).ok()));
+        .extend(sealed_paths(|n| std::env::var(n).ok()));
     opts.builtin_plugins
         .coding_sealed_keychain_services
         .push(crate::credentials::SERVICE.to_string());
@@ -933,7 +945,8 @@ pub async fn launch_with_loaded(
         .await
         .map_err(newer_database_hint)?;
     guard_keys(&launched.runtime, &loaded.given);
-    if soup::install(&launched.runtime, &loaded.given, keys).await {
+    let layer = soup::layer(loaded, |n| std::env::var(n).ok());
+    if soup::install(&launched.runtime, layer.as_ref(), keys).await {
         launched.env_providers.push(soup::PROVIDER.into());
     }
     Ok(launched)
@@ -999,15 +1012,7 @@ mod tests {
     #[test]
     fn provider_soup_is_offered_once_and_last_unless_it_is_suggested() {
         let catalog = ModelCatalog::with_builtin_defaults();
-        let mut connected = soup_entry();
-        connected.base_url = "http://127.0.0.1:8790/v1".into();
-        catalog.upsert_provider(
-            soup::PROVIDER,
-            borril_providers::ProviderPatch {
-                base_url: Some(connected.base_url),
-                ..Default::default()
-            },
-        );
+        catalog.upsert_provider(soup::PROVIDER, borril_providers::ProviderPatch::default());
         let given = GivenCredentials::new();
         for (suggested, first) in [
             (None, catalog.providers()[0].id.clone()),

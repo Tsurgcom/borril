@@ -2003,6 +2003,45 @@ async fn the_os_sandbox_empties_a_sealed_file_for_an_approved_command() {
 }
 
 #[tokio::test]
+async fn the_os_sandbox_hides_a_sealed_socket_folder_from_an_approved_command() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    let folder = dir.proj().join("run");
+    std::fs::create_dir_all(&folder).unwrap();
+    let socket = folder.join("api.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    dir.put(
+        "look.sh",
+        &format!(
+            "[ -d {} ] && [ ! -e {} ] && echo hidden\n",
+            folder.display(),
+            socket.display()
+        ),
+    );
+    for network in [false, true] {
+        let (value, failed) = approved_bash(
+            CodingPlugin::new(dir.proj())
+                .seal_path(&folder)
+                .os_sandbox(OsSandbox::new().network(network)),
+            "sh look.sh",
+        )
+        .await;
+        assert!(!failed, "{value}");
+        assert_eq!(value["sandboxed"], true, "{value}");
+        assert!(value.to_string().contains("hidden"), "{value}");
+    }
+    let (value, failed) = approved_bash(
+        CodingPlugin::new(dir.proj()).seal_path(&folder),
+        &format!("curl --unix-socket {} http://x", socket.display()),
+    )
+    .await;
+    assert!(failed && value.to_string().contains("sealed"), "{value}");
+}
+
+#[tokio::test]
 async fn a_call_carrying_a_host_secret_asks_a_person_first() {
     let dir = TempDir::new();
     let provider = Arc::new(ScriptedProvider::new(
@@ -2525,6 +2564,36 @@ mod seatbelt {
         let text = out.to_string();
         assert!(text.contains("done"), "{text}");
         assert!(!text.contains("topsecretvalue"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn seatbelt_hides_a_sealed_socket_from_an_approved_command() {
+        let dir = TempDir::new();
+        let mut reached = Vec::new();
+        for (name, seal) in [("open", false), ("shut", true)] {
+            let folder = dir.proj().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            let socket = folder.join("s");
+            let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            dir.put(
+                "look.sh",
+                &format!(
+                    "/usr/bin/nc -U -w 1 {} < /dev/null; echo done\n",
+                    socket.display()
+                ),
+            );
+            let mut plugin =
+                CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new().network(true));
+            if seal {
+                plugin = plugin.seal_path(&folder);
+            }
+            let (value, failed) = approved_bash(plugin, "sh look.sh").await;
+            assert!(!failed && value.to_string().contains("done"), "{value}");
+            assert_eq!(value["sandboxed"], true, "{value}");
+            reached.push(listener.accept().is_ok());
+        }
+        assert_eq!(reached, [true, false]);
     }
 
     #[tokio::test]

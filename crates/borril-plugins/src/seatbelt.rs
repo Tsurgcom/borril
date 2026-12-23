@@ -20,7 +20,8 @@ pub struct Policy {
     pub writable: Vec<PathBuf>,
     /// Directories and files the command may read but not write, even inside a writable one.
     pub read_only: Vec<PathBuf>,
-    /// Directories and files the command can neither read nor write.
+    /// Directories and files the command can neither read nor write, nor connect to when they
+    /// are or hold sockets.
     pub hidden: Vec<PathBuf>,
     /// Whether the command may use the network.
     pub network: bool,
@@ -72,6 +73,13 @@ impl Policy {
             let _ = write!(out, "\n  (literal {})", quote(Path::new(MDNS_RESPONDER)));
             for path in &writable {
                 let _ = write!(out, "\n  (subpath {})", quote(path));
+            }
+            out.push_str(")\n");
+        }
+        if self.network && !self.hidden.is_empty() {
+            out.push_str("(deny network-outbound");
+            for path in &self.hidden {
+                let _ = write!(out, "\n  {}", path_filter(&resolve(path)));
             }
             out.push_str(")\n");
         }
@@ -185,6 +193,15 @@ mod tests {
         assert!(profile.contains("(deny network-outbound (regex #\"^/\"))"));
         assert!(profile.contains(MDNS_RESPONDER));
         p.local_sockets = true;
+        let profile = p.profile();
+        let (_, hidden) = profile
+            .split_once("(deny network-outbound\n")
+            .expect("hidden sockets are refused");
+        assert!(
+            hidden.contains(&format!("(subpath \"{}/secrets\")", dir.display())),
+            "{profile}"
+        );
+        p.hidden.clear();
         let profile = p.profile();
         assert!(!profile.contains("network"), "{profile}");
         let _ = std::fs::remove_dir_all(dir);

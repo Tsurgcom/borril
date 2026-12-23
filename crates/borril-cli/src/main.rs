@@ -924,13 +924,13 @@ async fn install_coding(
     } else if replaces {
         rt.clear_hooks().await;
     }
-    let key_files = borril_cli::connect::key_files(env_var);
-    let checkpoints = checkpoints.map(|c| key_files.iter().fold(c, |c, file| c.exclude(file)));
+    let sealed = borril_cli::connect::sealed_paths(env_var);
+    let checkpoints = checkpoints.map(|c| sealed.iter().fold(c, |c, path| c.exclude(path)));
     let mut plugin = borril_agent::coding_plugin(&coding.root, &coding.config, checkpoints)
         .seal_keychain_service(borril_cli::credentials::SERVICE)
         .state(coding.state.clone());
-    for file in key_files {
-        plugin = plugin.seal_path(file);
+    for path in sealed {
+        plugin = plugin.seal_path(path);
     }
     let registered = if replaces {
         rt.replace_plugin(plugin).await
@@ -1366,13 +1366,14 @@ fn first_run_model(target: &Target) -> Option<String> {
 fn first_run_ask(
     model: &str,
     catalog: &borril_providers::ModelCatalog,
-    given: &borrild::GivenCredentials,
+    loaded: &borril_cli::credentials::Loaded,
 ) -> Option<String> {
     let provider = provider_of(model);
-    let Some(info) = catalog.provider(provider) else {
-        return (provider == borril_cli::soup::PROVIDER).then(|| provider.to_string());
-    };
-    (!borril_cli::connect::provider_ready(&info, given)).then(|| provider.to_string())
+    let info = catalog.provider(provider);
+    if provider == borril_cli::soup::PROVIDER {
+        return (info.is_none() || !loaded.soup).then(|| provider.to_string());
+    }
+    (!borril_cli::connect::provider_ready(&info?, &loaded.given)).then(|| provider.to_string())
 }
 
 async fn first_run(target: Target, keys: &ShellKeys) -> Result<Target, String> {
@@ -1384,7 +1385,7 @@ async fn first_run(target: Target, keys: &ShellKeys) -> Result<Target, String> {
         let creds = borril_cli::credentials::Credentials::from_env(env_var)?;
         let loaded = creds.load()?;
         let catalog = borril_cli::connect::cli_catalog(env_var)?;
-        let Some(provider) = first_run_ask(&model, &catalog, &loaded.given) else {
+        let Some(provider) = first_run_ask(&model, &catalog, &loaded) else {
             return Ok(None);
         };
         eprintln!("{model} needs credentials for {provider}, and none are stored.");
@@ -4239,8 +4240,12 @@ mod tests {
 
     fn first_run_asks(target: &super::Target, given: &borrild::GivenCredentials) -> Option<String> {
         let catalog = borril_providers::ModelCatalog::builtin_shared();
+        let loaded = borril_cli::credentials::Loaded {
+            given: given.clone(),
+            ..Default::default()
+        };
         super::first_run_model(target)
-            .and_then(|model| super::first_run_ask(&model, &catalog, given))
+            .and_then(|model| super::first_run_ask(&model, &catalog, &loaded))
     }
 
     fn python_target(model: Option<&str>) -> super::Target {

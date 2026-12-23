@@ -229,7 +229,7 @@ impl Live {
             .collect();
         Ok(Seen {
             prepared,
-            soup: soup::layer(&loaded.given, env_var),
+            soup: soup::layer(&loaded, env_var),
             given: loaded.given,
             mcp,
             extensions: stamped(&folders).await,
@@ -300,8 +300,7 @@ impl Live {
                     ));
                 }
             }
-            let soup_url = new.given.base_url(soup::PROVIDER);
-            if soup_url.is_none() && old.given.base_url(soup::PROVIDER).is_some() {
+            if new.soup.is_none() && old.soup.is_some() {
                 lines.push(
                     "⚠ provider-soup was disconnected; this agent keeps using it until it ends"
                         .into(),
@@ -314,8 +313,8 @@ impl Live {
                 &ProviderCredentials::Given(new.given.clone()),
             )
             .await;
-            if soup_url.is_some() && soup_url != old.given.base_url(soup::PROVIDER) {
-                soup::install(runtime, &new.given, &self.settings.keys).await;
+            if new.soup.is_some() && old.soup.is_none() {
+                soup::install(runtime, new.soup.as_ref(), &self.settings.keys).await;
             }
             what.push("providers".to_string());
         }

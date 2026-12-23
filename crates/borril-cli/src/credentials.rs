@@ -5,8 +5,10 @@
 //! account: the macOS Keychain, the Windows Credential Manager or the Secret Service on
 //! Linux. Where no keychain answers, they go to [`FILE_NAME`] in Borril's data directory,
 //! a 0600 file in a 0700 directory. That file also records which providers keep their key
-//! in the keychain, and the base URLs of local providers that need no key.
+//! in the keychain, the base URLs of local providers that need no key, and whether
+//! provider-soup is connected.
 
+use crate::soup::PROVIDER;
 use borril_runtime::paths;
 use borrild::GivenCredentials;
 use serde::{Deserialize, Serialize};
@@ -238,6 +240,14 @@ struct Entry {
     keychain: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    connected: bool,
+}
+
+impl Entry {
+    fn is_soup(&self, provider: &str) -> bool {
+        provider == PROVIDER && (self.connected || self.base_url.is_some())
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -252,7 +262,7 @@ struct Document {
 pub struct Stored {
     /// The provider id.
     pub provider: String,
-    /// Where its key is, `None` when it has only a base URL.
+    /// Where its key is, `None` when it has none in Borril.
     pub key_in: Option<StoreKind>,
     /// Its base URL, for a local provider.
     pub base_url: Option<String>,
@@ -265,6 +275,8 @@ pub struct Loaded {
     pub given: GivenCredentials,
     /// What each provider has stored.
     pub stored: Vec<Stored>,
+    /// Whether provider-soup is connected.
+    pub soup: bool,
     /// Keys the keychain could not give, or stored keys no request could send, with the
     /// reason.
     pub problems: Vec<String>,
@@ -475,14 +487,42 @@ impl Credentials {
         }
     }
 
-    /// The base URL stored for `provider`, without asking the keychain for anything.
+    /// Stores that provider-soup is connected.
     ///
     /// # Errors
     ///
-    /// Returns why the credential file could not be read.
-    pub fn base_url(&self, provider: &str) -> Result<Option<String>, String> {
-        let entry = self.read()?.providers.remove(provider);
-        Ok(entry.and_then(|entry| entry.base_url))
+    /// Returns why the file could not be written.
+    pub fn save_soup(&self) -> Result<(), String> {
+        let _lock = self.lock()?;
+        self.write_soup(self.read()?)
+    }
+
+    /// Returns whether provider-soup is connected. An entry of an older Borril, which holds an
+    /// address, is written again without it.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the file could not be read or written.
+    pub fn keep_soup(&self) -> Result<bool, String> {
+        let _lock = self.lock()?;
+        let doc = self.read()?;
+        let Some(entry) = doc.providers.get(PROVIDER) else {
+            return Ok(false);
+        };
+        if entry.is_soup(PROVIDER) && entry.base_url.is_some() {
+            self.write_soup(doc)?;
+            return Ok(true);
+        }
+        Ok(entry.connected)
+    }
+
+    fn write_soup(&self, mut doc: Document) -> Result<(), String> {
+        let entry = Entry {
+            connected: true,
+            ..Entry::default()
+        };
+        doc.providers.insert(PROVIDER.into(), entry);
+        self.write(&doc)
     }
 
     fn read(&self) -> Result<Document, String> {
@@ -516,6 +556,15 @@ impl Credentials {
         let doc = self.read()?;
         let mut loaded = Loaded::default();
         for (provider, entry) in &doc.providers {
+            if entry.is_soup(provider) {
+                loaded.soup = true;
+                loaded.stored.push(Stored {
+                    provider: provider.clone(),
+                    key_in: None,
+                    base_url: None,
+                });
+                continue;
+            }
             let mut key_in = None;
             let mut key = None;
             if entry.keychain && self.keychain_allowed() {
@@ -974,6 +1023,30 @@ mod tests {
         }
         let creds = store(&dir, Arc::new(MemoryKeychain::unreachable()), None);
         assert_eq!(creds.load().unwrap().stored.len(), 16);
+    }
+
+    #[test]
+    fn provider_soup_is_stored_as_connected_without_an_address() {
+        let dir = Dir::new("soup");
+        let creds = store(&dir, Arc::new(MemoryKeychain::unreachable()), None);
+        assert_eq!(creds.keep_soup(), Ok(false));
+        assert!(!creds.load().unwrap().soup);
+        creds.save_soup().unwrap();
+        let written = std::fs::read_to_string(creds.path()).unwrap();
+        assert_eq!(written.trim(), "[providers.soup]\nconnected = true");
+
+        write_private(
+            creds.path(),
+            &toml::from_str("[providers.soup]\nbase_url = \"http://127.0.0.1:8790/v1\"\n").unwrap(),
+        )
+        .unwrap();
+        let loaded = creds.load().unwrap();
+        assert!(loaded.soup && loaded.given.is_empty(), "{loaded:?}");
+        assert_eq!(creds.keep_soup(), Ok(true));
+        assert_eq!(std::fs::read_to_string(creds.path()).unwrap(), written);
+        assert_eq!(creds.keep_soup(), Ok(true));
+        assert_eq!(creds.remove(PROVIDER).unwrap(), Removal::Removed);
+        assert!(!creds.load().unwrap().soup);
     }
 
     #[test]

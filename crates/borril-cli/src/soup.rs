@@ -1,12 +1,12 @@
 //! Model providers reached through `provider-soup`, a separate program that Borril runs and
-//! talks to over HTTP.
+//! talks to over a socket only this user can open.
 //!
-//! provider-soup keeps the providers' keys. Borril keeps its address, as the base URL of the
-//! provider [`PROVIDER`] in the credentials file, and the models it lists, in [`MODELS_FILE`]
-//! in Borril's data directory.
+//! provider-soup keeps the providers' keys. Borril keeps that it is connected, as the provider
+//! [`PROVIDER`] in the credentials file, and the models it lists, in [`MODELS_FILE`] in
+//! Borril's data directory.
 
 use crate::connect::{Connected, WhenReady, read_line, ui_theme};
-use crate::credentials::{Credentials, check_base_url};
+use crate::credentials::{Credentials, Loaded};
 use crate::picker::{self, Item, Picker};
 use crate::sanitize::clean_line;
 use crate::shell_keys::ShellKeys;
@@ -15,22 +15,24 @@ use async_trait::async_trait;
 use borril_kernel::{InstanceId, ModelRef, ProjectedRequest, StopReason, TokenUsage};
 use borril_plugins::fsutil::{AtomicPermissions, create_private_dir, write_atomic};
 use borril_providers::catalog::{parse_borril_catalog, read_openai_models};
-use borril_providers::http_common::get_json;
+use borril_providers::http_common::{get_json, socket_client};
 use borril_providers::{
     CapabilitiesPatch, CatalogDocument, ModelCatalog, ModelInfo, ModelPatch, ModelPricing,
-    ModelProvider, PricingPatch, ProviderApi, ProviderCapabilities, ProviderError, ProviderEvent,
-    ProviderEventStream, ProviderInfo, ProviderPatch, ProviderRequestOverrides, ProviderSession,
-    SessionConfig, build_provider,
+    ModelProvider, OpenAiCompatConfig, OpenAiCompatProvider, PricingPatch, ProviderApi,
+    ProviderCapabilities, ProviderError, ProviderEvent, ProviderEventStream, ProviderInfo,
+    ProviderPatch, ProviderRequestOverrides, ProviderSession, SessionConfig,
 };
 use borril_runtime::{BorrilRuntime, ConfigFile, Profile, paths};
-use borrild::GivenCredentials;
+use borrild::sys::current_euid;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -49,8 +51,12 @@ pub const ENTRY: &str = "Connect more providers via provider-soup";
 /// The file in Borril's data directory that keeps the models it listed last.
 pub const MODELS_FILE: &str = "soup-models.json";
 
-const COMMAND_PATIENCE: Duration = Duration::from_secs(5);
-const START_PATIENCE: Duration = Duration::from_secs(20);
+const NO_HOME: &str = "no home directory; set HOME or BORRIL_HOME";
+const ORIGIN: &str = "http://localhost";
+const MAX_SOCKET_PATH: usize = 100;
+
+const COMMAND_PATIENCE: Duration = Duration::from_secs(30);
+const START_PATIENCE: Duration = Duration::from_secs(60);
 const HEALTH_PATIENCE: Duration = Duration::from_secs(2);
 const LIST_PATIENCE: Duration = Duration::from_secs(30);
 const OUTPUT_PATIENCE: Duration = Duration::from_secs(1);
@@ -66,19 +72,92 @@ pub fn models_path(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     paths::data_dir(var).map(|dir| dir.join(MODELS_FILE))
 }
 
-/// The file provider-soup keeps the providers' keys in, which no tool of an agent may read.
-pub fn keys_path(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+fn settings_dir(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let set = |name: &str| {
         let value = var(name).filter(|value| !value.is_empty());
         value.map(PathBuf::from)
     };
     let config = set("XDG_CONFIG_HOME").filter(|dir| dir.is_absolute());
-    let dir = match (set("PROVIDER_SOUP_HOME"), config) {
+    Some(match (set("PROVIDER_SOUP_HOME"), config) {
         (Some(dir), _) => dir,
         (None, Some(config)) => config.join(PROGRAM),
         (None, None) => paths::home_dir(&var)?.join(".config").join(PROGRAM),
+    })
+}
+
+/// The file provider-soup keeps the providers' keys in, which no tool of an agent may read.
+pub fn keys_path(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    Some(settings_dir(var)?.join("credentials.toml"))
+}
+
+/// The socket provider-soup answers on: in its settings folder, or in `/tmp` when that path is
+/// too long for a socket.
+fn socket_path(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let path = settings_dir(var)?.join("run").join("provider-soup.sock");
+    let path = std::path::absolute(path).ok()?;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() <= MAX_SOCKET_PATH {
+        return Some(path);
+    }
+    let digits = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let dir = PathBuf::from(format!("/tmp/{PROGRAM}-{}", current_euid()));
+    Some(dir.join(format!("{digits:016x}.sock")))
+}
+
+/// The folder of provider-soup's socket, which no tool of an agent may reach: whoever can
+/// open the socket can spend the user's money.
+pub fn socket_dir(var: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    socket_path(var)?.parent().map(Path::to_path_buf)
+}
+
+/// Creates [`socket_dir`] when provider-soup has been used here, because a sandbox can only
+/// hide a folder that exists when a command starts. One in `/tmp` is always created: while it
+/// is missing, its parent is what tools are kept out of.
+fn prepare_socket_dir(var: impl Fn(&str) -> Option<String>) {
+    if let Some(dir) = socket_dir(var) {
+        let _ = std::fs::DirBuilder::new().mode(0o700).create(dir);
+    }
+}
+
+/// Whether there is a socket at `socket` that this user alone can open.
+fn is_private(socket: &Path) -> Result<bool, String> {
+    let dir = socket.parent().unwrap_or(socket);
+    let (Ok(folder), Ok(file)) = (
+        std::fs::symlink_metadata(dir),
+        std::fs::symlink_metadata(socket),
+    ) else {
+        return Ok(false);
     };
-    Some(dir.join("credentials.toml"))
+    let own = |meta: &std::fs::Metadata| meta.uid() == current_euid();
+    let private = folder.is_dir() && own(&folder) && folder.mode() & 0o077 == 0;
+    if private && own(&file) && file.file_type().is_socket() {
+        return Ok(true);
+    }
+    Err(format!(
+        "{} must be a folder that belongs to you and that nobody else can open, so nothing was \
+         sent to {PROGRAM}. Run `{PROGRAM} stop`, delete the folder and try again",
+        clean_line(&dir.display().to_string())
+    ))
+}
+
+async fn get(socket: &Path, path: &str, patience: Duration) -> Result<Value, String> {
+    let client = socket_client(socket, Some(patience))?;
+    get_json(&client, &format!("{ORIGIN}{path}"))
+        .await
+        .map_err(|e| without_address(&e))
+}
+
+/// `error` without the address in it, which only says how Borril reaches the socket.
+fn without_address(error: &str) -> String {
+    let shorter = error.split_once(" for url (").and_then(|(before, rest)| {
+        let (_, after) = rest.split_once(')')?;
+        Some(format!("{before}{after}"))
+    });
+    shorter
+        .unwrap_or_else(|| error.to_string())
+        .replace(ORIGIN, PROGRAM)
 }
 
 fn document(models: BTreeMap<String, ModelPatch>) -> CatalogDocument {
@@ -108,14 +187,11 @@ pub fn stored(var: impl Fn(&str) -> Option<String>) -> Option<CatalogDocument> {
     Some(document(models_of(parse_borril_catalog(&raw).ok()?)))
 }
 
-/// The provider and models for the catalog of a runtime that uses the credentials `given`, or
+/// The provider and models for the catalog of a runtime that uses the credentials `loaded`, or
 /// `None` when provider-soup is not connected.
-pub fn layer(
-    given: &GivenCredentials,
-    var: impl Fn(&str) -> Option<String>,
-) -> Option<CatalogDocument> {
-    given.base_url(PROVIDER)?;
-    Some(stored(var).unwrap_or_else(|| document(BTreeMap::new())))
+pub fn layer(loaded: &Loaded, var: impl Fn(&str) -> Option<String>) -> Option<CatalogDocument> {
+    let models = || stored(var).unwrap_or_else(|| document(BTreeMap::new()));
+    loaded.soup.then(models)
 }
 
 fn save(doc: &CatalogDocument, path: &Path) -> Result<(), String> {
@@ -198,10 +274,9 @@ fn keep_known(
 
 async fn listing(
     catalog: &ModelCatalog,
-    url: &str,
+    socket: &Path,
 ) -> Result<(CatalogDocument, Vec<Unavailable>), String> {
-    let url = format!("{}/models", url.trim_end_matches('/'));
-    let answer = get_json(&url, LIST_PATIENCE).await?;
+    let answer = get(socket, "/v1/models", LIST_PATIENCE).await?;
     let unavailable = match answer.get("unavailable") {
         Some(unavailable) => Vec::deserialize(unavailable).map_err(|e| e.to_string())?,
         None => Vec::new(),
@@ -297,9 +372,15 @@ struct Upstream {
 
 #[derive(Clone, Debug, Deserialize)]
 struct Status {
-    running: bool,
-    url: String,
+    socket: Option<PathBuf>,
     providers: Vec<Upstream>,
+}
+
+fn outdated() -> String {
+    format!(
+        "this {PROGRAM} is too old for Borril: update it in a checkout of the Borril repository \
+         with `cargo install --path provider-soup`"
+    )
 }
 
 struct Program {
@@ -326,9 +407,10 @@ impl Program {
             })
             .ok_or_else(|| {
                 format!(
-                    "{PROGRAM} is not on PATH. It is not published yet: build it in a checkout \
-                     of the Borril repository with `cargo install --path provider-soup`, then \
-                     try again"
+                    "{PROGRAM} is a separate program that gives Borril the models of many more \
+                     providers, and it is not on PATH. It is not published yet: build it in a \
+                     checkout of the Borril repository with `cargo install --path \
+                     provider-soup`, then try again"
                 )
             })
     }
@@ -387,27 +469,19 @@ impl Program {
         let raw = self.run(&["status", "--json"], COMMAND_PATIENCE)?;
         let status: Status = serde_json::from_str(&raw)
             .map_err(|e| format!("cannot read what `{PROGRAM} status --json` printed: {e}"))?;
-        check_base_url(&status.url)?;
+        if status.socket.is_none() {
+            return Err(outdated());
+        }
         Ok(status)
     }
 
-    fn start(&self) -> Result<Status, String> {
-        let status = self.status()?;
-        if status.running {
-            return Ok(status);
-        }
-        self.run(&["start"], START_PATIENCE)
-            .map_err(|e| format!("{PROGRAM} could not be started: {e}"))?;
-        let status = self.status()?;
-        if status.running {
-            Ok(status)
-        } else {
-            Err(format!(
-                "{PROGRAM} could not be started: it does not answer at {}. Stop it with \
-                 `{PROGRAM} stop`, then try again",
-                clean_line(&status.url)
-            ))
-        }
+    /// Starts provider-soup without a web address, or leaves the one that runs as it is.
+    fn start(&self) -> Result<(), String> {
+        let Err(why) = self.run(&["start", "--no-web"], START_PATIENCE) else {
+            return Ok(());
+        };
+        let old = self.status().err().filter(|e| *e == outdated());
+        Err(old.unwrap_or_else(|| format!("{PROGRAM} could not be started: {why}")))
     }
 
     fn connect(&self, id: &str) -> Result<bool, String> {
@@ -442,73 +516,64 @@ fn result_of(printed: &str) -> impl Iterator<Item = &str> {
     printed.lines().take_while(|line| !line.trim().is_empty())
 }
 
-fn health_url(url: &str) -> String {
-    let url = url.trim_end_matches('/');
-    format!("{}/health", url.strip_suffix("/v1").unwrap_or(url))
-}
-
-async fn is_provider_soup(url: &str) -> bool {
-    let health = get_json(&health_url(url), HEALTH_PATIENCE).await;
-    health.is_ok_and(|health| health["name"] == PROGRAM)
-}
-
-/// The running provider-soup, started first when it was not running.
-async fn server(keys: &ShellKeys) -> Result<Status, String> {
-    let keys = keys.clone();
-    let status = tokio::task::spawn_blocking(move || Program::find(&keys)?.start())
-        .await
-        .map_err(|e| e.to_string())??;
-    if is_provider_soup(&status.url).await {
-        return Ok(status);
+/// Whether provider-soup answers at `socket`.
+async fn answers(socket: &Path) -> Result<bool, String> {
+    if !is_private(socket)? {
+        return Ok(false);
+    }
+    let Ok(health) = get(socket, "/health", HEALTH_PATIENCE).await else {
+        return Ok(false);
+    };
+    if health["name"] == PROGRAM {
+        return Ok(true);
     }
     Err(format!(
-        "{PROGRAM} should run at {}, but what answers there does not say it is {PROGRAM}. Run \
-         `{PROGRAM} status`",
-        clean_line(&status.url)
+        "another program answers in place of {PROGRAM}, so nothing was sent. Stop that program, \
+         then try again"
     ))
 }
 
-/// The model provider `soup`. Before each request it makes sure that provider-soup runs and
-/// asks it for its address, so a prompt never goes to another program that took its port.
+/// Returns the socket of the running provider-soup, started first when it was not running.
+async fn server(keys: &ShellKeys) -> Result<PathBuf, String> {
+    let socket = socket_path(env_var).ok_or(NO_HOME)?;
+    if answers(&socket).await? {
+        return Ok(socket);
+    }
+    let keys = keys.clone();
+    tokio::task::spawn_blocking(move || Program::find(&keys)?.start())
+        .await
+        .map_err(|e| e.to_string())??;
+    if answers(&socket).await? {
+        return Ok(socket);
+    }
+    Err(format!(
+        "{PROGRAM} could not be started: it does not answer. Stop it with `{PROGRAM} stop`, then \
+         try again"
+    ))
+}
+
+/// The model provider `soup`. Before each request it makes sure that provider-soup runs.
 #[derive(Clone)]
 struct SoupProvider {
     keys: ShellKeys,
-    catalog: ModelCatalog,
-    adapter: Arc<Mutex<(String, Arc<dyn ModelProvider>)>>,
+    adapter: Arc<OpenAiCompatProvider>,
 }
 
 impl SoupProvider {
-    fn new(url: &str, catalog: &ModelCatalog, keys: &ShellKeys) -> Result<Self, ProviderError> {
+    fn new(catalog: &ModelCatalog, keys: &ShellKeys) -> Result<Self, String> {
+        let socket = socket_path(env_var).ok_or(NO_HOME)?;
+        let info = catalog
+            .provider(PROVIDER)
+            .ok_or_else(|| format!("{PROGRAM} is not in the model catalog"))?;
+        let mut config = OpenAiCompatConfig::from_provider_info(&info, None);
+        config.base_url = format!("{ORIGIN}/v1");
+        let client = socket_client(&socket, None)?;
+        let adapter = OpenAiCompatProvider::with_catalog(config, catalog.clone());
         Ok(Self {
             keys: keys.clone(),
-            catalog: catalog.clone(),
-            adapter: Arc::new(Mutex::new((url.to_string(), adapter(url, catalog)?))),
+            adapter: Arc::new(adapter.with_client(client)),
         })
     }
-
-    fn current(&self) -> Arc<dyn ModelProvider> {
-        let adapter = self.adapter.lock().unwrap_or_else(PoisonError::into_inner);
-        adapter.1.clone()
-    }
-
-    fn at(&self, url: &str) -> Result<Arc<dyn ModelProvider>, ProviderError> {
-        let mut current = self.adapter.lock().unwrap_or_else(PoisonError::into_inner);
-        if current.0 != url {
-            *current = (url.to_string(), adapter(url, &self.catalog)?);
-        }
-        Ok(current.1.clone())
-    }
-}
-
-fn adapter(url: &str, catalog: &ModelCatalog) -> Result<Arc<dyn ModelProvider>, ProviderError> {
-    let mut info = catalog
-        .provider(PROVIDER)
-        .ok_or_else(|| ProviderError::InvalidRequest {
-            detail: format!("{PROGRAM} is not in the model catalog"),
-        })?;
-    info.base_url = url.to_string();
-    info.models.clear();
-    build_provider(&info, catalog, |_| None)
 }
 
 #[async_trait]
@@ -518,7 +583,7 @@ impl ModelProvider for SoupProvider {
     }
 
     fn capabilities(&self, model: &str) -> ProviderCapabilities {
-        self.current().capabilities(model)
+        self.adapter.capabilities(model)
     }
 
     async fn open_session(
@@ -556,24 +621,22 @@ impl ProviderSession for SoupSession {
     ) -> Result<ProviderEventStream, ProviderError> {
         let mut again = true;
         loop {
-            let status = tokio::select! {
-                status = server(&self.provider.keys) => status,
+            let socket = tokio::select! {
+                socket = server(&self.provider.keys) => socket,
                 () = cancel.cancelled() => return Ok(aborted()),
             };
-            let url = status
-                .map_err(|detail| ProviderError::InvalidRequest { detail })?
-                .url;
-            let mut session = self
-                .provider
-                .at(&url)?
-                .open_session(self.cfg.clone())
-                .await?;
+            let socket = socket.map_err(|detail| ProviderError::InvalidRequest { detail })?;
+            let mut session = self.provider.adapter.open_session(self.cfg.clone()).await?;
             let answer = session
                 .stream_with_overrides(request.clone(), overrides.clone(), cancel.clone())
                 .await;
-            let lost = again && matches!(answer, Err(ProviderError::TransientNetwork { .. }));
-            if !lost || is_provider_soup(&url).await {
+            let Err(ProviderError::TransientNetwork { detail }) = answer else {
                 return answer;
+            };
+            if !again || answers(&socket).await == Ok(true) {
+                return Err(ProviderError::TransientNetwork {
+                    detail: without_address(&detail),
+                });
             }
             again = false;
         }
@@ -589,17 +652,17 @@ fn aborted() -> ProviderEventStream {
     }]))
 }
 
-/// Registers provider-soup on `runtime`, reached at `url` until it says otherwise. `keys` are
-/// handed to the program and masked in what tools and commands print.
+/// Registers provider-soup on `runtime`. `keys` are handed to the program and masked in what
+/// tools and commands print.
 ///
 /// # Errors
 ///
 /// Returns why the provider could not be built.
-pub async fn register(runtime: &BorrilRuntime, url: &str, keys: &ShellKeys) -> Result<(), String> {
+pub async fn register(runtime: &BorrilRuntime, keys: &ShellKeys) -> Result<(), String> {
     for (name, value) in keys.iter() {
         runtime.add_host_secret(&format!("the shell's {name}"), value.to_string());
     }
-    let provider = SoupProvider::new(url, runtime.catalog(), keys).map_err(|e| e.to_string())?;
+    let provider = SoupProvider::new(runtime.catalog(), keys)?;
     runtime.register_provider(Arc::new(provider)).await;
     Ok(())
 }
@@ -750,12 +813,12 @@ pub fn setup(
     if ask && !program.connect(&provider.id)? {
         return Ok(None);
     }
-    let status = block_on(server(&access.keys))??;
-    let (doc, unavailable) = block_on(listing(catalog, &status.url))?
+    let socket = block_on(server(&access.keys))??;
+    let (doc, unavailable) = block_on(listing(catalog, &socket))?
         .map_err(|e| format!("cannot read the models of {PROGRAM}: {e}"))?;
-    let path = models_path(env_var).ok_or("no home directory; set HOME or BORRIL_HOME")?;
+    let path = models_path(env_var).ok_or(NO_HOME)?;
     save(&doc, &path)?;
-    creds.save_base_url(PROVIDER, &status.url)?;
+    creds.save_soup()?;
     merge(catalog, &doc);
     if let Some(failed) = unavailable.iter().find(|u| u.provider == provider.id) {
         eprintln!("{failed}\n");
@@ -764,20 +827,25 @@ pub fn setup(
     Ok(Some(Connected {
         provider: PROVIDER.into(),
         key: None,
-        base_url: Some(status.url),
+        base_url: None,
         model,
     }))
 }
 
-/// Registers provider-soup and its stored models on `runtime` when `given` says it is
+/// Registers provider-soup and the models of `layer` on `runtime`; without a layer it is not
 /// connected. Returns whether it is registered.
-pub async fn install(runtime: &BorrilRuntime, given: &GivenCredentials, keys: &ShellKeys) -> bool {
-    let (Some(url), Some(doc)) = (given.base_url(PROVIDER), layer(given, env_var)) else {
+pub async fn install(
+    runtime: &BorrilRuntime,
+    layer: Option<&CatalogDocument>,
+    keys: &ShellKeys,
+) -> bool {
+    prepare_socket_dir(env_var);
+    let Some(doc) = layer else {
         runtime.explain_missing_provider(PROVIDER, format!("run `borril connect {PROVIDER}`"));
         return false;
     };
-    merge(runtime.catalog(), &doc);
-    register(runtime, url, keys).await.is_ok()
+    merge(runtime.catalog(), doc);
+    register(runtime, keys).await.is_ok()
 }
 
 /// The models of provider-soup that have no price, which an agent open to every priced model
@@ -846,13 +914,13 @@ pub async fn wake(
     if status.current.provider != PROVIDER {
         return Ok(());
     }
-    let status = server(keys).await.map_err(|e| {
+    let socket = server(keys).await.map_err(|e| {
         format!(
             "cannot use {PROVIDER}/{}: {e}",
             clean_line(&status.current.model)
         )
     })?;
-    tokio::spawn(refresh(runtime.catalog().clone(), status));
+    tokio::spawn(refresh(runtime.catalog().clone(), socket));
     Ok(())
 }
 
@@ -863,23 +931,19 @@ pub async fn wake(
 ///
 /// Returns why provider-soup could not be started.
 pub async fn prepare(catalog: ModelCatalog, keys: &ShellKeys) -> Result<Vec<Unavailable>, String> {
-    let status = server(keys).await?;
-    Ok(refresh(catalog, status).await)
+    let socket = server(keys).await?;
+    Ok(refresh(catalog, socket).await)
 }
 
-async fn refresh(catalog: ModelCatalog, status: Status) -> Vec<Unavailable> {
-    let Ok((doc, unavailable)) = listing(&catalog, &status.url).await else {
+async fn refresh(catalog: ModelCatalog, socket: PathBuf) -> Vec<Unavailable> {
+    let Ok((doc, unavailable)) = listing(&catalog, &socket).await else {
         return Vec::new();
     };
     let saved = tokio::task::spawn_blocking({
         let doc = doc.clone();
         move || {
-            let creds = Credentials::from_env(env_var)?;
-            let Some(url) = creds.base_url(PROVIDER)? else {
+            if !Credentials::from_env(env_var)?.keep_soup()? {
                 return Ok(false);
-            };
-            if url != status.url {
-                creds.save_base_url(PROVIDER, &status.url)?;
             }
             if stored(env_var).as_ref() != Some(&doc)
                 && let Some(path) = models_path(env_var)
@@ -912,6 +976,13 @@ mod tests {
         fn var(&self) -> impl Fn(&str) -> Option<String> + use<> {
             let home = self.0.to_string_lossy().into_owned();
             move |name| (name == "BORRIL_HOME").then(|| home.clone())
+        }
+
+        fn socket(&self, mode: u32) -> PathBuf {
+            let run = self.0.join("run");
+            std::fs::create_dir(&run).unwrap();
+            std::fs::set_permissions(&run, std::fs::Permissions::from_mode(mode)).unwrap();
+            run.join("provider-soup.sock")
         }
 
         fn program(&self, script: &str) -> Program {
@@ -1122,13 +1193,16 @@ mod tests {
     #[tokio::test]
     async fn only_a_server_that_names_itself_is_provider_soup() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let other = "another program answers";
         for (body, expected) in [
-            (r#"{"name":"provider-soup","status":"ok"}"#, true),
-            (r#"{"status":"ok"}"#, false),
-            ("ok", false),
+            (r#"{"name":"provider-soup","status":"ok"}"#, Ok(true)),
+            (r#"{"status":"ok"}"#, Err(other)),
+            ("ok", Ok(false)),
         ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let url = format!("http://{}/v1", listener.local_addr().unwrap());
+            let dir = Dir::new();
+            let socket = dir.socket(0o700);
+            assert_eq!(answers(&socket).await, Ok(false));
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
             let server = tokio::spawn(async move {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let _ = stream.read(&mut [0; 4096]).await;
@@ -1138,9 +1212,73 @@ mod tests {
                 );
                 stream.write_all(answer.as_bytes()).await.unwrap();
             });
-            assert_eq!(is_provider_soup(&url).await, expected, "{body}");
+            match (answers(&socket).await, expected) {
+                (Err(error), Err(expected)) => assert!(error.contains(expected), "{error}"),
+                (Ok(found), Ok(expected)) => assert_eq!(found, expected, "{body}"),
+                (found, _) => panic!("{body}: {found:?}"),
+            }
             server.await.unwrap();
         }
+    }
+
+    #[test]
+    fn a_socket_others_could_reach_or_a_plain_file_is_refused() {
+        let dir = Dir::new();
+        let socket = dir.socket(0o700);
+        assert_eq!(is_private(&socket), Ok(false));
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert_eq!(is_private(&socket), Ok(true));
+        for mode in [0o750, 0o705, 0o770] {
+            let folder = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(socket.parent().unwrap(), folder).unwrap();
+            let error = is_private(&socket).unwrap_err();
+            assert!(error.contains("nobody else can open"), "{error}");
+        }
+
+        let dir = Dir::new();
+        let file = dir.socket(0o700);
+        std::fs::write(&file, "").unwrap();
+        assert!(is_private(&file).is_err());
+
+        let real = Dir::new();
+        let _listener = std::os::unix::net::UnixListener::bind(real.socket(0o700)).unwrap();
+        let link = Dir::new();
+        std::os::unix::fs::symlink(real.0.join("run"), link.0.join("run")).unwrap();
+        assert!(is_private(&link.0.join("run/provider-soup.sock")).is_err());
+    }
+
+    #[test]
+    fn no_error_shows_an_address() {
+        for (error, shown) in [
+            (
+                "error sending request for url (http://localhost/v1/models)",
+                "error sending request",
+            ),
+            (
+                "HTTP status server error (500) for url (http://localhost/v1/models): late",
+                "HTTP status server error (500): late",
+            ),
+            (
+                "cannot connect to http://localhost: No such file",
+                "cannot connect to provider-soup: No such file",
+            ),
+        ] {
+            assert_eq!(without_address(error), shown);
+        }
+    }
+
+    #[test]
+    fn the_folder_of_the_socket_is_made_only_where_provider_soup_was_used() {
+        let dir = Dir::new();
+        let home = dir.0.join("soup");
+        let var = |name: &str| (name == "PROVIDER_SOUP_HOME").then(|| home.display().to_string());
+        prepare_socket_dir(var);
+        assert!(!home.exists());
+        std::fs::create_dir(&home).unwrap();
+        prepare_socket_dir(var);
+        let folder = std::fs::metadata(home.join("run")).unwrap();
+        assert_eq!(folder.mode() & 0o777, 0o700);
+        assert_eq!(socket_dir(var), Some(home.join("run")));
     }
 
     #[test]
@@ -1160,13 +1298,13 @@ mod tests {
         let read = stored(dir.var()).unwrap();
         assert_eq!(read, listed(&["groq/llama"]));
 
-        let mut given = GivenCredentials::new();
-        assert!(layer(&given, dir.var()).is_none());
-        given.set_base_url(PROVIDER, "http://127.0.0.1:9000/v1");
-        assert_eq!(layer(&given, dir.var()).unwrap(), listed(&["groq/llama"]));
+        let mut loaded = Loaded::default();
+        assert!(layer(&loaded, dir.var()).is_none());
+        loaded.soup = true;
+        assert_eq!(layer(&loaded, dir.var()).unwrap(), listed(&["groq/llama"]));
         assert_eq!(forget(dir.var()), Ok(true));
         assert_eq!(forget(dir.var()), Ok(false));
-        assert_eq!(layer(&given, dir.var()).unwrap(), listed(&[]));
+        assert_eq!(layer(&loaded, dir.var()).unwrap(), listed(&[]));
     }
 
     #[test]
@@ -1206,35 +1344,49 @@ mod tests {
     }
 
     #[test]
-    fn the_keys_file_is_where_provider_soup_keeps_it() {
+    fn the_keys_and_the_socket_are_where_provider_soup_keeps_them() {
         let var = |set: &'static [(&'static str, &'static str)]| {
             move |name: &str| {
                 let found = set.iter().find(|(key, _)| *key == name);
                 found.map(|(_, value)| (*value).to_string())
             }
         };
-        for (set, path) in [
-            (
-                &[("HOME", "/h"), ("PROVIDER_SOUP_HOME", "/p")][..],
-                "/p/credentials.toml",
-            ),
+        for (set, home) in [
+            (&[("HOME", "/h"), ("PROVIDER_SOUP_HOME", "/p")][..], "/p"),
             (
                 &[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x")][..],
-                "/x/provider-soup/credentials.toml",
+                "/x/provider-soup",
             ),
             (
                 &[("HOME", "/h"), ("XDG_CONFIG_HOME", "relative")][..],
-                "/h/.config/provider-soup/credentials.toml",
+                "/h/.config/provider-soup",
             ),
         ] {
-            assert_eq!(keys_path(var(set)), Some(PathBuf::from(path)));
+            let home = Path::new(home);
+            assert_eq!(keys_path(var(set)), Some(home.join("credentials.toml")));
+            assert_eq!(
+                socket_path(var(set)),
+                Some(home.join("run/provider-soup.sock"))
+            );
         }
+
+        let at = |home: String| {
+            socket_path(move |name| (name == "PROVIDER_SOUP_HOME").then(|| home.clone())).unwrap()
+        };
+        let ending = "/run/provider-soup.sock".len();
+        let longest = format!("/{}", "a".repeat(MAX_SOCKET_PATH - ending - 1));
+        assert!(at(longest.clone()).starts_with(&longest));
+        let short = at(format!("{longest}a"));
+        let folder = format!("/tmp/provider-soup-{}", current_euid());
+        assert_eq!(short.parent(), Some(Path::new(&folder)));
+        assert_eq!(short.file_stem().unwrap().len(), 16);
+        assert_ne!(short, at(format!("{longest}b")));
     }
 
     #[test]
     fn a_failed_start_says_why_and_a_process_it_leaves_behind_holds_nothing_up() {
         let dir = Dir::new();
-        let status = r#"{"running": false, "url": "http://127.0.0.1:1/v1", "providers": []}"#;
+        let status = r#"{"running": false, "url": null, "socket": "/s", "providers": []}"#;
         let program = dir.program(&format!(
             "case $1 in status) echo '{status}';; *) echo 'error: Port 8790 is taken.' >&2; exit 1;; esac"
         ));
@@ -1248,9 +1400,16 @@ mod tests {
             "case $1 in status) echo '{status}';; *) sleep 5 & ;; esac"
         ));
         let begun = Instant::now();
-        let error = program.start().unwrap_err();
-        assert!(error.contains("does not answer"), "{error}");
+        assert_eq!(program.start(), Ok(()));
         assert!(begun.elapsed() < Duration::from_secs(4));
+
+        let dir = Dir::new();
+        let old = r#"{"running": true, "url": "http://127.0.0.1:1/v1", "providers": []}"#;
+        let program = dir.program(&format!(
+            "case $1 in status) echo '{old}';; *) echo 'error: unexpected argument' >&2; exit 2;; esac"
+        ));
+        assert_eq!(program.start().unwrap_err(), outdated());
+        assert_eq!(program.status().unwrap_err(), outdated());
 
         let dir = Dir::new();
         let error = dir.program("echo nonsense").status().unwrap_err();
@@ -1259,12 +1418,5 @@ mod tests {
         let slow = dir.program("sleep 5");
         let error = slow.run(&["status"], Duration::from_millis(100));
         assert!(error.unwrap_err().contains("did not finish"));
-    }
-
-    #[test]
-    fn the_health_check_is_beside_the_api() {
-        for url in ["http://127.0.0.1:8790/v1", "http://127.0.0.1:8790/v1/"] {
-            assert_eq!(health_url(url), "http://127.0.0.1:8790/health");
-        }
     }
 }

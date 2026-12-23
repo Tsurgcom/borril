@@ -834,9 +834,7 @@ impl Shell {
             policy.hidden.extend(runtime_dirs(env, &self.root));
             policy.hidden.extend(super::sealed::session_bus_paths(env));
         }
-        policy
-            .hidden
-            .extend(self.sealed.masks().into_iter().map(|(path, _)| path));
+        policy.hidden.extend(self.sealed.paths.iter().cloned());
         if cx.approved_by_person {
             return policy;
         }

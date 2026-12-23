@@ -104,6 +104,23 @@ pub fn build_http_client_or_default(cfg: &HttpTransportConfig) -> reqwest::Clien
     try_build_http_client(cfg).unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// Returns a client that sends every request over the Unix socket at `socket`, never through a
+/// proxy. The host in a URL then only fills the `Host` header.
+///
+/// # Errors
+///
+/// Returns why the client could not be built.
+pub fn socket_client(
+    socket: &std::path::Path,
+    timeout: Option<Duration>,
+) -> Result<reqwest::Client, String> {
+    let mut builder = http_client_builder(&HttpTransportConfig::default()).unix_socket(socket);
+    if let Some(timeout) = timeout {
+        builder = builder.timeout(timeout);
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 pub(crate) async fn download_text(client: &reqwest::Client, url: &str) -> Result<String, String> {
     let response = client
         .get(url)
@@ -122,17 +139,13 @@ pub(crate) async fn download_text(client: &reqwest::Client, url: &str) -> Result
     String::from_utf8(body).map_err(|e| e.to_string())
 }
 
-/// Returns the JSON a GET request to `url` answers within `patience`.
+/// Returns the JSON a GET request of `client` to `url` answers.
 ///
 /// # Errors
 ///
 /// Returns why the server could not be reached or what it answered is not JSON.
-pub async fn get_json(url: &str, patience: Duration) -> Result<Value, String> {
-    let client = http_client_builder_for(&HttpTransportConfig::default(), url)
-        .timeout(patience)
-        .build()
-        .map_err(|e| e.to_string())?;
-    let text = download_text(&client, url).await?;
+pub async fn get_json(client: &reqwest::Client, url: &str) -> Result<Value, String> {
+    let text = download_text(client, url).await?;
     serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 

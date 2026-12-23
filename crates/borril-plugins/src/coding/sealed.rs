@@ -20,7 +20,7 @@ const KEYCHAIN_TOOLS: &[&str] = &[
 /// approved command keeps it, so keychain-backed git and `gh` helpers work.
 pub(crate) const HIDE_SESSION_BUS_FROM_APPROVED: bool = false;
 
-const EXPANDED_VARS: &[&str] = &["XDG_DATA_HOME", "BORRIL_HOME", "HOME"];
+const EXPANDED_VARS: &[&str] = &["XDG_DATA_HOME", "XDG_CONFIG_HOME", "BORRIL_HOME", "HOME"];
 
 fn fold(path: &Path) -> PathBuf {
     if cfg!(target_os = "macos") {

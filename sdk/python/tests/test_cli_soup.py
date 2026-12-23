@@ -5,6 +5,7 @@ import http.server
 import json
 import os
 import shutil
+import socketserver
 import subprocess
 import tempfile
 import threading
@@ -28,8 +29,10 @@ echo "$1 $OPENAI_API_KEY" >> $state/keys
 flag() {{ [ -e $state/$1 ] && echo true || echo false; }}
 case $1 in
 status)
-    printf '{{"running": %s, "url": "%s", "version": "0.1.0", "providers": [' \
-        "$(flag running)" "{url}"
+    printf '{{"running": %s, "version": "0.1.0", ' "$(flag running)"
+    if [ -e $state/old ]; then printf '"url": "http://127.0.0.1:9/v1", '
+    else printf '"url": null, "outdated": false, "socket": "{socket}", '; fi
+    printf '"providers": ['
     printf '{{"id": "local", "name": "Local", "connected": true}},'
     printf '{{"id": "router", "name": "Some Router", "connected": %s}}]}}\\n' \
         "$(flag connected)"
@@ -43,6 +46,10 @@ connect)
     printf 'Some Router is connected, with 2 models.\\n\\nList them with:\\n'
     ;;
 start)
+    if [ -e $state/old ] || [ "$2" != --no-web ]; then
+        echo "error: unexpected argument '$2'" >&2
+        exit 2
+    fi
     if [ -e $state/broken ]; then
         echo "error: Port 9 is already in use by another program." >&2
         exit 1
@@ -53,10 +60,14 @@ esac
 """
 
 
+class SocketServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+
+
 class Soup:
     """The server the fake program stands for; it answers once the program started it."""
 
-    def __init__(self, state: Path) -> None:
+    def __init__(self, state: Path, socket: Optional[Path] = None) -> None:
         self.asked: list[str] = []
         self.name = "provider-soup"
         self.command: Optional[str] = None
@@ -129,15 +140,21 @@ class Soup:
 
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = True
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.servers: list[socketserver.BaseServer] = [self.server]
+        if socket is not None:
+            socket.parent.mkdir(parents=True, mode=0o700)
+            self.servers.append(SocketServer(str(socket), Handler))
+        for server in self.servers:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
 
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.server.server_address[1]}/v1"
 
     def close(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
+        for server in self.servers:
+            server.shutdown()
+            server.server_close()
 
 
 class ProviderSoup(unittest.TestCase):
@@ -151,12 +168,13 @@ class ProviderSoup(unittest.TestCase):
         (self.home / "run").mkdir(mode=0o700)
         self.state = self.home / "state"
         self.state.mkdir()
-        self.soup = Soup(self.state)
+        self.socket = self.home / "soup/run/provider-soup.sock"
+        self.soup = Soup(self.state, self.socket)
         self.addCleanup(self.soup.close)
         self.bin = self.home / "bin"
         self.bin.mkdir()
         self.program = self.bin / "provider-soup"
-        self.program.write_text(PROGRAM.format(state=self.state, url=self.soup.url))
+        self.program.write_text(PROGRAM.format(state=self.state, socket=self.socket))
         self.program.chmod(0o755)
         self.config = self.home / "borril.toml"
         self.config.write_text("[agent]\nsandbox = false\n")
@@ -171,6 +189,7 @@ class ProviderSoup(unittest.TestCase):
             "BORRIL_CREDENTIAL_STORE": "file",
             "XDG_CONFIG_HOME": str(self.home / "config"),
             "XDG_RUNTIME_DIR": str(self.home / "run"),
+            "PROVIDER_SOUP_HOME": str(self.home / "soup"),
         }
         self.addCleanup(self.cli, "agents", "stop", "--all")
 
@@ -225,8 +244,13 @@ class ProviderSoup(unittest.TestCase):
         self.assertEqual((self.state / "key").read_text().strip(), KEY)
         self.assertNotIn(KEY, self.stored())
         self.assertIn("connect router", self.calls())
-        listed = self.cli("connect", "--list")
-        self.assertIn(self.soup.url, listed.stdout)
+        listed = self.cli("connect", "--list").stdout
+        self.assertRegex(listed, r"soup +connected")
+        stored = (self.home / "data/credentials.toml").read_text()
+        self.assertEqual(stored.strip(), "[providers.soup]\nconnected = true")
+        for shown in (screen.output, listed, self.stored()):
+            for address in ("127.0.0.1", "localhost", str(self.socket)):
+                self.assertNotIn(address, shown)
 
         (self.state / "running").unlink()
         ran = self.cli("chat", "--model", MODEL, "-m", "hello")
@@ -235,14 +259,14 @@ class ProviderSoup(unittest.TestCase):
         self.assertEqual(self.soup.asked, ["router/vendor/large"])
         self.assertTrue((self.state / "running").exists())
 
-        begun = self.calls().count("start")
+        begun = self.calls()
         ran = self.cli("chat", "--model", MODEL, "-m", "again")
         self.assertEqual(ran.returncode, 0, ran.stderr)
-        self.assertEqual(self.calls().count("start"), begun)
+        self.assertEqual(self.calls(), begun)
 
         removed = self.cli("connect", "--remove", "soup")
         self.assertIn("provider-soup disconnect", removed.stdout + removed.stderr)
-        self.assertNotIn(self.soup.url, self.cli("connect", "--list").stdout)
+        self.assertNotRegex(self.cli("connect", "--list").stdout, r"soup +connected")
         ran = self.cli("chat", "--model", MODEL, "-m", "hello")
         self.assertEqual(ran.returncode, 2, ran.stdout)
         self.assertIn("run `borril connect soup`", ran.stderr)
@@ -368,14 +392,7 @@ class ProviderSoup(unittest.TestCase):
         self.use_real()
         (self.state / "running").touch()
         self.soup.models = [{"id": "keep"}, {"id": "gone"}]
-        with self.screen("connect", "soup") as screen:
-            screen.expect("Choose a provider")
-            self.choose(screen, "Ollama")
-            screen.expect("Server address")
-            screen.type(self.soup.url.removesuffix("/v1"))
-            screen.expect("Choose a model")
-            self.choose(screen, "gone")
-            self.assertEqual(screen.wait(), 0, screen.output)
+        self.connect_ollama("gone")
         keep, gone = "soup/ollama/keep", "soup/ollama/gone"
         with self.screen("chat", "--model", keep) as screen:
             screen.expect("New conversation")
@@ -407,43 +424,127 @@ class ProviderSoup(unittest.TestCase):
         self.assertEqual(self.soup.asked, ["gone"])
 
     def use_real(self) -> None:
-        self.program.write_text(
-            f'#!/bin/sh\nif [ "$1" = start ]; then set -- start --port 0; fi\n'
-            f'exec {REAL} "$@"\n'
-        )
-        home = self.home / "soup"
+        self.program.write_text(f'#!/bin/sh\nexec {REAL} "$@"\n')
+        home = self.home / "real"
         home.mkdir()
         (home / "config.toml").write_text("price_updates = false\n")
         self.env["PROVIDER_SOUP_HOME"] = str(home)
         self.env["PROVIDER_SOUP_PRICES_URL"] = self.soup.url
         self.addCleanup(self.real, "stop")
 
-    def real(self, *args: str) -> None:
-        subprocess.run(
-            [str(self.program), *args], env=self.env, capture_output=True, timeout=60
+    def real(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(self.program), *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=60,
         )
 
-    def test_another_program_at_the_address_gets_no_prompt(self) -> None:
+    def connect_ollama(self, model: str) -> None:
+        with self.screen("connect", "soup") as screen:
+            screen.expect("Choose a provider")
+            self.choose(screen, "Ollama")
+            screen.expect("Server address")
+            screen.type(self.soup.url.removesuffix("/v1"))
+            screen.expect("Choose a model")
+            self.choose(screen, model)
+            self.assertEqual(screen.wait(), 0, screen.output)
+
+    def test_another_program_in_its_place_gets_no_prompt(self) -> None:
         self.connected()
         self.soup.name = "something-else"
         ran = self.cli("chat", "--model", MODEL, "-m", "private")
         self.assertEqual(ran.returncode, 2, ran.stdout)
-        self.assertIn("does not say it is provider-soup", ran.stderr)
+        self.assertIn("another program answers in place of provider-soup", ran.stderr)
         with self.screen("chat", "--model", MODEL) as screen:
             screen.expect("New conversation")
             screen.type("private")
-            screen.expect("does not say it is")
+            screen.expect("another program answers")
         self.assertEqual(self.soup.asked, [])
+
+    def test_a_socket_folder_others_can_open_gets_no_prompt(self) -> None:
+        self.connected()
+        self.socket.parent.chmod(0o755)
+        ran = self.cli("chat", "--model", MODEL, "-m", "private")
+        self.assertEqual(ran.returncode, 2, ran.stdout)
+        self.assertIn("that nobody else can open", ran.stderr)
+        self.assertEqual(self.soup.asked, [])
+
+    def test_an_entry_with_an_address_still_works_and_loses_it(self) -> None:
+        self.connected()
+        entry = self.home / "data/credentials.toml"
+        now = entry.read_text()
+        entry.write_text(
+            '[providers.soup]\nbase_url = "http://127.0.0.1:8790/v1"\n',
+        )
+        self.assertRegex(self.cli("connect", "--list").stdout, r"soup +connected")
+        with self.screen("chat", "--model", MODEL) as screen:
+            screen.expect("New conversation")
+            self.say(screen, "hello")
+            deadline = time.monotonic() + 20
+            while entry.read_text() != now:
+                self.assertLess(time.monotonic(), deadline, entry.read_text())
+                time.sleep(0.1)
+            self.say(screen, "again")
+            self.assertNotIn("disconnected", screen.output)
+
+    def test_an_older_program_must_be_updated(self) -> None:
+        self.connected()
+        (self.state / "running").unlink()
+        (self.state / "old").touch()
+        told = "is too old for Borril: update it"
+        ran = self.cli("chat", "--model", MODEL, "-m", "hello")
+        self.assertEqual(ran.returncode, 2, ran.stdout)
+        self.assertEqual(ran.stderr.count(told), 1, ran.stderr)
+        self.assertIn("cargo install --path provider-soup", ran.stderr)
+        with self.screen("connect", "soup") as screen:
+            self.assertNotEqual(screen.wait(), 0, screen.output)
+            self.assertIn(told, " ".join(screen.output.split()))
+
+    @unittest.skipUnless(REAL.exists(), f"needs {REAL}")
+    def test_two_sessions_share_one_real_program_without_a_web_address(self) -> None:
+        self.use_real()
+        (self.state / "running").touch()
+        self.soup.models = [{"id": "keep"}]
+        self.connect_ollama("keep")
+        self.real("stop")
+        self.assertEqual(self.serving(), 0)
+        model = "soup/ollama/keep"
+        with (
+            self.screen("chat", "--model", model) as one,
+            self.screen("agent", "--model", model) as two,
+        ):
+            for screen in (one, two):
+                screen.type("hello")
+            for screen in (one, two):
+                screen.expect("from soup")
+            status = json.loads(self.real("status", "--json").stdout)
+            self.assertEqual(self.serving(), 1)
+        self.assertTrue(status["running"])
+        self.assertIsNone(status["url"])
+        self.assertEqual(Path(status["socket"]).parent, self.home / "real/run")
+
+    def serving(self) -> int:
+        """Counts the real servers of this test's own settings folder."""
+        home = f"PROVIDER_SOUP_HOME={self.env['PROVIDER_SOUP_HOME']}".encode()
+        count = 0
+        for process in Path("/proc").glob("[0-9]*"):
+            with contextlib.suppress(OSError):
+                words = (process / "cmdline").read_bytes().split(b"\0")
+                if words[:2] == [str(REAL).encode(), b"serve"]:
+                    count += home in (process / "environ").read_bytes().split(b"\0")
+        return count
 
     def test_it_is_started_again_in_the_middle_of_a_session(self) -> None:
         self.connected()
         with self.screen("chat", "--model", MODEL) as screen:
             screen.expect("New conversation")
             self.say(screen, "one")
-            begun = self.calls().count("start")
+            begun = self.calls()
             (self.state / "running").unlink()
             self.say(screen, "two")
-            self.assertEqual(self.calls().count("start"), begun + 1)
+            self.assertEqual(self.calls(), [*begun, "start --no-web"])
             (self.state / "running").unlink()
             (self.state / "broken").touch()
             screen.type("three")
@@ -585,7 +686,7 @@ class ProviderSoup(unittest.TestCase):
     @unittest.skipUnless(REAL.exists(), f"needs {REAL}")
     def test_the_real_program_gives_the_prices(self) -> None:
         self.use_real()
-        folder = self.home / "soup/providers/pricey"
+        folder = self.home / "real/providers/pricey"
         folder.mkdir(parents=True)
         (folder / "provider.toml").write_text(
             f"""
@@ -712,7 +813,9 @@ sandbox = false
             self.choose(screen, "provider-soup")
             code: Optional[int] = screen.wait()
         self.assertNotEqual(code, 0)
-        self.assertIn("cargo install --path provider-soup", screen.output)
+        said = " ".join(screen.output.split())
+        self.assertIn("gives Borril the models of many more providers", said)
+        self.assertIn("cargo install --path provider-soup", said)
         self.assertFalse(os.path.exists(self.home / "data" / "credentials.toml"))
 
     def test_cancelling_the_key_stores_nothing(self) -> None:
@@ -723,8 +826,8 @@ sandbox = false
             screen.type("")
             self.assertEqual(screen.wait(), 1)
             self.assertIn("nothing was connected", screen.output)
-        self.assertNotIn("start", self.calls())
-        self.assertNotIn(self.soup.url, self.stored())
+        self.assertNotIn("start --no-web", self.calls())
+        self.assertFalse((self.home / "data" / "credentials.toml").exists())
 
     def test_without_a_terminal_connect_asks_for_a_provider(self) -> None:
         bare = self.cli("connect")
