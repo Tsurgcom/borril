@@ -196,7 +196,7 @@ curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0
 | Option | Environment variable | Meaning |
 | --- | --- | --- |
 | `--release TAG` | `BORRIL_RELEASE` | Install a specific release tag, such as `v0.3.0`. |
-| `--channel stable\|main` | `BORRIL_CHANNEL` | `stable` (default) installs the latest release; `main` installs the latest development build. |
+| `--channel stable\|nightly` | `BORRIL_CHANNEL` | `stable` (default) installs the latest release; `nightly` installs the newest [nightly build](/docs/cli/upgrade#choosing-a-channel). |
 | `--prefix DIR` | `BORRIL_PREFIX` | Installation directory. Defaults to `~/.local/bin`. |
 | `--repo OWNER/NAME` | `BORRIL_REPO` | Download releases from a different GitHub repository. |
 | `--project DIR` | — | Also pin the matching `borril` package in a uv project. |

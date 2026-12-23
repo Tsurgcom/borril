@@ -552,8 +552,8 @@ pub enum ModelsCommand {
 /// Flags of `borril upgrade`.
 #[derive(Debug, Args)]
 pub struct UpgradeArgs {
-    /// Select the latest release or the newest master pre-release
-    #[arg(long, value_parser = ["stable", "main"], default_value = "stable", conflicts_with = "release")]
+    /// Select the latest release or the newest nightly build
+    #[arg(long, value_parser = ["stable", "nightly"], default_value = "stable", conflicts_with = "release")]
     pub channel: String,
     /// Retry project database upgrades without installing software
     #[arg(long, conflicts_with_all = ["channel", "release", "python", "project", "no_sdk", "skip_databases"])]
@@ -676,11 +676,11 @@ mod tests {
         }
         parse(&["upgrade", "--release", "v1.2.0", "--project", "."]).unwrap();
         parse(&["upgrade", "--databases-only"]).unwrap();
-        for channel in ["main", "stable"] {
+        for channel in ["nightly", "stable"] {
             parse(&["upgrade", "--channel", channel]).unwrap();
         }
-        assert!(parse(&["upgrade", "--channel", "nightly"]).is_err());
-        assert!(parse(&["upgrade", "--channel", "main", "--release", "v1.2.0"]).is_err());
+        assert!(parse(&["upgrade", "--channel", "main"]).is_err());
+        assert!(parse(&["upgrade", "--channel", "nightly", "--release", "v1.2.0"]).is_err());
         assert_eq!(
             kind(&["upgrade", "--no-sdk", "--python", "py"]),
             ErrorKind::ArgumentConflict

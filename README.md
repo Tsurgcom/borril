@@ -42,7 +42,7 @@ borril doctor
 <details>
 <summary>Installer options</summary>
 
-Pass flags after `sh -s --`. `--prefix DIR` for a custom destination, `--release TAG` for a specific release or `--channel main` for the latest development build.
+Pass flags after `sh -s --`. `--prefix DIR` for a custom destination, `--release TAG` for a specific release or `--channel nightly` for the newest nightly build.
 
 </details>
 

@@ -19,10 +19,10 @@ On an older CLI without this command, run the [installer](/docs/installation) on
 
 ```bash
 borril upgrade --channel stable
-borril upgrade --channel main
+borril upgrade --channel nightly
 ```
 
-`stable` is the default. `main` selects the most recently published pre-release from the master branch. To pin a specific build, use `--release TAG` instead of `--channel`.
+`stable` is the default. `nightly` selects the newest nightly build: a pre-release made each night from the latest changes, when there are any. To pin a specific build, use `--release TAG` instead of `--channel`.
 
 <Callout type="warn" title="Pre-releases">
   An older release can't open a newer database schema. Keep that in mind before you try a pre-release.
@@ -97,7 +97,7 @@ borril: this borril came with the borril npm package …; upgrade the package wi
 
 | Option | Effect |
 | --- | --- |
-| `--channel stable\|main` | The release channel. Default: `stable`. |
+| `--channel stable\|nightly` | The release channel. Default: `stable`. |
 | `--release TAG` | Select a release, for example `--release v0.3.0`. SDK wheels start at this release. |
 | `--python PATH` | Install the SDK into a specific virtual environment, such as `.venv/bin/python`. |
 | `--project DIR` | Pin and sync a uv project. |

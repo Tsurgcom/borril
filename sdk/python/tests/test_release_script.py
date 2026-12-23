@@ -25,6 +25,9 @@ class FakeGitHub:
         self.auth_headers: set[str | None] = set()
         self.first_create: dict | None = None
         self.lock = threading.Lock()
+        self.passed: list[str] = []
+        self.private: bool | None = True
+        self.down = False
 
     def handler(self) -> type[BaseHTTPRequestHandler]:
         fake = self
@@ -64,6 +67,19 @@ class FakeGitHub:
 
     def dispatch(self, handler, method: str) -> None:
         path = handler.path
+        if self.down:
+            handler.reply(503, {})
+            return
+        if method == "GET" and path == REPO_PATH:
+            handler.reply(200, {"private": self.private})
+            return
+        if path == REPO_PATH + (
+            "/actions/workflows/ci.yml/runs"
+            "?branch=master&event=push&status=success&per_page=1"
+        ):
+            runs = [{"head_sha": sha} for sha in self.passed[:1]]
+            handler.reply(200, {"workflow_runs": runs})
+            return
         if method == "GET" and path.startswith(REPO_PATH + "/git/ref/tags/"):
             found = path.rsplit("/", 1)[1] in self.tags
             handler.reply(200 if found else 404, {})
@@ -208,6 +224,24 @@ class GithubReleaseScriptTest(unittest.TestCase):
         left = sorted(r["tag_name"] for r in self.fake.releases.values())
         self.assertEqual(left, sorted(["v0.2", *tags[3:]]))
         self.assertEqual(self.fake.tags, set(left))
+
+    def test_a_nightly_takes_the_newest_commit_that_passed_ci(self) -> None:
+        self.assertNotEqual(self.run_script("passed").returncode, 0)
+        self.fake.passed = ["a" * 40, "b" * 40]
+        self.assertEqual(self.run_script("passed").stdout.strip(), "a" * 40)
+
+    def test_a_nightly_knows_what_is_published(self) -> None:
+        tag = "v0.2.aaaaaaa"
+        self.assertEqual(self.run_script("published", tag).stdout.strip(), "false")
+        self.run_script("publish", tag, "a" * 40, tag, "prerelease", str(self.assets))
+        self.assertEqual(self.run_script("published", tag).stdout.strip(), "true")
+        self.fake.down = True
+        self.assertNotEqual(self.run_script("published", tag).returncode, 0)
+
+    def test_only_a_repository_known_to_be_public_counts_as_public(self) -> None:
+        for private, shown in ((False, "public"), (True, "private"), (None, "private")):
+            self.fake.private = private
+            self.assertEqual(self.run_script("visibility").stdout.strip(), shown)
 
     def test_prerelease_tag_joins_the_minor_version_and_short_sha(self) -> None:
         result = self.run_script("prerelease-tag", "0.4.0", "d6e33da" + "0" * 33)

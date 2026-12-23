@@ -5,6 +5,9 @@
 #   github-release.sh publish TAG SHA TITLE release|prerelease DIR
 #   github-release.sh prune
 #   github-release.sh prerelease-tag VERSION SHA
+#   github-release.sh passed
+#   github-release.sh published TAG
+#   github-release.sh visibility
 #
 # All but prerelease-tag need GH_TOKEN and GITHUB_REPOSITORY; GITHUB_API_URL defaults to https://api.github.com.
 
@@ -74,6 +77,31 @@ absent() {
 	echo "$tag is free"
 }
 
+passed() {
+	local sha
+	sha="$(call GET "$api/repos/$repo/actions/workflows/ci.yml/runs?branch=master&event=push&status=success&per_page=1" |
+		jq -r '.workflow_runs[0].head_sha // empty')"
+	if [ -z "$sha" ]; then
+		echo "::error::no commit on master has passed CI" >&2
+		return 1
+	fi
+	echo "$sha"
+}
+
+published() {
+	local code
+	code="$(status_of "$api/repos/$repo/releases/tags/$1")"
+	case "$code" in
+	200) echo true ;;
+	404) echo false ;;
+	*) echo "::error::looking up release $1 returned HTTP $code" >&2; return 1 ;;
+	esac
+}
+
+visibility() {
+	call GET "$api/repos/$repo" | jq -r 'if .private == false then "public" else "private" end'
+}
+
 publish() {
 	local tag="$1" sha="$2" title="$3" kind="$4" dir="$5" pre latest body id file
 	case "$kind" in
@@ -133,8 +161,11 @@ absent) [ $# -eq 1 ] && need_api && absent "$@" ;;
 publish) [ $# -eq 5 ] && need_api && publish "$@" ;;
 prune) [ $# -eq 0 ] && need_api && prune "$prerelease_keep" ;;
 prerelease-tag) [ $# -eq 2 ] && prerelease_tag_for "$@" ;;
+passed) [ $# -eq 0 ] && need_api && passed ;;
+published) [ $# -eq 1 ] && need_api && published "$@" ;;
+visibility) [ $# -eq 0 ] && need_api && visibility ;;
 *)
-	sed -n '2,9p' "$0" >&2
+	sed -n '2,12p' "$0" >&2
 	exit 2
 	;;
 esac

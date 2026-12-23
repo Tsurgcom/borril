@@ -337,7 +337,7 @@ check_prerelease_tag_pattern() {
 	awk_pattern="/^$head\\.$hex\$/"
 	grep_pattern="'^$head(\\.([0-9]+|[0-9a-f]{$count}))?\$'"
 	grep -qF -- "$awk_pattern" "$installer" ||
-		fail "$installer does not pick main pre-releases with $awk_pattern, the tag pattern in $release_script"
+		fail "$installer does not pick nightly builds with $awk_pattern, the tag pattern in $release_script"
 	grep -qF -- "$grep_pattern" "$installer" ||
 		fail "$installer does not check --release with $grep_pattern, the tag pattern in $release_script"
 }

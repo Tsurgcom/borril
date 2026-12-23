@@ -5,13 +5,14 @@ DEFAULT_REPO=Tsurgcom/borril
 
 usage() {
 	cat <<'EOF'
-Usage: install.sh [--channel stable|main] [--release TAG] [--repo OWNER/NAME] [--prefix DIR]
+Usage: install.sh [--channel stable|nightly] [--release TAG] [--repo OWNER/NAME] [--prefix DIR]
                   [--python PATH | --project DIR]
 
 Installs borril and borrild for Linux on amd64 or arm64, or for macOS on Apple silicon
 or Intel (experimental).
 
-  --channel stable|main  stable is the newest release; main is the newest build of master
+  --channel stable|nightly
+                         stable is the newest release; nightly is the newest nightly build
                          (env BORRIL_CHANNEL, default stable)
   --release TAG          install exactly this release, such as v0.3.0 or v0.3.85f1279
                          (env BORRIL_RELEASE; overrides --channel)
@@ -104,7 +105,7 @@ fetch() {
 	2??) return 0 ;;
 	000) die "$4: could not connect to $api" ;;
 	404) [ "$1" != "$api/repos/$repo/releases/latest" ] ||
-		die "$repo has no stable release yet; install the newest master build with --channel main" ;;
+		die "$repo has no stable release yet; install the newest nightly build with --channel nightly" ;;
 	esac
 	die "$4: HTTP $code"
 }
@@ -159,7 +160,7 @@ resolve_release() {
 				}
 				if (best != "") print tagof[best]
 			}' "$tmp/releases.tsv")
-		[ -n "$pick" ] || die "$repo has no master pre-release"
+		[ -n "$pick" ] || die "$repo has no nightly build"
 		fetch "$api/repos/$repo/releases/tags/$pick" "$tmp/release.json" \
 			application/vnd.github+json "release $pick in $repo"
 	fi
@@ -278,8 +279,8 @@ main() {
 
 	[ -z "$python" ] || [ -z "$project" ] || die "choose either --python or --project"
 	case $channel in
-	stable | main) ;;
-	*) die "--channel must be stable or main, not '$channel'" ;;
+	stable | nightly) ;;
+	*) die "--channel must be stable or nightly, not '$channel'" ;;
 	esac
 	if [ -n "$release" ]; then
 		case $release in v*) ;; *) release=v$release ;; esac

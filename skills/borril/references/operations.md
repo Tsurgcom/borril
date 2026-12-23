@@ -6,7 +6,7 @@ Docs: https://borril.com/docs/guides/deployment, https://borril.com/docs/guides/
 
 ## Install
 
-`curl -fsSL https://borril.com/install.sh | sh` installs `borril` and `borrild` on Linux or macOS, with tab completion for bash and fish. Without `--release` it takes the newest release (`--channel main` takes the newest build of `master`); `--prefix` defaults to `~/.local/bin`. `uninstall.sh`, published beside it in each release, removes them.
+`curl -fsSL https://borril.com/install.sh | sh` installs `borril` and `borrild` on Linux or macOS, with tab completion for bash and fish. Without `--release` it takes the newest release (`--channel nightly` takes the newest nightly build of `master`); `--prefix` defaults to `~/.local/bin`. `uninstall.sh`, published beside it in each release, removes them.
 
 ## Minimal command
 

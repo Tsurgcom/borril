@@ -322,7 +322,7 @@ class InstallScriptTests(unittest.TestCase):
         self.github.releases = [r for r in self.github.releases if r["prerelease"]]
         result = self.install(GITHUB_TOKEN=TOKEN, GH_TOKEN=TOKEN)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("--channel main", result.stderr)
+        self.assertIn("--channel nightly", result.stderr)
         self.assertEqual(len(self.github.requests), 1)
         self.assertIsNone(self.github.requests[0][1])
 
@@ -335,10 +335,10 @@ class InstallScriptTests(unittest.TestCase):
         self.assertFalse((self.data / "install-manifest").exists())
 
     def test_main_channel_takes_the_newest_prerelease(self) -> None:
-        result = self.install("--channel", "main")
+        result = self.install("--channel", "nightly")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2.bbbbbbb")
-        result = self.install(BORRIL_CHANNEL="main")
+        result = self.install(BORRIL_CHANNEL="nightly")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2.bbbbbbb")
 
@@ -352,7 +352,7 @@ class InstallScriptTests(unittest.TestCase):
         uv = self.bin / "uv"
         uv.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/args"\n')
         uv.chmod(0o755)
-        for channel, tag in [("stable", "v0.2"), ("main", "v0.2.bbbbbbb")]:
+        for channel, tag in [("stable", "v0.2"), ("nightly", "v0.2.bbbbbbb")]:
             result = subprocess.run(
                 [
                     CLI_BIN,
@@ -444,7 +444,7 @@ class InstallScriptTests(unittest.TestCase):
         result = self.install("--release", "v0.2.aaaaaaa")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2.aaaaaaa")
-        result = self.install(BORRIL_RELEASE="v0.1", BORRIL_CHANNEL="main")
+        result = self.install(BORRIL_RELEASE="v0.1", BORRIL_CHANNEL="nightly")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed_version(), "borril 0.1.0 v0.1")
         result = self.install("--release", "v9.9")

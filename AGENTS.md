@@ -119,7 +119,7 @@ uvx --from actionlint-py==1.7.12.25 actionlint
 
 ## Git
 
-There are two permanent branches. `master` is the trunk: all work and every pull request goes there, and each push runs CI and then publishes a pre-release. `release` is what users get: a push to it publishes the version in the manifests, so it only ever fast-forwards to a commit of `master` that passed CI, with a new version number. The [design entry](docs/design/ci.md#one-trunk-and-one-release-branch) has the reasons.
+There are two permanent branches. `master` is the trunk: all work and every pull request goes there, and each push runs CI. Every night `nightly.yml` publishes the newest commit that passed as a pre-release. `release` is what users get: a push to it publishes the version in the manifests, so it only ever fast-forwards to a commit of `master` that passed CI, with a new version number. The [design entry](docs/design/ci.md#one-trunk-and-one-release-branch) has the reasons.
 
 - **Default.** Edit the repository root directly on `master`. Commit each completed unit of work unless the user asks otherwise.
 - **Worktrees.** Use a sibling worktree only when it helps: the task is large or risky, the user asks for a branch, the main checkout is busy with someone else's work, or the task depends on an unmerged branch. Create it with `git worktree add ../worktrees/borril/<topic> -b <prefix>/<topic> master`, using the prefixes `feat/`, `fix/`, `docs/`, `refactor/`, `test/` and `chore/`. Each worktree has its own `target`: build `borrild` there before running the Python tests.

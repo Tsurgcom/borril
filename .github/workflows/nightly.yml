@@ -1,13 +1,12 @@
-name: Master pre-release
+name: Nightly
 
 on:
-  workflow_run:
-    workflows: [Borril CI]
-    types: [completed]
-    branches: [master]
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
 
 concurrency:
-  group: prerelease
+  group: nightly
   cancel-in-progress: false
 
 permissions:
@@ -18,33 +17,62 @@ env:
 
 jobs:
   gate:
-    name: Name the pre-release
-    if: >-
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' &&
-      github.event.workflow_run.head_branch == 'master' &&
-      github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
+    name: Find a commit to publish
+    if: github.ref == 'refs/heads/master'
+    runs-on: ${{ format('{0}', github.event.repository.private) == 'false' && 'ubuntu-24.04' || fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') }}
+    permissions:
+      actions: read
+      contents: read
     outputs:
+      new: ${{ steps.name.outputs.new }}
+      runner: ${{ steps.source.outputs.runner }}
       sha: ${{ steps.name.outputs.sha }}
       short: ${{ steps.name.outputs.short }}
       tag: ${{ steps.name.outputs.tag }}
       version: ${{ steps.name.outputs.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Checkout master
+        uses: actions/checkout@v7
+        with:
+          clean: false
+
+      - name: Find the newest commit that passed CI and the machines to build on
+        id: source
+        run: |
+          sha="$(.github/scripts/github-release.sh passed)"
+          visibility="$(.github/scripts/github-release.sh visibility)"
+          runner='["self-hosted", "linux", "x64", "sheath", "borril"]'
+          if [ "$visibility" = public ]; then
+            runner='"ubuntu-24.04"'
+          fi
+          {
+            echo "sha=$sha"
+            echo "runner=$runner"
+          } >> "$GITHUB_OUTPUT"
+
       - name: Checkout the commit CI passed
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
+          ref: ${{ steps.source.outputs.sha }}
           clean: false
 
-      - name: Name the tag after the version and commit
+      - name: Name the tag and see whether it is published already
         id: name
         run: |
           version="$(.github/scripts/check-versions.sh)"
           sha="$(git rev-parse HEAD)"
           short="${sha:0:7}"
           tag="$(.github/scripts/github-release.sh prerelease-tag "$version" "$sha")"
+          published="$(.github/scripts/github-release.sh published "$tag")"
+          new=true
+          if [ "$published" = true ]; then
+            new=false
+            echo "::notice::Nothing new on master since $tag"
+          fi
           {
+            echo "new=$new"
             echo "sha=$sha"
             echo "short=$short"
             echo "tag=$tag"
@@ -54,13 +82,14 @@ jobs:
   build:
     name: Image and binaries (${{ matrix.arch }})
     needs: gate
+    if: needs.gate.outputs.new == 'true'
     permissions:
       contents: read
       packages: write
     strategy:
       matrix:
         arch: [amd64, arm64]
-    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ fromJSON(needs.gate.outputs.runner) }}
     timeout-minutes: 90
     steps:
       - name: Checkout the commit CI passed
@@ -100,7 +129,7 @@ jobs:
   image-manifest:
     name: Image manifest and signature
     needs: [gate, build]
-    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ fromJSON(needs.gate.outputs.runner) }}
     permissions:
       contents: read
       packages: write
@@ -112,19 +141,20 @@ jobs:
           ref: ${{ needs.gate.outputs.sha }}
           clean: false
 
-      - name: Tag the image edge and sha and sign it
+      - name: Tag the image nightly and sha and sign it
         uses: ./.github/actions/image-manifest
         with:
           image: ${{ env.IMAGE }}
-          tags: sha-${{ needs.gate.outputs.short }} edge
+          tags: sha-${{ needs.gate.outputs.short }} nightly
 
   macos-binaries:
     name: macOS binaries (${{ matrix.arch }})
     needs: gate
+    if: needs.gate.outputs.new == 'true'
     strategy:
       matrix:
         arch: [arm64, amd64]
-    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ fromJSON(needs.gate.outputs.runner) }}
     timeout-minutes: 90
     steps:
       - name: Checkout the commit CI passed
@@ -142,7 +172,7 @@ jobs:
   github-release:
     name: GitHub pre-release
     needs: [gate, build, macos-binaries, image-manifest]
-    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
+    runs-on: ${{ fromJSON(needs.gate.outputs.runner) }}
     permissions:
       contents: write
     steps:
@@ -162,9 +192,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.gate.outputs.tag }}
           SHA: ${{ needs.gate.outputs.sha }}
-        run: .github/scripts/github-release.sh publish "$TAG" "$SHA" "Borril $TAG (master)" prerelease "$RUNNER_TEMP/assets"
+        run: .github/scripts/github-release.sh publish "$TAG" "$SHA" "Borril $TAG (nightly)" prerelease "$RUNNER_TEMP/assets"
 
-      - name: Keep only the newest master pre-releases
+      - name: Keep only the newest nightlies
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/github-release.sh prune
