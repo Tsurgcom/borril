@@ -1,20 +1,20 @@
 ---
 title: Introduction
-description: Build agents in Python, TypeScript or Rust that remember conversations, wait for approvals and resume after a restart.
+description: Build AI agents in Python, TypeScript, or Rust that remember conversations, pause for approvals, and survive restarts.
 ---
 
-Borril is an open-source runtime for agents you embed in your application. You define the model, instructions and tools. Borril runs each conversation and, with SQLite or Postgres, saves its progress across restarts.
+Borril is an open-source runtime for embedding AI agents directly inside your application. You define the model, instructions, and tools, and Borril handles the conversation loop, persisting progress to SQLite or Postgres so turns survive restarts.
 
 <Cards>
-  <Card title="Build your first agent" href="/docs/quickstart" description="Give a support agent an order lookup tool in Python, TypeScript or Rust." />
-  <Card title="Try the CLI" href="/docs/cli/quickstart" description="Chat from a terminal or run a project agent." />
-  <Card title="Follow the tutorial" href="/docs/tutorial" description="Build a support app in Python or TypeScript, with approvals, reminders and a web interface." />
-  <Card title="Install Borril" href="/docs/installation" description="Set up the CLI, Python SDK, TypeScript SDK or Rust crates." />
+  <Card title="Build your first agent" href="/docs/quickstart" description="Build a support agent with an order-lookup tool in Python, TypeScript, or Rust." />
+  <Card title="Try the CLI" href="/docs/cli/quickstart" description="Chat from your terminal or run a project agent." />
+  <Card title="Follow the tutorial" href="/docs/tutorial" description="Build a support app in Python or TypeScript with approvals, reminders, and a web UI." />
+  <Card title="Install Borril" href="/docs/installation" description="Set up the CLI, Python SDK, TypeScript SDK, or Rust crates." />
 </Cards>
 
 ## Agents
 
-An agent is a model with instructions and tools. A tool is a function of yours that the model can call:
+An agent combines a model, instructions, and a set of tools. Tools are ordinary functions in your codebase that the model can call:
 
 ```python tab="Python"
 from borril import Agent, tool
@@ -92,40 +92,40 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-The [quickstart](/docs/quickstart) starts from an empty folder and gets you to a running agent like this one.
+The [quickstart](/docs/quickstart) walks through building and running an agent like this from an empty directory.
 
 ## Sessions
 
-A session is one conversation, named by a [key](/docs/concepts/agents-and-sessions) you choose, such as a customer or ticket ID. Reuse the key to continue the conversation. Idle sessions hibernate until a message, approval or scheduled task wakes them.
+A session is a single conversation, identified by a [key](/docs/concepts/agents-and-sessions) you pick (typically a customer or ticket ID). Pass the same key later to pick up the conversation. Idle sessions automatically hibernate to disk until a new message, approval, or scheduled task wakes them back up.
 
 ## A turn
 
-A [turn](/docs/concepts/turns) is one message in and the agent's work on it. When a customer asks for a refund, the agent can look up the order, propose the refund and wait for [staff approval](/docs/guides/approvals), even while your app is offline.
+A [turn](/docs/concepts/turns) covers one incoming message, all the work the agent does to handle it, and the final outcome. If a customer asks for a refund, for example, the agent can look up the order, propose the refund, and pause for [staff approval](/docs/guides/approvals), even if your app restarts in the meantime.
 
 ## Restarts
 
-Borril records each tool call before running it. If your app crashes before saving the refund result, Borril reports `RecoveryRequired`. [Check whether the payment went through](/docs/concepts/durability#handling-a-turn-that-needs-recovery) before retrying.
+Borril records every tool call to disk before executing it. If your app crashes before a refund's result is saved, Borril won't blindly retry it. Instead, it reports `RecoveryRequired` so you can [check whether the payment went through](/docs/concepts/durability#handling-a-turn-that-needs-recovery) before trying again.
 
 ## Architecture
 
 <Language only="python typescript">
 
-The SDK runs your agents in `borrild`, a separate process that it starts for you. Several processes can also share one daemon. Your tools always run in your application.
+The SDK runs your agents inside `borrild`, a separate daemon process it spawns automatically (or you can run one shared daemon across multiple app processes). Your tools always execute inside your own application.
 
 </Language>
 
 <Language only="rust">
 
-Your app embeds the runtime as a library, so agents and tools run in one process.
+Your app embeds the runtime directly as a library, so agents and tools run in the same process.
 
 </Language>
 
-[How Borril works](/docs/concepts/how-borril-works) follows a message through each component.
+See [How Borril works](/docs/concepts/how-borril-works) to trace a message through every layer.
 
 ## Where Borril fits
 
-- [Decide whether Borril suits your product](/docs/why), and how it differs from other agent tools.
-- [See the benchmarks](/docs/benchmarks) for memory and CPU next to other harnesses.
-- [Browse guides](/docs/guides) for tasks such as streaming responses and deploying a shared daemon.
-- [Look up an API or setting](/docs/reference) when you know what you need.
+- [Decide whether Borril fits your product](/docs/why) and see how it compares to other agent frameworks.
+- [Check the benchmarks](/docs/benchmarks) for memory and CPU usage compared to other harnesses.
+- [Browse the guides](/docs/guides) for streaming responses, approvals, and deploying a shared daemon.
+- [Look up an API or config option](/docs/reference) when you already know what you need.
 - [Set up your coding assistant](/docs/ai-agents) with the Borril skill and searchable docs.

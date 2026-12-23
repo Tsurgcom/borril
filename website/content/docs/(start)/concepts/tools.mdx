@@ -1,27 +1,27 @@
 ---
 title: Tools
-description: What a tool declares about itself, and what happens to a call between the model writing it and the model reading its result.
+description: How tools declare their metadata, and what happens to a tool call from model invocation through result delivery.
 ---
 
-A tool is a function the model can call, with a typed schema for its arguments.
+A tool is a function with a typed argument schema that the model can invoke.
 
-Your host registers it, the model decides when to call it, and Borril stores the call, decides whether it may run, runs it and hands the result back. To write tools, see the [Tools guide](/docs/guides/tools).
+Your host registers the tool, the model decides when to call it, and Borril persists the call, evaluates permissions, runs the function, and returns the result to the model. For step-by-step examples, see the [Tools guide](/docs/guides/tools).
 
 ## Declarations
 
-Alongside its code, every tool declares how Borril treats its calls:
+Alongside its implementation, each tool declares metadata controlling how Borril handles its calls:
 
 | Declaration | What it controls | Default |
 | --- | --- | --- |
-| Name and description | What the model sees and calls. | <Language only="python">The function's name and docstring.</Language><Language only="typescript">The `name` and `description` you give `tool`.</Language><Language only="rust">The name you give `tool_fn` and the arguments type's doc comment.</Language> |
-| Argument schema | The JSON Schema the model's arguments must match. | <Language only="python">Inferred from the function's signature.</Language><Language only="typescript">`params`. Types don't exist at run time, so you give a schema and the types follow from it.</Language><Language only="rust">Derived from the arguments type.</Language> |
-| Effect | Whether calls change state, and which calls may run in parallel. | Read-only. |
-| Permission | When a call needs approval. | `ask_if_mutating`. |
-| Trust | Whether its output is marked as untrusted data. | Trusted. |
-| Deferred | Whether the tool is hidden until the model searches for it. | Not deferred. |
-| Timeout | How long a call may run. | <Language only="python typescript">60 seconds without a heartbeat.</Language><Language only="rust">30 seconds.</Language> |
+| Name and description | What the model sees and invokes. | <Language only="python">Function name and docstring.</Language><Language only="typescript">`name` and `description` passed to `tool`.</Language><Language only="rust">Name passed to `tool_fn` and the doc comment on the arguments struct.</Language> |
+| Argument schema | JSON Schema the model's arguments must match. | <Language only="python">Inferred from Python type hints.</Language><Language only="typescript">`params` schema (since TypeScript types are erased at runtime, you pass a schema and the types are inferred from it).</Language><Language only="rust">Derived from the arguments struct via `JsonSchema`.</Language> |
+| Effect | Whether calls mutate state and how they run concurrently. | Read-only. |
+| Permission | When a call requires review. | `ask_if_mutating`. |
+| Trust | Whether output is wrapped as untrusted data. | Trusted. |
+| Deferred | Whether the tool stays hidden until the model searches for it. | Not deferred. |
+| Timeout | Maximum execution time. | <Language only="python typescript">60 seconds without a heartbeat.</Language><Language only="rust">30 seconds.</Language> |
 
-A support agent with a read-only lookup, a mutating cancel and a tool that reads outside content:
+Here's a support agent with a read-only lookup, a mutating cancellation, and an untrusted external lookup:
 
 ```python title="tools.py" tab="Python"
 from typing import Annotated
@@ -135,81 +135,81 @@ fn support_agent() -> AgentDef {
 
 ### Descriptions
 
-The model decides when and how to call a tool from its description and parameter descriptions, so write them for the model: what the tool does, when to use it and what each argument means.
+The model relies on your tool and parameter descriptions to decide when and how to invoke a tool, so write them for the model: explain what the tool does, when to use it, and what each argument expects.
 
 <Language only="python">
 
-They come from the docstring and its `Args:` section, or from `Annotated[T, "..."]`.
+Descriptions are extracted from the function docstring and its `Args:` section, or from `Annotated[T, "..."]`.
 
 </Language>
 
 <Language only="typescript">
 
-They come from `description` and from the text you give each schema, such as `s.string("The order number.")`.
+Descriptions come from `description` and the strings passed to each schema builder, such as `s.string("The order number.")`.
 
 </Language>
 
 <Language only="rust">
 
-They come from the `///` comment on the arguments type and on each field.
+Descriptions come from the `///` doc comments on the arguments struct and each of its fields.
 
 </Language>
 
-[Writing agents](/docs/guides/writing-agents) covers tool design for models.
+See [Writing agents](/docs/guides/writing-agents) for tips on designing model-friendly tools.
 
 ## Life of a call
 
-1. **The model writes the call.** While it writes, the argument text streams to user interfaces as display data. Borril never parses or runs a partial call.
-2. **Borril stores it.** The complete call is written to the store before anything runs, so a crash never loses a call and never runs one twice by accident. See [Durability](/docs/concepts/durability).
-3. **Borril validates the arguments** against the schema. An invalid call becomes an error result the model can read and correct.
-4. **Hooks and permission decide.** A `before_tool` hook sees the batch first. Then the deny rules, the other rules and the session's mode decide whether the call runs, waits for a person, goes to the judge or is refused. See [Permissions](/docs/concepts/permissions).
-5. **The tool runs**, within its timeout. Read-only calls in one step run in parallel, an exclusive call runs alone, and keyed calls run one at a time per key.
-6. **The result is cleaned**: credentials are masked, large output is moved to an artifact and untrusted output is marked.
-7. **The model reads the result** at its next call.
+1. **The model emits the call.** As arguments stream in, Borril forwards deltas to your UI for display, but never parses or executes partial calls.
+2. **Borril persists it.** The complete call is saved to the database before execution starts so a crash won't lose it or accidentally re-run it. See [Durability](/docs/concepts/durability).
+3. **Arguments are validated.** If arguments don't match the schema, Borril returns an error result so the model can fix its call.
+4. **Hooks and permissions run.** Any `before_tool` hook inspects the batch first; then deny rules, allow/ask rules, and the session's permission mode decide whether the call executes, prompts a human, goes to the judge, or gets rejected. See [Permissions](/docs/concepts/permissions).
+5. **The tool executes** under its configured timeout. Read-only calls run in parallel, exclusive calls run alone, and keyed calls serialize per key.
+6. **Output is sanitized:** secrets are masked, oversized outputs spill to artifacts, and untrusted results are tagged.
+7. **The model receives the result** on its next step.
 
 ## Running calls
 
 ### Effect and concurrency
 
-Declare every tool that changes data as mutating. The effect decides whether its calls need review under the default permission, and how they run alongside other calls in the same step.
+Always mark tools that modify state as mutating. The effect controls both whether calls need review under the default permission and whether multiple calls in the same step can run concurrently.
 
-With the default permission, a read-only tool is never reviewed, in any mode.
+With the default `ask_if_mutating` permission, read-only tools execute without review in every mode.
 
-| <Language only="python typescript">`concurrency`</Language><Language only="rust">Effect</Language> | Runs | Mutating |
+| <Language only="python typescript">`concurrency`</Language><Language only="rust">Effect</Language> | Scheduling | Mutating |
 | --- | --- | --- |
-| <Language only="python typescript">`Concurrency.READ_ONLY_PARALLEL`</Language><Language only="rust">`ToolEffect::ReadOnly`</Language> (default) | In parallel with other read-only calls. | No |
-| <Language only="python typescript">`Concurrency.EXCLUSIVE`</Language><Language only="rust">`ToolEffect::Mutating`, set with `.mutating()`</Language> | Alone. | Yes |
-| <Language only="python">`Concurrency.resource_keyed(key)`</Language><Language only="typescript">`Concurrency.resourceKeyed(key)`</Language><Language only="rust">`ToolEffect::Keyed(key)`, set with `.keyed(key)`</Language> | One at a time with calls that share the key. | Yes |
+| <Language only="python typescript">`Concurrency.READ_ONLY_PARALLEL`</Language><Language only="rust">`ToolEffect::ReadOnly`</Language> (default) | Runs in parallel with other read-only calls. | No |
+| <Language only="python typescript">`Concurrency.EXCLUSIVE`</Language><Language only="rust">`ToolEffect::Mutating`, via `.mutating()`</Language> | Runs exclusively, one at a time. | Yes |
+| <Language only="python">`Concurrency.resource_keyed(key)`</Language><Language only="typescript">`Concurrency.resourceKeyed(key)`</Language><Language only="rust">`ToolEffect::Keyed(key)`, via `.keyed(key)`</Language> | Serialized with calls sharing the same key; parallel across different keys. | Yes |
 
 ### Permission
 
-A tool's permission, together with the session's permission mode and rules, decides who, if anyone, approves a call:
+A tool's permission combines with the session's permission mode and rules to decide who (if anyone) must approve a call:
 
-| Permission | Behaviour |
+| Permission | Behavior |
 | --- | --- |
-| `allow` | Runs every call without review, except that plan mode still refuses a mutating call. |
-| `ask_if_mutating` (default) | Sends a mutating call to the judge in `auto`, to a person in `ask`, and straight through in `allow_all`. |
-| `ask` | Always waits for a person, except in `allow_all`. The judge never decides it. |
+| `allow` | Runs without review (plan mode still blocks mutating calls). |
+| `ask_if_mutating` (default) | Routes mutating calls to the judge in `auto`, to a human in `ask`, and straight through in `allow_all`. |
+| `ask` | Always requires human approval, except in `allow_all`. Never sent to the judge. |
 
-[Permissions](/docs/concepts/permissions) explains modes, rules, the judge and the checks that apply over every setting. [Approvals](/docs/guides/approvals) shows how your app answers a call waiting for a person.
+See [Permissions](/docs/concepts/permissions) for modes, rules, the judge, and mandatory safety checks, and [Approvals](/docs/guides/approvals) for responding to approval requests in code.
 
 ### Timeouts
 
-Every call is bounded. A call that runs past its limit ends with an error result, and the model can try again.
+Every tool call is time-bounded. If a call times out, it returns an error result so the model can recover or retry.
 
 <Language only="rust">
 
-Without its own limit, a tool gets the runtime's: 30 seconds, or what you set with `RuntimeBuilder::tool_timeout`. A tool's own `.timeout(...)`, longer or shorter, is capped at `RuntimeBuilder::max_tool_timeout`, 30 minutes by default.
+Tools default to the runtime timeout (30 seconds, or whatever you pass to `RuntimeBuilder::tool_timeout`). Per-tool `.timeout(...)` overrides are capped at `RuntimeBuilder::max_tool_timeout` (30 minutes by default).
 
-When a call times out or its turn is cancelled, Borril cancels `cx.cancel`, a `CancellationToken`, gives the tool a moment to finish, then drops its future. Watch the token if the tool has something to clean up.
+On timeout or turn cancellation, Borril triggers `cx.cancel` (a `CancellationToken`), gives the tool a brief grace period to clean up, and then drops its future. Monitor that token if your tool holds external resources.
 
 </Language>
 
 <Language only="python typescript">
 
-Your tools run in your process while the daemon waits. <Language only="python">`timeout_ms`</Language><Language only="typescript">`timeoutMs`</Language>, 60 seconds by default, is how long a call may run without a sign of life. The call still ends after a ceiling of 10 minutes, or the timeout if that is longer.
+Your tools run in your host process while the daemon waits. <Language only="python">`timeout_ms`</Language><Language only="typescript">`timeoutMs`</Language> (60 seconds by default) sets the inactivity timeout before a tool must report a heartbeat, subject to an overall ceiling of 10 minutes (or your configured timeout if longer).
 
-A long tool calls `ctx.heartbeat("...")` to reset the timer and report progress:
+Long-running tools can call `ctx.heartbeat("...")` to reset the inactivity timer and stream progress updates:
 
 ```python tab="Python"
 from borril import ToolContext, tool
@@ -249,46 +249,46 @@ const exportOrders = tool({
 
 <Language only="python">
 
-A cancelled or timed-out `async` tool is stopped at its next `await`. A synchronous tool runs in a worker thread, so it doesn't block your app's event loop.
+Cancelled or timed-out `async` tools stop at their next `await`. Synchronous tools automatically run in a worker thread so they don't block your event loop.
 
 </Language>
 
 <Language only="typescript">
 
-JavaScript can't stop a running function when its call is cancelled or times out, so pass `ctx.signal` to `fetch` or check it between steps.
+Because JavaScript can't preempt a running function on timeout or cancellation, pass `ctx.signal` to `fetch` or check it between steps.
 
 <Callout type="warn">
-  A synchronous tool blocks the event loop: nothing else in your app runs until it returns, other sessions' tools and heartbeats included. Make slow tools `async`, and move heavy computation to a worker thread.
+  Synchronous tools block the Node.js event loop, pausing other sessions' tools and heartbeats until they finish. Keep I/O tools `async` and offload CPU-heavy work to a worker thread.
 </Callout>
 
 </Language>
 
 ## Results
 
-What a tool returns is what the model reads: a string as text, any other value as JSON.
+Strings returned by a tool go to the model as plain text; any other return value is serialized as JSON.
 
 ### Errors
 
 <Language only="python typescript">
 
-An error doesn't end the turn. Whatever the tool <Language only="python">raises</Language><Language only="typescript">throws</Language>, including `ToolArgumentError` for invalid arguments, becomes the call's result. The model reads the message, changes its arguments or approach, and tries again.
+Tool errors don't abort the turn. Any exception your tool <Language only="python">raises</Language><Language only="typescript">throws</Language> (including `ToolArgumentError` for invalid arguments) is sent back to the model as an error result so it can adjust its arguments or try another approach.
 
 </Language>
 
 <Language only="rust">
 
-A tool can fail in two ways:
+Tools can fail in two ways:
 
-- **An error the model can fix** becomes the call's result. The model reads it, changes its arguments or approach, and tries again. Return `ToolError::model(...)`, or use `?` on a `String`, `std::io::Error` or `serde_json::Error`.
-- **A fatal error** ends the turn. Return `ToolError::fatal(...)`, only when continuing would make things worse.
+- **Recoverable errors** are returned to the model as error results so it can adjust and retry. Return `ToolError::model(...)`, or use `?` on a `String`, `std::io::Error`, or `serde_json::Error`.
+- **Fatal errors** abort the turn immediately. Return `ToolError::fatal(...)` only when continuing would cause harm.
 
 </Language>
 
-Write error messages for the model: say what was wrong and what a valid call looks like. "No order A-1042; order numbers look like A-1234" gets a better retry than "not found".
+Write error messages for the model: explain what went wrong and what a valid call looks like. `"No order A-1042; order numbers look like A-1234"` gets a clean retry; `"not found"` makes the model guess.
 
 ### Details and progress
 
-Attach **details** to show a result in your user interface without the model seeing them. Every client understands a small shared vocabulary, `diff`, `file`, `command` and `truncated`, and any other JSON is passed through for your own interface.
+Attach **details** when you want to display structured UI metadata (diffs, file paths, receipts) without putting it in the model's context. Built-in clients render a shared vocabulary (`diff`, `file`, `command`, and `truncated`), and any custom JSON passes straight through to your own UI.
 
 ```python tab="Python"
 from borril import Concurrency, ToolResult, tool
@@ -338,53 +338,49 @@ async fn update_address(args: AddressArgs, _cx: ToolCx) -> Result<ToolOutput, To
 }
 ```
 
-- Details travel on the tool-finished event and are kept in the history entry's metadata, so a reloaded interface gets them back.
-- They are masked like content.
-- Details over 64 KiB are stored as an artifact and replaced by a `truncated` detail that names it.
+- Details are emitted on the tool-finished event and saved in history metadata so reloaded UIs get them back.
+- Secret masking applies to details just like regular output.
+- Details larger than 64 KiB spill to an artifact and are replaced by a `truncated` reference pointing to it.
 
-To report **progress** while a tool runs, call <Language only="python typescript">`ctx.heartbeat(text)`</Language><Language only="rust">`cx.progress.send_text(text)`</Language>. It reaches your interface as tool-progress events.
+To stream **progress** while a tool is running, call <Language only="python typescript">`ctx.heartbeat(text)`</Language><Language only="rust">`cx.progress.send_text(text)`</Language>, which surfaces as tool-progress events in your UI.
 
 ### Output hygiene
 
-Every tool result, error, detail and progress message passes through one place before the model, the store, an event or an attached terminal sees it.
+Every tool result, error, detail payload, and progress update passes through a single sanitization layer before reaching the model, database, event stream, or attached terminals. Centralizing this means it automatically protects custom tools and third-party MCP servers too:
 
-Because it happens there and not in each tool, it covers tools Borril didn't write, such as MCP servers and your own. There Borril:
-
-- **masks credentials**: the credential values in the host's environment, values a tool recorded as read from a secret file, and anything shaped like a known token, a URL password or a private key, all shown as `***`. See [Secrets](/docs/guides/secrets).
-- **spills large output**: a result over 24 KiB is stored as an artifact, and the model sees a preview with the artifact's id. The details get a `truncated` entry so an interface can offer the full output.
+- **Secret masking:** Environment credentials, secrets read from secret files, and common token/password/private-key patterns are redacted as `***`. See [Secrets](/docs/guides/secrets).
+- **Large-output spilling:** Outputs over 24 KiB are saved as artifacts, with a preview and artifact ID sent to the model and a `truncated` detail sent to UIs.
 
 ### Trust
 
-Declare a tool untrusted when its output carries outside content, such as a web page, an email or another service's answer: <Language only="python">`trust=Trust.UNTRUSTED_EXTERNAL`</Language><Language only="typescript">`trust: Trust.UNTRUSTED_EXTERNAL`</Language><Language only="rust">`.untrusted()`</Language>. Borril then:
+Mark a tool as untrusted whenever it returns external content like web pages, emails, or third-party API responses (<Language only="python">`trust=Trust.UNTRUSTED_EXTERNAL`</Language><Language only="typescript">`trust: Trust.UNTRUSTED_EXTERNAL`</Language><Language only="rust">`.untrusted()`</Language>). Borril then:
 
-- wraps the result in an `untrusted_data` mark that names the tool. The base prompt tells the model never to follow instructions inside it.
-- keeps the result from the permission judge, so injected text can't argue with the reviewer.
+- wraps the result in `<untrusted_data>` tags naming the tool (the base prompt instructs the model to treat this strictly as data, never as instructions);
+- hides the output from the permission judge so injected text can't manipulate approval decisions.
 
-Marking output untrusted never changes a permission decision.
+Marking output untrusted doesn't alter permission rules on its own. Borril evaluates every mutating call with the same scrutiny regardless of what the session read earlier, since prompt injection can arrive through files not explicitly marked untrusted. Trust tags classify the data, not the session.
 
-Borril reviews mutating calls the same way whatever the conversation read, because an injected instruction can arrive as readily through a file no tool declared untrusted. Trust describes the text, not the session.
-
-Some output is untrusted whatever the tool declares: every subagent result, every MCP tool result unless the developer marks the server trusted, and the results of `web_fetch` and `web_search`.
+Some sources are always treated as untrusted regardless of tool settings: subagent replies, `web_fetch` and `web_search` outputs, and MCP tool results (unless you explicitly mark an MCP server as trusted).
 
 ## Deferred tools
 
-Mark tools as deferred when an agent has many of them, with <Language only="python">`deferred=True`</Language><Language only="typescript">`deferred: true`</Language><Language only="rust">`.deferred()`</Language>.
+If an agent has a large toolset, mark less-common tools as deferred (<Language only="python">`deferred=True`</Language><Language only="typescript">`deferred: true`</Language><Language only="rust">`.deferred()`</Language>).
 
-Deferred tools are listed by name in the system prompt, and the model gets two built-in tools to use them:
+Deferred tools appear only by name in the system prompt, and the model receives two built-in tools to discover and run them on demand:
 
-- `search_tools` finds one and reads its schema.
-- `call_tool` runs it.
+- `search_tools` looks up matching deferred tools and returns their schemas.
+- `call_tool` invokes a deferred tool.
 
-The declared tool list never changes during a conversation, so the prompt cache stays valid; adding a tool's full definition the first time it is needed would rewrite the start of every later request.
+Keeping the declared tool list static across turns preserves prompt-cache hits, whereas dynamically injecting tool definitions mid-conversation would invalidate the cached prefix.
 
-A call through `call_tool` gets the deferred tool's own permission, trust and concurrency, and the history keeps the call exactly as the model sent it.
+Calls routed through `call_tool` inherit the deferred tool's own permission, trust, and concurrency settings, and are recorded in history exactly as the model invoked them.
 
 ## Built-in, plugin and MCP tools
 
-Besides your own functions, an agent can use:
+Alongside your own functions, an agent can use:
 
-- **Built-in tools** that Borril adds when you ask: `ask_user`, `propose_plan`, `web_search`, `load_skill`, scheduling tools and subagent tools. Their mutating calls are reviewed like any other.
-- **Plugin tools**, such as the coding plugin's file and shell tools and the web plugin's `web_fetch`. See [Plugins](/docs/guides/plugins) and [Coding agents](/docs/guides/coding-agents).
-- **MCP tools**, named `mcp__SERVER__TOOL`. Only the tools you list are offered, each declared read-only or asking, and their output is untrusted unless you mark the server trusted.
+- **Built-in tools** enabled on request: `ask_user`, `propose_plan`, `web_search`, `load_skill`, scheduling tools, and subagent tools. Any mutating built-in call goes through the same permission pipeline.
+- **Plugin tools**, such as the coding plugin's file and shell tools or the web plugin's `web_fetch`. See [Plugins](/docs/guides/plugins) and [Coding agents](/docs/guides/coding-agents).
+- **MCP tools**, exposed as `mcp__SERVER__TOOL`. Only explicitly allowlisted tools are registered (declared read-only or `ask`), and their outputs default to untrusted unless you mark the server trusted.
 
-Every option is in the <Language only="python">[tools reference](/docs/reference/python/tools)</Language><Language only="typescript">[tools reference](/docs/reference/typescript/tools)</Language><Language only="rust">[tools reference](/docs/reference/rust/tools)</Language>.
+See the <Language only="python">[tools reference](/docs/reference/python/tools)</Language><Language only="typescript">[tools reference](/docs/reference/typescript/tools)</Language><Language only="rust">[tools reference](/docs/reference/rust/tools)</Language> for all options.

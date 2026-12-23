@@ -51,7 +51,7 @@ export function ArchitectureDiagram() {
           Borril runtime
         </strong>
         <span className="block text-fd-muted-foreground">
-          The kernel decides each step. The runtime carries it out.
+          The kernel decides each step; the runtime executes it.
         </span>
       </div>
       <Junction reverse />

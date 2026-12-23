@@ -1,48 +1,48 @@
 ---
 title: Tutorial
-description: Build a customer-support agent for a small online shop in Python or TypeScript, from a first reply to a production deployment.
+description: Build a customer-support agent for an online shop in Python or TypeScript, from your first reply to a production deployment.
 ---
 
-This tutorial builds the support assistant for Fern & Field, a small online shop that sells houseplants and pots.
+In this tutorial, you'll build a customer-support assistant for **Fern & Field**, a small online shop selling houseplants and pots.
 
-Each page adds one capability to the same program and ends with the complete file, ready to run. If you want the picture first, read [How Borril works](/docs/concepts/how-borril-works).
+Each step adds one feature to the same app and ends with a complete, runnable file. If you'd like the architectural overview first, read [How Borril works](/docs/concepts/how-borril-works).
 
 ## Requirements
 
-- Linux, with <Language only="python rust">Python 3.10 or later</Language><Language only="typescript">Node.js 22.18 or later</Language>.
+- Linux with <Language only="python rust">Python 3.10 or later</Language><Language only="typescript">Node.js 22.18 or later</Language>.
 - An API key for a model provider.
 
 <Language only="typescript">
 
-Node.js runs the TypeScript files directly, with no build step.
+Node.js runs TypeScript files natively, so you don't need a build step.
 
-To write JavaScript, name the files `.js`, import `./support.js` instead of `./support.ts`, and leave out what only TypeScript has:
+If you prefer plain JavaScript, name your files `.js`, import `./support.js` instead of `./support.ts`, and omit TypeScript-only syntax:
 
-- `interface` and `type` declarations, and names marked `type` in an import;
-- annotations such as `: Promise<void>` and type arguments such as `<string, string[]>`;
-- `as` casts.
+- `interface` and `type` declarations, plus `type` import modifiers,
+- type annotations like `: Promise<void>` and generic arguments like `<string, string[]>`,
+- `as` type assertions.
 
 </Language>
 
 <Language only="rust">
 
-The tutorial's code is in Python and TypeScript, not Rust. For Rust, start with the [Quickstart](/docs/quickstart), then the guides for [tools](/docs/guides/tools), [approvals](/docs/guides/approvals) and [production](/docs/guides/production).
+This tutorial uses Python and TypeScript. If you're working in Rust, start with the [Quickstart](/docs/quickstart), then read the guides on [tools](/docs/guides/tools), [approvals](/docs/guides/approvals), and [production](/docs/guides/production).
 
 </Language>
 
-The shop's orders live in a variable, so you need no database server and no account beyond your model provider. Swap it for your real order system and the rest of the code stays the same.
+The shop's orders are stored in an in-memory dictionary, so you won't need an external database server or any extra accounts beyond your model provider. Swap that dictionary for your real order API later and the rest of the code stays the same.
 
-Every turn calls the model, so working through the tutorial costs a few cents. To run the same code with no key and no cost, for example in tests, see [Test agents without a model](/docs/guides/testing).
+Running through the tutorial makes real model calls and costs a few cents total. To run the same code offline with zero API cost (for example in automated tests), see [Test agents without a model](/docs/guides/testing).
 
 ## Model
 
-The tutorial uses OpenAI's `openai/gpt-6.3-astra` by default. Export your key before you run anything:
+The tutorial defaults to OpenAI's `openai/gpt-6.3-astra`. Export your key before running the examples:
 
 ```bash
 export OPENAI_API_KEY=sk-...
 ```
 
-To use another provider, set `BORRIL_MODEL` to a `provider/model` reference from the [model catalog](/docs/reference/model-catalog) and export that provider's key instead. Every file reads the model from `BORRIL_MODEL` and falls back to the default.
+To use another provider, set `BORRIL_MODEL` to any `provider/model` entry from the [model catalog](/docs/reference/model-catalog) and export that provider's API key instead. Every file reads `BORRIL_MODEL` with a fallback to the default:
 
 ```bash
 export BORRIL_MODEL=anthropic/claude-opus-5-5
@@ -53,24 +53,24 @@ export ANTHROPIC_API_KEY=sk-ant-...
 
 <Cards>
   <Card title="Your first agent" href="/docs/tutorial/first-agent">
-    Install Borril, define the agent, and stream its reply as the model writes it.
+    Install Borril, define the agent, and stream its reply live.
   </Card>
   <Card title="Tools" href="/docs/tutorial/tools">
-    Look up orders with typed tools, and recover when the model passes a bad order number.
+    Look up orders with typed tools and recover cleanly from invalid order numbers.
   </Card>
   <Card title="Sessions" href="/docs/tutorial/sessions">
-    Keep one durable conversation per customer in a database file, so the agent remembers them after a restart.
+    Persist one durable conversation per customer in SQLite so the agent remembers them across restarts.
   </Card>
   <Card title="Approvals" href="/docs/tutorial/approvals">
-    Ask a member of staff to approve every refund, and wait for the answer even if the program stops in between.
+    Pause refunds for staff approval and resume automatically, even after a restart.
   </Card>
   <Card title="A web app" href="/docs/tutorial/web">
-    Serve customers and staff over HTTP, streaming replies as server-sent events.
+    Serve customers and staff over HTTP, streaming responses with server-sent events.
   </Card>
   <Card title="Follow-ups" href="/docs/tutorial/schedules">
-    Check a delayed order again later, and deliver what the agent finds to the customer's inbox.
+    Schedule follow-up checks on delayed orders and deliver updates to the customer's inbox.
   </Card>
   <Card title="Production" href="/docs/tutorial/production">
-    Run under the production profile, with spend limits per turn and per customer, and a shared daemon.
+    Switch to the production profile with spend limits per turn and per customer on a shared daemon.
   </Card>
 </Cards>

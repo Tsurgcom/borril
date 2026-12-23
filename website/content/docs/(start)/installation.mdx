@@ -1,15 +1,15 @@
 ---
 title: Installation
-description: Add Borril to a Python, TypeScript or JavaScript project, embed it in Rust, or install the borril command.
+description: Add Borril to a Python, TypeScript, or JavaScript project, embed it in Rust, or install the borril CLI.
 ---
 
-Add Borril to your project, then set an [API key](#api-keys). To use only the `borril` command, run the [installer](#command-line).
+Add Borril to your project and configure an [API key](#api-keys). If you only want the `borril` CLI, skip to the [installer](#command-line).
 
 <Language only="python">
 
 ## Python SDK
 
-You need Python 3.10 or later on Linux, x86-64 or ARM64, with glibc 2.35 or newer. That includes Ubuntu 22.04 and Debian 12, but not Alpine.
+Requires Python 3.10+ on Linux (x86-64 or ARM64) with glibc 2.35 or newer. That covers Ubuntu 22.04 and Debian 12, but not Alpine Linux.
 
 ```bash tab="uv"
 uv add borril
@@ -19,9 +19,9 @@ uv add borril
 python -m pip install borril
 ```
 
-The package includes the daemon your agents run in and the `borril` command.
+The package bundles both the `borrild` daemon and the `borril` CLI.
 
-To update, run `uv add --upgrade borril` or `python -m pip install --upgrade borril`.
+To upgrade later, run `uv add --upgrade borril` or `python -m pip install --upgrade borril`.
 
 </Language>
 
@@ -29,9 +29,9 @@ To update, run `uv add --upgrade borril` or `python -m pip install --upgrade bor
 
 ## TypeScript SDK
 
-You need Node.js 22.18 or later on Linux, x86-64 or ARM64, with glibc 2.35 or newer. Node.js runs `.ts` files directly, so an agent needs no build step.
+Requires Node.js 22.18+ on Linux (x86-64 or ARM64) with glibc 2.35 or newer. Node.js executes `.ts` files natively, so you don't need a build step.
 
-The package is not on npm yet. Install it from a checkout or from a GitHub release, in a project whose `package.json` has `"type": "module"`:
+The package isn't on npm yet. Install it from a local checkout or a GitHub release inside a project with `"type": "module"` in its `package.json`:
 
 ```bash
 npm init -y
@@ -40,7 +40,7 @@ npm pkg set type=module
 
 ### From a checkout
 
-You need git and a recent stable Rust toolchain. Build the daemon, the `borril` command and the SDK in a folder outside your project:
+You'll need git and a recent stable Rust toolchain. Clone the repo and build the daemon, CLI, and SDK outside your project directory:
 
 ```bash
 git clone https://github.com/Tsurgcom/borril.git
@@ -51,19 +51,17 @@ npm ci
 npm run build
 ```
 
-Then install the folder in your project. npm links to it, and the SDK finds the daemon in the checkout's `target/` folder, so keep the checkout:
+Then install that directory into your project. npm creates a symlink to it and the SDK loads the daemon from the checkout's `target/` directory, so keep the checkout around:
 
 ```bash
 npm install /path/to/borril/sdk/typescript
 ```
 
-There is no `npx borril` this way. Where the docs use it, run `/path/to/borril/target/release/borril`.
+Note that `npx borril` isn't available with a local checkout; run `/path/to/borril/target/release/borril` instead.
 
 ### From a GitHub release
 
-Look for `borril-VERSION.tgz` among the assets of a [release](https://github.com/Tsurgcom/borril/releases).
-
-Download that file and the one that holds the daemon and the `borril` command for your machine, then install both together:
+Download `borril-VERSION.tgz` along with the platform tarball containing the daemon and CLI from a [GitHub release](https://github.com/Tsurgcom/borril/releases), then install both together:
 
 ```bash tab="x86-64"
 npm install ./borril-VERSION.tgz ./borril-linux-x64-VERSION.tgz
@@ -73,11 +71,11 @@ npm install ./borril-VERSION.tgz ./borril-linux-x64-VERSION.tgz
 npm install ./borril-VERSION.tgz ./borril-linux-arm64-VERSION.tgz
 ```
 
-With these files, use `npm install` in CI and containers too. `npm ci` fails because the package for the other processor isn't on npm.
+Use `npm install` in CI and Dockerfiles as well. `npm ci` will fail because the package for the other CPU architecture isn't published to npm.
 
 ### Checking the installation
 
-This agent has a scripted model, so it needs no API key. Save it and run `node hello.ts`:
+This example uses a scripted model, so it works without an API key. Save it and run `node hello.ts`:
 
 ```ts title="hello.ts"
 import { Agent, ProviderSpec } from "borril";
@@ -96,7 +94,7 @@ Hello from Borril.
 
 ### Type checking
 
-Node.js runs TypeScript without checking it. To check your code, add the compiler and a `tsconfig.json`:
+Node.js strips types without type-checking them. To type-check your code, install TypeScript and add a `tsconfig.json`:
 
 ```bash
 npm install --save-dev typescript @types/node
@@ -118,9 +116,9 @@ npm install --save-dev typescript @types/node
 
 ### JavaScript
 
-You don't need TypeScript. In a `.js` file, leave out the types that the examples declare; the API is the same. Add `// @ts-check` at the top to have your editor check the file against the package's types.
+TypeScript is optional. In a `.js` file, just omit the type annotations from the examples; the runtime API is identical. You can add `// @ts-check` at the top of a file to get type checking in your editor.
 
-The SDK is an ES module, and `require("borril")` works in a CommonJS file.
+The SDK ships as an ES module, and `require("borril")` works from CommonJS files too.
 
 </Language>
 
@@ -128,31 +126,31 @@ The SDK is an ES module, and `require("borril")` works in a CommonJS file.
 
 ## Finding `borrild`
 
-The SDK runs your agents in the `borrild` daemon. It uses the first one it finds:
+The SDK runs your agents inside the `borrild` daemon, searching for the binary in this order:
 
 </Language>
 
 <Language only="python">
 
-1. The `borrild_bin=` argument of `Agent` or `BorrilClient.local`.
+1. The `borrild_bin=` argument passed to `Agent` or `BorrilClient.local`.
 2. The `BORRILD_BIN` environment variable.
-3. The daemon that came with the package.
+3. The binary bundled with the package.
 4. `borrild` on your `PATH`.
-5. The build in `target/`, for an SDK installed from a checkout.
+5. The build in `target/` (when installed from a local checkout).
 
-Leave `BORRILD_BIN` unset unless you want a daemon you built yourself.
+Leave `BORRILD_BIN` unset unless you're running a custom build of the daemon.
 
 </Language>
 
 <Language only="typescript">
 
-1. The `borrildBin` option of `Agent` or `BorrilClient.local`.
+1. The `borrildBin` option passed to `Agent` or `BorrilClient.local`.
 2. The `BORRILD_BIN` environment variable.
-3. The daemon in the platform package, when you installed from a release.
+3. The binary in the platform package (when installed from a release).
 4. `borrild` on your `PATH`.
-5. The build in `target/`, for an SDK installed from a checkout.
+5. The build in `target/` (when installed from a local checkout).
 
-A `borrild` on your `PATH` wins over the one you built in the checkout. If you have also run the [installer](#command-line), set `BORRILD_BIN=/path/to/borril/target/release/borrild`.
+A `borrild` on your `PATH` takes precedence over the one built in your checkout. If you've also run the [installer](#command-line), set `BORRILD_BIN=/path/to/borril/target/release/borrild`.
 
 </Language>
 
@@ -160,7 +158,7 @@ A `borrild` on your `PATH` wins over the one you built in the checkout. If you h
 
 ## Rust crates
 
-You need a recent stable Rust toolchain. In your project, run:
+Requires a recent stable Rust toolchain. Add the crates to your project:
 
 ```bash
 cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.0 borril-runtime
@@ -169,27 +167,27 @@ cargo add serde --features derive
 cargo add tokio --features full
 ```
 
-`borril-runtime` is the only Borril crate most applications need, and its `prelude` module has the names you use day to day. `serde` and `schemars` derive the argument types of your tools. Tokio runs the runtime.
+Most applications only need `borril-runtime`, whose `prelude` module exports the types you'll use day to day. `serde` and `schemars` derive your tool argument schemas, and Tokio drives the async runtime.
 
-The other crates are `borril-providers` (model adapters, and `ScriptedProvider` for tests), `borril-kernel`, `borril-plugins`, `borril-plugin-guest`, `borril-eval` and `borrild`. The [Rust reference](/docs/reference/rust) explains when to add each.
+The workspace also includes `borril-providers` (model adapters and `ScriptedProvider` for tests), `borril-kernel`, `borril-plugins`, `borril-plugin-guest`, `borril-eval`, and `borrild`. See the [Rust reference](/docs/reference/rust) for when to pull in each crate.
 
 </Language>
 
 ## Command line
 
-To install the `borril` command and the `borrild` daemon on their own, on Linux or macOS (Intel or ARM64):
+To install the standalone `borril` CLI and `borrild` daemon on Linux or macOS (Intel or ARM64):
 
 ```bash
 curl -fsSL https://borril.com/install.sh | sh
 borril --version
 ```
 
-The installer checks the download against `SHA256SUMS` and puts both in `~/.local/bin`. It also sets up tab completion for bash and fish. If that directory is missing from your `PATH`, follow the printed instructions.
+The installer verifies the download against `SHA256SUMS`, installs both binaries into `~/.local/bin`, and configures shell completions for bash and fish. If `~/.local/bin` isn't on your `PATH`, follow the instructions printed at the end.
 
 <Accordions>
 <Accordion title="Installer options">
 
-The script needs `curl`, `tar`, `awk` and either `sha256sum` or `shasum`. Pass options after `sh -s --`.
+Requires `curl`, `tar`, `awk`, and either `sha256sum` or `shasum`. Pass flags after `sh -s --`.
 
 ```bash
 curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0
@@ -197,55 +195,55 @@ curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0
 
 | Option | Environment variable | Meaning |
 | --- | --- | --- |
-| `--release TAG` | `BORRIL_RELEASE` | Install exactly this release, such as `v0.3.0`. |
-| `--channel stable\|main` | `BORRIL_CHANNEL` | `stable` (the default) is the newest release. `main` is the newest development build. |
-| `--prefix DIR` | `BORRIL_PREFIX` | Where the commands go. Defaults to `~/.local/bin`. |
-| `--repo OWNER/NAME` | `BORRIL_REPO` | Download from another GitHub repository. |
+| `--release TAG` | `BORRIL_RELEASE` | Install a specific release tag, such as `v0.3.0`. |
+| `--channel stable\|main` | `BORRIL_CHANNEL` | `stable` (default) installs the latest release; `main` installs the latest development build. |
+| `--prefix DIR` | `BORRIL_PREFIX` | Installation directory. Defaults to `~/.local/bin`. |
+| `--repo OWNER/NAME` | `BORRIL_REPO` | Download releases from a different GitHub repository. |
 | `--project DIR` | — | Also add the matching `borril` package to a uv project. |
-| `--python PATH` | — | Also install the SDK into a virtual environment, using the daemon in `~/.local/bin`. |
+| `--python PATH` | — | Also install the Python SDK into a virtual environment, pointing it at the daemon in `~/.local/bin`. |
 
 </Accordion>
 </Accordions>
 
 ## Container image
 
-To run the daemon in a container, pull the `borrild` image. It is tagged `0.3.0` and `latest`:
+To run `borrild` in Docker or another container runtime, pull the official image (tagged `0.3.0` and `latest`):
 
 ```bash
 docker pull ghcr.io/tsurgcom/borrild:0.3.0
 ```
 
-The image runs `borrild` in the production profile and serves a Unix socket at `/run/borril/borril.sock`. It keeps no database until you configure one. [Deploy borrild](/docs/guides/deployment) shows a complete setup.
+The image starts `borrild` in the production profile and listens on `/run/borril/borril.sock`. You'll need to mount or configure a database before running it. See [Deploy borrild](/docs/guides/deployment) for a full example.
 
 ## API keys
 
-Your app and the `borril` command get their keys in different ways.
+Your application and the `borril` CLI read API keys from different places.
 
 ### SDKs and `borrild`
 
-Your app reads the provider's key from an environment variable, such as `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `OPENROUTER_API_KEY`. Set it in the shell that runs the app, or for a `borrild` you start yourself, in the daemon's environment:
+The SDKs and `borrild` read provider keys from standard environment variables like `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, or `OPENROUTER_API_KEY`. Export them in the shell running your app, or in the daemon's environment if you manage `borrild` separately:
 
 ```bash
 export OPENAI_API_KEY=sk-...
 ```
 
-For local servers and custom catalogs, see [Models and providers](/docs/guides/models-and-providers).
+For local model servers and custom catalogs, see [Models and providers](/docs/guides/models-and-providers).
 
 ### `borril` command
 
-The `borril` command reads provider keys only from its own credential store, never from environment variables. Store the key for your model's provider; `borril connect` reads it from standard input without echoing it:
+The `borril` CLI never reads API keys from environment variables; it uses its own credential store instead. Run `borril connect` to store a key (input is read from stdin without echoing):
 
 ```bash
 borril connect openai
 ```
 
-`borril chat` and `borril agent` use `anthropic/claude-sonnet-5-5` unless you choose another model, so with an OpenAI key pass `--model openai/gpt-6.3-astra`, or for `borril agent` set `[agent] model = "openai/gpt-6.3-astra"` in `~/.config/borril/borril.toml`.
+By default, `borril chat` and `borril agent` use `anthropic/claude-sonnet-5-5`. If you're using OpenAI, pass `--model openai/gpt-6.3-astra`, or set `[agent] model = "openai/gpt-6.3-astra"` in `~/.config/borril/borril.toml` for `borril agent`.
 
-The key goes into your OS keychain. When no keychain answers, it goes into a private file in Borril's data folder. See [`borril connect`](/docs/cli/connect).
+Keys are saved in your OS keychain, falling back to a private file in Borril's data directory if no keychain is available. See [`borril connect`](/docs/cli/connect).
 
 ## Checking your setup
 
-`borril doctor` checks what the `borril` command needs: Python and Node.js with their SDKs, the providers that have credentials, the database, the profile and the sandbox. It names credentials and never shows their values:
+Run `borril doctor` to inspect your environment: Python and Node.js SDK versions, configured providers, database state, active profile, and sandbox availability. It shows which credentials exist without ever printing their values:
 
 ```bash
 borril doctor
@@ -270,11 +268,11 @@ providers
   ...
 ```
 
-When something needs attention, the output ends with a `problems` list. Each line is marked `warn` or `fail` and says what to change. When a check fails, `borril doctor` exits with status 1.
+If anything needs attention, `borril doctor` prints a `problems` section at the bottom, marking each item `warn` or `fail` with a suggested fix, and exits with status 1 on any failure.
 
-Doctor looks for keys only in the command's credential store. If you use only an SDK, ignore its problems about providers and about `OPENAI_API_KEY` in the environment.
+Because `doctor` only checks the CLI's credential store, SDK-only users can ignore warnings about missing CLI providers or `OPENAI_API_KEY` in the environment.
 
-[`borril doctor`](/docs/cli/doctor) explains every check.
+See [`borril doctor`](/docs/cli/doctor) for details on every check.
 
 ## Uninstalling
 
@@ -286,24 +284,24 @@ To remove the SDK from your project, run `uv remove borril` or `pip uninstall bo
 
 <Language only="typescript">
 
-To remove the SDK from your project, run `npm uninstall borril`, with the platform package if you installed it from a release: `npm uninstall borril @borril/linux-x64`.
+To remove the SDK from your project, run `npm uninstall borril` (plus the platform package if you installed from a release, e.g. `npm uninstall borril @borril/linux-x64`).
 
 </Language>
 
-If you used the installer, run `uninstall.sh`. It removes exactly the files the installer recorded, and keeps your data:
+If you used the shell installer, run `uninstall.sh`. It removes only the files the installer placed and leaves your data untouched:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Tsurgcom/borril/release/scripts/uninstall.sh | sh
 ```
 
-To delete Borril's data directories too (`$BORRIL_HOME`, `~/.local/share/borril` and `~/.config/borril`), add `--purge`. The script lists what it will delete and asks first, unless you also pass `--yes`:
+Pass `--purge` to also delete Borril's data directories (`$BORRIL_HOME`, `~/.local/share/borril`, and `~/.config/borril`). It lists everything it's about to remove and prompts for confirmation unless you also pass `--yes`:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Tsurgcom/borril/release/scripts/uninstall.sh | sh -s -- --purge
 ```
 
 <Callout type="warn">
-  `--purge` deletes conversations kept by `borril chat` and `borril agent`. When `BORRIL_HOME` is set, agent files keep their `NAME.borril.db` databases in it, so `--purge` deletes those too and lists each one before it asks.
+  `--purge` deletes conversations stored by `borril chat` and `borril agent`. If `BORRIL_HOME` is set, agent files store their `NAME.borril.db` databases there too, so `--purge` will list and delete those as well.
 
-  Databases you created yourself, such as `support.db`, and `NAME.borril.db` files beside your agent files are never touched.
+  Databases you created explicitly (such as `support.db`) and `NAME.borril.db` files located next to your agent files are never touched.
 </Callout>

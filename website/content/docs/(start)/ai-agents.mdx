@@ -1,27 +1,27 @@
 ---
 title: Use Borril with AI coding agents
-description: Give Claude Code, Codex and other coding agents the Borril skill, the docs MCP server and plain-text docs so they write correct Borril code.
+description: Give Claude Code, Codex, and other coding agents the Borril skill, the docs MCP server, and Markdown docs so they write accurate Borril code.
 ---
 
 ## Borril skill
 
-Install the skill so your coding agent writes Borril code from the current API:
+Install the Borril skill so your coding agent knows the current API:
 
 ```bash
 npx skills add Tsurgcom/Borril
 ```
 
-Add `-g` to install it for all your projects. After you upgrade Borril, run `npx skills update borril`.
+Pass `-g` to install it globally across all your projects. After upgrading Borril, run `npx skills update borril` to keep it in sync.
 
 ## Docs MCP server
 
-Connect the MCP server to let the agent search these docs and read any page:
+Add the docs MCP server so your coding agent can search and read any documentation page directly:
 
 ```bash
 claude mcp add --transport http borril-docs https://borril.com/api/mcp
 ```
 
-Other tools take the URL in their MCP config:
+For other editors and tools, add the URL to your MCP config:
 
 ```json title=".cursor/mcp.json"
 {
@@ -35,7 +35,7 @@ Other tools take the URL in their MCP config:
 
 ## Plain-text docs
 
-Add `.md` to any page URL to get it as Markdown. `llms.txt` lists every page, and `llms-full.txt` holds all of them in one file:
+Append `.md` to any docs URL to fetch it as raw Markdown. `llms.txt` is an index of every page, and `llms-full.txt` bundles the entire site into one file:
 
 ```text
 https://borril.com/docs/quickstart.md
@@ -43,7 +43,7 @@ https://borril.com/llms.txt
 https://borril.com/llms-full.txt
 ```
 
-These contain every language. Put `python`, `typescript` or `rust` in front of the path to get one, with links to other pages in the same language:
+By default, these include every language. Prefix the path with `python`, `typescript`, or `rust` to get a single-language version with matching links:
 
 ```text
 https://borril.com/typescript/docs/quickstart.md

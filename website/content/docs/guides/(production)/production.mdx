@@ -1,14 +1,14 @@
 ---
 title: Run Borril in production
-description: Switch to the production profile, set limits and spend caps, and fix the startup checks it makes.
+description: Switch to the production profile, configure spend caps and limits, and satisfy startup safety checks.
 ---
 
-Borril has two profiles:
+Borril ships with two configuration profiles:
 
-- `development`, the default, has generous limits and needs no setup.
-- `production` caps what one turn and one user can spend, logs JSON, and refuses what it can't run safely. The daemon won't start on an in-memory database, and an agent whose model has no credentials fails to register.
+- **`development`** (default): relaxed limits and minimal setup for local work.
+- **`production`**: enforces per-turn and per-user spend caps, emits structured JSON logs, and refuses unsafe configurations at startup (such as an in-memory database or an agent whose provider has no credentials).
 
-Borril never guesses the profile, so start the daemon with it:
+Borril doesn't guess your environment, so opt into production explicitly when starting the daemon:
 
 ```bash
 borrild --profile production --config /etc/borril/borril.toml
@@ -16,72 +16,72 @@ borrild --profile production --config /etc/borril/borril.toml
 
 ## Choosing the profile
 
-Borril takes the first of these that is set:
+Borril checks these sources in order and uses the first one set:
 
 1. `borrild --profile production`
 2. The `BORRIL_PROFILE` environment variable
-3. `profile = "production"` in the config file
-4. `development`
+3. `profile = "production"` in your config file
+4. `development` (default)
 
 <Language only="python typescript">
 
-If the SDK starts the daemon for you, pass `Profile.PRODUCTION` as the `profile` of `Agent`. It counts as the flag.
+When the SDK spawns `borrild` for you, passing `profile=Profile.PRODUCTION` (or `profile: Profile.PRODUCTION`) to `Agent` acts like passing `--profile`.
 
 </Language>
 
 <Language only="rust">
 
-A Rust host that embeds the runtime calls `RuntimeBuilder::profile(Profile::Production)`. The builder doesn't read `BORRIL_PROFILE` itself. Call `borril_runtime::resolve_profile` if you want the environment to decide.
+Embedded Rust apps pass `RuntimeBuilder::profile(Profile::Production)`. The builder doesn't read `BORRIL_PROFILE` automatically; call `borril_runtime::resolve_profile` if you want environment-based selection.
 
 </Language>
 
 ## Differences between the profiles
 
-| | development | production |
+| Setting | `development` | `production` |
 | --- | --- | --- |
-| Limits | generous, see below | tight, see below |
-| Database | anything, including `:memory:` | a file or Postgres, never `:memory:` |
-| Sandbox directory | a temporary one is fine | a lasting one (`--sandbox-root`), or the sandbox off |
-| Older database schema | backed up and upgraded on open | refused until you run `borrild upgrade` |
-| Models | checked when a turn calls them | checked when an agent registers |
-| `allow_all` permission mode | allowed | refused unless confirmed |
-| Log format | text | JSON |
+| Limits | Relaxed (see below) | Tight (see below) |
+| Database | Anything, including `:memory:` | Persistent SQLite file or Postgres (never `:memory:`) |
+| Sandbox directory | Temporary directory allowed | Persistent directory (`--sandbox-root`) or sandbox disabled |
+| Older database schema | Backed up and upgraded automatically | Rejected until you run `borrild upgrade` |
+| Models | Validated on first call | Validated when the agent registers |
+| `allow_all` permission mode | Allowed | Rejected unless explicitly confirmed |
+| Log format | Human-readable text | Structured JSON |
 
 ## Limits
 
 ### Default limits
 
-Every limit has a built-in value in each profile:
+Every limit has a built-in default per profile:
 
-| Limit | Config key | development | production |
+| Limit | Config key | `development` | `production` |
 | --- | --- | --- | --- |
-| Model calls in one turn | `max_steps_per_turn` | unlimited | 50 |
-| Spend of one turn, whole subagent tree | `max_turn_spend_usd` | $15 | $3 |
-| Spend of one user, rolling 24 hours | `daily_spend_per_user_usd` | unlimited | $5 |
-| Subagent nesting depth (0 to 8, or unlimited) | `max_subagent_depth` | 3 | 3 |
-| Subagents running at once under one root session (at least 1) | `max_concurrent_subagents` | 8 | 3 |
-| Model calls in a turn's subagent tree | `max_turn_model_calls` | 2 × steps per turn | 100 |
-| Share of a limit at which agents are told to finish | `wrap_up_warning_at` | 0.8 | 0.8 |
-| Extra spend to wrap up after the turn cap | `wrap_up_allowance_usd` | $10 | $2.50 |
-| Extra model calls to wrap up after the step limit | `wrap_up_steps` | 3 | 3 |
-| Tell the model dollar amounts in wrap-up notices | `wrap_up_notice_amounts` | false | false |
-| Context size at which a model switch asks first | `switch_confirm_context_tokens` | 100,000 tokens | 100,000 tokens |
+| Model calls per turn | `max_steps_per_turn` | unlimited | 50 |
+| Spend per turn (including subagents) | `max_turn_spend_usd` | $15 | $3 |
+| Spend per user (rolling 24 hours) | `daily_spend_per_user_usd` | unlimited | $5 |
+| Max subagent nesting depth (`0` to `8`, or `unlimited`) | `max_subagent_depth` | 3 | 3 |
+| Concurrent subagents per root session (minimum `1`) | `max_concurrent_subagents` | 8 | 3 |
+| Total model calls across a turn's subagent tree | `max_turn_model_calls` | 2 × steps per turn | 100 |
+| Limit fraction that triggers a wrap-up warning | `wrap_up_warning_at` | 0.8 | 0.8 |
+| Extra spend buffer for wrapping up | `wrap_up_allowance_usd` | $10 | $2.50 |
+| Extra model calls for wrapping up | `wrap_up_steps` | 3 | 3 |
+| Include dollar figures in wrap-up notices | `wrap_up_notice_amounts` | false | false |
+| Uncached context size that triggers model-switch confirmation | `switch_confirm_context_tokens` | 100,000 tokens | 100,000 tokens |
 
-A turn never spends more than `max_turn_spend_usd + wrap_up_allowance_usd`: $5.50 in production.
+A single turn can never exceed `max_turn_spend_usd + wrap_up_allowance_usd` ($5.50 under default production settings):
 
-- Before each model call, the runtime reserves the call's worst-case cost against that ceiling, so concurrent subagents can't overshoot it together.
-- A turn that reaches its cap gets a short wrap-up within the allowance and ends with `budget_exhausted` set on its reply. [Turns](/docs/concepts/turns) explains the wrap-up.
+- Before each model call, the runtime reserves that call's worst-case cost against the ceiling so parallel subagents can't overshoot it together.
+- When a turn hits its cap, it gets a short wrap-up pass within the allowance and returns with `budget_exhausted` set. See [Turns](/docs/concepts/turns) for details.
 
 ### Setting a limit
 
-Borril resolves each limit from four layers, lowest first. The last one set wins.
+Limits resolve through four layers, with higher layers overriding lower ones:
 
-1. The profile's built-in value
-2. The config file, in a `[production.limits]` or `[development.limits]` table
-3. `borrild` flags, such as `--max-turn-spend-usd 5`, or `RuntimeBuilder::limit` in Rust
-4. The agent's own setting
+1. Profile defaults
+2. Config file (`[production.limits]` or `[development.limits]`)
+3. `borrild` CLI flags (like `--max-turn-spend-usd 5`) or `RuntimeBuilder::limit` in Rust
+4. Per-agent settings in code
 
-Keep deployment-wide limits in the config file:
+Put fleet-wide defaults in your config file:
 
 ```toml title="/etc/borril/borril.toml"
 profile = "production"
@@ -92,13 +92,13 @@ max_turn_spend_usd = 5
 daily_spend_per_user_usd = 20
 ```
 
-Override one for a single daemon with a flag:
+Override a setting for a single daemon with CLI flags:
 
 ```bash
 borrild --config /etc/borril/borril.toml --max-steps-per-turn 100
 ```
 
-An agent's own setting always wins, because the person who wrote the agent knows what it needs:
+An agent's own settings always take precedence so individual agents can request the budget they need:
 
 ```python tab="Python"
 from borril import UNLIMITED, Agent
@@ -139,37 +139,35 @@ let agent = AgentDef::new("release-notes")
 
 ### Unset, unlimited or a value
 
-A limit has three states:
+Every limit has three possible states:
 
-- **Unset**: the profile fills it in when the agent registers. The same code gets development limits on a laptop and production caps in production.
-- **Unlimited**: explicitly no cap, even in production.
-- **A value**: that cap.
+- **Unset:** Inherits from the active profile when the agent registers, so the same code gets relaxed limits locally and strict caps in production.
+- **Unlimited:** Explicitly removes the cap, even in production.
+- **Value:** Enforces that exact cap.
 
 <Language only="python">
 
-`None` leaves a limit unset, and `UNLIMITED` lifts it. Money is in dollars.
+Use `None` for unset and `UNLIMITED` to disable a cap. Monetary limits are in USD.
 
 </Language>
 
 <Language only="typescript">
 
-Leave a limit out, or pass `null`, to keep it unset. `UNLIMITED` lifts it. Money is in dollars.
+Omit a limit (or pass `null`) to leave it unset, and use `UNLIMITED` to disable a cap. Monetary limits are in USD.
 
 </Language>
 
 <Language only="rust">
 
-The states are `Limit::Unset`, `Limit::Unlimited` and `Limit::At`. Money is in micro-dollars: `Limit::At(3_000_000)` is $3.
+Use `Limit::Unset`, `Limit::Unlimited`, or `Limit::At(...)`. Monetary limits are in micro-dollars (e.g., `Limit::At(3_000_000)` is $3).
 
 </Language>
 
-In the config file and in flags, `"unlimited"` lifts a limit, and money is in dollars.
-
-`max_concurrent_subagents` and the wrap-up settings take no `"unlimited"`. `wrap_up_allowance_usd = 0` stops a turn strictly at its spend cap.
+In config files and CLI flags, use `"unlimited"` to lift a cap, and specify dollar amounts directly. Note that `max_concurrent_subagents` and the wrap-up settings don't accept `"unlimited"`. Setting `wrap_up_allowance_usd = 0` enforces a hard stop right at the turn spend cap.
 
 ### Config file errors
 
-The config file is strict, so a typo can't silently remove a cap. An unknown key, a wrong type or an out-of-range value stops `borrild` at startup with a message that names the key:
+Config parsing is strict so a typo can't silently disable a safety cap. Unknown keys, wrong types, or out-of-range values stop `borrild` at startup with an error naming the offending key:
 
 ```text title="Output"
 config file /etc/borril/borril.toml: unknown key 'production.limits.max_step_per_turn'; expected one of max_steps_per_turn, max_turn_spend_usd, daily_spend_per_user_usd, …
@@ -177,30 +175,30 @@ config file /etc/borril/borril.toml: unknown key 'production.limits.max_step_per
 
 ## Daily spend per user
 
-The daily cap counts everything one user spent in the last 24 hours:
+The daily cap tracks total spend per user over a rolling 24-hour window:
 
-- The user is the session key, such as `user-42`, across every agent the database holds.
-- The count includes subagents, scheduled turns and proactive wakes.
-- The window rolls, so a user's allowance comes back gradually instead of all at once at midnight.
-- Spend keeps counting after a subagent is discarded or a session is deleted. Only deleting the user's data clears it.
+- Users are identified by session key (like `user-42`) across every agent in the database.
+- The total includes subagents, scheduled runs, and proactive wakes.
+- Because the window rolls continuously, a user's budget recovers gradually instead of resetting all at once at midnight.
+- Spend remains counted even if a subagent finishes or a session is deleted; only erasing the user's data clears it.
 
 ### Users over the cap
 
-When a user is over the cap, Borril refuses their new turns:
+Once a user hits their daily cap, Borril rejects new turns for that user:
 
-- A turn already running finishes under its own per-turn cap.
-- A one-off schedule that comes due meanwhile waits, and fires once the cap allows it.
-- A repeating schedule skips that firing.
+- Any turn already in progress finishes under its own per-turn cap.
+- Due one-off schedules pause and fire automatically once the user has budget again.
+- Repeating schedules skip that occurrence.
 
 <Language only="python typescript">
 
-Catch `BorrilDailyLimitError` and show its message to the user:
+Catch `BorrilDailyLimitError` and surface its user-friendly message directly:
 
 </Language>
 
 <Language only="rust">
 
-A refused turn returns `RuntimeError::DailySpendLimitReached`. Its message is written for the user.
+Rejected turns return `RuntimeError::DailySpendLimitReached` with a user-facing message.
 
 </Language>
 
@@ -231,7 +229,7 @@ daily limit reached for user 'user-42': spent $5.20 of $5 in the last 24 hours, 
 
 ### Per-user caps
 
-Give a user a different cap, such as for a paid tier. The third call below removes an override, so the configured limit applies to that user again:
+You can override the daily cap for individual users (for example, on paid plans). Passing `None` / `null` removes the override so the user falls back to the configured default:
 
 ```python tab="Python"
 from borril import UNLIMITED
@@ -265,37 +263,37 @@ runtime.set_daily_spend_cap("user-42", None).await?;
 let spend = runtime.daily_spend("user-42").await?;
 ```
 
-The override is stored in the database, survives restarts, and is removed when you delete the user's data.
+Overrides are stored in the database, survive restarts, and are cleaned up if you erase the user's data.
 
 ## Startup checks
 
-Production checks at startup, and again each time an agent registers, for problems development would only find in the middle of a turn. Each refusal names the setting to change:
+The production profile validates everything at startup and again when each agent registers, catching misconfigurations early instead of mid-turn. Every rejection tells you which setting to fix:
 
-| Refused | Message | Fix |
+| Rejected condition | Error message | Fix |
 | --- | --- | --- |
-| No database | `the production profile needs a durable database: pass --db PATH or --db postgres://URL` | Set `--db`, `[daemon] db` or `BORRIL_DB`. |
-| `:memory:` database | `the production profile needs a durable database, not :memory:: …` | Use a file or Postgres. |
-| Temporary sandbox directory | `the production profile needs a lasting sandbox directory: pass --sandbox-root DIR, or turn the sandbox off with --no-sandbox; …` | Set `sandbox_root`, or `sandbox = false`. |
-| Database with an older schema | `… has schema N and this build uses M; it is not upgraded on open here: run borrild upgrade --db …` | See [Upgrades and backups](/docs/guides/upgrades-and-backups). |
-| A model whose provider has no credentials | `production profile: agent 'support' uses provider 'openai' for its main model, which has no credentials: set OPENAI_API_KEY` | Set the key in the daemon's environment. |
-| A model the catalog doesn't know | `… uses model '…' for its main model, which the model catalog does not know; add it to the catalog` | Add it with a catalog file. |
-| A model with no price while a spend cap is set | `… has a spend cap, but its main model '…' has no price, so the cap could never fire; …` | Add pricing, or set the spend limits to `unlimited`. |
-| A switchable model with no price | `… can be switched to '…', which has no price, …` | Add pricing, or remove it from the switchable models. |
-| The `allow_all` permission mode | `production profile: the allow_all permission mode runs every tool call without asking or judging; confirm it with --confirm-allow-all, …` | Confirm it, or use another mode. |
+| No database configured | `the production profile needs a durable database: pass --db PATH or --db postgres://URL` | Set `--db`, `[daemon] db`, or `BORRIL_DB`. |
+| `:memory:` database | `the production profile needs a durable database, not :memory:: …` | Use a persistent SQLite file or Postgres. |
+| Temporary sandbox directory | `the production profile needs a lasting sandbox directory: pass --sandbox-root DIR, or turn the sandbox off with --no-sandbox; …` | Set `sandbox_root`, or disable the sandbox (`sandbox = false`). |
+| Outdated database schema | `… has schema N and this build uses M; it is not upgraded on open here: run borrild upgrade --db …` | See [Upgrades and backups](/docs/guides/upgrades-and-backups). |
+| Missing provider credentials | `production profile: agent 'support' uses provider 'openai' for its main model, which has no credentials: set OPENAI_API_KEY` | Export the API key in the daemon's environment. |
+| Unknown catalog model | `… uses model '…' for its main model, which the model catalog does not know; add it to the catalog` | Add the model via a catalog file. |
+| Unpriced model with spend cap enabled | `… has a spend cap, but its main model '…' has no price, so the cap could never fire; …` | Add pricing, or set spend caps to `unlimited`. |
+| Unpriced switchable model | `… can be switched to '…', which has no price, …` | Add pricing, or remove it from `switchable_models`. |
+| Unconfirmed `allow_all` mode | `production profile: the allow_all permission mode runs every tool call without asking or judging; confirm it with --confirm-allow-all, …` | Confirm explicitly, or use another permission mode. |
 
-- The model checks cover every role an agent uses: the main model, the fallback, the utility model, switchable models and the permission judge.
-- A refused registration fails with the message above, as `BorrilRpcError` in the Python and TypeScript SDKs and as `RuntimeError::Validation` in Rust.
-- [Models and providers](/docs/guides/models-and-providers) shows how to add a model and its pricing to the catalog.
+- Model checks validate every role an agent references: primary, fallback, utility, switchable models, and permission judge.
+- Rejected registrations surface as `BorrilRpcError` in Python and TypeScript, and `RuntimeError::Validation` in Rust.
+- See [Models and providers](/docs/guides/models-and-providers) for adding custom models and pricing to the catalog.
 
 <Callout type="warn" title="allow_all">
-`allow_all` runs every tool call without asking a person or the judge. Confirm it with `--confirm-allow-all`, `confirm_allow_all = true` in `[daemon]`, or `RuntimeBuilder::confirm_allow_all(true)` only for agents whose tools can do no harm.
+`allow_all` executes every tool call without asking a human or running the judge. Only enable `--confirm-allow-all` (`confirm_allow_all = true` in `[daemon]`, or `RuntimeBuilder::confirm_allow_all(true)` in Rust) for agents whose tools are safe to run unsupervised.
 
-A session stored in `allow_all` runs as `ask` under an unconfirmed production daemon, so restarting without the confirmation revokes it. Confirming again restores it.
+If a production daemon restarts without that confirmation, any sessions previously saved in `allow_all` automatically downgrade to `ask` until confirmed again.
 </Callout>
 
 ## Checking the setup with `borril doctor`
 
-Use `borril doctor` to see every effective limit and where it came from. Point it at the production config file, profile and database:
+Run `borril doctor` against your production config, profile, and database to inspect every effective limit and where it came from:
 
 ```bash
 borril doctor --config /etc/borril/borril.toml --profile production --db /var/lib/borril/borril.db
@@ -328,7 +326,7 @@ limits (production)
   …
 ```
 
-- It exits 1 when a check fails. Add `--json` for a machine-readable report.
-- Its `providers` section lists the keys stored for the `borril` command, not the daemon's. For those, read `env_providers` in the daemon's [`listening on` line](/docs/guides/deployment#running-the-daemon).
+- Exits with code `1` if any check fails. Pass `--json` for machine-readable output.
+- Note that `providers` checks keys stored for the `borril` CLI, not the daemon's environment variables. To check daemon providers, look at `env_providers` in `borrild`'s [`listening on` startup log](/docs/guides/deployment#running-the-daemon).
 
-[borril doctor](/docs/cli/doctor) explains every line.
+See [`borril doctor`](/docs/cli/doctor) for a full breakdown of every check.

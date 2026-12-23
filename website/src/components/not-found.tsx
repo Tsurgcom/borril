@@ -12,8 +12,7 @@ export function NotFoundContent() {
         Page not found
       </h1>
       <p className="mt-4 max-w-md text-pretty text-fd-muted-foreground">
-        The page you are looking for might have been removed, had its name
-        changed, or is temporarily unavailable.
+        This page doesn’t exist. It may have been moved or removed.
       </p>
       <div className="mt-8 flex flex-wrap items-center justify-center gap-x-6 gap-y-3">
         <Link

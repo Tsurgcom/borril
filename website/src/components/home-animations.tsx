@@ -171,7 +171,7 @@ const workflow = {
     [484, 107, "Report"],
   ],
   summary:
-    "A build triggers parallel reviews of code, tests and dependencies. The three branches join in a release report.",
+    "A build kicks off parallel reviews of code changes, test results, and dependencies, then merges all three into a release report.",
 } as const;
 
 const paths = workflow.traces.map(tracePath);
@@ -358,9 +358,9 @@ export function SessionComparison() {
         />
       </div>
       <figcaption className="sr-only">
-        In this illustration 100 dedicated sandboxes stay running all day.
-        Borril loads up to 88 sessions during the day and lets all 100 hibernate
-        overnight.
+        In this example, 100 dedicated sandboxes stay running all day. Borril
+        keeps up to 88 sessions in memory during peak hours and hibernates all
+        100 overnight.
       </figcaption>
     </figure>
   );

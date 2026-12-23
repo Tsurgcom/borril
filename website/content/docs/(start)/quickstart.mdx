@@ -1,9 +1,9 @@
 ---
 title: Quickstart
-description: Build an agent with one typed tool, talk to it, restart it and see that it remembers the conversation.
+description: Build an agent with a typed tool, chat with it, restart the process, and watch it pick up where it left off.
 ---
 
-The example is a support agent for a small online shop. It has one tool that looks up an order, and a database file that keeps each customer's conversation.
+In this guide, you'll build a support agent for a small online shop. It has one tool to look up an order and a SQLite database that persists each customer's conversation across restarts.
 
 If you use a coding assistant, [install the Borril skill](/docs/ai-agents#borril-skill) before you start.
 
@@ -32,25 +32,25 @@ If you use a coding assistant, [install the Borril skill](/docs/ai-agents#borril
 
 </Language>
 
-Without a key, you can still run the example with [scripted replies](#running-without-an-api-key).
+Don't have an API key handy? You can still run this example using [scripted replies](#running-without-an-api-key).
 
 ## Choosing a model
 
 <ModelSetup>
 
-The examples use OpenAI's `openai/gpt-6.3-astra`. Set the key in the shell that runs your app:
+The examples below use OpenAI's `openai/gpt-6.3-astra`. Export your API key in the shell where you'll run your app:
 
 ```bash
 export OPENAI_API_KEY=sk-...
 ```
 
-For Anthropic, set `ANTHROPIC_API_KEY` and use `anthropic/claude-opus-5-5` as the model:
+To use Anthropic instead, export `ANTHROPIC_API_KEY` and swap the model to `anthropic/claude-opus-5-5`:
 
 ```bash
 export ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-Gemini, DeepSeek, OpenRouter, Groq, Ollama, llama.cpp and vLLM are built in too; [Choose and configure models](/docs/guides/models-and-providers#api-keys) lists their keys. Any other OpenAI- or Anthropic-compatible API works through a [catalog file](/docs/guides/models-and-providers#from-a-catalog-file).
+Gemini, DeepSeek, OpenRouter, Groq, Ollama, llama.cpp, and vLLM are also built in (see [Choose and configure models](/docs/guides/models-and-providers#api-keys) for their environment variables). Any other OpenAI- or Anthropic-compatible API can be added through a [catalog file](/docs/guides/models-and-providers#from-a-catalog-file).
 
 </ModelSetup>
 
@@ -78,7 +78,7 @@ cargo add tokio --features full
 
 <Language only="typescript">
 
-Then install the `borril` package in this folder. It is not on npm yet, so [build it from a checkout or download it from a release](/docs/installation#typescript-sdk).
+Next, install the `borril` package in this folder. Since it isn't on npm yet, [build it from a checkout or download it from a release](/docs/installation#typescript-sdk).
 
 </Language>
 
@@ -218,31 +218,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 <Language only="python">
 
-- **`@tool`** turns the function into a tool. Borril builds its schema from the type hints, and the docstring becomes the description the model reads.
-- **`db`** keeps every conversation in a SQLite file. Without it, everything stays in memory and is forgotten on exit.
-- **`name`** identifies the agent across restarts. Conversations are stored under it, so an agent with a database file must have one.
-- **`agent.ask`** starts Borril's daemon, `borrild`, sends one message and prints the reply as it streams. The session `customer-ana` is Ana's conversation: you choose the key, usually your own user ID.
+- **`@tool`** turns a Python function into a tool. Borril infers its JSON Schema from your type hints and sends the docstring to the model as the tool description.
+- **`db`** persists conversations to a SQLite file. Without it, everything stays in memory and disappears on exit.
+- **`name`** identifies the agent across restarts. Sessions are stored under this name, so any agent using a database file needs one.
+- **`agent.ask`** spawns `borrild`, sends a single message, and streams the reply to stdout. The session key `customer-ana` identifies Ana's conversation; in a real app, you'd pass your own user ID here.
 
 </Language>
 
 <Language only="typescript">
 
-- **`tool`** describes a function to the model. The model reads the `description` and the schema in `params`, and `run` gets checked arguments with matching types.
-- **`db`** keeps every conversation in a SQLite file. Without it, everything stays in memory and is forgotten on exit.
-- **`name`** identifies the agent across restarts. Conversations are stored under it, so an agent with a database file must have one.
-- **`agent.ask`** starts Borril's daemon, `borrild`, sends one message and prints the reply as it streams. The session `customer-ana` is Ana's conversation: you choose the key, usually your own user ID.
+- **`tool`** defines a function the model can call. The model sees `description` and the schema from `params`, and `run` receives validated, typed arguments.
+- **`db`** persists conversations to a SQLite file. Without it, everything stays in memory and disappears on exit.
+- **`name`** identifies the agent across restarts. Sessions are stored under this name, so any agent using a database file needs one.
+- **`agent.ask`** spawns `borrild`, sends a single message, and streams the reply to stdout. The session key `customer-ana` identifies Ana's conversation; in a real app, you'd pass your own user ID here.
 
-For plain JavaScript, name the file `support.js` and leave out `: Record<string, object>`. The rest stays the same.
+For plain JavaScript, name the file `support.js` and drop `: Record<string, object>`. Everything else works identically.
 
 </Language>
 
 <Language only="rust">
 
-- **`tool_fn`** turns the async function into a tool. The `///` comments on `OrderArgs` and its fields become the tool and parameter descriptions the model reads.
-- **`sqlite_file`** keeps every conversation in a SQLite file. Without it, everything stays in memory and is forgotten on exit.
-- **`AgentDef::new("support")`** names the agent. Conversations are stored under this name, so keep it stable across restarts.
-- **`providers_from_catalog`** registers every built-in provider that has credentials in the environment. Without a key for the agent's provider, `build` fails and names the variable to set.
-- **`runtime.session`** picks the agent and the conversation, here Ana's: you choose the key, usually your own user ID. `run` sends one message and waits for the reply.
+- **`tool_fn`** wraps an async function as a tool. The `///` doc comments on `OrderArgs` and its fields become the tool and parameter descriptions sent to the model.
+- **`sqlite_file`** persists conversations to a SQLite file. Without it, everything stays in memory and disappears on exit.
+- **`AgentDef::new("support")`** names the agent. Sessions are stored under this name, so keep it stable across restarts.
+- **`providers_from_catalog`** automatically registers every built-in provider that has credentials in the environment. If the key for your agent's provider is missing, `build` returns an error telling you which variable to set.
+- **`runtime.session`** selects the agent and session key (usually your own user ID). `run` sends a message and waits for the full reply.
 
 </Language>
 
@@ -278,11 +278,11 @@ Hi Ana, order 1042 shipped with DHL and should arrive on Thursday.
 Hi Ana, order 1042 has shipped and should arrive on Thursday.
 ```
 
-The model writes its own words, so your reply will differ. The tool result is the same every time.
+The exact wording will vary from run to run, but the tool output is identical every time.
 
 ## Restarting
 
-The program has exited, and nothing is running. Start it again with a question that only makes sense if the agent remembers:
+Now that the process has exited, nothing is running in memory. Run the script again with a follow-up that only makes sense if the agent remembers the previous turn:
 
 ```bash tab="Python"
 uv run support.py "What was my name, and which order did I ask about?"
@@ -300,21 +300,21 @@ cargo run -q -- "What was my name, and which order did I ask about?"
 You're Ana, and you asked about order 1042, which is on its way and due Thursday.
 ```
 
-The new process opened `support.db`, found the session `customer-ana` of the agent `support`, and loaded its history before the turn. A different key, such as `customer-ben`, would start an empty conversation.
+The fresh process opened `support.db`, loaded session `customer-ana` for the `support` agent, and resumed the conversation. Passing a different session key, like `customer-ben`, would start a clean conversation.
 
 ### Reading the history
 
-The `borril` command reads the same file without changing it.
+You can inspect the same database with the `borril` CLI without modifying it.
 
 <Language only="typescript">
 
-If you installed the SDK from a checkout, run `/path/to/borril/target/release/borril` instead of `npx borril`.
+If you installed the SDK from a local checkout, run `/path/to/borril/target/release/borril` instead of `npx borril`.
 
 </Language>
 
 <Language only="rust">
 
-Get it with the [installer](/docs/installation#command-line).
+Install the CLI using the [installer](/docs/installation#command-line).
 
 </Language>
 
@@ -339,17 +339,17 @@ agent: You're Ana, and you asked about order 1042, which is on its way and due T
 
 ## Running without an API key
 
-A scripted model plays back fixed replies, while tools, sessions and the database stay real. Every run starts the script again, so it always answers the first question:
+A scripted provider plays back canned responses while your tools, sessions, and database still run for real. Each run replays the script from the beginning, so it works for testing the first question:
 
 <Language only="python typescript">
 
-Import `ProviderSpec` from `borril` and replace the agent's `model`:
+Import `ProviderSpec` from `borril` and swap out the agent's `model`:
 
 </Language>
 
 <Language only="rust">
 
-Add the crate with `cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.0 borril-providers`, set the agent's model to `scripted/support`, and replace `.providers_from_catalog()`:
+Add `borril-providers` (`cargo add --git https://github.com/Tsurgcom/borril.git --tag v0.3.0 borril-providers`), set the agent's model to `scripted/support`, and replace `.providers_from_catalog()`:
 
 </Language>
 

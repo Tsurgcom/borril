@@ -1,19 +1,19 @@
 ---
 title: Long conversations
-description: Memory use with up to 500,000 tokens of history per agent.
+description: Memory usage with up to 500,000 tokens of conversation history per agent.
 ---
 
 <LineChart chart="context" />
 
-These tests raised the compaction limit. By default, Borril [compacts](/docs/concepts/prompts-and-context#compaction) a conversation at 128,000 tokens.
+For these benchmarks we raised the compaction threshold. By default, Borril [compacts](/docs/concepts/prompts-and-context#compaction) conversations once they reach 128,000 tokens.
 
 ## Heavier histories
 
-The chart shows large messages and a provider that needs only the new ones, like OpenAI. At 500,000 tokens, plan for more memory in these cases:
+The chart above uses large messages with a provider like OpenAI that only needs new turns sent incrementally. At 500,000 tokens, expect higher memory usage in these cases:
 
 | Case | Memory per agent |
 | --- | ---: |
-| The provider needs the whole history on every call | 6.6 MiB |
-| The same, with a history of many small messages | 12.1 MiB |
+| The provider requires the full history on every call | 6.6 MiB |
+| Same as above, with many small messages | 12.1 MiB |
 
-Resending the history also adds about 2 MB of network traffic to each model call.
+Resending the full history also adds roughly 2 MB of network traffic to every model call.

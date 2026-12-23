@@ -1,44 +1,44 @@
 ---
 title: Compared with other tools
-description: When to choose Borril, and when to choose LangGraph, the OpenAI Agents SDK, Temporal, Pydantic AI or eve.
+description: When to pick Borril vs. LangGraph, the OpenAI Agents SDK, Temporal, Pydantic AI, or eve.
 ---
 
-Most agent tools can save a conversation. They differ in what happens to a tool call that was running when the process died: run it again and risk a double refund, or stop and have someone check.
+Most agent frameworks can persist a conversation. Where they differ is what happens if the process crashes while a tool call is running: retry it automatically (risking a duplicate refund), or stop and let your code verify what happened.
 
-| Tool | A tool call cut off by a crash |
+| Tool | If a crash interrupts a tool call |
 | --- | --- |
-| Borril | Not run again. The turn ends with `RecoveryRequired` and your app decides. |
-| eve | Not run again if its start was recorded. The model sees that the call may have taken effect and decides whether to repeat it. |
-| Temporal | The activity is retried under its retry policy. |
-| Pydantic AI on a durable engine | The step in flight is retried. |
+| Borril | Never re-executed automatically. The turn ends with `RecoveryRequired` so your app can decide. |
+| eve | Skipped if its start was logged. The model is told the call may have run and decides whether to retry. |
+| Temporal | The activity is retried according to its retry policy. |
+| Pydantic AI on a durable engine | The interrupted step is retried. |
 
 ## LangGraph and the OpenAI Agents SDK
 
-These are libraries for the agent loop. LangGraph saves graph state with a checkpointer, including to SQLite or Postgres. An interrupt waits indefinitely for a person; on resume, the node restarts from its beginning.
+Both are libraries for building the agent loop. LangGraph persists graph state via checkpointers (including SQLite and Postgres); interrupts can wait indefinitely for human input, and resuming restarts the interrupted node from the beginning.
 
-The OpenAI Agents SDK lets you serialize a paused run's state, store it, and resume it later in another process.
+The OpenAI Agents SDK lets you serialize a paused run's state, save it wherever you like, and resume it later in another process.
 
-Choose LangGraph when your agent is a graph of branching steps or cooperating agents. Choose Borril when you would otherwise build the session store, durable approvals, spend caps and recovery rules yourself.
+Pick LangGraph if your agent is best modeled as a graph of branching steps or cooperating agents. Pick Borril if you'd otherwise end up building the session store, durable approvals, spend caps, and crash-recovery rules yourself.
 
 ## Temporal and Pydantic AI on a durable engine
 
-Temporal retries a failed activity automatically and recommends idempotent activities, so retries cause no duplicate side effects.
+Temporal retries failed activities automatically and expects activities to be idempotent so retries don't cause duplicate side effects.
 
-Pydantic AI runs its agents on Temporal, DBOS, Restate and other engines. After a crash, a run replays completed steps from the journal and retries the one in flight.
+Pydantic AI can run agents on top of Temporal, DBOS, Restate, and similar engines. After a crash, the run replays completed steps from its journal and retries whichever step was running.
 
-Choose these when work must finish without a person and your tools are safe to repeat, or when the agent is one step of a larger workflow. Choose Borril when a repeated tool call costs more than a stopped turn.
+Pick one of these when jobs need to finish unattended and your tools are safe to retry, or when the agent is just one step in a larger workflow. Pick Borril when a duplicate tool call is worse than a paused turn.
 
 ## eve
 
-eve, a framework for durable backend agents on Node.js, is the closest to Borril. Both keep sessions across restarts and don't rerun a started tool call blindly.
+eve, a framework for durable Node.js agents, is the closest match to Borril. Both persist sessions across restarts and avoid blindly re-running a tool call that already started.
 
-The difference is who decides next. In eve, the model decides whether to call the tool again, and the docs state that recovery doesn't make external effects exactly-once. Borril stops the turn for your app.
+The difference is who decides what happens next. In eve, the model decides whether to call the tool again, and its docs note that recovery doesn't guarantee exactly-once external effects. Borril stops the turn and hands the decision to your application code.
 
-Choose eve for a Vercel deployment. Choose Borril to embed agents in a Python, Node.js or Rust backend, or when your code, not the model, should decide after a crash.
+Pick eve if you're deploying on Vercel. Pick Borril if you're embedding agents into a Python, Node.js, or Rust backend, or if you want your code rather than the model to handle crash recovery.
 
 ## Sources
 
-Read on 22 December 2026.
+Checked on December 22, 2026.
 
 - LangGraph: [Persistence](https://docs.langchain.com/oss/python/langgraph/persistence), [Interrupts](https://docs.langchain.com/oss/python/langgraph/interrupts)
 - OpenAI Agents SDK: [Human in the loop](https://openai.github.io/openai-agents-python/human_in_the_loop/)

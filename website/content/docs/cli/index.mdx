@@ -1,10 +1,10 @@
 ---
 title: The borril command
-description: What each borril subcommand does, how it picks the user and the database, and what its exit status means.
+description: Overview of every borril subcommand, user and database selection, multi-terminal attaching, and exit codes.
 sidebarTitle: Overview
 ---
 
-Use `borril` to work with Borril agents from a terminal. It is one native binary that links the Borril [runtime](/docs/reference/internals/runtime) directly, so it needs no separate daemon.
+The `borril` CLI lets you run, chat with, and inspect Borril agents directly from your terminal. It's a single native binary with the [runtime](/docs/reference/internals/runtime) built in, so you don't need to start `borrild` separately.
 
 ```bash tab="Python"
 borril connect openai                # store your provider's key, once
@@ -24,11 +24,11 @@ borril agents list support.ts        # what that agent's database holds
 borril doctor                        # check the SDKs, providers, database and sandbox
 ```
 
-An agent file is Python, TypeScript, JavaScript or [JSON](/docs/reference/agent-file), and works the same in every command.
+Agent files can be written in Python, TypeScript, JavaScript, or [JSON](/docs/reference/agent-file), and work the same across every subcommand.
 
 <Language only="rust">
 
-An agent written in Rust runs in your own binary, not from a file. `borril agents` can still read its SQLite database.
+Rust agents compile into your own binary rather than running from a script file, though `borril agents` can still inspect their SQLite databases.
 
 </Language>
 
@@ -36,25 +36,25 @@ An agent written in Rust runs in your own binary, not from a file. `borril agent
 
 | Command | What it does | Page |
 | --- | --- | --- |
-| `borril connect PROVIDER` | Store a model provider's API key for the CLI. | [connect](/docs/cli/connect) |
-| `borril chat` | Talk to the built-in personal agent, which needs no file. | [chat](/docs/cli/chat) |
-| `borril repl FILE` | Chat with an agent defined in a Python, TypeScript, JavaScript or JSON file. | [run and repl](/docs/cli/run-and-repl) |
-| `borril run FILE` | Run one turn of a file agent and exit, for scripts and CI. | [run and repl](/docs/cli/run-and-repl) |
-| `borril agent` | Run the coding agent in the current project. In beta. | [coding agent](/docs/cli/coding-agent) |
-| `borril agents list\|show\|history\|delete` | Inspect the agents a database holds, or delete one. | [agents](/docs/cli/agents) |
-| `borril doctor` | Check the setup, without showing secrets. | [doctor](/docs/cli/doctor) |
-| `borril models update\|reset` | Get new models and prices between releases. | [models](/docs/cli/models) |
-| `borril upgrade` | Update the CLI and daemon, the selected Python SDK and project databases. | [upgrade](/docs/cli/upgrade) |
-| `borril completions SHELL` | Print a shell completion script. | [terminal](/docs/cli/terminal#shell-completions) |
-| `borril help [COMMAND]` | Print help for `borril` or a subcommand. | |
+| `borril connect PROVIDER` | Store a provider API key in the CLI credential store. | [connect](/docs/cli/connect) |
+| `borril chat` | Chat with the built-in personal assistant (no agent file required). | [chat](/docs/cli/chat) |
+| `borril repl FILE` | Start an interactive session with a Python, TypeScript, JavaScript, or JSON agent file. | [run and repl](/docs/cli/run-and-repl) |
+| `borril run FILE` | Run a single turn of an agent file and exit (ideal for scripts and CI). | [run and repl](/docs/cli/run-and-repl) |
+| `borril agent` | Run the coding agent in the current directory (beta). | [coding agent](/docs/cli/coding-agent) |
+| `borril agents list\|show\|history\|delete` | Inspect or delete sessions stored in a database. | [agents](/docs/cli/agents) |
+| `borril doctor` | Verify SDKs, credentials, database state, and sandbox setup without printing secrets. | [doctor](/docs/cli/doctor) |
+| `borril models update\|reset` | Pull updated model definitions and pricing between releases. | [models](/docs/cli/models) |
+| `borril upgrade` | Update `borril`, `borrild`, your Python SDK, and project databases. | [upgrade](/docs/cli/upgrade) |
+| `borril completions SHELL` | Output shell completion scripts. | [terminal](/docs/cli/terminal#shell-completions) |
+| `borril help [COMMAND]` | Show help for `borril` or a specific subcommand. | |
 
-Print the version with `borril --version`, `borril -V` or `borril -v`. Every subcommand has its own `--help`.
+Check the installed version with `borril --version`, `-V`, or `-v`. Every subcommand supports `--help`.
 
 ### Arguments
 
-Each command accepts only its own flags, and a typo gets a suggestion of the nearest name.
+Each subcommand validates its own flags strictly and suggests the closest flag on typos.
 
-Send a one-turn message with `-m`/`--message` or pipe it to stdin. A stray word is a usage error, never a message sent to a persistent agent:
+For one-shot turns, pass your message via `-m` / `--message` or pipe it on stdin. Unexpected positional arguments fail with a usage error instead of accidentally messaging a persistent agent:
 
 ```bash
 borril run support.py hi
@@ -70,23 +70,23 @@ For more information, try '--help'.
 
 ## Users
 
-In the CLI an agent is a definition (an agent file, the personal preset or the coding agent) together with one user. In the runtime the user is the session [key](/docs/concepts/agents-and-sessions).
+In the CLI, a session pairs an agent definition (an agent file, the personal preset, or the coding agent) with a user ID (the runtime's session [key](/docs/concepts/agents-and-sessions)).
 
-Each pair keeps one continuous conversation in a database. Compaction shortens it and nothing restarts it, so every `borril chat` or `borril repl support.py` continues where the last one stopped.
+Each pair maintains one continuous conversation in SQLite. Compaction keeps it within the context window, so every time you run `borril chat` or `borril repl support.py`, you pick up right where you left off.
 
-Choose the user with these flags on `chat`, `repl`, `run` and `agent`:
+Control which user is selected on `chat`, `repl`, `run`, and `agent` with these flags:
 
 | Flag | Effect |
 | --- | --- |
-| `--user ID` | Open this user's agent. The default is your login name, from `USER`, else `LOGNAME`. |
-| `--write` | Allow sending to a user other than your login name. |
-| `--temp` | Keep nothing: run in memory and leave no database. Needs no `--write`. |
+| `--user ID` | Open that user's session. Defaults to your OS username (`USER`, falling back to `LOGNAME`). |
+| `--write` | Allow writing to a user other than your own OS username. |
+| `--temp` | Run entirely in memory without reading or writing a database (doesn't require `--write`). |
 
 ### Other users' agents
 
-Open an end user's conversation with `--user` to debug it. Anyone can read another user's agent, but writing to it needs `--write`, so a mistyped `--user` can't put words into it.
+Pass `--user` to inspect a customer's or teammate's conversation when debugging. Reading another user's session is always allowed, while sending messages requires `--write` so a mistyped `--user` can't accidentally post into someone else's chat.
 
-Without `--write`, `repl`, `chat` and `agent` in a terminal open that agent read-only, and `run`, `chat -m` and `agent -m` exit with status 2:
+Without `--write`, interactive `repl`, `chat`, and `agent` sessions open read-only, while one-shot commands (`run`, `chat -m`, `agent -m`) exit with status 2:
 
 ```bash
 borril run support.py --user bob -m "hi"
@@ -96,53 +96,53 @@ borril run support.py --user bob -m "hi"
 borril: bob is not your login name, so its agent is read-only; pass --write to send to bob's agent
 ```
 
-A read-only view needs no provider credentials and offers only the read commands. It refuses `/connect`, `/clear`, `/plan`, owner-only `agent` flags and project-hook trust prompts.
+Read-only views don't require provider credentials and only expose read commands, blocking `/connect`, `/clear`, `/plan`, owner-only `agent` flags, and project-hook trust prompts.
 
-With `--write`, the terminal header warns that you are writing into someone else's conversation. The same rule covers approvals and `/clear`.
+When you pass `--write`, the terminal header displays a warning reminding you that you're writing into another user's session (this guard also covers approvals and `/clear`).
 
 ### Starting over
 
-Type `/clear` for a new chat. It empties the screen and the model's context, and the agent keeps its memory and notebook.
+Type `/clear` to clear the terminal and reset the model's context while preserving the agent's long-term memory and notebook.
 
-Type `/clear all` to reset the agent. After asking, it deletes the user's conversation, memory, notebook and persisted input history and resets the session's mode and model. The same agent continues empty.
+Type `/clear all` for a full reset. After confirming, it wipes that user's conversation, memory, notebook, and saved input history, and resets the permission mode and model back to defaults.
 
-The CLI has no numbered sessions. The runtime's `/new` and `/fork` are hidden, and there is no `/sessions` or `/resume`.
+The CLI intentionally avoids numbered session lists (`/new`, `/fork`, `/sessions`, and `/resume` aren't exposed).
 
 ## Where data lives
 
-Choose the database with `--db PATH` on every command that takes it, or keep nothing with `--temp`. Otherwise each kind of agent has a default:
+Pass `--db PATH` to pick a specific database file, or `--temp` to keep everything in memory. Otherwise each command uses a sensible default:
 
 | Agent | Default database |
 | --- | --- |
-| `borril chat` | `chat.db` in the data folder |
-| A file agent (`run`, `repl`) | The database the agent names itself, else `STEM.borril.db` beside the file, or `$BORRIL_HOME/STEM.borril.db` when `BORRIL_HOME` is set |
-| `borril agent` | One database per project, under `projects` in the data folder |
+| `borril chat` | `chat.db` in Borril's data directory |
+| File agent (`run`, `repl`) | The database configured inside the agent file, or `STEM.borril.db` next to the file (or `$BORRIL_HOME/STEM.borril.db` if `BORRIL_HOME` is set) |
+| `borril agent` | One database per project under `projects/` in Borril's data directory |
 
-The data folder is `$BORRIL_HOME`, else `$XDG_DATA_HOME/borril`, else `~/.local/share/borril`. [Where data lives](/docs/cli/configuration#where-data-lives) shows its layout and how to keep a throwaway setup apart from your real one.
+Borril's data directory resolves to `$BORRIL_HOME`, then `$XDG_DATA_HOME/borril`, then `~/.local/share/borril`. See [Where data lives](/docs/cli/configuration#where-data-lives) for the directory layout and how to isolate scratch environments.
 
 ## Several terminals
 
-Open an agent that another terminal already has open, and an interactive `chat`, `repl` or `agent` attaches to it instead of failing on the lock.
+If you open an interactive `chat`, `repl`, or `agent` session against a database another terminal already has open, `borril` attaches to that running instance automatically instead of failing on the database lock.
 
-The process that holds a database is its owner, the host. It runs the agent's tools and serves an attach socket beside the database.
+The process holding the database lock is the owner (host): it executes tools and exposes an attach socket next to the database file.
 
-One-turn commands don't attach. They fail at once, so a script never waits behind someone's terminal. See [Attach to a running agent](/docs/cli/attach).
+One-shot commands (`borril run`, `chat -m`, `agent -m`) never attach automatically and fail immediately instead, so scripts never block behind an open terminal. See [Attach to a running agent](/docs/cli/attach).
 
 ## Exit status
 
-`borril run`, and `chat` or `agent` when they run one turn, map the turn's [outcome](/docs/concepts/turns#outcomes) to a fixed exit status:
+`borril run` (and one-shot `chat` or `agent` invocations) map the turn's [outcome](/docs/concepts/turns#outcomes) to predictable exit codes:
 
 | Status | Meaning |
 | --- | --- |
-| `0` | The turn completed. |
-| `1` | The turn failed. `--json` reports its failure `code`. |
-| `2` | Usage or configuration error, such as an unknown flag, a missing file, missing credentials, or another user's agent without `--write`. |
-| `3` | The turn is suspended and waits for a person. Resume it with `--approve` or `--reject`, or answer its question with `--answer` or `--answer-text`. |
-| `130` | Interrupted with Ctrl+C. Borril cancels the turn first. |
-| `129`, `131`, `143` | Stopped by `SIGHUP`, `SIGQUIT` or `SIGTERM`, as sent by `timeout`, `docker stop` or a closed SSH session. Borril cancels the turn as it does for Ctrl+C. |
+| `0` | Turn completed. |
+| `1` | Turn failed (pass `--json` to read the failure `code`). |
+| `2` | Usage or configuration error (unknown flag, missing file, missing API key, or missing `--write`). |
+| `3` | Turn suspended waiting on human input. Resume with `--approve` / `--reject`, or answer with `--answer` / `--answer-text`. |
+| `130` | Interrupted via Ctrl+C (Borril cancels the turn first). |
+| `129`, `131`, `143` | Terminated via `SIGHUP`, `SIGQUIT`, or `SIGTERM` (such as `timeout`, `docker stop`, or a dropped SSH session). Borril cancels the turn cleanly. |
 
-Check for status 3 in a script to tell a suspended turn apart from a failure.
+In shell scripts, check for exit status `3` to distinguish a suspended turn waiting for approval from an error.
 
-A message sent to an agent that already waits for approval isn't sent. `borril` reports the existing suspension with status 3, because the message would otherwise queue behind a decision the caller has not seen.
+If you send a message to an agent that's already suspended on an approval, `borril` won't queue the new message behind a pending decision you haven't seen; instead, it prints the existing suspension and exits with status `3`.
 
-`borril doctor` exits with `1` when a check fails and `0` otherwise.
+`borril doctor` exits with `0` when all checks pass and `1` if any check fails.

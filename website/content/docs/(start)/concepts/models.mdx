@@ -1,69 +1,65 @@
 ---
 title: Models
-description: How Borril names, resolves and prices models, which roles a model plays in an agent, and how a conversation moves to another model.
+description: How Borril addresses, resolves, and prices models, the roles models fill inside an agent, and how sessions switch models safely.
 ---
 
-An agent runs on a model named as `provider/model`, such as `openai/gpt-6.3-astra`.
+Models in Borril are referenced as `provider/model`, such as `openai/gpt-6.3-astra`.
 
-Borril resolves that name through a model catalog, calls the provider through one of its adapters, and records the tokens and cost of every call. To configure providers and keys, see [Models and providers](/docs/guides/models-and-providers).
+Borril resolves each reference through a model catalog, calls the vendor's API via a matching adapter, and tracks token usage and cost on every call. To configure API keys and custom providers, see [Models and providers](/docs/guides/models-and-providers).
 
 ## Model references
 
-A model reference is `provider/model`. The part before the first `/` is the provider id. The rest is the model name within that provider, which may itself contain slashes, as in `openrouter/anthropic/claude-sonnet-5`.
+In `provider/model`, everything before the first `/` is the provider ID, and everything after it is the provider's model ID (which may include additional slashes, such as `openrouter/anthropic/claude-sonnet-5`).
 
-The provider must be one the runtime knows: from the catalog with its API key set, or registered by your host with <Language only="python typescript">a `ProviderSpec`, such as an OpenAI-compatible server on your network</Language><Language only="rust">`RuntimeBuilder::provider`, which takes any `ModelProvider`</Language>. Its id is the prefix you use in model references.
+The provider must be registered in the runtime: either a built-in catalog provider with credentials configured, or a custom provider registered by your host using <Language only="python typescript">`ProviderSpec` (for example, an internal OpenAI-compatible server)</Language><Language only="rust">`RuntimeBuilder::provider`, which accepts any `ModelProvider`</Language>.
 
 ### Built-in providers
 
-| Provider id | API key variable |
+| Provider ID | API key environment variable |
 | --- | --- |
 | `anthropic` | `ANTHROPIC_API_KEY` |
 | `openai` | `OPENAI_API_KEY` |
-| `gemini` | `GEMINI_API_KEY`, `GOOGLE_API_KEY` or `GOOGLE_GENERATIVE_AI_API_KEY` |
+| `gemini` | `GEMINI_API_KEY`, `GOOGLE_API_KEY`, or `GOOGLE_GENERATIVE_AI_API_KEY` |
 | `deepseek` | `DEEPSEEK_API_KEY` |
 | `openrouter` | `OPENROUTER_API_KEY` |
 | `groq` | `GROQ_API_KEY` |
 | `vllm` | `VLLM_API_KEY`, optional (local server) |
-| `ollama`, `llama_cpp` | none (local servers) |
+| `ollama`, `llama_cpp` | None (local servers) |
 
-Your app reads these variables<Language only="rust"> when you call `providers_from_catalog()`</Language>, and so does a `borrild` you start yourself. The `borril` command ignores them and reads keys only from its credential store; store them with [borril connect](/docs/cli/connect).
+Your app<Language only="rust"> (when calling `providers_from_catalog()`)</Language> and standalone `borrild` instances read these environment variables automatically. The `borril` CLI ignores environment variables and reads keys from its credential store instead; see [`borril connect`](/docs/cli/connect).
 
 ## Model catalog
 
-Providers, models, context windows, capabilities and prices come from a JSON catalog, not from code.
+Provider definitions, model IDs, context windows, capabilities, and pricing all live in a JSON catalog rather than compiled code. Only the wire adapters live in Rust, so adding a newly released model or pointing at a local server with custom pricing doesn't require upgrading Borril.
 
-Borril ships a built-in catalog, and only the wire adapters are code, so adding a model, or pointing at a local server with your own prices, needs no new release.
+Each catalog entry specifies:
 
-Each model entry gives:
+- context window size and maximum output tokens,
+- per-million-token pricing (input, output, cache read, and cache write),
+- supported reasoning effort levels,
+- capabilities like tool calling, vision, and prompt caching.
 
-- its context window and maximum output tokens;
-- prices per million tokens: input, output, cache read and cache write;
-- the reasoning efforts it accepts;
-- what it can do, such as tool calls, images or prompt caching.
-
-A model ID that starts with a listed ID, such as a dated snapshot or `gpt-5.2-my-finetune`, takes that entry's limits and price; see [Resolving a model](/docs/reference/model-catalog#resolving-a-model).
-
-A model the catalog doesn't match at all takes its defaults: a 128,000-token window and 16,384 output tokens.
+If a model ID starts with a known catalog ID (such as a dated snapshot or `gpt-5.2-my-finetune`), Borril inherits that entry's limits and pricing. See [Resolving a model](/docs/reference/model-catalog#resolving-a-model). Unknown models fall back to safe defaults: a 128,000-token context window and 16,384 max output tokens.
 
 ### Your own catalog files
 
-Run [`borril models update`](/docs/cli/models) to get models released after your Borril release.
+Run [`borril models update`](/docs/cli/models) to fetch new models and pricing released between Borril versions.
 
-Set `BORRIL_MODELS` to a list of catalog files, separated like `PATH`, to layer them on top of the built-in catalog. Each file overrides fields of the same provider or model and adds new ones.
+You can also point `BORRIL_MODELS` at one or more catalog files (separated like `PATH`) to layer overrides on top of the built-in catalog. Later files override matching fields and add new providers or models.
 
-The [model catalog reference](/docs/reference/model-catalog) describes the format and lists the built-in models.
+See the [model catalog reference](/docs/reference/model-catalog) for the schema and full built-in model list.
 
 ## Model roles
 
-An agent has up to three models:
+An agent can use up to three model roles:
 
 | Role | Used for | Default |
 | --- | --- | --- |
-| Primary | Every turn. | Required. |
-| Utility | The permission judge, and summarizing a transcript when the prompt cache is cold. | The cheap model the catalog names for the primary's provider, such as `openai/gpt-6-luna` for OpenAI, unless the primary costs no more. |
-| Fallback | A turn whose primary model keeps failing. | None. |
+| Primary | Running every turn. | Required. |
+| Utility | Running the permission judge and cold-cache compaction summaries. | The catalog's cheaper model for the primary's provider (e.g., `openai/gpt-6-luna` for OpenAI), unless the primary is already cheaper. |
+| Fallback | Taking over a turn if the primary model fails repeatedly. | None. |
 
-The judge can also have its own model, set with <Language only="python">`judge_model`</Language><Language only="typescript">`judgeModel`</Language><Language only="rust">`BorrilRuntime::set_template_judge_model`</Language>. Borril adds no other hidden model slots, so the cost and behaviour of an agent stay predictable.
+You can also assign a dedicated model for the permission judge via <Language only="python">`judge_model`</Language><Language only="typescript">`judgeModel`</Language><Language only="rust">`BorrilRuntime::set_template_judge_model`</Language>. Borril doesn't add hidden background model calls, so cost and behavior stay predictable.
 
 ```python tab="Python"
 from borril import Agent
@@ -100,23 +96,21 @@ let support = AgentDef::new("support")
 
 ### Retries and fallback
 
-| Failure | What the turn does |
+| Failure | How Borril handles it |
 | --- | --- |
-| A rate limit, an overloaded provider or a network error | Waits and retries, up to three times, with exponential backoff or the delay the provider asked for. |
-| Retries run out, or the provider filters the content | Moves to the fallback model for the rest of the turn. Without a fallback, the turn fails. |
-| An authentication error or an invalid request | Fails at once, because retrying would not help. |
+| Rate limits, provider overload, or transient network errors | Retries up to three times with exponential backoff (respecting `Retry-After` headers when provided). |
+| Exhausted retries or provider content filtering | Switches to the fallback model for the rest of the turn, or fails if no fallback is configured. |
+| Auth errors or invalid requests | Fails immediately without retrying. |
 
-The fallback has its own context window, so Borril measures the context against it. Adapters drop the reasoning another provider wrote and replay their own.
+When falling back, Borril re-checks context size against the fallback model's window, and provider adapters automatically strip incompatible reasoning blocks from other vendors.
 
 ## Switching models
 
-A session can move to another model or reasoning effort while keeping its history. Only the host or the person moves it, through the API, the protocol or the terminal's `/model` and `/effort` commands.
+A session can switch models or reasoning effort mid-conversation without losing its history. Only your host or user can initiate a switch (via the API, wire protocol, or `/model` and `/effort` in the terminal). The model can never switch itself, so prompt injection can't silently escalate costs or route turns to an untested model.
 
-The model can never switch itself, so injected text can't raise the cost of later turns or reach a model the developer never tested.
+Sessions can only switch among models explicitly allowlisted on the agent: the primary, the fallback, and any models in <Language only="python">`switchable_models`</Language><Language only="typescript">`switchableModels`</Language><Language only="rust">`AgentDef::switchable_models`</Language>. If none are listed, a session can only switch back to its default model.
 
-A session can switch only to a model its agent allows: the primary, the fallback and any listed in <Language only="python">`switchable_models`</Language><Language only="typescript">`switchableModels`</Language><Language only="rust">`AgentDef::switchable_models`</Language>. An agent that lists none can only return to its own model.
-
-Be ready for the switch to ask for confirmation when it is expensive:
+Handle `BorrilConfirmationRequired` when switching mid-conversation on a large context:
 
 ```python tab="Python"
 from borril import Agent, BorrilConfirmationRequired
@@ -179,45 +173,43 @@ async fn upgrade(rt: &BorrilRuntime, user_id: &str) -> Result<(), RuntimeError> 
 }
 ```
 
-- <Language only="python rust">`reset_model`</Language><Language only="typescript">`resetModel`</Language> puts the session back on the agent's model and effort.
-- <Language only="python rust">`model_status`</Language><Language only="typescript">`modelStatus`</Language> returns the current model, the agent's model and the models the session may switch to.
-- In production, every model an agent allows needs credentials, a catalog entry and a price.
+- <Language only="python rust">`reset_model`</Language><Language only="typescript">`resetModel`</Language> reverts the session back to the agent's default model and reasoning effort.
+- <Language only="python rust">`model_status`</Language><Language only="typescript">`modelStatus`</Language> returns the active model, the agent's default model, and the allowlisted models the session can switch to.
+- In production, every model an agent can switch to must have valid credentials, a catalog entry, and pricing.
 
 ### What a switch does
 
-- **It takes effect at the next turn.** It waits for a running turn to end and is refused while a turn is suspended on an approval. One turn never mixes two models.
-- **It persists.** The choice is stored with the session and survives restarts. If the agent is registered again without allowing that model, the session goes back to the agent's model.
-- **It measures the context again.** A history over the new model's compaction threshold is compacted before the next turn's first model call. The switch is refused only when the agent doesn't compact and the history exceeds the new window.
-- **It starts the prompt cache cold.** The new model has no cache for this conversation, so the switch reports how many tokens the next turn sends uncached and what that costs.
-- **It asks first when that is expensive.** When the uncached context is at or above `switch_confirm_context_tokens` (100,000 tokens in both profiles), the switch is refused with a confirmation dialog that states the tokens and cost. Nothing changes until the caller repeats the switch with the answer. `unlimited` never asks; `0` asks before every switch.
+- **Applies on the next turn.** Switches wait for an active turn to finish and are rejected while a turn is suspended on an approval, so a single turn never mixes two models.
+- **Persists across restarts.** The selected model is saved with the session. If you later re-register the agent without that model in its allowlist, the session automatically falls back to the agent's default model.
+- **Re-checks the context window.** If history exceeds the new model's compaction threshold, Borril compacts it before the next turn's first call. A switch is only rejected if compaction is disabled and the history won't fit in the new window.
+- **Resets the prompt cache.** Because the new model starts with a cold cache, the switch response reports how many uncached tokens the next turn will send and the estimated cost.
+- **Prompts before an expensive cache miss.** If uncached context meets or exceeds `switch_confirm_context_tokens` (100,000 tokens by default in both profiles), the switch returns a confirmation dialog showing the token count and estimated cost. Nothing changes until you confirm and retry. Set the limit to `unlimited` to skip confirmation, or `0` to confirm every switch.
 
 ### Reasoning effort
 
-Set the effort on the agent with <Language only="python">`reasoning_effort`</Language><Language only="typescript">`reasoningEffort`</Language><Language only="rust">`AgentDef::reasoning_effort`</Language>, or per session with <Language only="python">`session.set_reasoning_effort`</Language><Language only="typescript">`session.setReasoningEffort`</Language><Language only="rust">`BorrilRuntime::set_reasoning_effort`</Language>. A session can only use an effort the catalog lists for its model.
+Configure default reasoning effort on the agent with <Language only="python">`reasoning_effort`</Language><Language only="typescript">`reasoningEffort`</Language><Language only="rust">`AgentDef::reasoning_effort`</Language>, or override it per session with <Language only="python">`session.set_reasoning_effort`</Language><Language only="typescript">`session.setReasoningEffort`</Language><Language only="rust">`BorrilRuntime::set_reasoning_effort`</Language>. Sessions can only pick effort levels listed for the current model in the catalog.
 
-| Effort | Sent to the provider |
+| Effort | Sent to provider |
 | --- | --- |
-| `none` | Reasoning off, or the lowest level. |
-| `low`, `medium`, `high` | The matching level the provider supports. |
-| `max` | The highest level. |
-| `adaptive` | The provider's adaptive mode, or `medium` where there is none. |
+| `none` | Disables reasoning, or picks the lowest level. |
+| `low`, `medium`, `high` | Maps to the provider's corresponding effort level. |
+| `max` | Selects the highest supported level. |
+| `adaptive` | Uses the provider's adaptive mode, falling back to `medium` if unsupported. |
 
 <Language only="python typescript">
 
-An agent created with an effort pins it, and sessions can't change it. Leave it unset if sessions should choose.
+Setting `reasoning_effort` on the agent pins it so sessions can't override it. Leave it unset if you want sessions to adjust effort dynamically.
 
 </Language>
 
-A change of effort alone keeps the cache's prefix, although a provider may drop cached messages when its thinking settings change.
+Changing reasoning effort alone preserves the prompt-cache prefix, though some providers still invalidate their cache when thinking settings change.
 
 ## Usage and cost
 
-Every model call records its token usage: input, output, reasoning, and tokens read from and written to the prompt cache.
+Every model call records input, output, reasoning, cache-read, and cache-write token counts. Borril prices them using the model catalog and reports total usage and USD cost per turn, including calls made by the permission judge, compaction summarizer, subagents, and provider web searches. See [Observability](/docs/guides/observability) for tracking and reporting.
 
-Borril prices them from the catalog, so every turn reports its usage and its cost in US dollars, including the judge, compaction summaries, subagents and searches made through a provider. See [Observability](/docs/guides/observability) for reporting.
-
-Those prices drive the spend limits: per turn, per subagent tree and per user per day. See [Production](/docs/guides/production).
+These same prices enforce per-turn, per-subagent-tree, and per-user daily spend caps. See [Production](/docs/guides/production).
 
 <Callout type="warn">
-A model without a price can't be counted, so production refuses unpriced models when a spend cap is set. For a provider you register, set prices with <Language only="python typescript">the `pricing` of its `ProviderSpec`</Language><Language only="rust">`RuntimeBuilder::pricing`</Language>.
+Because Borril can't enforce spend limits on unpriced models, the production profile rejects agents with unpriced models whenever a spend cap is active. For custom providers, supply pricing via <Language only="python typescript">`ProviderSpec`'s `pricing` option</Language><Language only="rust">`RuntimeBuilder::pricing`</Language>.
 </Callout>

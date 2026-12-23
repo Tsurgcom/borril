@@ -1,6 +1,6 @@
 {
   "title": "Reference",
-  "description": "The SDKs, the daemon, configuration, the wire protocol, releases and how Borril is built",
+  "description": "The SDKs, daemon, configuration, wire protocol, releases, and runtime internals",
   "icon": "Library",
   "root": true,
   "pages": [

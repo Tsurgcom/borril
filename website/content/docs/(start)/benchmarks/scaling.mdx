@@ -1,13 +1,13 @@
 ---
 title: Scaling
-description: How many agents fit on a small server, and what limits them.
+description: How many agents fit on a small server, and what bottlenecks first.
 ---
 
 <LineChart chart="growth" />
 
 ## CPU limits
 
-On four CPU cores, CPU runs out before memory for every harness. The chart shows each one up to the largest test it kept up with, where agents never pause:
+On 4 CPU cores, every harness hits a CPU bottleneck before running out of memory. The chart plots each harness up to the largest continuous workload it could keep up with (zero idle time between turns):
 
 | Harness | Agents | Median turn |
 | --- | ---: | ---: |
@@ -17,16 +17,16 @@ On four CPU cores, CPU runs out before memory for every harness. The chart shows
 | Pi Durable | 400 | 17.9 s |
 | `eve` | 100 | 19.9 s |
 
-With few agents, a turn takes about 14 s. A harness keeps up while a typical turn takes at most 29 s. Borril just missed that at 2,600 agents, with 29.8 s.
+At low concurrency, a turn takes around 14 s. We consider a harness keeping up as long as median turn time stays at or under 29 s. Borril just missed that cutoff at 2,600 agents (29.8 s).
 
-Pi Durable and `eve` each run in one Node.js process, which can use little more than one core.
+Pi Durable and `eve` each run inside a single Node.js process, which limits them to roughly one CPU core.
 
-Users pause between messages, which leaves room for more. With pauses of about a minute, 2,000 Borril agents took 14.4 s per turn.
+Real users pause between messages, leaving plenty of headroom. With ~1 minute pauses between turns, 2,000 Borril agents averaged 14.4 s per turn.
 
-[Hibernated sessions](/docs/concepts/agents-and-sessions) use almost nothing: a runtime with 100,000 of them took 28 MiB.
+[Hibernated sessions](/docs/concepts/agents-and-sessions) take almost no memory at all: a runtime holding 100,000 hibernated sessions used just 28 MiB.
 
 ## Sandboxes
 
 <BarChart chart="sandboxed" />
 
-Choose microVMs to run code you don't trust. Each one needed 91 to 480 MiB, depending on the harness, against 0.32 MiB for a Borril agent in bubblewrap.
+Use microVMs when you need to run untrusted code. Each microVM took 91 to 480 MiB depending on the harness, compared to 0.32 MiB per Borril agent in bubblewrap.

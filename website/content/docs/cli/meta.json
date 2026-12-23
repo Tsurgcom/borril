@@ -1,6 +1,6 @@
 {
   "title": "CLI",
-  "description": "Chat with, run and inspect agents from a terminal",
+  "description": "Chat with, run, and inspect agents from a terminal",
   "icon": "SquareTerminal",
   "root": true,
   "pages": ["index", "quickstart", "(commands)", "(terminal)", "(customize)"]

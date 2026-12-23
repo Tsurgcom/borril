@@ -1,9 +1,9 @@
 ---
 title: How Borril works
-description: The parts of Borril, how they fit together, and what happens between sending a message and getting an answer.
+description: The moving parts of Borril, how they fit together, and what happens from the moment a message arrives to the final reply.
 ---
 
-Your app defines the agents and tools. Borril handles model calls, tool execution and storage for each session.
+Your application defines the agents and tools. Borril handles model calls, tool orchestration, and durable state for every session.
 
 ## Parts
 
@@ -11,27 +11,25 @@ Your app defines the agents and tools. Borril handles model calls, tool executio
 
 | Part | What it does |
 | --- | --- |
-| Host | Your application. It defines agents and tools, knows who each user is, and decides which session a message goes to. Tools run in the host. |
-| Python and TypeScript SDKs | The `borril` packages. Thin clients without dependencies that start or connect to `borrild` and run your tools when the daemon asks. Both have the same features. |
-| Daemon | `borrild`, the runtime as its own process. The SDKs and other languages talk to it over stdio or a private Unix socket. |
-| Runtime | `BorrilRuntime`, the Rust engine that runs turns. Rust hosts link it directly; `borrild` wraps it. |
-| Kernel | The part of the runtime that decides every transition in a turn. It does no I/O at all. |
-| Store | Where sessions live: SQLite by default, or Postgres. |
-| Providers | Adapters for model APIs. Models are data in a catalog, named `provider/model`, such as `openai/gpt-6.3-astra`. |
+| Host | Your application. It registers agents and tools, authenticates users, and routes each message to the right session. Tools always execute inside the host. |
+| Python and TypeScript SDKs | Zero-dependency `borril` packages that spawn or connect to `borrild` and run your tool functions when requested. Both SDKs have full feature parity. |
+| Daemon | `borrild`, which runs the runtime as a standalone process. The SDKs and other languages talk to it over stdio or a local Unix socket. |
+| Runtime | `BorrilRuntime`, the Rust engine that drives turns. Rust apps link it directly; `borrild` wraps it. |
+| Kernel | The pure state machine inside the runtime that decides every turn transition without performing any I/O. |
+| Store | The backing database for sessions: SQLite by default, or Postgres. |
+| Providers | API adapters for model vendors. Models live in a data catalog and are referenced as `provider/model`, such as `openai/gpt-6.3-astra`. |
 
 <Language only="python typescript">
 
-By default, each `Agent` starts a private daemon and stops it when you close the agent. To share one daemon across processes, see [Deploy borrild](/docs/guides/deployment).
+By default, each `Agent` spawns its own private daemon and shuts it down when you close the agent. To share a single daemon across multiple processes, see [Deploy borrild](/docs/guides/deployment).
 
 </Language>
 
 ## Decisions are separate from I/O
 
-The kernel is a pure function. It receives an event, such as "the model finished with two tool calls" or "the tool returned", and updates the session's state.
+The kernel is a pure state machine. Given an event like "the model requested two tool calls" or "a tool returned a result," it updates the session state and emits a list of effects (persist these calls, execute these tools, call the model, finish the turn). It never touches the network, disk, or system clock.
 
-It returns a list of effects: store these calls, run these tools, call the model, end the turn. It never touches the network, the disk or the clock.
-
-The runtime carries out the effects and feeds each result back as the next event.
+The runtime executes those effects and feeds each outcome back into the kernel as the next event.
 
 ```mermaid
 flowchart LR
@@ -39,33 +37,33 @@ flowchart LR
   R -->|"events: model finished,<br>tool returned"| K
 ```
 
-Two guarantees follow from this split:
+This split gives you two big advantages:
 
-- **Every rule is in one place.** One function decides what happens when a stream fails halfway through a tool batch, when a [steer](/docs/concepts/turns#messages-during-a-turn) arrives during compaction, or when a limit is reached. It is tested without mocks.
-- **A crashed turn can be rebuilt.** The runtime stores the effects that matter before acting on them, so a new process can load the state and continue from the last decision. See [Durability](/docs/concepts/durability).
+- **Every edge case lives in one place.** A single deterministic function decides what happens when a stream drops mid-batch, when a [steer](/docs/concepts/turns#messages-during-a-turn) arrives during compaction, or when a turn hits its budget. All of it can be tested without mocks.
+- **Crash recovery is straightforward.** Because the runtime persists critical effects before executing them, a new process can reload the session and pick up from the last committed decision. See [Durability](/docs/concepts/durability).
 
 ## Life of a turn
 
-Your app sends `"Where is order A-1001?"` to the session `user-42`:
+Suppose your app sends `"Where is order A-1001?"` to session `user-42`:
 
-1. **The message is queued.** The runtime writes it to the session's mailbox in the store. From here on, a crash can't lose it.
-2. **The session loads.** If it was hibernating, the runtime reads it from the store and takes a lease on it, so no other process runs its turns at the same time.
-3. **The turn starts.** The runtime builds the request: the agent's layered system prompt, the conversation so far, and the new message.
-4. **The model is called.** The provider streams text back, and the runtime forwards it to you as text deltas.
-5. **The model asks for a tool.** The runtime stores the call, checks it against the agent's [permissions](/docs/concepts/permissions), then has the host run your `order_status` function.<Language only="python typescript"> The daemon sends the call to the SDK, which runs the function and returns the result.</Language>
-6. **The loop continues.** The runtime appends the result to the conversation and calls the model again. This time the model answers with text and no tool calls.
-7. **The turn commits.** The runtime stores the answer and the turn's usage and cost, and emits the outcome: completed. `session.run` returns.
-8. **The session goes idle.** After 30 seconds with nothing to do, it hibernates and leaves memory. Its next message loads it again.
+1. **The message is queued.** The runtime writes it to the session's mailbox in the database. From this point on, a crash won't lose it.
+2. **The session loads.** If it was hibernating, the runtime reads its state from the database and acquires a lease so no other process can run turns for the same session concurrently.
+3. **The turn starts.** The runtime assembles the request: the layered system prompt, conversation history, and the new message.
+4. **The model is called.** The provider streams tokens back, and the runtime forwards them to your app as text deltas.
+5. **The model requests a tool.** The runtime persists the tool call, checks it against the agent's [permissions](/docs/concepts/permissions), and invokes your `order_status` function on the host.<Language only="python typescript"> Specifically, the daemon sends the call over the wire to the SDK, which executes the function and returns the result.</Language>
+6. **The loop continues.** The runtime appends the tool result to the conversation and calls the model again. This time, the model replies with text and no tool calls.
+7. **The turn commits.** The runtime saves the final answer along with token usage and cost, emits the completed outcome, and `session.run` returns.
+8. **The session hibernates.** After 30 seconds of inactivity, it's evicted from memory and wakes back up on the next message.
 
-If a tool needs approval at step 5, the turn suspends instead. Its state is stored and the host gets a `Suspended` event. The turn continues from step 5 when someone answers. [Turns](/docs/concepts/turns) covers every way a turn can go.
+If a tool requires approval at step 5, the turn suspends instead. Borril saves its state and emits a `Suspended` event, then picks up from step 5 once someone approves or rejects it. See [Turns](/docs/concepts/turns) for every lifecycle state.
 
 ## What Borril leaves to you
 
-Borril is a component inside your product, not a product. It has no user accounts, login or HTTP API of its own.
+Borril is a runtime library you embed inside your product, not a turnkey app. It doesn't include user accounts, authentication, or an HTTP API.
 
-Your app already knows who the user is, what they may do and which data is authoritative, so it:
+Because your application already knows who the user is, what they can access, and what data is authoritative, your app is responsible for:
 
-- chooses the session key for each user,
-- registers the agents and tools, and is the only process allowed to,
-- passes facts it owns to the model as [host truth](/docs/concepts/prompts-and-context#host-truth), which the model can read but never change,
-- exposes the agent to users through its own web server, CLI or chat integration.
+- choosing the session key for each user,
+- registering agents and tools (only the host process can do this),
+- passing authoritative app data to the model as [host truth](/docs/concepts/prompts-and-context#host-truth), which the model can read but never modify,
+- exposing the agent to users through your own web backend, CLI, or chat integration.

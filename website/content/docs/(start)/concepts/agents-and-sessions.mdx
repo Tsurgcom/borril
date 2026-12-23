@@ -1,11 +1,11 @@
 ---
 title: Agents and sessions
-description: How an agent definition, a session key and a stored conversation relate, and how sessions load, hibernate and are shared between processes.
+description: How agent definitions, session keys, and stored conversations fit together, and how sessions hibernate and coordinate across processes.
 ---
 
-An **agent** defines the model, instructions, tools, skills and plugins. A **session** holds one conversation, identified by a key you choose. Each session has its own history, approvals, schedules and memory.
+An **agent** is a definition: its model, instructions, tools, skills, and plugins. A **session** is a single conversation, addressed by a key you choose, with its own history, approvals, schedules, and memory.
 
-The same `support` agent can have three sessions in different states:
+One `support` agent can have multiple sessions in different states at the same time:
 
 ```mermaid
 flowchart LR
@@ -54,28 +54,28 @@ let runtime = BorrilRuntime::builder()
     .await?;
 ```
 
-Agents are defined only in the host, your application. Your app registers the agent each time it starts, and decides which user gets which session. Borril has no configuration server or user accounts of its own.
+Agents are always defined in your host application. Your app registers them on startup and maps users to sessions; Borril doesn't maintain its own config server or user directory.
 
 ### The name is the agent's identity
 
-Every session is stored under the agent's name, so the name connects the conversations in the database to the definition in your code. Keep it stable.
+Every session is stored under its agent's `name`, which links saved conversations in the database back to the definition in your code. Keep this name stable:
 
-- You can change the model, instructions and tools. Existing sessions continue under the new definition.
-- If you rename the agent, its old sessions stay in the database under the old name, and the new name starts empty.
+- Updating the model, instructions, or tools works seamlessly; existing sessions pick up the updated definition.
+- Renaming the agent leaves old sessions behind under the previous name, while the new name starts fresh.
 
 <Language only="python typescript">
 
-`name` is required whenever sessions can outlive the process or share a daemon: with a `db` file, a `socket` or a shared `client`. Borril won't generate one, because a generated name would orphan every conversation on the next start.
+`name` is required whenever sessions outlive a single process or share a daemon (with `db`, `socket`, or a shared `client`). Borril won't auto-generate one, since a random name would orphan every conversation on the next restart.
 
-Only an agent that keeps everything in memory may leave it out, and it is then called `agent`.
+Only purely in-memory agents can omit `name`, in which case it defaults to `"agent"`.
 
 </Language>
 
 ### Registering again
 
-Registering an agent again with the same name replaces its definition.
+Re-registering an agent with the same name updates its definition.
 
-A loaded session keeps the definition it loaded with until it hibernates, then picks up the new one. Changes that tighten security, such as making a tool ask for approval, apply to loaded sessions at once.
+Sessions already loaded in memory keep their current definition until they hibernate, then load the updated one on their next turn. Security-tightening changes (like requiring approval for a tool) take effect immediately, even for active sessions.
 
 ## Sessions and keys
 
@@ -94,83 +94,81 @@ let session = runtime.session("support", "user-42");
 let reply = session.run("Where is order A-1001?").await?;
 ```
 
-The same key always reaches the same session. Pass your own user ID as the key, or another stable scope such as a team or a ticket.
+Reusing the same key always routes to the same session. Pass your own user ID as the key, or any other stable scope like a team or support ticket ID.
 
 <Language only="python typescript">
 
-`Agent.run` and `Agent.stream` without a `session` use the key `"default"`.
+Calling `Agent.run` or `Agent.stream` without a `session` argument defaults to the key `"default"`.
 
 </Language>
 
-Creating a session object is free: nothing is loaded or written until you send it something. The first message creates the stored conversation.
+Creating a session handle is cheap: nothing is loaded or written to the database until you actually send a message, which creates the persisted conversation.
 
-Borril stores a session as an *instance*, identified as `agent-name:key`, such as `support:user-42`. You meet that form where the API names it, <Language only="python">as `session.instance_id` or in `BorrilClient` methods</Language><Language only="typescript">as `session.instanceId` or in `BorrilClient` methods</Language><Language only="rust">as an `InstanceId` in `BorrilRuntime` methods</Language>.
+Internally, Borril stores each session as an *instance* with the ID `agent-name:key` (for example, `support:user-42`). You'll see this format in lower-level APIs, <Language only="python">such as `session.instance_id` and `BorrilClient` methods</Language><Language only="typescript">such as `session.instanceId` and `BorrilClient` methods</Language><Language only="rust">such as `InstanceId` in `BorrilRuntime` methods</Language>.
 
 ### One session per user
 
-Give each user their own session rather than sharing one between several people. The history, the memory and the approvals granted in it are all that user's.
+Give every user their own session instead of sharing one across multiple people. Conversation history, memory, and granted approvals are all scoped to the session.
 
-The host already knows who the user is and what they may see, so it chooses the key.
+Since your host app already handles authentication and access control, it decides which key to pass.
 
-A session keeps one continuous conversation. It doesn't start over between visits. As it grows, older history is compacted into a summary so it keeps fitting the model's context window. See [Prompts and context](/docs/concepts/prompts-and-context#compaction).
+A session maintains a single continuous conversation rather than resetting between visits. As it grows, older messages are automatically compacted into a summary to stay within the context window. See [Prompts and context](/docs/concepts/prompts-and-context#compaction).
 
 ### Session operations
 
 <Language only="python typescript">
 
-- `session.history()` reads the visible conversation, and `session.inspect()` reads its state without loading it.
-- `session.fork("user-42-draft")` copies the history into a new session key.
-- `session.delete()` stops the session and erases everything stored for it. <Language only="python">`agent.delete_user(key)`</Language><Language only="typescript">`agent.deleteUser(key)`</Language> does the same for a user across every agent.
+- `session.history()` returns the visible conversation, and `session.inspect()` reads session metadata without loading it into memory.
+- `session.fork("user-42-draft")` clones the history into a new session key.
+- `session.delete()` stops the session and erases all of its stored data. <Language only="python">`agent.delete_user(key)`</Language><Language only="typescript">`agent.deleteUser(key)`</Language> erases a user's data across every agent.
 
 </Language>
 
 <Language only="rust">
 
-- `runtime.inspect(session.instance_id())` reads the session's state without loading it.
-- `runtime.fork(&source, &target)` copies the history into a new `InstanceId`.
-- `session.delete()` stops the session and erases everything stored for it. `runtime.delete_key(key)` does the same for a user across every agent.
+- `runtime.inspect(session.instance_id())` reads session metadata without loading it into memory.
+- `runtime.fork(&source, &target)` clones the history into a new `InstanceId`.
+- `session.delete()` stops the session and erases all of its stored data. `runtime.delete_key(key)` erases a user's data across every agent.
 
 </Language>
 
-[Data and privacy](/docs/guides/data-and-privacy) covers exporting and erasing in detail.
+See [Data and privacy](/docs/guides/data-and-privacy) for exporting and erasing user data.
 
 ## Hibernation
 
-A session is loaded into memory when something arrives for it: a message, an approval or a scheduled wake. After 30 seconds idle, it hibernates: the runtime drops it from memory and keeps only what is in the database.
+Sessions load into memory on demand when a message, approval, or scheduled wake arrives. After 30 seconds of inactivity, the runtime hibernates the session, evicting it from memory while keeping its state safely on disk.
 
-The next message loads it again, from the same state.
+When the next message arrives, it reloads right where it left off.
 
-Hibernation is why a deployment can hold one agent per user. A hibernated session costs disk space and nothing else:
+Hibernation is what makes running one persistent agent per user practical. A hibernated session only takes up disk space:
 
-- It uses no memory and writes nothing.
-- It still fires its schedules, because the runtime finds due work in the database.
-- A suspended turn waiting for an approval hibernates too, and resumes when the answer arrives.
+- It uses zero RAM and performs no background writes.
+- Its schedules still fire on time because the runtime checks due jobs directly in the database.
+- Suspended turns waiting for approval hibernate too, waking up as soon as a response arrives.
 
-To change the idle time, <Language only="python">set `idle_evict_ms` on the `Agent`</Language><Language only="typescript">set `idleEvictMs` on the `Agent`</Language><Language only="rust">call `AgentDef::idle_evict`</Language>.
+To adjust the idle timeout, <Language only="python">pass `idle_evict_ms` to `Agent`</Language><Language only="typescript">pass `idleEvictMs` to `Agent`</Language><Language only="rust">call `AgentDef::idle_evict`</Language>.
 
 ## One owner, many processes
 
-The process that opens a database is its owner: your app, the `borrild` daemon serving it, or `borril repl`. It runs every session's turns, because the tools live in that process.
+Whichever process opens a database is its **owner** (your app, `borrild`, or `borril repl`). The owner drives every session's turns because the agent's tools live inside that process.
 
-An agent's tools are functions in your app. A second process opening the same database could not run them, and might run the same turn twice.
-
-The owner holds a lock on the database file so that this can't happen.
+If a second process opened the same database directly, it wouldn't have access to those tool functions and could accidentally execute the same turn twice. The owner holds a file lock on the SQLite database to prevent this.
 
 ### Attaching
 
-Other processes of the same OS user can still join. The owner serves a private socket beside a SQLite database, and another process attaches to it as a **client** or an **observer**:
+Other processes running under the same OS user can still connect to a running owner. For SQLite databases, the owner opens a private Unix socket next to the database file, allowing other processes to attach as a **client** or an **observer**:
 
-| Role | Can do |
+| Role | Permissions |
 | --- | --- |
-| Owner | Everything, including registering agents, tools, plugins and hooks. |
-| Client | Send and steer messages, cancel, answer approvals, undo and redo, switch the model or permission mode, read history and follow events. |
-| Observer | Read history and follow events. |
+| Owner | Full access, including registering agents, tools, plugins, and hooks. |
+| Client | Send and steer messages, cancel turns, answer approvals, undo/redo, switch models or permission modes, read history, and watch events. |
+| Observer | Read history and watch events (read-only). |
 
-On the wire, the owner's connection has the `host` role. [Protocol](/docs/reference/protocol) lists what each role may call.
+On the wire, the owner uses the `host` role. See [Protocol](/docs/reference/protocol) for the full method permissions matrix.
 
 <Language only="rust">
 
-An app that embeds the runtime serves no socket unless it calls `borrild::serve_attach_in_process`. Rust has no client for the socket: attach with the [`borril` command](/docs/cli/attach), Python or TypeScript.
+Embedded Rust runtimes don't expose an attach socket unless you call `borrild::serve_attach_in_process`. There's no Rust attach client yet; attach using the [`borril` CLI](/docs/cli/attach), Python, or TypeScript.
 
 </Language>
 
@@ -203,12 +201,12 @@ try {
 
 </Language>
 
-An approval reaches every attached process. The first valid answer wins, and every process learns who gave it.
+Approval prompts are broadcast to every attached process. The first valid response wins, and all connected processes are notified of who answered.
 
-When the owner exits, an attached terminal that can run the agent itself, such as `borril repl` on the same agent file, takes over the database. Recovery then resumes the turn the owner left.
+If the owner exits, an attached terminal capable of running the agent itself (like another `borril repl` running the same agent file) takes over ownership of the database and recovers any interrupted turn.
 
 <Callout type="info">
-  The socket accepts only processes of the owner's OS user, so attaching is for your own terminals and tools, not for sharing an agent between people. Postgres databases have no attach socket.
+  The attach socket only accepts connections from the same OS user, so it's meant for your own local terminals and tools, not multi-user access. Postgres databases don't use an attach socket.
 </Callout>
 
 See [Attach to a running agent](/docs/cli/attach) and [Web apps](/docs/guides/web-apps).

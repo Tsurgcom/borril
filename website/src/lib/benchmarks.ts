@@ -126,7 +126,7 @@ const inMicroVms = (name: string, value: number, memory: number): Bar => ({
 
 export const sandboxed: BarChartData = {
   title: "Sandboxed agents on 4 CPU cores and 3.5 GB",
-  note: "Others use microVMs, which isolate more strongly",
+  note: "Other harnesses use microVMs, which offer stronger isolation",
   rows: [
     {
       name: "Borril",
@@ -189,7 +189,7 @@ export const growth: LineChartData = {
 
 export const context: LineChartData = {
   title: "Memory as conversations grow",
-  note: "Per agent, with 20 running",
+  note: "Per agent, with 20 agents running",
   x: { unit: "tokens", ticks: [100_000, 250_000, 500_000] },
   unit: "MiB",
   ticks: [0, 25, 50],

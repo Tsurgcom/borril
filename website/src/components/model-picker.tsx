@@ -195,7 +195,8 @@ function ModelField({
             <Autocomplete.Positioner sideOffset={4} className="z-50">
               <Autocomplete.Popup className={popupClass}>
                 <Autocomplete.Empty className="px-2 py-1.5 text-fd-muted-foreground">
-                  Not in Borril's catalog. It still runs, with default limits.
+                  Not in Borril's catalog. It will still work using default
+                  limits.
                 </Autocomplete.Empty>
                 <Autocomplete.List>
                   {(model: string) => (
@@ -343,9 +344,9 @@ function SdkSteps({ provider, model, reference }: Resolved) {
         <Step>
           <h4>Describe the provider</h4>
           <p>
-            {provider.name === "Custom" ? "Your provider" : provider.name} is
-            not in Borril's built-in catalog, so add it with a catalog file next
-            to your app:
+            {provider.name === "Custom" ? "Your provider" : provider.name} isn't
+            in Borril's built-in catalog, so add a catalog file next to your
+            app:
           </p>
           <DynamicCodeBlock
             lang="json"
@@ -390,10 +391,10 @@ function CliSteps({ provider, model, reference }: Resolved) {
       <Step>
         <h4>{provider.keyVar ? "Store the key" : "Store the URL"}</h4>
         <p>
-          The <code>borril</code> command never reads keys from environment
+          The <code>borril</code> CLI doesn't read keys from environment
           variables.{" "}
           {provider.keyVar
-            ? "It reads the key from standard input and keeps it in your OS keychain:"
+            ? "It reads your key from standard input and stores it in your OS keychain:"
             : "Store the server's address once:"}
         </p>
         <DynamicCodeBlock lang="bash" code={connectLine(provider)} />
@@ -407,7 +408,7 @@ function CliSteps({ provider, model, reference }: Resolved) {
       <p>
         <code>borril agent</code> reads its model from your config file
         {custom
-          ? `. ${provider.name === "Custom" ? "Your provider" : provider.name} is not in Borril's built-in catalog, so describe it there too`
+          ? `. Since ${provider.name === "Custom" ? "your provider" : provider.name} isn't in Borril's built-in catalog, define it there too`
           : ""}
         :
       </p>
@@ -418,9 +419,9 @@ function CliSteps({ provider, model, reference }: Resolved) {
       />
       {custom ? (
         <p>
-          <code>borril chat</code> and <code>borril run</code> read only the
-          config file that <code>BORRIL_CONFIG</code> names. Point it at this
-          file and pass <code>--model {reference}</code> to use the provider
+          <code>borril chat</code> and <code>borril run</code> only load a
+          config file when <code>BORRIL_CONFIG</code> is set. Point it at this
+          file and pass <code>--model {reference}</code> to use this provider
           there too.
         </p>
       ) : (

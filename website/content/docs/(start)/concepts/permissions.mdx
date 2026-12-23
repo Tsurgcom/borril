@@ -1,31 +1,31 @@
 ---
 title: Permissions
-description: How Borril decides whether a tool call runs, asks a person, goes to a judge model or is refused, and which checks no setting can turn off.
+description: How Borril decides whether a tool call executes immediately, asks for human approval, goes to a judge model, or gets blocked.
 ---
 
-Every tool call the model makes passes one decision before it runs: run it, ask a person, ask a judge model, or refuse it.
+Before any tool call runs, Borril evaluates it and makes one of four decisions: execute it, ask a human, ask a judge model, or block it.
 
-The host controls that decision through each tool's permission, the session's permission mode and a list of permission rules. The model controls none of them.
+Your host controls that policy through per-tool permissions, the session's permission mode, and permission rules. The model can't change any of them.
 
-To pause a turn for a person and resume it from your code, see [Approvals](/docs/guides/approvals).
+To pause a turn for human approval and resume it from your app, see [Approvals](/docs/guides/approvals).
 
 ## Tool permissions
 
-Each tool declares one of three permissions:
+Every tool declares one of three permission levels:
 
 | Permission | Meaning |
 | --- | --- |
-| `allow` | Calls run without review. Plan mode still refuses a mutating call. |
-| `ask_if_mutating` | The default. A call needs approval when the tool changes state. |
-| `ask` | Every call needs a person's approval, except in `allow_all`. The judge never decides it. |
+| `allow` | Runs without review (plan mode still blocks mutating calls). |
+| `ask_if_mutating` | Default. Requires review whenever the tool mutates state. |
+| `ask` | Always requires human approval, except in `allow_all` mode. Never routed to the judge model. |
 
-Whether a tool changes state is part of its declaration too. It is mutating when <Language only="python">its `concurrency` is `Concurrency.EXCLUSIVE` or `Concurrency.resource_keyed(...)`</Language><Language only="typescript">its `concurrency` is `Concurrency.EXCLUSIVE` or `Concurrency.resourceKeyed(...)`</Language><Language only="rust">you declare it with `.mutating()` or `.keyed(...)`</Language>.
+Whether a tool mutates state is also part of its declaration: a tool is mutating if <Language only="python">its `concurrency` is `Concurrency.EXCLUSIVE` or `Concurrency.resource_keyed(...)`</Language><Language only="typescript">its `concurrency` is `Concurrency.EXCLUSIVE` or `Concurrency.resourceKeyed(...)`</Language><Language only="rust">you declare it with `.mutating()` or `.keyed(...)`</Language>.
 
 <Callout type="warn">
-A tool declared with <Language only="python">plain `@tool`</Language><Language only="typescript">`tool` and no `concurrency`</Language><Language only="rust">plain `tool_fn`</Language> is read-only, so with the default permission its calls run without review. Declare a tool that changes data as mutating, or give it `Permission.ASK`.
+Tools defined with <Language only="python">plain `@tool`</Language><Language only="typescript">`tool` without `concurrency`</Language><Language only="rust">plain `tool_fn`</Language> default to read-only and execute without review. Always mark tools that modify state as mutating, or set `Permission.ASK` explicitly.
 </Callout>
 
-Here `cancel_order` follows the session's mode, and `refund_order` always waits for a person unless the session runs in `allow_all`:
+In this example, `cancel_order` follows the session's permission mode, while `refund_order` always pauses for human approval unless the session is in `allow_all`:
 
 ```python tab="Python"
 from borril import Concurrency, Permission, tool
@@ -117,16 +117,16 @@ fn support_agent() -> AgentDef {
 
 ## Permission modes
 
-The mode says who approves the calls that need approval. The host sets a default mode for the agent and may override it for one session:
+A permission mode determines who reviews calls that require approval. You set a default mode on the agent and can override it per session:
 
-| Mode | A call that needs approval | A tool marked `ask` |
+| Mode | Calls needing approval | Tools marked `ask` |
 | --- | --- | --- |
-| `auto` (the default) | The judge model decides. | A person decides. |
-| `ask` | A person decides. | A person decides. |
-| `allow_all` | Runs. | Runs. |
-| `plan` | A mutating call is refused. Read-only calls are decided as in `ask`. | Refused if mutating. |
+| `auto` (default) | Reviewed by the judge model. | Reviewed by a human. |
+| `ask` | Reviewed by a human. | Reviewed by a human. |
+| `allow_all` | Executed immediately. | Executed immediately. |
+| `plan` | Mutating calls are blocked; read-only calls behave like `ask`. | Blocked if mutating. |
 
-A call that needs no approval, such as a read-only call with the default permission, runs in every mode.
+Calls that don't require review (such as read-only tools with the default permission) run freely in every mode.
 
 ```python tab="Python"
 from borril import Agent, PermissionMode
@@ -172,38 +172,38 @@ async fn review_everything(rt: &BorrilRuntime, user_id: &str) -> Result<(), Runt
 }
 ```
 
-- Passing <Language only="python rust">`None`</Language><Language only="typescript">`null`</Language> instead of a mode puts the session back on the agent's mode.
-- Undo, redo and edit leave the mode as it is.
-- An agent in `auto` whose judge model can't be resolved runs as `ask`.
-- In the production profile, registering an agent in `allow_all` is refused unless the daemon was started with `--confirm-allow-all` (`confirm_allow_all` in the config file).
-- The `borril agent` command writes `allow_all` as `allow-all` and adds an `accept-edits` mode, which is `ask` plus rules that allow the file tools. See [borril agent](/docs/cli/coding-agent).
+- Pass <Language only="python rust">`None`</Language><Language only="typescript">`null`</Language> to reset a session back to the agent's default mode.
+- Undo, redo, and edit preserve the current permission mode.
+- If an agent in `auto` mode doesn't have a valid judge model configured, it falls back to `ask`.
+- In the production profile, registering an agent in `allow_all` mode is rejected unless the daemon was started with `--confirm-allow-all` (or `confirm_allow_all = true` in config).
+- The `borril agent` CLI spells `allow_all` as `allow-all` and adds an `accept-edits` mode (which is `ask` plus allow rules for file tools). See [borril agent](/docs/cli/coding-agent).
 
 ### Plan mode
 
-In `plan`, the agent reads, searches and proposes, and changes nothing. A mutating call is refused with an error that tells the model to describe the change in its plan instead.
+In `plan` mode, the agent can read, search, and propose changes without mutating anything. Any mutating tool call is rejected with an error instructing the model to describe the change in its plan instead.
 
-- The refusal is never offered to a person, the judge or an allow rule, so neither a rule nor an earlier "always allow" turns planning into doing. Deny rules still apply first.
-- A Rust tool can declare that it keeps plan mode's promise itself<Language only="rust">, with `FnTool::runs_in_plan_mode` or `Tool::runs_in_plan_mode`</Language>: in plan mode it changes nothing, or it suspends to ask a person first. Plan mode then runs it instead of refusing it.
-- A subagent runs under the stricter of its own mode and its parent's, and `plan` is the strictest.
+- Mutating calls in plan mode bypass human prompts, the judge model, and allow rules, so an earlier "always allow" grant can't accidentally turn planning into execution. Deny rules still run first.
+- Rust tools can opt into running during plan mode<Language only="rust"> via `FnTool::runs_in_plan_mode` or `Tool::runs_in_plan_mode`</Language> if they guarantee no mutations (or suspend for approval first).
+- Subagents inherit the stricter of their own mode and their parent's, with `plan` being the strictest.
 
-The model can neither enter nor leave plan mode.
+The model can never enter or exit plan mode on its own.
 
-Give the agent the built-in `propose_plan` tool to let it present its plan for a person to approve; approving it moves the session to the mode the person chose. [Approvals](/docs/guides/approvals) shows the whole flow.
+Add the built-in `propose_plan` tool if you want the agent to present a plan for approval; approving it transitions the session into the mode the reviewer chooses. See [Approvals](/docs/guides/approvals) for the full flow.
 
 ## Judge model
 
-In `auto`, a call that needs approval goes to a judge: a separate model call that answers approve, deny or escalate.
+In `auto` mode, calls requiring review go to a judge: a separate model call that returns `approve`, `deny`, or `escalate`.
 
 | Verdict | Result |
 | --- | --- |
-| Approve | The call runs. The approval covers that one call and never becomes a grant. |
-| Deny | The model gets an error result, and the turn continues. |
-| Escalate | A person is asked, as in `ask`. |
+| Approve | Executes this single call (never creates a standing grant). |
+| Deny | Returns an error result to the model, and the turn continues. |
+| Escalate | Prompts a human for approval, just like `ask` mode. |
 
-- A judge that fails, or answers with anything but one of the three words, counts as an escalation.
-- A subagent's escalation is asked on the root session when the host started the root turn. If no host is attached to answer, such as on a scheduled wake, an escalation becomes an error result instead.
+- If the judge errors out or returns anything other than those three verdicts, Borril treats it as an escalation.
+- Escalations from a subagent bubble up to the root session if a host is attached. When no host is listening (such as during a scheduled wake), escalations become error results instead.
 
-The judge runs on the agent's utility model unless you name a judge model. When neither is set, the utility model is the cheaper model the catalog names for the primary model's provider, such as `openai/gpt-6-luna` for OpenAI models.
+By default, the judge uses the agent's utility model unless you set a dedicated judge model. If neither is specified, Borril picks the catalog's cheaper utility model for your primary provider (such as `openai/gpt-6-luna` for OpenAI).
 
 ```python tab="Python"
 agent = Agent(
@@ -233,30 +233,30 @@ let support = AgentDef::new("support")
 
 <Language only="rust">
 
-`BorrilRuntime::set_template_judge_model` gives the judge a model of its own.
+Use `BorrilRuntime::set_template_judge_model` to assign a dedicated judge model.
 
 </Language>
 
-Judge tokens count in the turn's usage, cost and spend cap, but not in its step limit.
+Judge calls count toward the turn's token usage, cost, and spend cap, but not its step limit.
 
 ### What the judge sees
 
-- The requests the user actually sent, and the tool's name, description, arguments and whether it changes things, all marked as data.
-- For a subagent, the task its parent agent gave it, marked as written by an agent and not the user.
-- Never tool output, the model's reasoning or what the conversation read, so injected text in a web page can't reach it. Messages the agent scheduled for itself and messages relayed from other agents are not presented as the user's request.
+- The user's actual requests, along with the tool's name, description, arguments, and mutating flag (all clearly demarcated as data).
+- For subagents, the task assigned by the parent agent (marked as agent-authored rather than user-authored).
+- Never tool outputs, model reasoning, or content read from external sources, so prompt injections in a web page or file can't influence the judge. Self-scheduled messages and inter-agent messages aren't presented as user requests either.
 
-It approves a routine step toward what the user asked for even when the user didn't name that step. It escalates when it is unsure or a call carries a risk the request doesn't cover.
+The judge approves routine steps that clearly serve the user's request, even if the user didn't spell out every step, and escalates whenever it's uncertain or a call introduces risk outside the request's scope.
 
-A plugin can add guidance for its own tools to the judge's instructions. The coding plugin, for example, tells the judge that building, testing and editing inside the project serve a coding request.
+Plugins can supply extra guidance for their own tools; for example, the coding plugin tells the judge that building, testing, and editing files inside the project directory are expected during coding tasks.
 
 ### Verdicts after a crash
 
-- The verdict is stored with the call before the call runs. After a crash, a stored verdict is reused and the judge is not asked again.
-- While the judge works, the session keeps running. This wait is not a suspension, and your host can't answer it.
+- Each verdict is persisted alongside the tool call before execution begins. If the process restarts, Borril reuses the stored verdict instead of calling the judge again.
+- While the judge is running, the turn stays active (not suspended), so your host doesn't need to answer anything.
 
 ## Permission rules
 
-A rule allows, asks or denies calls by their arguments. Write it as `TOOL` or `TOOL(PATTERN)`, optionally followed by `=allow`, `=ask` or `=deny`. Allow is the default.
+Rules let you allow, ask, or deny calls based on their arguments. The syntax is `TOOL` or `TOOL(PATTERN)`, optionally followed by `=allow`, `=ask`, or `=deny` (`allow` is the default).
 
 ```text
 cancel_order
@@ -269,61 +269,61 @@ mcp__github__*=ask
 
 ### Patterns
 
-The tool name may use `*`. The pattern matches the argument the tool declares as its rule subject, by the subject's kind:
+Tool names support `*` wildcards. Patterns match against the argument a tool declares as its rule subject, according to its type:
 
 | Kind | Matched against | Example |
 | --- | --- | --- |
-| Path | The path, resolved against the tool's root, with `~` as the home directory. A relative pattern matches paths inside the root, and one containing `..`, such as `read(../shared/**)=deny`, resolves against the root too. `*` stays within one path segment and `**` crosses them. | `edit(src/**)` |
-| Command | Each part of a shell command, as text. End the pattern with `*` to match a prefix. A pattern ending in ` *` also matches the words before it alone, so `bash(ls *)` allows `ls` and `ls -la` but not `lsof`. | `bash(cargo test*)` |
-| URL | The URL's host, lowercased and without the port. | `web_fetch(docs.rs)` |
-| Value | Any other argument, as text. | `lookup(EU-*)` |
+| Path | Resolved path relative to the tool's root (with `~` expanded to the home directory). Relative patterns match inside the root, and patterns with `..` (like `read(../shared/**)=deny`) resolve against the root too. `*` matches one path segment; `**` crosses directories. | `edit(src/**)` |
+| Command | Each subcommand in a shell pipeline, as text. End with `*` for a prefix match; a trailing ` *` also matches the base command on its own, so `bash(ls *)` allows both `ls` and `ls -la` without matching `lsof`. | `bash(cargo test*)` |
+| URL | Lowercased hostname without the port. | `web_fetch(docs.rs)` |
+| Value | Any other argument, matched as text. | `lookup(EU-*)` |
 
-A pattern rule never matches a tool that declares no subject, so only bare-name rules such as `cancel_order=deny` apply to it.
+Pattern rules only match tools that declare a rule subject; for tools without one, only bare tool-name rules like `cancel_order=deny` apply.
 
 <Language only="python typescript">
 
-The tools you write declare no subject, so rules on them name the tool alone. Patterns are for plugin and MCP tools.
+Custom tools written in Python or TypeScript don't declare a rule subject, so rules for them use the bare tool name. Patterns apply to plugin and MCP tools.
 
 </Language>
 
 <Language only="rust">
 
-A tool declares its subject with `.rule_subject(RuleSubject::Path { .. })` and the other `RuleSubject` variants.
+Rust tools declare a rule subject via `.rule_subject(RuleSubject::Path { .. })` and the other `RuleSubject` variants.
 
 </Language>
 
-Rules apply to the arguments as a `before_tool` hook left them.
+Rules are evaluated after any `before_tool` hook modifies the arguments.
 
 ### Rule order
 
-1. A deny rule that matches wins, wherever it sits. The call ends as an error result naming the rule, and it reaches neither the judge nor a person.
-2. Otherwise the first matching rule decides. Conversation rules are tried first, then developer rules, each in the order they were added.
-3. An allow runs the call without asking in every mode, except that plan mode still refuses a mutating call and the shell floor below still asks. An ask asks a person in every mode, `allow_all` included, and the judge never decides it.
-4. When no rule matches, the mode decides.
+1. **Deny wins first.** Any matching deny rule immediately rejects the call with an error naming the rule, bypassing both the judge and human prompts.
+2. **First match wins.** Conversation rules are checked before developer rules, each in the order added.
+3. **Effect of matches.** An `allow` rule executes the call without prompting (though plan mode still blocks mutating calls and the shell floor still prompts). An `ask` rule always prompts a human, even in `allow_all` mode, and skips the judge.
+4. **Fallback.** If no rule matches, the session's permission mode decides.
 
 ### Shell commands
 
-A shell command is split at `&&`, `||`, `;`, `|`, `&` and newlines, and every part must match. All parts allowed runs the command, any part denied denies it, and anything else asks.
+Shell commands are split on `&&`, `||`, `;`, `|`, `&`, and newlines, and every segment must be allowed. If every segment matches an allow rule, the command runs; if any segment matches a deny rule, it's blocked; otherwise it asks.
 
-A pattern never allows a command the splitter can't vouch for, one that contains any of these:
+Allow patterns never approve commands that use shell syntax the parser can't statically verify:
 
-- command substitution, a variable, a subshell or brace group;
-- an input redirect, or an output redirect other than to `/dev/null` or between standard streams (`2>&1`);
-- an unclosed quote or a leading variable assignment.
+- command substitution, variables, subshells, or brace groups;
+- input redirects, or output redirects other than `/dev/null` or standard stream merges (`2>&1`);
+- unclosed quotes or leading variable assignments.
 
-Deny rules still apply to its parts. A deny rule also matches:
+Deny rules are stricter and inspect inside all of those constructs as well:
 
-- the commands inside `$(…)`, backticks, subshells and brace groups;
-- the command behind a wrapper such as `env`, `nice`, `timeout` or `xargs`;
-- the command inside `sh -c`, `eval` or `find -exec`;
-- an absolute program path such as `/bin/rm`, by its file name.
+- commands inside `$(…)`, backticks, subshells, and brace groups;
+- commands invoked through wrappers like `env`, `nice`, `timeout`, or `xargs`;
+- commands passed to `sh -c`, `eval`, or `find -exec`;
+- absolute binary paths like `/bin/rm` (matched by filename).
 
-So `bash(rm *)=deny` also denies `(rm -f x)`, `env rm -f x` and `/bin/rm -f x`.
+That means `bash(rm *)=deny` also catches `(rm -f x)`, `env rm -f x`, and `/bin/rm -f x`.
 
 ### Developer and conversation rules
 
-- **Developer rules** apply to every session. They start from the active profile's `[permissions]` table in `borril.toml`, and code can add to them.
-- **Conversation rules** apply to one session. The host adds them, and so does a person's "always allow" answer to an approval.
+- **Developer rules** apply across all sessions. They start from the active profile's `[permissions]` table in `borril.toml` and can be added in code.
+- **Conversation rules** apply to a single session. They're added either by your host or when a user clicks "always allow" on an approval prompt.
 
 ```toml title="borril.toml"
 [production.permissions]
@@ -365,63 +365,57 @@ async fn add_rules(rt: &BorrilRuntime) -> anyhow::Result<()> {
 }
 ```
 
-Rules are held in memory and never written to the store.
-
-Developer rules live in your code and config file, where they are reviewed like the rest of the agent. A conversation rule lasts until the daemon stops or the session is deleted.
+Rules live in memory and aren't persisted to the database. Developer rules belong in your code and config file where they go through code review; conversation rules last until the daemon restarts or the session is deleted.
 
 ### Always allow
 
-When a person answers an approval with "always allow", Borril adds a conversation rule built from the call:
+When someone chooses "always allow" on an approval prompt, Borril generates a scoped conversation rule from that call:
 
-| Subject | Rule |
+| Subject | Generated rule |
 | --- | --- |
-| Command | The first two words followed by ` *`, such as `bash(git status *)`. The space keeps the rule to the approved program and subcommand: approving `ps` adds `bash(ps *)`, which allows `ps aux` but not `psql`. |
-| Path | The exact path. |
-| URL | The URL's host. |
-| Value | The exact value. |
+| Command | The first two words followed by ` *` (e.g. `bash(git status *)`). The space keeps the prefix scoped to that subcommand, so approving `ps` adds `bash(ps *)`, matching `ps aux` without matching `psql`. |
+| Path | The exact file path. |
+| URL | The URL's hostname. |
+| Value | The exact argument value. |
 | None | The bare tool name. |
 
-<Language only="python">`Session.suggest_rule`</Language><Language only="typescript">`Session.suggestRule`</Language><Language only="rust">`Session::suggested_rule`</Language> returns that rule so you can show it before adding it.
+Call <Language only="python">`Session.suggest_rule`</Language><Language only="typescript">`Session.suggestRule`</Language><Language only="rust">`Session::suggested_rule`</Language> to preview that rule in your UI before adding it.
 
-Borril suggests no rule, and approves the call once, for:
+Borril won't suggest a reusable rule (and approves the call once instead) for:
 
-- a compound command;
-- a command that matches the shell floor;
-- a command that runs other code, such as an interpreter, `env`, `sudo`, `xargs`, `find` or `sed`, because a prefix rule on any of them would allow arbitrary code;
-- a call whose path, value or host contains `*`, `?` or `[`, which a rule would read as a wildcard.
+- compound commands,
+- commands covered by the shell floor,
+- wrappers or interpreters that execute arbitrary code (`env`, `sudo`, `xargs`, `find`, `sed`, `python`, etc.),
+- paths, values, or hostnames containing glob characters (`*`, `?`, or `[`).
 
-<Language only="python rust">`approve_for_session`</Language><Language only="typescript">`approveForSession`</Language> approves the call and grants its tool for the rest of the session once that answer wins. A grant runs the tool without asking in every mode except `plan`.
+Passing <Language only="python rust">`approve_for_session`</Language><Language only="typescript">`approveForSession`</Language> approves the call and grants that tool for the rest of the session, bypassing future prompts in every mode except `plan`.
 
 ## Checks that always apply
 
-Some checks sit outside the mode, the rules and the judge:
+Several safety checks run regardless of permission mode, rules, or judge verdicts:
 
-- **Hooks run first.** A `before_tool` hook sees each call in the step, one at a time, before the mode decides any of them. A denial or suspension from the hook wins, and the judge sees the arguments as the hook edited them.
-- **Secrets don't leave without a person.** A tool can declare that its calls send data off the machine, as `web_fetch`, `web_search`, every MCP tool and the coding plugin's `bash` do. When such a call carries a secret value the conversation read, in plain form or in a common encoding, it asks a person in every mode, `allow_all` included, whatever the rules and grants say. See [Secrets](/docs/guides/secrets).
-- **Private addresses ask.** A `web_fetch` whose host resolves to a loopback, private or link-local address asks a person in every mode. Only a developer rule that names the address itself without a wildcard, such as `web_fetch(127.0.0.1)`, skips the question.
-- **The shell floor asks.** For a shell tool that declares a shell policy, such as the coding plugin's `bash`, a fixed set of commands always asks a person in every mode but `allow_all`, unless a developer rule allows the command: privilege changes such as `sudo`, `git push`, history rewrites, writes outside the project, recursive deletes of the project or home directory, global package installs and service changes. Known-safe read-only commands such as `ls`, `cat` or `git status` skip the judge. [Permissions and safety](/docs/reference/internals/permissions-and-safety) lists both sets.
-- **Writes outside the project ask.** A tool whose path subject marks it as writing, such as the coding plugin's `edit`, asks a person before it writes outside its root, in every mode but `allow_all`, unless a rule allows the path.
-- **Memory writes are reviewed.** A core-profile write from a tool is kept only when its call was approved by the judge or a person, allowed by a rule or grant, or ran in `allow_all`. Otherwise the write is refused and the call's result says so.
+- **Hooks run first.** Any `before_tool` hook inspects each call before permission checks run. Denials or suspensions from a hook always take precedence, and the judge evaluates whatever arguments the hook outputs.
+- **No silent secret exfiltration.** Tools that can send data off-machine (like `web_fetch`, `web_search`, MCP tools, and the coding plugin's `bash`) always prompt a human if a call contains a secret read during the conversation, whether plaintext or encoded. This applies even in `allow_all` mode and regardless of allow rules. See [Secrets](/docs/guides/secrets).
+- **Private network addresses prompt.** Any `web_fetch` targeting a loopback, private, or link-local IP prompts a human in every mode unless an exact, wildcard-free developer rule allows it (such as `web_fetch(127.0.0.1)`).
+- **The shell safety floor.** Shell tools with a shell policy (like the coding plugin's `bash`) always prompt a human for high-risk commands unless `allow_all` is active or a developer rule explicitly allows them: privilege escalation (`sudo`), `git push`, history rewrites, writes outside the project, recursive deletes of the project or home directory, global package installs, and system service changes. Known-safe read-only commands (`ls`, `cat`, `git status`) skip the judge. See [Permissions and safety](/docs/reference/internals/permissions-and-safety) for both lists.
+- **Writes outside the project prompt.** File-writing tools (like the coding plugin's `edit`) always ask before writing outside their configured root directory unless `allow_all` is active or a rule allows the path.
+- **Memory writes require approval.** Core-profile updates from a tool only persist if the tool call was explicitly approved, allowed by a rule or grant, or run in `allow_all`. Otherwise the write is rejected.
 
 ## Guarantees
 
 ### Decisions depend only on the call
 
-Borril decides a call from the call itself: the tool, its arguments, the mode, the rules, the grants a person gave in the session and any secrets the conversation recorded.
+Every permission decision depends strictly on the call in front of Borril: the tool, its arguments, the active mode, matching rules, session grants, and any secrets tracked in the conversation.
 
-The same call gets the same decision in a fresh session and after a hundred pages of reading.
-
-What the conversation read earlier never changes the decision. A web page, a file in the project, a subagent's answer or a message from another agent can't make a call more or less likely to run.
-
-That keeps the policy predictable and testable, and a mutating call is reviewed every time, wherever an injected instruction came from.
+The exact same call gets the exact same decision whether the session just started or has read a hundred pages of untrusted input. External content (web pages, repo files, subagent replies, inter-agent messages) can never relax or skew permission checks, keeping the policy predictable, testable, and resilient against prompt injection.
 
 ### What the model can never do
 
-The model's output, a tool result, a steer, a message from another agent and a scheduled wake can't:
+Model output, tool results, steers, inter-agent messages, and scheduled wakes can never:
 
-- change the permission mode, in either direction, including entering or leaving plan mode;
-- add, remove or reorder a permission rule, or give a grant;
-- approve a call. An answer to an `ask_user` question never counts as an approval, even when the model wrote "may I delete these files?" as its question;
-- switch the session to another model or change a limit.
+- change the permission mode (including entering or leaving plan mode),
+- add, remove, or reorder permission rules or grants,
+- approve a tool call (an answer to `ask_user` never counts as an approval, even if the model asks "may I delete these files?"),
+- switch the session's model or alter spend and step limits.
 
-Only the host changes these, through the API, the daemon's protocol or the terminal.
+Only your host can change those, via the SDK API, wire protocol, or CLI.

@@ -21,7 +21,7 @@ export const transcripts: readonly Transcript[] = [
       a("Noted. I’ll plan for four from now on."),
     ],
     lines: [
-      u("Plan five dinners and do the shop"),
+      u("Plan five dinners and order the groceries"),
       t("check_pantry"),
       a("You have rice, eggs and garlic, so I’ll plan around those."),
       t("write_shopping_list"),
@@ -46,7 +46,7 @@ export const transcripts: readonly Transcript[] = [
       t("read_photo"),
       a("2/3 + 1/6 is 5/6, so yes, that’s right."),
       u("I have a test on Friday"),
-      a("Then let’s practise what you find hardest."),
+      a("Then let’s practice what you find hardest."),
     ],
     lines: [
       u("Make me a practice test"),
@@ -130,7 +130,7 @@ export const transcripts: readonly Transcript[] = [
       t("sum_transactions"),
       a("You have about €60 left each month, so we need €40 more."),
       t("find_subscriptions"),
-      a("You pay for nine subscriptions. Three weren’t used since May."),
+      a("You pay for nine subscriptions. Three haven’t been used since May."),
       a("Together they cost €43 a month. Shall I cancel all three?"),
       u("Keep the newspaper"),
       t("draft_cancellations"),
@@ -151,7 +151,7 @@ export const transcripts: readonly Transcript[] = [
       a("Physiotherapy with Dr Okafor, this Friday at 11:00."),
     ],
     lines: [
-      u("I can’t make Friday any more"),
+      u("I can’t make Friday anymore"),
       t("find_slots"),
       a("Dr Okafor has Tuesday at 9:15 or Thursday at 16:40."),
       a("Your referral ends on Wednesday. Which do you prefer?"),
@@ -250,7 +250,7 @@ export const transcripts: readonly Transcript[] = [
     agent: "Language tutor",
     earlier: [
       u("I’m moving to Ghent in March"),
-      a("Leuk! Then we’ll practise what you need there."),
+      a("Leuk! Then we’ll practice what you need there."),
       u("My Dutch is still very basic"),
       t("read_progress"),
       a("You know 340 words. That’s a good start."),
@@ -258,7 +258,7 @@ export const transcripts: readonly Transcript[] = [
     lines: [
       u("Help me call about a flat"),
       t("find_listings"),
-      a("I found a real advert, so we can practise with it."),
+      a("I found a real listing we can practice with."),
       t("write_dialogue"),
       a("I’m the landlord. Start with: ‘Is het appartement nog vrij?’"),
       u("Is het appartement nog vrij?"),
@@ -355,7 +355,7 @@ export const transcripts: readonly Transcript[] = [
       u("The app keeps asking for a code"),
       t("find_account"),
       a("That’s two-step sign-in. The code is in your authenticator app."),
-      u("I don’t have that app any more"),
+      u("I don’t have that app anymore"),
       a("No problem. Did you change phones recently?"),
     ],
     lines: [

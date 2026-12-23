@@ -239,7 +239,7 @@ function HomePage() {
                   </span>
                 </p>
                 <p className="mt-4 leading-relaxed">
-                  Durable AI agents inside your product.
+                  Embed durable AI agents directly in your product.
                 </p>
                 <InstallCommand className="mt-8" />
                 <div className="mt-6 flex flex-wrap items-center gap-6">
@@ -253,7 +253,7 @@ function HomePage() {
               </div>
               <BenchmarkPanel>
                 <DocLink to="/docs/benchmarks" className={action}>
-                  Explore the benchmarks
+                  See all benchmarks
                 </DocLink>
               </BenchmarkPanel>
             </div>
@@ -264,8 +264,8 @@ function HomePage() {
             <div className="mb-10 grid items-end gap-x-20 gap-y-5 lg:grid-cols-2">
               <h2 className={heading}>2,000 agents in 649 MiB</h2>
               <p className="leading-relaxed">
-                They share one process, so each new agent adds about a third of
-                a MiB.{" "}
+                All 2,000 share a single process, adding about 0.32 MiB per
+                agent.{" "}
                 <DocLink to="/docs/benchmarks/scaling" className={action}>
                   How Borril scales
                 </DocLink>
@@ -278,10 +278,10 @@ function HomePage() {
               <h2 className={heading}>What does Borril do?</h2>
               <div className="space-y-5 leading-relaxed">
                 <p>
-                  It runs AI agents inside your app: it calls the model, runs
-                  your tools and saves every step. If your server restarts
-                  halfway through, the agent carries on from the last saved
-                  step.
+                  Borril runs AI agents directly inside your app. It handles
+                  model calls, runs your tools, and checkpoints every step. If
+                  your server restarts mid-turn, the agent picks up where it
+                  left off.
                 </p>
                 <DocLink
                   to="/docs/concepts/how-borril-works"
@@ -297,8 +297,9 @@ function HomePage() {
             <div className="space-y-5 leading-relaxed lg:order-last">
               <h2 className={heading}>One runtime, 100 users</h2>
               <p>
-                Each user has a separate session with its own history. Idle
-                sessions leave memory and wake when a message arrives.
+                Every user gets an isolated session with its own history. Idle
+                sessions hibernate to disk and wake back up as soon as a new
+                message arrives.
               </p>
               <DocLink
                 to="/docs/concepts/agents-and-sessions"
@@ -313,11 +314,11 @@ function HomePage() {
             <div className="space-y-5 leading-relaxed">
               <h2 className={heading}>For workflows, too</h2>
               <p>
-                One agent can hand work to others, let them run in parallel and
-                combine what they find.
+                An agent can delegate tasks to subagents, run them in parallel,
+                and pull their results back together.
               </p>
               <DocLink to="/docs/guides/subagents" className={action}>
-                Delegate work to subagents
+                How subagents work
               </DocLink>
             </div>
             <WorkflowAnimation />

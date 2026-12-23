@@ -95,11 +95,11 @@ export function ChatDemo() {
       className="group/stage relative mt-10 ml-[calc(50%-50vw)] h-[calc(85svh-var(--header))] min-h-112 w-screen scroll-mt-(--header) overflow-hidden [--header:3.5rem] [-webkit-tap-highlight-color:transparent]"
     >
       <p id="chat-globe" className="sr-only">
-        Every phone on the globe is a separate chat with its own agent. One
-        plans dinners and orders the shopping, one books a weekend away, one
-        moves an appointment and one rolls back a deploy, all at once and each
-        at a different point. Drag or use the arrow keys to move, plus and minus
-        to zoom, and Enter to open the chat in the middle.
+        Every phone on the globe is a separate chat with its own agent: one
+        plans dinners and orders groceries, one books a weekend trip, one
+        reschedules an appointment, and one rolls back a deploy, all running at
+        the same time. Drag or use the arrow keys to pan, plus and minus to
+        zoom, and Enter to open the chat in the center.
       </p>
       {/* biome-ignore lint/a11y/noInteractiveElementToNoninteractiveRole: the canvas handles its own keys */}
       <canvas
