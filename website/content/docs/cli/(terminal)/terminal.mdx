@@ -189,10 +189,12 @@ Session commands such as `/clear`, `/compact`, `/undo`, `/redo` and `/export` ty
 
 ```text title="Output"
 › /model
-  anthropic/claude-sonnet-5-5  efforts: low, medium, high, max
+  anthropic/claude-sonnet-5-5  $2 in, $10 out · efforts: low, medium, high, max
 ▸ default                     current · agent's own model: anthropic/claude-sonnet-5-5
 ↑↓ move · Tab complete · Enter select · Esc close
 ```
+
+Prices are in US dollars per million tokens. A model without one has no known price. A terminal attached to an agent that another process runs shows no prices.
 
 The agent's own model is marked `default` and current until the conversation is switched. After a switch, the chosen model is marked current and `default` is not.
 

@@ -289,7 +289,7 @@ impl Live {
         }
         let soup_changed = new.soup != old.soup;
         if soup_changed && let Some(doc) = &new.soup {
-            runtime.catalog().merge_document(doc);
+            soup::merge(runtime.catalog(), doc);
         }
         let providers_changed = catalog_changed || soup_changed || new.given != old.given;
         if providers_changed {

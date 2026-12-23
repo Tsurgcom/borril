@@ -35,11 +35,12 @@ status)
         "$(flag connected)"
     ;;
 connect)
-    printf 'Key of %s: ' "$2"
+    printf 'Key of %s: ' "$2" >&2
     read -r key
     if [ -z "$key" ]; then echo "error: Cancelled." >&2; exit 1; fi
     echo "$key" > $state/key
     touch $state/connected
+    printf 'Some Router is connected, with 2 models.\\n\\nList them with:\\n'
     ;;
 start)
     if [ -e $state/broken ]; then
@@ -207,7 +208,9 @@ class ProviderSoup(unittest.TestCase):
         screen.expect("Key of router")
         screen.type(KEY)
         screen.expect("Vendor Large")
-        self.assertNotIn("Tiny", screen.output)
+        self.assertIn("is connected, with 2 models.\r\n\r\n", screen.output)
+        for unwanted in ("Tiny", "List them with", "prices per million"):
+            self.assertNotIn(unwanted, screen.output)
         self.choose(screen, "Large")
 
     def stored(self) -> str:
@@ -362,12 +365,7 @@ class ProviderSoup(unittest.TestCase):
 
     @unittest.skipUnless(REAL.exists(), f"needs {REAL}")
     def test_the_real_program_tells_a_failed_list_from_a_withdrawn_model(self) -> None:
-        self.program.write_text(
-            f'#!/bin/sh\nif [ "$1" = start ]; then set -- start --port 0; fi\n'
-            f'exec {REAL} "$@"\n'
-        )
-        self.env["PROVIDER_SOUP_HOME"] = str(self.home / "soup")
-        self.addCleanup(self.real, "stop")
+        self.use_real()
         (self.state / "running").touch()
         self.soup.models = [{"id": "keep"}, {"id": "gone"}]
         with self.screen("connect", "soup") as screen:
@@ -407,6 +405,18 @@ class ProviderSoup(unittest.TestCase):
         self.assertEqual(ran.returncode, 2, ran.stdout)
         self.assertIn(f"{gone}, which provider-soup does not offer", ran.stderr)
         self.assertEqual(self.soup.asked, ["gone"])
+
+    def use_real(self) -> None:
+        self.program.write_text(
+            f'#!/bin/sh\nif [ "$1" = start ]; then set -- start --port 0; fi\n'
+            f'exec {REAL} "$@"\n'
+        )
+        home = self.home / "soup"
+        home.mkdir()
+        (home / "config.toml").write_text("price_updates = false\n")
+        self.env["PROVIDER_SOUP_HOME"] = str(home)
+        self.env["PROVIDER_SOUP_PRICES_URL"] = self.soup.url
+        self.addCleanup(self.real, "stop")
 
     def real(self, *args: str) -> None:
         subprocess.run(
@@ -493,6 +503,129 @@ class ProviderSoup(unittest.TestCase):
             self.assertEqual(screen.wait(), 1, screen.output)
             self.assertIn("the production profile", " ".join(screen.output.split()))
             self.assertNotIn("Vendor Large", screen.output)
+
+    def priced(self, **pricing: Any) -> None:
+        self.soup.models[0]["pricing"] = {"source": "provider", **pricing}
+
+    def spent(self) -> str:
+        shown = self.cli("agents", "show", "chat", "--json")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        return shown.stdout
+
+    def test_a_price_is_shown_counted_and_enough_for_production(self) -> None:
+        self.config.write_text('profile = "production"\n[agent]\nsandbox = false\n')
+        self.priced(input=100, output=1000, long_context=True)
+        with self.screen("connect", "soup") as screen:
+            screen.expect("Some Router")
+            self.choose(screen, "Some Router")
+            screen.expect("Key of router")
+            screen.type(KEY)
+            screen.expect("from $100 in, $1000 out")
+            self.assertIn("(prices per million tokens)", screen.output)
+            self.choose(screen, "Large")
+            self.assertEqual(screen.wait(), 0, screen.output)
+        stored = json.loads((self.home / "data/soup-models.json").read_text())
+        model = stored["providers"]["soup"]["models"]["router/vendor/large"]
+        self.assertEqual(model["pricing"]["cache_read"], 100)
+        with self.screen("agent", "--model", MODEL) as screen:
+            screen.expect("New conversation")
+            self.say(screen, "hello")
+            screen.expect("$0.1100")
+            self.told_by_model(screen, "from $100 in, $1000 out")
+            screen.type("/status")
+            screen.expect("$0.1100")
+            screen.type("/exit")
+            self.assertEqual(screen.wait(), 0)
+
+    def test_a_changed_price_counts_from_then_on_and_not_for_earlier_turns(
+        self,
+    ) -> None:
+        self.priced(input=100, output=1000)
+        self.connected()
+        with self.screen("chat", "--model", MODEL) as screen:
+            screen.expect("New conversation")
+            self.say(screen, "one")
+            screen.expect("$0.1100")
+            self.priced(input=200, output=2000)
+            other = self.cli("agent", "--model", MODEL, "-m", "refresh")
+            self.assertEqual(other.returncode, 0, other.stderr)
+            with self.screen("agent", "--model", MODEL):
+                self.until_stored(lambda models: "2000" in models)
+            self.told_by_model(screen, "$200 in, $2000 out")
+            self.say(screen, "two")
+            screen.expect("$0.3300")
+            screen.type("/exit")
+            self.assertEqual(screen.wait(), 0)
+
+    def test_a_spend_limit_stops_a_turn_that_costs_too_much(self) -> None:
+        self.config.write_text(
+            "[agent]\nsandbox = false\n"
+            "[development.limits]\nmax_turn_spend_usd = 0.05\nwrap_up_allowance_usd = 0\n"
+        )
+        self.priced(input=100, output=1000)
+        self.connected()
+        ran = self.cli("chat", "--model", MODEL, "-m", "hello")
+        self.assertIn("spend", (ran.stdout + ran.stderr).lower())
+        self.assertEqual(self.soup.asked, [])
+
+    def test_a_price_in_the_config_file_wins(self) -> None:
+        self.priced(input=100, output=1000)
+        self.config.write_text(
+            "[agent]\nsandbox = false\n"
+            '[catalog.providers.soup.models."router/vendor/large".pricing]\n'
+            "input = 7\noutput = 9\n"
+        )
+        with self.screen("connect", "soup") as screen:
+            screen.expect("Some Router")
+            self.choose(screen, "Some Router")
+            screen.expect("Key of router")
+            screen.type(KEY)
+            screen.expect("$7 in, $9 out")
+
+    @unittest.skipUnless(REAL.exists(), f"needs {REAL}")
+    def test_the_real_program_gives_the_prices(self) -> None:
+        self.use_real()
+        folder = self.home / "soup/providers/pricey"
+        folder.mkdir(parents=True)
+        (folder / "provider.toml").write_text(
+            f"""
+name = "Pricey"
+kind = "local"
+website = "https://example.com"
+docs = "https://example.com"
+format = "openai_chat"
+base_url = "{self.soup.url}"
+
+[auth]
+type = "api_key"
+
+[models]
+list_path = "/models"
+
+[[models.known]]
+id = "large"
+price = {{ input = 100, output = 1000 }}
+"""
+        )
+        (self.state / "running").touch()
+        self.soup.models = [{"id": "large"}, {"id": "mystery"}]
+        with self.screen("connect", "soup") as screen:
+            screen.expect("Choose a provider")
+            self.choose(screen, "Pricey")
+            screen.expect("Pricey key (hidden")
+            screen.type(KEY)
+            screen.expect("Choose a model")
+            screen.expect("$100 in, $1000 out")
+            screen.expect("free")
+            self.assertIn("mystery", screen.output)
+            self.assertIn("Pricey is connected", screen.output)
+            self.assertNotIn("provider-soup models", screen.output)
+            self.choose(screen, "large")
+            self.assertEqual(screen.wait(), 0, screen.output)
+        with self.screen("chat", "--model", "soup/pricey/large") as screen:
+            screen.expect("New conversation")
+            self.say(screen, "hello")
+            screen.expect("$0.1100")
 
     def test_names_with_spaces_work_and_a_hostile_one_is_printed_quoted(self) -> None:
         hostile = "router/Big Model;touch pwned"

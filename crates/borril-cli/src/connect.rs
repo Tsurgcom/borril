@@ -19,8 +19,8 @@ use std::sync::Arc;
 pub const IGNORED_ENV: &str = "BORRIL_IGNORED_KEY_ENVS";
 
 /// The catalog the CLI's runtime starts with: the built-in one, what `borril models update`
-/// downloaded, `BORRIL_MODELS` files, the user's config file and the stored models of
-/// provider-soup.
+/// downloaded, `BORRIL_MODELS` files, the stored models of provider-soup and the user's config
+/// file.
 ///
 /// # Errors
 ///
@@ -29,12 +29,12 @@ pub fn cli_catalog(var: impl Fn(&str) -> Option<String>) -> Result<ModelCatalog,
     let (catalog, _) = ModelCatalog::from_env_with_update(
         borril_runtime::paths::models_update_path(&var).as_deref(),
     );
+    if let Some(doc) = soup::stored(&var) {
+        catalog.merge_document(&doc);
+    }
     if let Some(path) = borril_runtime::paths::user_config_file(&var) {
         let file = borril_runtime::ConfigFile::load(&path).map_err(|e| e.to_string())?;
         file.apply_catalog(&catalog).map_err(|e| e.to_string())?;
-    }
-    if let Some(doc) = soup::stored(&var) {
-        catalog.merge_document(&doc);
     }
     Ok(catalog)
 }

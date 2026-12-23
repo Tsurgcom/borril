@@ -68,7 +68,7 @@ impl<W: Write> Ui<W> {
         );
         items.insert(
             "model:0".to_string(),
-            crate::completions::model_items(self.model_status.as_ref()),
+            crate::completions::model_items(self.model_status.as_ref(), &self.prices),
         );
         let selected_model = self.editor.command_argument("model", 0);
         items.insert(

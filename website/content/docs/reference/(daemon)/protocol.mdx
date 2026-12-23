@@ -447,7 +447,7 @@ Registry writes from all connections run one at a time. Methods that return `cha
 | Param | Type | Default | Description |
 | --- | --- | --- | --- |
 | `model_pattern` | string | required | A model ID, `provider:model`, or a prefix. The longest matching prefix wins. |
-| `pricing` | object | required | `input` and `output` (required), `cache_read`, `cache_write` and `reasoning`, in dollars per million tokens. The long names `input_per_mtok_usd` and so on are also accepted. |
+| `pricing` | object | required | `input` and `output` (required), `cache_read`, `cache_write` and `reasoning`, in dollars per million tokens. A cache price left out is the `input` price. The long names `input_per_mtok_usd` and so on are also accepted. |
 
 Result: `{"ok": true, "model_pattern": "…"}`.
 

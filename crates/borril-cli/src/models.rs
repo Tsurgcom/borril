@@ -2,6 +2,7 @@
 
 use crate::cli::ModelsCommand;
 use crate::sanitize::clean_line;
+use crate::status::per_million;
 use borril_plugins::fsutil::{AtomicPermissions, create_private_dir, write_atomic};
 use borril_providers::models_dev::{download_models_dev, models_dev_update};
 use borril_providers::{ModelCatalog, ModelInfo};
@@ -85,8 +86,9 @@ fn prices(model: &ModelInfo) -> Option<[f64; 4]> {
 
 fn describe(prices: Option<[f64; 4]>) -> String {
     match prices {
-        Some([input, output, read, write]) => {
-            format!("${input} in, ${output} out, ${read} cache read, ${write} cache write")
+        Some(prices) => {
+            let [input, output, read, write] = prices.map(per_million);
+            format!("{input} in, {output} out, {read} cache read, {write} cache write")
         }
         None => "no price".into(),
     }

@@ -6,6 +6,7 @@ use crate::screen::{Line, Span};
 use crate::theme::{Hue, Style};
 use borril_kernel::state::ContextUsage;
 use borril_kernel::{ModelRef, PermissionMode};
+use borril_providers::ModelPricing;
 use borril_runtime::{InstanceInspection, MetricsSummary};
 
 /// Formats a token count compactly: `950`, `12.3k`, `1.2M`.
@@ -42,6 +43,26 @@ pub fn dollars(usd: f64) -> String {
     } else {
         format!("${usd:.2e}")
     }
+}
+
+/// Formats a price in US dollars per million tokens.
+pub fn per_million(usd: f64) -> String {
+    let digits = format!("{usd:.6}");
+    format!("${}", digits.trim_end_matches('0').trim_end_matches('.'))
+}
+
+/// What a list of models says of a price per million tokens; a `starting` price is one that
+/// rises for long prompts.
+pub fn price_label(price: &ModelPricing, starting: bool) -> String {
+    if price.input_per_mtok_usd == 0.0 && price.output_per_mtok_usd == 0.0 {
+        return "free".into();
+    }
+    format!(
+        "{}{} in, {} out",
+        if starting { "from " } else { "" },
+        per_million(price.input_per_mtok_usd),
+        per_million(price.output_per_mtok_usd)
+    )
 }
 
 fn until(deadline_ms: Option<u64>, now_ms: u64) -> Option<String> {
@@ -493,6 +514,24 @@ pub fn bar(info: &Bar, width: usize) -> Line {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_price_is_rounded_and_only_zero_is_free() {
+        let price = |input, output| ModelPricing {
+            input_per_mtok_usd: input,
+            output_per_mtok_usd: output,
+            ..ModelPricing::FREE
+        };
+        for (price, starting, label) in [
+            (price(3.0, 15.0), false, "$3 in, $15 out"),
+            (price(3.0, 15.0), true, "from $3 in, $15 out"),
+            (price(0.15 + 1e-12, 100.0), false, "$0.15 in, $100 out"),
+            (price(0.02, 0.0), false, "$0.02 in, $0 out"),
+            (ModelPricing::FREE, false, "free"),
+        ] {
+            assert_eq!(price_label(&price, starting), label);
+        }
+    }
     use unicode_width::UnicodeWidthStr;
 
     #[test]

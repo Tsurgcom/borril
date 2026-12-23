@@ -69,7 +69,17 @@ When a session or a run uses such a model and `provider-soup` isn't running, Bor
 
 Provider keys in your environment, such as `OPENAI_API_KEY`, are passed to `provider-soup` when Borril starts it, so it can use them. Agent commands and other programs Borril starts don't get them.
 
-A model has a price only when the [model catalog](/docs/reference/model-catalog) lists it under the same provider. Without one, `borril` can't count what it costs, and the [production profile](/docs/guides/production) doesn't offer it.
+Prices come from `provider-soup`, in US dollars per million tokens, and `/connect` and `/model` show them. If it has none for a model, Borril uses the [model catalog](/docs/reference/model-catalog)'s price for the same provider. A model shown without a price works, but `borril` can't count what it costs, and the [production profile](/docs/guides/production) doesn't offer it. `from` marks a price that rises for long prompts; Borril counts the starting price, so the real cost can be higher.
+
+With a subscription, the cost Borril shows is usage at these prices, not an extra charge.
+
+To set a price yourself, add it to your [config file](/docs/reference/configuration), which wins over both:
+
+```toml
+[catalog.providers.soup.models."cerebras/gpt-oss-120b".pricing]
+input = 0.35
+output = 0.75
+```
 
 When `provider-soup` can't reach a provider to list its models, Borril keeps the ones it knew, and `/connect` and `/model` say that some may be missing and why.
 

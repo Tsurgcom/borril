@@ -68,6 +68,7 @@ struct Ui<W: Write> {
     session: Option<Link>,
     commands: Vec<CommandInfo>,
     model_status: Option<ModelStatus>,
+    prices: crate::completions::Prices,
     /// The providers of provider-soup whose models `/model` may lack.
     unavailable: Vec<crate::soup::Unavailable>,
     pending: VecDeque<Action>,
@@ -132,6 +133,7 @@ impl<W: Write> Ui<W> {
             session: None,
             commands: Vec::new(),
             model_status: None,
+            prices: crate::completions::Prices::new(),
             unavailable: Vec::new(),
             pending: VecDeque::new(),
             mode: Mode::Normal,

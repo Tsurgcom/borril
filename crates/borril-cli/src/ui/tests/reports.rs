@@ -1,4 +1,5 @@
 use super::*;
+use crate::completions::Prices;
 
 #[test]
 fn an_export_is_private_never_overwrites_and_is_skipped_when_nothing_is_stored() {
@@ -31,9 +32,15 @@ fn the_model_list_marks_the_current_model_and_its_efforts() {
             { "provider": "anthropic", "model": "claude-sonnet-5-5", "priced": true },
             { "provider": "anthropic", "model": "claude-opus-5-5",
               "reasoning_efforts": ["low", "high"], "priced": true },
+            { "provider": "soup", "model": "router/large", "priced": false },
         ],
     });
-    let lines: Vec<String> = model_lines(&status).into_iter().map(|(l, _)| l).collect();
+    let price = "$4 in, $20 out".to_string();
+    let prices = Prices::from([("anthropic/claude-opus-5-5".to_string(), price)]);
+    let lines: Vec<String> = model_lines(&status, &prices)
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect();
     assert_eq!(
         lines[0],
         "model anthropic/claude-opus-5-5 high (switched from anthropic/claude-sonnet-5-5)"
@@ -45,9 +52,10 @@ fn the_model_list_marks_the_current_model_and_its_efforts() {
     assert_eq!(lines[2], "    anthropic/claude-sonnet-5-5");
     assert_eq!(
         lines[3],
-        "  ▸ anthropic/claude-opus-5-5  efforts: low, high"
+        "  ▸ anthropic/claude-opus-5-5  $4 in, $20 out  efforts: low, high"
     );
-    assert!(lines[4].contains("/effort"));
+    assert_eq!(lines[4], "    soup/router/large");
+    assert!(lines[5].contains("/effort"));
 
     let own = json!({
         "current": { "provider": "anthropic", "model": "claude-sonnet-5-5" },
@@ -57,7 +65,10 @@ fn the_model_list_marks_the_current_model_and_its_efforts() {
             { "provider": "anthropic", "model": "claude-sonnet-5-5", "priced": true },
         ],
     });
-    let lines: Vec<String> = model_lines(&own).into_iter().map(|(l, _)| l).collect();
+    let lines: Vec<String> = model_lines(&own, &Prices::new())
+        .into_iter()
+        .map(|(l, _)| l)
+        .collect();
     assert_eq!(
         lines[1],
         "  ▸ default  agent's own model: anthropic/claude-sonnet-5-5"
@@ -79,7 +90,7 @@ fn a_switch_reports_the_compaction_and_the_cold_prefix() {
         "cold_prefix_tokens": 42_000,
         "cold_prefix_cost_microdollars": 52_500,
     });
-    let lines = model_lines(&switch);
+    let lines = model_lines(&switch, &Prices::new());
     assert_eq!(
         lines[0],
         (
@@ -97,7 +108,7 @@ fn a_switch_reports_the_compaction_and_the_cold_prefix() {
         "current": { "provider": "a", "model": "m", "reasoning_effort": "low" },
         "cold_prefix_tokens": 0,
     });
-    let lines = model_lines(&effort_only);
+    let lines = model_lines(&effort_only, &Prices::new());
     assert_eq!(lines.len(), 1);
     assert_eq!(lines[0].0, "⇄ effort a/m low from the next turn");
     assert!(!lines[0].0.contains("model"));

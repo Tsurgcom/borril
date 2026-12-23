@@ -96,7 +96,10 @@ The input box's outline, separator and placeholder share one muted theme colour,
 
 **Consequences.**
 
-- A model that Borril's catalog also lists under the same provider takes its price and capabilities from there; any other has no price. The coding and personal agents still offer models without a price, except in the production profile, which refuses them, so connecting there leaves them out.
+- provider-soup's price for a model wins over Borril's catalog, because it is what that provider charges. It is taken as a whole: parts of two prices never mix, and a missing cache price counts as the input price. Without one, the price of the same model under the same provider in the catalog is used, and otherwise it is unknown, never zero. Capabilities always come from the catalog. The user's config file wins over both.
+- `soup-models.json` keeps the prices. A refreshed price counts for the next model calls of a running session; what earlier turns cost is stored with them and stays. A price that disappears from the list is used until the session ends.
+- The coding and personal agents still offer models without a price, except in the production profile, which refuses them, so connecting there leaves them out.
+- `provider-soup connect` asks its questions on standard error and prints its result on standard output. Borril repeats that result up to its first empty line; the rest is advice for using provider-soup alone.
 - provider-soup names the providers whose list it could not read. Only those keep the models they had, and `/connect` and `/model` say why some may be missing. Any other list counts as complete, so a model that is no longer in it is dropped. A conversation whose chosen model is gone says so, and a one-turn run stops instead of answering with another model.
 - The provider keys `borril` takes out of its environment go to provider-soup's process and nowhere else: a socket carries them across the restart that drops them. Borril masks them in agent output.
 - provider-soup's own `credentials.toml` is closed to agent tools like Borril's, but Borril never reads it, so it can't mask those keys. With the sandbox off, a command that finds one another way shows it to the model.

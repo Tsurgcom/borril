@@ -4,18 +4,43 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::RwLock;
 
+/// What a model costs, in US dollars per million tokens. Read without a cache price, cached
+/// tokens cost as much as other input.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StatedPricing")]
 pub struct ModelPricing {
-    #[serde(alias = "input")]
     pub input_per_mtok_usd: f64,
-    #[serde(alias = "cache_read", default)]
     pub cached_read_per_mtok_usd: f64,
-    #[serde(alias = "cache_write", default)]
     pub cache_write_per_mtok_usd: f64,
-    #[serde(alias = "output")]
     pub output_per_mtok_usd: f64,
-    #[serde(alias = "reasoning", default)]
     pub reasoning_per_mtok_usd: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct StatedPricing {
+    #[serde(alias = "input")]
+    input_per_mtok_usd: f64,
+    #[serde(alias = "cache_read")]
+    cached_read_per_mtok_usd: Option<f64>,
+    #[serde(alias = "cache_write")]
+    cache_write_per_mtok_usd: Option<f64>,
+    #[serde(alias = "output")]
+    output_per_mtok_usd: f64,
+    #[serde(alias = "reasoning")]
+    reasoning_per_mtok_usd: Option<f64>,
+}
+
+impl From<StatedPricing> for ModelPricing {
+    fn from(stated: StatedPricing) -> Self {
+        let input = stated.input_per_mtok_usd;
+        Self {
+            input_per_mtok_usd: input,
+            cached_read_per_mtok_usd: stated.cached_read_per_mtok_usd.unwrap_or(input),
+            cache_write_per_mtok_usd: stated.cache_write_per_mtok_usd.unwrap_or(input),
+            output_per_mtok_usd: stated.output_per_mtok_usd,
+            reasoning_per_mtok_usd: stated.reasoning_per_mtok_usd,
+        }
+    }
 }
 
 impl ModelPricing {
@@ -273,6 +298,38 @@ mod tests {
         );
         let override_cost = reg.calculate("ollama", "deepseek-v4-pro:8b", &usage);
         assert!(override_cost.cost_microdollars > 0);
+    }
+
+    #[test]
+    fn cached_tokens_cost_as_much_as_input_unless_a_price_says_otherwise() {
+        let read = |raw: &str| serde_json::from_str::<ModelPricing>(raw).unwrap();
+        let usage = TokenUsage {
+            input_tokens: 1_000_000,
+            cached_read_tokens: 600_000,
+            cache_write_tokens: 400_000,
+            ..TokenUsage::default()
+        };
+        let short = read(r#"{"input": 3.0, "output": 15.0}"#);
+        assert_eq!(short.calculate(&usage).cost_microdollars, 3_000_000);
+        assert_eq!(short.calculate(&usage).cache_savings_usd, 0.0);
+        let stated = read(r#"{"input": 3.0, "output": 15.0, "cache_read": 0, "cache_write": 0}"#);
+        assert_eq!(stated.calculate(&usage).cost_microdollars, 0);
+        let again = read(&serde_json::to_string(&short).unwrap());
+        assert_eq!(again, short);
+
+        let catalog = ModelCatalog::with_builtin_defaults();
+        for model in catalog.all_models() {
+            let Some(pricing) = model.pricing else {
+                continue;
+            };
+            let free = pricing.input_per_mtok_usd == 0.0;
+            assert!(
+                free || pricing.cached_read_per_mtok_usd > 0.0,
+                "{}/{}",
+                model.provider,
+                model.id
+            );
+        }
     }
 
     #[test]

@@ -57,6 +57,15 @@ impl<W: Write> Ui<W> {
                 );
             }
         }
+        if let Some(Backend::Local(runtime)) = &self.backend {
+            let priced = status.allowed.iter().filter_map(|m| {
+                let mut info = runtime.catalog().resolve_model(Some(&m.provider), &m.model);
+                info.pricing = runtime.pricing().lookup(&m.provider, &m.model);
+                let price = soup::price_of(&info)?;
+                Some((format!("{}/{}", m.provider, m.model), price))
+            });
+            self.prices = priced.collect();
+        }
         self.status.model = Some(status.current.clone());
         self.model_status = Some(status);
         self.sync_completions();

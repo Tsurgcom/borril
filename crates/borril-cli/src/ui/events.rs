@@ -357,7 +357,10 @@ impl<W: Write> Ui<W> {
         match done {
             Done::Turn(turn_id) => self.track(turn_id),
             Done::Answered => {}
-            Done::Prepared(unavailable) => self.unavailable = unavailable,
+            Done::Prepared(unavailable) => {
+                self.unavailable = unavailable;
+                self.load_model_status().await;
+            }
             Done::Failed(error) => self.say(format!("✗ {}", clean_line(&error)), Tone::Error),
             Done::Command(outcome) => self.on_outcome(outcome).await,
             Done::Explain(_interaction, rule) => {
@@ -463,7 +466,7 @@ impl<W: Write> Ui<W> {
                 }
             }
             Some(OutcomeAction::Model) if !outcome.is_error => {
-                for (text, notice) in model_lines(&outcome.result) {
+                for (text, notice) in model_lines(&outcome.result, &self.prices) {
                     self.say(text, if notice { Tone::Notice } else { Tone::Dim });
                 }
                 if outcome.result.get("allowed").is_some() {

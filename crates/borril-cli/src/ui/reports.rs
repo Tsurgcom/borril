@@ -1,5 +1,6 @@
 //! What the results of `/model`, `/effort`, `/undo`, `/redo` and `/checkpoints` read as.
 
+use crate::completions::Prices;
 use crate::editor::MenuItem;
 use crate::sanitize::clean_line;
 use borril_runtime::{CheckpointTarget, FileChangeKind, RestorePlan, SkipReason};
@@ -16,7 +17,7 @@ fn model_value_name(model: &Value) -> String {
 /// one marked, or what a switch changed and what it costs.
 ///
 /// Each line comes with whether it is a notice the user should not miss.
-pub(super) fn model_lines(result: &Value) -> Vec<(String, bool)> {
+pub(super) fn model_lines(result: &Value, prices: &Prices) -> Vec<(String, bool)> {
     let mut lines = Vec::new();
     if let Some(allowed) = result.get("allowed").and_then(Value::as_array) {
         let current = result.get("current").cloned().unwrap_or(Value::Null);
@@ -60,9 +61,14 @@ pub(super) fn model_lines(result: &Value) -> Vec<(String, bool)> {
             } else {
                 format!("  efforts: {}", efforts.join(", "))
             };
+            let name = format!("{provider}/{name}");
+            let price = prices
+                .get(&name)
+                .map(|price| format!("  {price}"))
+                .unwrap_or_default();
             lines.push((
                 clean_line(&format!(
-                    "  {} {provider}/{name}{efforts}",
+                    "  {} {name}{price}{efforts}",
                     if is_current { "▸" } else { " " }
                 )),
                 false,

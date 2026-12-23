@@ -3,6 +3,7 @@ use crate::sanitize::clean_line;
 use crate::status::{effort_name, mode_name, model_name};
 use borril_kernel::{PermissionMode, ReasoningEffort};
 use borril_runtime::{CommandInfo, ModelStatus};
+use std::collections::HashMap;
 
 const EFFORTS: [ReasoningEffort; 6] = [
     ReasoningEffort::None,
@@ -43,8 +44,12 @@ pub fn theme_items(current: &str) -> Vec<MenuItem> {
     items
 }
 
+/// What a list says of the known prices, by `provider/model`. A terminal attached to another
+/// process's agent has none.
+pub type Prices = HashMap<String, String>;
+
 /// Builds the model choices, with `default` and the session's allowed models.
-pub fn model_items(status: Option<&ModelStatus>) -> Vec<MenuItem> {
+pub fn model_items(status: Option<&ModelStatus>, prices: &Prices) -> Vec<MenuItem> {
     let default_description = match status {
         Some(status) => clean_line(&format!(
             "{}agent's own model: {}",
@@ -67,6 +72,7 @@ pub fn model_items(status: Option<&ModelStatus>) -> Vec<MenuItem> {
         {
             parts.push("current".to_string());
         }
+        parts.extend(prices.get(&name).cloned());
         if !allowed.reasoning_efforts.is_empty() {
             let efforts = allowed
                 .reasoning_efforts
@@ -277,6 +283,24 @@ mod tests {
     }
 
     #[test]
+    fn models_show_the_prices_that_are_known() {
+        let own = model("soup", "router/a", None);
+        let status = status(
+            own.clone(),
+            own,
+            vec![
+                allowed("soup", "router/a", &[ReasoningEffort::Low]),
+                allowed("soup", "router/b", &[]),
+            ],
+        );
+        let price = "$1.25 in, $10 out".to_string();
+        let prices = Prices::from([("soup/router/a".to_string(), price)]);
+        let items = model_items(Some(&status), &prices);
+        let shown: Vec<&str> = items.iter().map(|i| i.description.as_str()).collect();
+        assert_eq!(shown[1..], ["$1.25 in, $10 out · efforts: low", ""]);
+    }
+
+    #[test]
     fn models_include_default_current_efforts_and_sort() {
         let status = status(
             model("zeta", "base", Some(ReasoningEffort::High)),
@@ -290,7 +314,7 @@ mod tests {
                 allowed("beta", "small", &[]),
             ],
         );
-        let items = model_items(Some(&status));
+        let items = model_items(Some(&status), &Prices::new());
         let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
         assert_eq!(names, vec!["beta/small", "default", "zeta/base"]);
         let default = items.iter().find(|i| i.name == "default").unwrap();
@@ -319,7 +343,7 @@ mod tests {
             ],
         );
         status.overridden = true;
-        let items = model_items(Some(&status));
+        let items = model_items(Some(&status), &Prices::new());
         let default = items.iter().find(|i| i.name == "default").unwrap();
         assert_eq!(default.description, "agent's own model: alpha/own low");
         let current = items.iter().find(|i| i.name == "zeta/base").unwrap();
@@ -330,7 +354,7 @@ mod tests {
 
     #[test]
     fn models_without_status_only_list_default() {
-        let items = model_items(None);
+        let items = model_items(None, &Prices::new());
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].name, "default");
         assert_eq!(items[0].description, "agent's own model");

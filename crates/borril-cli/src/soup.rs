@@ -10,19 +10,22 @@ use crate::credentials::{Credentials, check_base_url};
 use crate::picker::{self, Item, Picker};
 use crate::sanitize::clean_line;
 use crate::shell_keys::ShellKeys;
+use crate::status::price_label;
 use async_trait::async_trait;
 use borril_kernel::{InstanceId, ModelRef, ProjectedRequest, StopReason, TokenUsage};
 use borril_plugins::fsutil::{AtomicPermissions, create_private_dir, write_atomic};
 use borril_providers::catalog::{parse_borril_catalog, read_openai_models};
 use borril_providers::http_common::get_json;
 use borril_providers::{
-    CapabilitiesPatch, CatalogDocument, ModelCatalog, ModelPatch, ModelProvider, ProviderApi,
-    ProviderCapabilities, ProviderError, ProviderEvent, ProviderEventStream, ProviderInfo,
-    ProviderPatch, ProviderRequestOverrides, ProviderSession, SessionConfig, build_provider,
+    CapabilitiesPatch, CatalogDocument, ModelCatalog, ModelInfo, ModelPatch, ModelPricing,
+    ModelProvider, PricingPatch, ProviderApi, ProviderCapabilities, ProviderError, ProviderEvent,
+    ProviderEventStream, ProviderInfo, ProviderPatch, ProviderRequestOverrides, ProviderSession,
+    SessionConfig, build_provider,
 };
-use borril_runtime::{BorrilRuntime, Profile, paths};
+use borril_runtime::{BorrilRuntime, ConfigFile, Profile, paths};
 use borrild::GivenCredentials;
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -33,6 +36,9 @@ use tokio_util::sync::CancellationToken;
 
 /// The provider id its models are named under, as in `soup/openrouter/vendor/model`.
 pub const PROVIDER: &str = "soup";
+
+/// Marks a model in the catalog whose provider charges more for long prompts.
+const STARTING_PRICE: &str = "starting_price";
 
 /// The program's name on `PATH`.
 pub const PROGRAM: &str = "provider-soup";
@@ -200,23 +206,74 @@ async fn listing(
         Some(unavailable) => Vec::deserialize(unavailable).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let listed = read_openai_models(&answer, PROVIDER).map_err(|e| e.to_string())?;
-    let mut known: BTreeMap<String, Option<ProviderInfo>> = BTreeMap::new();
-    let mut models: BTreeMap<String, ModelPatch> = models_of(listed)
-        .into_iter()
-        .map(|(id, listed)| {
-            let (provider, name) = id.split_once('/').unwrap_or(("", &id));
-            let info = known
-                .entry(provider.to_string())
-                .or_insert_with(|| catalog.provider(provider));
-            let mut model = upstream(info.as_ref(), name);
-            model.merge_from(&listed);
-            (id, model)
-        })
-        .collect();
+    let mut models = read_models(catalog, &answer)?;
     let before = stored(env_var).map(models_of).unwrap_or_default();
     keep_known(before, &mut models, &unavailable);
     Ok((document(models), unavailable))
+}
+
+fn read_models(
+    catalog: &ModelCatalog,
+    answer: &Value,
+) -> Result<BTreeMap<String, ModelPatch>, String> {
+    let listed = read_openai_models(answer, PROVIDER).map_err(|e| e.to_string())?;
+    let items = answer["data"].as_array().into_iter().flatten();
+    let prices: BTreeMap<&str, (ModelPricing, bool)> = items
+        .filter_map(|item| {
+            let starting = item["pricing"]["long_context"] == true;
+            Some((item["id"].as_str()?, (charged(&item["pricing"])?, starting)))
+        })
+        .collect();
+    let mut known: BTreeMap<String, Option<ProviderInfo>> = BTreeMap::new();
+    let models = models_of(listed).into_iter().map(|(id, listed)| {
+        let (provider, name) = id.split_once('/').unwrap_or(("", &id));
+        let info = known
+            .entry(provider.to_string())
+            .or_insert_with(|| catalog.provider(provider));
+        let mut model = upstream(info.as_ref(), name);
+        model.merge_from(&listed);
+        let own = prices.get(id.as_str()).copied();
+        let known = || Some((model.pricing.as_ref()?.to_model_pricing()?, false));
+        let price = own.or_else(known);
+        model.pricing = price.map(|(price, _)| whole(price));
+        let starting = price.is_some_and(|(_, starting)| starting);
+        model.extra = Some(serde_json::json!({ STARTING_PRICE: starting }));
+        (id, model)
+    });
+    Ok(models.collect())
+}
+
+/// The price provider-soup gives for a model, or `None` when it leaves out what input or
+/// output costs.
+fn charged(pricing: &Value) -> Option<ModelPricing> {
+    let price: ModelPricing = serde_json::from_value(pricing.clone()).ok()?;
+    let all = [
+        price.input_per_mtok_usd,
+        price.output_per_mtok_usd,
+        price.cached_read_per_mtok_usd,
+        price.cache_write_per_mtok_usd,
+    ];
+    all.iter().all(|usd| *usd >= 0.0).then_some(price)
+}
+
+/// `price` with every part stated, so that it replaces an older one as a whole.
+fn whole(price: ModelPricing) -> PricingPatch {
+    PricingPatch {
+        reasoning: price
+            .reasoning_per_mtok_usd
+            .or(Some(price.output_per_mtok_usd)),
+        ..PricingPatch::from_model_pricing(price)
+    }
+}
+
+/// Adds the models of `doc` to `catalog`. What the user's config file says of them wins.
+pub fn merge(catalog: &ModelCatalog, doc: &CatalogDocument) {
+    catalog.merge_document(doc);
+    if let Some(path) = paths::user_config_file(env_var)
+        && let Ok(file) = ConfigFile::load(&path)
+    {
+        let _ = file.apply_catalog(catalog);
+    }
 }
 
 fn block_on<T>(work: impl Future<Output = T>) -> Result<T, String> {
@@ -354,12 +411,19 @@ impl Program {
     }
 
     fn connect(&self, id: &str) -> Result<bool, String> {
-        let status = self
+        let output = self
             .command(&["connect", id])
-            .status()
+            .stdin(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .output()
             .map_err(|e| format!("cannot run {PROGRAM}: {e}"))?;
-        match status.code() {
+        match output.status.code() {
             Some(0) => {
+                let printed = String::from_utf8_lossy(&output.stdout);
+                for line in result_of(&printed) {
+                    eprintln!("{}", clean_line(line));
+                }
+                eprintln!();
                 let now = self.status()?;
                 Ok(now.providers.iter().any(|p| p.id == id && p.connected))
             }
@@ -370,6 +434,12 @@ impl Program {
             None => Ok(false),
         }
     }
+}
+
+/// What `provider-soup connect` says it did, without the advice for using it alone that follows
+/// after an empty line.
+fn result_of(printed: &str) -> impl Iterator<Item = &str> {
+    printed.lines().take_while(|line| !line.trim().is_empty())
 }
 
 fn health_url(url: &str) -> String {
@@ -578,31 +648,29 @@ fn pick_provider(mut providers: Vec<Upstream>) -> Result<Option<Upstream>, Strin
     Ok(picked.map(|index| providers.swap_remove(index)))
 }
 
-fn offered<'a>(
-    doc: &'a CatalogDocument,
+fn offered(
+    catalog: &ModelCatalog,
+    doc: &CatalogDocument,
     provider: &Upstream,
     production: bool,
-) -> Result<Vec<(&'a String, &'a ModelPatch)>, String> {
-    let listed: Vec<(&String, &ModelPatch)> = doc
-        .providers
-        .values()
-        .flat_map(|p| &p.models)
+) -> Result<Vec<(String, ModelInfo)>, String> {
+    let known = catalog.provider(PROVIDER).map(|info| info.models);
+    let listed: Vec<(String, ModelInfo)> = known
+        .unwrap_or_default()
+        .into_iter()
         .filter(|(id, _)| provider_part(id) == provider.id)
+        .filter(|(id, _)| doc.providers.values().any(|p| p.models.contains_key(id)))
         .collect();
     let name = clean_line(&provider.name);
     if listed.is_empty() {
         return Err(format!(
-            "{PROGRAM} lists no models of {name}, so there is none to choose; `{PROGRAM} \
-             models` shows what it has"
+            "{PROGRAM} lists no models of {name}, so there is none to choose; if you added the \
+             provider while {PROGRAM} was running, run `{PROGRAM} stop` and connect again"
         ));
     }
-    let priced = |(_, model): &(&String, &ModelPatch)| {
-        let pricing = model.pricing.as_ref();
-        pricing.is_some_and(|p| p.to_model_pricing().is_some())
-    };
     let offered: Vec<_> = listed
         .into_iter()
-        .filter(|model| !production || priced(model))
+        .filter(|(_, model)| !production || model.pricing.is_some())
         .collect();
     if offered.is_empty() {
         return Err(format!(
@@ -614,28 +682,41 @@ fn offered<'a>(
 }
 
 fn pick_model(
+    catalog: &ModelCatalog,
     doc: &CatalogDocument,
     provider: &Upstream,
     production: bool,
 ) -> Result<Option<String>, String> {
-    let models = offered(doc, provider, production)?;
-    let items = models
-        .iter()
-        .map(|(id, model)| {
-            let id = clean_line(&format!("{PROVIDER}/{id}"));
-            let name = model.name.as_deref().map(clean_line);
-            Item {
-                name: name
-                    .filter(|name| !id.ends_with(name.as_str()))
-                    .unwrap_or_else(|| id.clone()),
-                id,
-                ..Item::default()
-            }
-        })
-        .collect();
-    let title = format!("Choose a model of {}", clean_line(&provider.name));
+    let models = offered(catalog, doc, provider, production)?;
+    let items: Vec<Item> = models.iter().map(|(id, model)| row(id, model)).collect();
+    let mut title = format!("Choose a model of {}", clean_line(&provider.name));
+    if items.iter().any(|item| !item.detail.is_empty()) {
+        title.push_str(" (prices per million tokens)");
+    }
     let picked = choose(&title, "Model", items)?;
     Ok(picked.map(|index| format!("{PROVIDER}/{}", models[index].0)))
+}
+
+fn row(id: &str, model: &ModelInfo) -> Item {
+    let id = clean_line(&format!("{PROVIDER}/{id}"));
+    let name = clean_line(&model.name);
+    let last = id.rsplit('/').next().unwrap_or(&id);
+    Item {
+        name: if id.ends_with(&name) {
+            last.into()
+        } else {
+            name
+        },
+        detail: price_of(model).unwrap_or_default(),
+        id,
+        ..Item::default()
+    }
+}
+
+/// What a list says of the price of `model`, when it is known.
+pub fn price_of(model: &ModelInfo) -> Option<String> {
+    let starting = model.extra[STARTING_PRICE] == true;
+    Some(price_label(model.pricing.as_ref()?, starting))
 }
 
 /// What [`setup`] needs to know of the command that connects provider-soup.
@@ -675,11 +756,11 @@ pub fn setup(
     let path = models_path(env_var).ok_or("no home directory; set HOME or BORRIL_HOME")?;
     save(&doc, &path)?;
     creds.save_base_url(PROVIDER, &status.url)?;
-    catalog.merge_document(&doc);
+    merge(catalog, &doc);
     if let Some(failed) = unavailable.iter().find(|u| u.provider == provider.id) {
-        eprintln!("{failed}");
+        eprintln!("{failed}\n");
     }
-    let model = pick_model(&doc, &provider, access.production)?;
+    let model = pick_model(catalog, &doc, &provider, access.production)?;
     Ok(Some(Connected {
         provider: PROVIDER.into(),
         key: None,
@@ -695,7 +776,7 @@ pub async fn install(runtime: &BorrilRuntime, given: &GivenCredentials, keys: &S
         runtime.explain_missing_provider(PROVIDER, format!("run `borril connect {PROVIDER}`"));
         return false;
     };
-    runtime.catalog().merge_document(&doc);
+    merge(runtime.catalog(), &doc);
     register(runtime, url, keys).await.is_ok()
 }
 
@@ -809,7 +890,7 @@ async fn refresh(catalog: ModelCatalog, status: Status) -> Vec<Unavailable> {
         }
     });
     if matches!(saved.await, Ok(Ok(true))) {
-        catalog.merge_document(&doc);
+        merge(&catalog, &doc);
     }
     unavailable
 }
@@ -897,22 +978,137 @@ mod tests {
 
     #[test]
     fn production_is_offered_only_models_with_a_price() {
-        let mut models = models(&["router/a", "router/b", "other/c"]);
-        models.get_mut("router/b").unwrap().pricing = Some(borril_providers::PricingPatch {
+        let mut models = models(&["router/a", "router/b", "router/gone", "other/c"]);
+        models.get_mut("router/b").unwrap().pricing = Some(PricingPatch {
             input: Some(1.0),
             ..Default::default()
         });
-        let doc = document(models);
-        let ids = |production| {
-            offered(&doc, &router(), production).map(|models| {
-                let ids = models.into_iter().map(|(id, _)| id.clone());
-                ids.collect::<Vec<_>>()
-            })
+        let catalog = ModelCatalog::with_builtin_defaults();
+        catalog.merge_document(&document(models.clone()));
+        models.remove("router/gone");
+        let ids = |models: BTreeMap<String, ModelPatch>, production| {
+            offered(&catalog, &document(models), &router(), production)
+                .map(|models| models.into_iter().map(|(id, _)| id).collect::<Vec<_>>())
         };
-        assert_eq!(ids(false).unwrap(), ["router/a", "router/b"]);
-        assert_eq!(ids(true).unwrap(), ["router/b"]);
-        let error = offered(&listed(&["router/a"]), &router(), true).unwrap_err();
+        assert_eq!(
+            ids(models.clone(), false).unwrap(),
+            ["router/a", "router/b"]
+        );
+        assert_eq!(ids(models.clone(), true).unwrap(), ["router/b"]);
+        models.remove("router/b");
+        let error = ids(models, true).unwrap_err();
         assert!(error.contains("production profile"), "{error}");
+    }
+
+    #[test]
+    fn the_price_provider_soup_gives_replaces_the_catalogs_and_an_unknown_one_stays_unknown() {
+        let catalog = ModelCatalog::with_builtin_defaults();
+        let openai = catalog.provider("openai").unwrap();
+        let (id, own) = openai
+            .models
+            .iter()
+            .find(|(_, model)| model.pricing.is_some())
+            .unwrap();
+        let known = format!("openai/{id}");
+        let price_of = |pricing: Value, id: &str| {
+            let mut item = serde_json::json!({ "id": id });
+            if !pricing.is_null() {
+                item["pricing"] = pricing;
+            }
+            let answer = serde_json::json!({ "data": [item] });
+            catalog.merge_document(&document(read_models(&catalog, &answer).unwrap()));
+            catalog.resolve_model(Some(PROVIDER), id).pricing
+        };
+        let rates = |p: Option<ModelPricing>| {
+            let p = p.unwrap();
+            [
+                p.input_per_mtok_usd,
+                p.output_per_mtok_usd,
+                p.cached_read_per_mtok_usd,
+                p.cache_write_per_mtok_usd,
+            ]
+        };
+        let full = serde_json::json!({
+            "input": 70.0, "output": 90.0, "cache_read": 7.0, "cache_write": 80.0,
+            "source": "provider", "long_context": true
+        });
+        let short = serde_json::json!({"input": 60.0, "output": 65.0, "source": "models.dev"});
+        let half = serde_json::json!({"input": 50.0, "source": "models.dev"});
+        let odd = serde_json::json!({"input": -1.0, "output": -1.0, "source": "provider"});
+        let free = serde_json::json!({"input": 0.0, "output": 0.0, "source": "local"});
+
+        assert_eq!(
+            rates(price_of(full.clone(), &known)),
+            [70.0, 90.0, 7.0, 80.0]
+        );
+        assert_eq!(rates(price_of(short, &known)), [60.0, 65.0, 60.0, 60.0]);
+        for unusable in [half, odd, Value::Null] {
+            assert_eq!(
+                rates(price_of(unusable.clone(), &known)),
+                rates(own.pricing)
+            );
+            assert_eq!(price_of(unusable, "nobody/new"), None);
+        }
+        assert_eq!(rates(price_of(free, "nobody/local")), [0.0; 4]);
+        assert_eq!(rates(price_of(full, "nobody/new")), [70.0, 90.0, 7.0, 80.0]);
+    }
+
+    #[test]
+    fn a_row_has_a_short_name_and_the_price_when_it_is_known() {
+        let catalog = ModelCatalog::with_builtin_defaults();
+        let shown = |item: Value| {
+            let answer = serde_json::json!({ "data": [item] });
+            let id = answer["data"][0]["id"].as_str().unwrap();
+            catalog.merge_document(&document(read_models(&catalog, &answer).unwrap()));
+            let row = row(id, &catalog.resolve_model(Some(PROVIDER), id));
+            [row.name, row.id, row.detail]
+        };
+        let long = serde_json::json!({"input": 3.0, "output": 15.0, "long_context": true});
+        let flat = serde_json::json!({"input": 3.0, "output": 15.0});
+        assert_eq!(
+            shown(serde_json::json!({"id": "plan/vendor/embed"})),
+            ["embed", "soup/plan/vendor/embed", ""]
+        );
+        assert_eq!(
+            shown(serde_json::json!({"id": "plan/a", "display_name": "Big A", "pricing": long})),
+            ["Big A", "soup/plan/a", "from $3 in, $15 out"]
+        );
+        assert_eq!(
+            shown(serde_json::json!({"id": "plan/a", "display_name": "Big A", "pricing": flat})),
+            ["Big A", "soup/plan/a", "$3 in, $15 out"]
+        );
+    }
+
+    #[test]
+    fn only_what_connecting_did_is_repeated() {
+        let kept = |printed| result_of(printed).collect::<Vec<_>>();
+        assert_eq!(
+            kept("A is connected.\nIts key is in B.\n\nUse it at http://x\n\n  run this\n"),
+            ["A is connected.", "Its key is in B."]
+        );
+        assert!(kept("").is_empty());
+    }
+
+    #[test]
+    fn a_file_written_before_prices_were_listed_still_loads() {
+        let dir = Dir::new();
+        let path = models_path(dir.var()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"providers": {"soup": {"name": "provider-soup", "api": "openai_chat",
+                "api_key_env": [], "models": {
+                    "router/a": {"id": "router/a", "name": "A"},
+                    "router/b": {"id": "router/b", "pricing": {"input": 2.0, "output": 4.0}}}}}}"#,
+        )
+        .unwrap();
+        let mut models = models_of(stored(dir.var()).unwrap());
+        assert_eq!(models["router/a"].pricing, None);
+        let price = models["router/b"].pricing.as_ref().unwrap();
+        let price = price.to_model_pricing().unwrap();
+        models.get_mut("router/a").unwrap().pricing = Some(whole(price));
+        let doc = document(models);
+        save(&doc, &path).unwrap();
+        assert_eq!(stored(dir.var()).unwrap(), doc);
     }
 
     #[test]
