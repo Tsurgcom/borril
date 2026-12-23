@@ -22,8 +22,8 @@ use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS,
     NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow,
-    TRACE_COLUMNS, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql,
-    event_turn_id, frame_from_row, interrupted_tool_outcome, model_override_text,
+    TRACE_CHAT_CLEARED, TRACE_COLUMNS, artifact_from_row, artifact_summary_from_row, cap_from_sql,
+    cap_to_sql, event_turn_id, frame_from_row, interrupted_tool_outcome, model_override_text,
     next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_model_override,
     parse_permission_mode, permission_mode_text, resolve_mailbox_turn_id, schedule_from_row,
     split_canonical, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
@@ -1013,15 +1013,19 @@ async fn query_instance_metrics<C: GenericClient>(
     client: &C,
     id_str: &str,
     root_turn_id: Option<&str>,
+    since_clear: bool,
 ) -> Result<MetricsSummary, StoreError> {
     let row = client
         .query_one(
             &format!(
                 "SELECT {USAGE_COLUMNS} FROM traces
                  WHERE instance_id = $1 AND event_type IN {MODEL_CALL_EVENTS}
-                   AND ($2::text IS NULL OR root_turn_id = $2::text)"
+                   AND ($2::text IS NULL OR root_turn_id = $2::text)
+                   AND (NOT $3::bool OR id > COALESCE(
+                        (SELECT MAX(id) FROM traces
+                         WHERE instance_id = $1 AND event_type = '{TRACE_CHAT_CLEARED}'), 0))"
             ),
-            &[&id_str, &root_turn_id],
+            &[&id_str, &root_turn_id, &since_clear],
         )
         .await
         .map_err(map_pg_err)?;
@@ -1087,10 +1091,11 @@ async fn load_inspection_for_row<C: GenericClient>(
         )
         .await
         .map_err(map_pg_err)?;
-    let usage_summary = query_instance_metrics(client, &id_str, None).await?;
+    let usage_summary = query_instance_metrics(client, &id_str, None, false).await?;
+    let chat_usage = query_instance_metrics(client, &id_str, None, true).await?;
     let last_call = query_last_model_call(client, &id_str).await?;
     let last_turn_usage = match &last_call {
-        Some((root, _)) => Some(query_instance_metrics(client, &id_str, Some(root)).await?),
+        Some((root, _)) => Some(query_instance_metrics(client, &id_str, Some(root), false).await?),
         None => None,
     };
     Ok(InstanceInspection {
@@ -1114,7 +1119,9 @@ async fn load_inspection_for_row<C: GenericClient>(
         active_turn: None,
         active_subagents: 0,
         usage_summary,
+        chat_usage,
         last_turn_usage,
+        last_turn_id: last_call.as_ref().map(|(root, _)| root.clone()),
         idle_compaction_due_at_ms: row.get::<_, Option<i64>>(11).map(|v| v as u64),
         idle_compaction_cache_expires_at_ms: row.get::<_, Option<i64>>(12).map(|v| v as u64),
         last_model_call_at_ms: last_call.map(|(_, at)| at),

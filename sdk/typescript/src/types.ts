@@ -590,8 +590,12 @@ export class InstanceState {
   readonly suspendedInteraction: PendingInteraction | null;
   /** Usage of every model call so far. */
   readonly usageSummary: UsageSummary | null;
+  /** Usage since the conversation was last cleared. */
+  readonly chatUsage: UsageSummary | null;
   /** Usage of the latest turn that called a model. */
   readonly lastTurnUsage: UsageSummary | null;
+  /** The turn `lastTurnUsage` belongs to. */
+  readonly lastTurnId: string | null;
   /** Context size, or `null` while the session is not loaded. */
   readonly context: ContextUsage | null;
   /** When an idle compaction is due, in epoch milliseconds, if armed. */
@@ -620,7 +624,9 @@ export class InstanceState {
       | "activeTurn"
       | "suspendedInteraction"
       | "usageSummary"
+      | "chatUsage"
       | "lastTurnUsage"
+      | "lastTurnId"
       | "context"
       | "idleCompactionDueAtMs"
       | "lastModelCallAtMs"
@@ -637,7 +643,9 @@ export class InstanceState {
     this.activeTurn = options.activeTurn;
     this.suspendedInteraction = options.suspendedInteraction;
     this.usageSummary = options.usageSummary;
+    this.chatUsage = options.chatUsage;
     this.lastTurnUsage = options.lastTurnUsage;
+    this.lastTurnId = options.lastTurnId;
     this.context = options.context;
     this.idleCompactionDueAtMs = options.idleCompactionDueAtMs;
     this.lastModelCallAtMs = options.lastModelCallAtMs;
@@ -662,7 +670,9 @@ export class InstanceState {
       activeTurn: activeTurnFromWire(raw.active_turn),
       suspendedInteraction: pendingInteractionFromWire(raw.suspended_interaction),
       usageSummary: usageSummaryFromWire(raw.usage_summary),
+      chatUsage: usageSummaryFromWire(raw.chat_usage),
       lastTurnUsage: usageSummaryFromWire(raw.last_turn_usage),
+      lastTurnId: optionalText(raw.last_turn_id),
       context: contextUsageFromWire(raw.context),
       idleCompactionDueAtMs: optionalInt(raw.idle_compaction_due_at_ms),
       lastModelCallAtMs: optionalInt(raw.last_model_call_at_ms),

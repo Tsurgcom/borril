@@ -79,8 +79,10 @@ pub struct Status {
     pub prompt_cache_expires_at_ms: Option<u64>,
     /// Usage of the last turn.
     pub last_turn: Option<MetricsSummary>,
-    /// Usage of the whole session.
+    /// Usage since the last `/clear`.
     pub session: MetricsSummary,
+    /// What the agent cost over all its chats, in US dollars.
+    pub all_chats_usd: f64,
     /// The conversation's permission mode.
     pub mode: Option<PermissionMode>,
     /// Whether the session is in plan mode.
@@ -99,7 +101,8 @@ impl From<&InstanceInspection> for Status {
             idle_compaction_due_at_ms: info.idle_compaction_due_at_ms,
             prompt_cache_expires_at_ms: info.prompt_cache_expires_at_ms,
             last_turn: info.last_turn_usage.clone(),
-            session: info.usage_summary.clone(),
+            session: info.chat_usage.clone(),
+            all_chats_usd: info.usage_summary.total_cost_usd,
             mode: info.permission_mode,
             plan: info.permission_mode == Some(borril_kernel::PermissionMode::Plan),
             accept_edits: false,
@@ -233,7 +236,7 @@ pub struct Bar {
     pub context: Option<ContextUsage>,
     /// What the running or last turn cost, in US dollars.
     pub turn_usd: Option<f64>,
-    /// What the whole conversation cost, in US dollars.
+    /// What the conversation cost since the last `/clear`, in US dollars.
     pub total_usd: f64,
     /// Whether this terminal owns the agent or is attached to it.
     pub reach: Reach,
@@ -364,7 +367,15 @@ pub fn status_report(info: &Status, now_ms: u64) -> Vec<crate::screen::Line> {
     }
     lines.push(report_line(
         "Session",
-        format!("{} total", dollars(info.session.total_cost_usd)),
+        if info.all_chats_usd > info.session.total_cost_usd {
+            format!(
+                "{} · {} with earlier chats",
+                dollars(info.session.total_cost_usd),
+                dollars(info.all_chats_usd)
+            )
+        } else {
+            format!("{} total", dollars(info.session.total_cost_usd))
+        },
         Style::default(),
     ));
     lines
@@ -845,6 +856,7 @@ mod tests {
                 total_cost_usd: 0.25,
                 ..MetricsSummary::default()
             },
+            all_chats_usd: 0.25,
             mode: Some(PermissionMode::Plan),
             plan: true,
             accept_edits: false,
@@ -984,6 +996,7 @@ mod tests {
                 total_cost_usd: 0.25,
                 ..MetricsSummary::default()
             },
+            all_chats_usd: 0.25,
             mode: Some(PermissionMode::Ask),
             plan: false,
             accept_edits: false,

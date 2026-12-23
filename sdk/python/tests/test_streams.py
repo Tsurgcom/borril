@@ -195,6 +195,8 @@ class TestCompactAndInspect(unittest.IsolatedAsyncioTestCase):
                     info.prompt_cache_expires_at_ms, info.last_model_call_at_ms
                 )
                 self.assertEqual(info.last_turn_usage["tokens_out"], 5)
+                self.assertIsNotNone(info.last_turn_id)
+                self.assertEqual(info.chat_usage, info.usage_summary)
                 report = await session.compact("keep the numbers")
                 self.assertEqual(report["status"], "compacted")
                 self.assertFalse(report["joined"])

@@ -242,7 +242,9 @@ class InstanceState:
         suspended_interaction: The interaction the session waits on, with its
             `interaction_id`, `kind`, `prompt` and `payload`, or `None`.
         usage_summary: Usage of every model call so far.
+        chat_usage: Usage since the conversation was last cleared.
         last_turn_usage: Usage of the latest turn that called a model.
+        last_turn_id: The turn `last_turn_usage` belongs to.
         context: Context size, or `None` while the session is not loaded.
         idle_compaction_due_at_ms: When an idle compaction is due, if armed.
         last_model_call_at_ms: When the last model request started.
@@ -259,7 +261,9 @@ class InstanceState:
     active_turn: Optional[dict[str, Any]]
     suspended_interaction: Optional[dict[str, Any]]
     usage_summary: Optional[UsageSummary]
+    chat_usage: Optional[UsageSummary]
     last_turn_usage: Optional[UsageSummary]
+    last_turn_id: Optional[str]
     context: Optional[ContextUsage]
     idle_compaction_due_at_ms: Optional[int]
     last_model_call_at_ms: Optional[int]
@@ -286,7 +290,9 @@ class InstanceState:
             active_turn=raw.get("active_turn"),
             suspended_interaction=raw.get("suspended_interaction"),
             usage_summary=raw.get("usage_summary"),
+            chat_usage=raw.get("chat_usage"),
             last_turn_usage=raw.get("last_turn_usage"),
+            last_turn_id=raw.get("last_turn_id"),
             context=raw.get("context"),
             idle_compaction_due_at_ms=_optional_int(
                 raw.get("idle_compaction_due_at_ms")

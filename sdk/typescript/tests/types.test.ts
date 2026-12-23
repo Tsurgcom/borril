@@ -1013,7 +1013,9 @@ describe("daemon replies", () => {
         activeTurn: null,
         suspendedInteraction: null,
         usageSummary: null,
+        chatUsage: null,
         lastTurnUsage: null,
+        lastTurnId: null,
         context: null,
         idleCompactionDueAtMs: null,
         lastModelCallAtMs: null,
@@ -1059,7 +1061,9 @@ describe("daemon replies", () => {
         on_steer: "Keep",
       },
       usage_summary: usage,
+      chat_usage: { tokens_in: 2 },
       last_turn_usage: { tokens_in: 1 },
+      last_turn_id: "turn_1",
       context: { tokens: 1, compaction_threshold: 2, context_window: 3 },
       idle_compaction_due_at_ms: 0,
       last_model_call_at_ms: 5,
@@ -1096,7 +1100,9 @@ describe("daemon replies", () => {
       onSteer: "Keep",
     });
     assert.deepEqual(state.usageSummary, parsedUsage);
+    assert.deepEqual(state.chatUsage, { tokensIn: 2 });
     assert.deepEqual(state.lastTurnUsage, { tokensIn: 1 });
+    assert.equal(state.lastTurnId, "turn_1");
     assert.deepEqual(state.context, { tokens: 1, compactionThreshold: 2, contextWindow: 3 });
     assert.equal(state.idleCompactionDueAtMs, 0);
     assert.equal(state.promptCacheExpiresAtMs, 6);

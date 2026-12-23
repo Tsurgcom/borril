@@ -51,6 +51,7 @@ impl<W: Write> Ui<W> {
         self.transcript.reset();
         self.order.clear();
         self.finished.clear();
+        self.last_finished = None;
         self.streamed.clear();
         self.joined = None;
         self.waiting.clear();
@@ -394,8 +395,15 @@ impl<W: Write> Ui<W> {
         if info.context.is_some() {
             self.status.context = info.context;
         }
-        self.status.total_usd = info.usage_summary.total_cost_usd;
-        self.status.turn_usd = info.last_turn_usage.as_ref().map(|u| u.total_cost_usd);
+        self.status.total_usd = info.chat_usage.total_cost_usd;
+        self.status.turn_usd = info
+            .last_turn_usage
+            .as_ref()
+            .filter(|_| match &self.last_finished {
+                Some(turn) => info.last_turn_id.as_ref() == Some(turn),
+                None => info.chat_usage.total_calls > 0,
+            })
+            .map(|u| u.total_cost_usd);
         self.status.subagents = info.active_subagents;
     }
 

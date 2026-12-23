@@ -25,6 +25,8 @@ pub(crate) const TRACE_JUDGE_CALL: &str = "judge_call";
 pub(crate) const TRACE_WEB_SEARCH_CALL: &str = "web_search_call";
 pub(crate) const TRACE_COMPACTION_CALL: &str = "compaction_call";
 
+pub(crate) const TRACE_CHAT_CLEARED: &str = "chat_cleared";
+
 pub(crate) const MODEL_CALL_EVENTS: &str = "('model_call', 'subagent_model_call', 'proactive_check', \
      'judge_call', 'web_search_call', 'compaction_call', 'review_call')";
 

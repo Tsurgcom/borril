@@ -486,6 +486,8 @@ pub enum Effect {
         turn_id: String,
         generation: u64,
         retry_at_ms: u64,
+        /// What went wrong with the model call, for people to read.
+        reason: String,
     },
     ReviewToolCalls {
         batch_id: u64,

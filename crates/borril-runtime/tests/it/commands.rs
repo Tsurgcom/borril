@@ -404,13 +404,23 @@ async fn clear_starts_a_new_chat_and_keeps_memory_across_a_restart() {
         .await
         .unwrap();
         assert_eq!(turn(&session, "OLD-CHAT-MARKER").await, "first");
+        let old = rt.inspect(&id).await.unwrap().unwrap();
+        assert_eq!(old.chat_usage.total_calls, 1);
+        assert!(old.last_turn_id.is_some());
         assert!(cleared(session.submit("/clear").await.unwrap()));
+        let empty = rt.inspect(&id).await.unwrap().unwrap();
+        assert_eq!(empty.chat_usage.total_calls, 0);
+        assert_eq!(empty.usage_summary.total_calls, 1);
         assert!(!cleared(session.submit("/clear").await.unwrap()));
         assert!(matches!(
             session.submit("/undo").await,
             Err(RuntimeError::HeadMoveRefused(_))
         ));
         assert_eq!(turn(&session, "new chat").await, "second");
+        let new = rt.inspect(&id).await.unwrap().unwrap();
+        assert_eq!(new.chat_usage.total_calls, 1);
+        assert_eq!(new.usage_summary.total_calls, 2);
+        assert_ne!(new.last_turn_id, old.last_turn_id);
         assert!(!request(&provider, 1).contains("OLD-CHAT-MARKER"));
         assert!(format!("{:?}", frame(&rt, "fresh").await).contains("OLD-CHAT-MARKER"));
         assert_eq!(rt.vault_recall(&id, "pineapple", 5).await.unwrap().len(), 1);

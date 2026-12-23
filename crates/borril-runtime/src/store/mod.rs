@@ -7,8 +7,8 @@ pub mod sqlite;
 pub mod upgrade;
 
 pub(crate) use shared::{
-    TRACE_COMPACTION_CALL, TRACE_JUDGE_CALL, TRACE_MODEL_CALL, TRACE_PROACTIVE_CHECK,
-    TRACE_REVIEW_CALL, TRACE_SUBAGENT_MODEL_CALL, TRACE_WEB_SEARCH_CALL,
+    TRACE_CHAT_CLEARED, TRACE_COMPACTION_CALL, TRACE_JUDGE_CALL, TRACE_MODEL_CALL,
+    TRACE_PROACTIVE_CHECK, TRACE_REVIEW_CALL, TRACE_SUBAGENT_MODEL_CALL, TRACE_WEB_SEARCH_CALL,
 };
 
 use async_trait::async_trait;
@@ -564,9 +564,16 @@ pub struct InstanceInspection {
     pub active_turn: Option<LiveTurnStatus>,
     pub active_subagents: usize,
     pub usage_summary: MetricsSummary,
+    /// Usage since the conversation was last cleared, or all of it when it never was.
+    #[serde(default)]
+    pub chat_usage: MetricsSummary,
     /// Usage and cost of the most recent turn that called a model, subagents included.
     #[serde(default)]
     pub last_turn_usage: Option<MetricsSummary>,
+    /// The turn `last_turn_usage` belongs to. A turn that ended before a model answered is
+    /// newer than this one and cost nothing.
+    #[serde(default)]
+    pub last_turn_id: Option<String>,
     #[serde(default)]
     pub idle_compaction_due_at_ms: Option<u64>,
     #[serde(default)]

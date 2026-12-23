@@ -3735,6 +3735,7 @@ fn schedule_model_retry(
     base_backoff_ms: u64,
     retry_after_ms: Option<u64>,
     now_ms: u64,
+    reason: &str,
 ) -> Option<Vec<Effect>> {
     let max = state.template.budget_policy.max_model_retries;
     let turn = state.active_turn.as_mut().unwrap();
@@ -3755,6 +3756,7 @@ fn schedule_model_retry(
         turn_id: turn.turn_id.clone(),
         generation: turn.activity_generation,
         retry_at_ms,
+        reason: reason.to_string(),
     }])
 }
 
@@ -3800,19 +3802,31 @@ fn handle_model_failed(
 
     match error {
         ModelError::TransientRateLimit { retry_after_ms } => {
-            if let Some(effects) = schedule_model_retry(state, 1_000, retry_after_ms, now_ms) {
+            if let Some(effects) = schedule_model_retry(
+                state,
+                1_000,
+                retry_after_ms,
+                now_ms,
+                "the provider's rate limit was reached",
+            ) {
                 return effects;
             }
             model_retry_exhausted(state, "rate limit retries exhausted")
         }
         ModelError::Overloaded { retry_after_ms } => {
-            if let Some(effects) = schedule_model_retry(state, 2_000, retry_after_ms, now_ms) {
+            if let Some(effects) = schedule_model_retry(
+                state,
+                2_000,
+                retry_after_ms,
+                now_ms,
+                "the provider is overloaded",
+            ) {
                 return effects;
             }
             model_retry_exhausted(state, "provider overloaded; retries exhausted")
         }
         ModelError::TransientNetwork { detail } => {
-            if let Some(effects) = schedule_model_retry(state, 500, None, now_ms) {
+            if let Some(effects) = schedule_model_retry(state, 500, None, now_ms, &detail) {
                 return effects;
             }
             model_retry_exhausted(state, detail)

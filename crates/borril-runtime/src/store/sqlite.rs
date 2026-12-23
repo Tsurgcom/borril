@@ -30,8 +30,8 @@ use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
     INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS,
     NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow,
-    TRACE_COLUMNS, artifact_from_row, artifact_summary_from_row, cap_from_sql, cap_to_sql,
-    event_turn_id, frame_from_row, interrupted_tool_outcome, model_override_text,
+    TRACE_CHAT_CLEARED, TRACE_COLUMNS, artifact_from_row, artifact_summary_from_row, cap_from_sql,
+    cap_to_sql, event_turn_id, frame_from_row, interrupted_tool_outcome, model_override_text,
     next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_model_override,
     parse_permission_mode, permission_mode_text, resolve_mailbox_turn_id, schedule_from_row,
     split_canonical, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
@@ -1788,17 +1788,21 @@ fn query_instance_metrics(
     conn: &Connection,
     id_str: &str,
     root_turn_id: Option<&str>,
+    since_clear: bool,
 ) -> Result<MetricsSummary, StoreError> {
     let mut stmt = conn
         .prepare(&format!(
             "SELECT {USAGE_COLUMNS}
              FROM traces
              WHERE instance_id = ?1 AND event_type IN {MODEL_CALL_EVENTS}
-               AND (?2 IS NULL OR root_turn_id = ?2)"
+               AND (?2 IS NULL OR root_turn_id = ?2)
+               AND (NOT ?3 OR id > COALESCE(
+                    (SELECT MAX(id) FROM traces
+                     WHERE instance_id = ?1 AND event_type = '{TRACE_CHAT_CLEARED}'), 0))"
         ))
         .map_err(map_sql_err)?;
     let mut rows = stmt
-        .query(params![id_str, root_turn_id])
+        .query(params![id_str, root_turn_id, since_clear])
         .map_err(map_sql_err)?;
     let row = rows
         .next()
@@ -1886,10 +1890,11 @@ fn load_inspection_for_row(
             |r| r.get::<_, i64>(0),
         )
         .unwrap_or(0) as u64;
-    let usage_summary = query_instance_metrics(conn, &id_str, None)?;
+    let usage_summary = query_instance_metrics(conn, &id_str, None, false)?;
+    let chat_usage = query_instance_metrics(conn, &id_str, None, true)?;
     let last_call = query_last_model_call(conn, &id_str)?;
     let last_turn_usage = match &last_call {
-        Some((root, _)) => Some(query_instance_metrics(conn, &id_str, Some(root))?),
+        Some((root, _)) => Some(query_instance_metrics(conn, &id_str, Some(root), false)?),
         None => None,
     };
     #[allow(clippy::type_complexity)]
@@ -1951,7 +1956,9 @@ fn load_inspection_for_row(
         active_turn: None,
         active_subagents: 0,
         usage_summary,
+        chat_usage,
         last_turn_usage,
+        last_turn_id: last_call.as_ref().map(|(root, _)| root.clone()),
         idle_compaction_due_at_ms: idle_compaction_due_at_ms.map(|v| v as u64),
         idle_compaction_cache_expires_at_ms: idle_compaction_cache_expires_at_ms.map(|v| v as u64),
         last_model_call_at_ms: last_call.map(|(_, at)| at),

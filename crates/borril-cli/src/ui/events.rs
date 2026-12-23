@@ -184,6 +184,7 @@ impl<W: Write> Ui<W> {
             }
             AgentEvent::TurnFinished { turn_id, outcome } => {
                 self.finished.insert(turn_id.clone());
+                self.last_finished = Some(turn_id.clone());
                 self.settle(&turn_id);
                 self.editor.files_changed();
                 self.show_missed_reply().await;
@@ -484,6 +485,9 @@ impl<W: Write> Ui<W> {
             Some(OutcomeAction::Fresh) if !outcome.is_error => {
                 self.transcript.reset();
                 self.status.context = None;
+                self.status.total_usd = 0.0;
+                self.status.turn_usd = None;
+                self.last_finished = None;
                 self.meter = Meter::default();
                 let _ = self.screen.clear();
                 self.say(

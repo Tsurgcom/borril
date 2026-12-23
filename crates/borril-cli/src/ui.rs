@@ -68,6 +68,7 @@ struct Ui<W: Write> {
     events: Option<BoxStream<'static, AgentEvent>>,
     order: VecDeque<String>,
     finished: HashSet<String>,
+    last_finished: Option<String>,
     transcript: Transcript,
     streamed: HashSet<String>,
     /// The last entry shown when this terminal joined a running turn, until it sees a reply.
@@ -126,6 +127,7 @@ impl<W: Write> Ui<W> {
             events: None,
             order: VecDeque::new(),
             finished: HashSet::new(),
+            last_finished: None,
             streamed: HashSet::new(),
             joined: None,
             waiting: HashMap::new(),

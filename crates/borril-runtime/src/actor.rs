@@ -27,8 +27,8 @@ use crate::proactive::{
 };
 use crate::runtime::{GlobalTools, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
 use crate::store::{
-    BorrilStore, LiveTurnStatus, StoreError, TRACE_MODEL_CALL, TRACE_REVIEW_CALL,
-    TRACE_SUBAGENT_MODEL_CALL, TraceRecord, VaultEntry,
+    BorrilStore, LiveTurnStatus, StoreError, TRACE_CHAT_CLEARED, TRACE_MODEL_CALL,
+    TRACE_REVIEW_CALL, TRACE_SUBAGENT_MODEL_CALL, TraceRecord, VaultEntry,
 };
 use crate::stream::{FenceScrubber, RunawayStreamWatch};
 use crate::subagent::{PrefixGateRole, WarmForkSnapshot};
@@ -1642,6 +1642,16 @@ impl<'a> ActorDriver<'a> {
                 return false;
             }
         }
+        let marker = TraceRecord::new(
+            state.id.canonical(),
+            String::new(),
+            String::new(),
+            TRACE_CHAT_CLEARED,
+            now_epoch_ms(),
+        );
+        if let Err(error) = self.handles.store.append_instance_trace(&marker).await {
+            tracing::warn!(%error, "clear not recorded; the new chat's cost includes the old one");
+        }
         reset_provider_sessions(&[self.provider_session, self.fallback_session], "cleared").await;
         self.exec.cancel_background_review();
         let _ = sender.send(Ok(true));
@@ -2431,6 +2441,7 @@ impl<'a> ActorDriver<'a> {
                 turn_id,
                 generation,
                 retry_at_ms,
+                reason,
             } => {
                 if let Some(c) = self.exec.active_backoff_cancel.take() {
                     c.cancel();
@@ -2448,7 +2459,7 @@ impl<'a> ActorDriver<'a> {
                     turn_id: turn_id.clone(),
                     attempt,
                     delay_ms: wait_ms,
-                    reason: "transient model error backoff".into(),
+                    reason,
                 });
                 let tx = self.kernel_bridge_tx.clone();
                 let fut = async move {

@@ -2811,6 +2811,7 @@ impl ChildLoop {
                     turn_id,
                     generation,
                     retry_at_ms,
+                    ..
                 } => {
                     if let Some(c) = self.active_backoff_cancel.take() {
                         c.cancel();
