@@ -325,21 +325,27 @@ check_docs_samples "ghcr\.io/tsurgcom/borrild:[0-9.]+" "ghcr.io/tsurgcom/borrild
 
 check_prerelease_tag_pattern() {
 	local release_script=.github/scripts/github-release.sh installer=scripts/install.sh
-	local pattern head hex count awk_pattern grep_pattern
-	pattern="$(sed -n "s/^prerelease_tag='\(.*\)'$/\1/p" "$release_script" | head -n 1)"
-	if ! [[ "$pattern" =~ ^\^(.*)\\\.\[0-9a-f\]\{([0-9]+)\}\$$ ]]; then
-		fail "$release_script has no prerelease_tag pattern ending in \\.[0-9a-f]{N}\$: '$pattern'"
+	local name pattern hex awk_pattern tag_pattern sample tag
+	hex="$(printf '[0-9a-f]%.0s' $(seq 7))"
+	for name in prerelease_tag legacy_prerelease_tag; do
+		pattern="$(sed -n "s/^$name='\(.*\)'$/\1/p" "$release_script" | head -n 1)"
+		if [[ "$pattern" != ^*'\.[0-9a-f]{7}$' ]]; then
+			fail "$release_script has no $name pattern ending in \\.[0-9a-f]{7}\$: '$pattern'"
+			continue
+		fi
+		awk_pattern="/${pattern%'[0-9a-f]{7}$'}$hex\$/"
+		grep -qF -- "$awk_pattern" "$installer" ||
+			fail "$installer does not pick nightly builds with $awk_pattern, the $name pattern in $release_script"
+	done
+	tag_pattern="$(sed -n "s/^TAG_PATTERN='\(.*\)'$/\1/p" "$installer" | head -n 1)"
+	if ! sample="$("$release_script" prerelease-tag "$cargo_version" "85f1279$(printf '0%.0s' $(seq 33))")"; then
+		fail "$release_script prerelease-tag fails for version $cargo_version"
 		return
 	fi
-	head="${BASH_REMATCH[1]}"
-	count="${BASH_REMATCH[2]}"
-	hex="$(printf '[0-9a-f]%.0s' $(seq "$count"))"
-	awk_pattern="/^$head\\.$hex\$/"
-	grep_pattern="'^$head(\\.([0-9]+|[0-9a-f]{$count}))?\$'"
-	grep -qF -- "$awk_pattern" "$installer" ||
-		fail "$installer does not pick nightly builds with $awk_pattern, the tag pattern in $release_script"
-	grep -qF -- "$grep_pattern" "$installer" ||
-		fail "$installer does not check --release with $grep_pattern, the tag pattern in $release_script"
+	for tag in "v$cargo_version" "$sample" "v${cargo_version%.*}.85f1279"; do
+		grep -Eq -- "$tag_pattern" <<<"$tag" ||
+			fail "TAG_PATTERN in $installer does not accept $tag, so --release refuses it"
+	done
 }
 
 check_prerelease_tag_pattern

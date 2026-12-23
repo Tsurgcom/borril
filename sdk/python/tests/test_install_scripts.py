@@ -208,7 +208,7 @@ class InstallScriptTests(unittest.TestCase):
         self.github.add_release("v0.1", prerelease=False, version="0.1.0")
         self.github.add_release("v0.2.aaaaaaa", prerelease=True)
         self.github.add_release("v0.2", prerelease=False)
-        self.github.add_release("v0.2.bbbbbbb", prerelease=True)
+        self.github.add_release("v0.2.1-nightly.bbbbbbb", prerelease=True)
         self.server = self.github.serve()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -339,10 +339,20 @@ class InstallScriptTests(unittest.TestCase):
     def test_main_channel_takes_the_newest_prerelease(self) -> None:
         result = self.install("--channel", "nightly")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2.bbbbbbb")
+        self.assertEqual(
+            self.installed_version(), "borril 0.2.0 v0.2.1-nightly.bbbbbbb"
+        )
         result = self.install(BORRIL_CHANNEL="nightly")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2.bbbbbbb")
+        self.assertEqual(
+            self.installed_version(), "borril 0.2.0 v0.2.1-nightly.bbbbbbb"
+        )
+
+    def test_main_channel_takes_a_newer_nightly_of_the_old_tag_format(self) -> None:
+        self.github.add_release("v0.2.ccccccc", prerelease=True)
+        result = self.install("--channel", "nightly")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2.ccccccc")
 
     def test_upgrade_channels_and_project_sdk(self) -> None:
         from test_native_cli import CLI_BIN
@@ -354,7 +364,7 @@ class InstallScriptTests(unittest.TestCase):
         uv = self.bin / "uv"
         uv.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$HOME/args"\n')
         uv.chmod(0o755)
-        for channel, tag in [("stable", "v0.2"), ("nightly", "v0.2.bbbbbbb")]:
+        for channel, tag in [("stable", "v0.2"), ("nightly", "v0.2.1-nightly.bbbbbbb")]:
             result = subprocess.run(
                 [
                     CLI_BIN,
@@ -446,15 +456,21 @@ class InstallScriptTests(unittest.TestCase):
         result = self.install("--release", "v0.2.aaaaaaa")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2.aaaaaaa")
+        result = self.install("--release", "0.2.1-nightly.bbbbbbb")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            self.installed_version(), "borril 0.2.0 v0.2.1-nightly.bbbbbbb"
+        )
         result = self.install(BORRIL_RELEASE="v0.1", BORRIL_CHANNEL="nightly")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.installed_version(), "borril 0.1.0 v0.1")
         result = self.install("--release", "v9.9")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("release v9.9", result.stderr)
-        result = self.install("--release", "v0.2.aaaa")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("--release must look like", result.stderr)
+        for bad in ("v0.2.aaaa", "v0.2.1-nightly.bbbb", "v0.2.1-beta.bbbbbbb"):
+            result = self.install("--release", bad)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--release must look like", result.stderr)
 
     def test_uv_project_pins_the_matching_release_wheel(self) -> None:
         self.github.add_release("v1.2.0", False, "1.2.0", wheel=b"wheel")

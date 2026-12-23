@@ -1,0 +1,27 @@
+# Changelog
+
+Notable changes to Borril, grouped by what they mean for you. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Before 1.0, a minor release (`0.x.0`) can include breaking changes; they are listed under **Changed** or **Removed**. [Releases and stability](https://borril.com/docs/reference/releases) explains what is versioned.
+
+## [Unreleased]
+
+### Added
+
+- provider-soup, a separate local program that serves OpenAI Chat, OpenAI Responses, Anthropic and Gemini requests and passes them to any provider it has a folder for, converting between the formats. `borril connect`, `/connect` and the first run offer it, and its models appear as `soup/PROVIDER/MODEL` with the prices it reports. It listens on a Unix socket only its user can open; its web dashboard is optional.
+- The npm packages are published by the release workflow, with the other release files.
+
+### Changed
+
+- Nightly builds are tagged `v<next patch>-nightly.<commit>`, such as `v0.3.1-nightly.1d40d00`, instead of `v0.3.1d40d00`, which read like release `0.3.1`. `--release` and `--channel nightly` accept both formats. The installer of `0.3.0` only knows the old format: once the old nightlies are pruned, upgrade past `0.3.0` to keep using `--channel nightly`.
+- A model price without a cache price counts cached tokens at the input price, in costs, spend limits and the production profile, including prices sent to `borrild`.
+- Calls to loopback addresses no longer go through an HTTP proxy.
+
+### Fixed
+
+- `uninstall.sh --purge` deletes the provider keys in the system keychain, and names any key it could not delete.
+
+## [0.3.0] - 2026-12-23
+
+First release under the `0.x` numbering, for Linux. It supersedes the development builds tagged `1.0` to `1.1.2`. macOS builds follow in 0.3.1.
+
+[Unreleased]: https://github.com/Tsurgcom/borril/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Tsurgcom/borril/releases/tag/v0.3.0

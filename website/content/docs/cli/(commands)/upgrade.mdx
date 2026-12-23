@@ -24,6 +24,8 @@ borril upgrade --channel nightly
 
 `stable` is the default. `nightly` selects the newest nightly build: a pre-release made each night from the latest changes, when there are any. To pin a specific build, use `--release TAG` instead of `--channel`.
 
+A nightly build's tag names the next patch release and the commit it was built from. `v0.3.1-nightly.1d40d00` is commit `1d40d00`, built after `0.3.0` and before `0.3.1`. See [Releases and stability](/docs/reference/releases#nightly-builds).
+
 <Callout type="warn" title="Pre-releases">
   An older release can't open a newer database schema. Keep that in mind before you try a pre-release.
 </Callout>

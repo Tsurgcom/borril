@@ -171,3 +171,4 @@ What each branch is for, and which machines run which jobs.
 
 - [One trunk and one release branch](ci.md#one-trunk-and-one-release-branch)
 - [Everything runs on hosted runners while the repository is public](ci.md#everything-runs-on-hosted-runners-while-the-repository-is-public)
+- [Nightly tags are pre-releases of the next patch](ci.md#nightly-tags-are-pre-releases-of-the-next-patch)

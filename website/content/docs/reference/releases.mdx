@@ -1,6 +1,6 @@
 ---
-title: Releases
-description: How Borril numbers its releases, what can change during the beta, and how SDKs, daemons and databases of different releases work together.
+title: Releases and stability
+description: How Borril numbers releases and nightly builds, which parts can change before 1.0, and how SDKs, daemons and databases of different releases work together.
 ---
 
 Borril is currently in `0.x` beta. The CLI, daemon, Python and TypeScript SDKs, and Rust crates all share the same release number, so everything from `0.3.0` matches.
@@ -19,17 +19,49 @@ borril 0.3.0 (protocol 0.18)
 
 | Number | When it goes up |
 | --- | --- |
-| `0.x.0` | New features; may include breaking API changes before 1.0. |
+| `0.x.0` | New features; may include breaking changes before 1.0. |
 | `0.x.y` | Bug fixes only. |
 | `1.0.0` | First stable release. |
 
-Each release is tagged with a leading `v`, such as `v0.3.0`.
+Each release is tagged with a leading `v`, such as `v0.3.0`. The [changelog](https://github.com/Tsurgcom/borril/blob/master/CHANGELOG.md) groups the notable changes of each release by what you need to do. Each GitHub release also has the list of its pull requests.
 
-## What can change
+### Nightly builds
 
-Before 1.0, minor releases (`0.x.0`) may change APIs, config keys, or the wire protocol. Breaking changes are listed in the release notes. Patch releases (like `0.3.1`) only contain fixes.
+Every night that `master` has a new commit that passed CI, the newest one is published as a GitHub pre-release. `--channel nightly` on the [installer](/docs/installation#command-line) and on [`borril upgrade`](/docs/cli/upgrade#choosing-a-channel) installs it.
 
-Existing databases carry forward across releases via [schema upgrades](#database-schemas).
+A nightly build is tagged with the next patch release and the commit it was built from:
+
+| Tag | Meaning |
+| --- | --- |
+| `v0.3.0` | The release `0.3.0`. |
+| `v0.3.1-nightly.1d40d00` | Commit `1d40d00`, built after `0.3.0`. It is not `0.3.1`. |
+
+Only the ten newest nightly builds are kept. A nightly build can carry a newer database schema than any release, and an older release can't open that database, so try one on a copy of your data.
+
+## Stability before 1.0
+
+Some parts of Borril are versioned and checked on every change, so a mismatch between releases is refused or upgraded rather than misread. The others can change in any `0.x.0` release.
+
+| Part | Before 1.0 | What protects you |
+| --- | --- | --- |
+| [Wire protocol](#wire-protocol) | Versioned separately from the release | Each side supports a range of protocol versions. A connection outside it is refused, and the error names the range. |
+| [Database schema](#database-schemas) | Upgraded forward | A database from any release since schema 16 upgrades to the current schema, on SQLite and Postgres. A newer database is refused. |
+| [WebAssembly plugin ABI](/docs/reference/wasm-abi) | Versioned | The host loads ABI versions 1 and 2, and refuses other versions when the plugin loads. |
+| [Config keys](/docs/reference/configuration) | Can change in `0.x.0` | An unknown key stops `borrild` at startup and names the key, so a renamed setting is never silently ignored. |
+| [CLI commands and flags](/docs/cli) | Can change in `0.x.0` | An unknown flag is an error. |
+| Python and TypeScript SDK APIs | Can change in `0.x.0` | Both SDKs have the same API and change together. |
+| Rust crates | Can change in `0.x.0`, most often of all | Pinned by git tag; not published on crates.io. |
+| `borril agent` | Beta | |
+
+### Breaking changes
+
+A breaking change lands only in a `0.x.0` release, never in a patch release. The changelog lists it under **Changed** or **Removed**, with what to do instead.
+
+Before 1.0, Borril doesn't promise a deprecation period: an API can change or go away in the next minor release. Pin a release, and read the changelog before you move to the next minor one.
+
+### Stability from 1.0
+
+From `1.0.0`, the SDK APIs, the Rust runtime API, config keys, CLI flags and the wire protocol follow semantic versioning: a breaking change waits for the next major release. Databases keep upgrading forward, as they do now.
 
 ### Pinning a release
 

@@ -5,6 +5,8 @@ description: Add Borril to a Python, TypeScript, or JavaScript project, embed it
 
 Add Borril to your project and configure an [API key](#api-keys). If you only want the `borril` CLI, skip to the [installer](#command-line).
 
+Borril is in `0.x` beta, so APIs can change between minor releases. Pin a release; [Releases and stability](/docs/reference/releases#stability-before-10) says what can change and what is versioned.
+
 <Language only="python">
 
 ## Python SDK
@@ -167,7 +169,7 @@ curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0
 
 | Option | Environment variable | Meaning |
 | --- | --- | --- |
-| `--release TAG` | `BORRIL_RELEASE` | Install a specific release tag, such as `v0.3.0`. |
+| `--release TAG` | `BORRIL_RELEASE` | Install a specific release tag, such as `v0.3.0`, or a [nightly build](/docs/reference/releases#nightly-builds) such as `v0.3.1-nightly.1d40d00`. |
 | `--channel stable\|nightly` | `BORRIL_CHANNEL` | `stable` (default) installs the latest release; `nightly` installs the newest [nightly build](/docs/cli/upgrade#choosing-a-channel). |
 | `--prefix DIR` | `BORRIL_PREFIX` | Installation directory. Defaults to `~/.local/bin`. |
 | `--repo OWNER/NAME` | `BORRIL_REPO` | Download releases from a different GitHub repository. |

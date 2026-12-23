@@ -6,7 +6,7 @@ inputs:
     description: amd64 or arm64
     required: true
   tag:
-    description: The release tag the archive is named after, such as v0.3.0 or v0.3.85f1279
+    description: The release tag the archive is named after, such as v0.3.0 or v0.3.1-nightly.85f1279
     required: true
 
 runs:

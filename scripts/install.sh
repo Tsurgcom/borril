@@ -2,6 +2,7 @@
 set -eu
 
 DEFAULT_REPO=Tsurgcom/borril
+TAG_PATTERN='^v[0-9]+\.[0-9]+(\.[0-9]+(-nightly\.[0-9a-f]{7})?|\.[0-9a-f]{7})?$'
 
 usage() {
 	cat <<'EOF'
@@ -14,7 +15,7 @@ or Intel (experimental).
   --channel stable|nightly
                          stable is the newest release; nightly is the newest nightly build
                          (env BORRIL_CHANNEL, default stable)
-  --release TAG          install exactly this release, such as v0.3.0 or v0.3.85f1279
+  --release TAG          install exactly this release, such as v0.3.0 or v0.3.1-nightly.85f1279
                          (env BORRIL_RELEASE; overrides --channel)
   --repo OWNER/NAME      the GitHub repository (env BORRIL_REPO, default Tsurgcom/borril)
   --prefix DIR           where the commands go (env BORRIL_PREFIX, default ~/.local/bin)
@@ -154,7 +155,9 @@ resolve_release() {
 				best = ""
 				for (i = 1; i <= count; i++) {
 					r = rel[i]
-					if (pre[r] == "true" && draft[r] != "true" && tagof[r] ~ /^v[0-9]+\.[0-9]+\.[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/) {
+					if (pre[r] == "true" && draft[r] != "true" &&
+					(tagof[r] ~ /^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/ ||
+					tagof[r] ~ /^v[0-9]+\.[0-9]+\.[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]$/)) {
 						if (best == "" || published[r] > published[best]) best = r
 					}
 				}
@@ -284,8 +287,8 @@ main() {
 	esac
 	if [ -n "$release" ]; then
 		case $release in v*) ;; *) release=v$release ;; esac
-		printf '%s\n' "$release" | grep -Eq '^v[0-9]+\.[0-9]+(\.([0-9]+|[0-9a-f]{7}))?$' ||
-			die "--release must look like v0.3.0 or v0.3.85f1279, got '$release'"
+		printf '%s\n' "$release" | grep -Eq "$TAG_PATTERN" ||
+			die "--release must look like v0.3.0 or v0.3.1-nightly.85f1279, got '$release'"
 	fi
 	printf '%s\n' "$repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' ||
 		die "--repo must be OWNER/NAME, not '$repo'"
@@ -318,7 +321,7 @@ main() {
 	trap 'exit 1' INT TERM
 
 	resolve_release
-	printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+(\.([0-9]+|[0-9a-f]{7}))?$' || die "invalid release tag"
+	printf '%s\n' "$tag" | grep -Eq "$TAG_PATTERN" || die "invalid release tag"
 	archive=borril-$tag-$os-$arch.tar.gz
 	say "Installing Borril $tag for $os-$arch from $repo"
 	download_asset SHA256SUMS "$tmp/SHA256SUMS"

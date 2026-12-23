@@ -1,0 +1,74 @@
+---
+title: Production readiness
+description: What Borril's tests cover before a release, what has been measured, and the known limitations of the 0.x beta.
+---
+
+Borril is in `0.x` beta: APIs can still change between minor releases, as [Releases and stability](/docs/reference/releases#stability-before-10) explains. This page lists what every change is tested against and the limitations to plan around.
+
+Tests never call a real model; they use scripted and recorded providers.
+
+## What is tested
+
+Every push to `master` runs the full suite in CI on Linux, with Python 3.10 and 3.12 and Node.js 22.18 and 24. The Rust and Python tests also run on macOS, on Apple silicon and Intel.
+
+### Crashes and restarts
+
+| Case | Result the tests check |
+| --- | --- |
+| The daemon stops gracefully while the model answers, once or six times in a row | The turn runs again and finishes. |
+| The process crashes or stops during a tool call | The turn ends as [needing recovery](/docs/concepts/durability#handling-a-turn-that-needs-recovery), and the tool doesn't run a second time. |
+| A Postgres daemon loses its claim mid-turn | The next owner takes over without running a tool twice. |
+| A tool or a check panics, or the model call crashes | The model gets an error and the turn goes on, or the turn fails and frees the session. |
+
+Tests: [`graceful_restart.rs`](https://github.com/Tsurgcom/borril/blob/master/crates/borril-runtime/tests/it/graceful_restart.rs), [`recovery.rs`](https://github.com/Tsurgcom/borril/blob/master/crates/borril-runtime/tests/it/recovery.rs), [`postgres_takeover.rs`](https://github.com/Tsurgcom/borril/blob/master/crates/borril-runtime/tests/it/postgres_takeover.rs) and [`turn_integrity.rs`](https://github.com/Tsurgcom/borril/blob/master/crates/borril-runtime/tests/it/turn_integrity.rs).
+
+### Stores
+
+One [conformance suite](https://github.com/Tsurgcom/borril/blob/master/crates/borril-runtime/src/store/conformance.rs) runs against an in-memory SQLite store, a SQLite file and Postgres 17, so the two databases are held to the same behaviour.
+
+### Schema upgrades
+
+The [upgrade tests](https://github.com/Tsurgcom/borril/blob/master/crates/borril-runtime/tests/it/schema_upgrades.rs) load a database of every schema a release has shipped since schema 16, in SQLite and Postgres, and upgrade it.
+
+After the upgrade, its sessions take new turns, and a turn that was waiting for approval resumes when it is approved. The tests also check that:
+
+- a failing upgrade step leaves the version and every row unchanged;
+- the production profile refuses an older database until you run `borrild upgrade`;
+- every way of opening a database refuses one from a newer release.
+
+A change that raises the schema number fails CI until a database of the version it replaces is committed. Stored records written by older releases are kept as fixtures too, and must still read.
+
+### Turn logic
+
+Turns are decided by a deterministic kernel without I/O. A seeded test drives it through 300 random sequences of 100 events each and checks its invariants after every step. For example:
+
+- tool calls never run before they are persisted;
+- a mutating tool never runs without review.
+
+A failure names its seed and step, so it replays exactly.
+
+### Shared constants
+
+CI fails when Rust, Python and TypeScript disagree on a value they share, such as the release number, protocol versions, error codes or timeouts. The wire output of the daemon is compared against stored goldens.
+
+## Measurements
+
+[Scaling](/docs/benchmarks/scaling) and [Long conversations](/docs/benchmarks/long-conversations) report what a single machine sustains. Measured on 4 CPU cores:
+
+- 2,000 agents taking turns back to back, at a median of 22.4 seconds per turn;
+- 100,000 hibernated sessions in 28 MiB, measured on an earlier build.
+
+These are measurements of one daemon on one machine, not of a fleet.
+
+## Known limitations
+
+| Limitation | What to do |
+| --- | --- |
+| APIs, config keys and CLI flags can change in any `0.x.0` release, without a deprecation period. | Pin a release and read the changelog before you upgrade. See [Releases and stability](/docs/reference/releases#breaking-changes). |
+| One daemon per Postgres schema. Several daemons can't share one store yet. | Scale up one daemon, or give each deployment [its own schema](/docs/guides/postgres#one-daemon-per-schema). |
+| One application process at a time registers agents with a daemon. | Stop the old version before you start the new one during a deploy. See [Stopping the application](/docs/guides/deployment#stopping-the-application). |
+| A tool call cut off by a crash isn't retried by itself, because Borril can't know whether its side effect happened. | Check the external system and resolve the turn. See [Handling a turn that needs recovery](/docs/concepts/durability#handling-a-turn-that-needs-recovery). |
+| Released binaries are for Linux on x86-64 and ARM64. macOS builds are tested but not released before 0.3.1. There is no Windows build. | On macOS, build from a checkout until 0.3.1. |
+| The Rust crates are installed from git tags, not crates.io, and the Rust API changes most often. | Pin the tag. |
+| Borril can't back up Postgres itself. | Take a `pg_dump` before each upgrade. See [Upgrades and backups](/docs/guides/upgrades-and-backups#postgres). |
+| `borril agent` is in beta. | |

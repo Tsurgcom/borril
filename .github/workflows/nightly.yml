@@ -76,7 +76,7 @@ jobs:
             echo "sha=$sha"
             echo "short=$short"
             echo "tag=$tag"
-            echo "version=$version-$short"
+            echo "version=${tag#v}"
           } >> "$GITHUB_OUTPUT"
 
   build:

@@ -15,7 +15,8 @@ set -euo pipefail
 
 api="${GITHUB_API_URL:-https://api.github.com}"
 uploads="${GITHUB_UPLOADS_URL:-https://uploads.github.com}"
-prerelease_tag='^v[0-9]+\.[0-9]+\.[0-9a-f]{7}$'
+prerelease_tag='^v[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9a-f]{7}$'
+legacy_prerelease_tag='^v[0-9]+\.[0-9]+\.[0-9a-f]{7}$'
 prerelease_keep=10
 
 need_api() {
@@ -24,8 +25,13 @@ need_api() {
 }
 
 prerelease_tag_for() {
-	local version="$1" sha="$2" tag
-	tag="v$(cut -d. -f1-2 <<<"$version").${sha:0:7}"
+	local version="$1" sha="$2" major minor patch tag
+	if ! [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+		echo "::error::$version is not a MAJOR.MINOR.PATCH version" >&2
+		return 1
+	fi
+	major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}" patch="${BASH_REMATCH[3]}"
+	tag="v$major.$minor.$((10#$patch + 1))-nightly.${sha:0:7}"
 	if ! [[ "$tag" =~ $prerelease_tag ]]; then
 		echo "::error::$tag is not a pre-release tag" >&2
 		return 1
@@ -144,8 +150,9 @@ prune() {
 		all="$(jq -s 'add' <(echo "$all") <(echo "$batch"))"
 		page=$((page + 1))
 	done
-	jq -r --arg re "$prerelease_tag" --argjson keep "$keep" '
-		[.[] | select(.prerelease == true and .draft == false and (.tag_name | test($re)))]
+	jq -r --arg re "$prerelease_tag" --arg legacy "$legacy_prerelease_tag" --argjson keep "$keep" '
+		[.[] | select(.prerelease == true and .draft == false
+			and (.tag_name | test($re) or test($legacy)))]
 		| sort_by(.published_at) | reverse | .[$keep:][] | "\(.id) \(.tag_name)"' <<<"$all" |
 		while read -r id tag; do
 			call DELETE "$api/repos/$repo/releases/$id" >/dev/null

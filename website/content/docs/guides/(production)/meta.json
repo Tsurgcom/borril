@@ -3,6 +3,7 @@
   "icon": "Server",
   "pages": [
     "production",
+    "readiness",
     "deployment",
     "postgres",
     "upgrades-and-backups",

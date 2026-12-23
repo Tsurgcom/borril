@@ -28,7 +28,7 @@
 
 Tests run against a scripted provider instead of a live model, and coding agents get the current API from the [Borril skill, docs MCP server and `llms.txt`](https://borril.com/docs/ai-agents). Idle sessions use no memory, so one agent per user stays cheap: see the [benchmarks](https://borril.com/docs/benchmarks). [Why Borril](https://borril.com/docs/why) covers when a provider SDK or a workflow engine fits better.
 
-*Borril is in beta, so APIs may still change before 1.0.*
+*Borril is in beta, so APIs may still change before 1.0.* [Releases and stability](https://borril.com/docs/reference/releases#stability-before-10) says what is versioned and what can change, [Production readiness](https://borril.com/docs/guides/readiness) lists what is tested and the known limitations, and the [changelog](CHANGELOG.md) lists what changed.
 
 ## Install
 

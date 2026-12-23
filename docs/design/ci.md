@@ -19,3 +19,13 @@
 **Consequences.** `runs-on` in the shared workflows is an expression on `github.event.repository.private`, so changing the visibility moves the jobs without a commit; `release.yml` names the hosted runner directly. Release builds start without a Docker layer cache and are slower. Keep self-hosted runners unregistered while the repository is public.
 
 **Code.** [.github/workflows/ci.yml](../../.github/workflows/ci.yml), [.github/workflows/nightly.yml](../../.github/workflows/nightly.yml), [.github/workflows/release.yml](../../.github/workflows/release.yml), [.github/actions/rust-job/action.yml](../../.github/actions/rust-job/action.yml), [.github/scripts/runner-guard.sh](../../.github/scripts/runner-guard.sh)
+
+## Nightly tags are pre-releases of the next patch
+
+**Decision.** A nightly build of a commit is tagged `v<major>.<minor>.<patch+1>-nightly.<sha7>`, where the version is the one `Cargo.toml` carries at that commit: `v0.3.1-nightly.1d40d00` is commit `1d40d00`, built after `0.3.0`. The tag depends only on the commit, so the workflow can tell whether a commit is already published. Nightlies are ordered by publication date, not by their tags.
+
+**Why.** The first scheme, `v<major>.<minor>.<sha7>`, read as a patch release whenever the hash started with digits: `v0.3.1d40d00` looked like `0.3.1`. A semver pre-release of the next patch can't be mistaken for a release, and it sorts after the release it was built on and before the next one. `v0.3.0-nightly.…` would sort before `0.3.0`, which it follows.
+
+**Consequences.** In the short window between the commit that bumps the version and the release of that version, a nightly names the patch after it. Pruning and the installer's nightly channel also accept the old format, so that the published old-format nightlies still install until pruning removes them. An installer from `0.3.0` only knows the old format: once pruning has removed every old-format nightly, its `--channel nightly` finds no build until it is upgraded to a later release. `check-versions.sh` checks that `install.sh` accepts every tag `github-release.sh` makes.
+
+**Code.** [.github/scripts/github-release.sh](../../.github/scripts/github-release.sh), [scripts/install.sh](../../scripts/install.sh), [.github/scripts/check-versions.sh](../../.github/scripts/check-versions.sh)

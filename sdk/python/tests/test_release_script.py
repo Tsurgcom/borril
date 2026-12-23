@@ -206,8 +206,9 @@ class GithubReleaseScriptTest(unittest.TestCase):
         self.run_script(
             "publish", "v0.2", "f" * 40, "Borril 0.2.0", "release", str(self.assets)
         )
-        tags = ["v0.2.%07x" % (0xA000000 + i) for i in range(13)]
-        for tag in tags:
+        tags = ["v0.2.%07x" % (0xA000000 + i) for i in range(6)]
+        tags += ["v0.2.1-nightly.%07x" % (0xB000000 + i) for i in range(7)]
+        for tag in ["v0.3.0-rc.1", *tags]:
             result = self.run_script(
                 "publish", tag, "c" * 40, tag, "prerelease", str(self.assets)
             )
@@ -222,7 +223,7 @@ class GithubReleaseScriptTest(unittest.TestCase):
         result = self.run_script("prune")
         self.assertEqual(result.returncode, 0, result.stderr)
         left = sorted(r["tag_name"] for r in self.fake.releases.values())
-        self.assertEqual(left, sorted(["v0.2", *tags[3:]]))
+        self.assertEqual(left, sorted(["v0.2", "v0.3.0-rc.1", *tags[3:]]))
         self.assertEqual(self.fake.tags, set(left))
 
     def test_a_nightly_takes_the_newest_commit_that_passed_ci(self) -> None:
@@ -231,7 +232,7 @@ class GithubReleaseScriptTest(unittest.TestCase):
         self.assertEqual(self.run_script("passed").stdout.strip(), "a" * 40)
 
     def test_a_nightly_knows_what_is_published(self) -> None:
-        tag = "v0.2.aaaaaaa"
+        tag = "v0.2.1-nightly.aaaaaaa"
         self.assertEqual(self.run_script("published", tag).stdout.strip(), "false")
         self.run_script("publish", tag, "a" * 40, tag, "prerelease", str(self.assets))
         self.assertEqual(self.run_script("published", tag).stdout.strip(), "true")
@@ -243,13 +244,15 @@ class GithubReleaseScriptTest(unittest.TestCase):
             self.fake.private = private
             self.assertEqual(self.run_script("visibility").stdout.strip(), shown)
 
-    def test_prerelease_tag_joins_the_minor_version_and_short_sha(self) -> None:
-        result = self.run_script("prerelease-tag", "0.4.0", "d6e33da" + "0" * 33)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "v0.4.d6e33da")
+    def test_prerelease_tag_names_the_next_patch_and_the_short_sha(self) -> None:
+        for version, tag in (("0.4.0", "v0.4.1"), ("0.4.9", "v0.4.10")):
+            result = self.run_script("prerelease-tag", version, "1234567" + "0" * 33)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), f"{tag}-nightly.1234567")
 
-        result = self.run_script("prerelease-tag", "0.4.0", "not-a-sha")
-        self.assertNotEqual(result.returncode, 0)
+        for version, sha in (("0.4.0", "not-a-sha"), ("0.4", "d6e33da" + "0" * 33)):
+            result = self.run_script("prerelease-tag", version, sha)
+            self.assertNotEqual(result.returncode, 0)
 
 
 if __name__ == "__main__":
