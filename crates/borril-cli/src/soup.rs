@@ -44,6 +44,8 @@ const STARTING_PRICE: &str = "starting_price";
 
 /// The program's name on `PATH`.
 pub const PROGRAM: &str = "provider-soup";
+const INSTALL: &str =
+    "curl -fsSL https://github.com/Tsurgcom/provider-soup/releases/latest/download/install.sh | sh";
 
 /// What the provider list calls it.
 pub const ENTRY: &str = "Connect more providers via provider-soup";
@@ -379,7 +381,7 @@ struct Status {
 fn outdated() -> String {
     format!(
         "this {PROGRAM} is too old for Borril: update it with \
-         `cargo install --locked --git https://github.com/Tsurgcom/provider-soup`"
+         `{INSTALL}`"
     )
 }
 
@@ -408,8 +410,7 @@ impl Program {
             .ok_or_else(|| {
                 format!(
                     "{PROGRAM} is a separate program that gives Borril the models of many more \
-                     providers, and it is not on PATH. Install it with `cargo install --locked \
-                     --git https://github.com/Tsurgcom/provider-soup`, then try again"
+                     providers, and it is not on PATH. Install it with `{INSTALL}`, then try again"
                 )
             })
     }

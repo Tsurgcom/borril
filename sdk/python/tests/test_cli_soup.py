@@ -498,7 +498,7 @@ class ProviderSoup(unittest.TestCase):
         self.assertEqual(ran.returncode, 2, ran.stdout)
         self.assertEqual(ran.stderr.count(told), 1, ran.stderr)
         self.assertIn(
-            "cargo install --locked --git https://github.com/Tsurgcom/provider-soup",
+            "provider-soup/releases/latest/download/install.sh | sh",
             ran.stderr,
         )
         with self.screen("connect", "soup") as screen:
@@ -819,7 +819,7 @@ sandbox = false
         said = " ".join(screen.output.split())
         self.assertIn("gives Borril the models of many more providers", said)
         self.assertIn(
-            "cargo install --locked --git https://github.com/Tsurgcom/provider-soup",
+            "provider-soup/releases/latest/download/install.sh | sh",
             said,
         )
         self.assertFalse(os.path.exists(self.home / "data" / "credentials.toml"))
