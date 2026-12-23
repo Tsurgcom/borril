@@ -1462,7 +1462,7 @@ class BorrilClient:
                 fix = f"restart it with borrild {version}, installed by `{install}`"
             message = f"{where} ({span}) is too old for {need}; {fix}"
         else:
-            fix = f"upgrade the SDK with `uv add --upgrade borril`"
+            fix = "upgrade the SDK with `uv add --upgrade borril`"
             if own_cli and (from_cli or (managed is None and self.socket_path is None)):
                 fix = "run the project's own with `uv run borril`"
             message = f"{where} ({span}) is newer than {need} supports; {fix}"
@@ -1615,7 +1615,7 @@ class BorrilClient:
         message = f"borrild at {self._managed_bin} exited at startup: {reason}"
         if "newer than this build" in reason:
             if self._managed_bin == BUNDLED_BORRILD:
-                fix = f"upgrade the SDK with `uv add --upgrade borril`"
+                fix = "upgrade the SDK with `uv add --upgrade borril`"
             else:
                 fix = (
                     "upgrade borrild with "
