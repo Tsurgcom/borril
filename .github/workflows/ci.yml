@@ -233,7 +233,7 @@ jobs:
 
   macos:
     name: macOS (${{ matrix.arch }})
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && github.ref != 'refs/heads/release' }}
     strategy:
       fail-fast: false
       matrix:

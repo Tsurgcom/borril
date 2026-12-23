@@ -26,7 +26,7 @@ A single runtime serves many isolated sessions, each with its own history, permi
 
 ## Install
 
-Install the `borril` CLI and the `borrild` daemon on Linux or macOS:
+Install the `borril` CLI and the `borrild` daemon on Linux (macOS builds arrive in 0.3.1):
 
 ```sh
 curl -fsSL https://borril.com/install.sh | sh

@@ -2,7 +2,7 @@
 
 TypeScript and JavaScript SDK for [Borril](https://borril.com), an open-source runtime for durable AI agents. Define agents, models, and typed tools in code while the `borrild` daemon handles the conversation loop and persists state across restarts. Full parity with the Python SDK, zero runtime dependencies, and JSDoc types for plain JavaScript.
 
-Requires Node.js 22.18+ on Linux or macOS. *Borril is in beta, so APIs may still change before 1.0.*
+Requires Node.js 22.18+ on Linux; macOS builds arrive in 0.3.1. *Borril is in beta, so APIs may still change before 1.0.*
 
 ## Install
 
