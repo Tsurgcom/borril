@@ -3,10 +3,15 @@ from __future__ import annotations
 import asyncio
 import tempfile
 import unittest
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
+from decimal import Decimal
+from enum import Enum
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Optional
+from unittest import mock
 
-from borril import BorrilClient, BorrilConnectionLost
+from borril import BorrilClient, BorrilConnectionLost, ToolResult
 from borril.types import BorrilEvent
 from borril.wire import MAX_FRAME_BYTES, FrameReader, WireError, encode_frame
 
@@ -254,6 +259,177 @@ class TestHostCallbacks(TransportCase):
         self.assertEqual(gate["result"]["verdict"], "fail")
         self.assertIn("StopIteration", gate["result"]["diagnostics"])
         self.assertIn("StopIteration", hook["error"]["message"])
+
+    async def test_a_callback_may_close_its_own_client(self) -> None:
+        def invoke(method: str, **params: Any) -> bytes:
+            return encode_frame(
+                {"jsonrpc": "2.0", "id": method, "method": method, "params": params}
+            )
+
+        tool_call = {"call_id": "c1", "args": {}}
+        frames = {
+            "tool": invoke("host.invoke_tool", tool_name="quit", **tool_call),
+            "blocking tool": invoke(
+                "host.invoke_tool", tool_name="quit_blocking", **tool_call
+            ),
+            "gate": invoke("host.invoke_gate", instance_id="a:u", port_id="chat"),
+            "hook": invoke("host.invoke_hook", hook="before_tool", input={}),
+            "reply callback": b"",
+        }
+        for kind, frame in frames.items():
+            with self.subTest(kind):
+                client = BorrilClient(self.peer.path, role="host")
+                self.addAsyncCleanup(client.close)
+                loop = asyncio.get_running_loop()
+                closed = asyncio.Event()
+                waiting = asyncio.Event()
+                cancelled = asyncio.Event()
+
+                async def quit(*_args: Any) -> None:
+                    await asyncio.wait_for(client.close(), 5)
+                    await asyncio.sleep(0)
+                    closed.set()
+
+                def quit_blocking() -> None:
+                    asyncio.run_coroutine_threadsafe(quit(), loop).result(5)
+
+                async def wait() -> None:
+                    waiting.set()
+                    try:
+                        await asyncio.sleep(30)
+                    finally:
+                        cancelled.set()
+
+                client.tool(quit, description="Quit.", params_schema={})
+                client.tool(quit_blocking, description="Quit.")
+                client.tool(wait, description="Wait.")
+                client.gate("a", "chat")(quit)
+                client.hook("before_tool")(quit)
+                await client.connect()
+                assert self.peer.writer is not None
+                self.peer.writer.write(
+                    encode_frame(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": "other",
+                            "method": "host.invoke_tool",
+                            "params": {
+                                "call_id": "c0",
+                                "tool_name": "wait",
+                                "args": {},
+                            },
+                        }
+                    )
+                )
+                await asyncio.wait_for(waiting.wait(), 5)
+                if frame:
+                    self.peer.writer.write(frame)
+                else:
+                    client._start_proactive_callback(quit, mock.Mock())
+                await asyncio.wait_for(closed.wait(), 5)
+                self.assertTrue(cancelled.is_set())
+                self.assertIsNone(client._writer)
+                await asyncio.wait_for(client.close(), 5)
+                await client.connect()
+                await asyncio.wait_for(client._rpc("daemon.stats", {}), 5)
+                await asyncio.wait_for(client.close(), 5)
+
+    async def test_results_with_a_json_form_are_returned(self) -> None:
+        class Status(Enum):
+            SHIPPED = "shipped"
+
+        @dataclass
+        class Line:
+            sku: str
+            price: Decimal
+
+        @dataclass
+        class Order:
+            status: Status
+            placed: date
+            updated: datetime
+            lines: list[Line]
+            tags: set[str]
+
+        class Model:
+            def model_dump(self, **options: Any) -> dict[str, Any]:
+                assert options == {"mode": "json", "by_alias": True}
+                return {"orderId": 7}
+
+        class OldModel:
+            parse_obj = None
+
+            def json(self, *, by_alias: bool) -> str:
+                assert by_alias
+                return '{"orderId":8}'
+
+        order = Order(
+            Status.SHIPPED,
+            date(2026, 1, 2),
+            datetime(2026, 1, 2, 3, 4, tzinfo=timezone.utc),
+            [Line("FF-1002", Decimal("9.50"))],
+            {"plant"},
+        )
+        order_json = {
+            "status": "shipped",
+            "placed": "2026-01-02",
+            "updated": "2026-01-02T03:04:00+00:00",
+            "lines": [{"sku": "FF-1002", "price": "9.50"}],
+            "tags": ["plant"],
+        }
+        results = {
+            "order": (order, order_json),
+            "nested": ([{"o": order}], [{"o": order_json}]),
+            "model": (Model(), {"orderId": 7}),
+            "old_model": (OldModel(), {"orderId": 8}),
+            "wrapped": (ToolResult({"at": order.placed}), {"at": "2026-01-02"}),
+        }
+        client = await self.connect(role="host")
+        for index, (name, (value, expected)) in enumerate(results.items()):
+            with self.subTest(name):
+                client.tool(lambda value=value: value, name=name, params_schema={})
+                await client._handle_invoke_tool(
+                    index, {"call_id": name, "tool_name": name, "args": {}}
+                )
+                while len(self.peer.replies) <= index:
+                    await asyncio.sleep(0.001)
+                result = self.peer.replies[index]["result"]
+                self.assertEqual(result["kind"], "ok")
+                self.assertEqual(result["content"], expected)
+
+    async def test_a_result_that_cannot_be_returned_says_the_tool_ran(self) -> None:
+        client = await self.connect(role="host")
+        for index, value in enumerate(
+            (object(), Decimal, float("nan"), {date(2026, 1, 2): 1})
+        ):
+            with self.subTest(repr(value)):
+                name = f"odd_{index}"
+                client.tool(lambda value=value: value, name=name, params_schema={})
+                await client._handle_invoke_tool(
+                    index, {"call_id": name, "tool_name": name, "args": {}}
+                )
+                while len(self.peer.replies) <= index:
+                    await asyncio.sleep(0.001)
+                result = self.peer.replies[index]["result"]
+                self.assertEqual(result["kind"], "error")
+                self.assertIn(
+                    f"tool '{name}' ran, but its result could not be returned: ",
+                    result["message"],
+                )
+
+        def failing() -> None:
+            raise ValueError("no such order")
+
+        client.tool(failing, description="Fail.")
+        await client._handle_invoke_tool(
+            9, {"call_id": "f", "tool_name": "failing", "args": {}}
+        )
+        while len(self.peer.replies) < 5:
+            await asyncio.sleep(0.001)
+        self.assertEqual(
+            self.peer.replies[4]["result"],
+            {"kind": "error", "message": "no such order"},
+        )
 
     async def test_many_calls_drop_only_the_oldest_cached_arguments(self) -> None:
         client = BorrilClient()

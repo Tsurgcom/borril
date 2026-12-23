@@ -136,6 +136,7 @@ One owner with many terminals, the JSON-RPC protocol, the Python and TypeScript 
 - [Live events are ephemeral; outcomes replay](protocol.md#live-events-are-ephemeral-outcomes-replay)
 - [Each request names the person it acts for](protocol.md#each-request-names-the-person-it-acts-for)
 - [A connection never adopts the principal of the request that opened it](protocol.md#a-connection-never-adopts-the-principal-of-the-request-that-opened-it)
+- [A tool result keeps its meaning or says that the tool ran](protocol.md#a-tool-result-keeps-its-meaning-or-says-that-the-tool-ran)
 - [A connection may be scoped to keys](protocol.md#a-connection-may-be-scoped-to-keys)
 - [A turn's events go where the request says, and say whether they are stored](protocol.md#a-turns-events-go-where-the-request-says-and-say-whether-they-are-stored)
 - [Overload is its own retryable error, and the limit is the operator's](protocol.md#overload-is-its-own-retryable-error-and-the-limit-is-the-operators)

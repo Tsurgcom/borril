@@ -687,8 +687,25 @@ describe("values JSON cannot carry", () => {
     );
     for (const { result } of sent) {
       assert.equal((result as Wire).kind, "error");
-      assert.match(String((result as Wire).message), /cannot be sent as JSON/);
+      assert.match(
+        String((result as Wire).message),
+        /^tool 'weird' ran, but its result could not be returned: .*cannot be sent as JSON/,
+      );
     }
+  });
+
+  test("a tool that throws reports only its own error", async () => {
+    const client = new BorrilClient();
+    const sent = capture(client);
+    client.tool({
+      name: "failing",
+      description: "Fails.",
+      run: () => {
+        throw new Error("no such order");
+      },
+    });
+    await client._handleInvokeTool(1, { call_id: "c1", tool_name: "failing", args: {} });
+    assert.deepEqual(sent[0]?.result, { kind: "error", message: "no such order" });
   });
 
   test("a request fails at once and the connection stays usable", async (t) => {
@@ -1749,23 +1766,32 @@ describe("cancelling and closing", () => {
     assert.equal(daemon.peer().replies.length, 0);
   });
 
-  test("a callback may close its own client", async (t) => {
-    const daemon = await FakeDaemon.start(t);
-    const closed = Promise.withResolvers<void>();
-    const client = await open(t, daemon, {}, (each) => {
-      each.addTool({
-        name: "quit",
-        description: "Closes the client.",
-        run: async () => {
-          await each.close();
-          closed.resolve();
-        },
+  for (const kind of ["tool", "gate", "hook", "reply callback"]) {
+    test(`a ${kind} may close its own client`, async (t) => {
+      const daemon = await FakeDaemon.start(t);
+      const closed = Promise.withResolvers<void>();
+      const run = async () => {
+        await client.close();
+        closed.resolve();
+        return null;
+      };
+      const client = await open(t, daemon, {}, (each) => {
+        each.addTool({ name: "quit", description: "Closes the client.", run });
+        each.gate("a", "chat", run);
+        each.hook("on_yield", run);
       });
+      if (kind === "reply callback") {
+        client._startProactiveCallback(run, event("turn.completed") as never);
+      }
+      if (kind === "tool") invoke(daemon.peer(), "1", "quit");
+      const params = { instance_id: INSTANCE, port_id: "chat", hook: "on_yield", input: {} };
+      if (kind === "gate") daemon.peer().send({ id: "1", method: "host.invoke_gate", params });
+      if (kind === "hook") daemon.peer().send({ id: "1", method: "host.invoke_hook", params });
+      await within(closed.promise, 1000);
+      assert.equal(client._writer, null);
+      await within(client.close(), 1000);
     });
-    invoke(daemon.peer(), "1", "quit");
-    await within(closed.promise, 1000);
-    assert.equal(client._writer, null);
-  });
+  }
 
   test("a failing callback is logged and stops nothing", async (t) => {
     const daemon = await FakeDaemon.start(t);

@@ -339,6 +339,18 @@ function rejectLoneSurrogate(value: string): void {
   if (!value.isWellFormed()) throw new RangeError("a string holds a lone surrogate");
 }
 
+function jsonForm(value: unknown): unknown {
+  if (typeof value === "bigint") return String(value);
+  if (value instanceof Set) return [...value];
+  if (!(value instanceof Map)) return value;
+  for (const key of value.keys()) {
+    if (!["string", "number", "bigint", "boolean"].includes(typeof key)) {
+      throw new TypeError(`a Map key must be a string, number or boolean, got ${typeName(key)}`);
+    }
+  }
+  return Object.fromEntries(value);
+}
+
 function rejectUnsendable(value: unknown): void {
   if (typeof value === "string") {
     rejectLoneSurrogate(value);
@@ -351,6 +363,10 @@ function rejectUnsendable(value: unknown): void {
       rejectUnsendable(value.toJSON());
       return;
     }
+    if (value instanceof Map || value instanceof Set) {
+      rejectUnsendable(jsonForm(value));
+      return;
+    }
     for (const key of Object.keys(value)) {
       rejectLoneSurrogate(key);
       rejectUnsendable(value[key]);
@@ -361,17 +377,20 @@ function rejectUnsendable(value: unknown): void {
 /**
  * Encodes a payload as a length-prefixed compact JSON frame.
  *
- * Fields that are `undefined` are left out, as `JSON.stringify` does.
+ * Values are written as `JSON.stringify` writes them: fields that are `undefined` are left out, a
+ * `Date` becomes an ISO 8601 string and a class instance an object of its own fields. Unlike there,
+ * a `Map` becomes an object, a `Set` an array and a bigint a string.
  *
- * @param payload JSON-serializable object to send.
+ * @param payload Object to send.
  * @returns The four-byte big-endian length followed by the UTF-8 JSON body.
  * @throws {WireError} The payload holds a value JSON cannot carry, such as `NaN`, an infinite
- *   number, a bigint, a cycle or a lone surrogate, or the encoded body exceeds `MAX_FRAME_BYTES`.
+ *   number, a `Map` with objects as keys, a cycle or a lone surrogate, or the encoded body exceeds
+ *   `MAX_FRAME_BYTES`.
  */
 export function encodeFrame(payload: Record<string, unknown>): Buffer {
   let raw: string;
   try {
-    raw = JSON.stringify(payload);
+    raw = JSON.stringify(payload, (_key, value: unknown) => jsonForm(value));
     rejectUnsendable(payload);
   } catch (error) {
     throw new WireError(`payload cannot be sent as JSON: ${messageOf(error)}`, { cause: error });

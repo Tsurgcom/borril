@@ -291,6 +291,24 @@ Because JavaScript can't preempt a running function on timeout or cancellation, 
 
 Strings returned by a tool go to the model as plain text; any other return value is serialized as JSON.
 
+<Language only="python">
+
+Dataclasses and Pydantic models become objects, enums their values, sets lists, and dates, times, `Decimal`, `UUID` and `Path` values strings.
+
+</Language>
+
+<Language only="typescript">
+
+A `Date` becomes an ISO 8601 string, a `Map` an object, a `Set` an array, a bigint a string and a class instance an object of its public fields, or whatever its `toJSON` returns.
+
+</Language>
+
+<Language only="python typescript">
+
+When a value has no JSON form, such as `NaN`, the model gets an error that says the tool ran but its result could not be returned.
+
+</Language>
+
 ### Errors
 
 <Language only="python typescript">

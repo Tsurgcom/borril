@@ -477,6 +477,9 @@ _PRINCIPAL: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
 _BYPASS_RPC_SEM: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "borril_bypass_rpc_sem", default=False
 )
+_CALLBACK: contextvars.ContextVar[
+    Optional[tuple["BorrilClient", "asyncio.Task[Any]"]]
+] = contextvars.ContextVar("borril_callback", default=None)
 
 _DEFAULT_OVERLOAD_RETRY_MS = 100
 _MAX_OVERLOAD_RETRY_MS = 5_000
@@ -1798,6 +1801,16 @@ class BorrilClient:
                 return f"skill named {sk.name!r}"
         return None
 
+    def _enter_callback(self) -> None:
+        task = asyncio.current_task()
+        _CALLBACK.set(None if task is None else (self, task))
+
+    def _calling_callback(self) -> Optional["asyncio.Task[Any]"]:
+        callback = _CALLBACK.get()
+        if callback is None or callback[0] is not self or callback[1].done():
+            return None
+        return callback[1]
+
     async def close(self, *, drain_timeout: float = 2.0) -> None:
         """Closes the connection and stops a managed daemon.
 
@@ -1808,6 +1821,10 @@ class BorrilClient:
         daemon it returns once the daemon has let go of this host, so the
         application can connect again at once. Safe to call more than once.
 
+        A tool, gate, hook or callback may call it too. That handler is not
+        cancelled and keeps running, but its turn has lost its connection, so
+        its result is dropped.
+
         Args:
             drain_timeout: Seconds to wait for cancelled callbacks, and then
                 again for a shared daemon to let go of this host.
@@ -1816,13 +1833,16 @@ class BorrilClient:
             self._closing = True
             self._lost = False
 
-            inflight: list[asyncio.Task[None]] = list(
-                set(self._active_tools.values())
-                | set(self._active_callbacks.values())
-                | self._active_gates
-                | self._active_hooks
-                | self._active_proactive
-            )
+            caller = self._calling_callback()
+            inflight: set[asyncio.Task[Any]] = {
+                *self._active_tools.values(),
+                *self._active_callbacks.values(),
+                *self._active_gates,
+                *self._active_hooks,
+                *self._active_proactive,
+            }
+            if caller is not None:
+                inflight.discard(caller)
             for task in inflight:
                 task.cancel()
             if inflight:
@@ -1833,11 +1853,15 @@ class BorrilClient:
                     )
                 except asyncio.TimeoutError:
                     pass
-            self._active_tools.clear()
-            self._active_callbacks.clear()
-            self._active_gates.clear()
-            self._active_hooks.clear()
-            self._active_proactive.clear()
+            for call_id, task in list(self._active_tools.items()):
+                if task is not caller:
+                    del self._active_tools[call_id]
+            for rpc_id, task in list(self._active_callbacks.items()):
+                if task is not caller:
+                    del self._active_callbacks[rpc_id]
+            self._active_gates.difference_update(inflight)
+            self._active_hooks.difference_update(inflight)
+            self._active_proactive.difference_update(inflight)
 
             if (
                 self._reader_task is not None
@@ -4667,6 +4691,7 @@ class BorrilClient:
     async def _run_proactive_callback(
         self, callback: Callable[[Any], Any], event: ProactiveEvent | Reply
     ) -> None:
+        self._enter_callback()
         try:
             result = callback(event)
             if inspect.isawaitable(result):
@@ -5460,6 +5485,7 @@ class BorrilClient:
                     self._fail_pending_and_close_subscribers(close_error)
 
     async def _handle_invoke_tool(self, rpc_id: Any, params: dict[str, Any]) -> None:
+        self._enter_callback()
         token = _BYPASS_RPC_SEM.set(True)
         call_id = str(params.get("call_id", ""))
         model_call_id = params.get("model_call_id")
@@ -5467,6 +5493,7 @@ class BorrilClient:
         tool_name = str(params.get("tool_name", ""))
         registered = self._tools.get(tool_name)
         replied = False
+        ran = False
         try:
             if registered is None:
                 replied = True
@@ -5498,6 +5525,7 @@ class BorrilClient:
             )
 
             raw = await registered.invoke(ctx, validated_args)
+            ran = True
 
             if isinstance(raw, SuspendResult):
                 await self._reply_ok(rpc_id, raw.to_wire())
@@ -5534,7 +5562,13 @@ class BorrilClient:
                 await self._reply_ok(rpc_id, {"kind": "error", "message": str(exc)})
         except Exception as exc:
             if not replied and not self._closing:
-                await self._reply_ok(rpc_id, {"kind": "error", "message": str(exc)})
+                message = (
+                    f"tool '{tool_name}' ran, but its result could not be returned: "
+                    f"{exc}"
+                    if ran
+                    else str(exc)
+                )
+                await self._reply_ok(rpc_id, {"kind": "error", "message": message})
         except BaseException as exc:
             if not replied and not self._closing:
                 await self._reply_ok(
@@ -5548,6 +5582,7 @@ class BorrilClient:
             self._active_tools.pop(call_id, None)
 
     async def _handle_invoke_gate(self, rpc_id: Any, params: dict[str, Any]) -> None:
+        self._enter_callback()
         token = _BYPASS_RPC_SEM.set(True)
         try:
             instance_id = str(params.get("instance_id", ""))
@@ -5612,6 +5647,7 @@ class BorrilClient:
             _BYPASS_RPC_SEM.reset(token)
 
     async def _handle_invoke_hook(self, rpc_id: Any, params: dict[str, Any]) -> None:
+        self._enter_callback()
         token = _BYPASS_RPC_SEM.set(True)
         try:
             hook_name = str(params.get("hook", ""))

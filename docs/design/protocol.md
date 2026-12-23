@@ -122,6 +122,16 @@ A separately installed `borril` must not decide a project's daemon either. It st
 
 **Code.** [sdk/python/borril/client.py](../../sdk/python/borril/client.py), [sdk/typescript/src/connection.ts](../../sdk/typescript/src/connection.ts)
 
+## A tool result keeps its meaning or says that the tool ran
+
+**Decision.** Both SDKs write the common values of their language that JSON lacks in one obvious form: dates as ISO 8601 strings, enums as their values, dataclasses, Pydantic models, class instances and maps as objects, sets as arrays, and a TypeScript bigint as a string. A result that still has no JSON form fails the call with an error that says the tool ran and only its result could not be returned.
+
+**Why.** The result is encoded after the function has run. A bare encoding error reads to the model like a call that never happened, and its usual reaction is to call again, which repeats a refund or an email. `JSON.stringify` writes a `Map` or `Set` as `{}`, which loses the result without any error. A bigint is a string because a number would lose its digits on the way.
+
+**Consequences.** Every payload a client sends takes the same forms, not only tool results. Keys are not converted: a Python dictionary keyed by an enum or a date, and a `Map` keyed by objects, are refused.
+
+**Code.** [sdk/python/borril/wire.py](../../sdk/python/borril/wire.py), [sdk/python/borril/client.py](../../sdk/python/borril/client.py), [sdk/typescript/src/wire.ts](../../sdk/typescript/src/wire.ts), [sdk/typescript/src/connection.ts](../../sdk/typescript/src/connection.ts)
+
 ## A connection may be scoped to keys
 
 **Decision.** A connection may ask at hello to reach only some session keys, by a list or a prefix. The dispatcher checks every request once against the session it names, before running it, using a scope column in the method table; a subagent counts as its root session, an artifact as the session that owns it, and `instance.list` is filtered instead of refused. An unscoped connection keeps access to every key, and the docs say so plainly. A daemon below `0.16` refuses a scope, and the SDK refuses to connect when its scope is not echoed.

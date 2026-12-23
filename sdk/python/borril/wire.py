@@ -3,7 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import struct
+from dataclasses import fields, is_dataclass
+from datetime import date, time
+from decimal import Decimal
+from enum import Enum
+from pathlib import PurePath
 from typing import Any, Optional
+from uuid import UUID
 
 PROTOCOL_VERSION = "0.18"
 MIN_PROTOCOL_VERSION = "0.16"
@@ -28,7 +34,30 @@ CURSOR_EXPIRED_CODE = -32016
 MAX_PRINCIPAL_CHARS = 256
 _HEADER_STRUCT = struct.Struct(">I")
 _READ_CHUNK_BYTES = 1024 * 1024
-_ENCODER = json.JSONEncoder(separators=(",", ":"), ensure_ascii=False, allow_nan=False)
+
+
+def _json_form(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (date, time)):
+        return value.isoformat()
+    if isinstance(value, (set, frozenset)):
+        return list(value)
+    if isinstance(value, (Decimal, PurePath, UUID)):
+        return str(value)
+    if not isinstance(value, type):
+        if is_dataclass(value):
+            return {f.name: getattr(value, f.name) for f in fields(value)}
+        if callable(getattr(value, "model_dump", None)):
+            return value.model_dump(mode="json", by_alias=True)
+        if hasattr(value, "parse_obj") and callable(getattr(value, "json", None)):
+            return json.loads(value.json(by_alias=True))
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+_ENCODER = json.JSONEncoder(
+    separators=(",", ":"), ensure_ascii=False, allow_nan=False, default=_json_form
+)
 
 
 class WireError(RuntimeError):
@@ -161,8 +190,12 @@ def _decode_body(body: bytearray) -> dict[str, Any]:
 def encode_frame(payload: dict[str, Any]) -> bytes:
     """Encodes a payload as a length-prefixed compact JSON frame.
 
+    Dataclasses and Pydantic models become objects, enums their values, sets
+    arrays, dates and times ISO 8601 strings, and `Decimal`, `UUID` and path
+    values strings.
+
     Args:
-        payload: JSON-serializable dictionary to send.
+        payload: Dictionary to send.
 
     Returns:
         The four-byte big-endian length followed by the UTF-8 JSON body.

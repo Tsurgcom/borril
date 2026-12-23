@@ -2205,6 +2205,9 @@ export abstract class BorrilConnection {
    * process started by `local()`. On a shared daemon it resolves once the daemon has let go of this
    * host, so the application can connect again at once. Safe to call more than once.
    *
+   * A tool, gate, hook or callback may call it too. That handler is not aborted and keeps running,
+   * but its turn has lost its connection, so its result is dropped.
+   *
    * @param options How long to wait for running handlers and for a shared daemon.
    */
   async close(options: CloseOptions = {}): Promise<void> {
@@ -3827,10 +3830,11 @@ export abstract class BorrilConnection {
     signal: AbortSignal;
     run: () => Promise<Wire>;
     failed: (message: string) => Wire;
+    unsent?: (message: string) => Wire;
     cancelled: Wire | null;
     reply: (result: Wire) => Promise<void>;
   }): Promise<void> {
-    const { signal, run, failed, cancelled, reply } = callback;
+    const { signal, run, failed, unsent = failed, cancelled, reply } = callback;
     let settled = false;
     const settle = async (result: Wire): Promise<void> => {
       if (settled) return;
@@ -3838,7 +3842,7 @@ export abstract class BorrilConnection {
       try {
         await reply(result);
       } catch (error) {
-        if (error instanceof WireError) await reply(failed(error.message));
+        if (error instanceof WireError) await reply(unsent(error.message));
         else throw error;
       }
     };
@@ -3899,6 +3903,10 @@ export abstract class BorrilConnection {
         return toolResultToWire(await registered.invoke(context, args));
       },
       failed: (message) => ({ kind: "error", message }),
+      unsent: (message) => ({
+        kind: "error",
+        message: `tool '${name}' ran, but its result could not be returned: ${message}`,
+      }),
       cancelled: { kind: "error", message: "Cancelled by host" },
       reply: (result) => this._replyOk(rpcId, result),
     });

@@ -57,10 +57,40 @@ test("a frame is a big-endian length and compact JSON", () => {
   assert.equal(encoded.subarray(4).toString("utf8"), body);
 });
 
+test("dates, maps, sets, bigints and class instances have a JSON form", () => {
+  class Order {
+    readonly placed = new Date(Date.UTC(2026, 0, 2));
+    readonly lines = new Map<string, unknown>([["FF-1002", new Set([1n, 2n])]]);
+    readonly #secret = "hidden";
+
+    get secret(): string {
+      return this.#secret;
+    }
+  }
+  const encoded = encodeFrame({ v: new Order(), n: new Map([[1, 2n ** 70n]]) });
+  assert.deepEqual(JSON.parse(encoded.subarray(4).toString("utf8")), {
+    v: { placed: "2026-01-02T00:00:00.000Z", lines: { "FF-1002": ["1", "2"] } },
+    n: { 1: "1180591620717411303424" },
+  });
+});
+
 test("values JSON cannot carry are refused", () => {
   const cycle: Record<string, unknown> = {};
   cycle.self = cycle;
-  for (const value of [Number.NaN, Infinity, -Infinity, "file-\udcff.txt", 1n, cycle]) {
+  const mapCycle = new Map<string, unknown>();
+  mapCycle.set("self", mapCycle);
+  const objectKeys = new Map([[{ sku: "FF-1002" }, 1]]);
+  for (const value of [
+    Number.NaN,
+    Infinity,
+    -Infinity,
+    "file-\udcff.txt",
+    cycle,
+    mapCycle,
+    objectKeys,
+    new Map([["v", Number.NaN]]),
+    new Set(["file-\udcff.txt"]),
+  ]) {
     assert.throws(() => encodeFrame({ v: [value] }), WireError);
   }
   assert.throws(() => encodeFrame({ "key-\ud800": 1 }), WireError);
