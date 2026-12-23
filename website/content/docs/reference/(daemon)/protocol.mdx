@@ -737,7 +737,7 @@ Param `instance_id`. Result: `{"found", "instance", "active_subagents"}`.
 
 Params `template_id`, `key` (an exact session key), `lifecycle` (`active`, `suspended`, `hibernated` or `deleting`), `resident_only` (default `false`), `limit` (default `100`, at most 1000) and `offset` (default `0`), all optional.
 
-Result: `{"instances": […]}`. A parameter of the wrong type or an unknown lifecycle is refused with `-32602`.
+Result: `{"instances": […]}`. An instance whose turn waits for a person is `suspended` until the answer arrives, also while it is loaded because another message reached it. A parameter of the wrong type or an unknown lifecycle is refused with `-32602`.
 
 ### `instance.fork`
 

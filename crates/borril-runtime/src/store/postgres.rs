@@ -9,8 +9,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, HostEvent,
-    InstanceId, JUDGE_INTERACTION_KIND, Limit, ModelRef, PermissionMode, SteerMessage,
-    SuspendedSnapshot, TokenUsage, TurnOutcome,
+    InstanceId, Limit, ModelRef, PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage,
+    TurnOutcome,
 };
 use serde_json::Value;
 use tokio::task::JoinHandle;
@@ -20,13 +20,15 @@ use tokio_postgres::{Client, GenericClient, IsolationLevel, Row, Transaction};
 use self::conn::{Pool, map_pg_err};
 use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
-    INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS,
-    NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow,
-    TRACE_CHAT_CLEARED, TRACE_COLUMNS, artifact_from_row, artifact_summary_from_row, cap_from_sql,
-    cap_to_sql, event_turn_id, frame_from_row, interrupted_tool_outcome, model_override_text,
-    next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_model_override,
-    parse_permission_mode, permission_mode_text, resolve_mailbox_turn_id, schedule_from_row,
-    split_canonical, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
+    INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS,
+    NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS, SCHEMA_VERSION,
+    SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, artifact_from_row,
+    artifact_summary_from_row, cap_from_sql, cap_to_sql, event_turn_id, frame_from_row,
+    interrupted_tool_outcome, model_override_text, next_interval_fire, notebook_doc_from_row,
+    notebook_entry_from_row, parse_model_override, parse_permission_mode, permission_mode_text,
+    reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical,
+    split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
+    waiting_instances,
 };
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
@@ -1072,14 +1074,7 @@ async fn load_inspection_for_row<C: GenericClient>(
 ) -> Result<InstanceInspection, StoreError> {
     let id_str: String = row.get(0);
     let core_profile: CoreProfile = serde_json::from_str(row.get(7))?;
-    let (suspended_interaction, awaiting_judge) = match row
-        .get::<_, Option<&str>>(8)
-        .and_then(|raw| serde_json::from_str::<SuspendedSnapshot>(raw).ok())
-        .map(|s| s.interaction)
-    {
-        Some(i) if i.kind == JUDGE_INTERACTION_KIND => (None, Some(i)),
-        other => (other, None),
-    };
+    let (suspended_interaction, awaiting_judge) = split_judge_wait(row.get(8));
     let counts = client
         .query_one(
             "SELECT COUNT(*) FILTER (WHERE status = 'queued'),
@@ -1100,7 +1095,7 @@ async fn load_inspection_for_row<C: GenericClient>(
     };
     Ok(InstanceInspection {
         template_id: row.get(1),
-        lifecycle: row.get(2),
+        lifecycle: reported_lifecycle(row.get(2), suspended_interaction.is_some()),
         resident: false,
         fence: u64_of(row.get(3)),
         history_version: u64_of(row.get(4)),
@@ -2294,12 +2289,28 @@ impl BorrilStore for PostgresStore {
              WHERE s.instance_id = instances.instance_id),
             substr(instances.instance_id, length(instances.template_id) + 2))";
         let client = self.pool.get().await?;
+        let waiting = if query.lifecycle.is_some() {
+            let snapshots = client
+                .query(LEASED_SNAPSHOTS, &[])
+                .await
+                .map_err(map_pg_err)?;
+            waiting_instances(
+                snapshots
+                    .iter()
+                    .map(|row| (row.get(0), row.get(1)))
+                    .collect(),
+            )
+        } else {
+            Vec::new()
+        };
         let rows = client
             .query(
                 &format!(
                     "SELECT {INSPECTION_COLUMNS} FROM instances
                      WHERE ($1::text IS NULL OR template_id = $1::text)
-                       AND ($2::text IS NULL OR lifecycle = $2::text)
+                       AND ($2::text IS NULL
+                            OR CASE WHEN instance_id = ANY($8::text[])
+                                    THEN 'suspended' ELSE lifecycle END = $2::text)
                        AND ($5::text IS NULL
                             OR substr(instance_id, length(template_id) + 2) = $5::text)
                        AND ($6::text[] IS NULL OR {SCOPE_KEY} = ANY($6::text[]))
@@ -2320,6 +2331,7 @@ impl BorrilStore for PostgresStore {
                         Some(KeyScope::KeyPrefix(prefix)) => Some(prefix.clone()),
                         _ => None,
                     },
+                    &waiting,
                 ],
             )
             .await

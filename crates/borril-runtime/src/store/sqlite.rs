@@ -13,8 +13,8 @@ use crate::store::{
 use async_trait::async_trait;
 use borril_kernel::{
     CoreProfile, Envelope, FailureCode, FrameEntry, FrameEntryKind, HiddenRanges, HostEvent,
-    InstanceId, JUDGE_INTERACTION_KIND, Limit, ModelRef, PermissionMode, SteerMessage,
-    SuspendedSnapshot, TokenUsage, TurnOutcome,
+    InstanceId, Limit, ModelRef, PermissionMode, SteerMessage, SuspendedSnapshot, TokenUsage,
+    TurnOutcome,
 };
 use rusqlite::{
     Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior, params,
@@ -28,13 +28,15 @@ use std::sync::Arc;
 use super::shared::TRACE_MODEL_CALL;
 use super::shared::artifact_owned_elsewhere;
 pub(super) use super::shared::{
-    INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, MODEL_CALL_EVENTS, NOTEBOOK_DOC_COLUMNS,
-    NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS, SCHEMA_VERSION, SUBAGENT_COLUMNS, StoredRow,
-    TRACE_CHAT_CLEARED, TRACE_COLUMNS, artifact_from_row, artifact_summary_from_row, cap_from_sql,
-    cap_to_sql, event_turn_id, frame_from_row, interrupted_tool_outcome, model_override_text,
-    next_interval_fire, notebook_doc_from_row, notebook_entry_from_row, parse_model_override,
-    parse_permission_mode, permission_mode_text, resolve_mailbox_turn_id, schedule_from_row,
-    split_canonical, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
+    INSTANCE_DATA_TABLES, LAST_MODEL_CALL_EVENTS, LEASED_SNAPSHOTS, MODEL_CALL_EVENTS,
+    NOTEBOOK_DOC_COLUMNS, NOTEBOOK_ENTRY_COLUMNS, SCHEDULE_COLUMNS, SCHEMA_VERSION,
+    SUBAGENT_COLUMNS, StoredRow, TRACE_CHAT_CLEARED, TRACE_COLUMNS, artifact_from_row,
+    artifact_summary_from_row, cap_from_sql, cap_to_sql, event_turn_id, frame_from_row,
+    interrupted_tool_outcome, model_override_text, next_interval_fire, notebook_doc_from_row,
+    notebook_entry_from_row, parse_model_override, parse_permission_mode, permission_mode_text,
+    reported_lifecycle, resolve_mailbox_turn_id, schedule_from_row, split_canonical,
+    split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
+    waiting_instances,
 };
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
@@ -1852,16 +1854,7 @@ fn load_inspection_for_row(
         next_event_seq,
     } = row;
     let core_profile: CoreProfile = serde_json::from_str(&profile_json)?;
-    let interaction = match suspended_json {
-        Some(raw) => serde_json::from_str::<SuspendedSnapshot>(&raw)
-            .ok()
-            .map(|s| s.interaction),
-        None => None,
-    };
-    let (suspended_interaction, awaiting_judge) = match interaction {
-        Some(i) if i.kind == JUDGE_INTERACTION_KIND => (None, Some(i)),
-        other => (other, None),
-    };
+    let (suspended_interaction, awaiting_judge) = split_judge_wait(suspended_json.as_deref());
     let mailbox_queued: u64 = conn
         .query_row(
             "SELECT COUNT(*) FROM mailbox WHERE instance_id = ?1 AND status = 'queued'",
@@ -1937,7 +1930,7 @@ fn load_inspection_for_row(
     Ok(InstanceInspection {
         instance_id: id_str,
         template_id,
-        lifecycle,
+        lifecycle: reported_lifecycle(lifecycle, suspended_interaction.is_some()),
         resident: false,
         fence,
         history_version,
@@ -3331,8 +3324,22 @@ impl BorrilStore for SqliteStore {
                 sql.push_str(&format!(" AND template_id = ?{}", vals.len()));
             }
             if let Some(ref lc) = q.lifecycle {
+                let mut stmt = conn.prepare_cached(LEASED_SNAPSHOTS).map_err(map_sql_err)?;
+                let snapshots = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    .map_err(map_sql_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_sql_err)?;
+                vals.push(SqlVal::Text(serde_json::to_string(&waiting_instances(
+                    snapshots,
+                ))?));
+                let waiting = vals.len();
                 vals.push(SqlVal::Text(lc.clone()));
-                sql.push_str(&format!(" AND lifecycle = ?{}", vals.len()));
+                sql.push_str(&format!(
+                    " AND CASE WHEN instance_id IN (SELECT value FROM json_each(?{waiting}))
+                               THEN 'suspended' ELSE lifecycle END = ?{}",
+                    vals.len()
+                ));
             }
             const KEY: &str = "substr(instance_id, length(template_id) + 2)";
             const SCOPE_KEY: &str = "COALESCE(

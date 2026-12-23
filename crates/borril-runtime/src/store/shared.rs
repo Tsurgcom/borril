@@ -1,8 +1,9 @@
 //! The store contract shared by the SQLite and PostgreSQL backends.
 
 use borril_kernel::{
-    CoreProfile, Envelope, FailureCode, FrameEntry, HiddenRanges, InstanceId, Limit, ModelRef,
-    PermissionMode, SteerMessage, TokenUsage, TurnOutcome,
+    CoreProfile, Envelope, FailureCode, FrameEntry, HiddenRanges, InstanceId,
+    JUDGE_INTERACTION_KIND, Limit, ModelRef, PendingInteraction, PermissionMode, SteerMessage,
+    SuspendedSnapshot, TokenUsage, TurnOutcome,
 };
 use serde_json::Value;
 
@@ -43,6 +44,37 @@ pub(crate) const INSTANCE_DATA_TABLES: [&str; 9] = [
     "schedules",
     "instances",
 ];
+
+pub(crate) fn split_judge_wait(
+    snapshot: Option<&str>,
+) -> (Option<PendingInteraction>, Option<PendingInteraction>) {
+    match snapshot
+        .and_then(|raw| serde_json::from_str::<SuspendedSnapshot>(raw).ok())
+        .map(|snapshot| snapshot.interaction)
+    {
+        Some(judged) if judged.kind == JUDGE_INTERACTION_KIND => (None, Some(judged)),
+        waiting => (waiting, None),
+    }
+}
+
+pub(crate) fn reported_lifecycle(stored: String, waits_for_an_answer: bool) -> String {
+    if stored == "active" && waits_for_an_answer {
+        "suspended".into()
+    } else {
+        stored
+    }
+}
+
+pub(crate) fn waiting_instances(leased_snapshots: Vec<(String, String)>) -> Vec<String> {
+    leased_snapshots
+        .into_iter()
+        .filter(|(_, snapshot)| split_judge_wait(Some(snapshot)).0.is_some())
+        .map(|(instance_id, _)| instance_id)
+        .collect()
+}
+
+pub(crate) const LEASED_SNAPSHOTS: &str = "SELECT instance_id, suspended_state_json FROM instances
+     WHERE lifecycle = 'active' AND suspended_state_json IS NOT NULL";
 
 pub(crate) const NOTEBOOK_DOC_COLUMNS: &str =
     "instance_id, path, content, byte_len, rev, pinned, last_writer, created_at_ms, updated_at_ms";

@@ -2197,6 +2197,14 @@ async fn a_judge_wait_keeps_the_lease_and_survives_a_crash<B: ConformanceBackend
     assert_eq!(inspected.awaiting_judge, Some(interaction.clone()));
     assert_eq!(inspected.suspended_interaction, None);
     assert_eq!(inspected.lifecycle, "active");
+    let working = store
+        .list_instances(&InstanceListQuery {
+            lifecycle: Some("active".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(working.len(), 1);
     assert!(
         store
             .claim_and_hydrate(&id, "other", 60_000, 4)
@@ -2674,6 +2682,27 @@ async fn approval_snapshot_survives_interruption_until_cleared<B: ConformanceBac
         .claim_and_hydrate(&id, "boot-1", 30_000, 1_003)
         .await
         .unwrap();
+    let claimed_again = store.inspect_instance(&id).await.unwrap().unwrap();
+    assert_eq!(claimed_again.lifecycle, "suspended");
+    assert_eq!(
+        claimed_again.suspended_interaction,
+        Some(interaction.clone())
+    );
+    for (lifecycle, listed) in [("suspended", vec![id.canonical()]), ("active", vec![])] {
+        let rows = store
+            .list_instances(&InstanceListQuery {
+                lifecycle: Some(lifecycle.into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(rows.iter().all(|row| row.lifecycle == lifecycle));
+        let ids: Vec<_> = rows.into_iter().map(|row| row.instance_id).collect();
+        assert_eq!(
+            ids, listed,
+            "a claimed session that waits for an answer is listed as suspended"
+        );
+    }
     store
         .release_lease_on_crash_fenced(&id, before_approval.fence, 1_004, true)
         .await
