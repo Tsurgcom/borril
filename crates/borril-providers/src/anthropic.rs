@@ -3,12 +3,12 @@ use crate::catalog::{
 };
 use crate::http_common::{
     AnthropicUsageFields, HttpTransportConfig, PreparedImage, RedactedBodyKeys, RedactedHeaders,
-    RedactedSecret, SseDialectHandler, StreamControl, build_auth_header_value,
-    build_http_client_or_default, build_sse_headers, classify_stream_error, decode_base64,
-    drive_sse_stream, endpoint_url, env_non_empty, format_value_text, images_for_model,
-    is_system_notice, new_tool_call_id, prepare_image_block, prepare_strict_json_schema,
-    render_compaction_summary, render_fragment_text, render_layer1_system, render_layer2_epoch,
-    required_env_non_empty, send_post_json_checked, strip_data_url_base64, truncated_tool_args,
+    RedactedSecret, SseDialectHandler, StreamControl, build_auth_header_value, build_sse_headers,
+    classify_stream_error, decode_base64, drive_sse_stream, endpoint_url, env_non_empty,
+    format_value_text, images_for_model, is_system_notice, new_tool_call_id, prepare_image_block,
+    prepare_strict_json_schema, provider_http_client, render_compaction_summary,
+    render_fragment_text, render_layer1_system, render_layer2_epoch, required_env_non_empty,
+    send_post_json_checked, strip_data_url_base64, truncated_tool_args,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -124,7 +124,7 @@ impl AnthropicMessagesProvider {
     }
 
     pub fn with_catalog(config: AnthropicConfig, catalog: ModelCatalog) -> Self {
-        let client = build_http_client_or_default(&config.transport);
+        let client = provider_http_client(&config.transport, &config.base_url);
         Self {
             config,
             client,

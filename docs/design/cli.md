@@ -88,6 +88,22 @@ The input box's outline, separator and placeholder share one muted theme colour,
 
 **Code.** [crates/borril-cli/src/connect.rs](../../crates/borril-cli/src/connect.rs), [crates/borril-cli/src/ui.rs](../../crates/borril-cli/src/ui.rs), [crates/borril-cli/src/main.rs](../../crates/borril-cli/src/main.rs)
 
+## provider-soup is one more provider, run as a separate program
+
+**Decision.** The provider list of `borril connect`, `/connect` and the first run ends with an entry for provider-soup. Borril runs the `provider-soup` program found on `PATH` and calls its HTTP API; it doesn't link, download or install it. `provider-soup connect` asks for the key itself, on the terminal Borril hands over. To the rest of the CLI it is one keyless provider, `soup`, whose models are named `soup/PROVIDER/MODEL`: a model name is split at its first slash, so everything after `soup/` is the name provider-soup knows. Its base URL is stored in `credentials.toml` like that of any local provider, and the models it listed in `soup-models.json` in the data directory. Before every model call Borril asks `provider-soup status --json` where its server runs, starts it if it doesn't, and checks that `/health` there names provider-soup. The list is refreshed in the background when a session with such a model opens.
+
+**Why.** Many more providers become usable without their formats, keys and sign-ins entering Borril. Keeping the last list on disk means a model resolves with its limits at start, before provider-soup runs. A stored address alone proves nothing: another program can hold the port by the next start, and would be sent the prompts. Asking the program takes about 10 ms, because it knows from a file lock whether its own server runs.
+
+**Consequences.**
+
+- A model that Borril's catalog also lists under the same provider takes its price and capabilities from there; any other has no price. The coding and personal agents still offer models without a price, except in the production profile, which refuses them, so connecting there leaves them out.
+- provider-soup names the providers whose list it could not read. Only those keep the models they had, and `/connect` and `/model` say why some may be missing. Any other list counts as complete, so a model that is no longer in it is dropped. A conversation whose chosen model is gone says so, and a one-turn run stops instead of answering with another model.
+- The provider keys `borril` takes out of its environment go to provider-soup's process and nowhere else: a socket carries them across the restart that drops them. Borril masks them in agent output.
+- provider-soup's own `credentials.toml` is closed to agent tools like Borril's, but Borril never reads it, so it can't mask those keys. With the sandbox off, a command that finds one another way shows it to the model.
+- `borril connect --remove soup` forgets the URL and the models and leaves provider-soup's keys alone. A running session is told and keeps the provider until it ends. Borril never stops provider-soup, because other programs may be using it.
+
+**Code.** [crates/borril-cli/src/soup.rs](../../crates/borril-cli/src/soup.rs), [crates/borril-cli/src/connect.rs](../../crates/borril-cli/src/connect.rs), [crates/borril-cli/src/sync.rs](../../crates/borril-cli/src/sync.rs)
+
 ## `borril chat` is the personal preset with no file
 
 **Decision.** `borril chat` runs `AgentDef::personal` in the native binary with no SDK and no agent file. It keeps each user's conversation in a fixed per-user database under Borril's data directory, with the directory created private to the user. The model is `--model`, else `BORRIL_MODEL`, else the Anthropic default, and in a terminal it asks for that provider's credentials when none are stored, while a one-turn run stops before its first turn. With `-m`, piped input, or a reply flag (`--approve`, `--reject`, `--answer`, `--answer-text`) it runs one turn and exits like `borril run`.

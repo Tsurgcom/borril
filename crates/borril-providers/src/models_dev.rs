@@ -7,15 +7,13 @@ use crate::catalog::{
     BUILTIN_CATALOG_JSON, CapabilitiesPatch, CatalogDocument, CatalogError, ModelCatalog,
     ModelPatch, PricingPatch, ProviderPatch, parse_borril_catalog, parse_models_dev,
 };
-use crate::http_common::{HttpTransportConfig, http_client_builder};
-use futures::StreamExt;
+use crate::http_common::{HttpTransportConfig, download_text, http_client_builder};
 use std::path::Path;
 use std::time::Duration;
 
 /// Where models.dev publishes its list. It needs no API key.
 pub const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 
-const MAX_BYTES: usize = 64 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Downloads the models.dev list.
@@ -29,21 +27,7 @@ pub async fn download_models_dev() -> Result<String, String> {
         .timeout(TIMEOUT)
         .build()
         .map_err(|e| e.to_string())?;
-    let response = client
-        .get(MODELS_DEV_URL)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|e| e.to_string())?;
-    let mut body = Vec::new();
-    let mut chunks = response.bytes_stream();
-    while let Some(chunk) = chunks.next().await {
-        body.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
-        if body.len() > MAX_BYTES {
-            return Err("the list is larger than 64 MB".into());
-        }
-    }
-    String::from_utf8(body).map_err(|e| e.to_string())
+    download_text(&client, MODELS_DEV_URL).await
 }
 
 /// Turns the models.dev list `raw` into a catalog layer for the built-in providers, dated

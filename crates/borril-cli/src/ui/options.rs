@@ -128,6 +128,8 @@ pub struct UiOptions {
     /// Whether the terminal is a tmux pane. tmux ignores the clipboard sequence programs
     /// write unless its `set-clipboard` is `on`, so copied text goes through `tmux` itself.
     pub tmux: bool,
+    /// The provider keys of the shell, which `/connect` hands to provider-soup alone.
+    pub shell_keys: crate::shell_keys::ShellKeys,
 }
 
 type OnReady = dyn Fn(&Ready) -> bool + Send + Sync;

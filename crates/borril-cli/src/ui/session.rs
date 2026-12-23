@@ -1,5 +1,6 @@
 //! Opening the agent's conversation, replaying it, and keeping its state in step.
 
+use super::jobs::Job;
 use super::mode::Mode;
 use super::options::Ready;
 use super::{Ui, notice};
@@ -7,13 +8,15 @@ use crate::cli::WORDMARK;
 use crate::editor::Action;
 use crate::graphemes::width;
 use crate::history;
-use crate::link::Link;
+use crate::link::{Backend, Link};
 use crate::sanitize::clean_line;
 use crate::screen::{Line, Span, Tone};
+use crate::soup;
 use crate::status::{Meter, Reach, mode_name};
 use crate::terminfo::Charset;
 use crate::theme::{Hue, Style};
 use borril_kernel::{FailureCode, FrameEntryKind, PermissionMode, TurnOutcome};
+use borril_runtime::ModelStatus;
 use std::io::Write;
 use std::time::Instant;
 
@@ -33,6 +36,27 @@ impl<W: Write> Ui<W> {
         let Ok(status) = session.model_status().await else {
             return;
         };
+        let through_soup = |status: &ModelStatus| status.current.provider == soup::PROVIDER;
+        let was = self.model_status.as_ref().is_some_and(through_soup);
+        let opening = self.model_status.is_none();
+        if self.writable()
+            && let Some(Backend::Local(runtime)) = self.backend.clone()
+        {
+            if through_soup(&status) && !was {
+                let keys = self.opts.shell_keys.clone();
+                self.queue_job(Job::PrepareSoup(runtime.catalog().clone(), keys));
+            }
+            if opening && let Some(lost) = soup::lost_model(&runtime, session.instance_id()).await {
+                self.say(
+                    format!(
+                        "⚠ provider-soup does not offer {} any more, so this conversation uses \
+                         {}; choose another with /model",
+                        lost.chosen, lost.instead
+                    ),
+                    Tone::Notice,
+                );
+            }
+        }
         self.status.model = Some(status.current.clone());
         self.model_status = Some(status);
         self.sync_completions();

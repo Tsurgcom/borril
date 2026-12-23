@@ -281,6 +281,7 @@ fn test_ui_with_jobs(
         draft: super::Draft::default(),
         capabilities: crate::terminfo::Capabilities::default(),
         tmux: false,
+        shell_keys: crate::shell_keys::ShellKeys::default(),
     };
     let mut ui = Ui::new(screen, opts, jobs, files, notes);
     ui.editor.set_menu_rows(rows.saturating_sub(4));

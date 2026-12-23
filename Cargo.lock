@@ -435,6 +435,7 @@ dependencies = [
 name = "borril-cli"
 version = "0.3.0"
 dependencies = [
+ "async-trait",
  "base64 0.22.1",
  "borril-agent",
  "borril-kernel",

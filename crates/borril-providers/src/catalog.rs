@@ -1714,7 +1714,19 @@ pub fn parse_openrouter_models(
 }
 
 pub fn parse_openai_models(raw: &str, provider_id: &str) -> Result<CatalogDocument, CatalogError> {
-    let root: Value = serde_json::from_str(raw)?;
+    read_openai_models(&serde_json::from_str(raw)?, provider_id)
+}
+
+/// Reads what an OpenAI-compatible server answers at `/v1/models` as a catalog layer for
+/// `provider_id`.
+///
+/// # Errors
+///
+/// Returns an error when the answer has no `data` array.
+pub fn read_openai_models(
+    root: &Value,
+    provider_id: &str,
+) -> Result<CatalogDocument, CatalogError> {
     let data = root.get("data").and_then(Value::as_array).ok_or_else(|| {
         CatalogError::InvalidFormat("OpenAI /v1/models listing must contain `data` array".into())
     })?;
@@ -1731,19 +1743,22 @@ pub fn parse_openai_models(raw: &str, provider_id: &str) -> Result<CatalogDocume
             .get("max_model_len")
             .or_else(|| obj.get("context_length"))
             .or_else(|| obj.get("context_window"))
-            .and_then(Value::as_u64)
-            .map(|v| v as u32);
+            .and_then(listed_tokens);
         let max_output_tokens = obj
             .get("max_output_tokens")
             .or_else(|| obj.get("max_completion_tokens"))
-            .and_then(Value::as_u64)
-            .map(|v| v as u32);
+            .and_then(listed_tokens);
+        let name = obj
+            .get("display_name")
+            .or_else(|| obj.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or(id);
 
         models.insert(
             id.to_string(),
             ModelPatch {
                 id: Some(id.to_string()),
-                name: Some(id.to_string()),
+                name: Some(name.to_string()),
                 context_window,
                 max_output_tokens,
                 ..ModelPatch::default()
@@ -1761,6 +1776,11 @@ pub fn parse_openai_models(raw: &str, provider_id: &str) -> Result<CatalogDocume
         },
     );
     Ok(doc)
+}
+
+fn listed_tokens(value: &Value) -> Option<u32> {
+    let tokens = value.as_u64().filter(|tokens| *tokens > 0)?;
+    Some(u32::try_from(tokens).unwrap_or(u32::MAX))
 }
 
 fn normalize_provider_alias(id: &str) -> String {
@@ -1815,9 +1835,11 @@ fn find_exact_in_provider<'a>(
     pp: &'a ProviderPatch,
     norm_query: &str,
 ) -> Option<(&'a String, &'a ModelPatch)> {
-    pp.models
-        .iter()
-        .find(|(m, _)| m.to_ascii_lowercase() == norm_query)
+    pp.models.get_key_value(norm_query).or_else(|| {
+        pp.models
+            .iter()
+            .find(|(m, _)| m.eq_ignore_ascii_case(norm_query))
+    })
 }
 
 fn find_alias_in_provider<'a>(
@@ -1827,7 +1849,7 @@ fn find_alias_in_provider<'a>(
     pp.models.iter().find(|(_, mp)| {
         mp.aliases
             .as_ref()
-            .is_some_and(|aliases| aliases.iter().any(|a| a.to_ascii_lowercase() == norm_query))
+            .is_some_and(|aliases| aliases.iter().any(|a| a.eq_ignore_ascii_case(norm_query)))
     })
 }
 
@@ -1942,6 +1964,32 @@ mod tests {
         );
         let openai = cat.provider("openai").unwrap();
         assert_eq!(openai.base_url, DEFAULT_OPENAI_BASE_URL);
+    }
+
+    #[test]
+    fn a_model_list_gives_names_and_limits_and_ignores_empty_ones() {
+        let doc = parse_openai_models(
+            r#"{"data": [
+                {"id": "groq/openai/gpt-oss", "display_name": "GPT OSS",
+                 "context_window": 131072, "max_output_tokens": 65536},
+                {"id": "openrouter/vendor/large", "name": "Vendor: Large"},
+                {"id": "local/tiny", "context_window": 0, "max_output_tokens": null}
+            ]}"#,
+            "soup",
+        )
+        .unwrap();
+        let catalog = ModelCatalog::with_builtin_defaults();
+        catalog.merge_document(&doc);
+        let model = catalog.resolve_model(Some("soup"), "groq/openai/gpt-oss");
+        assert_eq!((model.provider.as_str(), model.known), ("soup", true));
+        assert_eq!(model.name, "GPT OSS");
+        assert_eq!(model.context_window, 131_072);
+        assert_eq!(model.max_output_tokens, 65_536);
+        let large = catalog.resolve_model(Some("soup"), "openrouter/vendor/large");
+        assert_eq!(large.name, "Vendor: Large");
+        let tiny = &doc.providers["soup"].models["local/tiny"];
+        assert_eq!(tiny.name.as_deref(), Some("local/tiny"));
+        assert_eq!((tiny.context_window, tiny.max_output_tokens), (None, None));
     }
 
     #[test]

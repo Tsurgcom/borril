@@ -150,8 +150,11 @@ pub enum Command {
             it is not echoed. It goes to the OS keychain when one answers, else to \
             credentials.toml in Borril's data directory ($BORRIL_HOME, else \
             $XDG_DATA_HOME/borril, else ~/.local/share/borril), a file only you can read. \
-            borril reads provider keys only from this store, never from the environment.",
-        after_help = "Examples:\n  borril connect anthropic\n  \
+            borril reads provider keys only from this store, never from the environment.\n\n\
+            Without PROVIDER, a terminal shows the providers to choose from. The last choice \
+            adds the providers of provider-soup, a separate program that keeps their keys \
+            itself; `borril connect soup` goes straight to it.",
+        after_help = "Examples:\n  borril connect\n  borril connect anthropic\n  \
             pass show anthropic | borril connect anthropic\n  \
             borril connect ollama --base-url http://127.0.0.1:11434/v1\n  \
             borril connect --list\n  borril connect --remove anthropic"
@@ -606,12 +609,9 @@ pub struct DoctorArgs {
 /// Flags of `borril connect`.
 #[derive(Debug, Args)]
 pub struct ConnectArgs {
-    /// The provider, such as anthropic or openai (`--list` shows them)
-    #[arg(
-        value_name = "PROVIDER",
-        required_unless_present_any = ["list", "remove"],
-        conflicts_with_all = ["list", "remove"]
-    )]
+    /// The provider, such as anthropic or openai (`--list` shows them); without one, a
+    /// terminal shows a list to choose from
+    #[arg(value_name = "PROVIDER", conflicts_with_all = ["list", "remove"])]
     pub provider: Option<String>,
     /// List the providers and whether each has a stored key, without showing keys
     #[arg(long, conflicts_with = "remove")]

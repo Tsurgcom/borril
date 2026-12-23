@@ -12,7 +12,7 @@ use crate::link::Backend;
 use crate::sanitize::clean_line;
 use crate::screen::{Live, Output, Screen, Tone};
 use crate::terminal::{self, ScreenState};
-use borril_runtime::AgentEvent;
+use borril_runtime::{AgentEvent, Profile};
 use crossterm::event::{Event, EventStream, KeyEvent, KeyEventKind};
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -77,7 +77,10 @@ pub async fn run<W: Write>(
     let (notes_tx, mut notes_rx) = mpsc::unbounded_channel::<Vec<String>>();
     let worker = tokio::spawn(async move {
         while let Some(job) = jobs_rx.recv().await {
-            if done_tx.send(run_job(job).await).is_err() {
+            if job.is_aside() {
+                let done_tx = done_tx.clone();
+                tokio::spawn(async move { done_tx.send(run_job(job).await) });
+            } else if done_tx.send(run_job(job).await).is_err() {
                 break;
             }
         }
@@ -313,10 +316,19 @@ impl<W: Write> Ui<W> {
             _ => borril_providers::ModelCatalog::builtin_shared(),
         };
         let suggested = self.current_provider();
+        let production = match &self.backend {
+            Some(Backend::Local(runtime)) => runtime.limits().profile() == Profile::Production,
+            _ => false,
+        };
+        let access = crate::soup::Access {
+            keys: self.opts.shell_keys.clone(),
+            production,
+        };
         tokio::task::spawn_blocking(move || {
             let creds = crate::credentials::Credentials::from_env(|n| std::env::var(n).ok())?;
             let suggested = suggested.as_deref();
-            crate::connect::setup_interactive(&catalog, &creds, suggested, WhenReady::Replace)
+            let when = WhenReady::Replace;
+            crate::connect::setup_interactive(&catalog, &creds, suggested, when, &access)
         })
         .await
         .map_err(|e| e.to_string())?

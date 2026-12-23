@@ -7,6 +7,7 @@
 
 use crate::link::Remote;
 use crate::sanitize::clean_line;
+use crate::shell_keys::{Receiver, ShellKeys};
 use crate::terminal::Untouched;
 use borril_runtime::{BorrilRuntime, InstanceInspection};
 use borrild::attach::AttachedClients;
@@ -37,15 +38,15 @@ const STOP_PATIENCE: Duration = Duration::from_secs(15);
 /// started.
 ///
 /// Signals that ask the first process to stop are passed on, and the second acts on them.
-pub fn run_detachable(args: &[OsString], cwd: Option<&Path>) -> Option<u8> {
+pub fn run_detachable(args: &[OsString], cwd: Option<&Path>, keys: &ShellKeys) -> Option<u8> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .ok()?;
-    runtime.block_on(watch_detachable(args, cwd))
+    runtime.block_on(watch_detachable(args, cwd, keys))
 }
 
-async fn watch_detachable(args: &[OsString], cwd: Option<&Path>) -> Option<u8> {
+async fn watch_detachable(args: &[OsString], cwd: Option<&Path>, keys: &ShellKeys) -> Option<u8> {
     use std::os::unix::process::ExitStatusExt;
     use tokio::io::AsyncReadExt;
     use tokio::signal::unix::{SignalKind, signal};
@@ -82,7 +83,10 @@ async fn watch_detachable(args: &[OsString], cwd: Option<&Path>) -> Option<u8> {
             if let Some(cwd) = cwd {
                 command.current_dir(cwd);
             }
-            tokio::process::Command::from(command).spawn().ok()
+            let held = keys.pass_to(&mut command, Receiver::Child);
+            let child = tokio::process::Command::from(command).spawn().ok();
+            drop(held);
+            child
         })?;
     drop(theirs);
     let mut said = [0u8; 1];

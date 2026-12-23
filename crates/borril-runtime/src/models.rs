@@ -6,6 +6,7 @@ use borril_kernel::{
 };
 use borril_providers::{ModelProvider, PricingRegistry};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::sync::oneshot;
 
@@ -218,22 +219,50 @@ pub(crate) fn same_model(a: &ModelRef, b: &ModelRef) -> bool {
     a.provider == b.provider && a.model == b.model
 }
 
-pub(crate) fn allowed_models(spec: &TemplateSpec) -> Vec<ModelRef> {
+fn choices(spec: &TemplateSpec) -> impl Iterator<Item = &ModelRef> {
     let policy = &spec.model_policy;
-    let mut out: Vec<ModelRef> = Vec::new();
-    for model in std::iter::once(&policy.primary)
+    std::iter::once(&policy.primary)
         .chain(policy.fallback.as_ref())
         .chain(policy.switchable.iter())
-    {
-        if !out.iter().any(|m| same_model(m, model)) {
-            out.push(model.clone());
-        }
-    }
-    out
+}
+
+pub(crate) fn allowed_models(spec: &TemplateSpec) -> Vec<ModelRef> {
+    let mut seen = HashSet::new();
+    choices(spec)
+        .filter(|m| seen.insert((m.provider.as_str(), m.model.as_str())))
+        .cloned()
+        .collect()
 }
 
 pub(crate) fn is_allowed(spec: &TemplateSpec, choice: &ModelRef) -> bool {
-    allowed_models(spec).iter().any(|m| same_model(m, choice))
+    choices(spec).any(|m| same_model(m, choice))
+}
+
+/// Splits what follows `/model` into the model and the reasoning effort. A name in `allowed`
+/// may hold spaces. Returns `None` when there are more words than the two.
+pub(crate) fn model_and_effort<'a>(
+    text: &'a str,
+    allowed: &[AllowedModel],
+) -> Option<(Option<&'a str>, Option<&'a str>)> {
+    let text = text.trim();
+    let known = |name: &str| {
+        name.split_once('/').is_some_and(|(provider, model)| {
+            allowed
+                .iter()
+                .any(|m| m.provider == provider && m.model == model)
+        })
+    };
+    if known(text) {
+        return Some((Some(text), None));
+    }
+    if let Some((name, effort)) = text.rsplit_once(char::is_whitespace)
+        && known(name.trim_end())
+    {
+        return Some((Some(name.trim_end()), Some(effort)));
+    }
+    let mut words = text.split_whitespace();
+    let split = (words.next(), words.next());
+    words.next().is_none().then_some(split)
 }
 
 pub(crate) fn with_model(spec: &Arc<TemplateSpec>, choice: Option<&ModelRef>) -> Arc<TemplateSpec> {

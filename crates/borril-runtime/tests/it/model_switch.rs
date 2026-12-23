@@ -457,6 +457,56 @@ async fn the_model_command_lists_switches_and_resets() {
 }
 
 #[tokio::test]
+async fn the_model_command_takes_an_allowed_name_with_spaces() {
+    let named = ["scripted/Big Model", "scripted/Big Model high"];
+    let rt = runtime_with(scripted(vec![]), agent().switchable_models(named), None).await;
+    let id = InstanceId::new("assistant", "alice");
+    for (typed, model, effort) in [
+        ("scripted/Big Model", "Big Model", json!(null)),
+        ("scripted/Big Model  low", "Big Model", json!("low")),
+        ("scripted/Big Model high", "Big Model high", json!(null)),
+        (
+            " scripted/Big Model high low ",
+            "Big Model high",
+            json!("low"),
+        ),
+        ("small high", "small", json!("high")),
+    ] {
+        let switched = rt
+            .invoke_command(&id, "model", json!({"model": typed}))
+            .await
+            .unwrap();
+        let current = &switched.result["current"];
+        assert_eq!(current["model"], model, "{typed}");
+        assert_eq!(current["reasoning_effort"], effort, "{typed}");
+    }
+    let refused = rt
+        .invoke_command(&id, "model", json!({"model": "scripted/Other Big Model"}))
+        .await
+        .unwrap_err();
+    assert!(refused.to_string().contains("takes a model"), "{refused}");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn thousands_of_models_are_switchable_without_repeats() {
+    let names = (0..30_000).map(|n| format!("scripted/model-{}", n % 20_000));
+    let begun = std::time::Instant::now();
+    let rt = runtime_with(scripted(vec![]), agent().switchable_models(names), None).await;
+    let id = InstanceId::new("assistant", "alice");
+    let status = rt.model_status(&id).await.unwrap();
+    assert_eq!(status.allowed.len(), 20_002);
+    assert_eq!(status.allowed[2].model, "model-0");
+    let switched = rt
+        .switch_model(&id, "scripted/model-19999", None)
+        .await
+        .unwrap();
+    assert_eq!(switched.current.model, "model-19999");
+    assert!(begun.elapsed() < Duration::from_secs(20));
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_suspended_session_cannot_switch() {
     let provider = scripted(vec![vec![
         ProviderEvent::ToolCallReady {

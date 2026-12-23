@@ -108,6 +108,9 @@ impl<W: Write> Ui<W> {
         current: Option<&str>,
     ) -> bool {
         if self.open_selector(command, current) {
+            if command == "model" {
+                self.say_unavailable();
+            }
             return true;
         }
         if command == "effort" {
@@ -116,6 +119,13 @@ impl<W: Write> Ui<W> {
             return true;
         }
         false
+    }
+
+    /// Says, once for each time the list was read, why `/model` may lack models.
+    pub(super) fn say_unavailable(&mut self) {
+        for failed in std::mem::take(&mut self.unavailable) {
+            self.say(failed.to_string(), Tone::Notice);
+        }
     }
 
     pub(super) fn current_model_name(&self) -> Option<String> {

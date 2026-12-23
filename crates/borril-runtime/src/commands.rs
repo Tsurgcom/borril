@@ -957,17 +957,20 @@ impl BorrilRuntime {
             }
             SessionAction::Model => {
                 let text = args.get("model").and_then(Value::as_str).unwrap_or("");
-                let mut words = text.split_whitespace();
-                let name = words.next();
-                let effort = match args.get("effort").and_then(Value::as_str) {
-                    Some(effort) => Some(effort),
-                    None => words.next(),
+                let allowed = if text.trim().contains(char::is_whitespace) {
+                    self.model_status(instance_id).await?.allowed
+                } else {
+                    Vec::new()
                 };
-                if words.next().is_some() {
-                    return Err(RuntimeError::Validation(
-                        "/model takes a model and an optional reasoning effort".into(),
-                    ));
-                }
+                let given = args.get("effort").and_then(Value::as_str);
+                let (name, effort) = crate::models::model_and_effort(text, &allowed)
+                    .filter(|(_, effort)| given.is_none() || effort.is_none())
+                    .ok_or_else(|| {
+                        RuntimeError::Validation(
+                            "/model takes a model and an optional reasoning effort".into(),
+                        )
+                    })?;
+                let effort = given.or(effort);
                 let confirm: Option<crate::Confirmation> = match args.get("confirm") {
                     None | Some(Value::Null) => None,
                     Some(v) => Some(serde_json::from_value(v.clone()).map_err(|e| {

@@ -2,13 +2,13 @@ use crate::catalog::{DEFAULT_OPENAI_BASE_URL, ModelCatalog, ModelInfo};
 use crate::http_common::{
     HttpTransportConfig, MAX_AUDIO_BYTES, MAX_IMAGE_BYTES, OpenAiUsageFields, PreparedAudio,
     PreparedImage, RedactedBodyKeys, RedactedHeaders, RedactedSecret, SseDialectHandler,
-    StreamControl, build_auth_header_value, build_http_client_or_default, build_sse_headers,
-    classify_http_error, classify_stream_error, drive_sse_stream, endpoint_url, env_non_empty,
-    format_value_text, images_for_model, new_tool_call_id, parse_tool_arguments,
-    prepare_audio_block, prepare_image_block, prepare_strict_json_schema,
-    prompt_cache_key_for_retention, render_compaction_summary, render_fragment_text,
-    render_layer1_system, render_layer2_epoch, required_env_non_empty, response_error_parts,
-    send_post_json, send_post_json_checked,
+    StreamControl, build_auth_header_value, build_sse_headers, classify_http_error,
+    classify_stream_error, drive_sse_stream, endpoint_url, env_non_empty, format_value_text,
+    images_for_model, new_tool_call_id, parse_tool_arguments, prepare_audio_block,
+    prepare_image_block, prepare_strict_json_schema, prompt_cache_key_for_retention,
+    provider_http_client, render_compaction_summary, render_fragment_text, render_layer1_system,
+    render_layer2_epoch, required_env_non_empty, response_error_parts, send_post_json,
+    send_post_json_checked,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -98,7 +98,7 @@ impl OpenAiResponsesProvider {
     }
 
     pub fn with_catalog(config: OpenAiResponsesConfig, catalog: ModelCatalog) -> Self {
-        let client = build_http_client_or_default(&config.transport);
+        let client = provider_http_client(&config.transport, &config.base_url);
         Self {
             config,
             client,

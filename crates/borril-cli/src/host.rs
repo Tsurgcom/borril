@@ -3,6 +3,7 @@ use crate::link::{
     Backend, OpenFailure, Opened, Remote, check_attached, held_by_another, open_or_attach_opt,
     terminal_label,
 };
+use crate::shell_keys::ShellKeys;
 use crate::ui::{HostLink, Ready};
 use borril_runtime::BorrilRuntime;
 use borrild::launch::DaemonOptions;
@@ -109,6 +110,8 @@ pub struct Opening {
     pub who: Option<Who>,
     /// Fails at once when another process holds the database, instead of attaching to it.
     pub alone: bool,
+    /// The provider keys of the shell, for provider-soup alone.
+    pub keys: ShellKeys,
 }
 
 /// Serves one host over a byte stream: reads its handshake, starts the daemon in this
@@ -120,7 +123,7 @@ pub struct Opening {
 pub async fn serve_host<R, W>(
     reader: R,
     writer: W,
-    Opening { who, alone }: Opening,
+    Opening { who, alone, keys }: Opening,
     output: mpsc::UnboundedSender<String>,
     shutdown: CancellationToken,
     ready: oneshot::Sender<Result<Ready, String>>,
@@ -183,13 +186,14 @@ pub async fn serve_host<R, W>(
         let args = daemon_args.clone();
         let read_only = !who.writable;
         let output = output.clone();
+        let keys = keys.clone();
         async move {
             let opts = daemon_options(args).map_err(Box::<dyn std::error::Error>::from)?;
             if read_only {
                 crate::connect::launch_read_only(opts).await
             } else {
                 let report = |line| drop(output.send(line));
-                crate::connect::launch_with_store(opts, report).await
+                crate::connect::launch_with_store(opts, &keys, report).await
             }
         }
     };
@@ -735,7 +739,11 @@ impl AgentHost {
     ///
     /// Returns a message if the interpreter cannot be started, or if Node.js is too old or
     /// finds no SDK for the file.
-    pub async fn spawn(target: &HostTarget, alone: bool) -> Result<(Self, HostLink), String> {
+    pub async fn spawn(
+        target: &HostTarget,
+        alone: bool,
+        keys: &ShellKeys,
+    ) -> Result<(Self, HostLink), String> {
         let mut command = host_command(&target.interpreter, &target.target, alone).await?;
         command
             .arg(&target.target)
@@ -780,6 +788,7 @@ impl AgentHost {
             Opening {
                 who: target.who.clone(),
                 alone,
+                keys: keys.clone(),
             },
             reports,
             shutdown.clone(),
@@ -847,7 +856,11 @@ fn wire_writer(fd: i32) -> std::io::Result<WireWriter> {
 /// # Errors
 ///
 /// Returns an error if either descriptor cannot be adopted.
-pub fn attach(read_fd: i32, write_fd: i32) -> std::io::Result<(HostLink, CancellationToken)> {
+pub fn attach(
+    read_fd: i32,
+    write_fd: i32,
+    keys: &ShellKeys,
+) -> std::io::Result<(HostLink, CancellationToken)> {
     if read_fd == write_fd {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -863,7 +876,10 @@ pub fn attach(read_fd: i32, write_fd: i32) -> std::io::Result<(HostLink, Cancell
     tokio::spawn(serve_host(
         reader,
         writer,
-        Opening::default(),
+        Opening {
+            keys: keys.clone(),
+            ..Opening::default()
+        },
         reports,
         shutdown.clone(),
         ready_tx,
@@ -1025,7 +1041,7 @@ mod tests {
             reader.read_to_string(&mut text).await.unwrap();
             assert_eq!(text, "frame");
         }
-        assert!(attach(7, 7).is_err());
+        assert!(attach(7, 7, &ShellKeys::default()).is_err());
     }
 
     #[test]

@@ -10,8 +10,11 @@ use borril_agent::hooks::HookNotices;
 use borril_cli::link::Backend;
 use borril_cli::mention::SecretFiles;
 use borril_cli::sanitize::clean_line;
+use borril_cli::shell_keys::ShellKeys;
+use borril_cli::soup;
 use borril_cli::theme::Theme;
 use borril_cli::ui::{AcceptEdits, Ready, Update};
+use borril_providers::CatalogDocument;
 use borril_runtime::config_file::ConfigMcpServer;
 use borril_runtime::{BorrilRuntime, ConfigFile};
 use borrild::launch::{DaemonOptions, Prepared};
@@ -33,10 +36,12 @@ type Stamp = Vec<(PathBuf, Option<SystemTime>, u64)>;
 #[derive(Clone)]
 pub(super) struct Settings {
     coding: Option<(Box<Coding>, StoreLocation)>,
+    personal: Option<String>,
     configured_model: String,
     edits: Option<AcceptEdits>,
     theme_flag: Option<String>,
     updates: UnboundedSender<Update>,
+    keys: ShellKeys,
 }
 
 /// Stops keeping the settings in step when dropped.
@@ -58,6 +63,7 @@ impl Settings {
         edits: Option<AcceptEdits>,
         theme_flag: Option<String>,
         updates: UnboundedSender<Update>,
+        keys: ShellKeys,
     ) -> Self {
         let coding = match (target, started) {
             (Target::Coding(coding), Started::Local(launched, _)) => {
@@ -65,12 +71,18 @@ impl Settings {
             }
             _ => None,
         };
+        let personal = match target {
+            Target::Personal { model, .. } => Some(model.clone()),
+            _ => None,
+        };
         Self {
             coding,
+            personal,
             configured_model,
             edits,
             theme_flag,
             updates,
+            keys,
         }
     }
 
@@ -97,6 +109,7 @@ impl Settings {
                 .map(|dir| dir.join(borril_runtime::paths::CONFIG_FILE))
         }));
         paths.extend(borril_cli::credentials::file_path(env_var));
+        paths.extend(soup::models_path(env_var));
         if let Some((coding, _)) = &self.coding {
             let user = user_config_dir(env_var);
             let project = coding.root.join(borril_agent::extensions::PROJECT_DIR);
@@ -120,6 +133,7 @@ struct Live {
 struct Seen {
     prepared: Prepared,
     given: GivenCredentials,
+    soup: Option<CatalogDocument>,
     mcp: Vec<ConfigMcpServer>,
     extensions: Stamp,
 }
@@ -215,6 +229,7 @@ impl Live {
             .collect();
         Ok(Seen {
             prepared,
+            soup: soup::layer(&loaded.given, env_var),
             given: loaded.given,
             mcp,
             extensions: stamped(&folders).await,
@@ -272,13 +287,25 @@ impl Live {
             file.apply_catalog(runtime.catalog())
                 .map_err(|e| e.to_string())?;
         }
-        if catalog_changed || new.given != old.given {
+        let soup_changed = new.soup != old.soup;
+        if soup_changed && let Some(doc) = &new.soup {
+            runtime.catalog().merge_document(doc);
+        }
+        let providers_changed = catalog_changed || soup_changed || new.given != old.given;
+        if providers_changed {
             for (id, _) in old.given.keys() {
                 if new.given.key(id).is_none() {
                     lines.push(format!(
                         "⚠ {id} was disconnected; this agent keeps its key until it ends"
                     ));
                 }
+            }
+            let soup_url = new.given.base_url(soup::PROVIDER);
+            if soup_url.is_none() && old.given.base_url(soup::PROVIDER).is_some() {
+                lines.push(
+                    "⚠ provider-soup was disconnected; this agent keeps using it until it ends"
+                        .into(),
+                );
             }
             borril_cli::connect::guard_keys(runtime, &new.given);
             borrild::launch::register_providers(
@@ -287,6 +314,9 @@ impl Live {
                 &ProviderCredentials::Given(new.given.clone()),
             )
             .await;
+            if soup_url.is_some() && soup_url != old.given.base_url(soup::PROVIDER) {
+                soup::install(runtime, &new.given, &self.settings.keys).await;
+            }
             what.push("providers".to_string());
         }
         if let Some(coding) = &coding {
@@ -298,6 +328,7 @@ impl Live {
                     mcp: old.mcp.clone(),
                     extensions: old.extensions.clone(),
                     given: new.given,
+                    soup: new.soup,
                 });
                 return Err(super::missing_credentials_message(provider, &coding.model));
             }
@@ -316,6 +347,13 @@ impl Live {
         }
 
         let Some(coding) = coding else {
+            if providers_changed && let Some(model) = &self.settings.personal {
+                let agent = super::personal_agent(runtime, model);
+                runtime
+                    .register_agent(agent)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             if rules_changed {
                 runtime.set_developer_permission_rules(rules_of(file));
             }

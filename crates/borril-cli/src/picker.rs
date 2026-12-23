@@ -15,7 +15,8 @@ const HELP: &str = "↑↓ move · Enter select · Esc cancel";
 /// One choice of a [`Picker`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Item {
-    /// The heading it is listed under. Items of one group must follow each other.
+    /// The heading it is listed under, or empty for none. Items of one group must follow each
+    /// other.
     pub group: String,
     /// What it is called.
     pub name: String,
@@ -204,9 +205,12 @@ impl Picker {
             });
         }
         let matches = self.matches();
+        let aligned = |item: &&Item| {
+            !(shown_id(item).is_empty() && item.done.is_empty() && item.detail.is_empty())
+        };
         let widest = |text: fn(&Item) -> &str| {
-            let widths = self.items.iter().map(|item| width(text(item)));
-            widths.max().unwrap_or(0)
+            let rows = self.items.iter().filter(aligned);
+            rows.map(|item| width(text(item))).max().unwrap_or(0)
         };
         let (names, ids) = (widest(|item| &item.name), widest(shown_id));
         let mut body = Vec::new();
@@ -217,7 +221,9 @@ impl Picker {
             if item.group != group {
                 group = &item.group;
                 body.push(Vec::new());
-                body.push(vec![Span::new(group, muted)]);
+                if !group.is_empty() {
+                    body.push(vec![Span::new(group, muted)]);
+                }
             } else if body.is_empty() {
                 body.push(Vec::new());
             }
@@ -408,6 +414,29 @@ mod tests {
                 "  OpenAI",
                 "",
                 HELP,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_long_choice_without_a_group_or_details_leaves_the_columns_alone() {
+        let long = "Something longer than any provider's name";
+        let items = vec![
+            item("Needs a key", "Anthropic", "claude", ""),
+            item("Needs a key", "Groq", "gq", ""),
+            item("", long, long, ""),
+        ];
+        let rows = shown(&Picker::new("Choose", items, 0, false), 60, 30);
+        assert_eq!(
+            rows[..7],
+            [
+                "Choose",
+                "",
+                "Needs a key",
+                "❯ Anthropic  claude",
+                "  Groq       gq",
+                "",
+                "  Something longer than any provider's name",
             ]
         );
     }

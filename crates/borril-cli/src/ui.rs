@@ -68,6 +68,8 @@ struct Ui<W: Write> {
     session: Option<Link>,
     commands: Vec<CommandInfo>,
     model_status: Option<ModelStatus>,
+    /// The providers of provider-soup whose models `/model` may lack.
+    unavailable: Vec<crate::soup::Unavailable>,
     pending: VecDeque<Action>,
     mode: Mode,
     events: Option<BoxStream<'static, AgentEvent>>,
@@ -130,6 +132,7 @@ impl<W: Write> Ui<W> {
             session: None,
             commands: Vec::new(),
             model_status: None,
+            unavailable: Vec::new(),
             pending: VecDeque::new(),
             mode: Mode::Normal,
             events: None,

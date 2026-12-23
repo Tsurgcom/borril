@@ -9,6 +9,8 @@ Store the API key of a model provider before you use the `borril` command:
 borril connect openai
 ```
 
+Without a provider, `borril connect` shows a list to choose from. That needs a terminal; elsewhere it exits with status 2.
+
 The CLI reads provider keys only from this credential store, never from environment variables such as `OPENAI_API_KEY`.
 
 The key is read from standard input as one line, and in a terminal it is not echoed.
@@ -39,6 +41,46 @@ An empty answer stores the catalog's default URL. The URL must start with `http:
 
 Borril refuses anything else without repeating it, so a key pasted at this prompt by mistake is neither stored nor shown.
 
+## More providers with provider-soup
+
+`provider-soup` is a separate program that gives Borril the models of many more providers. Build it in a checkout of the Borril repository:
+
+```bash
+cargo install --path provider-soup
+```
+
+Then run `borril connect` and choose **Connect more providers via provider-soup**, the last entry, or go straight to it:
+
+```bash
+borril connect soup
+```
+
+1. Choose a provider.
+2. `provider-soup` asks for its key and stores it. Borril never sees that key.
+3. Choose a model. Borril prints how to start with it.
+
+The models are named `soup/PROVIDER/MODEL`:
+
+```bash
+borril agent --model soup/cerebras/gpt-oss-120b
+```
+
+When a session or a run uses such a model and `provider-soup` isn't running, Borril starts it, also in the middle of a session, and says why if it can't. Borril doesn't stop it afterwards; `provider-soup stop` does.
+
+Provider keys in your environment, such as `OPENAI_API_KEY`, are passed to `provider-soup` when Borril starts it, so it can use them. Agent commands and other programs Borril starts don't get them.
+
+A model has a price only when the [model catalog](/docs/reference/model-catalog) lists it under the same provider. Without one, `borril` can't count what it costs, and the [production profile](/docs/guides/production) doesn't offer it.
+
+When `provider-soup` can't reach a provider to list its models, Borril keeps the ones it knew, and `/connect` and `/model` say that some may be missing and why.
+
+If `provider-soup` stops offering the model you chose for a conversation, the terminal says which model the conversation uses instead. A one-turn run exits with status 2 and sends nothing.
+
+`borril connect --remove soup` removes `provider-soup` and its models from Borril. A session that is already open keeps using it until it ends. The keys stay in `provider-soup` until you run `provider-soup disconnect PROVIDER`.
+
+<Callout type="warn">
+Borril masks its own keys in what agent commands print, but not the keys stored in `provider-soup`, because it never reads them. Agent tools can't open the file that holds them. With the [sandbox](/docs/cli/coding-agent#the-sandbox) off, a command could still find such a key another way and show it to the model.
+</Callout>
+
 ## Listing and removing keys
 
 ```bash
@@ -52,7 +94,7 @@ borril connect --remove openai
 
 | Option | Description |
 | --- | --- |
-| `PROVIDER` | The provider id from the [model catalog](/docs/reference/model-catalog), such as `anthropic`, `openai` or `openrouter`. |
+| `PROVIDER` | The provider id from the [model catalog](/docs/reference/model-catalog), such as `anthropic`, `openai` or `openrouter`, or `soup` for `provider-soup`. |
 | `--list` | List the providers, whether each has a key and in which store. Values are never shown. |
 | `--remove PROVIDER` | Delete the stored key or base URL of a provider. When the keychain entry can't be deleted, Borril keeps track of it and says so; run `--remove` again to retry. |
 | `--base-url URL` | Store the base URL of a local provider in place of a key. `ollama`, `llama_cpp` and `vllm` take a base URL; a provider that needs a key refuses it. |
@@ -74,7 +116,7 @@ Choose the store yourself with one of these:
 
 ## In the terminal
 
-Type `/connect` in `borril agent`, `borril chat` or `borril repl` to add a key without leaving the session. Choose a provider with the arrow keys or by typing part of its name, then enter the key, which is not shown. Providers you have set up already are listed first.
+Type `/connect` in `borril agent`, `borril chat` or `borril repl` to add a key without leaving the session. Choose a provider with the arrow keys or by typing part of its name, then enter the key, which is not shown. Providers you have set up already are listed first, and `provider-soup` last. With `provider-soup`, the session switches to the model you choose.
 
 Borril stores the key, registers the provider for the running session and, if the current model has no credentials, switches to one of the provider's models.
 

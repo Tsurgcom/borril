@@ -5,8 +5,10 @@ use crate::credentials::{Credentials, Loaded, Removal, StoreKind, check_base_url
 use crate::graphemes;
 use crate::picker::{self, Item, Picker};
 use crate::sanitize::clean_line;
+use crate::shell_keys::ShellKeys;
+use crate::soup;
 use crate::theme::{THEME_ENV, Theme, config_ui, resolve_theme};
-use borril_providers::{ModelCatalog, ModelProvider, ProviderInfo, build_provider};
+use borril_providers::{ModelCatalog, ModelProvider, ProviderApi, ProviderInfo, build_provider};
 use borril_runtime::BorrilRuntime;
 use borrild::{GivenCredentials, ProviderCredentials};
 use std::io::{BufRead, IsTerminal, Write};
@@ -17,7 +19,8 @@ use std::sync::Arc;
 pub const IGNORED_ENV: &str = "BORRIL_IGNORED_KEY_ENVS";
 
 /// The catalog the CLI's runtime starts with: the built-in one, what `borril models update`
-/// downloaded, `BORRIL_MODELS` files and the user's config file.
+/// downloaded, `BORRIL_MODELS` files, the user's config file and the stored models of
+/// provider-soup.
 ///
 /// # Errors
 ///
@@ -26,9 +29,12 @@ pub fn cli_catalog(var: impl Fn(&str) -> Option<String>) -> Result<ModelCatalog,
     let (catalog, _) = ModelCatalog::from_env_with_update(
         borril_runtime::paths::models_update_path(&var).as_deref(),
     );
-    if let Some(path) = borril_runtime::paths::user_config_file(var) {
+    if let Some(path) = borril_runtime::paths::user_config_file(&var) {
         let file = borril_runtime::ConfigFile::load(&path).map_err(|e| e.to_string())?;
         file.apply_catalog(&catalog).map_err(|e| e.to_string())?;
+    }
+    if let Some(doc) = soup::stored(&var) {
+        catalog.merge_document(&doc);
     }
     Ok(catalog)
 }
@@ -184,9 +190,11 @@ fn echo_change(text: &str, before: usize) -> String {
 pub struct Connected {
     /// The provider id.
     pub provider: String,
-    key: Option<String>,
+    pub(crate) key: Option<String>,
     /// Its base URL, for a local provider.
     pub base_url: Option<String>,
+    /// The model of it the person chose, as `provider/model`.
+    pub model: Option<String>,
 }
 
 impl std::fmt::Debug for Connected {
@@ -195,6 +203,7 @@ impl std::fmt::Debug for Connected {
             .field("provider", &self.provider)
             .field("key", &self.key.as_ref().map(|_| "***"))
             .field("base_url", &self.base_url)
+            .field("model", &self.model)
             .finish()
     }
 }
@@ -217,6 +226,7 @@ pub fn store(
         provider: info.id.clone(),
         key: None,
         base_url: None,
+        model: None,
     };
     if let Some(url) = base_url.map(str::trim).filter(|u| !u.is_empty()) {
         creds.save_base_url(&info.id, url)?;
@@ -259,7 +269,7 @@ fn type_provider(providers: &[ProviderInfo]) -> Option<ProviderInfo> {
     }
 }
 
-fn ui_theme() -> Theme {
+pub(crate) fn ui_theme() -> Theme {
     let var = |name: &str| std::env::var(name).ok();
     let config = borril_runtime::paths::user_config_file(var)
         .and_then(|path| borril_runtime::ConfigFile::load(&path).ok())
@@ -294,7 +304,38 @@ fn shown_url(url: &str) -> String {
     clean_line(&borril_kernel::mask_text(url))
 }
 
+fn soup_entry() -> ProviderInfo {
+    ProviderInfo {
+        id: soup::PROVIDER.into(),
+        name: Some(soup::ENTRY.into()),
+        api: ProviderApi::OpenAiChat,
+        base_url: String::new(),
+        base_url_env: Vec::new(),
+        api_key_env: Vec::new(),
+        headers: Default::default(),
+        options: Default::default(),
+        model_defaults: None,
+        models: Default::default(),
+    }
+}
+
+fn offered_providers(catalog: &ModelCatalog, suggested: Option<&str>) -> Vec<ProviderInfo> {
+    let mut providers = catalog.providers();
+    providers.retain(|info| info.id != soup::PROVIDER);
+    providers.sort_by_key(|info| info.id.clone());
+    providers.push(soup_entry());
+    providers.sort_by_key(|info| Some(info.id.as_str()) != suggested);
+    providers
+}
+
 fn provider_item(info: &ProviderInfo, given: &GivenCredentials) -> Item {
+    if info.id == soup::PROVIDER {
+        return Item {
+            name: soup::ENTRY.into(),
+            id: soup::ENTRY.into(),
+            ..Item::default()
+        };
+    }
     let url = given.base_url(&info.id).map(shown_url);
     let done = match (given.key(&info.id).is_some(), &url) {
         (true, Some(url)) => format!("key stored · {url}"),
@@ -321,12 +362,11 @@ fn provider_item(info: &ProviderInfo, given: &GivenCredentials) -> Item {
     }
 }
 
-fn pick_provider(
+fn provider_rows(
     providers: Vec<ProviderInfo>,
     given: &GivenCredentials,
-    suggested: Option<&str>,
-) -> Result<Option<ProviderInfo>, String> {
-    const GROUPS: [&str; 3] = ["Ready to use", "Needs an API key", "Local servers"];
+) -> Vec<(Item, ProviderInfo)> {
+    const GROUPS: [&str; 4] = ["Ready to use", "Needs an API key", "Local servers", ""];
     let mut rows: Vec<(Item, ProviderInfo)> = providers
         .into_iter()
         .map(|info| (provider_item(&info, given), info))
@@ -335,6 +375,15 @@ fn pick_provider(
         let group = GROUPS.iter().position(|group| *group == item.group);
         (group, item.name.to_lowercase())
     });
+    rows
+}
+
+fn pick_provider(
+    providers: Vec<ProviderInfo>,
+    given: &GivenCredentials,
+    suggested: Option<&str>,
+) -> Result<Option<ProviderInfo>, String> {
+    let mut rows = provider_rows(providers, given);
     let start = rows
         .iter()
         .position(|(_, info)| Some(info.id.as_str()) == suggested)
@@ -355,7 +404,8 @@ pub enum WhenReady {
 }
 
 /// Asks, on the terminal, which provider to set up and for its key or base URL, then stores
-/// it. The cursor starts on `suggested`. Returns `None` when the person cancels.
+/// it. The last choice leads to the providers of provider-soup, see [`soup::setup`]. The
+/// cursor starts on `suggested`. Returns `None` when the person cancels.
 ///
 /// # Errors
 ///
@@ -365,13 +415,10 @@ pub fn setup_interactive(
     creds: &Credentials,
     suggested: Option<&str>,
     when_ready: WhenReady,
+    access: &soup::Access,
 ) -> Result<Option<Connected>, String> {
     let loaded = creds.load()?;
-    let mut providers = catalog.providers();
-    providers.sort_by_key(|info| (Some(info.id.as_str()) != suggested, info.id.clone()));
-    if providers.is_empty() {
-        return Err("the model catalog has no providers".into());
-    }
+    let providers = offered_providers(catalog, suggested);
     let mut err = std::io::stderr();
     let picked = if picker::available() {
         pick_provider(providers, &loaded.given, suggested)?
@@ -381,11 +428,15 @@ pub fn setup_interactive(
     let Some(info) = picked else {
         return Ok(None);
     };
+    if info.id == soup::PROVIDER {
+        return soup::setup(catalog, creds, when_ready, access);
+    }
     if when_ready == WhenReady::Use && provider_ready(&info, &loaded.given) {
         return Ok(Some(Connected {
             provider: info.id,
             key: None,
             base_url: None,
+            model: None,
         }));
     }
     let replaces = if loaded.given.key(&info.id).is_some() {
@@ -439,12 +490,21 @@ pub fn setup_interactive(
 }
 
 /// Registers the provider `connected` set up on a running runtime and records its key as a
-/// secret, so tools mask it and a call that would send it asks a person first.
+/// secret, so tools mask it and a call that would send it asks a person first. Only
+/// provider-soup gets `keys`.
 ///
 /// # Errors
 ///
 /// Returns why the provider could not be built.
-pub async fn apply(runtime: &BorrilRuntime, connected: &Connected) -> Result<(), String> {
+pub async fn apply(
+    runtime: &BorrilRuntime,
+    connected: &Connected,
+    keys: &ShellKeys,
+) -> Result<(), String> {
+    if connected.provider == soup::PROVIDER {
+        let url = connected.base_url.as_deref().unwrap_or_default();
+        return soup::register(runtime, url, keys).await;
+    }
     let catalog = runtime.catalog();
     let mut info = catalog
         .provider(&connected.provider)
@@ -465,6 +525,37 @@ pub async fn apply(runtime: &BorrilRuntime, connected: &Connected) -> Result<(),
             .map_err(|e| e.to_string())?;
     runtime.register_provider(provider).await;
     Ok(())
+}
+
+/// `text` as one word of a shell command, quoted when the shell would read it as more.
+pub fn shell_word(text: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-:@%+,".contains(c);
+    if !text.is_empty() && !text.starts_with('-') && text.chars().all(plain) {
+        return text.to_string();
+    }
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// What connecting provider-soup needs to know, with the profile the user's config file and
+/// environment choose.
+///
+/// # Errors
+///
+/// Returns why the config file could not be read or that it names no profile.
+pub fn access(
+    keys: &ShellKeys,
+    var: impl Fn(&str) -> Option<String>,
+) -> Result<soup::Access, String> {
+    let file = borril_runtime::paths::user_config_file(&var)
+        .map(|path| borril_runtime::ConfigFile::load(&path))
+        .transpose()
+        .map_err(|e| e.to_string())?;
+    let (profile, _) = borril_runtime::config_file::resolve_profile(None, file.as_ref())
+        .map_err(|e| e.to_string())?;
+    Ok(soup::Access {
+        keys: keys.clone(),
+        production: profile == borril_runtime::Profile::Production,
+    })
 }
 
 /// Records every stored key as a secret of `runtime`.
@@ -534,7 +625,10 @@ fn classify_secret_input(result: std::io::Result<String>) -> Result<Option<Strin
 /// # Errors
 ///
 /// Returns the message to print and the exit status.
-pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String, u8)> {
+pub fn command(
+    args: &crate::cli::ConnectArgs,
+    keys: &ShellKeys,
+) -> Result<Option<String>, (String, u8)> {
     let usage = |e: String| (clean_line(&e), 2);
     let failed = |e: String| (clean_line(&e), 1);
     let creds = Credentials::from_env(|n| std::env::var(n).ok()).map_err(usage)?;
@@ -546,6 +640,19 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
     }
     if let Some(provider) = &args.remove {
         let shown = clean_line(provider);
+        if provider == soup::PROVIDER {
+            let stored = creds.remove(provider).map_err(failed)? != Removal::Nothing;
+            let listed = soup::forget(|n| std::env::var(n).ok()).map_err(failed)?;
+            return Ok(Some(if stored || listed {
+                format!(
+                    "removed {0} from Borril; it still has its providers' keys, and \
+                     `{0} disconnect PROVIDER` forgets one",
+                    soup::PROGRAM
+                )
+            } else {
+                format!("nothing was stored for {shown}")
+            }));
+        }
         return match creds.remove(provider).map_err(failed)? {
             Removal::Removed => Ok(Some(format!("removed the credentials of {shown}"))),
             Removal::Nothing => Ok(Some(format!("nothing was stored for {shown}"))),
@@ -561,6 +668,48 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
                 1,
             )),
         };
+    }
+    let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let access = access(keys, |n| std::env::var(n).ok()).map_err(usage)?;
+    let connected = match args.provider.as_deref() {
+        Some(soup::PROVIDER) if args.base_url.is_some() || args.store.is_some() => {
+            return Err(usage(format!(
+                "{} keeps its own keys and says where it runs, so it takes no --base-url or \
+                 --store",
+                soup::PROGRAM
+            )));
+        }
+        Some(soup::PROVIDER) if !terminal => {
+            return Err(usage(format!(
+                "`borril connect {}` asks which provider and model to use, so it needs a terminal",
+                soup::PROVIDER
+            )));
+        }
+        Some(soup::PROVIDER) => {
+            Some(soup::setup(&catalog, &creds, WhenReady::Replace, &access).map_err(failed)?)
+        }
+        Some(_) => None,
+        None if terminal && args.base_url.is_none() && args.store.is_none() => {
+            let connected = setup_interactive(&catalog, &creds, None, WhenReady::Replace, &access);
+            Some(connected.map_err(failed)?)
+        }
+        None => {
+            return Err(usage(
+                "name a provider, such as `borril connect openai`; `borril connect --list` \
+                 shows them"
+                    .into(),
+            ));
+        }
+    };
+    if let Some(connected) = connected {
+        return Ok(connected.filter(|c| c.provider == soup::PROVIDER).map(|c| {
+            let model = c
+                .model
+                .as_deref()
+                .map(|model| shell_word(&clean_line(model)));
+            let model = model.unwrap_or_else(|| format!("{}/PROVIDER/MODEL", soup::PROVIDER));
+            format!("connected; use it with: borril agent --model {model}")
+        }));
     }
     let provider = args.provider.as_deref().unwrap_or_default();
     let shown = clean_line(provider);
@@ -719,10 +868,11 @@ fn list(catalog: &ModelCatalog, creds: &Credentials, loaded: &Loaded) -> String 
 /// Returns why the store could not be read or the runtime could not start.
 pub async fn launch_with_store(
     opts: borrild::launch::DaemonOptions,
+    keys: &ShellKeys,
     report: impl Fn(String),
 ) -> Result<borrild::launch::Launched, Box<dyn std::error::Error>> {
     let loaded = tokio::task::spawn_blocking(load_for_runtime).await??;
-    let launched = launch_with_loaded(opts, &loaded).await?;
+    let launched = launch_with_loaded(opts, &loaded, keys).await?;
     for problem in &loaded.problems {
         report(format!("borril: {problem}"));
     }
@@ -739,13 +889,20 @@ pub async fn launch_read_only(
     mut opts: borrild::launch::DaemonOptions,
 ) -> Result<borrild::launch::Launched, Box<dyn std::error::Error>> {
     opts.config.credentials = ProviderCredentials::Given(GivenCredentials::new());
-    if let Some(file) = crate::credentials::file_path(|n| std::env::var(n).ok()) {
-        opts.builtin_plugins.coding_sealed_paths.push(file);
-    }
+    opts.builtin_plugins
+        .coding_sealed_paths
+        .extend(key_files(|n| std::env::var(n).ok()));
     opts.builtin_plugins
         .coding_sealed_keychain_services
         .push(crate::credentials::SERVICE.to_string());
     borrild::launch::launch_read_only(opts).await
+}
+
+/// The files that hold provider keys, which no tool of an agent may read: Borril's own and
+/// the one of provider-soup.
+pub fn key_files(var: impl Fn(&str) -> Option<String>) -> Vec<std::path::PathBuf> {
+    let files = [crate::credentials::file_path(&var), soup::keys_path(&var)];
+    files.into_iter().flatten().collect()
 }
 
 /// Launches the daemon with credentials the caller already loaded, sealed and masked the
@@ -760,21 +917,25 @@ pub async fn launch_read_only(
 pub async fn launch_with_loaded(
     mut opts: borrild::launch::DaemonOptions,
     loaded: &Loaded,
+    keys: &ShellKeys,
 ) -> Result<borrild::launch::Launched, Box<dyn std::error::Error>> {
     opts.config.credentials = ProviderCredentials::Given(loaded.given.clone());
     if opts.builtin_plugins.python_worker.is_none() {
         opts.builtin_plugins.python_worker = borrild::python_worker_for_this_binary();
     }
-    if let Some(file) = crate::credentials::file_path(|n| std::env::var(n).ok()) {
-        opts.builtin_plugins.coding_sealed_paths.push(file);
-    }
+    opts.builtin_plugins
+        .coding_sealed_paths
+        .extend(key_files(|n| std::env::var(n).ok()));
     opts.builtin_plugins
         .coding_sealed_keychain_services
         .push(crate::credentials::SERVICE.to_string());
-    let launched = borrild::launch::launch(opts)
+    let mut launched = borrild::launch::launch(opts)
         .await
         .map_err(newer_database_hint)?;
     guard_keys(&launched.runtime, &loaded.given);
+    if soup::install(&launched.runtime, &loaded.given, keys).await {
+        launched.env_providers.push(soup::PROVIDER.into());
+    }
     Ok(launched)
 }
 
@@ -807,6 +968,64 @@ mod tests {
             let picked = model_for(&catalog, &info.id).unwrap();
             let name = picked.split_once('/').unwrap().1;
             assert!(!info.models[name].deprecated, "{picked}");
+        }
+    }
+
+    #[test]
+    fn a_printed_model_name_is_one_word_for_the_shell() {
+        for plain in ["soup/router/vendor/large-1.5:free", "a_b@c%d+e,f"] {
+            assert_eq!(shell_word(plain), plain);
+        }
+        for name in [
+            "",
+            "-x",
+            "Big Model",
+            "a;touch /tmp/x",
+            "$(id)`id`",
+            "it's",
+            "a'$(id)'b",
+            "~root",
+            "a\\b\"c",
+        ] {
+            let command = format!("printf %s {}", shell_word(name));
+            let out = std::process::Command::new("sh")
+                .args(["-c", &command])
+                .output()
+                .unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn provider_soup_is_offered_once_and_last_unless_it_is_suggested() {
+        let catalog = ModelCatalog::with_builtin_defaults();
+        let mut connected = soup_entry();
+        connected.base_url = "http://127.0.0.1:8790/v1".into();
+        catalog.upsert_provider(
+            soup::PROVIDER,
+            borril_providers::ProviderPatch {
+                base_url: Some(connected.base_url),
+                ..Default::default()
+            },
+        );
+        let given = GivenCredentials::new();
+        for (suggested, first) in [
+            (None, catalog.providers()[0].id.clone()),
+            (Some("openai"), "openai".into()),
+            (Some(soup::PROVIDER), soup::PROVIDER.into()),
+        ] {
+            let offered = offered_providers(&catalog, suggested);
+            assert_eq!(offered[0].id, first);
+            let rows = provider_rows(offered, &given);
+            assert_eq!(rows.len(), catalog.providers().len());
+            let (item, info) = rows.last().unwrap();
+            assert_eq!(item.name, "Connect more providers via provider-soup");
+            assert_eq!(info.id, soup::PROVIDER);
+            assert!(
+                rows[..rows.len() - 1]
+                    .iter()
+                    .all(|(_, p)| p.id != soup::PROVIDER)
+            );
         }
     }
 

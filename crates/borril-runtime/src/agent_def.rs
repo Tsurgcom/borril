@@ -892,9 +892,14 @@ impl AgentDef {
         let utility = parse_opt_model(self.utility_model)?;
         let fallback = parse_opt_model(self.fallback_model)?;
         let mut switchable: Vec<ModelRef> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for raw in self.switchable_models {
             if let Some(model) = parse_opt_model(Some(raw))?
-                && !switchable.contains(&model)
+                && seen.insert((
+                    model.provider.clone(),
+                    model.model.clone(),
+                    model.reasoning_effort.map(crate::models::effort_name),
+                ))
             {
                 switchable.push(model);
             }

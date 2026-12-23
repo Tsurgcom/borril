@@ -32,6 +32,8 @@ pub mod picker;
 pub mod preview;
 pub mod sanitize;
 pub mod screen;
+pub mod shell_keys;
+pub mod soup;
 pub mod status;
 pub mod terminal;
 pub mod terminfo;

@@ -27,6 +27,8 @@ pub const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
 /// The most bytes read from the body of an error response.
 pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
+const MAX_LIST_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HttpTransportConfig {
     pub connect_timeout: Duration,
@@ -57,6 +59,39 @@ pub fn http_client_builder(cfg: &HttpTransportConfig) -> reqwest::ClientBuilder 
         .tcp_keepalive(cfg.tcp_keepalive)
 }
 
+/// Returns [`http_client_builder`] for requests to `url`, without a proxy when `url` is on this
+/// machine: a proxy cannot reach a server that listens only here, and would see what is sent.
+pub fn http_client_builder_for(cfg: &HttpTransportConfig, url: &str) -> reqwest::ClientBuilder {
+    let builder = http_client_builder(cfg);
+    if is_loopback(url) {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+}
+
+fn is_loopback(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    let address = host.trim_start_matches('[').trim_end_matches(']');
+    match address.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.to_canonical().is_loopback() || ip.is_unspecified(),
+        Err(_) => host == "localhost" || host.ends_with(".localhost"),
+    }
+}
+
+pub(crate) fn provider_http_client(cfg: &HttpTransportConfig, base_url: &str) -> reqwest::Client {
+    if is_loopback(base_url) {
+        http_client_builder_for(cfg, base_url)
+            .build()
+            .unwrap_or_else(|_| build_http_client_or_default(cfg))
+    } else {
+        build_http_client_or_default(cfg)
+    }
+}
+
 pub fn try_build_http_client(cfg: &HttpTransportConfig) -> Result<reqwest::Client, ProviderError> {
     http_client_builder(cfg)
         .build()
@@ -67,6 +102,38 @@ pub fn try_build_http_client(cfg: &HttpTransportConfig) -> Result<reqwest::Clien
 
 pub fn build_http_client_or_default(cfg: &HttpTransportConfig) -> reqwest::Client {
     try_build_http_client(cfg).unwrap_or_else(|_| reqwest::Client::new())
+}
+
+pub(crate) async fn download_text(client: &reqwest::Client, url: &str) -> Result<String, String> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| send_failure(&e))?;
+    let mut body = Vec::new();
+    let mut chunks = response.bytes_stream();
+    while let Some(chunk) = chunks.next().await {
+        body.extend_from_slice(&chunk.map_err(|e| e.to_string())?);
+        if body.len() > MAX_LIST_BYTES {
+            return Err("the list is larger than 64 MB".into());
+        }
+    }
+    String::from_utf8(body).map_err(|e| e.to_string())
+}
+
+/// Returns the JSON a GET request to `url` answers within `patience`.
+///
+/// # Errors
+///
+/// Returns why the server could not be reached or what it answered is not JSON.
+pub async fn get_json(url: &str, patience: Duration) -> Result<Value, String> {
+    let client = http_client_builder_for(&HttpTransportConfig::default(), url)
+        .timeout(patience)
+        .build()
+        .map_err(|e| e.to_string())?;
+    let text = download_text(&client, url).await?;
+    serde_json::from_str(&text).map_err(|e| e.to_string())
 }
 
 fn send_failure(error: &reqwest::Error) -> String {
@@ -2719,6 +2786,32 @@ mod tests {
             "truncated": false,
         });
         assert_eq!(format_value_text(&empty_list), "path: .\n(empty)");
+    }
+
+    #[test]
+    fn addresses_on_this_machine_are_recognised_however_they_are_written() {
+        for url in [
+            "http://127.0.0.1:8790/v1",
+            "http://127.9.9.9",
+            "http://localhost:11434",
+            "http://LOCALHOST./v1",
+            "http://box.localhost/v1",
+            "http://[::1]:8000/v1",
+            "http://[::ffff:127.0.0.1]/v1",
+            "http://0.0.0.0:8080/v1",
+        ] {
+            assert!(super::is_loopback(url), "{url}");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "http://10.0.0.7:11434/v1",
+            "http://localhost.example.com/v1",
+            "http://127.0.0.1.example.com/v1",
+            "http://user:127.0.0.1@example.com/v1",
+            "not a url",
+        ] {
+            assert!(!super::is_loopback(url), "{url}");
+        }
     }
 
     #[tokio::test]

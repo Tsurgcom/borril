@@ -23,6 +23,7 @@ use borril_cli::link::{
 };
 use borril_cli::mention;
 use borril_cli::sanitize::{clean, clean_line, truncate};
+use borril_cli::shell_keys::{Receiver, ShellKeys};
 use borril_cli::status::{dollars, tokens};
 use borril_cli::terminal::{self, RawTerminal};
 use borril_cli::theme::{self, Theme};
@@ -501,6 +502,7 @@ async fn open_local(
     db: Option<String>,
     mode: LocalMode,
     read_only: bool,
+    keys: &ShellKeys,
 ) -> Result<Launched, Box<dyn std::error::Error>> {
     let mut opts = DaemonOptions {
         db: Some(db.unwrap_or_else(|| ":memory:".to_string())),
@@ -513,7 +515,7 @@ async fn open_local(
     if read_only {
         borril_cli::connect::launch_read_only(opts).await
     } else {
-        borril_cli::connect::launch_with_store(opts, |line| eprintln!("{line}")).await
+        borril_cli::connect::launch_with_store(opts, keys, |line| eprintln!("{line}")).await
     }
 }
 
@@ -551,11 +553,12 @@ async fn own_or_attach(
     who: &Who,
     attach: bool,
     coding: Option<&Coding>,
+    keys: &ShellKeys,
 ) -> Result<Result<Launched, (Started, HostLink)>, String> {
     let local_mode = LocalMode::for_coding(coding);
     let read_only = !who.writable;
     if !attach {
-        return match open_local(Some(db.to_string()), local_mode, read_only).await {
+        return match open_local(Some(db.to_string()), local_mode, read_only, keys).await {
             Ok(launched) => Ok(Ok(launched)),
             Err(e) if e.downcast_ref::<borrild::DatabaseHeld>().is_some() => {
                 Err(held_by_another(db).await)
@@ -565,7 +568,7 @@ async fn own_or_attach(
     }
     let label = terminal_label(&who.user);
     match open_or_attach(db, read_only, &label, || {
-        open_local(Some(db.to_string()), local_mode.clone(), read_only)
+        open_local(Some(db.to_string()), local_mode.clone(), read_only, keys)
     })
     .await?
     {
@@ -602,10 +605,15 @@ fn owner(launched: Launched, template_id: String, who: Who) -> (Started, HostLin
     (Started::Local(Box::new(launched), attach), link)
 }
 
-async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostLink), String> {
+async fn start(
+    target: Target,
+    who: Who,
+    attach: bool,
+    keys: &ShellKeys,
+) -> Result<(Started, HostLink), String> {
     match target {
         Target::Hosted(t) => {
-            let (host, link) = AgentHost::spawn(&t, !attach).await?;
+            let (host, link) = AgentHost::spawn(&t, !attach, keys).await?;
             Ok((Started::Hosted(host), link))
         }
         Target::Json { path, model, db } => {
@@ -615,7 +623,7 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
                 agent = agent.model(model);
             }
             let template_id = agent.id().to_string();
-            let launched = match own_or_attach(&db, &template_id, &who, attach, None).await? {
+            let launched = match own_or_attach(&db, &template_id, &who, attach, None, keys).await? {
                 Ok(launched) => launched,
                 Err(attached) => return Ok(attached),
             };
@@ -644,6 +652,7 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
                 &who,
                 attach,
                 Some(&coding),
+                keys,
             )
             .await?
             {
@@ -663,7 +672,7 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
             Ok((started, link))
         }
         Target::Personal { model, db } => {
-            let launched = match own_or_attach(&db, "chat", &who, attach, None).await? {
+            let launched = match own_or_attach(&db, "chat", &who, attach, None, keys).await? {
                 Ok(launched) => launched,
                 Err(attached) => return Ok(attached),
             };
@@ -678,9 +687,7 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
                 Started::Local(Box::new(launched), None).stop().await;
                 return Err(e);
             }
-            let agent = AgentDef::personal("chat")
-                .model(model)
-                .notebook(borril_runtime::NotebookConfig::default());
+            let agent = personal_agent(&launched.runtime, &model);
             if let Err(e) = launched.runtime.register_agent(agent).await {
                 Started::Local(Box::new(launched), None).stop().await;
                 return Err(e.to_string());
@@ -688,6 +695,14 @@ async fn start(target: Target, who: Who, attach: bool) -> Result<(Started, HostL
             Ok(owner(launched, "chat".into(), who))
         }
     }
+}
+
+/// The agent of `borril chat` on `model`, open to every model `runtime` has a provider for.
+fn personal_agent(runtime: &BorrilRuntime, model: &str) -> AgentDef {
+    AgentDef::personal("chat")
+        .model(model)
+        .switchable_models(borril_cli::soup::unpriced_models(runtime))
+        .notebook(borril_runtime::NotebookConfig::default())
 }
 
 fn abstract_bus_warning(address: &str) -> Option<String> {
@@ -708,6 +723,12 @@ fn provider_of(model: &str) -> &str {
 }
 
 fn missing_credentials_message(provider: &str, model: &str) -> String {
+    if provider == borril_cli::soup::PROVIDER {
+        return format!(
+            "{model} comes through provider-soup, which is not connected: run `borril connect \
+             {provider}` in a terminal, or choose another model with --model or BORRIL_MODEL"
+        );
+    }
     format!(
         "no credentials for the {provider:?} provider of {model}: run `borril connect \
          {provider}` to store its API key, or choose another model with --model or \
@@ -778,7 +799,10 @@ async fn ensure_provider(
         return Ok(());
     }
     if writable {
-        if !provider.is_empty() && runtime.catalog().provider(provider).is_none() {
+        if !provider.is_empty()
+            && provider != borril_cli::soup::PROVIDER
+            && runtime.catalog().provider(provider).is_none()
+        {
             return Err(unknown_provider_message(provider, model));
         }
         return Err(missing_credentials_message(provider, model));
@@ -900,14 +924,12 @@ async fn install_coding(
     } else if replaces {
         rt.clear_hooks().await;
     }
-    let checkpoints = match (checkpoints, borril_cli::credentials::file_path(env_var)) {
-        (Some(c), Some(file)) => Some(c.exclude(file)),
-        (c, _) => c,
-    };
+    let key_files = borril_cli::connect::key_files(env_var);
+    let checkpoints = checkpoints.map(|c| key_files.iter().fold(c, |c, file| c.exclude(file)));
     let mut plugin = borril_agent::coding_plugin(&coding.root, &coding.config, checkpoints)
         .seal_keychain_service(borril_cli::credentials::SERVICE)
         .state(coding.state.clone());
-    if let Some(file) = borril_cli::credentials::file_path(env_var) {
+    for file in key_files {
         plugin = plugin.seal_path(file);
     }
     let registered = if replaces {
@@ -917,11 +939,9 @@ async fn install_coding(
     };
     registered.map_err(|e| e.to_string())?;
     let mcp: Vec<String> = mcp.iter().map(|name| format!("mcp-{name}")).collect();
-    let agent = coding.extensions.with_skills(borril_agent::definition(
-        &coding.config,
-        &coding.model,
-        &mcp,
-    ))?;
+    let definition = borril_agent::definition(&coding.config, &coding.model, &mcp)
+        .switchable_models(borril_cli::soup::unpriced_models(rt));
+    let agent = coding.extensions.with_skills(definition)?;
     let mut taken = reserved_commands();
     if has_checkpoints {
         taken.push("checkpoints".into());
@@ -1063,13 +1083,13 @@ async fn sandbox_notice(config: &borril_agent::AgentConfig) -> String {
     }
 }
 
-async fn cmd_agent(args: CodingArgs) -> ExitCode {
-    match agent_command(args).await {
+async fn cmd_agent(args: CodingArgs, keys: &ShellKeys) -> ExitCode {
+    match agent_command(args, keys).await {
         Ok(code) | Err(code) => code,
     }
 }
 
-async fn agent_command(args: CodingArgs) -> Result<ExitCode, ExitCode> {
+async fn agent_command(args: CodingArgs, keys: &ShellKeys) -> Result<ExitCode, ExitCode> {
     let output = output_of(&args.turn);
     let interactive = !is_one_turn(&args.message, &args.turn, output);
     let selected_theme = if interactive {
@@ -1097,7 +1117,7 @@ async fn agent_command(args: CodingArgs) -> Result<ExitCode, ExitCode> {
         for line in &warnings {
             eprintln!("borril: {}", clean_line(line));
         }
-        return Ok(run_one_turn(target, who, args.message, &args.turn, &args.display).await);
+        return Ok(run_one_turn(target, who, args.message, &args.turn, &args.display, keys).await);
     }
     let mut notices = vec![format!(
         "project {}",
@@ -1134,18 +1154,19 @@ async fn agent_command(args: CodingArgs) -> Result<ExitCode, ExitCode> {
             selected_theme,
             "agent".into(),
             banner,
+            keys,
         )
         .await,
     ))
 }
 
-async fn cmd_chat(args: ChatArgs) -> ExitCode {
-    match chat_command(args).await {
+async fn cmd_chat(args: ChatArgs, keys: &ShellKeys) -> ExitCode {
+    match chat_command(args, keys).await {
         Ok(code) | Err(code) => code,
     }
 }
 
-async fn chat_command(args: ChatArgs) -> Result<ExitCode, ExitCode> {
+async fn chat_command(args: ChatArgs, keys: &ShellKeys) -> Result<ExitCode, ExitCode> {
     let output = output_of(&args.turn);
     let interactive = !is_one_turn(&args.message, &args.turn, output);
     let selected_theme = if interactive {
@@ -1162,7 +1183,7 @@ async fn chat_command(args: ChatArgs) -> Result<ExitCode, ExitCode> {
     let who = who_of(&args.who).map_err(|e| turn_error(output, &e))?;
     let target = chat_target(&args, who.writable).map_err(|e| turn_error(output, &e))?;
     if !interactive {
-        return Ok(run_one_turn(target, who, args.message, &args.turn, &args.display).await);
+        return Ok(run_one_turn(target, who, args.message, &args.turn, &args.display, keys).await);
     }
     Ok(exit_code(
         interactive_until_exit(
@@ -1172,6 +1193,7 @@ async fn chat_command(args: ChatArgs) -> Result<ExitCode, ExitCode> {
             selected_theme,
             "chat".into(),
             Banner::default(),
+            keys,
         )
         .await,
     ))
@@ -1194,13 +1216,14 @@ async fn run_one_turn(
     message: Option<String>,
     turn_args: &TurnArgs,
     display: &DisplayArgs,
+    keys: &ShellKeys,
 ) -> ExitCode {
     let output = output_of(turn_args);
     let turn = match OneTurn::new(message, turn_args, display) {
         Ok(turn) => turn,
         Err(e) => return turn_error(output, &e),
     };
-    run_target(target, who, turn).await
+    run_target(target, who, turn, keys).await
 }
 
 #[derive(Clone, Default)]
@@ -1214,6 +1237,7 @@ struct Banner {
     secrets: mention::SecretFiles,
     opened: ui::Opened,
     draft: ui::Draft,
+    keys: ShellKeys,
 }
 
 fn accept_edits_switch(
@@ -1344,15 +1368,18 @@ fn first_run_ask(
     catalog: &borril_providers::ModelCatalog,
     given: &borrild::GivenCredentials,
 ) -> Option<String> {
-    let provider = model.split_once('/').map_or("", |(p, _)| p);
-    let info = catalog.provider(provider)?;
+    let provider = provider_of(model);
+    let Some(info) = catalog.provider(provider) else {
+        return (provider == borril_cli::soup::PROVIDER).then(|| provider.to_string());
+    };
     (!borril_cli::connect::provider_ready(&info, given)).then(|| provider.to_string())
 }
 
-async fn first_run(target: Target) -> Result<Target, String> {
+async fn first_run(target: Target, keys: &ShellKeys) -> Result<Target, String> {
     let Some(model) = first_run_model(&target) else {
         return Ok(target);
     };
+    let keys = keys.clone();
     let switched = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
         let creds = borril_cli::credentials::Credentials::from_env(env_var)?;
         let loaded = creds.load()?;
@@ -1362,23 +1389,30 @@ async fn first_run(target: Target) -> Result<Target, String> {
         };
         eprintln!("{model} needs credentials for {provider}, and none are stored.");
         let suggested = Some(provider.as_str());
-        match setup_interactive(&catalog, &creds, suggested, WhenReady::Use)? {
-            Some(connected) if connected.provider != provider => {
-                let model = borril_cli::connect::model_for(&catalog, &connected.provider);
-                match &model {
-                    Some(model) => eprintln!(
-                        "Using {model} for this run; to keep it, pass --model or set \
-                         BORRIL_MODEL."
-                    ),
-                    None => eprintln!(
-                        "{} lists no models; pick one with --model {}/MODEL.",
-                        connected.provider, connected.provider
-                    ),
-                }
-                Ok(model)
-            }
-            _ => Ok(None),
+        let access = borril_cli::connect::access(&keys, env_var)?;
+        let Some(connected) =
+            setup_interactive(&catalog, &creds, suggested, WhenReady::Use, &access)?
+        else {
+            return Ok(None);
+        };
+        let soup = connected.provider == borril_cli::soup::PROVIDER;
+        if connected.model.is_none() && (soup || connected.provider == provider) {
+            return Ok(None);
         }
+        let model = connected
+            .model
+            .or_else(|| borril_cli::connect::model_for(&catalog, &connected.provider));
+        match &model {
+            Some(model) => eprintln!(
+                "Using {} for this run; to keep it, pass --model or set BORRIL_MODEL.",
+                clean_line(model)
+            ),
+            None => eprintln!(
+                "{} lists no models; pick one with --model {}/MODEL.",
+                connected.provider, connected.provider
+            ),
+        }
+        Ok(model)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -1446,6 +1480,7 @@ async fn interactive_until_exit(
     selected_theme: Theme,
     label: String,
     banner: Banner,
+    keys: &ShellKeys,
 ) -> Result<i32, String> {
     check_read_only_owner_only(&who, &banner.owner_only)?;
     let configured = match &target {
@@ -1465,10 +1500,10 @@ async fn interactive_until_exit(
     loop {
         let begun = async {
             if may_ask && !is_served(&target).await {
-                target = first_run(target.clone()).await?;
+                target = first_run(target.clone(), keys).await?;
                 may_ask = false;
             }
-            start(target.clone(), who.clone(), true).await
+            start(target.clone(), who.clone(), true, keys).await
         };
         let (started, mut link) = tokio::select! {
             begun = begun => begun?,
@@ -1489,6 +1524,7 @@ async fn interactive_until_exit(
             ));
         }
         let mut shown = banner.clone();
+        shown.keys = keys.clone();
         shown.accept_edits = accept_edits_switch(&started, &edits_on, &rules);
         let open = OpenAgent::default();
         let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1500,6 +1536,7 @@ async fn interactive_until_exit(
             shown.accept_edits.clone(),
             display.theme.clone(),
             updates_tx,
+            keys.clone(),
         );
         shown.opened = open.watcher(shell.clone(), settings, banner.project_root.clone());
         let closed = link.closed.clone();
@@ -1672,6 +1709,7 @@ async fn interactive(
         draft: banner.draft,
         capabilities: borril_cli::terminfo::Capabilities::current(),
         tmux: in_tmux,
+        shell_keys: banner.keys,
     };
     let stopped = stopped(Some(hand_off), shell);
     let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;
@@ -1696,7 +1734,7 @@ fn exit_code(code: Result<i32, String>) -> ExitCode {
     }
 }
 
-async fn cmd_repl(args: ReplArgs) -> ExitCode {
+async fn cmd_repl(args: ReplArgs, keys: &ShellKeys) -> ExitCode {
     let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let selected_theme = if terminal {
         match resolve_cli_theme(args.display.theme.as_deref()) {
@@ -1739,19 +1777,20 @@ async fn cmd_repl(args: ReplArgs) -> ExitCode {
         selected_theme,
         label(&args.file),
         Banner::default(),
+        keys,
     )
     .await;
     creation_hint(fresh, &args.file);
     exit_code(code)
 }
 
-async fn cmd_attach(args: AttachArgs) -> ExitCode {
+async fn cmd_attach(args: AttachArgs, keys: &ShellKeys) -> ExitCode {
     let selected_theme = match resolve_cli_theme(args.display.theme.as_deref()) {
         Ok(theme) => theme,
         Err(e) => return usage_error(&e),
     };
     let _ = borrild::sys::install_parent_death_signal(None);
-    let (link, shutdown) = match attach(args.wire_in, args.wire_out) {
+    let (link, shutdown) = match attach(args.wire_in, args.wire_out, keys) {
         Ok(v) => v,
         Err(e) => return usage_error(&format!("cannot use the host's pipes: {e}")),
     };
@@ -1760,7 +1799,10 @@ async fn cmd_attach(args: AttachArgs) -> ExitCode {
         (&args.display).into(),
         Some(selected_theme),
         clean_line(&args.label),
-        Banner::default(),
+        Banner {
+            keys: keys.clone(),
+            ..Banner::default()
+        },
         &Terminal::default(),
         {
             let shutdown = shutdown.clone();
@@ -2162,7 +2204,7 @@ async fn turn(
     Ok((code, report))
 }
 
-async fn cmd_run(args: RunArgs) -> ExitCode {
+async fn cmd_run(args: RunArgs, keys: &ShellKeys) -> ExitCode {
     let output = output_of(&args.turn);
     if let Err(e) = theme::validate_flag(args.display.theme.as_deref()) {
         return turn_error(output, &e);
@@ -2177,7 +2219,7 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
     };
     match target(&args.file, &args.agent, &who, args.who.temp) {
         Ok((t, fresh)) => {
-            let code = run_target(t, who, turn).await;
+            let code = run_target(t, who, turn, keys).await;
             creation_hint(fresh, &args.file);
             code
         }
@@ -2185,7 +2227,7 @@ async fn cmd_run(args: RunArgs) -> ExitCode {
     }
 }
 
-async fn run_target(target: Target, who: Who, mut opts: OneTurn) -> ExitCode {
+async fn run_target(target: Target, who: Who, mut opts: OneTurn, keys: &ShellKeys) -> ExitCode {
     let output = opts.output;
     if let Target::Coding(coding) = &target {
         opts.project_root = Some(coding.root.clone());
@@ -2193,7 +2235,7 @@ async fn run_target(target: Target, who: Who, mut opts: OneTurn) -> ExitCode {
     if !who.writable {
         return turn_error(output, &who.refusal());
     }
-    let (started, link) = match start(target, who, false).await {
+    let (started, link) = match start(target, who, false, keys).await {
         Ok(v) => v,
         Err(e) => return turn_error(output, &e),
     };
@@ -2210,7 +2252,11 @@ async fn run_target(target: Target, who: Who, mut opts: OneTurn) -> ExitCode {
                     eprintln!("{}", clean_line(&line));
                 }
             });
-            let result = turn(&runtime, &ready, &key, opts).await;
+            let session = borril_kernel::InstanceId::new(&ready.template_id, &key);
+            let result = match borril_cli::soup::wake(&runtime, &session, keys).await {
+                Ok(()) => turn(&runtime, &ready, &key, opts).await,
+                Err(e) => Err(e),
+            };
             forward.abort();
             result
         }
@@ -2833,7 +2879,7 @@ async fn agents_stop(ids: &[String], all: bool) -> Result<(), String> {
 
 /// Runs a command that opens the interface in a process that can leave the terminal.
 /// `None` means the command runs in this one.
-fn detachable(command: &Command) -> Option<ExitCode> {
+fn detachable(command: &Command, keys: &ShellKeys) -> Option<ExitCode> {
     if let Command::Agents(AgentsCommand::Attach { id }) = command {
         if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             return Some(usage_error("borril agents attach needs a terminal"));
@@ -2855,14 +2901,18 @@ fn detachable(command: &Command) -> Option<ExitCode> {
             },
             Err(e) => return Some(usage_error(&e)),
         };
-        return background::run_detachable(&background::reopen_args(record), Some(&record.cwd))
-            .map(ExitCode::from);
+        return background::run_detachable(
+            &background::reopen_args(record),
+            Some(&record.cwd),
+            keys,
+        )
+        .map(ExitCode::from);
     }
     if !is_interactive(command) || Terminal::is_child() {
         return None;
     }
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    background::run_detachable(&args, None).map(ExitCode::from)
+    background::run_detachable(&args, None, keys).map(ExitCode::from)
 }
 
 async fn cmd_agents(command: AgentsCommand) -> ExitCode {
@@ -3213,7 +3263,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
         .as_ref()
         .map(|(_, loaded, _)| loaded.clone())
         .unwrap_or_default();
-    match borril_cli::connect::launch_with_loaded(catalog_opts, &loaded)
+    match borril_cli::connect::launch_with_loaded(catalog_opts, &loaded, &ShellKeys::default())
         .await
         .map_err(|e| e.to_string())
     {
@@ -3746,7 +3796,12 @@ fn drop_provider_keys(command: &Command) {
             }
         }
     }
-    drop(present);
+    let keys = ShellKeys::new(
+        present
+            .into_iter()
+            .map(|(var, _, value)| (var, value))
+            .collect(),
+    );
     let mut names: Vec<&str> = Vec::new();
     for (var, _) in &vars {
         if std::env::var_os(var).is_some() {
@@ -3765,7 +3820,9 @@ fn drop_provider_keys(command: &Command) {
             restart.env_remove(var);
         }
         restart.env(borril_cli::connect::IGNORED_ENV, names.join(","));
+        let held = keys.pass_to(&mut restart, Receiver::Itself);
         let error = restart.exec();
+        drop(held);
         errors.push(format!("{}: {error}", exe.display()));
     }
     eprintln!(
@@ -3887,8 +3944,9 @@ fn main() -> ExitCode {
         return code;
     }
     drop_provider_keys(&cli.command);
+    let keys = ShellKeys::from_env();
     if let Command::Connect(args) = &cli.command {
-        return match borril_cli::connect::command(args) {
+        return match borril_cli::connect::command(args, &keys) {
             Ok(Some(line)) => {
                 println!("{line}");
                 ExitCode::SUCCESS
@@ -3900,7 +3958,7 @@ fn main() -> ExitCode {
             }
         };
     }
-    if let Some(code) = detachable(&cli.command) {
+    if let Some(code) = detachable(&cli.command, &keys) {
         return code;
     }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -3912,11 +3970,11 @@ fn main() -> ExitCode {
     };
     let code = runtime.block_on(async move {
         match cli.command {
-            Command::Repl(args) => cmd_repl(args).await,
-            Command::Run(args) => cmd_run(args).await,
-            Command::Chat(args) => cmd_chat(args).await,
-            Command::Agent(args) => cmd_agent(args).await,
-            Command::Attach(args) => cmd_attach(args).await,
+            Command::Repl(args) => cmd_repl(args, &keys).await,
+            Command::Run(args) => cmd_run(args, &keys).await,
+            Command::Chat(args) => cmd_chat(args, &keys).await,
+            Command::Agent(args) => cmd_agent(args, &keys).await,
+            Command::Attach(args) => cmd_attach(args, &keys).await,
             Command::Doctor(args) => cmd_doctor(args).await,
             Command::Upgrade(args) => cmd_upgrade(args),
             Command::Models(command) => match borril_cli::models::command(command).await {
@@ -4276,6 +4334,10 @@ mod tests {
         assert_eq!(
             first_run_asks(&python_target(Some("no-such-provider/model")), &none),
             None
+        );
+        assert_eq!(
+            first_run_asks(&python_target(Some("soup/openrouter/a/b")), &none).as_deref(),
+            Some("soup")
         );
         assert_eq!(
             first_run_asks(&python_target(Some("model-without-provider")), &none),

@@ -19,6 +19,7 @@ borril-kernel = { path = "../borril-kernel", version = "0.3.0" }
 borril-plugins = { path = "../borril-plugins", version = "0.3.0" }
 borril-runtime = { path = "../borril-runtime", version = "0.3.0" }
 borrild = { path = "../borrild", version = "0.3.0" }
+async-trait.workspace = true
 base64 = "0.22"
 clap = { version = "4.6", features = ["derive"] }
 clap_complete = "4.6"

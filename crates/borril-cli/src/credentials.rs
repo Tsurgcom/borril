@@ -475,6 +475,16 @@ impl Credentials {
         }
     }
 
+    /// The base URL stored for `provider`, without asking the keychain for anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns why the credential file could not be read.
+    pub fn base_url(&self, provider: &str) -> Result<Option<String>, String> {
+        let entry = self.read()?.providers.remove(provider);
+        Ok(entry.and_then(|entry| entry.base_url))
+    }
+
     fn read(&self) -> Result<Document, String> {
         read_private(&self.path)
     }

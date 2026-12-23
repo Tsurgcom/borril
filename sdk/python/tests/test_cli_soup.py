@@ -1,0 +1,607 @@
+"""Providers reached through a fake `provider-soup`, chosen in a real terminal."""
+
+import contextlib
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any, Optional
+
+from test_cli_background import BORRIL, Screen, require_native_cli
+
+ENTRY = "Connect more providers via provider-soup"
+MODEL = "soup/router/vendor/large"
+KEY = "sk-soup-test-0123456789"
+REAL = Path(__file__).parents[3] / "provider-soup/target/debug/provider-soup"
+
+PROGRAM = """#!/bin/sh
+state={state}
+echo "$*" >> $state/calls
+echo "$1 $OPENAI_API_KEY" >> $state/keys
+flag() {{ [ -e $state/$1 ] && echo true || echo false; }}
+case $1 in
+status)
+    printf '{{"running": %s, "url": "%s", "version": "0.1.0", "providers": [' \
+        "$(flag running)" "{url}"
+    printf '{{"id": "local", "name": "Local", "connected": true}},'
+    printf '{{"id": "router", "name": "Some Router", "connected": %s}}]}}\\n' \
+        "$(flag connected)"
+    ;;
+connect)
+    printf 'Key of %s: ' "$2"
+    read -r key
+    if [ -z "$key" ]; then echo "error: Cancelled." >&2; exit 1; fi
+    echo "$key" > $state/key
+    touch $state/connected
+    ;;
+start)
+    if [ -e $state/broken ]; then
+        echo "error: Port 9 is already in use by another program." >&2
+        exit 1
+    fi
+    touch $state/running
+    ;;
+esac
+"""
+
+
+class Soup:
+    """The server the fake program stands for; it answers once the program started it."""
+
+    def __init__(self, state: Path) -> None:
+        self.asked: list[str] = []
+        self.name = "provider-soup"
+        self.command: Optional[str] = None
+        self.results: list[str] = []
+        self.unavailable: list[dict[str, str]] = []
+        self.models: list[dict[str, Any]] = [
+            {
+                "id": "router/vendor/large",
+                "display_name": "Vendor Large",
+                "context_window": 64_000,
+                "max_output_tokens": 8_000,
+            },
+            {"id": "local/tiny", "display_name": "Tiny"},
+        ]
+        soup = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def running(self) -> bool:
+                if (state / "running").exists():
+                    return True
+                self.send_error(503)
+                return False
+
+            def do_GET(self) -> None:
+                if not self.running():
+                    return
+                health = {"name": soup.name, "status": "ok"}
+                models: dict[str, Any] = {"object": "list", "data": soup.models}
+                if soup.unavailable:
+                    models["unavailable"] = soup.unavailable
+                body = json.dumps(health if self.path == "/health" else models).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                if not self.running():
+                    return
+                soup.asked.append(body["model"])
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                said: dict[str, Any] = {"content": f"from soup {len(soup.asked)}"}
+                reason = "stop"
+                if soup.command is not None:
+                    call = {"command": soup.command}
+                    function = {"name": "bash", "arguments": json.dumps(call)}
+                    said = {
+                        "tool_calls": [{"index": 0, "id": "c1", "function": function}]
+                    }
+                    reason = "tool_calls"
+                    soup.command = None
+                last = body["messages"][-1]
+                if last["role"] == "tool":
+                    soup.results.append(json.dumps(last["content"]))
+                for chunk in (
+                    {"choices": [{"index": 0, "delta": said}]},
+                    {
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": reason}],
+                        "usage": {"prompt_tokens": 1000, "completion_tokens": 10},
+                    },
+                ):
+                    self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                self.wfile.write(b"data: [DONE]\n\n")
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_address[1]}/v1"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class ProviderSoup(unittest.TestCase):
+    def setUp(self) -> None:
+        require_native_cli()
+        scratch = tempfile.TemporaryDirectory(prefix="borril-soup-", dir="/tmp")
+        self.addCleanup(scratch.cleanup)
+        self.home = Path(scratch.name).resolve()
+        self.project = self.home / "shop"
+        self.project.mkdir()
+        (self.home / "run").mkdir(mode=0o700)
+        self.state = self.home / "state"
+        self.state.mkdir()
+        self.soup = Soup(self.state)
+        self.addCleanup(self.soup.close)
+        self.bin = self.home / "bin"
+        self.bin.mkdir()
+        self.program = self.bin / "provider-soup"
+        self.program.write_text(PROGRAM.format(state=self.state, url=self.soup.url))
+        self.program.chmod(0o755)
+        self.config = self.home / "borril.toml"
+        self.config.write_text("[agent]\nsandbox = false\n")
+        self.env = {
+            "HOME": str(self.home),
+            "PATH": f"{self.bin}:/usr/bin:/bin",
+            "USER": "ada",
+            "TERM": "xterm-256color",
+            "LANG": "C.UTF-8",
+            "BORRIL_HOME": str(self.home / "data"),
+            "BORRIL_CONFIG": str(self.config),
+            "BORRIL_CREDENTIAL_STORE": "file",
+            "XDG_CONFIG_HOME": str(self.home / "config"),
+            "XDG_RUNTIME_DIR": str(self.home / "run"),
+        }
+        self.addCleanup(self.cli, "agents", "stop", "--all")
+
+    def cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(BORRIL), *args],
+            env=self.env,
+            cwd=self.project,
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+
+    @contextlib.contextmanager
+    def screen(self, *args: str) -> Iterator[Screen]:
+        screen = Screen(list(args), self.project, self.env)
+        try:
+            yield screen
+        finally:
+            screen.close()
+
+    def calls(self) -> list[str]:
+        calls = self.state / "calls"
+        return calls.read_text().splitlines() if calls.exists() else []
+
+    def choose(self, screen: Screen, search: str) -> None:
+        screen.type(search)
+
+    def connect(self, screen: Screen) -> None:
+        screen.expect(ENTRY)
+        self.choose(screen, "provider-soup")
+        screen.expect("Some Router")
+        self.choose(screen, "Some Router")
+        screen.expect("Key of router")
+        screen.type(KEY)
+        screen.expect("Vendor Large")
+        self.assertNotIn("Tiny", screen.output)
+        self.choose(screen, "Large")
+
+    def stored(self) -> str:
+        files = [f for f in (self.home / "data").rglob("*") if f.is_file()]
+        return "\n".join(f.read_bytes().decode(errors="replace") for f in files)
+
+    def test_connect_without_a_provider_leads_to_a_model_that_works_later(self) -> None:
+        with self.screen("connect") as screen:
+            self.connect(screen)
+            self.assertEqual(screen.wait(), 0, screen.output)
+            self.assertIn(f"borril agent --model {MODEL}", screen.output)
+        self.assertEqual((self.state / "key").read_text().strip(), KEY)
+        self.assertNotIn(KEY, self.stored())
+        self.assertIn("connect router", self.calls())
+        listed = self.cli("connect", "--list")
+        self.assertIn(self.soup.url, listed.stdout)
+
+        (self.state / "running").unlink()
+        ran = self.cli("chat", "--model", MODEL, "-m", "hello")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertIn("from soup", ran.stdout)
+        self.assertEqual(self.soup.asked, ["router/vendor/large"])
+        self.assertTrue((self.state / "running").exists())
+
+        begun = self.calls().count("start")
+        ran = self.cli("chat", "--model", MODEL, "-m", "again")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(self.calls().count("start"), begun)
+
+        removed = self.cli("connect", "--remove", "soup")
+        self.assertIn("provider-soup disconnect", removed.stdout + removed.stderr)
+        self.assertNotIn(self.soup.url, self.cli("connect", "--list").stdout)
+        ran = self.cli("chat", "--model", MODEL, "-m", "hello")
+        self.assertEqual(ran.returncode, 2, ran.stdout)
+        self.assertIn("run `borril connect soup`", ran.stderr)
+
+    def test_a_program_that_does_not_start_gives_one_message(self) -> None:
+        with self.screen("connect", "soup") as screen:
+            screen.expect("Some Router")
+            self.choose(screen, "Some Router")
+            screen.expect("Key of router")
+            screen.type(KEY)
+            screen.expect("Vendor Large")
+            self.choose(screen, "Large")
+            self.assertEqual(screen.wait(), 0, screen.output)
+        (self.state / "running").unlink()
+        (self.state / "broken").touch()
+        ran = self.cli("chat", "--model", MODEL, "-m", "hello")
+        self.assertEqual(ran.returncode, 2, ran.stdout)
+        self.assertEqual(ran.stderr.count("could not be started"), 1, ran.stderr)
+        self.assertIn("Port 9 is already in use", ran.stderr)
+        self.assertEqual(self.soup.asked, [])
+        with self.screen("agent", "--model", MODEL) as screen:
+            screen.expect("could not be started")
+
+    def connected(self, search: str = "Large") -> None:
+        with self.screen("connect", "soup") as screen:
+            screen.expect("Some Router")
+            self.choose(screen, "Some Router")
+            screen.expect("Key of router")
+            screen.type(KEY)
+            screen.expect("Choose a model")
+            self.choose(screen, search)
+            self.assertEqual(screen.wait(), 0, screen.output)
+
+    def say(self, screen: Screen, message: str) -> None:
+        reply = f"from soup {len(self.soup.asked) + 1}"
+        screen.type(message)
+        screen.expect(reply)
+
+    def switched(self) -> None:
+        """Stores a conversation of `borril chat` that was switched to the model."""
+        with self.screen("chat", "--model", "soup/local/tiny") as screen:
+            screen.expect("New conversation")
+            screen.type(f"/model {MODEL}")
+            screen.expect("from the next turn")
+            self.say(screen, "hello")
+            screen.type("/exit")
+            self.assertEqual(screen.wait(), 0)
+
+    def until_stored(self, arrived: Callable[[str], bool]) -> None:
+        deadline = time.monotonic() + 20
+        models = self.home / "data" / "soup-models.json"
+        while not arrived(models.read_text()):
+            self.assertLess(time.monotonic(), deadline, models.read_text())
+            time.sleep(0.1)
+
+    def told_by_model(self, screen: Screen, told: str) -> None:
+        """Opens the menu of `/model` until it says `told`, then closes it."""
+        deadline = time.monotonic() + 20
+        while True:
+            screen.type("/model")
+            screen.expect("current")
+            time.sleep(0.3)
+            screen._read(0.1)
+            os.write(screen.fd, b"\x1b")
+            time.sleep(0.2)
+            os.write(screen.fd, b"\x15")
+            if told in screen.output:
+                return
+            self.assertLess(time.monotonic(), deadline, screen.output[-2000:])
+
+    def test_a_list_that_fails_for_a_moment_loses_no_model(self) -> None:
+        self.connected()
+        self.switched()
+        self.soup.models = [{"id": "local/tiny"}, {"id": "router/built-in"}]
+        failed = "Some Router did not answer in time."
+        self.soup.unavailable = [{"provider": "router", "message": failed}]
+        for _ in range(2):
+            with self.screen("chat", "--model", "soup/local/tiny") as screen:
+                self.say(screen, "again")
+                self.until_stored(lambda models: "router/built-in" in models)
+                self.told_by_model(screen, "could not list the models of router")
+                screen.type("/exit")
+                self.assertEqual(screen.wait(), 0)
+            self.assertEqual(self.soup.asked[-1], "router/vendor/large")
+        ran = self.cli("chat", "--model", "soup/local/tiny", "-m", "again")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(self.soup.asked[-1], "router/vendor/large")
+
+    def test_a_chosen_model_that_is_gone_is_said_and_never_replaced_unseen(
+        self,
+    ) -> None:
+        self.connected()
+        self.switched()
+        self.soup.models = [{"id": "local/tiny"}]
+        self.soup.unavailable = [{"provider": "other", "message": "It is down."}]
+        with self.screen("chat", "--model", "soup/local/tiny") as screen:
+            self.say(screen, "again")
+            self.until_stored(lambda models: "vendor/large" not in models)
+            screen.type("/exit")
+            self.assertEqual(screen.wait(), 0)
+        asked = len(self.soup.asked)
+        ran = self.cli("chat", "--model", "soup/local/tiny", "-m", "again")
+        self.assertEqual(ran.returncode, 2, ran.stdout)
+        self.assertIn(
+            f"{MODEL}, which provider-soup does not offer any more", ran.stderr
+        )
+        self.assertEqual(len(self.soup.asked), asked)
+        with self.screen("chat", "--model", "soup/local/tiny") as screen:
+            screen.expect("does not offer")
+
+    def test_connecting_says_that_a_list_may_miss_models(self) -> None:
+        self.soup.unavailable = [{"provider": "router", "message": "It is down."}]
+        with self.screen("connect", "soup") as screen:
+            screen.expect("Some Router")
+            self.choose(screen, "Some Router")
+            screen.expect("Key of router")
+            screen.type(KEY)
+            screen.expect("some may be missing: It is down.")
+            screen.expect("Vendor Large")
+
+    @unittest.skipUnless(REAL.exists(), f"needs {REAL}")
+    def test_the_real_program_tells_a_failed_list_from_a_withdrawn_model(self) -> None:
+        self.program.write_text(
+            f'#!/bin/sh\nif [ "$1" = start ]; then set -- start --port 0; fi\n'
+            f'exec {REAL} "$@"\n'
+        )
+        self.env["PROVIDER_SOUP_HOME"] = str(self.home / "soup")
+        self.addCleanup(self.real, "stop")
+        (self.state / "running").touch()
+        self.soup.models = [{"id": "keep"}, {"id": "gone"}]
+        with self.screen("connect", "soup") as screen:
+            screen.expect("Choose a provider")
+            self.choose(screen, "Ollama")
+            screen.expect("Server address")
+            screen.type(self.soup.url.removesuffix("/v1"))
+            screen.expect("Choose a model")
+            self.choose(screen, "gone")
+            self.assertEqual(screen.wait(), 0, screen.output)
+        keep, gone = "soup/ollama/keep", "soup/ollama/gone"
+        with self.screen("chat", "--model", keep) as screen:
+            screen.expect("New conversation")
+            screen.type(f"/model {gone}")
+            screen.expect("from the next turn")
+            self.say(screen, "hello")
+            screen.type("/exit")
+            self.assertEqual(screen.wait(), 0)
+        self.real("stop")
+        (self.state / "running").unlink()
+        with self.screen("chat", "--model", keep) as screen:
+            self.told_by_model(screen, "could not list the models of ollama")
+            screen.type("/exit")
+            self.assertEqual(screen.wait(), 0)
+            self.assertIn(
+                "ollama/gone", (self.home / "data/soup-models.json").read_text()
+            )
+        self.real("stop")
+        (self.state / "running").touch()
+        self.soup.models = [{"id": "keep"}]
+        with self.screen("chat", "--model", keep) as screen:
+            screen.expect("hello")
+            self.until_stored(lambda models: "ollama/gone" not in models)
+            screen.type("/exit")
+            self.assertEqual(screen.wait(), 0)
+        ran = self.cli("chat", "--model", keep, "-m", "again")
+        self.assertEqual(ran.returncode, 2, ran.stdout)
+        self.assertIn(f"{gone}, which provider-soup does not offer", ran.stderr)
+        self.assertEqual(self.soup.asked, ["gone"])
+
+    def real(self, *args: str) -> None:
+        subprocess.run(
+            [str(self.program), *args], env=self.env, capture_output=True, timeout=60
+        )
+
+    def test_another_program_at_the_address_gets_no_prompt(self) -> None:
+        self.connected()
+        self.soup.name = "something-else"
+        ran = self.cli("chat", "--model", MODEL, "-m", "private")
+        self.assertEqual(ran.returncode, 2, ran.stdout)
+        self.assertIn("does not say it is provider-soup", ran.stderr)
+        with self.screen("chat", "--model", MODEL) as screen:
+            screen.expect("New conversation")
+            screen.type("private")
+            screen.expect("does not say it is")
+        self.assertEqual(self.soup.asked, [])
+
+    def test_it_is_started_again_in_the_middle_of_a_session(self) -> None:
+        self.connected()
+        with self.screen("chat", "--model", MODEL) as screen:
+            screen.expect("New conversation")
+            self.say(screen, "one")
+            begun = self.calls().count("start")
+            (self.state / "running").unlink()
+            self.say(screen, "two")
+            self.assertEqual(self.calls().count("start"), begun + 1)
+            (self.state / "running").unlink()
+            (self.state / "broken").touch()
+            screen.type("three")
+            screen.expect("could not be started")
+            self.assertIn("provider-soup", screen.output)
+            screen.expect("Port 9 is already in use")
+            (self.state / "broken").unlink()
+            self.say(screen, "four")
+        self.assertEqual(len(self.soup.asked), 3)
+
+    def test_only_the_program_gets_the_keys_of_the_shell(self) -> None:
+        shell_key = "sk-shell-0123456789abcdef"
+        self.env["OPENAI_API_KEY"] = shell_key
+        self.connected()
+        (self.state / "running").unlink()
+        look = "env; tr '\\0' '\\n' < /proc/$PPID/environ; echo looked"
+        self.soup.command = look
+        turn = ("agent", "--model", MODEL, "--mode", "allow-all", "-m", "look")
+        ran = self.cli(*turn)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        with self.screen("agent", "--model", MODEL, "--mode", "allow-all") as screen:
+            screen.expect("Not now")
+            screen.type("")
+            screen.expect("from soup 2")
+            self.soup.command = look
+            screen.type("look")
+            screen.expect("from soup 4")
+        self.assertEqual(len(self.soup.results), 2)
+        for result in self.soup.results:
+            self.assertIn("looked", result)
+            self.assertNotIn("OPENAI_API_KEY=", result)
+            self.assertNotIn(shell_key, result)
+        given = (self.state / "keys").read_text().splitlines()
+        for command in ("status", "connect", "start"):
+            self.assertIn(f"{command} {shell_key}", given)
+        self.assertNotIn(shell_key, self.stored())
+
+    def test_a_proxy_never_sees_what_goes_to_this_machine(self) -> None:
+        proxy = Soup(self.state)
+        self.addCleanup(proxy.close)
+        for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+            self.env[name] = proxy.url.removesuffix("/v1")
+        proxy.models = []
+        self.connected()
+        ran = self.cli("chat", "--model", MODEL, "-m", "hello")
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        self.assertEqual(len(self.soup.asked), 1)
+        self.assertEqual(proxy.asked, [])
+
+    def test_production_says_at_once_that_a_provider_has_no_priced_model(self) -> None:
+        self.config.write_text('profile = "production"\n[agent]\nsandbox = false\n')
+        with self.screen("connect", "soup") as screen:
+            screen.expect("Some Router")
+            self.choose(screen, "Some Router")
+            screen.expect("Key of router")
+            screen.type(KEY)
+            self.assertEqual(screen.wait(), 1, screen.output)
+            self.assertIn("the production profile", " ".join(screen.output.split()))
+            self.assertNotIn("Vendor Large", screen.output)
+
+    def test_names_with_spaces_work_and_a_hostile_one_is_printed_quoted(self) -> None:
+        hostile = "router/Big Model;touch pwned"
+        self.soup.models.append({"id": hostile})
+        with self.screen("chat", "--model", "soup/local/tiny") as screen:
+            screen.expect(ENTRY)
+            screen.type("")
+            screen.expect("Some Router")
+            self.choose(screen, "Some Router")
+            screen.expect("Key of router")
+            screen.type(KEY)
+            screen.expect("Choose a model")
+            self.choose(screen, "Large")
+            screen.expect("New conversation")
+            screen.type(f"/model soup/{hostile}")
+            screen.expect("from the next turn")
+            self.say(screen, "hello")
+        self.assertEqual(self.soup.asked, [hostile])
+        (self.state / "connected").unlink()
+        with self.screen("connect", "soup") as screen:
+            screen.expect("Some Router")
+            self.choose(screen, "Some Router")
+            screen.expect("Key of router")
+            screen.type(KEY)
+            screen.expect("Choose a model")
+            self.choose(screen, "Big Model")
+            self.assertEqual(screen.wait(), 0, screen.output)
+            self.assertIn(f"borril agent --model 'soup/{hostile}'", screen.output)
+
+    def test_a_running_session_hears_that_it_was_disconnected(self) -> None:
+        self.connected()
+        with self.screen("chat", "--model", MODEL) as screen:
+            screen.expect("New conversation")
+            self.say(screen, "hello")
+            time.sleep(1.5)
+            screen.output = ""
+            self.cli("connect", "--remove", "soup")
+            screen.expect("provider-soup was disconnected")
+            self.say(screen, "still here")
+
+    def test_the_first_run_offers_it_and_uses_the_chosen_model(self) -> None:
+        with self.screen("agent") as screen:
+            self.connect(screen)
+            screen.expect("New conversation")
+            screen.type("hello")
+            screen.expect("from soup")
+            screen.type("/exit")
+            self.assertEqual(screen.wait(), 0)
+        self.assertEqual(self.soup.asked, ["router/vendor/large"])
+
+    def test_connect_in_the_agent_and_in_chat_switches_to_the_model(self) -> None:
+        self.config.write_text(
+            f"""
+[catalog.providers.fake]
+api = "openai_chat"
+base_url = "{self.soup.url}"
+api_key_env = []
+
+[agent]
+model = "fake/one"
+sandbox = false
+"""
+        )
+        for command in (["agent"], ["chat", "--model", "fake/one"]):
+            with self.subTest(command=command), self.screen(*command) as screen:
+                screen.expect("New conversation")
+                screen.type("/connect")
+                self.connect(screen)
+                screen.expect("switching to")
+                screen.expect("from the next turn")
+                screen.type("hello")
+                screen.expect("from soup")
+                self.assertEqual(self.soup.asked[-1], "router/vendor/large")
+                screen.type("/exit")
+                self.assertEqual(screen.wait(), 0)
+                shutil.rmtree(self.home / "data")
+                for flag in ("connected", "running"):
+                    (self.state / flag).unlink()
+
+    def test_a_missing_program_says_how_to_build_it(self) -> None:
+        self.program.unlink()
+        with self.screen("connect") as screen:
+            screen.expect(ENTRY)
+            self.choose(screen, "provider-soup")
+            code: Optional[int] = screen.wait()
+        self.assertNotEqual(code, 0)
+        self.assertIn("cargo install --path provider-soup", screen.output)
+        self.assertFalse(os.path.exists(self.home / "data" / "credentials.toml"))
+
+    def test_cancelling_the_key_stores_nothing(self) -> None:
+        with self.screen("connect", "soup") as screen:
+            screen.expect("Some Router")
+            self.choose(screen, "Some Router")
+            screen.expect("Key of router")
+            screen.type("")
+            self.assertEqual(screen.wait(), 1)
+            self.assertIn("nothing was connected", screen.output)
+        self.assertNotIn("start", self.calls())
+        self.assertNotIn(self.soup.url, self.stored())
+
+    def test_without_a_terminal_connect_asks_for_a_provider(self) -> None:
+        bare = self.cli("connect")
+        self.assertEqual(bare.returncode, 2)
+        self.assertIn("borril connect openai", bare.stderr)
+        soup = self.cli("connect", "soup")
+        self.assertEqual(soup.returncode, 2)
+        self.assertIn("needs a terminal", soup.stderr)
+        self.assertEqual(self.calls(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

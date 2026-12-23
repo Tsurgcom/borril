@@ -3,7 +3,7 @@ use super::{
     check_legacy_initialized, client_info, header_safe, protocol, response_value,
 };
 use borril_providers::HttpTransportConfig;
-use borril_providers::http_common::http_client_builder;
+use borril_providers::http_common::http_client_builder_for;
 use borril_providers::sse::SseParser;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{StatusCode, Url};
@@ -58,7 +58,7 @@ impl HttpSession {
                 HeaderValue::from_str(value).map_err(|e| McpError::Configuration(e.to_string()))?,
             );
         }
-        let client = http_client_builder(&HttpTransportConfig::default())
+        let client = http_client_builder_for(&HttpTransportConfig::default(), url.as_str())
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| McpError::Http(e.to_string()))?;

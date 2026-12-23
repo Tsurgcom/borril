@@ -358,7 +358,8 @@ impl<W: Write> Ui<W> {
         let Some(Backend::Local(runtime)) = self.backend.clone() else {
             return;
         };
-        if let Err(e) = crate::connect::apply(&runtime, &connected).await {
+        let keys = self.opts.shell_keys.clone();
+        if let Err(e) = crate::connect::apply(&runtime, &connected, &keys).await {
             self.say(format!("✗ {}", clean_line(&e)), Tone::Error);
             return;
         }
@@ -366,6 +367,19 @@ impl<W: Write> Ui<W> {
             format!("connected {}", clean_line(&connected.provider)),
             Tone::Dim,
         );
+        if connected.provider == crate::soup::PROVIDER {
+            self.queue_job(Job::PrepareSoup(runtime.catalog().clone(), keys));
+        }
+        if let Some(model) = connected.model {
+            if let Some(session) = self.session.clone() {
+                self.say(format!("switching to {}", clean_line(&model)), Tone::Dim);
+                self.queue_job(Job::Switch(session, model));
+            }
+            return;
+        }
+        if connected.provider == crate::soup::PROVIDER {
+            return;
+        }
         let registered: Vec<String> = runtime
             .list_providers()
             .await
