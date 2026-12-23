@@ -1,6 +1,25 @@
 # How many agents fit on a small VPS
 
-**On 4 vCPUs and 4 GB, Borril kept up with 2,000 sandboxed agents that never paused, in 649 MiB. With one microVM per agent, the other harnesses fit between 7 and 37.** No run had a failed turn. The two setups do not isolate equally: see [What the comparison leaves out](#what-the-comparison-leaves-out). The [methodology](methodology.md) says how each number was measured and how to repeat it.
+**On 4 vCPUs and 4 GB, Borril kept up with 2,000 agents sandboxed in bubblewrap that never paused, in 649 MiB. With one microVM per agent, the other harnesses fit between 7 and 37.** No run had a failed turn. The two setups do not isolate equally: see [What each harness provides](#what-each-harness-provides) and [What the comparison leaves out](#what-the-comparison-leaves-out). The [methodology](methodology.md) says how each number was measured and how to repeat it.
+
+## What each harness provides
+
+No two setups below offer the same isolation. Borril ran every shell command in bubblewrap. The other harnesses ran theirs either without a sandbox or inside a microVM, which isolates more strongly than bubblewrap. Neither the others in bubblewrap nor Borril in microVMs was measured, so no row compares equal isolation.
+
+This is what each harness had in the measured configuration, not everything it can do. Each harness's `context` rows ran the same way as its fleet rows. The `chat-*` rows ran no shell commands at all.
+
+| Harness | Rows | Runs as | Shell commands run in | Sessions stored in | Idle agents | Approvals |
+| --- | --- | --- | --- | --- | --- | --- |
+| Borril | `borril-*`, `interactive-*`, `chat-*` | One process for every agent ([`fleet_host`](../crates/borril-plugins/examples/fleet_host.rs)) | bubblewrap, one workspace per agent (`SandboxPlugin`) | SQLite, every commit synced to disk | Hibernate after 30 s idle (20 s in `interactive-2000`, 0.5 s in `borril-cold-*`). Only those rows paused long enough. | Off: `PermissionMode::AllowAll` |
+| Codex, OpenCode, Pi, fx | `codex-1`, `opencode-1`, `pi-1`, `fx-*` | A new process per turn | The host, no sandbox: Codex `sandbox_mode = "danger-full-access"`, fx `--full-access` ([driver](harness/agent_fleet.py)) | The harness's own session store, resumed each turn | Nothing in memory: the process exits after each turn | Off or never asked: Codex `approval_policy = "never"`, OpenCode `--auto`, fx `--full-access` |
+| Codex app-server | `codex-server-*` | One `codex app-server` for every agent | The host, no sandbox: `danger-full-access` | Not checked: no thread was resumed | Not measured: no row paused | Off: `approval_policy = "never"` |
+| Pi Durable | `pi-durable-*` | One Node.js process for every agent ([driver](harness/pi_durable_fleet.mjs)) | The host, no sandbox: `NodeExecutionEnv` | SQLite, `synchronous = NORMAL` | Not measured: no row paused | None asked for |
+| eve | `eve-*` | One `eve start` server for every agent ([app](harness/eve_app/)) | The host, no sandbox: `HostSandbox`, one directory per agent | SQLite, eve's default | Not measured: no row paused | None asked for |
+| Any of the above in microsandbox | `*-microvm-*` | One VM per agent, 1 vCPU and up to 512 MiB, with the harness inside | The agent's VM, with its own kernel | Inside the agent's VM | The VM keeps running | As above |
+
+- **Approvals and scheduling.** No row waited for an approval or scheduled a turn, so neither feature is in any harness's figures.
+- **Crash recovery.** Only Borril's was tested, by killing `borrild` mid-burst (see [Fixed since the 1.1.2 measurements](#fixed-since-the-112-measurements)), not `fleet_host` during these rows. No other harness was killed mid-turn.
+- **Hibernation.** The figure for 100,000 hibernated agents comes from a separate tool on an earlier build ([methodology](methodology.md#limits-of-the-measurements)). No other harness was measured with idle agents.
 
 ## One agent
 
@@ -72,7 +91,7 @@ These runs have only a few turns each, so treat small differences as ties. Codex
 | Codex app-server | 400, median 22.3 s | 800, median 52.9 s |
 | eve | 100, median 19.9 s | 200, median 39.9 s |
 
-The other harnesses did not sandbox their commands in this table.
+The other harnesses did not sandbox their commands in this table, while Borril ran each one in bubblewrap. The comparisons below therefore set a sandboxed Borril against unsandboxed harnesses, not equal setups; see [What each harness provides](#what-each-harness-provides).
 
 - **Against Pi Durable,** 100 Borril agents used 4.3 times less memory and 1.4 times less CPU per turn. At 400 agents it was 3.6 times less memory. Its one Node.js process can use little more than one core.
 - **Against the Codex app-server,** Borril used 6 times less memory at 100 and at 400 agents, and 3.5 to 5 times less CPU per turn.
@@ -92,15 +111,15 @@ Agents were added until the 3,584 MiB ran out:
 | eve | 9 | 375 MiB | 1,677 ms |
 | OpenCode | 7 | 480 MiB | 3,541 ms |
 
-Every limit was memory: one more VM ran out of it. For comparison, 2,000 Borril agents in bubblewrap used 0.32 MiB each and 45 ms per turn. That is about 280 times less memory per agent than fx in microVMs and 970 times less than Codex.
+Every limit was memory: one more VM ran out of it. For comparison, 2,000 Borril agents in bubblewrap used 0.32 MiB each and 45 ms per turn. That is about 280 times less memory per agent than fx in microVMs and 970 times less than Codex. The isolation is not the same: a microVM has its own kernel, while bubblewrap shares the host's, and Borril was not measured in microVMs.
 
 ## Other measurements
 
-- **Hibernated agents cost almost nothing.** An embedded runtime that reopened 100,000 stored agents used 28 MiB, wrote nothing to disk while idle and used 1.6% of one core.
+- **Hibernated agents cost almost nothing.** An embedded runtime that reopened 100,000 stored agents used 28 MiB, wrote nothing to disk while idle and used 1.6% of one core. This was Borril alone, with no turns running; no other harness was measured this way.
 
 ## Long conversations
 
-**A long history does not break Borril's scaling.** With 20 agents, going from 100,000 to 500,000 tokens each took two to four times the memory and 10 to 50% more CPU per turn, so both grew more slowly than the history. No turn failed. 100 agents holding 500,000 tokens each fit in 396 MiB, or 619 MiB when every model call sends the whole history again.
+**A long history does not break Borril's scaling.** With 20 agents, going from 100,000 to 500,000 tokens each took two to four times the memory and 10 to 50% more CPU per turn, so both grew more slowly than the history. No turn failed. As in the fleet tables, only Borril sandboxed its commands; see [What each harness provides](#what-each-harness-provides). 100 agents holding 500,000 tokens each fit in 396 MiB, or 619 MiB when every model call sends the whole history again.
 
 20 agents on one process, each holding the given history:
 

@@ -136,4 +136,4 @@ The hibernation figures come from the [`scale_sweep`](../crates/borril-eval/exam
 - **Large messages.** Only Borril was measured with a history of small messages, which costs more to process.
 - **Earlier build.** The hibernation figures came from a build whose benchmark host differed.
 - **No TLS.** The simulator speaks plain HTTP. Real providers add encryption cost to every harness.
-- **Different products.** Isolation, features and durability are not equal. See [What the comparison leaves out](results.md#what-the-comparison-leaves-out).
+- **Different products.** Isolation, features and durability are not equal. See [What each harness provides](results.md#what-each-harness-provides) and [What the comparison leaves out](results.md#what-the-comparison-leaves-out).

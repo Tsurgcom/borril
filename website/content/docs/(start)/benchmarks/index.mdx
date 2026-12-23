@@ -11,6 +11,29 @@ description: Memory and CPU usage compared to other agent harnesses.
 
 Codex, OpenCode, and Pi are full coding agents that ship with more built-in tools.
 
+## What each harness provides
+
+These charts don't compare equal setups. Borril ran every shell command in a bubblewrap sandbox, while the other harnesses ran theirs without one.
+
+The [sandbox comparison](/docs/benchmarks/scaling#sandboxes) puts the others in microVMs, which isolate more strongly than bubblewrap. No benchmark compares equal isolation.
+
+The table shows what each harness had in the measured configuration, not everything it can do:
+
+| Harness | Runs as | Shell commands | Sessions stored in | Idle agents |
+| --- | --- | --- | --- | --- |
+| Borril | One process for all agents | bubblewrap, a workspace per agent | SQLite, every commit synced to disk | Hibernate after 30 s idle |
+| Codex, OpenCode, Pi, `fx` | A new process per turn | No sandbox | Each harness's own session store, resumed every turn | No process between turns |
+| Codex app-server | One process for all agents | No sandbox | Not checked | Not measured |
+| Pi Durable | One Node.js process for all agents | No sandbox | SQLite with `synchronous = NORMAL`, which can lose the last commits in a power failure | Not measured |
+| `eve` | One server for all agents | No sandbox, a directory per agent | SQLite, `eve`'s default | Not measured |
+| Any of these in a microVM | A VM per agent, with the harness inside | The agent's own VM | Inside the VM | The VM keeps running |
+
+- No benchmark waited for an approval or scheduled a turn, in any harness. Approvals were turned off or never requested.
+- Only Borril's crash recovery was tested, by killing `borrild` during a burst of turns. No other harness was killed mid-turn.
+- Agents in the fleet benchmarks never sat idle, except Borril's in the run with pauses between turns.
+
+The full table, with the setting behind each cell, is in [`benchmark/results.md`](https://github.com/Tsurgcom/borril/blob/master/benchmark/results.md#what-each-harness-provides).
+
 ## Method
 
 - Each turn makes four model calls and executes three shell commands. The simulated model adds realistic latency and occasional errors.

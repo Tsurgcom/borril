@@ -5,6 +5,8 @@ description: Memory usage with up to 500,000 tokens of conversation history per 
 
 <LineChart chart="context" />
 
+As in the other benchmarks, only Borril ran its shell commands in a sandbox. See [what each harness provides](/docs/benchmarks#what-each-harness-provides).
+
 For these benchmarks we raised the compaction threshold. By default, Borril [compacts](/docs/concepts/prompts-and-context#compaction) conversations once they reach 128,000 tokens.
 
 ## Heavier histories

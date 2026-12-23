@@ -5,6 +5,8 @@ description: How many agents fit on a small server, and what bottlenecks first.
 
 <LineChart chart="growth" />
 
+Borril ran each shell command in a bubblewrap sandbox; the other harnesses in this chart ran theirs without one. See [what each harness provides](/docs/benchmarks#what-each-harness-provides).
+
 ## CPU limits
 
 On 4 CPU cores, every harness hits a CPU bottleneck before running out of memory. The chart plots each harness up to the largest continuous workload it could keep up with (zero idle time between turns):
@@ -23,10 +25,12 @@ Pi Durable and `eve` each run inside a single Node.js process, which limits them
 
 Real users pause between messages, leaving plenty of headroom. With ~1 minute pauses between turns, 2,000 Borril agents averaged 14.4 s per turn.
 
-[Hibernated sessions](/docs/concepts/agents-and-sessions) take almost no memory at all: a runtime holding 100,000 hibernated sessions used just 28 MiB.
+[Hibernated sessions](/docs/concepts/agents-and-sessions) take almost no memory at all: a runtime holding 100,000 hibernated sessions used just 28 MiB. This was measured on an earlier build, with no turns running, and only for Borril.
 
 ## Sandboxes
 
 <BarChart chart="sandboxed" />
 
 Use microVMs when you need to run untrusted code. Each microVM took 91 to 480 MiB depending on the harness, compared to 0.32 MiB per Borril agent in bubblewrap.
+
+The isolation differs: a microVM has its own kernel, while bubblewrap shares the host's, and Borril wasn't measured in microVMs. See [what each harness provides](/docs/benchmarks#what-each-harness-provides).

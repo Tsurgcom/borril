@@ -19,6 +19,9 @@ export type LineChartData = {
   points: { x: number; [series: string]: number }[];
 };
 
+const unsandboxed =
+  "Not equal isolation: only Borril sandboxed its shell commands, in bubblewrap";
+
 const hundred: Record<string, Detail[]> = {
   Borril: [
     ["Memory", "44 MiB"],
@@ -81,6 +84,7 @@ const longHistory = (name: string, value: number, cpu: number) => ({
 
 export const memory: BarChartData = {
   title: "Memory for 100 agents",
+  note: unsandboxed,
   rows: [
     at100("Borril", 44, "MiB"),
     at100("Pi Durable", 188, "MiB"),
@@ -92,6 +96,7 @@ export const memory: BarChartData = {
 
 export const cpu: BarChartData = {
   title: "CPU time per turn with 100 agents",
+  note: unsandboxed,
   rows: [
     at100("fx", 52, "ms"),
     at100("Borril", 58, "ms"),
@@ -103,6 +108,7 @@ export const cpu: BarChartData = {
 
 export const single: BarChartData = {
   title: "Memory for one agent",
+  note: unsandboxed,
   rows: [
     alone("fx", 3, "3.2", "98"),
     alone("Borril", 6, "6.0", "97"),
@@ -126,7 +132,7 @@ const inMicroVms = (name: string, value: number, memory: number): Bar => ({
 
 export const sandboxed: BarChartData = {
   title: "Sandboxed agents on 4 CPU cores and 3.5 GB",
-  note: "Other harnesses use microVMs, which offer stronger isolation",
+  note: "Not equal isolation: Borril uses bubblewrap, the others microVMs, which isolate more strongly",
   rows: [
     {
       name: "Borril",
@@ -148,6 +154,7 @@ export const sandboxed: BarChartData = {
 
 export const history: BarChartData = {
   title: "Memory per agent with 500,000 tokens of history",
+  note: unsandboxed,
   rows: [
     longHistory("Borril", 4.8, 66),
     longHistory("Codex", 9.9, 100),
@@ -158,6 +165,7 @@ export const history: BarChartData = {
 
 export const growth: LineChartData = {
   title: "Memory as you add agents",
+  note: unsandboxed,
   x: { unit: "agents", ticks: [0, 500, 1000, 1500, 2000] },
   unit: "MiB",
   ticks: [0, 500, 1000, 1500, 2000, 2500],
@@ -189,7 +197,7 @@ export const growth: LineChartData = {
 
 export const context: LineChartData = {
   title: "Memory as conversations grow",
-  note: "Per agent, with 20 agents running",
+  note: `Per agent, with 20 agents running. ${unsandboxed}`,
   x: { unit: "tokens", ticks: [100_000, 250_000, 500_000] },
   unit: "MiB",
   ticks: [0, 25, 50],

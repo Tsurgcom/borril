@@ -194,10 +194,12 @@ const action =
 
 function DocLink({
   to,
+  hash,
   className,
   children,
 }: {
   to: string;
+  hash?: string;
   className?: string;
   children: ReactNode;
 }) {
@@ -205,6 +207,7 @@ function DocLink({
     <Link
       to="/docs/$"
       params={{ _splat: to.replace(/^\/docs\/?/, "") }}
+      hash={hash}
       className={className}
     >
       {children}
@@ -385,9 +388,22 @@ function HomePage() {
                 Because idle sessions cost nothing, one agent for every user
                 stays cheap as you grow.
               </p>
-              <DocLink to="/docs/benchmarks#method" className={action}>
-                How we measured
-              </DocLink>
+              <p>
+                The setups differ: only Borril ran its shell commands in a
+                sandbox.
+              </p>
+              <span className="flex flex-wrap gap-x-6 gap-y-2">
+                <DocLink to="/docs/benchmarks" hash="method" className={action}>
+                  How we measured
+                </DocLink>
+                <DocLink
+                  to="/docs/benchmarks"
+                  hash="what-each-harness-provides"
+                  className={action}
+                >
+                  Compare setups
+                </DocLink>
+              </span>
             </div>
             <BenchmarkPanel>
               <DocLink to="/docs/benchmarks" className={action}>
@@ -399,8 +415,17 @@ function HomePage() {
             <div className="mb-10 grid items-end gap-x-20 gap-y-5 lg:grid-cols-2">
               <h2 className={heading}>2,000 agents in 649 MiB</h2>
               <p className="leading-relaxed">
-                All 2,000 share a single process, adding about 0.32 MiB per
-                agent.{" "}
+                All 2,000 share a single process and run their shell commands in
+                bubblewrap, adding about 0.32 MiB per agent. The other harnesses
+                in this chart ran commands without a sandbox, so the setups are
+                not equal.{" "}
+                <DocLink
+                  to="/docs/benchmarks"
+                  hash="what-each-harness-provides"
+                  className={action}
+                >
+                  Compare setups
+                </DocLink>{" "}
                 <DocLink to="/docs/benchmarks/scaling" className={action}>
                   How Borril scales
                 </DocLink>
