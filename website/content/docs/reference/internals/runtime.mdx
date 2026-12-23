@@ -120,8 +120,8 @@ A popped row stays `claimed` until its turn commits, which is what makes recover
 
 | The process dies | On recovery |
 | --- | --- |
-| While the turn calls the model | The row is still claimed. The next owner redelivers it and the turn runs again. Each crash counts as an attempt. After five (`DEFAULT_MAILBOX_MAX_ATTEMPTS`) the row is dead-lettered and the turn fails with `PoisonMessage`. |
-| After tool calls were recorded | Appending the assistant entry that holds tool calls also marks the row `tool_intent_recorded`, in the same transaction. On recovery the row is dead-lettered and the turn fails with `RecoveryRequired`. A tool may already have acted, and Borril never runs it twice. |
+| Before the turn recorded a tool call | The row is still claimed. The next owner redelivers it and the turn runs again. Each crash counts as an attempt. After five (`DEFAULT_MAILBOX_MAX_ATTEMPTS`) the row is dead-lettered and the turn fails with `PoisonMessage`. |
+| At any point after that, a later model call included | Appending the assistant entry that holds tool calls also marks the row `tool_intent_recorded`, in the same transaction. On recovery the row is dead-lettered and the turn fails with `RecoveryRequired`. A tool may already have acted, and Borril never runs it twice. |
 
 A clean shutdown in the middle of a turn, such as a deploy, leaves the turn as a crash would and releases the lease, so the next owner recovers it immediately.
 

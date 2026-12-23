@@ -218,8 +218,8 @@ Only one process at a time can register agents with a daemon. Stop the old versi
 
 Your application can stay up while `borrild` restarts. The SDK reconnects, registers the agent again and resumes open streams.
 
-- A turn waiting for the model starts that model call again and finishes.
-- A turn whose tool was running fails with `RecoveryRequired`, because the tool may already have had its effect. See [Troubleshooting](/docs/guides/troubleshooting).
+- A turn that hasn't called a tool yet runs again from the start and finishes.
+- A turn that has called a tool fails with `RecoveryRequired`, because the tool may already have had its effect. See [Troubleshooting](/docs/guides/troubleshooting).
 
 <Language only="python">
 

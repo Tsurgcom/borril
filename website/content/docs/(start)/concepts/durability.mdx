@@ -39,21 +39,21 @@ let runtime = BorrilRuntime::builder()
 | Turns suspended on an approval or question | Preserved. They resume from the exact same step once answered. |
 | Accepted steers | Preserved. Included in the next model call. |
 | Schedules | Preserved. Each scheduled firing runs once, even across restarts. |
-| Turn interrupted during a model call | Automatically retried from the last saved step (the interrupted model call is re-run and billed again). |
-| Turn interrupted during a tool call | Ends with `RecoveryRequired`. The tool is not re-executed. |
+| Turn interrupted before it called any tool | Runs again from the start (the interrupted model call is re-run and billed again). |
+| Turn interrupted after it called a tool | Ends with `RecoveryRequired`, even if every tool had finished and the model was writing. No tool is re-executed. |
 | Live events (text deltas, tool progress, per-call usage) | Not persisted. Reconnecting clients read the stored turn outcome instead. |
 | Unread notices from tools or the host | Dropped, since they refer to state from the dead process. |
 
 ## Tool calls
 
-Model calls can be retried after a crash, but tool calls run at most once.
+After a crash, a turn runs again only if it hasn't called a tool yet. Tool calls run at most once.
 
 ### Persist before execute
 
 When the model requests tools, the runtime writes those calls to the database *before* executing them. That ordering makes crash recovery unambiguous:
 
-- If the process dies **before** the calls are persisted, nothing ran. Borril retries the model call and lets the model decide again.
-- If it dies **after** the calls are persisted, a tool may already have produced an external side effect (sent an email, issued a refund, deleted a file). Because Borril can't know whether it succeeded, it will never run that call a second time.
+- If the process dies **before** the turn's first tool call is persisted, nothing ran. Borril runs the turn again from the start and lets the model decide again.
+- If it dies at any point **after** that, a tool may already have produced an external side effect (sent an email, issued a refund, deleted a file). Running the turn again could repeat it, so Borril ends the turn instead. This also applies when the tool's result was already saved and the process died during a later model call.
 
 In the second case, the turn ends with `RecoveryRequired` and the detail message: `"An interrupted turn may already have run tools. Verify external outcomes before retrying."`
 
@@ -156,8 +156,8 @@ Leases last 60 seconds by default<Language only="rust"> (configurable via `Runti
 
 Borril treats a clean shutdown the same way as a crash. If `borrild` or your app shuts down mid-turn, it releases its leases and leaves the turn in its current state so the next process can recover it right away:
 
-- A turn interrupted during a model call automatically retries.
-- A turn interrupted during a tool call finishes with `RecoveryRequired`.
+- A turn that hasn't called a tool yet runs again from the start.
+- A turn that has called a tool finishes with `RecoveryRequired`.
 
 Deploying or restarting never cancels a turn. Only an explicit cancel from your host or a user does, so rolling deploys don't discard in-progress work.
 
