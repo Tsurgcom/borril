@@ -66,6 +66,7 @@ uv add borril
 mkdir support-desk && cd support-desk
 npm init -y
 npm pkg set type=module
+npm install borril
 ```
 
 ```bash tab="Rust"
@@ -75,12 +76,6 @@ cargo add schemars
 cargo add serde --features derive
 cargo add tokio --features full
 ```
-
-<Language only="typescript">
-
-Next, install the `borril` package in this folder. Since it isn't on npm yet, [build it from a checkout or download it from a release](/docs/installation#typescript-sdk).
-
-</Language>
 
 ## Writing the agent
 
@@ -305,12 +300,6 @@ The fresh process opened `support.db`, loaded session `customer-ana` for the `su
 ### Reading the history
 
 You can inspect the same database with the `borril` CLI without modifying it.
-
-<Language only="typescript">
-
-If you installed the SDK from a local checkout, run `/path/to/borril/target/release/borril` instead of `npx borril`.
-
-</Language>
 
 <Language only="rust">
 

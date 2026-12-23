@@ -31,47 +31,19 @@ To upgrade later, run `uv add --upgrade borril`.
 
 Requires Node.js 22.18+ on Linux (x86-64 or ARM64) with glibc 2.35 or newer. Node.js executes `.ts` files natively, so you don't need a build step.
 
-The package isn't on npm yet. Install it from a local checkout or a GitHub release inside a project with `"type": "module"` in its `package.json`:
+Add Borril to a project with `"type": "module"` in its `package.json`:
 
 ```bash
+mkdir my-agent && cd my-agent
 npm init -y
 npm pkg set type=module
+npm install borril
+npx borril doctor
 ```
 
-### From a checkout
+The package bundles both the `borrild` daemon and the `borril` CLI. npm installs them as an optional dependency for your platform, so don't pass `--omit=optional`.
 
-You'll need git and a recent stable Rust toolchain. Clone the repo and build the daemon, CLI, and SDK outside your project directory:
-
-```bash
-git clone https://github.com/Tsurgcom/borril.git
-cd borril
-cargo build --release --bin borrild --bin borril
-cd sdk/typescript
-npm ci
-npm run build
-```
-
-Then install that directory into your project. npm creates a symlink to it and the SDK loads the daemon from the checkout's `target/` directory, so keep the checkout around:
-
-```bash
-npm install /path/to/borril/sdk/typescript
-```
-
-Note that `npx borril` isn't available with a local checkout; run `/path/to/borril/target/release/borril` instead.
-
-### From a GitHub release
-
-Download `borril-VERSION.tgz` along with the platform tarball containing the daemon and CLI from a [GitHub release](https://github.com/Tsurgcom/borril/releases), then install both together:
-
-```bash tab="x86-64"
-npm install ./borril-VERSION.tgz ./borril-linux-x64-VERSION.tgz
-```
-
-```bash tab="ARM64"
-npm install ./borril-VERSION.tgz ./borril-linux-arm64-VERSION.tgz
-```
-
-Use `npm install` in CI and Dockerfiles as well. `npm ci` will fail because the package for the other CPU architecture isn't published to npm.
+To upgrade later, run `npm install borril@latest`.
 
 ### Checking the installation
 

@@ -85,7 +85,7 @@ docker run -d --name borrild \
 
 The app container mounts the same `borril-run` volume, runs as `65532:65532` and sets `BORRIL_SOCKET=/run/borril/borril.sock`. The repository's `deploy/compose` runs Postgres + borrild + an app (`docker compose -p borril-deploy up -d --build`; `--profile test` adds a mock model server).
 
-In a Node image, install from the release's `.tgz` files with `npm install --omit=dev`, not `npm ci`: the lock file lists the platform package for the other CPU, which is not on npm yet, and `npm ci` stops with `Missing: @borril/linux-arm64@ from lock file`. Dockerfiles for both languages: https://borril.com/docs/guides/deployment#application-image.
+In a Node image, install with `npm ci --omit=dev`, and never `--omit=optional`, which leaves out the daemon. Dockerfiles for both languages: https://borril.com/docs/guides/deployment#application-image.
 
 ## App side
 

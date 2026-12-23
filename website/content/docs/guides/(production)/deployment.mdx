@@ -519,8 +519,8 @@ CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-gra
 ```dockerfile tab="TypeScript" title="Dockerfile"
 FROM node:24-bookworm-slim
 WORKDIR /opt/app
-COPY package.json package-lock.json *.tgz ./
-RUN npm install --omit=dev
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 COPY . .
 USER 65532:65532
 CMD ["node", "app.ts"]
@@ -534,9 +534,7 @@ Add the dependencies with `uv add borril fastapi uvicorn`, commit `uv.lock`, and
 
 <Language only="typescript">
 
-- `*.tgz` are the [release files](/docs/installation#typescript-sdk) you installed `borril` from. Keep them beside `package.json`.
-- Use `npm install`, not `npm ci`, with those files. The lock file has no entry for the other processor's daemon until it is on npm, and `npm ci` refuses that: `Missing: @borril/linux-arm64@ from lock file`.
-- List `node_modules` in `.dockerignore`.
+Add the dependencies with `npm install borril express`, commit `package-lock.json`, and list `node_modules` in `.dockerignore`.
 
 </Language>
 

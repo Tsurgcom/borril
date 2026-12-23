@@ -8,17 +8,12 @@ Contents: install · differences from Python · tools · agent and sessions · s
 
 ## Install
 
-The package is not on npm yet: `npm install borril` does not work. If the project already depends on `borril`, use what it has. Otherwise install from a checkout, which needs Rust for the daemon:
-
 ```sh
-git clone https://github.com/Tsurgcom/borril.git && cd borril
-cargo build --release --bin borrild --bin borril
-cd sdk/typescript && npm ci && npm run build
-cd /path/to/your/app && npm install /path/to/borril/sdk/typescript
+npm install borril             # the SDK, with borrild and the borril CLI for this platform
 export OPENAI_API_KEY=sk-...   # the SDK and borrild read the environment
 ```
 
-A GitHub release that lists `borril-VERSION.tgz` among its files also has one package per platform with the binaries, `borril-linux-x64-VERSION.tgz` and `borril-linux-arm64-VERSION.tgz`. Install both in one command, `npm install ./borril-linux-x64-VERSION.tgz ./borril-VERSION.tgz`; the main package alone has no daemon. Releases that list no `.tgz` files have no npm package.
+The binaries come from an optional dependency, `@borril/<platform>-<arch>`: don't install with `--omit=optional`. `npx borril doctor` checks the setup.
 
 The SDK picks `borrild` in this order: `new Agent({ borrildBin })`, `BORRILD_BIN`, the daemon of the installed `@borril/<platform>-<arch>` package, `borrild` on `PATH`, then `target/{release,debug}/borrild` when the SDK is used from a Borril checkout. With none it throws ``BorrilNotFoundError: this borril package has no bundled `borrild` ...``, naming the installer command.
 

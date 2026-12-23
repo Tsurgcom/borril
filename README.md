@@ -26,19 +26,10 @@ A single runtime serves many isolated sessions, each with its own history, permi
 
 ## Install
 
-For Python on Linux (x86-64 or ARM64), install the package with [uv](https://docs.astral.sh/uv/). It bundles both the daemon and the CLI:
-
-```sh
-uv add borril
-```
-
-For TypeScript, [install from a release](https://borril.com/docs/installation?lang=typescript) (the package isn't on npm yet).
-
-To install just the CLI and daemon into `~/.local/bin`:
+Install the `borril` CLI and the `borrild` daemon on Linux or macOS:
 
 ```sh
 curl -fsSL https://borril.com/install.sh | sh
-borril doctor
 ```
 
 <details>
@@ -48,7 +39,26 @@ Pass flags after `sh -s --`: `--prefix DIR` changes the install directory, `--re
 
 </details>
 
-See [Installation](https://borril.com/docs/installation) for Rust, SDK-only installs, and uninstall instructions. Run [`borril upgrade`](https://borril.com/docs/cli/upgrade) to update.
+Or run it without installing, with npx:
+
+```sh
+npx borril chat
+```
+
+Or with [uv](https://docs.astral.sh/uv/):
+
+```sh
+uvx borril chat
+```
+
+To build with the SDK, add it to your project. Both packages include the daemon and the CLI:
+
+```sh
+npm install borril   # TypeScript and JavaScript
+uv add borril        # Python
+```
+
+See [Installation](https://borril.com/docs/installation) for requirements, Rust, and uninstall instructions. Run [`borril upgrade`](https://borril.com/docs/cli/upgrade) to update.
 
 ## Try it locally
 

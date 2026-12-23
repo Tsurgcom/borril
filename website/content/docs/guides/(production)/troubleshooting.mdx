@@ -114,7 +114,7 @@ the borril npm package is not installed for support.ts; run `npm install borril`
 the borril npm package installed for support.ts cannot host agents for this command; upgrade it with `npm install borril@latest`
 ```
 
-Node.js looks for the package from the agent file's directory upwards. Install it in that project; until it is on npm, install it [from a release or a checkout](/docs/installation#typescript-sdk) instead of running the command in the error.
+Node.js looks for the package from the agent file's directory upwards. Run the command from the error in that project.
 
 </Language>
 
@@ -174,7 +174,7 @@ BorrilNotFoundError: this borril package has no bundled `borrild` (none is built
 
 The SDK was installed without the package that carries the daemon for your machine, or npm skipped it. Do one of these:
 
-- Install the package together with the [platform package](/docs/installation#typescript-sdk) for your machine.
+- Run `npm install borril` again, without `--omit=optional`.
 - Run the command in the error.
 - Set `BORRILD_BIN`, or pass `borrildBin` to `Agent`.
 
@@ -202,7 +202,7 @@ A newer release of Borril already opened this database. Upgrade the SDK, or poin
 
 <Language only="typescript">
 
-The error names `npm install borril@latest`. Until the package is on npm, install the files of a [newer release](/docs/installation#typescript-sdk) instead.
+In a Node.js project, the error names `npm install borril@latest`.
 
 </Language>
 

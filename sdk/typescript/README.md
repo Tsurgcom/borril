@@ -6,16 +6,11 @@ Requires Node.js 22.18+ on Linux or macOS. *Borril is in beta, so APIs may still
 
 ## Install
 
-The package isn't on npm yet. Build it from a checkout of this repository (requires Rust for the daemon):
-
 ```sh
-cargo build --bin borrild --bin borril
-cd sdk/typescript
-npm ci
-npm run build
+npm install borril
 ```
 
-Then add it to your project with `npm install /path/to/borril/sdk/typescript`, and run `npm pkg set type=module` there so that Node reads your files as ES modules. In a checkout the SDK finds the daemon in `target/`; elsewhere set `BORRILD_BIN`, or put `borrild` on `PATH`.
+The package includes the daemon and the `borril` CLI for your platform. Your project has to be an ES module, so run `npm pkg set type=module` if it isn't one yet.
 
 ## Quickstart
 
