@@ -6,6 +6,7 @@ use crate::filetools::{
 pub(crate) use crate::filetools::{LineReplacement, looks_binary};
 #[cfg(test)]
 use crate::filetools::{MAX_DIFF_BYTES, unified_diff};
+use borril_runtime::text_edit::match_line_endings;
 use borril_runtime::{ToolDetail, ToolError, ToolOutput};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -635,14 +636,15 @@ pub(crate) fn write_with(
         Ok(_) => {
             let bytes =
                 std::fs::read(&resolved.real).map_err(|e| io_error(project, &resolved.real, e))?;
-            (!looks_binary(&bytes)).then(|| String::from_utf8_lossy(&bytes).into_owned())
+            (!looks_binary(&bytes) && !(append && std::str::from_utf8(&bytes).is_err()))
+                .then(|| String::from_utf8_lossy(&bytes).into_owned())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(String::new()),
         Err(e) => return Err(io_error(project, &resolved.real, e)),
     };
     if append && before.is_none() {
         return Err(ToolError::model(format!(
-            "Cannot append to {shown}: file is binary or exceeds the edit size limit"
+            "Cannot append to {shown}: file is not UTF-8 text or exceeds the edit size limit"
         )));
     }
     let final_content: Cow<'_, str> = if append {
@@ -653,9 +655,10 @@ pub(crate) fn write_with(
                         "Cannot append to {shown}: resulting file would exceed the edit size limit"
                     )));
                 }
-                let mut combined = String::with_capacity(old.len() + content.len());
+                let added = match_line_endings(old, content);
+                let mut combined = String::with_capacity(old.len() + added.len());
                 combined.push_str(old);
-                combined.push_str(content);
+                combined.push_str(&added);
                 Cow::Owned(combined)
             }
             _ => Cow::Borrowed(content),

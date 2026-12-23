@@ -19,6 +19,7 @@ cap-std = "4.0"
 futures.workspace = true
 regex = "1.11"
 reqwest.workspace = true
+rustix = { version = "1", features = ["process"] }
 rusqlite.workspace = true
 schemars = "1"
 serde.workspace = true

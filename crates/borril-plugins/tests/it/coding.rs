@@ -911,6 +911,91 @@ async fn background_commands_report_output_finish_and_stop() {
 }
 
 #[tokio::test]
+async fn children_of_a_finished_background_command_are_stopped() {
+    let dir = TempDir::new();
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            vec![(
+                "start",
+                "bash",
+                json!({ "command": "sleep 60 & echo $! > child.pid", "run_in_background": true }),
+            )],
+            vec![(
+                "wait",
+                "bash_output",
+                json!({ "background_id": "bg_1", "wait": 10 }),
+            )],
+        ],
+    )
+    .await;
+    assert_eq!(ok(&run.requests, "wait")["status"], "exited");
+    let pid = dir.get("child.pid");
+    assert!(eventually_dead(pid.trim()).await, "the child survived");
+}
+
+#[tokio::test]
+async fn append_keeps_line_endings_and_refuses_other_encodings() {
+    let dir = TempDir::new();
+    dir.put("dos.txt", "one\r\n");
+    let latin = b"caf\xe9\n";
+    std::fs::write(dir.proj().join("latin.txt"), latin).unwrap();
+    let run = run(
+        CodingPlugin::new(dir.proj()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![
+            vec![("r1", "read", json!({ "path": "dos.txt" }))],
+            vec![("r2", "read", json!({ "path": "latin.txt" }))],
+            vec![(
+                "dos",
+                "write",
+                json!({ "path": "dos.txt", "content": "two\n", "append": true }),
+            )],
+            vec![(
+                "latin",
+                "write",
+                json!({ "path": "latin.txt", "content": "more\n", "append": true }),
+            )],
+        ],
+    )
+    .await;
+    ok(&run.requests, "dos");
+    assert_eq!(dir.get("dos.txt"), "one\r\ntwo\r\n");
+    assert!(err(&run.requests, "latin").contains("not UTF-8"));
+    assert_eq!(std::fs::read(dir.proj().join("latin.txt")).unwrap(), latin);
+}
+
+#[tokio::test]
+async fn the_os_sandbox_hides_secrets_behind_links() {
+    if !bwrap_works() {
+        eprintln!("skipping: bubblewrap can't create a sandbox here");
+        return;
+    }
+    let dir = TempDir::new();
+    std::fs::write(dir.outside().join("shared-env"), "dbpw=hunter22\n").unwrap();
+    std::os::unix::fs::symlink(dir.outside().join("shared-env"), dir.proj().join(".env")).unwrap();
+    std::os::unix::fs::symlink(dir.proj(), dir.proj().join("loop.pem")).unwrap();
+    dir.put("plain.txt", "dbpw=visible\n");
+    let run = run(
+        CodingPlugin::new(dir.proj()).os_sandbox(OsSandbox::new()),
+        PermissionMode::AllowAll,
+        &[],
+        vec![vec![(
+            "c",
+            "bash",
+            json!({ "command": "grep -rR dbpw . | sort -u" }),
+        )]],
+    )
+    .await;
+    let output = ok(&run.requests, "c").to_string();
+    assert!(output.contains("visible"), "{output}");
+    assert!(!output.contains("hunter22"), "{output}");
+}
+
+#[tokio::test]
 async fn background_commands_and_read_files_survive_a_replaced_plugin() {
     let dir = TempDir::new();
     let provider = Arc::new(ScriptedProvider::new(

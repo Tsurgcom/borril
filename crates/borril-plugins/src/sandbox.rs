@@ -12,7 +12,7 @@ use crate::filetools::{
 use crate::fsutil::write_atomic_in_dir;
 use async_trait::async_trait;
 use borril_kernel::{InstanceId, Permission, TrustLevel};
-use borril_runtime::text_edit::TextReplacement;
+use borril_runtime::text_edit::{TextReplacement, match_line_endings};
 use borril_runtime::{
     FileRoot, FileRootContent, Plugin, PluginRegistrar, ToolCx, ToolDetail, ToolError, ToolOutput,
     is_notebook_path, tool_fn,
@@ -1394,7 +1394,8 @@ fn write_file(
             let bytes = dir.read(path).map_err(|e| io_error(path, e))?;
             (
                 false,
-                (!looks_binary(&bytes)).then(|| String::from_utf8_lossy(&bytes).into_owned()),
+                (!looks_binary(&bytes) && !(append && std::str::from_utf8(&bytes).is_err()))
+                    .then(|| String::from_utf8_lossy(&bytes).into_owned()),
             )
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => (true, Some(String::new())),
@@ -1402,7 +1403,7 @@ fn write_file(
     };
     if append && before.is_none() {
         return Err(ToolError::model(format!(
-            "Cannot append to {shown}: file is binary or exceeds the {MAX_FILE_BYTES} byte limit"
+            "Cannot append to {shown}: file is not UTF-8 text or exceeds the {MAX_FILE_BYTES} byte limit"
         )));
     }
     let final_content: std::borrow::Cow<'_, str> = if append {
@@ -1413,9 +1414,10 @@ fn write_file(
                         "Cannot append to {shown}: resulting file would exceed {MAX_FILE_BYTES} bytes"
                     )));
                 }
-                let mut combined = String::with_capacity(old.len() + content.len());
+                let added = match_line_endings(old, content);
+                let mut combined = String::with_capacity(old.len() + added.len());
                 combined.push_str(old);
-                combined.push_str(content);
+                combined.push_str(&added);
                 std::borrow::Cow::Owned(combined)
             }
             _ => std::borrow::Cow::Borrowed(content),

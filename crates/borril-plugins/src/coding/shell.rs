@@ -406,11 +406,8 @@ impl SecretFiles {
             if base.contains(['*', '?', '[']) {
                 continue;
             }
-            let path = PathBuf::from(base);
-            if let Ok(meta) = std::fs::symlink_metadata(&path)
-                && (meta.is_dir() || meta.is_file())
-            {
-                out.push((path, meta.is_dir()));
+            if let Some(found) = secret_target(Path::new(base), root) {
+                out.push(found);
             }
         }
         let walker = ignore::WalkBuilder::new(root)
@@ -434,6 +431,18 @@ impl SecretFiles {
             let Some(kind) = entry.file_type() else {
                 continue;
             };
+            if kind.is_symlink() {
+                if let Some((target, dir)) = secret_target(entry.path(), root)
+                    && [entry.path(), &target]
+                        .iter()
+                        .any(|path| super::is_secret(&self.rules, &self.subject, path))
+                    && !out.iter().any(|(p, _)| target.starts_with(p))
+                    && !tracked.iter().any(|t| t.starts_with(&target))
+                {
+                    out.push((target, dir));
+                }
+                continue;
+            }
             if !(kind.is_dir() || kind.is_file()) {
                 continue;
             }
@@ -446,6 +455,19 @@ impl SecretFiles {
         }
         out
     }
+}
+
+fn secret_target(path: &Path, root: &Path) -> Option<(PathBuf, bool)> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let meta = real.metadata().ok()?;
+    let holds_root = std::fs::canonicalize(root).is_ok_and(|root| root.starts_with(&real));
+    ((meta.is_dir() || meta.is_file()) && !holds_root).then(|| (real, meta.is_dir()))
+}
+
+fn shows(reads: &[String], path: &Path) -> bool {
+    reads.iter().any(|read| {
+        Path::new(read) == path || std::fs::canonicalize(read).is_ok_and(|real| real == path)
+    })
 }
 
 fn tracked_files(root: &Path) -> Vec<PathBuf> {
@@ -768,7 +790,7 @@ impl Shell {
             Vec::new()
         };
         for (path, dir) in self.secrets.masks(&self.root) {
-            if inside_emptied(&path) || shown.iter().any(|read| Path::new(read) == path) {
+            if inside_emptied(&path) || shows(&shown, &path) {
                 continue;
             }
             if dir {
@@ -830,7 +852,7 @@ impl Shell {
                 .masks(&self.root)
                 .into_iter()
                 .map(|(path, _)| path)
-                .filter(|path| !shown.iter().any(|read| Path::new(read) == path)),
+                .filter(|path| !shows(&shown, path)),
         );
         policy
     }
@@ -1136,6 +1158,7 @@ impl Shell {
         let notices = cx.notices.clone();
         tokio::spawn(async move {
             let status = child.wait().await;
+            kill_group(waiting.pgid);
             let _ = tokio::time::timeout(DRAIN_GRACE, reader_task).await;
             let next = match status {
                 Ok(status) => JobState::Exited(status.code(), status.signal()),

@@ -116,8 +116,9 @@ impl Sealed {
         self.paths
             .iter()
             .filter_map(|path| {
-                let meta = std::fs::symlink_metadata(path).ok()?;
-                Some((path.clone(), meta.is_dir()))
+                let real = std::fs::canonicalize(path).ok()?;
+                let dir = real.is_dir();
+                Some((real, dir))
             })
             .collect()
     }

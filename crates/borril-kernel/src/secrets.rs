@@ -391,8 +391,11 @@ fn url_passwords(line: &str) -> Vec<Range<usize>> {
     let mut at = 0;
     while let Some(found) = line[at..].find("://") {
         let scheme_start = line[..at + found]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || "+-.".contains(c)))
-            .map_or(0, |i| i + 1);
+            .char_indices()
+            .rev()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || "+-.".contains(*c))
+            .last()
+            .map_or(at + found, |(i, _)| i);
         if let Some(password) = url_password(&line[scheme_start..]) {
             ranges.push(scheme_start + password.start..scheme_start + password.end);
         }
@@ -1681,6 +1684,31 @@ pub fn secret_file_values(name: &str, text: &str) -> Vec<(Option<String>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_url_after_any_character_is_masked_without_a_panic() {
+        for before in [
+            "",
+            " ",
+            "\u{ff08}",
+            "\u{201c}",
+            "\u{2192}",
+            "\u{1f600}",
+            "\u{e9}",
+        ] {
+            let ranges = |url: &str| url_passwords(&format!("{before}{url}"));
+            assert!(ranges("https://example.com").is_empty());
+            assert!(ranges("://example.com").is_empty());
+            let start = before.len() + "https://me:".len();
+            assert_eq!(
+                ranges("https://me:hunter22@example.com"),
+                vec![Range {
+                    start,
+                    end: start + "hunter22".len()
+                }]
+            );
+        }
+    }
 
     #[test]
     fn names_that_hold_credentials() {

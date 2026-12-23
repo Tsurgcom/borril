@@ -148,7 +148,18 @@ pub fn replace_text(
     Ok((out, count))
 }
 
-/// Replaces `old` with `new` in `text`, retrying with CRLF line endings when `text` uses CRLF
+/// Gives `new` CRLF line endings when every line of `text` ends in CRLF and `new` uses LF.
+pub fn match_line_endings<'a>(text: &str, new: &'a str) -> Cow<'a, str> {
+    let crlf = text.matches("\r\n").count();
+    if crlf > 0 && crlf == text.matches('\n').count() && new.contains('\n') && !new.contains('\r') {
+        Cow::Owned(new.replace('\n', "\r\n"))
+    } else {
+        Cow::Borrowed(new)
+    }
+}
+
+/// Replaces `old` with `new` in `text`, giving `new` the line endings of `text` and retrying
+/// with CRLF line endings when `text` uses CRLF
 /// and `old` uses LF.
 ///
 /// # Errors
@@ -160,7 +171,7 @@ pub fn replace_text_crlf(
     new: &str,
     replace_all: bool,
 ) -> Result<(String, usize), ReplaceError> {
-    let found = replace_text(text, old, new, replace_all);
+    let found = replace_text(text, old, &match_line_endings(text, new), replace_all);
     if matches!(found, Err(ReplaceError::NotFound))
         && text.contains("\r\n")
         && old.contains('\n')
@@ -1352,6 +1363,19 @@ pub fn apply_line_ranges(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_line_takes_the_line_endings_of_the_file() {
+        let edit = |text: &str| {
+            replace_text_crlf(text, "two", "two\nmore", false)
+                .unwrap()
+                .0
+        };
+        assert_eq!(edit("one\r\ntwo\r\n"), "one\r\ntwo\r\nmore\r\n");
+        assert_eq!(edit("one\ntwo\n"), "one\ntwo\nmore\n");
+        assert_eq!(edit("one\r\ntwo\n"), "one\r\ntwo\nmore\n");
+        assert_eq!(edit("two"), "two\nmore");
+    }
 
     #[test]
     fn json_escaped_len_matches_serde_json() {

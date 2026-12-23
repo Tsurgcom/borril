@@ -235,7 +235,9 @@ fn parse(command: &str) -> Parsed {
                             p.word.push(d);
                         }
                         '\\' => {
-                            if let Some(e) = chars.next() {
+                            if let Some(e) = chars.next()
+                                && e != '\n'
+                            {
                                 p.word.push(e);
                             }
                         }
@@ -246,13 +248,14 @@ fn parse(command: &str) -> Parsed {
                     p.vouched = false;
                 }
             }
-            '\\' => {
-                p.in_word = true;
-                match chars.next() {
-                    Some('\n') | None => {}
-                    Some(e) => p.word.push(e),
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                None => p.in_word = true,
+                Some(e) => {
+                    p.in_word = true;
+                    p.word.push(e);
                 }
-            }
+            },
             '$' | '`' | '(' | ')' | '{' | '}' => {
                 p.vouched = false;
                 p.in_word = true;
@@ -344,7 +347,7 @@ fn parse(command: &str) -> Parsed {
                 }
                 p.end_part(false);
             }
-            c if c.is_whitespace() => p.end_word(),
+            ' ' | '\t' => p.end_word(),
             _ => {
                 p.in_word = true;
                 p.word.push(c);
@@ -440,10 +443,28 @@ const WRAPPED: &[(&str, &[&str], usize)] = &[
     ("sg", &[], 1),
 ];
 
+const KEYWORDS: &[&str] = &[
+    "if", "then", "elif", "else", "while", "until", "do", "!", "coproc",
+];
+
+fn is_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let name = name.strip_suffix('+').unwrap_or(name);
+    let name = name.split_once('[').map_or(name, |(name, _)| name);
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn unwrapped(words: &[String]) -> (usize, Vec<&str>) {
     let mut i = 0;
     let mut wrappers = Vec::new();
     while i < words.len() {
+        if is_assignment(&words[i]) || KEYWORDS.contains(&words[i].as_str()) {
+            i += 1;
+            continue;
+        }
         let prog = program(&words[i]);
         let Some(&(name, valued, positional)) = WRAPPED.iter().find(|(n, ..)| *n == prog) else {
             break;
@@ -1427,7 +1448,7 @@ fn valued_flags(prog: &str) -> &'static [(&'static str, usize)] {
             ("-o", 1),
             ("-n", 1),
         ],
-        "od" => &[("-A", 1), ("-j", 1), ("-N", 1), ("-t", 1), ("-w", 1)],
+        "od" => &[("-A", 1), ("-j", 1), ("-N", 1), ("-t", 1)],
         "jq" => &[
             ("--arg", 2),
             ("--argjson", 2),
@@ -1622,6 +1643,13 @@ fn reads_of(
             .iter()
             .position(|a| !a.starts_with('-'))
             .unwrap_or(args.len());
+        if matches!(args.get(at).map(String::as_str), Some("diff" | "blame")) {
+            for raw in positionals(&args[at + 1..], &[]) {
+                if let Some(path) = cx.resolve(raw, cwd) {
+                    out.push(path);
+                }
+            }
+        }
         if args.get(at).is_some_and(|sub| sub == "blame") {
             for raw in option_values(&args[at + 1..], "--contents", None, "") {
                 if let Some(path) = cx.resolve(raw, cwd) {
@@ -1829,7 +1857,7 @@ fn read_only_ok(prog: &str, args: &[String], sandboxed: bool) -> bool {
                     return false;
                 }
             }
-            "diff" if !reject(&recursion, DIFF_VALUED) => return false,
+            "diff" => return false,
             _ => {}
         }
         if file_operands(prog, args).iter().any(|w| has_glob(w)) {
@@ -1866,6 +1894,14 @@ fn read_only_ok(prog: &str, args: &[String], sandboxed: bool) -> bool {
         }
         _ => printer || NAME_LISTERS.contains(&prog),
     }
+}
+
+/// Outside a repository, or with a path outside it, `git diff A B` prints both files whole.
+fn may_compare_files(args: &[String]) -> bool {
+    let revision = |a: &str| a == "HEAD" || a.contains(['~', '^', '@']) || a.contains("..");
+    let operands = positionals(args, &[]);
+    operands.contains(&"/dev/null")
+        || operands.len() > 1 && !operands.iter().any(|a| revision(a) && !a.contains('/'))
 }
 
 fn git_ok(args: &[String], sandboxed: bool) -> bool {
@@ -1922,10 +1958,11 @@ fn git_ok(args: &[String], sandboxed: bool) -> bool {
         "--points-at",
     ];
     match sub.as_str() {
-        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "cat-file"
-        | "blame" | "shortlog" | "describe" | "merge-base" | "name-rev" | "count-objects"
-        | "rev-list" | "show-ref" | "whatchanged" | "version" | "diff-tree" | "diff-index"
-        | "diff-files" | "show-branch" | "for-each-ref" | "cherry" => true,
+        "diff" => sandboxed || !may_compare_files(rest),
+        "status" | "log" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "cat-file" | "blame"
+        | "shortlog" | "describe" | "merge-base" | "name-rev" | "count-objects" | "rev-list"
+        | "show-ref" | "whatchanged" | "version" | "diff-tree" | "diff-index" | "diff-files"
+        | "show-branch" | "for-each-ref" | "cherry" => true,
         "grep" => sandboxed,
         "branch" => {
             let positional = rest.iter().any(|a| !a.starts_with('-'));
@@ -2356,6 +2393,62 @@ mod tests {
     }
 
     #[test]
+    fn comparing_files_is_safe_only_in_a_sandbox() {
+        for command in [
+            "diff -u a.txt b.txt",
+            "diff -N empty .",
+            "git diff /dev/null notes.txt",
+            "git diff empty src",
+        ] {
+            assert!(!class(command, false).safe, "{command}");
+        }
+        assert!(class("diff -u a.txt b.txt", true).safe);
+        assert!(class("git diff HEAD -- src tests", false).safe);
+        assert!(class("git diff main..dev", false).safe);
+        for command in ["git diff /dev/null .env", "od -w .env", "git blame .env"] {
+            let reads = class(command, true).reads;
+            assert!(
+                reads.contains(&"/home/me/proj/.env".to_string()),
+                "{command}: {reads:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_blanks_bash_splits_on_end_a_word() {
+        for blank in ['\r', '\u{c}', '\u{b}', '\u{a0}', '\u{2003}'] {
+            let command = format!("echo a{blank}#; git push origin main");
+            let found = class(&command, false);
+            assert!(!found.safe && found.floor.is_some(), "{command:?}");
+            let (parts, _) = crate::rules::split_command(&command);
+            assert_eq!(parts.len(), 2, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn the_floor_sees_a_command_behind_ordinary_shell_syntax() {
+        for command in [
+            "true && \\\n  git push origin main",
+            "git \\\n  push origin main",
+            "gi\\\nt push origin main",
+            "GIT_TERMINAL_PROMPT=0 git push origin main",
+            "A=1 B+=2 sudo ls",
+            "if true; then git push origin main; fi",
+            "for r in origin; do git push $r main; done",
+            "while ! git push origin main; do sleep 1; done",
+            "! git push origin main",
+        ] {
+            assert!(class(command, true).floor.is_some(), "{command}");
+        }
+        assert!(class("true && \\\n  ls", false).safe);
+        assert!(!class("PAGER=evil git log", true).safe);
+        assert_eq!(
+            class("true && \\\n cat .env", true).reads,
+            ["/home/me/proj/.env"]
+        );
+    }
+
+    #[test]
     fn read_only_commands_and_checks_in_a_sandbox_are_safe() {
         for command in [
             "ls",
@@ -2367,7 +2460,6 @@ mod tests {
             "grep -n TODO src/lib.rs",
             "grep -d skip TODO src/lib.rs",
             "grep --directories=read TODO src/lib.rs",
-            "diff -u a.txt b.txt",
             "find . -name '*.rs'",
             "git status",
             "git status --short",

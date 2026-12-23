@@ -161,6 +161,7 @@ A shell tool may declare a `ShellPolicy`:
 Every part of the command is one of:
 
 - a known read-only command with paths inside the project: `ls`, `cat`, `grep`, `find` without `-exec`, `git status`, `git diff` and similar, with git only from the project root
+- only in the sandbox, `diff` or `git diff` on two paths, which can print a secret file whole
 - only in the sandbox, one of the project's own checks, such as `cargo test` or `pytest`
 
 Safe commands run without the judge or a person. If the shell tool is marked `ask`, every command asks a person.

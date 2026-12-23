@@ -388,3 +388,42 @@ async fn plan_mode_runs_read_only_mcp_tools_and_refuses_the_rest() {
     assert!(!saved, "the mutating MCP tool never ran");
     mcp.close();
 }
+
+#[tokio::test]
+async fn closing_a_wrapped_server_stops_the_whole_process_group() {
+    let dir = std::env::temp_dir().join(format!("borril-mcp-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pid_file = dir.join("pid");
+    let server = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/mcp_stdio_server.py"
+    );
+    let script = format!(
+        "sleep 60 & echo $! > '{}'; python3 '{server}' normal; true",
+        pid_file.display()
+    );
+    let mcp = McpClient::connect(
+        McpServerConfig::stdio("fixture", "sh")
+            .arg("-c")
+            .arg(script),
+    )
+    .await
+    .unwrap();
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    let alive = || {
+        std::fs::read_to_string(format!("/proc/{}/stat", pid.trim()))
+            .is_ok_and(|stat| !stat.contains(") Z "))
+    };
+    if cfg!(target_os = "linux") {
+        assert!(alive());
+    }
+    mcp.close();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while alive() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the server's children stop with it");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

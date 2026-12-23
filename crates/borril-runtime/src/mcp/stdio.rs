@@ -104,7 +104,18 @@ impl StdioSession {
     }
 }
 
+struct Group(Option<rustix::process::Pid>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        if let Some(group) = self.0 {
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        }
+    }
+}
+
 struct Connection {
+    _group: Group,
     child: Child,
     input: ChildStdin,
     output: BufReader<ChildStdout>,
@@ -143,6 +154,12 @@ impl Connection {
             command.current_dir(directory);
         }
         let mut child = command.spawn()?;
+        let group = Group(
+            child
+                .id()
+                .and_then(|id| i32::try_from(id).ok())
+                .and_then(rustix::process::Pid::from_raw),
+        );
         let input = child
             .stdin
             .take()
@@ -152,6 +169,7 @@ impl Connection {
             .take()
             .ok_or_else(|| protocol("missing subprocess stdout"))?;
         Ok(Self {
+            _group: group,
             child,
             input,
             output: BufReader::new(output),

@@ -667,9 +667,15 @@ fn path_overlaps(pattern: &str, path: &str) -> bool {
     glob_overlap(pattern, path)
 }
 
+const MAX_GLOB_PATH: usize = 4096;
+
+/// A path longer than any file system takes counts as overlapping, so deny and ask rules hold.
 fn glob_overlap(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    if t.len() > MAX_GLOB_PATH {
+        return true;
+    }
     let mut memo = vec![vec![[None; 2]; t.len() + 1]; p.len() + 1];
     overlap_at(&p, &t, 0, 0, false, &mut memo)
 }
@@ -861,7 +867,9 @@ pub fn split_command(command: &str) -> (Vec<String>, bool) {
                             word.push(d);
                         }
                         '\\' => {
-                            if let Some(e) = chars.next() {
+                            if let Some(e) = chars.next()
+                                && e != '\n'
+                            {
                                 word.push(e);
                             }
                         }
@@ -872,13 +880,14 @@ pub fn split_command(command: &str) -> (Vec<String>, bool) {
                     vouched = false;
                 }
             }
-            '\\' => {
-                in_word = true;
-                match chars.next() {
-                    Some('\n') | None => {}
-                    Some(e) => word.push(e),
+            '\\' => match chars.next() {
+                Some('\n') => {}
+                None => in_word = true,
+                Some(e) => {
+                    in_word = true;
+                    word.push(e);
                 }
-            }
+            },
             '$' | '`' | '(' | ')' | '{' | '}' | '<' => {
                 vouched = false;
                 in_word = true;
@@ -902,7 +911,7 @@ pub fn split_command(command: &str) -> (Vec<String>, bool) {
                 }
                 let mut target = String::new();
                 while let Some(&d) = chars.peek() {
-                    if d.is_whitespace() || matches!(d, ';' | '&' | '|') {
+                    if matches!(d, ' ' | '\t' | '\n' | ';' | '&' | '|') {
                         break;
                     }
                     target.push(d);
@@ -942,7 +951,7 @@ pub fn split_command(command: &str) -> (Vec<String>, bool) {
                 finish_word(&mut word, &mut in_word, &mut words);
                 finish_part(&mut words, &mut parts, &mut vouched);
             }
-            c if c.is_whitespace() => finish_word(&mut word, &mut in_word, &mut words),
+            ' ' | '\t' => finish_word(&mut word, &mut in_word, &mut words),
             '#' if !in_word => {
                 for d in chars.by_ref() {
                     if d == '\n' {
@@ -1066,6 +1075,32 @@ mod tests {
             Some(&edit()),
             Some("/home/me"),
         )
+    }
+
+    #[test]
+    fn an_endless_wildcard_path_is_denied_without_recursing() {
+        let long = format!("/proj/{}*", "a".repeat(200_000));
+        assert!(matches!(
+            on_edit(&["edit(secret/**)=deny"], &long),
+            RuleVerdict::Deny(_)
+        ));
+    }
+
+    #[test]
+    fn deny_rules_see_past_assignments_and_keywords() {
+        for command in [
+            "X=1 git push",
+            "if true; then git push; fi",
+            "true && \\\n git push",
+        ] {
+            assert!(
+                matches!(
+                    on_bash(&["bash(git push*)=deny", "bash"], command),
+                    RuleVerdict::Deny(_)
+                ),
+                "{command}"
+            );
+        }
     }
 
     #[test]
