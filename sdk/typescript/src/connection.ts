@@ -192,7 +192,8 @@ export interface ConnectionOptions {
    * Join as a host alongside an active host connection instead of failing the handshake. This
    * connection becomes the default host for callbacks; the earlier host keeps its role and its
    * registrations until it disconnects. With `pool`, the definitions this connection registers
-   * replace the pool's, for a rolling deploy.
+   * replace the pool's, for a rolling deploy; only the first connection takes over, and reconnects
+   * join the pool as it then is.
    */
   takeover?: boolean;
   /**
@@ -1942,6 +1943,7 @@ export abstract class BorrilConnection {
   _rpcSem: Semaphore | null = null;
 
   readonly #explicitRole: string | null;
+  #poolJoined = false;
   readonly #connectLock = new Mutex();
   readonly #closeLock = new Mutex();
   readonly #stderrTail: string[] = [];
@@ -3283,7 +3285,7 @@ export abstract class BorrilConnection {
       max_protocol_version: PROTOCOL_VERSION,
       host_id: this.hostId,
       role: this.role,
-      takeover: this.takeover,
+      takeover: this.takeover && !(this.pool !== null && this.#poolJoined),
       capabilities: {
         ordered_requests: this.orderedRequests,
         opt_out_notifications: this.optOutNotifications,
@@ -3335,6 +3337,7 @@ export abstract class BorrilConnection {
         protocolVersion: textOrNull(hello.protocol_version),
       });
     }
+    this.#poolJoined = this.pool !== null;
     if (publish) this._applyHello(hello);
     return hello;
   }

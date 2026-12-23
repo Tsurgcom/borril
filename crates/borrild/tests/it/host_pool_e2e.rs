@@ -1,5 +1,5 @@
 use borril_kernel::{StopReason, TokenUsage};
-use borril_providers::{ProviderEvent, ScriptedProvider};
+use borril_providers::{ProviderError, ProviderEvent, ScriptedProvider};
 use borril_runtime::{BorrilRuntime, OutputHygiene, SqliteStore};
 use borrild::wire::{PROTOCOL_VERSION, RpcError, WireFrame, read_frame, write_frame};
 use serde_json::{Value, json};
@@ -20,6 +20,7 @@ struct Conn {
     reader: OwnedReadHalf,
     writer: OwnedWriteHalf,
     next_id: u64,
+    hello: Value,
 }
 
 impl Conn {
@@ -29,12 +30,13 @@ impl Conn {
             reader,
             writer,
             next_id: 0,
+            hello: Value::Null,
         };
         let mut params = json!({"protocol_version": PROTOCOL_VERSION, "host_id": "app"});
         for (key, value) in hello.as_object().unwrap() {
             params[key] = value.clone();
         }
-        conn.rpc("host.hello", params).await?;
+        conn.hello = conn.rpc("host.hello", params).await?;
         Ok(conn)
     }
 
@@ -145,27 +147,49 @@ impl Member {
         } = conn;
         let reader = tokio::spawn(async move {
             while let Ok(frame) = read_frame(&mut reader).await {
-                if let WireFrame::Request { id, method, params } = frame
-                    && (method == "host.invoke_tool" || method == "host.invoke_hook")
-                {
-                    let call_id = params["call_id"].as_str().unwrap_or_default().to_string();
-                    let _ = calls.send(Call {
-                        member: index,
-                        id,
-                        method,
-                        call_id,
-                    });
-                }
+                let call = match frame {
+                    WireFrame::Request { id, method, params }
+                        if method.starts_with("host.invoke_") =>
+                    {
+                        Call {
+                            member: index,
+                            id,
+                            method,
+                            call_id: params["call_id"].as_str().unwrap_or_default().to_string(),
+                        }
+                    }
+                    WireFrame::Notification { method, params }
+                        if method == "proactive.check_failed" =>
+                    {
+                        Call {
+                            member: index,
+                            id: Value::Null,
+                            method,
+                            call_id: params["check_id"].as_str().unwrap_or_default().to_string(),
+                        }
+                    }
+                    _ => continue,
+                };
+                let _ = calls.send(call);
             }
         });
         Self { writer, reader }
     }
 
+    async fn send(&mut self, method: &str, params: Value) {
+        write_frame(
+            &mut self.writer,
+            WireFrame::request(json!(Uuid::new_v4().to_string()), method, params),
+        )
+        .await
+        .unwrap();
+    }
+
     async fn reply(&mut self, call: &Call) {
-        let result = if call.method == "host.invoke_hook" {
-            json!({"action": "allow"})
-        } else {
-            json!({"kind": "ok", "content": "done"})
+        let result = match call.method.as_str() {
+            "host.invoke_hook" => json!({"action": "allow"}),
+            "host.invoke_gate" => json!({"verdict": "pass"}),
+            _ => json!({"kind": "ok", "content": "done"}),
         };
         write_frame(
             &mut self.writer,
@@ -188,16 +212,70 @@ async fn pool_of_four(
     let (calls_tx, calls) = mpsc::unbounded_channel();
     let mut members = Vec::new();
     for index in 0..4 {
-        let mut conn = Conn::open(sock, json!({"role": "host", "pool": "web"}))
-            .await
-            .unwrap();
-        conn.register(&["work"]).await.unwrap();
-        conn.rpc("registry.register_hooks", json!({"hooks": hooks}))
-            .await
-            .unwrap();
-        members.push(Some(Member::serve(index, conn, calls_tx.clone())));
+        members.push(Some(join(sock, index, hooks, &calls_tx).await));
     }
     (members, calls)
+}
+
+async fn join(
+    sock: &PathBuf,
+    index: usize,
+    hooks: &[&str],
+    calls: &mpsc::UnboundedSender<Call>,
+) -> Member {
+    let mut conn = Conn::open(sock, json!({"role": "host", "pool": "web"}))
+        .await
+        .unwrap();
+    conn.register(&["work"]).await.unwrap();
+    conn.rpc("registry.register_hooks", json!({"hooks": hooks}))
+        .await
+        .unwrap();
+    Member::serve(index, conn, calls.clone())
+}
+
+async fn join_with_template(
+    sock: &PathBuf,
+    index: usize,
+    hello: Value,
+    method: &str,
+    template: &Value,
+    calls: &mpsc::UnboundedSender<Call>,
+) -> (Member, Value) {
+    let mut hello_params = json!({"role": "host", "pool": "web"});
+    for (key, value) in hello.as_object().unwrap() {
+        hello_params[key] = value.clone();
+    }
+    let mut conn = Conn::open(sock, hello_params).await.unwrap();
+    conn.rpc(method, template.clone()).await.unwrap();
+    let hello = conn.hello.clone();
+    (Member::serve(index, conn, calls.clone()), hello)
+}
+
+async fn run_turn(client: &mut Conn, session: &str) -> BTreeSet<String> {
+    dispatch_on(client, session, "chat", json!({"message": "go"})).await
+}
+
+async fn dispatch_on(
+    client: &mut Conn,
+    session: &str,
+    port: &str,
+    payload: Value,
+) -> BTreeSet<String> {
+    client
+        .rpc(
+            "instance.subscribe",
+            json!({"instance_id": session, "after_seq": 0}),
+        )
+        .await
+        .unwrap();
+    let reply = client
+        .rpc(
+            "instance.dispatch",
+            json!({"instance_id": session, "port_id": port, "payload": payload}),
+        )
+        .await
+        .unwrap();
+    BTreeSet::from([reply["turn_id"].as_str().unwrap().to_string()])
 }
 
 async fn take_calls(calls: &mut mpsc::UnboundedReceiver<Call>, n: usize) -> Vec<Call> {
@@ -215,21 +293,7 @@ async fn take_calls(calls: &mut mpsc::UnboundedReceiver<Call>, n: usize) -> Vec<
 async fn dispatch_all(client: &mut Conn, sessions: usize) -> BTreeSet<String> {
     let mut turns = BTreeSet::new();
     for i in 0..sessions {
-        client
-            .rpc(
-                "instance.subscribe",
-                json!({"instance_id": format!("shop:u{i}"), "after_seq": 0}),
-            )
-            .await
-            .unwrap();
-        let reply = client
-            .rpc(
-                "instance.dispatch",
-                json!({"instance_id": format!("shop:u{i}"), "port_id": "chat", "payload": {"message": "go"}}),
-            )
-            .await
-            .unwrap();
-        turns.insert(reply["turn_id"].as_str().unwrap().to_string());
+        turns.extend(run_turn(client, &format!("shop:u{i}")).await);
     }
     turns
 }
@@ -272,15 +336,7 @@ async fn tool_calls_spread_evenly_across_four_pool_members() {
 
     let turns = dispatch_all(&mut client, SESSIONS).await;
     let held = take_calls(&mut calls, SESSIONS).await;
-    let counts = per_member(&held);
-    let even = SESSIONS / 4;
-    for member in 0..4 {
-        let n = counts.get(&member).copied().unwrap_or(0);
-        assert!(
-            n.abs_diff(even) * 4 <= even,
-            "member {member} got {n} of {SESSIONS} calls: {counts:?}"
-        );
-    }
+    assert_near_even(&per_member(&held), SESSIONS, 4);
     for call in &held {
         members[call.member].as_mut().unwrap().reply(call).await;
     }
@@ -390,10 +446,9 @@ async fn hooks_spread_across_pool_members_and_a_killed_member_fails_only_its_hoo
 
 #[tokio::test]
 async fn a_member_with_a_different_tool_set_is_refused_unless_it_takes_over() {
-    let provider = Arc::new(ScriptedProvider::new(
-        "scripted",
-        vec![tool_call("t1"), text("done")],
-    ));
+    let mut script: Vec<_> = (0..4).map(|i| tool_call(&format!("t{i}"))).collect();
+    script.extend((0..4).map(|_| text("done")));
+    let provider = Arc::new(ScriptedProvider::new("scripted", script));
     let (shutdown, sock) = start(provider).await;
     let mut first = Conn::open(&sock, json!({"role": "host", "pool": "web"}))
         .await
@@ -462,12 +517,20 @@ async fn a_member_with_a_different_tool_set_is_refused_unless_it_takes_over() {
         .unwrap();
     let (calls_tx, mut calls) = mpsc::unbounded_channel();
     let _first = Member::serve(0, first, calls_tx.clone());
-    let mut deploy = Member::serve(1, deploy, calls_tx);
+    let mut deploy = Member::serve(1, deploy, calls_tx.clone());
+    let _drifted = Member::serve(2, drifted, calls_tx.clone());
+    let _checking = Member::serve(3, checking, calls_tx);
     let mut client = Conn::open(&sock, json!({"role": "client"})).await.unwrap();
-    let turns = dispatch_all(&mut client, 1).await;
-    let call = take_calls(&mut calls, 1).await.remove(0);
-    assert_eq!(call.member, 1, "a call goes to the member that took over");
-    deploy.reply(&call).await;
+    let turns = dispatch_all(&mut client, 4).await;
+    let held = take_calls(&mut calls, 4).await;
+    assert!(
+        held.iter().all(|c| c.member == 1),
+        "only the member that took over gets calls: {:?}",
+        per_member(&held)
+    );
+    for call in &held {
+        deploy.reply(call).await;
+    }
     all_completed(&mut client, turns).await;
     shutdown.cancel();
     let _ = std::fs::remove_file(&sock);
@@ -484,11 +547,17 @@ async fn a_pool_and_a_lone_host_never_share_a_daemon_silently() {
         .unwrap();
     assert_eq!(refused.code, -32005);
     drop(lone);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let member = Conn::open(&sock, json!({"role": "host", "pool": "web"}))
-        .await
-        .unwrap();
+    let member = tokio::time::timeout(WAIT, async {
+        loop {
+            match Conn::open(&sock, json!({"role": "host", "pool": "web"})).await {
+                Ok(member) => return member,
+                Err(error) => assert_eq!(error.code, -32005),
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pool joins once the lone host has gone");
     let refused = Conn::open(&sock, json!({"role": "host", "host_id": "other"}))
         .await
         .err()
@@ -513,6 +582,247 @@ async fn a_pool_and_a_lone_host_never_share_a_daemon_silently() {
         .unwrap();
     assert_eq!(refused.code, -32602);
     drop(member);
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+fn assert_near_even(counts: &BTreeMap<usize, usize>, total: usize, members: usize) {
+    let even = total / members;
+    for member in 0..members {
+        let n = counts.get(&member).copied().unwrap_or(0);
+        assert!(
+            n.abs_diff(even) * 4 <= even,
+            "member {member} got {n} of {total}: {counts:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn hooks_and_tool_calls_of_back_to_back_turns_each_spread_across_the_pool() {
+    const TURNS: usize = 40;
+    let script: Vec<_> = (0..TURNS)
+        .flat_map(|i| [tool_call(&format!("s{i}")), text("done")])
+        .collect();
+    let provider = Arc::new(ScriptedProvider::new("scripted", script));
+    let (shutdown, sock) = start(provider).await;
+    let (mut members, mut calls) = pool_of_four(&sock, &["before_tool"]).await;
+    let mut client = Conn::open(&sock, json!({"role": "client"})).await.unwrap();
+
+    let mut hooks = Vec::new();
+    let mut tools = Vec::new();
+    for _ in 0..TURNS {
+        let turns = run_turn(&mut client, "shop:solo").await;
+        for _ in 0..2 {
+            let call = take_calls(&mut calls, 1).await.remove(0);
+            members[call.member].as_mut().unwrap().reply(&call).await;
+            if call.method == "host.invoke_hook" {
+                hooks.push(call);
+            } else {
+                tools.push(call);
+            }
+        }
+        all_completed(&mut client, turns).await;
+    }
+    assert_eq!(hooks.len(), TURNS);
+    assert_eq!(tools.len(), TURNS);
+    assert_near_even(&per_member(&hooks), TURNS, 4);
+    assert_near_even(&per_member(&tools), TURNS, 4);
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn a_session_started_on_one_member_spreads_to_members_that_join_later() {
+    let script: Vec<_> = (0..5)
+        .flat_map(|i| [tool_call(&format!("l{i}")), text("done")])
+        .collect();
+    let provider = Arc::new(ScriptedProvider::new("scripted", script));
+    let (shutdown, sock) = start(provider).await;
+    let (calls_tx, mut calls) = mpsc::unbounded_channel();
+    let mut members = vec![join(&sock, 0, &[], &calls_tx).await];
+    let mut client = Conn::open(&sock, json!({"role": "client"})).await.unwrap();
+
+    let turns = run_turn(&mut client, "shop:early").await;
+    let call = take_calls(&mut calls, 1).await.remove(0);
+    assert_eq!(call.member, 0);
+    members[0].reply(&call).await;
+    all_completed(&mut client, turns).await;
+
+    for index in 1..4 {
+        members.push(join(&sock, index, &[], &calls_tx).await);
+    }
+    let mut served = BTreeSet::new();
+    for _ in 0..4 {
+        let turns = run_turn(&mut client, "shop:early").await;
+        let call = take_calls(&mut calls, 1).await.remove(0);
+        served.insert(call.member);
+        members[call.member].reply(&call).await;
+        all_completed(&mut client, turns).await;
+    }
+    assert_eq!(served, BTreeSet::from([0, 1, 2, 3]));
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn verifier_gates_spread_across_pool_members() {
+    const SESSIONS: usize = 8;
+    let script: Vec<_> = (0..SESSIONS).map(|_| text(r#"{"valid": true}"#)).collect();
+    let provider = Arc::new(ScriptedProvider::new("scripted", script));
+    let (shutdown, sock) = start(provider).await;
+    let tutor = json!({
+        "id": "tutor",
+        "version": "0.1.0",
+        "persona": "You check answers.",
+        "model_policy": {"primary": {"provider": "scripted", "model": "m"}},
+        "ports": [{
+            "id": "solve",
+            "output_schema": {"type": "object"},
+            "stream_mode": "LiveWithRollback",
+            "has_verifier_gate": true,
+            "max_gate_retries": 0
+        }]
+    });
+    let (calls_tx, mut calls) = mpsc::unbounded_channel();
+    let mut members = Vec::new();
+    for index in 0..4 {
+        let (member, _) = join_with_template(
+            &sock,
+            index,
+            json!({}),
+            "registry.register_template",
+            &tutor,
+            &calls_tx,
+        )
+        .await;
+        members.push(member);
+    }
+    let mut client = Conn::open(&sock, json!({"role": "client"})).await.unwrap();
+    let mut turns = BTreeSet::new();
+    for i in 0..SESSIONS {
+        turns.extend(
+            dispatch_on(
+                &mut client,
+                &format!("tutor:u{i}"),
+                "solve",
+                json!({"q": "?"}),
+            )
+            .await,
+        );
+    }
+    let gates = take_calls(&mut calls, SESSIONS).await;
+    assert!(gates.iter().all(|c| c.method == "host.invoke_gate"));
+    let counts = per_member(&gates);
+    assert!(counts.values().all(|&n| n == SESSIONS / 4), "{counts:?}");
+    for call in &gates {
+        members[call.member].reply(call).await;
+    }
+    all_completed(&mut client, turns).await;
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+fn buddy() -> Value {
+    json!({
+        "id": "buddy",
+        "model": "scripted/m",
+        "time": {"proactive": {"every_ms": 3_600_000, "instructions": "Check in."}},
+    })
+}
+
+fn revoked() -> Vec<ProviderEvent> {
+    vec![ProviderEvent::Error(ProviderError::AuthFatal {
+        detail: "key revoked".into(),
+    })]
+}
+
+#[tokio::test]
+async fn each_proactive_event_reaches_exactly_one_pool_member() {
+    const CHECKS: usize = 6;
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        (0..CHECKS).map(|_| revoked()).collect(),
+    ));
+    let (shutdown, sock) = start(provider).await;
+    let (calls_tx, mut calls) = mpsc::unbounded_channel();
+    let mut members = Vec::new();
+    for index in 0..4 {
+        let (member, _) = join_with_template(
+            &sock,
+            index,
+            json!({}),
+            "template.upsert",
+            &buddy(),
+            &calls_tx,
+        )
+        .await;
+        members.push(member);
+    }
+    let mut seen = BTreeSet::new();
+    for i in 0..CHECKS {
+        members[i % 4]
+            .send(
+                "proactive.check",
+                json!({"template_id": "buddy", "key": format!("u{i}")}),
+            )
+            .await;
+        let note = take_calls(&mut calls, 1).await.remove(0);
+        assert_eq!(note.method, "proactive.check_failed");
+        assert!(
+            seen.insert(note.call_id.clone()),
+            "{} was delivered twice",
+            note.call_id
+        );
+    }
+    assert_eq!(seen.len(), CHECKS);
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+#[tokio::test]
+async fn a_member_joining_a_live_pool_does_not_replay_proactive_events_from_its_cursors() {
+    let provider = Arc::new(ScriptedProvider::new(
+        "scripted",
+        vec![revoked(), revoked()],
+    ));
+    let (shutdown, sock) = start(provider).await;
+    let (calls_tx, mut calls) = mpsc::unbounded_channel();
+    let (mut a, hello) =
+        join_with_template(&sock, 0, json!({}), "template.upsert", &buddy(), &calls_tx).await;
+    let event_log = hello["event_log"].clone();
+    let (b, _) =
+        join_with_template(&sock, 1, json!({}), "template.upsert", &buddy(), &calls_tx).await;
+    a.send(
+        "proactive.check",
+        json!({"template_id": "buddy", "key": "u0"}),
+    )
+    .await;
+    let first = take_calls(&mut calls, 1).await.remove(0);
+    assert_eq!(first.method, "proactive.check_failed");
+    a.kill();
+
+    let (mut c, _) = join_with_template(
+        &sock,
+        2,
+        json!({"proactive_cursors": {"buddy": 0}, "event_log": event_log}),
+        "template.upsert",
+        &buddy(),
+        &calls_tx,
+    )
+    .await;
+    b.kill();
+    c.send(
+        "proactive.check",
+        json!({"template_id": "buddy", "key": "u1"}),
+    )
+    .await;
+    let next = take_calls(&mut calls, 1).await.remove(0);
+    assert_eq!(next.member, 2);
+    assert_eq!(next.method, "proactive.check_failed");
+    assert_ne!(
+        next.call_id, first.call_id,
+        "a member joining a live pool starts from the pool's position"
+    );
     shutdown.cancel();
     let _ = std::fs::remove_file(&sock);
 }

@@ -214,7 +214,7 @@ Node.js exits at once on `SIGTERM` unless you handle it. The handler above stops
 
 Only one process at a time can register agents with a daemon, unless every process joins a [host pool](/docs/guides/web-apps#every-worker-as-a-host). Without a pool, stop the old version of your application before you start the new one, or the new one fails with error `-32005`. A web server with several worker processes either keeps the tools in one of them, as [Several worker processes](/docs/guides/web-apps#several-worker-processes) shows, or lets every worker host the agent in a pool.
 
-With a pool, restart all workers at once, or roll the deploy: the new release's workers join with `takeover`, so their tools and agents replace the pool's, and the old workers then get no new calls for anything the release changed. Stop the old workers once the new ones are up; calls they still hold finish or fail as they would on a stop. A worker of the old release that starts or reconnects while new workers are up fails with `-32005`, naming what differs.
+With a pool, restart all workers at once, or roll the deploy: the new release's workers join with `takeover`, so their tools and agents replace the pool's, and the old workers then get no new calls for anything the release changed. A new worker takes over only when it first connects and joins like any other worker when it reconnects. Stop the old workers once the new ones are up; calls they still hold finish or fail as they would on a stop. A worker of the old release that starts or reconnects while new workers are up fails with `-32005`, naming what differs.
 
 ### Restarting the daemon
 

@@ -41,17 +41,21 @@ struct Member {
     pool: String,
     takeover: bool,
     refused: bool,
+    ready: bool,
     items: BTreeMap<PoolItem, Arc<Definition>>,
 }
 
 /// The daemon's host pools: which connection belongs to which pool, what each member
 /// registered, which definitions are the pool's, and how many calls each member holds.
+///
+/// A member gets calls once it has registered an agent template, so that one still
+/// registering, or refused for its template, holds none.
 #[derive(Default)]
 pub struct HostPools {
     members: BTreeMap<u64, Member>,
     definitions: HashMap<String, BTreeMap<PoolItem, Arc<Definition>>>,
     in_flight: HashMap<u64, usize>,
-    turn: usize,
+    turns: BTreeMap<(String, Vec<PoolItem>), usize>,
 }
 
 fn digest_of(value: &Value) -> String {
@@ -75,6 +79,7 @@ impl HostPools {
                 pool,
                 takeover,
                 refused: false,
+                ready: false,
                 items: BTreeMap::new(),
             },
         );
@@ -87,6 +92,7 @@ impl HostPools {
         let pool = gone.pool;
         if !self.members.values().any(|m| m.pool == pool) {
             self.definitions.remove(&pool);
+            self.turns.retain(|(name, _), _| *name != pool);
             return;
         }
         let remaining: Vec<&Member> = self
@@ -213,6 +219,7 @@ impl HostPools {
         };
         let pool = member.pool.clone();
         let takeover = member.takeover;
+        let was_ready = member.ready;
         let def = Arc::new(Definition {
             digest: digest_of(&value),
             value,
@@ -220,19 +227,28 @@ impl HostPools {
         let replaces = match self.definitions.get(&pool).and_then(|d| d.get(&item)) {
             None => true,
             Some(current) => {
-                takeover
+                (takeover && was_ready)
                     || current.digest == def.digest
                     || !self.held_by_another(conn_id, &pool, &item, &current.digest)
             }
         };
         if replaces {
             self.definitions
-                .entry(pool)
+                .entry(pool.clone())
                 .or_default()
                 .insert(item.clone(), Arc::clone(&def));
         }
-        if let Some(member) = self.members.get_mut(&conn_id) {
-            member.items.insert(item, def);
+        let readies = matches!(item, PoolItem::Template(_));
+        let Some(member) = self.members.get_mut(&conn_id) else {
+            return;
+        };
+        member.items.insert(item, def);
+        if readies && !was_ready {
+            member.ready = true;
+            if takeover {
+                let held = member.items.clone();
+                self.definitions.entry(pool).or_default().extend(held);
+            }
         }
     }
 
@@ -262,7 +278,11 @@ impl HostPools {
             .members
             .iter()
             .filter(|(cid, m)| {
-                m.pool == pool && !m.refused && live.contains(cid) && self.serves(m, needs)
+                m.pool == pool
+                    && m.ready
+                    && !m.refused
+                    && live.contains(cid)
+                    && self.serves(m, needs)
             })
             .map(|(&cid, _)| (cid, self.in_flight.get(&cid).copied().unwrap_or(0)))
             .collect();
@@ -272,8 +292,12 @@ impl HostPools {
             .filter(|(_, n)| *n == fewest)
             .map(|(cid, _)| *cid)
             .collect();
-        let chosen = tied[self.turn % tied.len()];
-        self.turn = self.turn.wrapping_add(1);
+        let turn = self
+            .turns
+            .entry((pool.to_string(), needs.to_vec()))
+            .or_insert(0);
+        let chosen = tied[*turn % tied.len()];
+        *turn = turn.wrapping_add(1);
         *self.in_flight.entry(chosen).or_insert(0) += 1;
         Some(chosen)
     }
@@ -317,6 +341,7 @@ impl HostPools {
                 "conn_id": conn_id,
                 "takeover": member.takeover,
                 "refused": member.refused,
+                "ready": member.ready,
                 "registration_digest": digest,
                 "stale_definitions": stale,
                 "calls_in_flight": self.in_flight.get(&conn_id).copied().unwrap_or(0),
@@ -487,7 +512,7 @@ mod tests {
         let pools = Arc::new(StdMutex::new(HostPools::default()));
         let mut guard = pools.lock().unwrap();
         for cid in 1..=4 {
-            guard.join(cid, "web".into(), false);
+            joined(&mut guard, cid);
         }
         let all = live(&[1, 2, 3, 4]);
         let picks: Vec<u64> = (0..8)
@@ -509,8 +534,8 @@ mod tests {
     #[test]
     fn a_member_without_a_definition_the_pool_has_is_not_chosen_for_it() {
         let mut pools = HostPools::default();
-        pools.join(1, "web".into(), false);
-        pools.join(2, "web".into(), false);
+        joined(&mut pools, 1);
+        joined(&mut pools, 2);
         let item = PoolItem::Tool("lookup".into());
         pools.record(1, item.clone(), json!({}));
         for _ in 0..3 {
@@ -520,5 +545,59 @@ mod tests {
             );
         }
         assert_eq!(pools.choose("web", &live(&[2]), &[item]), None);
+    }
+
+    #[test]
+    fn a_member_still_registering_gets_no_calls() {
+        let mut pools = HostPools::default();
+        joined(&mut pools, 1);
+        pools.join(2, "web".into(), false);
+        let tool = PoolItem::Tool("lookup".into());
+        pools.record(1, tool.clone(), json!({}));
+        pools.record(2, tool.clone(), json!({}));
+        for _ in 0..4 {
+            let picked = pools.choose("web", &live(&[1, 2]), std::slice::from_ref(&tool));
+            assert_eq!(picked, Some(1));
+            pools.release(1);
+        }
+    }
+
+    #[test]
+    fn a_takeover_replaces_the_pool_only_once_its_agent_is_registered() {
+        let mut pools = HostPools::default();
+        joined(&mut pools, 1);
+        let tool = PoolItem::Tool("lookup".into());
+        pools.record(1, tool.clone(), json!({"timeout_ms": 1}));
+        pools.join(2, "web".into(), true);
+        pools.record(2, tool.clone(), json!({"timeout_ms": 2}));
+        let needs = std::slice::from_ref(&tool);
+        assert_eq!(pools.choose("web", &live(&[1, 2]), needs), Some(1));
+        pools.record(2, PoolItem::Template("shop".into()), json!({"v": 2}));
+        assert_eq!(pools.choose("web", &live(&[1, 2]), needs), Some(2));
+        assert_eq!(pools.choose("web", &live(&[1]), needs), None);
+    }
+
+    #[test]
+    fn interleaved_hook_and_tool_calls_each_take_turns_across_members() {
+        let mut pools = HostPools::default();
+        for cid in 1..=4 {
+            joined(&mut pools, cid);
+        }
+        let all = live(&[1, 2, 3, 4]);
+        let tool = [PoolItem::Tool("work".into())];
+        let mut tools: BTreeMap<u64, usize> = BTreeMap::new();
+        for _ in 0..40 {
+            let hook = pools.choose("web", &all, &[PoolItem::Hooks]).unwrap();
+            pools.release(hook);
+            let picked = pools.choose("web", &all, &tool).unwrap();
+            pools.release(picked);
+            *tools.entry(picked).or_default() += 1;
+        }
+        assert!(tools.values().all(|&n| n == 10), "{tools:?}");
+    }
+
+    fn joined(pools: &mut HostPools, cid: u64) {
+        pools.join(cid, "web".into(), false);
+        pools.record(cid, PoolItem::Template("shop".into()), json!({}));
     }
 }

@@ -165,6 +165,44 @@ test("four workers share calls and a killed one fails only its own", {
   assert.match(refused.message, /\+refund/);
   assert.match(refused.message, /-work/);
   await drifted.close();
+
+  const lone = BorrilClient.connectUds(daemon.socket, { role: "host", autoReconnect: false });
+  const conflict = await caught(BorrilRpcError, lone.connect());
+  assert.equal(conflict.code, -32005);
+  await lone.close();
+});
+
+test("a member takes over only on its first connection", { skip: needsDaemon }, async (t) => {
+  const daemon = await spawnBorrild(t);
+  const steady = BorrilClient.connectUds(daemon.socket, { pool: "web" });
+  const deploy = BorrilClient.connectUds(daemon.socket, { pool: "web", takeover: true });
+  t.after(async () => {
+    await deploy.close();
+    await steady.close();
+  });
+  await steady.connect();
+  await deploy.connect();
+  const takeovers = async (): Promise<Map<unknown, unknown>> => {
+    const stats = await steady.daemonStats();
+    const [pool] = stats.raw.host_pools as { members: Record<string, unknown>[] }[];
+    assert.ok(pool !== undefined);
+    return new Map(pool.members.map((m) => [m.conn_id, m.takeover]));
+  };
+  assert.deepEqual(
+    await takeovers(),
+    new Map([
+      [steady.connId, false],
+      [deploy.connId, true],
+    ]),
+  );
+  await deploy.connect();
+  assert.deepEqual(
+    await takeovers(),
+    new Map([
+      [steady.connId, false],
+      [deploy.connId, false],
+    ]),
+  );
 });
 
 test("the pool goes with a daemon the agent connects to", () => {

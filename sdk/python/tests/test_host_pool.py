@@ -212,6 +212,31 @@ class TestHostPool(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(conflict.exception.code, -32005)
         await lone.close()
 
+    async def test_a_member_takes_over_only_on_its_first_connection(self) -> None:
+        steady = BorrilClient.connect_uds(self.daemon.sock, pool="web")
+        deploy = BorrilClient.connect_uds(self.daemon.sock, pool="web", takeover=True)
+        try:
+            await steady.connect()
+            await deploy.connect()
+
+            async def takeovers() -> dict[int, bool]:
+                stats = await steady.daemon_stats()
+                return {
+                    m["conn_id"]: m["takeover"]
+                    for m in stats["host_pools"][0]["members"]
+                }
+
+            self.assertEqual(
+                await takeovers(), {steady.conn_id: False, deploy.conn_id: True}
+            )
+            await deploy.connect()
+            self.assertEqual(
+                await takeovers(), {steady.conn_id: False, deploy.conn_id: False}
+            )
+        finally:
+            await deploy.close()
+            await steady.close()
+
     def test_the_pool_goes_with_a_daemon_the_agent_connects_to(self) -> None:
         with self.assertRaises(ValueError):
             Agent(name="shop", model="scripted/m", pool="web")

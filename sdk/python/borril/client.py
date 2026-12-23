@@ -702,7 +702,8 @@ class BorrilClient:
                 default host for callbacks; the earlier host keeps its role and
                 its registrations until it disconnects. With `pool`, the
                 definitions this connection registers replace the pool's, for
-                a rolling deploy.
+                a rolling deploy; only the first connection takes over, and
+                reconnects join the pool as it then is.
             ordered_requests: Handle daemon requests one at a time, in order.
             opt_out_notifications: Notification names sent to the daemon in
                 the handshake as ones this client does not want.
@@ -784,6 +785,7 @@ class BorrilClient:
         self._explicit_role: Optional[str] = role
         self.role: str = role or "observer"
         self.takeover = takeover
+        self._pool_joined = False
         self.ordered_requests = ordered_requests
         self.opt_out_notifications: list[str] = list(opt_out_notifications or [])
         self.rpc_timeout = rpc_timeout
@@ -981,7 +983,8 @@ class BorrilClient:
                 default host for callbacks; the earlier host keeps its role and
                 its registrations until it disconnects. With `pool`, the
                 definitions this connection registers replace the pool's, for
-                a rolling deploy.
+                a rolling deploy; only the first connection takes over, and
+                reconnects join the pool as it then is.
             label: The name the daemon shows other terminals for this
                 connection, such as the `by` of an answer it sends.
             auto_reconnect: Reconnect after a lost socket. A host, or a client
@@ -1083,7 +1086,8 @@ class BorrilClient:
             takeover: Join as a host alongside an active host connection
                 instead of failing the handshake. With `pool`, the definitions
                 this connection registers replace the pool's, for a rolling
-                deploy.
+                deploy; only the first connection takes over, and reconnects
+                join the pool as it then is.
             label: The name the daemon shows other terminals for this
                 connection.
             auto_reconnect: Reconnect after a lost connection, as
@@ -1745,7 +1749,8 @@ class BorrilClient:
                 "max_protocol_version": PROTOCOL_VERSION,
                 "host_id": self.host_id,
                 "role": self.role,
-                "takeover": self.takeover,
+                "takeover": self.takeover
+                and not (self.pool is not None and self._pool_joined),
                 "capabilities": {
                     "ordered_requests": self.ordered_requests,
                     "opt_out_notifications": self.opt_out_notifications,
@@ -1793,6 +1798,7 @@ class BorrilClient:
                     protocol_version=hello.get("protocol_version"),
                 )
 
+            self._pool_joined = self.pool is not None
             if publish:
                 self._apply_hello(hello)
             return hello
@@ -2845,8 +2851,9 @@ class BorrilClient:
             `uptime_ms`, `connected_peers`, `callback_peer_id`,
             `resident_instances`, `active_turns`, `active_subagents`,
             `pending_host_callbacks`, `max_inflight_requests` (the
-            per-connection request limit), `reaped_orphans`, `active_hooks`
-            and `registered_counts`.
+            per-connection request limit), `reaped_orphans`, `active_hooks`,
+            `registered_counts` and `host_pools` (each pool's members, with
+            their registration digest and calls in flight).
 
         Raises:
             BorrilRpcError: The daemon rejected the request.
