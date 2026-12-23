@@ -20,7 +20,7 @@ env:
 jobs:
   gate:
     name: Check the version is new
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -56,7 +56,7 @@ jobs:
     strategy:
       matrix:
         arch: [amd64, arm64]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - name: Checkout repository
@@ -88,7 +88,7 @@ jobs:
     strategy:
       matrix:
         arch: [amd64, arm64]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - name: Checkout repository
@@ -121,7 +121,7 @@ jobs:
   image-manifest:
     name: Image manifest and signature
     needs: [gate, image]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: read
@@ -149,7 +149,7 @@ jobs:
   github-release:
     name: GitHub release
     needs: [gate, binaries, macos-binaries, image-manifest, website, python-build, python-wheels, npm-packages]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ubuntu-24.04
     environment: release
     permissions:
       contents: write
@@ -200,7 +200,7 @@ jobs:
   python-build:
     name: Python SDK build
     needs: [gate, ci]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -225,7 +225,7 @@ jobs:
   python-wheels:
     name: Python platform wheels
     needs: [gate, binaries, macos-binaries, python-build]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -291,7 +291,7 @@ jobs:
   npm-packages:
     name: npm packages
     needs: [gate, binaries, macos-binaries]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout repository
@@ -350,7 +350,7 @@ jobs:
   pypi:
     name: Publish to PyPI
     needs: [gate, python-wheels, github-release]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ubuntu-24.04
     environment:
       name: release
       url: https://pypi.org/project/borril/${{ needs.gate.outputs.version }}/
@@ -372,7 +372,7 @@ jobs:
   # crates:
   #   name: Publish to crates.io
   #   needs: [gate, github-release]
-  #   runs-on: [self-hosted, linux, x64, sheath, borril]
+  #   runs-on: ubuntu-24.04
   #   environment: release
   #   timeout-minutes: 60
   #   steps:

@@ -170,4 +170,4 @@ The `borril-agent` crate and its extensions, commands, skills and hooks.
 What each branch is for, and which machines run which jobs.
 
 - [One trunk and one release branch](ci.md#one-trunk-and-one-release-branch)
-- [Pull requests never reach our own runners](ci.md#pull-requests-never-reach-our-own-runners)
+- [Everything runs on hosted runners while the repository is public](ci.md#everything-runs-on-hosted-runners-while-the-repository-is-public)
