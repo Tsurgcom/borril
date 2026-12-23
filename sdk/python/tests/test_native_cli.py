@@ -193,6 +193,17 @@ class Pty:
                 chunk = b""
             self.buffer += chunk
 
+    def kill(self) -> None:
+        os.kill(self.pid, signal.SIGKILL)
+        self._reap()
+
+    def _reap(self) -> None:
+        deadline = time.monotonic() + 20
+        while os.waitpid(self.pid, os.WNOHANG)[0] == 0:
+            if time.monotonic() > deadline:
+                raise AssertionError("the killed process did not exit")
+            self._read(0.05)
+
     async def idle(self, after: str) -> None:
         await self.expect("session $", after=after)
 
@@ -284,8 +295,7 @@ class Pty:
             if pid:
                 return os.waitstatus_to_exitcode(status)
             self._read(0.05)
-        os.kill(self.pid, signal.SIGKILL)
-        os.waitpid(self.pid, 0)
+        self.kill()
         raise AssertionError(f"did not exit; tail: {self.buffer[-2000:]!r}")
 
 
@@ -997,8 +1007,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await b.expect("attached: another process holds this agent")
         a.send("wait\r")
         await asyncio.wait_for(self.mock.held.wait(), 20)
-        os.kill(a.pid, signal.SIGKILL)
-        os.waitpid(a.pid, 0)
+        a.kill()
         await b.expect("went away")
         await b.expect("Recovered.", timeout=60)
         b.send("/exit\r")
@@ -1018,8 +1027,7 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         await b.expect("attached: another process holds this agent")
         a.send("wait\r")
         await b.expect("running slow")
-        os.kill(a.pid, signal.SIGKILL)
-        os.waitpid(a.pid, 0)
+        a.kill()
         await b.expect("went away")
         await b.expect("wait", after="went away", timeout=60)
         b.send("hello\r")
