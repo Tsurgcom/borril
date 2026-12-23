@@ -357,6 +357,50 @@ jobs:
       - name: Publish with trusted publishing
         uses: pypa/gh-action-pypi-publish@release/v1
 
+  npm:
+    name: Publish to npm
+    needs: [gate, npm-packages, github-release]
+    runs-on: ubuntu-24.04
+    environment:
+      name: release
+      url: https://www.npmjs.com/package/borril/v/${{ needs.gate.outputs.version }}
+    permissions:
+      id-token: write
+    timeout-minutes: 15
+    steps:
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+
+      - name: Download the npm packages
+        uses: actions/download-artifact@v8
+        with:
+          name: npm-packages
+          path: npm-packages
+
+      - name: Publish the platform packages, then borril, with trusted publishing
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          npm --version
+          main="npm-packages/borril-$VERSION.tgz"
+          test -f "$main"
+          publish() {
+            name="$(tar -xzOf "$1" package/package.json | jq -r .name)"
+            if curl -fsS "https://registry.npmjs.org/${name/\//%2f}" 2>/dev/null |
+                jq -e --arg v "$VERSION" '.versions[$v]' >/dev/null; then
+              echo "$name $VERSION is already published"
+              return
+            fi
+            npm publish "./$1" --access public
+          }
+          for file in npm-packages/*.tgz; do
+            [ "$file" = "$main" ] || publish "$file"
+          done
+          publish "$main"
+
   # crates:
   #   name: Publish to crates.io
   #   needs: [gate, github-release]
