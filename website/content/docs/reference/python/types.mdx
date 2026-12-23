@@ -110,7 +110,7 @@ Most applications use `Agent(...)`, which builds these for you.
 | Exception | Raised when |
 | --- | --- |
 | `BorrilRpcError` | The daemon returns an error. `BorrilDailyLimitError` and `BorrilConfirmationRequired` are subclasses. |
-| `BorrilConnectionLost` | The connection drops and cannot be restored. |
+| `BorrilConnectionLost` | The connection drops and cannot be restored, or the agent's [private daemon stopped](/docs/guides/troubleshooting#private-daemon-stopped). |
 | `BorrilProtocolError` | The daemon's protocol is too old for a feature. |
 | `BorrilTurnError` | A turn fails. |
 | `BorrilSuspendedError` | A turn waits for a person. |

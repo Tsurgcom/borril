@@ -1006,6 +1006,9 @@ export type OnSteerPolicy = (typeof OnSteerPolicy)[keyof typeof OnSteerPolicy];
  * Thrown by a request when `autoReconnect` is off, or when it is on and every reconnect attempt
  * failed within `reconnectTimeoutMs`. A request that was already sent when the connection dropped
  * also throws it; whether the daemon applied that request is unknown.
+ *
+ * A private daemon that stops is not started again: every request throws this until `Agent.start`
+ * is called once more.
  */
 export class BorrilConnectionLost extends BorrilError {
   override name = "BorrilConnectionLost";

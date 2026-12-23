@@ -589,6 +589,9 @@ class BorrilConnectionLost(ConnectionError):
     every reconnect attempt failed within `reconnect_timeout`. A request that
     was already sent when the connection dropped also raises it; whether the
     daemon applied that request is unknown.
+
+    A private daemon that stops is not started again: every request raises
+    this until `Agent.start` is called once more.
     """
 
 

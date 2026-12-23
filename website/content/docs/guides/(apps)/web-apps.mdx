@@ -221,8 +221,20 @@ async function* frames(text: string, userId: string): AsyncGenerator<string> {
 }
 
 function chatResponse(text: string, userId: string): Response {
-  const body = ReadableStream.from(frames(text, userId)).pipeThrough(new TextEncoderStream());
-  return new Response(body, { headers: { "content-type": "text/event-stream" } });
+  const events = frames(text, userId);
+  const body = new ReadableStream<string>({
+    async pull(controller) {
+      const { done, value } = await events.next();
+      if (done) controller.close();
+      else controller.enqueue(value);
+    },
+    async cancel() {
+      await events.return(undefined);
+    },
+  });
+  return new Response(body.pipeThrough(new TextEncoderStream()), {
+    headers: { "content-type": "text/event-stream" },
+  });
 }
 ```
 
@@ -383,6 +395,7 @@ Run the web app as a single process and let its event loop handle concurrency:
 <Language only="python">
 
 - Use an async server such as `uvicorn app:app` with its default single worker.
+- In a synchronous framework such as Flask, several threads can call `agent.ask`, but their turns run one at a time.
 
 </Language>
 
@@ -394,6 +407,8 @@ Run the web app as a single process and let its event loop handle concurrency:
 </Language>
 
 A database file also belongs to one process at a time: a private daemon holds its lock for as long as the agent runs.
+
+If that daemon is killed, every later turn fails with `BorrilConnectionLost` until you call `await agent.start()` again or restart the app. See [Private daemon stopped](/docs/guides/troubleshooting#private-daemon-stopped).
 
 </Language>
 

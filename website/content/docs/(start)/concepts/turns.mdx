@@ -26,7 +26,11 @@ async with Agent(name="support", model="openai/gpt-6.3-astra", db="support.db") 
 ```ts tab="TypeScript"
 import { Agent, BorrilSuspendedError, BorrilTurnError } from "borril";
 
-const agent = new Agent({ name: "support", model: "openai/gpt-6.3-astra", db: "support.db" });
+const agent = await new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  db: "support.db",
+}).start();
 const session = agent.session("user-42");
 try {
   const reply = await session.run("Where is order A-1001?");

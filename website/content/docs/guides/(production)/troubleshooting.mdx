@@ -206,6 +206,18 @@ The error names `npm install borril@latest`. Until the package is on npm, instal
 
 </Language>
 
+### Private daemon stopped
+
+```text
+BorrilConnectionLost: borrild connection lost
+```
+
+The `borrild` that your agent started was killed, for example when the machine ran out of memory. The SDK doesn't start it again on its own, so every later turn fails the same way.
+
+- Exit and let your process manager restart the application, or call `await agent.start()` once. Conversations in a `db` file continue; those in memory are lost.
+- Don't call `start` for each failed request. On a running agent it replaces the daemon and ends the turns in progress.
+- Run a [shared daemon](/docs/guides/web-apps#shared-daemon) to have a service manager restart it. The SDK then reconnects by itself.
+
 ### Another host connected
 
 ```text
