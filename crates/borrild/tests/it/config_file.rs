@@ -280,6 +280,58 @@ fn the_db_schema_comes_from_the_config_file_unless_a_flag_names_one() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn the_tcp_listener_comes_from_the_config_file_with_paths_beside_it() {
+    let dir = std::env::temp_dir().join(format!("borrild_tcp_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("borril.toml");
+    std::fs::write(
+        &path,
+        "[daemon]\nlisten = \"0.0.0.0:7443\"\ntls_cert = \"tls/cert.pem\"\ntls_key = \"tls/key.pem\"\nauth_token_file = \"token\"\n",
+    )
+    .unwrap();
+    let opts = prepare(&["--config", path.to_str().unwrap()]).unwrap();
+    assert_eq!(opts.tcp.listen.as_deref(), Some("0.0.0.0:7443"));
+    assert_eq!(opts.tcp.tls_cert, Some(dir.join("tls/cert.pem")));
+    assert_eq!(opts.tcp.auth_token_file, Some(dir.join("token")));
+    assert!(!opts.tcp.plaintext);
+    let flagged = prepare(&[
+        "--config",
+        path.to_str().unwrap(),
+        "--listen",
+        "127.0.0.1:9000",
+    ])
+    .unwrap();
+    assert_eq!(flagged.tcp.listen.as_deref(), Some("127.0.0.1:9000"));
+    let error = prepare(&["--stdio", "--listen", "127.0.0.1:9000"]).unwrap_err();
+    assert!(error.contains("--stdio and --listen"), "{error}");
+    let socket = dir.join("d.sock");
+    let socket = socket.to_str().unwrap();
+    let (code, _, stderr) = borrild(&[
+        "--socket",
+        socket,
+        "--db",
+        ":memory:",
+        "--listen",
+        "0.0.0.0:7443",
+        "--listen-plaintext",
+    ]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("loopback"), "{stderr}");
+    let (code, _, stderr) = borrild(&[
+        "--socket",
+        socket,
+        "--db",
+        ":memory:",
+        "--listen",
+        "127.0.0.1:7443",
+        "--listen-plaintext",
+    ]);
+    assert_eq!(code, 2, "{stderr}");
+    assert!(stderr.contains("needs an auth token"), "{stderr}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[tokio::test]
 async fn a_db_schema_is_refused_for_sqlite_and_memory() {
     let error = launch_error(&["--db", ":memory:", "--db-schema", "support"]).await;

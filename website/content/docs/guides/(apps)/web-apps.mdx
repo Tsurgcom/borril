@@ -390,7 +390,7 @@ A daemon accepts one host: the process that registered the agent's tools and run
 Borril RPC error -32005: another host connection is already active; pass takeover: true or connect with role: 'observer'
 ```
 
-Run the web app as a single process and let its event loop handle concurrency:
+Run the web app as a single process and let its event loop handle concurrency, or keep the tools in one process as [Several worker processes](#several-worker-processes) shows:
 
 <Language only="python">
 
@@ -409,6 +409,105 @@ Run the web app as a single process and let its event loop handle concurrency:
 A database file also belongs to one process at a time: a private daemon holds its lock for as long as the agent runs.
 
 If that daemon is killed, every later turn fails with `BorrilConnectionLost` until you call `await agent.start()` again or restart the app. See [Private daemon stopped](/docs/guides/troubleshooting#private-daemon-stopped).
+
+### Several worker processes
+
+<Language only="python">A server such as `gunicorn -w 4`</Language><Language only="typescript">A `node:cluster` primary with its workers</Language> runs your web app in several processes, and only one of them can be the host. Split the roles:
+
+1. Run a [shared daemon](#shared-daemon).
+2. Run one **tool host**: a small process that starts the `Agent` with its tools and stays up. It can be a separate service, or the cluster's primary process.
+3. Let every web worker connect as a `client`. A client sends messages, streams replies, answers approvals and reads history, and the daemon sends every tool call to the tool host.
+
+```python tab="Python" title="tool_host.py"
+import asyncio
+
+from borril import Agent
+
+from app.tools import order_status
+
+
+async def main():
+    agent = Agent(
+        name="support",
+        model="openai/gpt-6.3-astra",
+        tools=[order_status],
+        socket="/run/borril/borril.sock",
+    )
+    async with agent:
+        await asyncio.Event().wait()
+
+
+asyncio.run(main())
+```
+
+```ts tab="TypeScript" title="tool-host.ts"
+import { Agent } from "borril";
+import { orderStatus } from "./tools.ts";
+
+const agent = await new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  tools: [orderStatus],
+  socket: "/run/borril/borril.sock",
+}).start();
+process.once("SIGTERM", () => agent.close());
+```
+
+Each worker opens one client when it starts and shares it across requests:
+
+```python tab="Python" title="app.py"
+from contextlib import asynccontextmanager
+
+from borril import BorrilClient
+from fastapi import FastAPI
+
+client = BorrilClient.connect_uds(
+    "/run/borril/borril.sock", role="client", scope={"key_prefix": "u-"}
+)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async with client:
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+async def chat(user_id: str, message: str) -> str:
+    parts = []
+    async for event in client.acting_as(user_id).dispatch_stream(
+        f"support:u-{user_id}", "chat", message
+    ):
+        if event.text_delta:
+            parts.append(event.text_delta)
+    return "".join(parts)
+```
+
+```ts tab="TypeScript" title="worker.ts"
+import { BorrilClient } from "borril";
+
+const client = BorrilClient.connectUds("/run/borril/borril.sock", {
+  role: "client",
+  scope: { keyPrefix: "u-" },
+});
+await client.connect();
+
+export async function chat(userId: string, message: string): Promise<string> {
+  let text = "";
+  for await (const event of client.actingAs(userId).dispatchStream(`support:u-${userId}`, "chat", message)) {
+    if (event.textDelta) text += event.textDelta;
+  }
+  return text;
+}
+```
+
+The same works across machines: give the daemon a [TCP listener](/docs/guides/deployment#connecting-over-tcp) and connect the tool host with `address` and the workers with <Language only="python">`BorrilClient.connect_tcp`</Language><Language only="typescript">`BorrilClient.connectTcp`</Language>.
+
+- **Restarting workers** never touches tools, so a recycled or crashed worker costs nothing but its open streams.
+- **Restarting the tool host** fails the tool calls it was running, with the error `host peer disconnected before completing callback`, which the model reads. Turns that call a tool while it is down fail the same way, so restart it quickly, under a supervisor.
+- **Tools run in one process**, so a slow tool holds up the others only if it blocks that process's event loop.
 
 </Language>
 
@@ -498,7 +597,7 @@ const agent = new Agent({
 });
 ```
 
-With `socket`, the `db`, `sandbox` and `profile` settings belong to the daemon's command line instead.
+With `socket`, the `db`, `sandbox` and `profile` settings belong to the daemon's command line instead. When the daemon runs in another container or on another machine, pass `address` and the token instead of `socket`; see [Connecting over TCP](/docs/guides/deployment#connecting-over-tcp).
 
 If the socket drops while a turn stream is open or <Language only="python">an `on_reply` or `on_proactive`</Language><Language only="typescript">an `onReply` or `onProactive`</Language> callback is registered, the client reconnects, registers the agent again and resubscribes.
 

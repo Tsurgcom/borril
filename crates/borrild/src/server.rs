@@ -162,6 +162,9 @@ pub struct DaemonConfig {
     /// Where provider API keys come from, for the catalog's providers and for a host that
     /// registers a provider by naming its key's variable.
     pub credentials: crate::ProviderCredentials,
+    /// The TCP listener to serve beside the Unix socket, with its TLS and auth token.
+    /// `None` listens on no TCP port.
+    pub tcp: Option<Arc<crate::tcp::TcpEndpoint>>,
 }
 
 impl Default for DaemonConfig {
@@ -178,6 +181,7 @@ impl Default for DaemonConfig {
             attach_socket: None,
             attached_clients: crate::attach::AttachedClients::default(),
             credentials: crate::ProviderCredentials::default(),
+            tcp: None,
         }
     }
 }

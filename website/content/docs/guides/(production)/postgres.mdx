@@ -140,6 +140,8 @@ If the connection that holds the lock closes, for example because the database r
 
 Run it under a supervisor that restarts it, such as the systemd unit or `restart: unless-stopped` in Compose. [Deploy borrild](/docs/guides/deployment) shows both.
 
+So a deployment has one daemon, and application servers on other machines reach it [over TCP with TLS](/docs/guides/deployment#connecting-over-tcp). Several daemons on one schema are not supported yet.
+
 ## Differences from SQLite
 
 The same rules apply on both: every tool call is stored before it runs, and every write is fenced by the session's lease, so no tool runs twice.
@@ -169,7 +171,7 @@ A new daemon therefore doesn't take over the leases the previous one held. It wa
 
 ### No attach socket
 
-A daemon on Postgres serves no attach socket. Your application still connects to the daemon's main socket as usual.
+A daemon on Postgres serves no attach socket. Your application still connects to the daemon's main socket or its TCP listener as usual.
 
 On SQLite, the daemon serves an attach socket next to the database, so `borril repl` and other terminals of the same user can join a running session.
 

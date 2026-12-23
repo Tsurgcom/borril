@@ -16,6 +16,7 @@ mod sandbox_network_e2e;
 mod schedules_e2e;
 mod skill_versions_e2e;
 mod subagents_e2e;
+mod tcp_e2e;
 mod time_e2e;
 mod uds_e2e;
 mod wasm_plugins_e2e;

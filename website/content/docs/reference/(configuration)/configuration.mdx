@@ -205,6 +205,11 @@ A server has exactly one of `command` and `url`. `headers` applies only to a `ur
 | `db_schema` | string | the first schema on the connection's `search_path` | Postgres schema that holds the tables, created when missing, so several deployments can share one database. Lowercase ASCII letters, digits and underscores, starting with a letter or underscore and not with `pg_`. Refused with a SQLite database. Flag: `--db-schema`. |
 | `socket` | path | — | Unix socket to listen on. Flag: `--socket`. |
 | `allowed_uids` | list of whole numbers | `[]` | UIDs allowed to connect to the socket besides the daemon's own. Empty allows only the daemon's own UID. Flag: `--allow-uid`. |
+| `listen` | string | — | Also listen on TCP at this IP address and port, such as `"0.0.0.0:7443"`. Needs `tls_cert` and `tls_key`, or `listen_plaintext`, and a token. Ignored under `--stdio`. Flag: `--listen`. |
+| `tls_cert` | path | — | PEM certificate chain the TCP listener presents. Flag: `--tls-cert`. |
+| `tls_key` | path | — | PEM private key of `tls_cert`. Flag: `--tls-key`. |
+| `auth_token_file` | path | `BORRIL_AUTH_TOKEN` | File holding the token every TCP connection must present in its handshake, at least 32 bytes. Flag: `--auth-token-file`. |
+| `listen_plaintext` | boolean | `false` | `true` serves TCP without TLS. Refused unless `listen` is a loopback address. Flag: `--listen-plaintext`. |
 | `sandbox_root` | path | — | Directory of sandbox workspaces. Production needs it, or `sandbox = false`. Flag: `--sandbox-root`. |
 | `sandbox` | boolean | `true` | `false` turns the built-in bubblewrap sandbox off, as where `bwrap` can't create namespaces under Docker's default seccomp profile. Flag: `--no-sandbox`. |
 | `coding_root` | path | — | Project directory of the built-in `coding` plugin. Its tools read, write and run commands there on the host. Without it, no `coding` plugin is offered. Must be a directory. Flag: `--coding-root`. |

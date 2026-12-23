@@ -119,6 +119,24 @@ rules = []
 # UIDs allowed to connect to the socket besides the daemon's own (--allow-uid, repeatable).
 # allowed_uids = [1000]
 
+# Also listen on TCP, for an application in another container or on another machine
+# (--listen). An IP address and port. Every connection must open with host.hello carrying
+# the auth token; roles and scopes work as on the socket. Unset, no TCP port is opened.
+# listen = "0.0.0.0:7443"
+
+# PEM certificate chain and private key the TCP listener serves TLS with (--tls-cert,
+# --tls-key). Both are needed unless listen_plaintext is set.
+# tls_cert = "/run/secrets/borril-tls.pem"
+# tls_key = "/run/secrets/borril-tls.key"
+
+# File holding the auth token TCP peers present, at least 32 bytes (--auth-token-file).
+# Unset, the token comes from BORRIL_AUTH_TOKEN.
+# auth_token_file = "/run/secrets/borril-token"
+
+# Serve TCP without TLS (--listen-plaintext). Refused unless listen is a loopback address,
+# for a sidecar that shares the application's network namespace.
+# listen_plaintext = false
+
 # Directory of sandbox workspaces (--sandbox-root). Production needs it, or sandbox = false.
 # sandbox_root = "/var/lib/borril/sandbox"
 

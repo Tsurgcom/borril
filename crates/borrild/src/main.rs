@@ -138,6 +138,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let stdio_mode = opts.stdio;
     let socket_path = opts.socket_path.clone();
+    let tcp = if stdio_mode {
+        None
+    } else {
+        match opts.tcp.resolve() {
+            Ok(tcp) => tcp.map(std::sync::Arc::new),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+    };
     let launched = match launch(opts).await {
         Ok(launched) => launched,
         Err(e) => {
@@ -146,7 +157,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let runtime = launched.runtime;
-    let daemon_cfg = launched.config;
+    let mut daemon_cfg = launched.config;
+    daemon_cfg.tcp = tcp;
     let db = launched.db;
     let sandbox_root = launched.sandbox_root;
     let temporary_sandbox = launched.temporary_sandbox;

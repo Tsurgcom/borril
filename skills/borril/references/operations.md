@@ -47,9 +47,13 @@ borrild health --socket /run/borril/borril.sock   # exit 0 when healthy
 - Socket path: `--socket`, else `BORRIL_SOCKET`, else `$XDG_RUNTIME_DIR/borril.sock`, else `/run/user/UID/borril.sock` (`/tmp/borril-UID/borril.sock` on macOS). Service accounts on Linux lack the latter two: always set it.
 - `SIGTERM`/`SIGINT` shut down cleanly; a second signal exits with 130. Interrupted turns run again on the next start, except those that had already called a tool, which end with `RecoveryRequired`.
 
+## TCP listener
+
+For an app in another container or on another machine, `borrild` also listens on TCP: `--listen 0.0.0.0:7443 --tls-cert FILE --tls-key FILE --auth-token-file FILE` (or `[daemon] listen`, `tls_cert`, `tls_key`, `auth_token_file`; the token falls back to `BORRIL_AUTH_TOKEN`, at least 32 bytes, e.g. `openssl rand -hex 32`). The first frame must be `host.hello` carrying `auth_token`, else `-32004` and the connection closes. Roles and scopes work as on the socket, and the socket stays up for `borrild health`. `--listen-plaintext` drops TLS and is refused off loopback. The app passes `address`, `auth_token`/`authToken` and `tls_ca_file`/`tlsCaFile`. End users never connect to `borrild`; the app holds the token, which grants host access.
+
 ## Socket permissions
 
-The socket is the only authentication. `borrild` binds it `0600`, requires its parent directory to be owned by the daemon's user, and accepts only peers with its own UID (`SO_PEERCRED`). `--allow-uid UID` / `allowed_uids = [...]` admits others, but the SDKs refuse a socket or daemon owned by another user unless you name its uid (`trusted_daemon_uid=`, `trustedDaemonUid`), so **run the app as the daemon's user**. Node cannot ask who is at the other end of a socket, so the TypeScript SDK checks the socket file's owner instead and trusts anyone who can write its directory, group members included: keep the directory at mode `0700`. One host connection (the process registering tools) per daemon; extra processes connect with the role `"client"` or `"observer"`.
+The socket is authenticated only by who can reach it. `borrild` binds it `0600`, requires its parent directory to be owned by the daemon's user, and accepts only peers with its own UID (`SO_PEERCRED`). `--allow-uid UID` / `allowed_uids = [...]` admits others, but the SDKs refuse a socket or daemon owned by another user unless you name its uid (`trusted_daemon_uid=`, `trustedDaemonUid`), so **run the app as the daemon's user**. Node cannot ask who is at the other end of a socket, so the TypeScript SDK checks the socket file's owner instead and trusts anyone who can write its directory, group members included: keep the directory at mode `0700`. One host connection (the process registering tools) per daemon; extra processes connect with the role `"client"` or `"observer"`.
 
 ## systemd
 
@@ -83,7 +87,7 @@ docker run -d --name borrild \
   ghcr.io/tsurgcom/borrild:0.3.0
 ```
 
-The app container mounts the same `borril-run` volume, runs as `65532:65532` and sets `BORRIL_SOCKET=/run/borril/borril.sock`. The repository's `deploy/compose` runs Postgres + borrild + an app (`docker compose -p borril-deploy up -d --build`; `--profile test` adds a mock model server).
+The app container either connects over TCP with TLS (see above; any user, any host), or mounts the same `borril-run` volume, runs as `65532:65532` and sets `BORRIL_SOCKET=/run/borril/borril.sock`. The repository's `deploy/compose` runs Postgres + borrild + an app that connects over TCP with TLS, with the token and certificates as Docker secrets (`docker compose -p borril-deploy up -d --build` after making the secrets as its header says; `--profile test` adds a mock model server).
 
 In a Node image, install with `npm ci --omit=dev`, and never `--omit=optional`, which leaves out the daemon. Dockerfiles for both languages: https://borril.com/docs/guides/deployment#application-image.
 
@@ -117,12 +121,13 @@ export const agent = new Agent({
 });
 ```
 
-`db`, `borrild_bin`, `otel_file`, `sandbox`, `profile`, `daemon_args` and `coding_secret_paths` (camelCase in TypeScript) are the daemon's: passing any of them with `socket` or `client` raises `ValueError` (`BorrilValueError`).
+`db`, `borrild_bin`, `otel_file`, `sandbox`, `profile`, `daemon_args` and `coding_secret_paths` (camelCase in TypeScript) are the daemon's: passing any of them with `socket`, `address` or `client` raises `ValueError` (`BorrilValueError`).
 
 - **Health**: answer the app's health route from `await agent.client.daemon_stats()` (`daemonStats()`), 200 when `status` is `"ok"` and 503 otherwise, including when the call fails or takes more than about 2 s. Don't restart the app when it fails: the SDK reconnects by itself.
 - **Stopping the app**: finish open requests, then close the agent. Uvicorn does this on `SIGTERM` when the agent is opened in the lifespan; add `--timeout-graceful-shutdown 20`. Node exits at once on `SIGTERM`, so handle it: `server.close(() => agent.close())`, with `server.closeAllConnections()` after a timeout.
 - **Turns and tools**: a turn goes on in the daemon after the app disconnects, but a tool call that was running fails with `host peer disconnected before completing callback`.
 - **Deploys**: stop the old app before starting the new one, or the new one fails with `-32005`.
+- **Several workers** (`gunicorn -w 4`, `node:cluster`): one tool-host process starts the `Agent`; each worker opens one `role="client"` connection (scoped with `key_prefix`) and dispatches to `"support:<key>"`. Tool calls still run in the tool host.
 - **Daemon restarts**: the app stays up. The SDK reconnects, registers the agent again and resumes streams; requests wait up to 30 s (`rpc_timeout`, `reconnect_timeout`). A turn that had already called a tool ends with `RecoveryRequired`.
 
 ## Production profile

@@ -7,6 +7,7 @@ pub mod launch;
 pub mod methods;
 pub mod server;
 pub mod sys;
+pub mod tcp;
 mod wasm;
 pub mod wire;
 
@@ -639,6 +640,20 @@ pub async fn run_daemon_with_config(
         .map_err(|e| std::io::Error::other(e.to_string()))?;
 
     let listener = sys::bind_private_unix_listener(&socket_path)?;
+    let tcp = match config.tcp.clone() {
+        Some(endpoint) => {
+            let tcp_listener = tcp::bind(&endpoint).await?;
+            tracing::info!(
+                addr = %tcp_listener.local_addr()?,
+                tls = endpoint.is_tls(),
+                "listening for TCP on {} ({})",
+                tcp_listener.local_addr()?,
+                if endpoint.is_tls() { "TLS" } else { "plaintext loopback" }
+            );
+            Some((tcp_listener, endpoint))
+        }
+        None => None,
+    };
 
     let max_conns = config.max_connections.max(1);
     let allowed_uids = config.allowed_uids.clone();
@@ -656,6 +671,8 @@ pub async fn run_daemon_with_config(
     let conn_shutdown = CancellationToken::new();
     let conn_sem = Arc::new(Semaphore::new(max_conns));
     let mut backoff = AcceptBackoff::default();
+    let mut tcp_backoff = AcceptBackoff::default();
+    let tcp_pending = Arc::new(Semaphore::new(tcp::MAX_PENDING_TCP_PEERS));
 
     loop {
         tokio::select! {
@@ -696,9 +713,43 @@ pub async fn run_daemon_with_config(
                     }
                 }
             }
+            accepted = accept_tcp(tcp.as_ref()) => {
+                let Some((_, endpoint)) = &tcp else { continue };
+                match accepted {
+                    Ok((stream, peer)) => {
+                        tcp_backoff.succeeded();
+                        let Ok(pending) = tcp_pending.clone().try_acquire_owned() else {
+                            tracing::warn!(
+                                %peer,
+                                "rejected a TCP connection: too many peers still authenticating"
+                            );
+                            drop(stream);
+                            continue;
+                        };
+                        state.tasks.spawn(tcp::serve_tcp_connection(
+                            stream,
+                            peer,
+                            endpoint.clone(),
+                            state.clone(),
+                            conn_shutdown.clone(),
+                            tcp::Admission {
+                                pending,
+                                connections: conn_sem.clone(),
+                            },
+                        ));
+                    }
+                    Err(e) => {
+                        if tcp_backoff.failed() {
+                            tracing::error!(error = %e, "TCP accept failed; retrying until it succeeds");
+                        }
+                        tcp_backoff.pause(&shutdown).await;
+                    }
+                }
+            }
         }
     }
 
+    drop(tcp);
     drop(listener);
     let _ = std::fs::remove_file(&socket_path);
     stop_attach_socket(attach).await;
@@ -712,6 +763,15 @@ pub async fn run_daemon_with_config(
     let _ = tokio::time::timeout(Duration::from_secs(3), state.tasks.wait()).await;
 
     Ok(())
+}
+
+async fn accept_tcp(
+    tcp: Option<&(tokio::net::TcpListener, Arc<tcp::TcpEndpoint>)>,
+) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+    match tcp {
+        Some((listener, _)) => listener.accept().await,
+        None => std::future::pending().await,
+    }
 }
 
 pub async fn run_stdio_streams<R, W>(

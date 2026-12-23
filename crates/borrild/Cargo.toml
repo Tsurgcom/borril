@@ -18,8 +18,10 @@ borril-runtime = { path = "../borril-runtime", version = "0.3.0", features = ["o
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-util.workspace = true
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std", "json"] }

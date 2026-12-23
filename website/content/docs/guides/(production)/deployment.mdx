@@ -7,7 +7,7 @@ description: Run the Borril daemon as a system service or a container, and run y
 
 In development, the SDK starts a private `borrild` for each process and talks to it over stdio.
 
-In production, you run one `borrild` yourself under a supervisor, and your application connects to its Unix socket.
+In production, you run one `borrild` yourself under a supervisor, and your application connects to its Unix socket. When the application runs in another container or on another machine, it connects [over TCP with TLS](#connecting-over-tcp) instead.
 
 </Language>
 
@@ -15,7 +15,7 @@ In production, you run one `borrild` yourself under a supervisor, and your appli
 
 A Rust application embeds the runtime and needs no daemon. Deploy it like any other service, with the settings from [Run Borril in production](/docs/guides/production), and call `runtime.shutdown().await` when it gets `SIGTERM`.
 
-This page is for applications in Python, TypeScript or another language, which talk to `borrild` over its Unix socket.
+This page is for applications in Python, TypeScript or another language, which talk to `borrild` over its Unix socket or over TCP.
 
 </Language>
 
@@ -93,13 +93,13 @@ The next daemon that opens the database picks up any turn that was cut off. [Dur
 
 ### Access control
 
-The socket is the daemon's only authentication. Anything that can connect to it can register agents and read every conversation, so `borrild` keeps it private:
+The socket is authenticated only by who can reach it. Anything that can connect to it can register agents and read every conversation, so `borrild` keeps it private:
 
 - It binds the socket with mode `0600`, and needs its parent directory to be owned by the daemon's user.
 - It checks each connecting process's user ID with `SO_PEERCRED` and accepts only its own, unless you add more with `--allow-uid UID` (repeatable) or `allowed_uids = [1000]` in `[daemon]`.
 - It refuses any other peer and logs the warning `rejected an unauthorized UDS peer` with `error=peer uid 1001 is not authorized to connect to this borrild instance`.
 
-So run your application as the same user as the daemon, as both setups below do.
+So run your application as the same user as the daemon, as the systemd setup below does. A TCP listener checks a token instead; see [Connecting over TCP](#connecting-over-tcp).
 
 ### Socket path
 
@@ -212,7 +212,7 @@ Node.js exits at once on `SIGTERM` unless you handle it. The handler above stops
 - **A turn** keeps running in the daemon after your application disconnects. Its reply is stored in the session.
 - **A tool** runs in your application, so its call fails when the application goes away. The model reads the error `host peer disconnected before completing callback` and carries on.
 
-Only one process at a time can register agents with a daemon. Stop the old version of your application before you start the new one, or the new one fails with error `-32005`.
+Only one process at a time can register agents with a daemon. Stop the old version of your application before you start the new one, or the new one fails with error `-32005`. A web server with several worker processes keeps the tools in one of them; see [Several worker processes](/docs/guides/web-apps#several-worker-processes).
 
 ### Restarting the daemon
 
@@ -308,6 +308,90 @@ try {
 ```
 
 [Workers](/docs/guides/web-apps#workers) shows a process that sends messages too.
+
+## Connecting over TCP
+
+A Unix socket only reaches processes on the same machine that share a directory with the daemon. When your application runs in another container or on another host, let `borrild` also listen on TCP. The protocol, roles and scopes are the same as on the socket; only how the connection opens differs.
+
+End users never connect to `borrild`. Your application sits between them and the daemon, and it alone holds the token.
+
+### Daemon
+
+Give the daemon an address, a certificate and key, and a token of at least 32 bytes:
+
+```bash
+openssl rand -hex 32 > /etc/borril/token
+borrild --profile production \
+  --db postgres://borril@db:5432/borril \
+  --listen 0.0.0.0:7443 \
+  --tls-cert /etc/borril/tls.pem \
+  --tls-key /etc/borril/tls.key \
+  --auth-token-file /etc/borril/token
+```
+
+Or in the config file's `[daemon]` table:
+
+```toml title="/etc/borril/borril.toml"
+listen = "0.0.0.0:7443"
+tls_cert = "/etc/borril/tls.pem"
+tls_key = "/etc/borril/tls.key"
+auth_token_file = "/etc/borril/token"
+```
+
+Without `auth_token_file`, the daemon reads the token from `BORRIL_AUTH_TOKEN`. It keeps the Unix socket as well, so `borrild health` still works inside its container.
+
+- **TLS.** The certificate must name the host your application connects to, such as `borrild`. A certificate from your own authority is fine; the application then names that authority's certificate.
+- **Token.** Every connection must open with a handshake that carries the token. Anything else gets error `-32004` and is closed, before any method runs, and the daemon logs `rejected a TCP peer`. The token is never logged.
+- **Plaintext.** `--listen-plaintext` drops TLS, and the daemon refuses it unless the address is loopback, such as `127.0.0.1:7443`. Use it for a sidecar that shares your application's network namespace. The token is still required.
+
+### Application
+
+Pass the address, the token and the authority's certificate:
+
+```python tab="Python"
+agent = Agent(
+    name="support",
+    model="openai/gpt-6.3-astra",
+    tools=[order_status],
+    address="borrild:7443",
+    auth_token=os.environ["BORRIL_AUTH_TOKEN"],
+    tls_ca_file="/run/secrets/borril_ca.pem",
+)
+```
+
+```ts tab="TypeScript"
+const agent = new Agent({
+  name: "support",
+  model: "openai/gpt-6.3-astra",
+  tools: [orderStatus],
+  address: "borrild:7443",
+  authToken: process.env.BORRIL_AUTH_TOKEN,
+  tlsCaFile: "/run/secrets/borril_ca.pem",
+});
+```
+
+Without the token option, the SDK reads `BORRIL_AUTH_TOKEN`. Without the certificate option, it trusts the system's authorities. It checks the certificate and the host name, and refuses a `tcp://` address, which is plaintext, unless it is loopback.
+
+Workers and scripts connect the same way with <Language only="python">`BorrilClient.connect_tcp`</Language><Language only="typescript">`BorrilClient.connectTcp`</Language>, usually as `client` or `observer`:
+
+```python tab="Python"
+client = BorrilClient.connect_tcp(
+    "borrild:7443", role="client", tls_ca_file="/run/secrets/borril_ca.pem"
+)
+```
+
+```ts tab="TypeScript"
+const client = BorrilClient.connectTcp("borrild:7443", {
+  role: "client",
+  tlsCaFile: "/run/secrets/borril_ca.pem",
+});
+```
+
+The client reconnects after the daemon restarts and sends the token again.
+
+<Callout type="warn" title="The token is a host's key">
+Anything with the token can connect as a host, register tools and read every conversation, as anything that can open the socket can. Keep it in a secret store, and give a backend that serves end users a [scoped connection](/docs/guides/web-apps#scoped-connections).
+</Callout>
 
 ## systemd
 
@@ -473,6 +557,7 @@ The `ghcr.io/tsurgcom/borrild` image holds `borrild` built with Postgres support
 | Entrypoint | `borrild --profile production` |
 | `BORRIL_CONFIG` | `/etc/borril/borril.toml` |
 | Volumes | `/var/lib/borril` (data and sandbox), `/run/borril` (socket) |
+| Exposed port | `7443`, for a [TCP listener](#connecting-over-tcp) you turn on |
 | Health check | `borrild health --socket /run/borril/borril.sock` every 10 s |
 
 The baked-in config file sets the socket, JSON logs and `sandbox = false`, and names no database:
@@ -503,7 +588,10 @@ The image turns the bubblewrap sandbox off because Docker's default seccomp prof
 
 ### Application image
 
-Your application's container mounts the same `borril-run` volume and runs as UID 65532, so that the daemon accepts it:
+Your application's container reaches the daemon one of two ways:
+
+- **Over TCP.** It connects to `borrild:7443` with the token and the authority's certificate, as in [Connecting over TCP](#connecting-over-tcp). It may run as any user and on any host. The Compose example below does this.
+- **Over the socket.** It mounts the same `borril-run` volume and runs as UID 65532, so that the daemon accepts it. Both containers must be on one machine.
 
 ```dockerfile tab="Python" title="Dockerfile"
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
@@ -547,24 +635,38 @@ docker run -d --name support-desk \
   support-desk
 ```
 
+Over TCP, drop the volume and pass the address and token instead, for example `-e BORRIL_AUTH_TOKEN` with a network the daemon's container is on.
+
 Docker kills a container 10 seconds after `docker stop`. `--stop-timeout`, or `stop_grace_period` in Compose, gives open requests longer.
 
 ### Docker Compose
 
-`deploy/compose` in the repository runs Postgres, `borrild` and a sample Python application that share the socket through a volume. The build context is the repository root.
+`deploy/compose` in the repository runs Postgres, `borrild` and a sample Python application that connects to the daemon over TCP with TLS. The build context is the repository root.
+
+First make the secrets: the Postgres password, the token, and a private authority with a certificate for the name `borrild`:
 
 ```bash
 cd deploy/compose
 cp .env.example .env
-mkdir -p secrets && openssl rand -hex 24 > secrets/postgres_password
-chmod 0444 secrets/postgres_password
+mkdir -p secrets && cd secrets
+openssl rand -hex 24 > postgres_password
+openssl rand -hex 32 > borril_token
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 825 \
+  -subj "/CN=borril example CA" -keyout ca.key -out borril_ca.pem
+openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=borrild" \
+  -keyout borril_tls.key -out borrild.csr
+openssl x509 -req -in borrild.csr -CA borril_ca.pem -CAkey ca.key -days 825 \
+  -extfile <(printf "subjectAltName=DNS:borrild") -out borril_tls.pem
+rm borrild.csr ca.key && chmod 0444 * && cd ..
 docker compose -p borril-deploy up -d --build
 ```
+
+Compose bind-mounts these files with their own modes, so the daemon, which runs as UID 65532, needs them readable. A platform with real secrets, such as Docker Swarm or Kubernetes, mounts them with the owner and mode you give.
 
 - To run the stack offline, set `BORRIL_MODEL=mock/canned` in `.env` and add `--profile test` to the last command, which starts a mock model server.
 - To use the published image instead of building one, set `BORRILD_IMAGE=ghcr.io/tsurgcom/borrild:0.3.0` in `.env`.
 
-The daemon's config reads the Postgres password from a Docker secret, so it stays out of the config file, the environment and the process list:
+The daemon's config reads the Postgres password, the TLS files and the token from Docker secrets, so they stay out of the config file, the environment and the process list:
 
 ```toml title="deploy/compose/borril.toml"
 profile = "production"
@@ -573,6 +675,10 @@ profile = "production"
 db = "postgres://borril@postgres:5432/borril"
 db_password_file = "/run/secrets/postgres_password"
 socket = "/run/borril/borril.sock"
+listen = "0.0.0.0:7443"
+tls_cert = "/run/secrets/borril_tls_cert"
+tls_key = "/run/secrets/borril_tls_key"
+auth_token_file = "/run/secrets/borril_token"
 sandbox = false
 log_format = "json"
 log_level = "warn,borrild=info"
@@ -592,21 +698,28 @@ Both services run with a read-only root filesystem, a `tmpfs` on `/tmp`, `cap_dr
       - borril-run:/run/borril
     secrets:
       - postgres_password
+      - borril_token
+      - borril_tls_cert
+      - borril_tls_key
+    expose:
+      - "7443"
     depends_on:
       postgres:
         condition: service_healthy
 
   app:
-    user: "65532:65532"
     environment:
-      BORRIL_SOCKET: /run/borril/borril.sock
-    volumes:
-      - borril-run:/run/borril
+      BORRIL_ADDRESS: borrild:7443
+      BORRIL_AUTH_TOKEN_FILE: /run/secrets/borril_token
+      BORRIL_TLS_CA_FILE: /run/secrets/borril_ca
+    secrets:
+      - borril_token
+      - borril_ca
     depends_on:
       borrild:
         condition: service_healthy
 ```
 
-To run your own application, point the `build` of `app` at its folder, and replace the sample's health check, which looks for a file the sample writes. Keep the rest.
+The sample reads those three variables and passes them to `Agent` as `address`, `auth_token` and `tls_ca_file`. To run your own application, point the `build` of `app` at its folder, and replace the sample's health check, which looks for a file the sample writes. Keep the rest.
 
 See [Use Postgres](/docs/guides/postgres) for what changes with a Postgres database.

@@ -11,9 +11,10 @@ import {
   statSync,
 } from "node:fs";
 import { createRequire } from "node:module";
-import { createConnection, type Socket } from "node:net";
+import { createConnection, isIP, type Socket } from "node:net";
 import { delimiter, dirname, join, resolve as resolvePath } from "node:path";
 import type { Readable, Writable } from "node:stream";
+import { connect as tlsConnect } from "node:tls";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { type Command, HANDLER_TOOL_PREFIX } from "./commands.ts";
@@ -165,6 +166,20 @@ export interface ConnectionOptions {
    * `/tmp/borril-<uid>/borril.sock`, when it connects.
    */
   socket?: string | URL | null;
+  /**
+   * Connect over TCP to a daemon started with `--listen`, as `HOST:PORT` or `tls://HOST:PORT` for
+   * TLS, or `tcp://HOST:PORT` for plaintext to a loopback address only. `socket` is then ignored.
+   */
+  address?: string | null;
+  /** With `address`, the token the daemon's TCP listener checks. Left out, `BORRIL_AUTH_TOKEN`. */
+  authToken?: string | null;
+  /**
+   * With `address`, PEM file of the certificate authority that signed the daemon's certificate.
+   * Left out, the system's authorities are trusted.
+   */
+  tlsCaFile?: string | URL | null;
+  /** With `address`, the name the daemon's certificate must carry. Defaults to its host. */
+  tlsServerName?: string | null;
   /** Name the client gives the daemon. Defaults to `"borril-ts"`. */
   hostId?: string;
   /**
@@ -764,6 +779,10 @@ export interface UpsertTemplateOptions {
 
 const CONNECTION_NAMES: OptionNames<ConnectionOptions> = {
   socket: true,
+  address: true,
+  authToken: true,
+  tlsCaFile: true,
+  tlsServerName: true,
   hostId: true,
   role: true,
   takeover: true,
@@ -1399,6 +1418,94 @@ function systemError(what: string, error: Error): BorrilError {
   return new BorrilError(message, { cause: error });
 }
 
+const AUTH_TOKEN_ENV = "BORRIL_AUTH_TOKEN";
+const TCP_KEEPALIVE_MS = 30_000;
+
+interface TcpTarget {
+  host: string;
+  port: number;
+  tls: boolean;
+}
+
+function isLoopback(host: string): boolean {
+  if (host === "localhost") return true;
+  if (isIP(host) === 4) return host.split(".")[0] === "127";
+  if (isIP(host) === 6) return host === "::1" || host === "0:0:0:0:0:0:0:1";
+  return false;
+}
+
+/** @internal */
+export function _parseTcpAddress(address: string): TcpTarget {
+  let rest = address.trim();
+  let tls = true;
+  if (rest.startsWith("tls://")) rest = rest.slice("tls://".length);
+  else if (rest.startsWith("tcp://")) {
+    rest = rest.slice("tcp://".length);
+    tls = false;
+  } else if (rest.includes("://")) {
+    throw new BorrilValueError(
+      `address '${address}' must be HOST:PORT, tls://HOST:PORT or tcp://HOST:PORT`,
+    );
+  }
+  const colon = rest.lastIndexOf(":");
+  let host = colon < 0 ? "" : rest.slice(0, colon);
+  const portText = colon < 0 ? "" : rest.slice(colon + 1);
+  if (host.startsWith("[") && host.endsWith("]")) host = host.slice(1, -1);
+  const port = Number(portText);
+  if (host === "" || !/^\d+$/.test(portText) || port <= 0 || port >= 65536) {
+    throw new BorrilValueError(
+      `address '${address}' needs a host and a port, such as borrild:7443`,
+    );
+  }
+  if (!tls && !isLoopback(host)) {
+    throw new BorrilValueError(
+      `address '${address}': plaintext tcp:// is allowed only to a loopback address; use tls://`,
+    );
+  }
+  return { host, port, tls };
+}
+
+function connectTcpSocket(
+  target: TcpTarget,
+  tls: { ca: string | null; servername: string | null },
+  signal: AbortSignal,
+): Promise<Socket> {
+  return new Promise((resolve, reject) => {
+    const socket = target.tls
+      ? tlsConnect({
+          host: target.host,
+          port: target.port,
+          servername: tls.servername ?? (isIP(target.host) === 0 ? target.host : undefined),
+          ...(tls.ca === null ? {} : { ca: readFileSync(tls.ca, "utf8") }),
+          minVersion: "TLSv1.2",
+        })
+      : createConnection({ host: target.host, port: target.port });
+    const ready = target.tls ? "secureConnect" : "connect";
+    const stop = () => {
+      socket.off(ready, onConnect);
+      signal.removeEventListener("abort", onAbort);
+    };
+    const onConnect = () => {
+      stop();
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, TCP_KEEPALIVE_MS);
+      resolve(socket);
+    };
+    const onAbort = () => {
+      stop();
+      socket.destroy();
+      reject(new BorrilError("BorrilClient closed"));
+    };
+    socket.on(ready, onConnect);
+    socket.on("error", (error) => {
+      stop();
+      reject(systemError(`cannot connect to borrild at ${target.host}:${target.port}`, error));
+    });
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort);
+  });
+}
+
 function connectSocket(path: string, signal: AbortSignal): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const socket = createConnection({ path });
@@ -1702,6 +1809,12 @@ export abstract class BorrilConnection {
   readonly label: string | null;
   /** Path of the daemon's socket, or `null` over stdio or before the default path was looked up. */
   socketPath: string | null;
+  /** The daemon's TCP address, or `null` when the client does not connect over TCP. */
+  readonly address: string | null;
+  #tcp: TcpTarget | null;
+  #authToken: string | null;
+  #tlsCaFile: string | null;
+  #tlsServerName: string | null;
   /** Name the client gives the daemon. */
   hostId: string;
   /** The role this client connects with. */
@@ -1855,6 +1968,14 @@ export abstract class BorrilConnection {
     this.trustedDaemonUid = options.trustedDaemonUid ?? null;
     this.label = options.label ?? null;
     this.socketPath = socket === null ? null : pathString(socket);
+    this.address = options.address ?? null;
+    this.#tcp = this.address === null ? null : _parseTcpAddress(this.address);
+    this.#authToken = options.authToken ?? null;
+    this.#tlsCaFile =
+      options.tlsCaFile === undefined || options.tlsCaFile === null
+        ? null
+        : pathString(options.tlsCaFile);
+    this.#tlsServerName = options.tlsServerName ?? null;
     this.hostId = options.hostId ?? "borril-ts";
     this.#explicitRole = options.role ?? null;
     this.role = options.role ?? "observer";
@@ -2929,6 +3050,14 @@ export abstract class BorrilConnection {
         );
       }
     }
+    if (this.#tcp !== null) {
+      const socket = await connectTcpSocket(
+        this.#tcp,
+        { ca: this.#tlsCaFile, servername: this.#tlsServerName },
+        this.#closeSignal.signal,
+      );
+      return { readable: socket, writable: socket };
+    }
     this.socketPath ??= defaultSocketPath();
     const identity = _verifySocketOwner(this.socketPath, this.trustedDaemonUid);
     const socket = await connectSocket(this.socketPath, this.#closeSignal.signal);
@@ -3037,9 +3166,9 @@ export abstract class BorrilConnection {
     }
     const { bin } = this._managed;
     const install = `${INSTALL_SCRIPT} -s -- --release v${SDK_VERSION}`;
-    const inCli = bin === null ? this.socketPath === null : cliHint(bin);
+    const inCli = bin === null ? this.socketPath === null && this.address === null : cliHint(bin);
     const ownCli = isFile(join(dirname(PACKAGE_ROOT), ".bin", "borril"));
-    let where = `the borrild serving ${this.socketPath}`;
+    let where = `the borrild serving ${this.address ?? this.socketPath}`;
     if (inCli) where = "the borril command running this agent";
     else if (bin !== null) where = `borrild at ${bin}`;
     const span = `protocol ${oldest}..${newest}`;
@@ -3115,6 +3244,16 @@ export abstract class BorrilConnection {
     return this.#whileLinking(() => this.#handshake(options.publish ?? true));
   }
 
+  #resolvedAuthToken(): string {
+    const token = this.#authToken ?? (process.env[AUTH_TOKEN_ENV]?.trim() || null);
+    if (token === null) {
+      throw new BorrilValueError(
+        `connecting to ${this.address} needs authToken or ${AUTH_TOKEN_ENV}`,
+      );
+    }
+    return token;
+  }
+
   async #handshake(publish: boolean): Promise<Wire> {
     this.role = this.#effectiveRole();
     if (this.role === "host") this.#checkGates();
@@ -3130,6 +3269,7 @@ export abstract class BorrilConnection {
         opt_out_notifications: this.optOutNotifications,
       },
     };
+    if (this.#tcp !== null) params.auth_token = this.#resolvedAuthToken();
     if (this.label !== null) params.label = this.label;
     const scope = this.#scopeToWire();
     if (scope !== null) params.scope = scope;

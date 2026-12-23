@@ -332,7 +332,8 @@ export async function worker(): Promise<void> {
 ```
 
 - The instance ID is `"<name>:<session key>"`. Port `"chat"` is the default.
-- Only one host connection per daemon; another host fails with RPC `-32005`. Use `role: "client"` (send, answer) or `role: "observer"` (read, watch).
+- Only one host connection per daemon; another host fails with RPC `-32005`. Use `role: "client"` (send, answer) or `role: "observer"` (read, watch). With `node:cluster`, keep the `Agent` in one process (the primary or a separate tool host) and let every worker open one `role: "client"` connection.
+- Across containers or machines, the daemon runs with `--listen 0.0.0.0:7443 --tls-cert … --tls-key … --auth-token-file …`; the app passes `new Agent({ ..., address: "borrild:7443", authToken, tlsCaFile })` or uses `BorrilClient.connectTcp("borrild:7443", { role: "client", tlsCaFile })`. The token defaults to `BORRIL_AUTH_TOKEN`; a wrong one fails the handshake with `-32004`. `tcp://HOST:PORT` is plaintext, loopback only.
 - The socket must belong to the app's own Unix user, or to the one named with `trustedDaemonUid`. The SDK checks the socket file's owner before and after connecting and refuses a directory where any user could replace the socket. It cannot see which user's process answers, so members of a group that can write the directory are trusted: keep that directory owner-only.
 - `BorrilClient.connectUds(...)` and `attach(...)` return an unconnected client: call `await client.connect()`.
 - `attach("support.db", { readOnly: true })` joins an app that owns a SQLite file (same user, same machine); `client.watch("support:user-42")` follows its events.

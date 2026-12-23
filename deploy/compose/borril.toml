@@ -8,6 +8,11 @@ profile = "production"
 db = "postgres://borril@postgres:5432/borril"
 db_password_file = "/run/secrets/postgres_password"
 socket = "/run/borril/borril.sock"
+# The app container connects over TCP with TLS and the token, all from Docker secrets.
+listen = "0.0.0.0:7443"
+tls_cert = "/run/secrets/borril_tls_cert"
+tls_key = "/run/secrets/borril_tls_key"
+auth_token_file = "/run/secrets/borril_token"
 # No bwrap in the image: Docker's default seccomp profile blocks the user namespaces it needs.
 sandbox = false
 log_format = "json"

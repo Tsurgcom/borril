@@ -78,6 +78,7 @@ COPY --from=build /cfg/ /
 USER 65532:65532
 ENV BORRIL_CONFIG=/etc/borril/borril.toml
 VOLUME ["/var/lib/borril", "/run/borril"]
+EXPOSE 7443
 ENTRYPOINT ["/usr/local/bin/borrild", "--profile", "production"]
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
   CMD ["/usr/local/bin/borrild", "health", "--socket", "/run/borril/borril.sock"]

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import inspect
+import ipaddress
 import json
 import logging
 import os
@@ -10,6 +11,7 @@ import re
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import struct
 import sys
@@ -212,6 +214,72 @@ def _default_socket_path() -> str:
         "No UDS socket path available (BORRIL_SOCKET and XDG_RUNTIME_DIR are unset). "
         "Use BorrilClient.local() / Agent(...) for embedded --stdio mode, or pass socket= explicitly."
     )
+
+
+_AUTH_TOKEN_ENV = "BORRIL_AUTH_TOKEN"
+_TCP_KEEPALIVE_SECS = 30
+_TCP_KEEPALIVE_INTERVAL_SECS = 10
+
+
+@dataclass(frozen=True)
+class _TcpTarget:
+    host: str
+    port: int
+    tls: bool
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_tcp_address(address: str) -> _TcpTarget:
+    tls = True
+    rest = address.strip()
+    if rest.startswith("tls://"):
+        rest = rest[len("tls://") :]
+    elif rest.startswith("tcp://"):
+        rest = rest[len("tcp://") :]
+        tls = False
+    elif "://" in rest:
+        raise ValueError(
+            f"address {address!r} must be HOST:PORT, tls://HOST:PORT or tcp://HOST:PORT"
+        )
+    host, sep, port_text = rest.rpartition(":")
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if not sep or not host or not port_text.isdigit() or not 0 < int(port_text) < 65536:
+        raise ValueError(
+            f"address {address!r} needs a host and a port, such as borrild:7443"
+        )
+    if not tls and not _is_loopback(host):
+        raise ValueError(
+            f"address {address!r}: plaintext tcp:// is allowed only to a loopback address; "
+            "use tls://"
+        )
+    return _TcpTarget(host=host, port=int(port_text), tls=tls)
+
+
+def _tune_tcp_socket(sock: Any) -> None:
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            sock.setsockopt(
+                socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, _TCP_KEEPALIVE_SECS
+            )
+        if hasattr(socket, "TCP_KEEPINTVL"):
+            sock.setsockopt(
+                socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, _TCP_KEEPALIVE_INTERVAL_SECS
+            )
+    except OSError:
+        pass
 
 
 def attach_socket_path(db_path: str | Path) -> str:
@@ -609,6 +677,10 @@ class BorrilClient:
         label: Optional[str] = None,
         trusted_daemon_uid: Optional[int] = None,
         scope: Optional[Mapping[str, Any]] = None,
+        address: Optional[str] = None,
+        auth_token: Optional[str] = None,
+        tls_ca_file: Optional[str | Path] = None,
+        tls_server_name: Optional[str] = None,
     ) -> None:
         """Creates a client that is not connected yet.
 
@@ -617,6 +689,7 @@ class BorrilClient:
                 `BORRIL_SOCKET`, then `$XDG_RUNTIME_DIR/borril.sock`, then
                 `/run/user/<uid>/borril.sock`, and on macOS
                 `/tmp/borril-<uid>/borril.sock`, when the client connects.
+                Ignored when `address` is given.
             host_id: Name the client gives the daemon.
             role: `"host"`, `"client"` or `"observer"`. `None` picks `"host"`
                 when the client started its own daemon or when tools,
@@ -658,7 +731,28 @@ class BorrilClient:
                 name a session outside it, and the client refuses to connect
                 when the daemon does not confirm it. `None` reaches every
                 user's sessions.
+            address: Connect over TCP to a daemon started with `--listen`,
+                as `HOST:PORT` or `tls://HOST:PORT` for TLS, or
+                `tcp://HOST:PORT` for plaintext to a loopback address only.
+            auth_token: The token the daemon's TCP listener checks. `None`
+                reads `BORRIL_AUTH_TOKEN`.
+            tls_ca_file: PEM file of the certificate authority that signed
+                the daemon's certificate. `None` trusts the system's
+                authorities.
+            tls_server_name: The name the daemon's certificate must carry.
+                `None` uses the host of `address`.
+
+        Raises:
+            ValueError: `address` is not `HOST:PORT`, or asks for plaintext
+                to an address that is not loopback.
         """
+        self._tcp: Optional[_TcpTarget] = (
+            _parse_tcp_address(address) if address is not None else None
+        )
+        self.address = address
+        self._auth_token = auth_token
+        self._tls_ca_file = str(tls_ca_file) if tls_ca_file is not None else None
+        self._tls_server_name = tls_server_name
         self.scope: Optional[dict[str, Any]] = (
             dict(scope) if scope is not None else None
         )
@@ -913,6 +1007,101 @@ class BorrilClient:
             stream_idle_timeout=stream_idle_timeout,
             ordered_requests=ordered_requests,
             trusted_daemon_uid=trusted_daemon_uid,
+            scope=scope,
+        )
+
+    @classmethod
+    def connect_tcp(
+        cls,
+        address: str,
+        *,
+        auth_token: Optional[str] = None,
+        tls_ca_file: Optional[str | Path] = None,
+        tls_server_name: Optional[str] = None,
+        host_id: str = "borril-py",
+        role: Optional[str] = None,
+        takeover: bool = False,
+        label: Optional[str] = None,
+        auto_reconnect: bool = True,
+        max_reconnect_attempts: Optional[int] = None,
+        reconnect_timeout: float = 30.0,
+        rpc_timeout: float = 30.0,
+        stream_idle_timeout: Optional[float] = 120.0,
+        ordered_requests: bool = False,
+        scope: Optional[Mapping[str, Any]] = None,
+    ) -> "BorrilClient":
+        """Creates a client that connects to a `borrild` TCP listener.
+
+        The daemon must run with `--listen`. The client is not connected until
+        `await connect()` or `async with`. It verifies the daemon's
+        certificate and name, then sends `auth_token` in its handshake, again
+        on every reconnect. Roles and `scope` work as on the Unix socket.
+
+        Args:
+            address: `HOST:PORT` or `tls://HOST:PORT` for TLS, or
+                `tcp://HOST:PORT` for plaintext to a loopback address, for a
+                daemon started with `--listen-plaintext`.
+            auth_token: The token the daemon checks. `None` reads
+                `BORRIL_AUTH_TOKEN`.
+            tls_ca_file: PEM file of the certificate authority that signed
+                the daemon's certificate. `None` trusts the system's
+                authorities.
+            tls_server_name: The name the daemon's certificate must carry.
+                `None` uses the host of `address`.
+            host_id: Name the client gives the daemon.
+            role: `"host"`, `"client"` or `"observer"`; `None` picks `"host"`
+                when tools, templates, hooks or other definitions were added
+                to the client, else `"observer"`.
+            takeover: Join as a host alongside an active host connection
+                instead of failing the handshake.
+            label: The name the daemon shows other terminals for this
+                connection.
+            auto_reconnect: Reconnect after a lost connection, as
+                `connect_uds` does.
+            max_reconnect_attempts: Most connection attempts per reconnect,
+                or `None` to keep trying until `reconnect_timeout`.
+            reconnect_timeout: Seconds one reconnect keeps trying.
+            rpc_timeout: Seconds to wait for each daemon reply before raising
+                `TimeoutError`.
+            stream_idle_timeout: Seconds a turn stream may stay silent before
+                checking whether its turn is still running or queued.
+            ordered_requests: Handle daemon requests one at a time, in order.
+            scope: The sessions this connection may reach, as
+                `{"keys": [...]}` or `{"key_prefix": "..."}`.
+
+        Returns:
+            A client that is not connected yet.
+
+        Raises:
+            ValueError: `address` is not `HOST:PORT`, or asks for plaintext
+                to an address that is not loopback.
+            BorrilRpcError: At connect time, code `-32004` when the daemon
+                refuses the token.
+            ssl.SSLError: At connect time, when the daemon's certificate is
+                not trusted or does not name the host.
+
+        Examples:
+            ```python
+            client = BorrilClient.connect_tcp(
+                "borrild:7443", role="client", tls_ca_file="/run/secrets/ca.pem"
+            )
+            ```
+        """
+        return cls(
+            address=address,
+            auth_token=auth_token,
+            tls_ca_file=tls_ca_file,
+            tls_server_name=tls_server_name,
+            host_id=host_id,
+            role=role,
+            takeover=takeover,
+            label=label,
+            auto_reconnect=auto_reconnect,
+            max_reconnect_attempts=max_reconnect_attempts,
+            reconnect_timeout=reconnect_timeout,
+            rpc_timeout=rpc_timeout,
+            stream_idle_timeout=stream_idle_timeout,
+            ordered_requests=ordered_requests,
             scope=scope,
         )
 
@@ -1256,6 +1445,16 @@ class BorrilClient:
         if task is not None:
             await asyncio.wait({task})
 
+    def _resolved_auth_token(self) -> str:
+        token = self._auth_token
+        if token is None:
+            token = os.environ.get(_AUTH_TOKEN_ENV, "").strip() or None
+        if token is None:
+            raise ValueError(
+                f"connecting to {self.address} needs auth_token= or {_AUTH_TOKEN_ENV}"
+            )
+        return token
+
     async def _open_transport(self) -> None:
         self._disconnect_event = asyncio.Event()
         if self._pipe_fds is not None:
@@ -1343,6 +1542,22 @@ class BorrilClient:
                 raise RuntimeError(
                     f"managed borrild failed to start on {self.socket_path}: {err}"
                 )
+
+        if self._tcp is not None:
+            context: Optional[ssl.SSLContext] = None
+            if self._tcp.tls:
+                context = ssl.create_default_context(cafile=self._tls_ca_file)
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+            self._reader, self._writer = await asyncio.open_connection(
+                self._tcp.host,
+                self._tcp.port,
+                ssl=context,
+                server_hostname=(
+                    (self._tls_server_name or self._tcp.host) if context else None
+                ),
+            )
+            _tune_tcp_socket(self._writer.get_extra_info("socket"))
+            return
 
         if self.socket_path is None:
             self.socket_path = _default_socket_path()
@@ -1438,16 +1653,17 @@ class BorrilClient:
         managed = self._managed_bin
         from_cli = managed is not None and _cli_hint(str(managed))
         own_cli = (Path(sysconfig.get_path("scripts")) / "borril").is_file()
+        served = self.address if self._tcp is not None else self.socket_path
         if managed is not None and not from_cli:
             where = f"borrild at {managed}"
-        elif managed is not None or self.socket_path is None:
+        elif managed is not None or served is None:
             where = "the borril command running this agent"
         else:
-            where = f"the borrild serving {self.socket_path}"
+            where = f"the borrild serving {served}"
         span = f"protocol {'.'.join(lo)}..{'.'.join(hi)}"
         need = f"borril SDK {version} (protocol {MIN_PROTOCOL_VERSION}..{PROTOCOL_VERSION})"
         if daemon_max < ours:
-            if from_cli or (managed is None and self.socket_path is None):
+            if from_cli or (managed is None and served is None):
                 fix = (
                     "run the project's own with `uv run borril`"
                     if own_cli
@@ -1466,7 +1682,7 @@ class BorrilClient:
             message = f"{where} ({span}) is too old for {need}; {fix}"
         else:
             fix = "upgrade the SDK with `uv add --upgrade borril`"
-            if own_cli and (from_cli or (managed is None and self.socket_path is None)):
+            if own_cli and (from_cli or (managed is None and served is None)):
                 fix = "run the project's own with `uv run borril`"
             message = f"{where} ({span}) is newer than {need} supports; {fix}"
         return BorrilRpcError(exc.code, message, exc.data)
@@ -1501,6 +1717,8 @@ class BorrilClient:
                     "opt_out_notifications": self.opt_out_notifications,
                 },
             }
+            if self._tcp is not None:
+                hello_params["auth_token"] = self._resolved_auth_token()
             if self.label is not None:
                 hello_params["label"] = self.label
             if self.scope is not None:

@@ -1871,6 +1871,9 @@ class Agent:
         db: str | Path = ":memory:",
         socket: Optional[str | Path] = None,
         trusted_daemon_uid: Optional[int] = None,
+        address: Optional[str] = None,
+        auth_token: Optional[str] = None,
+        tls_ca_file: Optional[str | Path] = None,
         borrild_bin: Optional[str | Path] = None,
         otel_file: Optional[str | Path] = None,
         client: Optional[BorrilClient] = None,
@@ -2028,6 +2031,14 @@ class Agent:
                 daemon process must belong to, for a daemon that runs as
                 another user and lets this one connect with `--allow-uid`.
                 `None` trusts only the current effective uid.
+            address: Connect to a running daemon's TCP listener instead, as
+                `HOST:PORT` for TLS or `tcp://HOST:PORT` for plaintext to a
+                loopback address. See `BorrilClient.connect_tcp`.
+            auth_token: With `address`, the token the daemon checks. `None`
+                reads `BORRIL_AUTH_TOKEN`.
+            tls_ca_file: With `address`, PEM file of the certificate authority
+                that signed the daemon's certificate. `None` trusts the
+                system's authorities.
             borrild_bin: Path to the `borrild` binary; `None` uses
                 `BORRILD_BIN`, then the daemon bundled with the SDK, then `PATH`.
             otel_file: File the private daemon writes OpenTelemetry spans to.
@@ -2140,10 +2151,12 @@ class Agent:
                 plugin; two different skills share a name; a plugin is listed
                 twice; `name` holds a character other than an ASCII letter,
                 digit, `_` or `-`; `name` is missing with a database file,
-                `socket` or `client`; `profile` names no profile; `coding_secret_paths`
-                holds an empty pattern; or a database file, `borrild_bin`,
-                `otel_file`, `sandbox`, `daemon_args`, `coding_secret_paths`
-                or `profile` is given with `socket` or `client`, whose daemon
+                `socket`, `address` or `client`; `profile` names no profile;
+                `coding_secret_paths` holds an empty pattern; more than one of
+                `socket`, `address` and `client` is given; `address` is not
+                `HOST:PORT`; or a database file, `borrild_bin`, `otel_file`,
+                `sandbox`, `daemon_args`, `coding_secret_paths` or `profile`
+                is given with `socket`, `address` or `client`, whose daemon
                 was configured by whoever started it.
             TypeError: `sandbox` is not a `Sandbox`, `daemon_args` or
                 `coding_secret_paths` is not a sequence of strings, or another
@@ -2156,7 +2169,12 @@ class Agent:
             `start()` registers the template and raise `BorrilRpcError` then,
             not in the constructor.
         """
-        if (client is not None or socket is not None) and (
+        if sum(x is not None for x in (client, socket, address)) > 1:
+            raise ValueError("pass only one of socket, address and client")
+        if (auth_token is not None or tls_ca_file is not None) and address is None:
+            raise ValueError("auth_token and tls_ca_file go with address")
+        remote = client is not None or socket is not None or address is not None
+        if remote and (
             sandbox is not None
             or daemon_args
             or coding_secret_paths
@@ -2169,7 +2187,8 @@ class Agent:
                 "db, borrild_bin, otel_file, sandbox, daemon_args, "
                 "coding_secret_paths and profile configure the daemon the agent "
                 "starts; "
-                "with socket or client, pass them to whoever starts that daemon"
+                "with socket, address or client, pass them to whoever starts "
+                "that daemon"
             )
         self.model = model
         self.instructions = instructions
@@ -2189,11 +2208,9 @@ class Agent:
         self.plugins: list[str | Plugin | WasmPlugin | McpServer] = resolve_plugins(
             self._plugin_sources
         )
-        if name is None and (
-            client is not None or socket is not None or str(db) != ":memory:"
-        ):
+        if name is None and (remote or str(db) != ":memory:"):
             raise ValueError(
-                "pass name= to an Agent with a database file, socket or client: "
+                "pass name= to an Agent with a database file, socket, address or client: "
                 "its sessions are stored under the name, so a stable name keeps "
                 "them across restarts and apart from other agents"
             )
@@ -2257,6 +2274,17 @@ class Agent:
                 rpc_timeout=rpc_timeout,
                 stream_idle_timeout=stream_idle_timeout,
                 trusted_daemon_uid=trusted_daemon_uid,
+            )
+        elif address is not None:
+            self.client = BorrilClient.connect_tcp(
+                address,
+                auth_token=auth_token,
+                tls_ca_file=tls_ca_file,
+                host_id=host_id,
+                role="host",
+                reconnect_timeout=reconnect_timeout,
+                rpc_timeout=rpc_timeout,
+                stream_idle_timeout=stream_idle_timeout,
             )
         else:
             self.client = BorrilClient.local(

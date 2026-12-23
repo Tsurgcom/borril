@@ -70,6 +70,8 @@ pub struct DaemonOptions {
     /// Whether `--python-max-memory-mib` was given, so it wins over the config file's
     /// `daemon.python_max_memory_mib`.
     pub python_max_memory_flag: bool,
+    /// `--listen` and the TLS and token flags that go with it.
+    pub tcp: crate::tcp::TcpOptions,
 }
 
 /// The profile, config file and limits [`DaemonOptions::prepare`] resolved.
@@ -106,6 +108,11 @@ struct DaemonSection {
     coding_secret_paths: Option<Vec<String>>,
     max_inflight_requests: Option<usize>,
     python_max_memory_mib: Option<u64>,
+    listen: Option<String>,
+    tls_cert: Option<PathBuf>,
+    tls_key: Option<PathBuf>,
+    auth_token_file: Option<PathBuf>,
+    listen_plaintext: Option<bool>,
 }
 
 fn parse_inflight(val: &str) -> Result<usize, String> {
@@ -140,12 +147,13 @@ impl Default for DaemonOptions {
             no_attach: false,
             max_inflight_requests: None,
             python_max_memory_flag: false,
+            tcp: crate::tcp::TcpOptions::default(),
         }
     }
 }
 
 /// The usage line `borrild --help` prints.
-pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--coding-root DIR [--coding-sandbox] [--no-coding-instructions] [--coding-checkpoints DIR | --no-coding-checkpoints] [--coding-checkpoint-turns N] [--coding-checkpoint-max-mib N] [--coding-checkpoint-file-mib N] [--coding-secret-path PATTERN]...] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--python-max-memory-mib N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--db-schema NAME] [--attach-dir DIR | --no-attach] [--max-inflight-requests N] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited] [--wrap-up-warning-at FRACTION] [--wrap-up-allowance-usd USD] [--wrap-up-steps N] [--wrap-up-notice-amounts true|false] [--switch-confirm-context-tokens N|unlimited]\n       borrild --version\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--db-schema NAME] [--config FILE] [--profile development|production] [--check]";
+pub const USAGE: &str = "borrild [--stdio [--parent-pid PID] | --socket PATH] [--db PATH|sqlite://PATH|:memory:|postgres://URL] [--models PATH]... [--otel-file PATH] [--allow-api-key-env VAR] [--allow-api-key-base-url URL] [--coding-root DIR [--coding-sandbox] [--no-coding-instructions] [--coding-checkpoints DIR | --no-coding-checkpoints] [--coding-checkpoint-turns N] [--coding-checkpoint-max-mib N] [--coding-checkpoint-file-mib N] [--coding-secret-path PATTERN]...] [--sandbox-root DIR | --no-sandbox] [--sandbox-network] [--sandbox-bwrap PATH] [--sandbox-cgroup DIR] [--sandbox-read-only PATH]... [--sandbox-cpu-secs N] [--sandbox-memory-mib N] [--sandbox-max-procs N] [--sandbox-max-file-mib N] [--sandbox-max-open-files N] [--sandbox-quota-mib N] [--sandbox-expire-days N] [--python-timeout-secs N] [--python-max-code-bytes N] [--python-max-output-bytes N] [--python-max-recursion N] [--python-max-concurrency N] [--python-max-memory-mib N] [--plugin FILE.wasm]... [--wasm-fuel N] [--wasm-memory-mb N] [--wasm-timeout-ms N] [--wasm-max-output-bytes N] [--wasm-max-concurrency N] [--log-level FILTER] [--log-format text|json] [--profile development|production] [--config FILE.toml] [--allow-uid UID]... [--confirm-allow-all] [--db-password-file FILE] [--db-schema NAME] [--attach-dir DIR | --no-attach] [--listen IP:PORT (--tls-cert FILE --tls-key FILE | --listen-plaintext) [--auth-token-file FILE]] [--max-inflight-requests N] [--max-steps-per-turn N|unlimited] [--max-turn-spend-usd USD|unlimited] [--daily-spend-per-user-usd USD|unlimited] [--max-subagent-depth N] [--max-concurrent-subagents N] [--max-turn-model-calls N|unlimited] [--wrap-up-warning-at FRACTION] [--wrap-up-allowance-usd USD] [--wrap-up-steps N] [--wrap-up-notice-amounts true|false] [--switch-confirm-context-tokens N|unlimited]\n       borrild --version\n       borrild health [--socket PATH]\n       borrild upgrade [--db PATH|sqlite://PATH|postgres://URL] [--db-password-file FILE] [--db-schema NAME] [--config FILE] [--profile development|production] [--check]";
 
 impl DaemonOptions {
     /// Parses `borrild`'s flags, without the program name.
@@ -320,6 +328,33 @@ impl DaemonOptions {
                 "--no-attach" => {
                     opts.no_attach = true;
                 }
+                "--listen" => {
+                    let val = args
+                        .next()
+                        .ok_or("--listen requires an IP address and port, such as 0.0.0.0:7443")?;
+                    opts.tcp.listen = Some(val);
+                }
+                "--tls-cert" => {
+                    let val = args
+                        .next()
+                        .ok_or("--tls-cert requires a path to a PEM certificate chain")?;
+                    opts.tcp.tls_cert = Some(PathBuf::from(val));
+                }
+                "--tls-key" => {
+                    let val = args
+                        .next()
+                        .ok_or("--tls-key requires a path to a PEM private key")?;
+                    opts.tcp.tls_key = Some(PathBuf::from(val));
+                }
+                "--auth-token-file" => {
+                    let val = args
+                        .next()
+                        .ok_or("--auth-token-file requires a path to a file holding the token")?;
+                    opts.tcp.auth_token_file = Some(PathBuf::from(val));
+                }
+                "--listen-plaintext" => {
+                    opts.tcp.plaintext = true;
+                }
                 "--max-inflight-requests" => {
                     let val = args
                         .next()
@@ -353,6 +388,9 @@ impl DaemonOptions {
         }
         if opts.stdio && opts.socket_path.is_some() {
             return Err("--stdio and --socket cannot be used together".to_string());
+        }
+        if opts.stdio && opts.tcp.listen.is_some() {
+            return Err("--stdio and --listen cannot be used together".to_string());
         }
         if opts.sandbox_root.is_some() && !opts.builtin_plugins.sandbox_enabled {
             return Err("--sandbox-root and --no-sandbox cannot be used together".to_string());
@@ -434,6 +472,19 @@ impl DaemonOptions {
                 if self.db_password_file.is_none() {
                     self.db_password_file = section.db_password_file.map(|p| base.join(p));
                 }
+                if self.tcp.listen.is_none() {
+                    self.tcp.listen = section.listen;
+                }
+                if self.tcp.tls_cert.is_none() {
+                    self.tcp.tls_cert = section.tls_cert.map(|p| base.join(p));
+                }
+                if self.tcp.tls_key.is_none() {
+                    self.tcp.tls_key = section.tls_key.map(|p| base.join(p));
+                }
+                if self.tcp.auth_token_file.is_none() {
+                    self.tcp.auth_token_file = section.auth_token_file.map(|p| base.join(p));
+                }
+                self.tcp.plaintext |= section.listen_plaintext.unwrap_or(false);
                 if self.db_schema.is_none()
                     && let Some(schema) = section.db_schema
                 {

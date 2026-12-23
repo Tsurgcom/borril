@@ -1,15 +1,23 @@
-# Borril example stack: Postgres, borrild and a sample host app sharing a Unix socket.
+# Borril example stack: Postgres, borrild and a sample host app that connects to borrild
+# over TCP with TLS and an auth token.
 #   cp .env.example .env
-#   mkdir -p secrets && openssl rand -hex 24 > secrets/postgres_password
-#   chmod 0444 secrets/postgres_password   # bind-mounted: borrild (65532) and postgres read it
+#   mkdir -p secrets && cd secrets
+#   openssl rand -hex 24 > postgres_password
+#   openssl rand -hex 32 > borril_token
+#   openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 825 \
+#     -subj "/CN=borril example CA" -keyout ca.key -out borril_ca.pem
+#   openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=borrild" \
+#     -keyout borril_tls.key -out borrild.csr
+#   openssl x509 -req -in borrild.csr -CA borril_ca.pem -CAkey ca.key -days 825 \
+#     -extfile <(printf "subjectAltName=DNS:borrild") -out borril_tls.pem
+#   rm borrild.csr ca.key && chmod 0444 * && cd ..   # bind-mounted: borrild (65532) reads them
 #   docker compose -p borril-deploy up -d --build
 # Offline smoke test with a mock model server instead of a real provider:
 #   BORRIL_MODEL=mock/canned docker compose -p borril-deploy --profile test up -d --build
 # Image build context is the repository root.
 #
-# borrild and app both run as UID/GID 65532. borrild only accepts socket peers with
-# its own UID, binds the socket 0600 and needs its parent directory owned by that UID;
-# the borril-run volume is initialised from the image's /run/borril, owned by 65532.
+# borrild runs as UID/GID 65532 and keeps its Unix socket inside its own container, for
+# its health check. The app reaches it at borrild:7443; the certificate names borrild.
 
 name: borril-deploy
 
@@ -53,6 +61,11 @@ services:
       - borril-run:/run/borril
     secrets:
       - postgres_password
+      - borril_token
+      - borril_tls_cert
+      - borril_tls_key
+    expose:
+      - "7443"
     read_only: true
     tmpfs:
       - /tmp
@@ -77,10 +90,13 @@ services:
     image: borril/compose-sample-app:dev
     user: "65532:65532"
     environment:
-      BORRIL_SOCKET: /run/borril/borril.sock
+      BORRIL_ADDRESS: borrild:7443
+      BORRIL_AUTH_TOKEN_FILE: /run/secrets/borril_token
+      BORRIL_TLS_CA_FILE: /run/secrets/borril_ca
       BORRIL_MODEL: ${BORRIL_MODEL:-anthropic/claude-sonnet-5-5}
-    volumes:
-      - borril-run:/run/borril
+    secrets:
+      - borril_token
+      - borril_ca
     read_only: true
     tmpfs:
       - /tmp
@@ -117,6 +133,14 @@ services:
 secrets:
   postgres_password:
     file: ./secrets/postgres_password
+  borril_token:
+    file: ./secrets/borril_token
+  borril_tls_cert:
+    file: ./secrets/borril_tls.pem
+  borril_tls_key:
+    file: ./secrets/borril_tls.key
+  borril_ca:
+    file: ./secrets/borril_ca.pem
 
 volumes:
   borril-pg:

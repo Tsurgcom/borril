@@ -22,7 +22,7 @@ borrild --db /var/lib/borril/borril.db --sandbox-root /var/lib/borril/sandbox --
 
 ## Transport
 
-`borrild` serves one of two transports: a Unix socket (the default) or its standard streams.
+`borrild` serves one of two transports: a Unix socket (the default) or its standard streams. Beside the socket it can also listen on TCP.
 
 ### Unix socket
 
@@ -40,6 +40,16 @@ With none of these, it stops and asks for `--socket`, `XDG_RUNTIME_DIR` or `--st
 - The socket file has mode `0600`, and a `PATH.lock` file keeps a second daemon off the same path. A stale socket file left by a crashed daemon is removed. When anything other than a socket is at `PATH`, the daemon refuses to start and leaves it alone.
 - Each connection's peer UID is checked. The daemon's own UID may always connect; `--allow-uid` or `[daemon] allowed_uids` adds others.
 - At most 128 connections are served at once. Each connection may have `--max-inflight-requests` (default 64) requests in flight.
+
+### TCP
+
+`--listen IP:PORT` also serves the protocol on a TCP port, such as `0.0.0.0:7443`, for applications in other containers or on other machines. [Connecting over TCP](/docs/guides/deployment#connecting-over-tcp) walks through a setup.
+
+- The connection is TLS with `--tls-cert FILE` and `--tls-key FILE`, PEM files of the certificate chain and its private key. TLS 1.2 and 1.3 are offered.
+- Its first frame must be `host.hello` with `auth_token`. The token comes from `--auth-token-file FILE`, else `BORRIL_AUTH_TOKEN`, and must be at least 32 bytes; trailing whitespace is ignored. A wrong or missing token gets `-32004` and the connection is closed. Anything else is served as on the socket, with the same roles, scopes and connection limit.
+- `--listen-plaintext` serves TCP without TLS. The daemon refuses it unless the address is loopback.
+- The TLS handshake and the first frame must each arrive within 10 seconds. At most 32 peers may be at that stage at once, and more are closed on arrival. They take one of the 128 connections only once their token checks out, so peers that never authenticate can't lock out the socket.
+- `--listen` can't be combined with `--stdio`. A config file's `listen` is ignored under `--stdio`, so a private daemon the SDK starts never opens a port.
 
 ### Standard streams
 
@@ -87,6 +97,11 @@ Use `--db-schema NAME` to let several deployments share one Postgres database. T
 | `--allow-uid` | `UID` | the daemon's own UID | A UID allowed to connect. Repeatable. |
 | `--attach-dir` | `DIR` | see [Attach socket](#attach-socket) | Directory of the attach socket. |
 | `--no-attach` | — | off | Serve no attach socket. |
+| `--listen` | `IP:PORT` | — | Also listen on TCP; see [TCP](#tcp). Also `[daemon] listen`. |
+| `--tls-cert` | `FILE` | — | PEM certificate chain of the TCP listener. Also `[daemon] tls_cert`. |
+| `--tls-key` | `FILE` | — | PEM private key of the TCP listener. Also `[daemon] tls_key`. |
+| `--auth-token-file` | `FILE` | `BORRIL_AUTH_TOKEN` | File holding the token TCP peers present. Also `[daemon] auth_token_file`. |
+| `--listen-plaintext` | — | off | Serve TCP without TLS, on a loopback address only. Also `[daemon] listen_plaintext`. |
 | `--max-inflight-requests` | `N` | `64` | Requests one connection may run at once; as many again may queue. Beyond that a request is refused with an overload error. Also `[daemon] max_inflight_requests`. |
 
 ### Store and profile

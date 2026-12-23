@@ -66,7 +66,7 @@ These are measurements of one daemon on one machine, not of a fleet.
 | --- | --- |
 | APIs, config keys and CLI flags can change in any `0.x.0` release, without a deprecation period. | Pin a release and read the changelog before you upgrade. See [Releases and stability](/docs/reference/releases#breaking-changes). |
 | One daemon per Postgres schema. Several daemons can't share one store yet. | Scale up one daemon, or give each deployment [its own schema](/docs/guides/postgres#one-daemon-per-schema). |
-| One application process at a time registers agents with a daemon. | Stop the old version before you start the new one during a deploy. See [Stopping the application](/docs/guides/deployment#stopping-the-application). |
+| One application process at a time registers agents with a daemon. | Stop the old version before you start the new one during a deploy. See [Stopping the application](/docs/guides/deployment#stopping-the-application). Web servers with several worker processes run tools in one process and connect the workers as clients. See [Several worker processes](/docs/guides/web-apps#several-worker-processes). |
 | A tool call cut off by a crash isn't retried by itself, because Borril can't know whether its side effect happened. | Check the external system and resolve the turn. See [Handling a turn that needs recovery](/docs/concepts/durability#handling-a-turn-that-needs-recovery). |
 | Released binaries are for Linux on x86-64 and ARM64. macOS builds are tested but not released before 0.3.1. There is no Windows build. | On macOS, build from a checkout until 0.3.1. |
 | The Rust crates are installed from git tags, not crates.io, and the Rust API changes most often. | Pin the tag. |

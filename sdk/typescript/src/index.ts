@@ -61,6 +61,7 @@ export {
   type CommandListOptions,
   type CompactOptions,
   type ConfirmOptions,
+  type ConnectTcpOptions,
   type ConnectUdsOptions,
   type DaemonStats,
   type DeletionReport,

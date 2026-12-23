@@ -1,4 +1,4 @@
-"""Sample host: connects to the shared borrild socket and runs one agent turn."""
+"""Sample host: connects to borrild over TCP with TLS and runs one agent turn."""
 
 import os
 import sys
@@ -7,21 +7,21 @@ from pathlib import Path
 
 from borril import Agent
 
-SOCKET = Path(os.environ.get("BORRIL_SOCKET", "/run/borril/borril.sock"))
+ADDRESS = os.environ.get("BORRIL_ADDRESS", "borrild:7443")
+TOKEN_FILE = Path(os.environ.get("BORRIL_AUTH_TOKEN_FILE", "/run/secrets/borril_token"))
+CA_FILE = os.environ.get("BORRIL_TLS_CA_FILE", "/run/secrets/borril_ca")
 MODEL = os.environ.get("BORRIL_MODEL", "anthropic/claude-sonnet-5-5")
 PROMPT = os.environ.get("APP_PROMPT", "Say hello.")
 
 
 def main() -> int:
-    for _ in range(60):
-        if SOCKET.exists():
-            break
-        time.sleep(1)
     agent = Agent(
         name="compose-sample",
         model=MODEL,
         instructions="You are a terse assistant.",
-        socket=SOCKET,
+        address=ADDRESS,
+        auth_token=TOKEN_FILE.read_text().strip(),
+        tls_ca_file=CA_FILE,
     )
     reply = agent.ask(PROMPT)
     print(f"app: reply: {reply}", flush=True)

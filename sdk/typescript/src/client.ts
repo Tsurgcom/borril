@@ -921,11 +921,33 @@ export interface LocalOptions {
 
 /** Options of {@link BorrilClient.connectUds}. */
 export interface ConnectUdsOptions
-  extends Omit<ConnectionOptions, "socket" | "optOutNotifications" | "streamQueueSize"> {
+  extends Omit<
+    ConnectionOptions,
+    | "socket"
+    | "address"
+    | "authToken"
+    | "tlsCaFile"
+    | "tlsServerName"
+    | "optOutNotifications"
+    | "streamQueueSize"
+  > {
   /**
    * Reconnect after a lost socket. Defaults to `true`. A host, or a client with subscribers or
    * callbacks, reconnects at once; any other client reconnects on its next request. A host
    * registers its definitions again on the new connection.
+   */
+  autoReconnect?: boolean;
+}
+
+/** Options of {@link BorrilClient.connectTcp}. */
+export interface ConnectTcpOptions
+  extends Omit<
+    ConnectionOptions,
+    "socket" | "address" | "trustedDaemonUid" | "optOutNotifications" | "streamQueueSize"
+  > {
+  /**
+   * Reconnect after a lost connection, as {@link BorrilClient.connectUds} does. Defaults to
+   * `true`.
    */
   autoReconnect?: boolean;
 }
@@ -2004,6 +2026,23 @@ const CONNECT_UDS_NAMES: OptionNames<ConnectUdsOptions> = {
   scope: true,
   logger: true,
 };
+const CONNECT_TCP_NAMES: OptionNames<ConnectTcpOptions> = {
+  authToken: true,
+  tlsCaFile: true,
+  tlsServerName: true,
+  hostId: true,
+  role: true,
+  takeover: true,
+  orderedRequests: true,
+  rpcTimeoutMs: true,
+  streamIdleTimeoutMs: true,
+  autoReconnect: true,
+  maxReconnectAttempts: true,
+  reconnectTimeoutMs: true,
+  label: true,
+  scope: true,
+  logger: true,
+};
 const ATTACH_NAMES: OptionNames<AttachOptions> = {
   readOnly: true,
   label: true,
@@ -2224,6 +2263,39 @@ export class BorrilClient extends BorrilConnection {
     return new BorrilClient({
       ...options,
       socket: socketPath,
+      autoReconnect: options.autoReconnect ?? true,
+    });
+  }
+
+  /**
+   * Creates a client that connects to a `borrild` TCP listener.
+   *
+   * The daemon must run with `--listen`. The client is not connected until `connect()`. It
+   * verifies the daemon's certificate and name, then sends `authToken` in its handshake, again on
+   * every reconnect. Roles and `scope` work as on the Unix socket.
+   *
+   * @param address `HOST:PORT` or `tls://HOST:PORT` for TLS, or `tcp://HOST:PORT` for plaintext to
+   *   a loopback address, for a daemon started with `--listen-plaintext`.
+   * @param options The connection's settings. `authToken` defaults to `BORRIL_AUTH_TOKEN`, and
+   *   `tlsCaFile` to the system's authorities.
+   * @returns A client that is not connected yet. `connect()` rejects with a
+   *   {@link BorrilRpcError} of code `-32004` when the daemon refuses the token, and with a
+   *   {@link BorrilError} when the daemon's certificate is not trusted or does not name the host.
+   * @throws {BorrilValueError} `address` is not `HOST:PORT`, or asks for plaintext to an address
+   *   that is not loopback.
+   * @example
+   * ```ts
+   * const client = BorrilClient.connectTcp("borrild:7443", {
+   *   role: "client",
+   *   tlsCaFile: "/run/secrets/ca.pem",
+   * });
+   * ```
+   */
+  static connectTcp(address: string, options: ConnectTcpOptions = {}): BorrilClient {
+    refuseUnknownOptions("BorrilClient.connectTcp", options, CONNECT_TCP_NAMES);
+    return new BorrilClient({
+      ...options,
+      address,
       autoReconnect: options.autoReconnect ?? true,
     });
   }

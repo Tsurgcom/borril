@@ -1863,6 +1863,18 @@ export interface AgentOptions<Output = unknown> {
    */
   trustedDaemonUid?: number | null;
   /**
+   * Connect to a running daemon's TCP listener instead, as `HOST:PORT` for TLS or
+   * `tcp://HOST:PORT` for plaintext to a loopback address. See {@link BorrilClient.connectTcp}.
+   */
+  address?: string | null;
+  /** With `address`, the token the daemon checks. Left out, `BORRIL_AUTH_TOKEN`. */
+  authToken?: string | null;
+  /**
+   * With `address`, PEM file of the certificate authority that signed the daemon's certificate.
+   * Left out, the system's authorities are trusted.
+   */
+  tlsCaFile?: string | URL | null;
+  /**
    * Path to the `borrild` binary. Left out, the SDK uses `BORRILD_BIN`, then the daemon
    * bundled with the SDK, then `PATH`.
    */
@@ -2044,6 +2056,9 @@ const AGENT_NAMES: OptionNames<AgentOptions> = {
   db: true,
   socket: true,
   trustedDaemonUid: true,
+  address: true,
+  authToken: true,
+  tlsCaFile: true,
   borrildBin: true,
   otelFile: true,
   client: true,
@@ -2357,9 +2372,19 @@ export class Agent<Output = unknown> implements AsyncDisposable {
     const db = options.db ?? ":memory:";
     const socket = options.socket ?? null;
     const client = options.client ?? null;
+    const address = options.address ?? null;
     const name = options.name ?? null;
     const durable = String(db) !== ":memory:";
-    const shared = client !== null || socket !== null;
+    if ([client, socket, address].filter((x) => x !== null).length > 1) {
+      throw new BorrilValueError("pass only one of socket, address and client");
+    }
+    if (
+      ((options.authToken ?? null) !== null || (options.tlsCaFile ?? null) !== null) &&
+      address === null
+    ) {
+      throw new BorrilValueError("authToken and tlsCaFile go with address");
+    }
+    const shared = client !== null || socket !== null || address !== null;
     if (
       shared &&
       ((options.sandbox ?? null) !== null ||
@@ -2372,8 +2397,8 @@ export class Agent<Output = unknown> implements AsyncDisposable {
     ) {
       throw new BorrilValueError(
         "db, borrildBin, otelFile, sandbox, daemonArgs, codingSecretPaths and profile " +
-          "configure the daemon the agent starts; with socket or client, pass them to " +
-          "whoever starts that daemon",
+          "configure the daemon the agent starts; with socket, address or client, pass them " +
+          "to whoever starts that daemon",
       );
     }
     this.model = options.model;
@@ -2392,7 +2417,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
     this.plugins = pluginsWithoutDirectories(this._pluginSources);
     if (name === null && (shared || durable)) {
       throw new BorrilValueError(
-        "pass name to an Agent with a database file, socket or client: its sessions are " +
+        "pass name to an Agent with a database file, socket, address or client: its sessions are " +
           "stored under the name, so a stable name keeps them across restarts and apart " +
           "from other agents",
       );
@@ -2465,6 +2490,14 @@ export class Agent<Output = unknown> implements AsyncDisposable {
         role: "host",
         reconnectTimeoutMs: options.reconnectTimeoutMs ?? 30_000,
         trustedDaemonUid: options.trustedDaemonUid,
+      });
+    } else if (address !== null) {
+      this.client = BorrilClient.connectTcp(address, {
+        ...connection,
+        role: "host",
+        reconnectTimeoutMs: options.reconnectTimeoutMs ?? 30_000,
+        authToken: options.authToken,
+        tlsCaFile: options.tlsCaFile,
       });
     } else {
       this.client = BorrilClient.local(db, {

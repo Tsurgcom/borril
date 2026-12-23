@@ -23,6 +23,7 @@ The **Read by** column names one of these components:
 | `BORRIL_PROFILE` | runtime (borrild, borril) | — | The profile, `development` or `production`. Ranks below `--profile` and above the config file's `profile` key. Any other value stops startup. |
 | `BORRIL_DB` | borrild, borril (agents defined in code) | — | The database when `--db` and the config file's `[daemon] db` are unset: a path, `sqlite://PATH`, `:memory:` or `postgres://URL`. Without any of them, development uses `borril.db` in the working directory and production refuses to start. |
 | `BORRIL_SOCKET` | borrild, SDKs | — | The daemon's Unix socket when `--socket` is not given. The SDK connects to the same path. |
+| `BORRIL_AUTH_TOKEN` | borrild, SDKs | — | The token of a [TCP listener](/docs/reference/borrild#tcp). The daemon reads it when no `--auth-token-file` is given; the SDK sends it when a TCP connection is given no token. |
 | `BORRIL_MODELS` | providers (borrild, borril, Rust hosts using `ModelCatalog::from_env`) | — | Catalog files layered over the built-in catalog, separated like `PATH` (`:`). A file that fails to load is skipped with a warning. |
 | `BORRIL_OTEL_FILE` | runtime | — | Writes OpenTelemetry spans as JSON lines to this file. `borrild --otel-file` takes precedence. |
 | `BORRIL_ALLOWED_API_KEY_ENVS` | borrild | — | Comma-separated variable names a host may name as `api_key_env` in `registry.register_provider`, added to the built-in list. Same as repeating `--allow-api-key-env`. |

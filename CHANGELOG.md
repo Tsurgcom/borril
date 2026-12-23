@@ -8,6 +8,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 - provider-soup, a separate local program that serves OpenAI Chat, OpenAI Responses, Anthropic and Gemini requests and passes them to any provider it has a folder for, converting between the formats. `borril connect`, `/connect` and the first run offer it, and its models appear as `soup/PROVIDER/MODEL` with the prices it reports. It listens on a Unix socket only its user can open; its web dashboard is optional.
 - The npm packages are published by the release workflow, with the other release files.
+- `borrild --listen IP:PORT` serves the protocol over TCP with TLS, and a connection must present the daemon's auth token in its first `host.hello`. Plaintext TCP is allowed only on loopback, with `--listen-plaintext`. The SDKs connect with `BorrilClient.connect_tcp` / `connectTcp` or `Agent(address=...)`, and the compose example connects the app container this way.
 
 ### Changed
 
