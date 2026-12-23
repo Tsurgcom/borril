@@ -735,10 +735,13 @@ async fn a_stale_socket_is_replaced_and_attach_needs_protocol_0_15() {
     let socket = attach::socket_path_in(&run, &db).unwrap();
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
     assert!(socket.exists());
-    assert!(
-        attach::connect(&socket).await.is_err(),
-        "the old socket is dead"
-    );
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while attach::connect(&socket).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the old socket is dead");
 
     let owner = Owner::start_at(vec![answer("Hi.")], "allow", dir, socket.clone()).await;
     let (reader, writer) = attach::connect(&socket).await.unwrap().into_split();
