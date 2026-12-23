@@ -5,13 +5,29 @@ description: Where Borril shines, and when another tool makes more sense.
 
 Borril is built for products where each user gets their own long-lived agent, like a support assistant or a tutor, and where tool calls have real-world side effects that shouldn't happen twice (like issuing a refund).
 
+## Which to pick
+
+| You are building | Pick |
+| --- | --- |
+| A personal assistant inside your app | Borril |
+| Support agents that remember each customer across days | Borril |
+| Thousands of independent agents, one per user | Borril |
+| A single request: prompt in, answer out, nothing to remember | Your provider's SDK |
+| A long deterministic workflow where the model is one step and every step is safe to retry | Temporal, or Pydantic AI on a durable engine |
+| An agent best drawn as an explicit graph of branching steps | LangGraph |
+
+A provider SDK is enough until you need a session to keep, an approval to wait for, or a turn to resume after a restart. That is the code Borril saves you. [Compared with other tools](/docs/why/compared) explains the other rows.
+
 ## What it does well
 
-- **One durable session per user.** Sessions live in SQLite or Postgres and survive restarts. Idle sessions [hibernate](/docs/concepts/agents-and-sessions) out of memory until their next message arrives, so thousands of inactive users cost almost nothing. See the [benchmarks](/docs/benchmarks) for memory and CPU comparisons against other harnesses.
+- **One durable session per user.** Sessions live in SQLite or Postgres and survive restarts. You pass a key such as a user ID, and the same key always reaches the same conversation.
 - **No accidental double-execution.** Every tool call is persisted before it runs and is never re-executed automatically. If a crash interrupts a tool call, the turn ends with `RecoveryRequired` so your app can verify what happened. See [Durability](/docs/concepts/durability).
 - **Approvals that can wait days.** Turns waiting on an [approval](/docs/guides/approvals) or a user reply are suspended to the database, so you don't need to keep a process alive while waiting.
+- **Schedules in the session.** [Reminders and repeating tasks](/docs/guides/schedules) start turns when they are due, set by your app or by the agent.
 - **Built-in safety controls.** You get [permission rules](/docs/concepts/permissions) scoped by tool and argument, an optional judge model, [spend caps](/docs/guides/production) per turn and per user per day, [credential masking](/docs/guides/secrets) on tool output, and a bubblewrap sandbox for shell tools.
 - **Deterministic testing without a live model.** A scripted provider plays back fixed model responses while your real tools, storage, and approval flows run end to end. See [Testing](/docs/guides/testing).
+- **Help for your coding agent.** The Borril skill, the docs MCP server and `llms.txt` give Claude Code, Codex and other coding agents the current API. See [AI coding agents](/docs/ai-agents).
+- **Idle users cost almost nothing.** Idle sessions [hibernate](/docs/concepts/agents-and-sessions) out of memory until their next message arrives. See the [benchmarks](/docs/benchmarks) for memory and CPU comparisons against other harnesses.
 
 ## Where it is the wrong choice
 

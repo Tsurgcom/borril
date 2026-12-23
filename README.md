@@ -18,9 +18,15 @@
   <a href="https://borril.com/docs/cli">CLI</a>
 </p>
 
-**Borril is an open-source runtime for durable AI agents in Python, TypeScript, and Rust.** Embed it in your application to handle model calls, run typed tools, and checkpoint every turn to SQLite or PostgreSQL so conversations and approvals pick up where they left off after a restart.
+**Borril is an open-source runtime for durable AI agents that you embed in your own app, from Python, TypeScript, or Rust.** You write the tools as ordinary functions and give each user a session key. Borril runs the agent loop and checkpoints every step to SQLite or PostgreSQL, so you don't have to build:
 
-A single runtime serves many isolated sessions, each with its own history, permissions, and schedules. Idle sessions hibernate to disk and wake back up on the next message, approval, or scheduled run.
+- **Sessions**: one durable conversation per user, hibernated to disk while idle.
+- **Approvals**: turns that wait for a person for days, across restarts and deploys.
+- **Schedules**: reminders and repeating tasks that wake a session when due.
+- **Crash recovery**: tool calls are saved before they run, and one a crash cut off is handed to your code instead of running twice.
+- **Spend caps**: limits per turn and per user.
+
+Tests run against a scripted provider instead of a live model, and coding agents get the current API from the [Borril skill, docs MCP server and `llms.txt`](https://borril.com/docs/ai-agents). Idle sessions use no memory, so one agent per user stays cheap: see the [benchmarks](https://borril.com/docs/benchmarks). [Why Borril](https://borril.com/docs/why) covers when a provider SDK or a workflow engine fits better.
 
 *Borril is in beta, so APIs may still change before 1.0.*
 

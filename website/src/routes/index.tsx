@@ -113,6 +113,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }`;
 
+const builtIn = [
+  {
+    title: "Sessions",
+    text: "One durable conversation per user key, stored in SQLite or Postgres. Idle sessions hibernate until something wakes them.",
+    to: "/docs/concepts/agents-and-sessions",
+    link: "Agents and sessions",
+  },
+  {
+    title: "Approvals",
+    text: "A tool can ask a person first. The turn waits in the database for minutes or days, across restarts and deploys.",
+    to: "/docs/guides/approvals",
+    link: "Ask a person",
+  },
+  {
+    title: "Schedules",
+    text: "Reminders and repeating tasks start a turn when they are due, even in a session that was hibernating.",
+    to: "/docs/guides/schedules",
+    link: "Schedule turns",
+  },
+  {
+    title: "Crash recovery",
+    text: "Every tool call is saved before it runs. A call a crash cut off is handed to your code, never retried blindly.",
+    to: "/docs/concepts/durability",
+    link: "Durability",
+  },
+  {
+    title: "Spend caps",
+    text: "A limit on what each turn may spend, and in the production profile a daily limit for each user.",
+    to: "/docs/guides/production",
+    link: "Production limits",
+  },
+  {
+    title: "Permissions",
+    text: "Rules by tool and argument, an optional judge model, and an optional sandbox for shell commands.",
+    to: "/docs/concepts/permissions",
+    link: "Permissions",
+  },
+];
+
 const footerLinks = [
   {
     title: "Start here",
@@ -229,17 +268,14 @@ function HomePage() {
                   </span>
                 </h1>
                 <p className="mt-8 text-[clamp(1.75rem,2.5vw,2.2rem)] font-medium leading-[1.15]">
-                  The world’s{" "}
                   <span className="font-display text-[1.3em] leading-[0.7] font-normal text-fd-primary">
-                    lightest
+                    Durable
                   </span>{" "}
-                  harness{" "}
-                  <span className="block text-fd-muted-foreground">
-                    (that scales)
-                  </span>
+                  agents, embedded in your app
                 </p>
                 <p className="mt-4 leading-relaxed">
-                  Embed durable AI agents directly in your product.
+                  Write your tools as ordinary functions. Sessions, approvals,
+                  schedules, restarts and spend caps are already handled.
                 </p>
                 <InstallCommand className="mt-8" />
                 <div className="mt-6 flex flex-wrap items-center gap-6">
@@ -251,27 +287,34 @@ function HomePage() {
                   </Link>
                 </div>
               </div>
-              <BenchmarkPanel>
-                <DocLink to="/docs/benchmarks" className={action}>
-                  See all benchmarks
-                </DocLink>
-              </BenchmarkPanel>
+              <div className="min-w-0 self-center">
+                <FirstAgent />
+              </div>
             </div>
           </div>
         </section>
         <div className="mx-auto w-full max-w-7xl px-6">
           <section className="py-16 md:py-28">
-            <div className="mb-10 grid items-end gap-x-20 gap-y-5 lg:grid-cols-2">
-              <h2 className={heading}>2,000 agents in 649 MiB</h2>
+            <div className="mb-12 grid items-end gap-x-20 gap-y-5 lg:grid-cols-2">
+              <h2 className={heading}>What you don’t have to build</h2>
               <p className="leading-relaxed">
-                All 2,000 share a single process, adding about 0.32 MiB per
-                agent.{" "}
-                <DocLink to="/docs/benchmarks/scaling" className={action}>
-                  How Borril scales
-                </DocLink>
+                Each of these is a project of its own when you write the agent
+                loop yourself. In Borril they come with the session.
               </p>
             </div>
-            <LineChart chart="growth" className="m-0" />
+            <dl className="grid gap-x-12 gap-y-10 sm:grid-cols-2 lg:grid-cols-3">
+              {builtIn.map(({ title, text, to, link }) => (
+                <div key={title} className="space-y-3 border-t pt-5">
+                  <dt className="font-medium">{title}</dt>
+                  <dd className="space-y-3 leading-relaxed text-fd-muted-foreground">
+                    <p>{text}</p>
+                    <DocLink to={to} className={action}>
+                      {link}
+                    </DocLink>
+                  </dd>
+                </div>
+              ))}
+            </dl>
           </section>
           <section className="border-t pt-16 md:pt-28">
             <div className="grid items-end gap-x-20 gap-y-5 lg:grid-cols-2">
@@ -279,9 +322,9 @@ function HomePage() {
               <div className="space-y-5 leading-relaxed">
                 <p>
                   Borril runs AI agents directly inside your app. It handles
-                  model calls, runs your tools, and checkpoints every step. If
-                  your server restarts mid-turn, the agent picks up where it
-                  left off.
+                  model calls, runs your tools, and checkpoints every step. A
+                  restart loses nothing, and a tool call it cut off goes to your
+                  code to check instead of running twice.
                 </p>
                 <DocLink
                   to="/docs/concepts/how-borril-works"
@@ -293,7 +336,32 @@ function HomePage() {
             </div>
             <ChatDemo />
           </section>
-          <section className={`py-16 md:py-28 ${pair} lg:grid-cols-[5fr_4fr]`}>
+          <section
+            className={`${section} grid gap-x-20 gap-y-14 lg:grid-cols-2`}
+          >
+            <div className="space-y-5 leading-relaxed">
+              <h2 className={heading}>Tested without a model</h2>
+              <p>
+                A scripted provider plays back the model’s replies while your
+                real tools, database and approvals run. Tests are fast,
+                repeatable and never call a model API.
+              </p>
+              <DocLink to="/docs/guides/testing" className={action}>
+                How to test an agent
+              </DocLink>
+            </div>
+            <div className="space-y-5 leading-relaxed">
+              <h2 className={heading}>Known to your coding agent</h2>
+              <p>
+                Give Claude Code, Codex or Cursor the Borril skill, the docs MCP
+                server and llms.txt, and it writes against the current API.
+              </p>
+              <DocLink to="/docs/ai-agents" className={action}>
+                Set up your coding agent
+              </DocLink>
+            </div>
+          </section>
+          <section className={`${section} ${pair} lg:grid-cols-[5fr_4fr]`}>
             <div className="space-y-5 leading-relaxed lg:order-last">
               <h2 className={heading}>One runtime, 100 users</h2>
               <p>
@@ -310,6 +378,36 @@ function HomePage() {
             </div>
             <SessionComparison />
           </section>
+          <section className={`${section} ${pair} lg:grid-cols-[5fr_7fr]`}>
+            <div className="space-y-5 leading-relaxed">
+              <h2 className={heading}>Light enough for an agent per user</h2>
+              <p>
+                Because idle sessions cost nothing, one agent for every user
+                stays cheap as you grow.
+              </p>
+              <DocLink to="/docs/benchmarks#method" className={action}>
+                How we measured
+              </DocLink>
+            </div>
+            <BenchmarkPanel>
+              <DocLink to="/docs/benchmarks" className={action}>
+                See all benchmarks
+              </DocLink>
+            </BenchmarkPanel>
+          </section>
+          <section className="pb-16 md:pb-28">
+            <div className="mb-10 grid items-end gap-x-20 gap-y-5 lg:grid-cols-2">
+              <h2 className={heading}>2,000 agents in 649 MiB</h2>
+              <p className="leading-relaxed">
+                All 2,000 share a single process, adding about 0.32 MiB per
+                agent.{" "}
+                <DocLink to="/docs/benchmarks/scaling" className={action}>
+                  How Borril scales
+                </DocLink>
+              </p>
+            </div>
+            <LineChart chart="growth" className="m-0" />
+          </section>
           <section className={`${section} ${pair} lg:grid-cols-[4fr_5fr]`}>
             <div className="space-y-5 leading-relaxed">
               <h2 className={heading}>For workflows, too</h2>
@@ -322,14 +420,6 @@ function HomePage() {
               </DocLink>
             </div>
             <WorkflowAnimation />
-          </section>
-          <section className={section}>
-            <div className="mx-auto max-w-4xl">
-              <h2 className={`${heading} mb-8 text-center`}>
-                Your first agent
-              </h2>
-              <FirstAgent />
-            </div>
           </section>
         </div>
         <Landscape scene="signal" className="h-[clamp(9rem,17vw,19rem)]" />

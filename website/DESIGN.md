@@ -36,7 +36,7 @@ Use the semantic tokens in components. Pair filled actions with `fd-primary-fore
 
 The [homepage](src/routes/index.tsx) has three horizons. Each one has a job.
 
-- [Relay](public/relay.png) grounds the introduction. Mirror it so the tower sits to the right. Leave clear sky behind the copy and the benchmark, and keep the ridge below both.
+- [Relay](public/relay.png) grounds the introduction. Mirror it so the tower sits to the right. Leave clear sky behind the copy and the code sample, and keep the ridge below both.
 - [Signal](public/signal.png) gives the eye a rest between explanations. Let it span the viewport.
 - [Tide](public/tide.png) closes the page. Reserve space below the footer links for the sun and the water.
 
@@ -44,9 +44,9 @@ The [homepage](src/routes/index.tsx) has three horizons. Each one has a job.
 
 The [repository banner](../.github/assets/borril.png) uses a tighter crop of Relay on a dark background. Keep the wordmark alone in the sky. Badges and links belong below the image.
 
-Use the homepage’s `max-w-7xl` content width and shared gutters. Pair one short explanation with one figure, alternate the sides, and stack them in reading order on narrow screens. Give the growth chart and the code sample the full width. Separate sections with space or a fine rule. Keep the docs reading column clear of landscape art.
+Use the homepage’s `max-w-7xl` content width and shared gutters. Pair one short explanation with one figure, alternate the sides, and stack them in reading order on narrow screens. Give the growth chart the full width. Separate sections with space or a fine rule. Keep the docs reading column clear of landscape art.
 
-Panels on the homepage follow Fumadocs: `rounded-xl border bg-fd-card`, tabs with a thin teal underline, and header or footer strips divided by a rule. The components in [ui](src/components/ui) come from shadcn/ui and use the `fd-*` tokens. In the introduction, the left column and the benchmark panel start and end on the same lines.
+Panels on the homepage follow Fumadocs: `rounded-xl border bg-fd-card`, tabs with a thin teal underline, and header or footer strips divided by a rule. The components in [ui](src/components/ui) come from shadcn/ui and use the `fd-*` tokens. In the introduction, the code sample is centred on the left column.
 
 [InstallCommand](src/components/install-command.tsx) appears in the introduction and above the footer.
 
@@ -65,7 +65,7 @@ Keep identifiers selectable and allow long names to wrap. Reserve fenced blocks 
 
 ## Benchmarks
 
-The introduction pairs the wordmark with a [tabbed panel](src/components/benchmarks.tsx) of measurements. The [Benchmarks docs](<content/docs/(start)/benchmarks/index.mdx>) use the same charts and explain them. Link the homepage there, not to GitHub.
+The introduction pairs the wordmark with the code sample, and leads with what Borril saves a developer from building. Measurements are supporting evidence further down: a [tabbed panel](src/components/benchmarks.tsx) beside a link to the method, then the growth chart. The [Benchmarks docs](<content/docs/(start)/benchmarks/index.mdx>) use the same charts and explain them. Link the homepage there, not to GitHub.
 
 - Keep every figure in [benchmarks.ts](src/lib/benchmarks.ts) and take it from [the benchmark results](../benchmark/results.md).
 - Draw line charts with [Recharts](https://recharts.github.io). It draws nothing on the server, so bar charts are plain markup and are there on the first paint.

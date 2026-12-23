@@ -3,7 +3,15 @@ title: Introduction
 description: Build AI agents in Python, TypeScript, or Rust that remember conversations, pause for approvals, and survive restarts.
 ---
 
-Borril is an open-source runtime for embedding AI agents directly inside your application. You define the model, instructions, and tools, and Borril handles the conversation loop, persisting progress to SQLite or Postgres so turns survive restarts.
+Borril is an open-source runtime for embedding durable AI agents directly inside your application. You define the model, instructions, and tools as ordinary functions. Borril runs the loop and saves every step, so you don't build these yourself:
+
+- **[Sessions](/docs/concepts/agents-and-sessions)**: one durable conversation per user, hibernated while idle.
+- **[Approvals](/docs/guides/approvals)**: turns that wait for a person for days, across restarts.
+- **[Schedules](/docs/guides/schedules)**: reminders and repeating tasks that wake a session when due.
+- **[Crash recovery](/docs/concepts/durability)**: tool calls saved before they run, and never run twice by accident.
+- **[Spend caps](/docs/guides/production)**: limits per turn and per user.
+
+[Tests](/docs/guides/testing) run all of it against a scripted provider instead of a live model.
 
 <Cards>
   <Card title="Build your first agent" href="/docs/quickstart" description="Build a support agent with an order-lookup tool in Python, TypeScript, or Rust." />
@@ -124,7 +132,7 @@ See [How Borril works](/docs/concepts/how-borril-works) to trace a message throu
 
 ## Where Borril fits
 
-- [Decide whether Borril fits your product](/docs/why) and see how it compares to other agent frameworks.
+- [Decide whether Borril fits your product](/docs/why), and when a provider SDK or a workflow engine fits better.
 - [Check the benchmarks](/docs/benchmarks) for memory and CPU usage compared to other harnesses.
 - [Browse the guides](/docs/guides) for streaming responses, approvals, and deploying a shared daemon.
 - [Look up an API or config option](/docs/reference) when you already know what you need.

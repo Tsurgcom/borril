@@ -5,7 +5,7 @@ export const appStage = "beta";
 export const siteUrl = "https://borril.com";
 export const siteTitle = `${appName}: durable agents for your product`;
 export const siteDescription =
-  "Embed durable AI agents directly in your product. Borril persists every turn across restarts, hibernates idle sessions, and works with any model provider from Python, TypeScript, or Rust.";
+  "Embed durable AI agents directly in your product. Sessions, approvals, schedules, crash recovery and spend caps are built in, for any model provider, from Python, TypeScript, or Rust.";
 export const docsRoute = "/docs";
 export const docsImageRoute = "/og/docs";
 
