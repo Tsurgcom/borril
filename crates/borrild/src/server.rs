@@ -633,6 +633,33 @@ impl ConnSession {
         self.scope.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    async fn reaped_orphans(&self, state: &DaemonState) -> Vec<String> {
+        if !self.hello_done.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let Some(scope) = self.scope() else {
+            return state.reaped_orphans.clone();
+        };
+        let mut admitted = Vec::new();
+        for canonical in &state.reaped_orphans {
+            if let Ok(id) = parse_instance_id(canonical)
+                && let Ok(key) = state.runtime.session_key(&id).await
+                && scope.admits(&key)
+            {
+                admitted.push(canonical.clone());
+            }
+        }
+        admitted
+    }
+
+    fn listed_url(&self, url: &str) -> String {
+        if self.role() == PeerRole::Host {
+            url.to_string()
+        } else {
+            without_credentials(url)
+        }
+    }
+
     fn origin(&self, principal: Option<String>) -> Origin {
         Origin {
             by: self.answered_by(),
@@ -743,8 +770,21 @@ impl PostReplyForward {
     }
 }
 
+fn without_credentials(url: &str) -> String {
+    let shown = url.find(['?', '#']).map_or(url, |end| &url[..end]);
+    let Some((scheme, rest)) = shown.split_once(':') else {
+        return shown.to_string();
+    };
+    let rest = rest.trim_start_matches(['/', '\\']);
+    let authority_end = rest.find(['/', '\\']).unwrap_or(rest.len());
+    let host = rest[..authority_end].rfind('@').map_or(0, |at| at + 1);
+    format!("{scheme}://{}", &rest[host..])
+}
+
 async fn write_frame_safe<W: AsyncWrite + Unpin>(
     writer: &mut W,
+    hub: &PeerRpcHub,
+    conn_id: u64,
     frame: WireFrame,
 ) -> Result<(), ()> {
     let message = frame.into_rpc_message();
@@ -784,11 +824,21 @@ async fn write_frame_safe<W: AsyncWrite + Unpin>(
             );
             WireFrame::notification(method, Value::Object(compact))
         }
-        _ => {
+        (id, _) => {
             tracing::warn!(
                 bytes = len,
                 "outbound callback request exceeded the max frame size"
             );
+            if let Some(id) = id {
+                hub.complete_callback(
+                    conn_id,
+                    &id,
+                    Err(RpcError::response_too_large(format!(
+                        "callback request ({len} bytes) exceeds max frame size \
+                         ({MAX_FRAME_BYTES} bytes)"
+                    ))),
+                );
+            }
             return Ok(());
         }
     };
@@ -839,6 +889,7 @@ pub async fn serve_connection_as<R, W>(
         })
         .await;
 
+    let hub = state.hub.clone();
     let writer_task = tokio::spawn(async move {
         let mut peeked_ephemeral: Option<SequencedFrame> = None;
 
@@ -857,7 +908,10 @@ pub async fn serve_connection_as<R, W>(
                     }
                 } => {
                     if let Some(eph) = maybe_eph {
-                        if write_frame_safe(&mut writer, eph.frame).await.is_err() {
+                        if write_frame_safe(&mut writer, &hub, conn_id, eph.frame)
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                         continue;
@@ -877,7 +931,10 @@ pub async fn serve_connection_as<R, W>(
             if rel.seq > 0 {
                 if let Some(p) = peeked_ephemeral.take() {
                     if p.seq < rel.seq {
-                        if write_frame_safe(&mut writer, p.frame).await.is_err() {
+                        if write_frame_safe(&mut writer, &hub, conn_id, p.frame)
+                            .await
+                            .is_err()
+                        {
                             break;
                         }
                     } else {
@@ -887,7 +944,10 @@ pub async fn serve_connection_as<R, W>(
                 if peeked_ephemeral.is_none() {
                     while let Ok(eph) = ephemeral_rx.try_recv() {
                         if eph.seq < rel.seq {
-                            if write_frame_safe(&mut writer, eph.frame).await.is_err() {
+                            if write_frame_safe(&mut writer, &hub, conn_id, eph.frame)
+                                .await
+                                .is_err()
+                            {
                                 break;
                             }
                         } else {
@@ -898,13 +958,19 @@ pub async fn serve_connection_as<R, W>(
                 }
             }
 
-            if write_frame_safe(&mut writer, rel.frame).await.is_err() {
+            if write_frame_safe(&mut writer, &hub, conn_id, rel.frame)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
 
         while let Ok(rel) = reliable_rx.try_recv() {
-            if write_frame_safe(&mut writer, rel.frame).await.is_err() {
+            if write_frame_safe(&mut writer, &hub, conn_id, rel.frame)
+                .await
+                .is_err()
+            {
                 break;
             }
         }
@@ -1337,7 +1403,9 @@ async fn handle_request(
     };
     match spec.method {
         Method::HostHello => (handle_hello(state, session, params).await, None),
-        Method::DaemonHealth | Method::DaemonStats => (handle_daemon_stats(state).await, None),
+        Method::DaemonHealth | Method::DaemonStats => {
+            (handle_daemon_stats(state, session).await, None)
+        }
         Method::RegistryRegisterProvider => (handle_register_provider(state, params).await, None),
         Method::RegistryRegisterPricing => (handle_register_pricing(state, params), None),
         Method::RegistryRegisterSkill => (handle_register_skill(state, params).await, None),
@@ -1355,7 +1423,7 @@ async fn handle_request(
         Method::RegistryRegisterHooks => {
             (handle_register_hooks(state, conn_id, params).await, None)
         }
-        Method::RegistryList => (handle_registry_list(state, params).await, None),
+        Method::RegistryList => (handle_registry_list(state, session, params).await, None),
         Method::InstancePrewarm => (handle_prewarm(state, params).await, None),
         Method::InstanceDispatch => handle_dispatch(state, session, principal, params).await,
         Method::InstanceSteer => (handle_steer(state, session, principal, params).await, None),
@@ -1419,7 +1487,7 @@ async fn handle_request(
         Method::InstanceRedo => (handle_instance_redo(state, params).await, None),
         Method::InstanceCheckpoints => (handle_instance_checkpoints(state, params).await, None),
         Method::InstanceRestoreFiles => (handle_instance_restore_files(state, params).await, None),
-        Method::InstanceEdit => handle_instance_edit(state, session, params).await,
+        Method::InstanceEdit => handle_instance_edit(state, session, principal, params).await,
         Method::ProactiveCheck => (handle_proactive_check(state, params).await, None),
         Method::SandboxWorkspace => (handle_sandbox_workspace(state, params).await, None),
         Method::SubagentList => (handle_subagent_list(state, params).await, None),
@@ -1627,7 +1695,7 @@ async fn handle_hello(
         "conn_id": session.conn_id,
         "daemon_boot_id": state.runtime.boot_id(),
         "event_log": state.runtime.event_log_id().await.ok(),
-        "reaped_orphans": state.reaped_orphans,
+        "reaped_orphans": session.reaped_orphans(state).await,
         "max_inflight_requests": state.config.max_inflight_requests_per_conn.max(1),
         "capabilities": {
             "subscribe": true,
@@ -1656,7 +1724,10 @@ async fn handle_hello(
     Ok(reply)
 }
 
-async fn handle_daemon_stats(state: &DaemonState) -> Result<Value, RpcError> {
+async fn handle_daemon_stats(
+    state: &DaemonState,
+    session: &ConnSession,
+) -> Result<Value, RpcError> {
     let status = if state.runtime.is_draining() {
         "draining"
     } else {
@@ -1686,7 +1757,7 @@ async fn handle_daemon_stats(state: &DaemonState) -> Result<Value, RpcError> {
         "active_subagents": state.runtime.active_subagent_count(),
         "pending_host_callbacks": state.hub.pending_callback_count(),
         "max_inflight_requests": state.config.max_inflight_requests_per_conn.max(1),
-        "reaped_orphans": state.reaped_orphans,
+        "reaped_orphans": session.reaped_orphans(state).await,
         "active_hooks": active_hooks,
         "registered_counts": {
             "providers": providers_count,
@@ -2226,16 +2297,25 @@ async fn handle_register_mount(state: &DaemonState, params: Value) -> Result<Val
     let p: RegisterMountParams = parse_params(params)?;
     let id = p.id.clone();
     let config = p.into_config()?;
-    let mut mounts = state.mounts.write().await;
-    if let Some(existing) = mounts.get(&id)
-        && existing.client.config() == &config
-        && !existing.client.is_closed()
-    {
+    let unchanged = state
+        .mounts
+        .read()
+        .await
+        .get(&id)
+        .is_some_and(|m| m.client.config() == &config && !m.client.is_closed());
+    if unchanged {
         return Ok(json!({ "ok": true, "id": id, "changed": false }));
     }
     let client = borril_runtime::McpClient::connect(config)
         .await
         .map_err(|e| RpcError::validation(format!("mount '{id}': {e}")))?;
+    let mut mounts = state.mounts.write().await;
+    if state.daemon_shutdown.is_cancelled() {
+        client.close();
+        return Err(RpcError::validation(format!(
+            "mount '{id}': the daemon is shutting down"
+        )));
+    }
     let loaded = if mounts.contains_key(&id) {
         state.runtime.replace_plugin(client.clone()).await
     } else {
@@ -3307,7 +3387,11 @@ struct RegistryListParams {
     include: Option<Vec<String>>,
 }
 
-async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Value, RpcError> {
+async fn handle_registry_list(
+    state: &DaemonState,
+    session: &ConnSession,
+    params: Value,
+) -> Result<Value, RpcError> {
     let p: RegistryListParams = optional_params(params)?;
     if let Some(unknown) = p
         .include
@@ -3337,7 +3421,9 @@ async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Valu
                 json!({
                     "id": ps.id,
                     "kind": m.map(|x| x.kind.as_str()).unwrap_or("builtin_or_env"),
-                    "base_url": m.and_then(|x| x.base_url.as_deref()),
+                    "base_url": m
+                        .and_then(|x| x.base_url.as_deref())
+                        .map(|url| session.listed_url(url)),
                     "has_api_key": m.map(|x| x.has_api_key).unwrap_or(true),
                     "capabilities": ps.capabilities,
                 })
@@ -3400,7 +3486,9 @@ async fn handle_registry_list(state: &DaemonState, params: Value) -> Result<Valu
                     borril_runtime::McpTransport::Stdio { program, .. } => {
                         ("stdio", program.display().to_string())
                     }
-                    borril_runtime::McpTransport::Http { url, .. } => ("http", url.clone()),
+                    borril_runtime::McpTransport::Http { url, .. } => {
+                        ("http", session.listed_url(url))
+                    }
                 };
                 json!({
                     "id": config.namespace,
@@ -4771,6 +4859,7 @@ struct EditParams {
 async fn handle_instance_edit(
     state: &Arc<DaemonState>,
     session: &ConnSession,
+    principal: Option<String>,
     params: Value,
 ) -> (Result<Value, RpcError>, Option<PostReplyForward>) {
     let p: EditParams = match serde_json::from_value(params) {
@@ -4788,13 +4877,14 @@ async fn handle_instance_edit(
     };
     let handle = match state
         .runtime
-        .edit(
+        .edit_from(
             &id,
             &p.turn_id,
             p.port_id,
             p.payload,
             p.attachments,
             p.host_truth,
+            session.origin(principal),
         )
         .await
     {
@@ -5123,7 +5213,7 @@ async fn handle_subscribe(
         subscription_id,
         instance_id: id.canonical(),
         template_id: id.template_id,
-        after_seq: p.after_seq,
+        after_seq: p.after_seq.min(MAX_STORED_SEQ),
         filter_turn_id: p.turn_id,
         subscribe_deltas: p.subscribe_deltas,
         until_terminal: p.until_terminal,
@@ -5238,6 +5328,9 @@ fn default_events_limit() -> usize {
 /// The protocol version from which cursors are checked and replies report `oldest_seq`.
 const CURSOR_VERSION: &str = "0.16";
 
+/// The largest event number the stores can hold.
+const MAX_STORED_SEQ: u64 = i64::MAX as u64;
+
 /// Where an instance's stored events start and end, to check a cursor against.
 struct CursorBounds {
     latest_seq: u64,
@@ -5272,8 +5365,9 @@ impl CursorBounds {
             "latest_seq": self.latest_seq,
             "oldest_seq": self.oldest_seq,
         });
-        let before_first = self.first_seq.is_none_or(|first| after_seq + 1 < first);
-        if after_seq > 0 && (before_first || after_seq + 1 < self.oldest_seq) {
+        let next_seq = after_seq.saturating_add(1);
+        let before_first = self.first_seq.is_none_or(|first| next_seq < first);
+        if after_seq > 0 && (before_first || next_seq < self.oldest_seq) {
             return Err(RpcError::cursor_expired(
                 format!(
                     "cursor {after_seq} is from events that are no longer stored; resync from history"
@@ -5313,7 +5407,7 @@ async fn handle_events_since(
     };
     let events = state
         .runtime
-        .events_since(&id, p.after_seq, limit)
+        .events_since(&id, p.after_seq.min(MAX_STORED_SEQ), limit)
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
     let bounds = match bounds {
@@ -5467,7 +5561,7 @@ async fn handle_instance_history(
     let limit = p.limit.clamp(1, MAX_LIST_LIMIT);
     let mut entries = state
         .runtime
-        .list_frame_entries(&id, p.after_seq, limit)
+        .list_frame_entries(&id, p.after_seq.min(MAX_STORED_SEQ), limit)
         .await
         .map_err(|e| RpcError::internal(e.to_string()))?;
     if role != PeerRole::Host {
@@ -7866,6 +7960,7 @@ mod tests {
     #[tokio::test]
     async fn a_frame_over_the_limit_is_replaced_by_a_small_one() {
         let huge = "A".repeat(MAX_FRAME_BYTES + 16);
+        let hub = PeerRpcHub::new();
         let mut wire = Vec::new();
         for frame in [
             WireFrame::ok_response(json!(7), json!({ "blob": huge })),
@@ -7876,7 +7971,7 @@ mod tests {
             WireFrame::request(json!("cb"), "host.invoke_tool", json!({ "blob": huge })),
             WireFrame::notification("stream.end", json!({})),
         ] {
-            write_frame_safe(&mut wire, frame).await.unwrap();
+            write_frame_safe(&mut wire, &hub, 1, frame).await.unwrap();
         }
         let mut reader = wire.as_slice();
         let WireFrame::Response { id, result } = read_frame(&mut reader).await.unwrap() else {
@@ -7900,6 +7995,62 @@ mod tests {
             WireFrame::notification("stream.end", json!({}))
         );
         assert!(reader.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_callback_over_the_frame_limit_fails_at_once() {
+        let hub = PeerRpcHub::new();
+        let (reliable_tx, mut reliable_rx) = mpsc::channel(8);
+        let (ephemeral_tx, _ephemeral_rx) = mpsc::channel(8);
+        let peer = PeerConnection {
+            conn_id: 1,
+            reliable_tx,
+            ephemeral_tx,
+            next_stream_seq: Arc::new(AtomicU64::new(1)),
+            closed: Arc::new(AtomicBool::new(false)),
+            opt_out_notifications: Arc::new(RwLock::new(HashSet::new())),
+            protocol_version: Arc::new(StdMutex::new(PROTOCOL_VERSION.into())),
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let huge = json!({ "blob": "A".repeat(MAX_FRAME_BYTES + 16) });
+        let (_, _, reply) = hub
+            .call_peer_with_deadline(peer, "host.invoke_tool", huge, deadline)
+            .await
+            .unwrap();
+        let sent = reliable_rx.recv().await.unwrap();
+        let mut wire = Vec::new();
+        write_frame_safe(&mut wire, &hub, 1, sent.frame)
+            .await
+            .unwrap();
+        assert!(wire.is_empty());
+        let refused = tokio::time::timeout(Duration::from_secs(1), reply)
+            .await
+            .expect("the caller must not wait for its timeout")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused.code, RpcError::response_too_large("").code);
+        assert_eq!(hub.pending_callback_count(), 0);
+    }
+
+    #[test]
+    fn a_listed_url_keeps_its_place_but_not_its_credentials() {
+        for (url, shown) in [
+            ("https://host.example/v1", "https://host.example/v1"),
+            ("http://127.0.0.1:8080/mcp", "http://127.0.0.1:8080/mcp"),
+            (
+                "https://u:p@host.example/v1?key=k#f",
+                "https://host.example/v1",
+            ),
+            ("https://u:p@x@host.example", "https://host.example"),
+            ("https:/u:p@host.example/v1", "https://host.example/v1"),
+            ("https:\\\\u:p@host.example/v1", "https://host.example/v1"),
+            (
+                "https://host.example/@scope/mcp",
+                "https://host.example/@scope/mcp",
+            ),
+        ] {
+            assert_eq!(without_credentials(url), shown, "{url}");
+        }
     }
 
     fn host_session(conn_id: u64) -> ConnSession {

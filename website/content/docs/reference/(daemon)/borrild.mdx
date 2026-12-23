@@ -37,7 +37,7 @@ Choose the socket path with `--socket PATH`. Without it, the daemon tries, in or
 With none of these, it stops and asks for `--socket`, `XDG_RUNTIME_DIR` or `--stdio`.
 
 - The socket's directory is created with mode `0700`. The daemon refuses a directory owned by another user, unless it is a sticky directory owned by root.
-- The socket file has mode `0600`, and a `PATH.lock` file keeps a second daemon off the same path. A stale socket file left by a crashed daemon is removed.
+- The socket file has mode `0600`, and a `PATH.lock` file keeps a second daemon off the same path. A stale socket file left by a crashed daemon is removed. When anything other than a socket is at `PATH`, the daemon refuses to start and leaves it alone.
 - Each connection's peer UID is checked. The daemon's own UID may always connect; `--allow-uid` or `[daemon] allowed_uids` adds others.
 - At most 128 connections are served at once. Each connection may have `--max-inflight-requests` (default 64) requests in flight.
 

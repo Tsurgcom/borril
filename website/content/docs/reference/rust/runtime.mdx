@@ -194,7 +194,7 @@ These do at run time what the builder methods do at build: `register_provider`, 
 | `cancel(&id, CancelScope).await` | Cancels the running turn (`Turn`) or the turn and its subagents (`Tree`). |
 | `resume(&id, interaction_id, ResumeDecision).await` | Answers a suspended turn. |
 | `answer`, `approve_plan` | Answer a question the model asked, or approve a plan in plan mode. |
-| `undo(&id, turns)`, `redo(&id)`, `edit(&id, turn_id, ...)` | Move the conversation's head. |
+| `undo(&id, turns)`, `redo(&id)`, `edit(&id, turn_id, ...)` | Move the conversation's head. `edit_from` also takes the `Origin` of the new message: its label, end user and kind of connection. |
 | `compact(&id, instructions).await` | Summarizes older history now. |
 | `fork(&source, &target).await` | Copies a conversation to a new instance. |
 | `list_checkpoints`, `restore_files` | File checkpoints of a plugin that keeps them, such as `coding`. |

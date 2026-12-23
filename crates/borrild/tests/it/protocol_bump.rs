@@ -761,6 +761,256 @@ async fn a_cursor_past_the_head_is_refused() {
 }
 
 #[tokio::test]
+async fn a_cursor_no_store_can_hold_is_answered_and_matches_nothing() {
+    let (sock, shutdown, _host) = daemon(vec![answer("hi")]).await;
+    let mut gw = Conn::open(&sock, json!({})).await;
+    dispatch(&mut gw, "a", "hi").await;
+    finished(&mut gw, "a", 1).await;
+    let mut old = Conn::open(&sock, json!({"protocol_version": "0.15"})).await;
+    for after_seq in [u64::MAX, i64::MAX as u64 + 1] {
+        let params = json!({"instance_id": inst("a"), "after_seq": after_seq});
+        for method in ["instance.events_since", "instance.subscribe"] {
+            let answered =
+                tokio::time::timeout(Duration::from_secs(5), gw.rpc(method, params.clone()))
+                    .await
+                    .expect("a huge cursor must be answered");
+            assert_eq!(answered.unwrap_err().code, CURSOR_INVALID_CODE);
+        }
+        let history = gw.rpc("instance.history", params.clone()).await.unwrap();
+        assert_eq!(history["entries"], json!([]));
+        let events = old.rpc("instance.events_since", params).await.unwrap();
+        assert_eq!(events["events"], json!([]));
+    }
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn the_principal_of_an_edit_is_stored_with_the_new_message() {
+    let (sock, shutdown, _host) = daemon(vec![answer("one"), answer("two")]).await;
+    let mut gw = Conn::open(&sock, json!({"label": "gateway"})).await;
+    let turn = dispatch(&mut gw, "a", "first").await;
+    finished(&mut gw, "a", 1).await;
+    gw.rpc_as(
+        "alice",
+        "instance.edit",
+        json!({
+            "instance_id": inst("a"), "turn_id": turn, "port_id": "chat",
+            "payload": {"text": "second"},
+        }),
+    )
+    .await
+    .unwrap();
+    finished(&mut gw, "a", 2).await;
+    let history = gw
+        .rpc("instance.history", json!({"instance_id": inst("a")}))
+        .await
+        .unwrap();
+    let principals: Vec<&Value> = history["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e.get("principal"))
+        .collect();
+    assert_eq!(principals, [&json!("alice")]);
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn reaped_orphans_name_only_sessions_the_connection_may_see() {
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    for key in ["alice", "bob"] {
+        store
+            .claim_and_hydrate(&InstanceId::new(AGENT, key), "old-boot", 1, 1)
+            .await
+            .unwrap();
+    }
+    let rt = BorrilRuntime::builder()
+        .store(store)
+        .provider(Arc::new(ScriptedProvider::new("scripted", vec![])))
+        .build()
+        .await
+        .unwrap();
+    let state = Arc::new(borrild::DaemonState::new(
+        rt,
+        vec![inst("alice"), inst("bob")],
+    ));
+    let sock: PathBuf =
+        std::env::temp_dir().join(format!("borrild_orphan_{}.sock", Uuid::new_v4().simple()));
+    let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+    let shutdown = CancellationToken::new();
+    tokio::spawn({
+        let shutdown = shutdown.clone();
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (reader, writer) = stream.into_split();
+                tokio::spawn(borrild::serve_connection(
+                    reader,
+                    writer,
+                    state.clone(),
+                    shutdown.clone(),
+                ));
+            }
+        }
+    });
+
+    let all = json!([inst("alice"), inst("bob")]);
+    for (extra, visible) in [
+        (json!({"role": "host"}), all.clone()),
+        (json!({}), all),
+        (
+            json!({"scope": {"keys": ["alice"]}}),
+            json!([inst("alice")]),
+        ),
+        (
+            json!({"role": "observer", "scope": {"key_prefix": "team-"}}),
+            json!([]),
+        ),
+    ] {
+        let (mut conn, hello) = Conn::hello(&sock, extra).await;
+        assert_eq!(hello.unwrap()["reaped_orphans"], visible);
+        for method in ["daemon.stats", "daemon.health"] {
+            let stats = conn.rpc(method, json!({})).await.unwrap();
+            assert_eq!(stats["reaped_orphans"], visible, "{method}");
+        }
+    }
+
+    let (reader, writer) = UnixStream::connect(&sock).await.unwrap().into_split();
+    let mut stranger = Conn {
+        reader,
+        writer,
+        next_id: 0,
+        notes: Vec::new(),
+    };
+    let health = stranger.rpc("daemon.health", json!({})).await.unwrap();
+    assert_eq!(health["status"], "ok");
+    assert_eq!(health["reaped_orphans"], json!([]));
+    shutdown.cancel();
+    let _ = std::fs::remove_file(&sock);
+}
+
+async fn serve_empty_mcp(listener: tokio::net::TcpListener) {
+    use tokio::io::AsyncReadExt;
+    while let Ok((mut stream, _)) = listener.accept().await {
+        let mut buf = Vec::new();
+        let message: Value = loop {
+            let mut chunk = [0u8; 4096];
+            let read = stream.read(&mut chunk).await.unwrap_or(0);
+            if read == 0 {
+                break Value::Null;
+            }
+            buf.extend_from_slice(&chunk[..read]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                && let Ok(message) = serde_json::from_slice(&buf[end + 4..])
+            {
+                break message;
+            }
+        };
+        let result = match message["method"].as_str() {
+            Some("server/discover") => json!({
+                "resultType": "complete",
+                "supportedVersions": ["2026-07-28"],
+                "capabilities": {"tools": {}},
+                "ttlMs": 0,
+                "cacheScope": "private",
+            }),
+            Some("tools/list") => json!({"tools": []}),
+            _ => json!({}),
+        };
+        let (status, body) = match message.get("id") {
+            Some(id) => (
+                "200 OK",
+                json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+            ),
+            None => ("202 Accepted", String::new()),
+        };
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(reply.as_bytes()).await;
+    }
+}
+
+#[tokio::test]
+async fn registry_list_shows_url_credentials_only_to_a_host() {
+    let (sock, shutdown, mut host) = daemon(vec![]).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(serve_empty_mcp(listener));
+    let mount_url = format!("http://user:pw@{addr}/mcp?api_key=s3cret");
+    let base_url = "https://user:pw@models.example.com/v1?api_key=s3cret#part";
+    host.rpc(
+        "registry.register_mount",
+        json!({"id": "web", "transport": "http", "url": mount_url, "trust": "trusted"}),
+    )
+    .await
+    .unwrap();
+    host.rpc(
+        "registry.register_provider",
+        json!({"id": "own", "kind": "openai_compat", "base_url": base_url, "api_key": "k"}),
+    )
+    .await
+    .unwrap();
+
+    let listed = |registry: Value| {
+        let provider = registry["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "own")
+            .unwrap()["base_url"]
+            .clone();
+        (registry["mounts"][0]["target"].clone(), provider)
+    };
+    let full = host.rpc("registry.list", json!({})).await.unwrap();
+    assert_eq!(listed(full), (json!(mount_url), json!(base_url)));
+    for role in ["client", "observer"] {
+        let mut conn = Conn::open(&sock, json!({"role": role})).await;
+        let shown = conn.rpc("registry.list", json!({})).await.unwrap();
+        assert!(!shown.to_string().contains("s3cret"), "{role}");
+        assert_eq!(
+            listed(shown),
+            (
+                json!(format!("http://{addr}/mcp")),
+                json!("https://models.example.com/v1")
+            )
+        );
+    }
+    server.abort();
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_mount_that_never_answers_does_not_block_the_registry_or_health() {
+    let (sock, shutdown, mut host) = daemon(vec![]).await;
+    let mount = host
+        .send_raw(json!({
+            "method": "registry.register_mount",
+            "params": {
+                "id": "slow", "transport": "stdio", "command": "sleep", "args": ["100"],
+                "trust": "trusted", "timeout_secs": 4,
+            },
+        }))
+        .await;
+    let started = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut other = Conn::open(&sock, json!({})).await;
+    for method in ["daemon.health", "registry.list"] {
+        tokio::time::timeout(Duration::from_secs(2), other.rpc(method, json!({})))
+            .await
+            .unwrap_or_else(|_| panic!("{method} waits for the mount"))
+            .unwrap();
+    }
+    let refused = host.reply(mount).await.unwrap_err();
+    assert!(
+        started.elapsed() > Duration::from_secs(3),
+        "the mount must still be connecting while the others answer: {refused:?}"
+    );
+    shutdown.cancel();
+}
+
+#[tokio::test]
 async fn seqs_stay_monotonic_across_erasure_and_old_cursors_expire() {
     let (_sock, shutdown, mut host) = daemon(vec![answer("one"), answer("two")]).await;
     dispatch(&mut host, "a", "one").await;

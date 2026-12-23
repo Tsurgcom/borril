@@ -31,7 +31,7 @@ block-beta
 - Once the first byte of a header arrives, the rest of the frame must arrive within 30 seconds.
 - A frame whose body is not valid JSON gets an error response with `id: null` and code `-32700`. A message with neither `method` nor `id` gets `-32600`. The connection stays open in both cases.
 - `"jsonrpc": "2.0"` may be left out of incoming messages. `params` defaults to `{}`.
-- When a response the daemon writes would exceed 16 MiB, it sends error `-32003` instead. An oversized notification is replaced by one with the same method that carries only `instance_id`, `turn_id`, `event_seq` and `stream_seq` (where present), `"truncated": true`, `original_bytes` and an `error` text. Fetch the data with `instance.events_since` or `artifact.get`.
+- When a response the daemon writes would exceed 16 MiB, it sends error `-32003` instead. An oversized notification is replaced by one with the same method that carries only `instance_id`, `turn_id`, `event_seq` and `stream_seq` (where present), `"truncated": true`, `original_bytes` and an `error` text. Fetch the data with `instance.events_since` or `artifact.get`. A request to the host over the limit, such as a `host.invoke_tool` with huge arguments, is not sent: the call fails at once.
 
 Test your framing against a daemon with this program, which uses no SDK:
 
@@ -236,7 +236,7 @@ Send `host.hello` as the first request on a connection:
 | `conn_id` | This connection's number. |
 | `daemon_boot_id` | Changes every time the daemon starts. |
 | `event_log` | Identifies the database's event log, or `null` if the store couldn't report it. Keep it to send back with `proactive_cursors`. |
-| `reaped_orphans` | Turns a previous daemon left unfinished and this one recovered. |
+| `reaped_orphans` | Sessions with a turn that a previous daemon left unfinished and this one recovered. A scoped connection sees only those inside its scope. |
 | `max_inflight_requests` | Requests this connection may have running at once; as many again may queue. |
 | `capabilities` | Features of this daemon. |
 | `scope` | The `scope` you asked for, echoed. Refuse to go on when it is missing. |
@@ -269,7 +269,7 @@ The daemon checks every request of a scoped connection against the session it na
 - Each method is checked against the params it acts on. A method that acts on `instance_id` is checked against that session's key, and one that acts on `template_id` with `key` against `key`. A subagent's instance counts as its root session's key. `user.daily_spend` is checked by `key`, and `artifact.get` by the session that owns the artifact. `trace.query` and `metrics.summary` need an `instance_id`. `command.list` is checked only when it names a session.
 - Every other `instance_id`, `*_instance_id` or `key` param the request carries is checked too, so a request can't name an in-scope session in one param and act on another.
 - `instance.list` returns only the sessions inside the scope.
-- `host.hello`, `daemon.health`, `daemon.stats`, `registry.list` and `instance.unsubscribe` are not checked.
+- `host.hello`, `daemon.health`, `daemon.stats`, `registry.list` and `instance.unsubscribe` are not checked. The `reaped_orphans` they return name only sessions inside the scope.
 
 `key_prefix` matches as a raw string prefix: `"u-1"` admits `u-1`, `u-10` and `u-1x`. End a prefix with a separator, such as `"u-1-"`, and make sure no other user's key starts with it.
 
@@ -415,7 +415,7 @@ No params. `daemon.stats` returns the same.
 }
 ```
 
-`status` is `"ok"`, or `"draining"` while the daemon shuts down. `max_inflight_requests` is the per-connection request limit.
+`status` is `"ok"`, or `"draining"` while the daemon shuts down. `max_inflight_requests` is the per-connection request limit. `reaped_orphans` is empty before `host.hello`.
 
 ### `daemon.stats`
 
@@ -434,7 +434,7 @@ Registry writes from all connections run one at a time. Methods that return `cha
 | `base_url` | string | the kind's own | The API's base URL. |
 | `api_key` | string | — | The key itself. |
 | `api_key_env` | string | — | A variable in the daemon's environment to read the key from. It must be on the daemon's allow-list (`--allow-api-key-env`), and `base_url`, when given, must be an allowed origin (`--allow-api-key-base-url`). `openai_compat` with `api_key_env` needs `base_url`. |
-| `max_tokens` | number | — | Output tokens to request. |
+| `max_tokens` | number | — | Output tokens to request. For `anthropic`, the model's [catalog limit](/docs/reference/model-catalog) applies when it is lower. |
 | `extra_headers` | list of `[name, value]` | `[]` | Headers on every request. |
 | `extra_body` | object | `{}` | Fields added to every request body. |
 | `pricing` | object | `{}` | Prices by model pattern, each as in `registry.register_pricing`. |
@@ -587,7 +587,7 @@ The SDKs send their current list, empty included, every time they connect. `acti
 
 Param `include`: a list of sections to return, out of `providers`, `skills`, `tools`, `mounts`, `templates`, `plugins`, `pricing`, `hooks` and `catalog`. Unset, all of them except `catalog`, which is large and returned only when named.
 
-An unknown section name is refused with `-32602`. The result has one key per section.
+An unknown section name is refused with `-32602`. The result has one key per section. A provider's `base_url` and an HTTP mount's `target` are complete for a host; a client or observer gets them without user name, password, query and fragment.
 
 ## Turns
 
@@ -1156,7 +1156,7 @@ Calls a hook registered with `registry.register_hooks`. Params: `{"hook": NAME, 
 When the host fails or doesn't answer within the hook's timeout, `on_error` decides:
 
 - For `before_tool`, `deny` refuses the tool call and `allow` lets it run; a malformed reply counts as a failure.
-- For `after_tool`, `deny` replaces the outcome with an error and `allow` keeps the tool's own outcome.
+- For `after_tool`, `deny` replaces the outcome with an error and `allow` keeps the tool's own outcome; a malformed reply counts as a failure.
 - The other hooks go on as if the host had no hook.
 
 ### `host.cancel` and `host.cancel_tool`

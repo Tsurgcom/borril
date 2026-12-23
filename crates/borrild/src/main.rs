@@ -1,5 +1,6 @@
 use borrild::default_socket_path;
 use borrild::launch::{DaemonOptions, LogFormat, USAGE, launch};
+use std::time::Duration;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::filter::Targets;
@@ -7,6 +8,8 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
 const DEFAULT_LOG_FILTER: &str = "warn,borrild=info,borril_plugins::wasm=info";
+
+const BLOCKING_IO_GRACE: Duration = Duration::from_secs(1);
 
 fn default_log_filter() -> Targets {
     DEFAULT_LOG_FILTER
@@ -48,10 +51,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(code) = borrild::run_python_worker_if_requested() {
         std::process::exit(i32::from(code));
     }
-    tokio::runtime::Builder::new_multi_thread()
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()?
-        .block_on(run())
+        .build()?;
+    let ran = runtime.block_on(run());
+    runtime.shutdown_timeout(BLOCKING_IO_GRACE);
+    ran
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {

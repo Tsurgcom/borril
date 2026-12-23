@@ -23,6 +23,7 @@ use borril_plugins::{
     SandboxPlugin,
 };
 use borril_runtime::{BorrilRuntime, RuntimeError};
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -604,6 +605,16 @@ pub async fn run_daemon_with_config(
     shutdown: CancellationToken,
 ) -> std::io::Result<()> {
     let socket_path: PathBuf = socket_path.as_ref().to_path_buf();
+
+    if std::fs::metadata(&socket_path).is_ok_and(|meta| !meta.file_type().is_socket()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "refusing to replace {}: it exists and is not a socket; pass another --socket path",
+                socket_path.display()
+            ),
+        ));
+    }
 
     sys::ensure_private_parent_dir(&socket_path)?;
 

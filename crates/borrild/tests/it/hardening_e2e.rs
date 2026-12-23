@@ -1799,6 +1799,62 @@ async fn transport_stdio_subprocess_e2e_exits_cleanly_on_stdin_eof() {
 }
 
 #[tokio::test]
+async fn stdio_mode_exits_on_sigterm_while_the_host_keeps_stdin_open() {
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_borrild"))
+        .args(["--stdio", "--db", ":memory:"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn borrild --stdio");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    send_rpc(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "host.hello",
+        json!({ "protocol_version": "0.15", "host_id": "stdio-term" }),
+        &mut Vec::new(),
+    )
+    .await
+    .expect("stdio hello");
+
+    let sent = tokio::process::Command::new("kill")
+        .args(["-TERM", &child.id().unwrap().to_string()])
+        .status()
+        .await
+        .unwrap();
+    assert!(sent.success());
+    let status = tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("borrild --stdio must exit on SIGTERM")
+        .unwrap();
+    assert!(status.success(), "expected exit 0, got {status:?}");
+    drop(stdin);
+}
+
+#[tokio::test]
+async fn the_daemon_refuses_a_socket_path_that_holds_something_else() {
+    let file = temp_socket_path("not_a_socket");
+    std::fs::write(&file, "the user's notes").unwrap();
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let rt = BorrilRuntime::new(store, OutputHygiene::default());
+    let refused = tokio::time::timeout(
+        Duration::from_secs(5),
+        borrild::run_daemon(rt, &file, CancellationToken::new()),
+    )
+    .await
+    .expect("the daemon must refuse at once")
+    .unwrap_err();
+    assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+    assert!(refused.to_string().contains("is not a socket"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "the user's notes");
+    std::fs::remove_file(&file).unwrap();
+}
+
+#[tokio::test]
 async fn p0_3_and_p1_4_hook_and_gate_timeouts_fail_closed_and_send_host_cancel_paused_clock() {
     tokio::time::pause();
 

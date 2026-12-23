@@ -545,7 +545,16 @@ impl Session {
         let port_id = self.resolve_port_id().await;
         let (undone, new_turn_id, sub) = self
             .runtime
-            .edit_agent_events(&self.instance_id, turn_id, port_id, input.into())
+            .edit_agent_events(
+                &self.instance_id,
+                turn_id,
+                port_id,
+                input.into(),
+                crate::events::Origin {
+                    by: self.label.clone(),
+                    ..Default::default()
+                },
+            )
             .await?;
         Ok((
             undone,

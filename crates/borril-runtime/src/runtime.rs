@@ -3133,6 +3133,7 @@ impl BorrilRuntime {
         replaces_turn_id: &str,
         port_id: String,
         input: crate::session::TurnInput,
+        origin: crate::events::Origin,
     ) -> Result<
         (
             borril_kernel::HeadMoveReport,
@@ -3146,13 +3147,14 @@ impl BorrilRuntime {
             .ensure_resident_with_agent_events(instance_id)
             .await?;
         let handle = self
-            .edit(
+            .edit_from(
                 instance_id,
                 replaces_turn_id,
                 port_id,
                 input.payload,
                 input.attachments,
                 input.host_truth,
+                origin,
             )
             .await?;
         Ok((handle.undone, handle.dispatch.turn_id, agent_events))
@@ -3821,6 +3823,36 @@ impl BorrilRuntime {
         attachments: Vec<ContentPart>,
         host_truth: Option<Value>,
     ) -> Result<EditHandle, RuntimeError> {
+        self.edit_from(
+            instance_id,
+            replaces_turn_id,
+            port_id,
+            payload,
+            attachments,
+            host_truth,
+            crate::events::Origin::default(),
+        )
+        .await
+    }
+
+    /// Replaces an earlier user message as [`edit`](Self::edit) does, from `origin`: the
+    /// label, end user and kind of connection that sent the new one, which history and the
+    /// [`AgentEvent::UserMessage`](crate::AgentEvent::UserMessage) name.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`edit`](Self::edit).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn edit_from(
+        &self,
+        instance_id: &InstanceId,
+        replaces_turn_id: &str,
+        port_id: impl Into<String>,
+        payload: Value,
+        attachments: Vec<ContentPart>,
+        host_truth: Option<Value>,
+        origin: crate::events::Origin,
+    ) -> Result<EditHandle, RuntimeError> {
         let envelope = self.inner.hygiene.mask_envelope(Envelope {
             turn_id: format!("turn_{}", Uuid::new_v4().simple()),
             port_id: port_id.into(),
@@ -3830,7 +3862,12 @@ impl BorrilRuntime {
             host_truth,
             timestamp_ms: now_epoch_ms(),
             preamble: Vec::new(),
-            provenance: Default::default(),
+            provenance: borril_kernel::Provenance {
+                by: origin.by,
+                principal: origin.principal,
+                client: origin.client,
+                ..Default::default()
+            },
         });
         let turn_id = envelope.turn_id.clone();
         self.inner

@@ -1627,10 +1627,29 @@ impl HookHandler for RemoteHostHooks {
         if let Some(obj) = payload.as_object_mut() {
             obj.insert("outcome".into(), outcome_to_wire(&outcome));
         }
-        match self.invoke_hook(&instance_id, "after_tool", payload).await {
-            HookInvocationOutcome::Ok(val) if !val.is_null() => {
-                parse_tool_reply_opt(val).unwrap_or(outcome)
-            }
+        let Some((owner, reg)) = self.hub.resolve_hook_owner(&instance_id).await else {
+            return outcome;
+        };
+        if !reg.enabled_hooks.contains("after_tool") {
+            return outcome;
+        }
+        let policy = reg.error_policy_for("after_tool");
+
+        match self
+            .invoke_hook_for(&instance_id, "after_tool", payload, owner, reg)
+            .await
+        {
+            HookInvocationOutcome::Ok(val) if !val.is_null() => match parse_tool_reply_opt(val) {
+                Ok(replaced) => replaced,
+                Err(e) => match policy {
+                    HookErrorPolicy::Deny => ToolExecutionOutcome::Error {
+                        message: format!(
+                            "after_tool hook returned a malformed outcome (fail-closed): {e}"
+                        ),
+                    },
+                    HookErrorPolicy::Allow => outcome,
+                },
+            },
             HookInvocationOutcome::Failed {
                 reason,
                 policy: HookErrorPolicy::Deny,
@@ -1889,6 +1908,75 @@ mod tests {
             matches!(&outcome, ToolExecutionOutcome::Error { message } if message.contains("fail-closed")),
             "{outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_after_tool_reply_follows_the_hooks_error_policy() {
+        for (policy, denied) in [
+            (HookErrorPolicy::Deny, true),
+            (HookErrorPolicy::Allow, false),
+        ] {
+            let hub = Arc::new(PeerRpcHub::new());
+            let (reliable_tx, mut reliable_rx) = mpsc::channel(8);
+            hub.register_connection(PeerConnection {
+                reliable_tx,
+                ..peer(1)
+            })
+            .await;
+            hub.promote_host_peer(1, "solo".into(), false)
+                .await
+                .unwrap();
+            let reg = OwnerHookRegistration::new(
+                ["after_tool".to_string()],
+                5_000,
+                HashMap::new(),
+                HashMap::from([("after_tool".to_string(), policy)]),
+            );
+            hub.set_owner_hooks(&owner(1, "solo"), Some(reg)).await;
+            hub.record_template_owner("t".into(), 1, &HashSet::from([1]), &[], owner(1, "solo"))
+                .await;
+            let answering = tokio::spawn({
+                let hub = hub.clone();
+                async move {
+                    while let Some(sent) = reliable_rx.recv().await {
+                        if let WireFrame::Request { id, .. } = sent.frame {
+                            hub.complete_callback(1, &id, Ok(json!({"kind": "redacted"})));
+                        }
+                    }
+                }
+            });
+            let outcome = RemoteHostHooks::new(hub.clone())
+                .after_tool(
+                    AfterToolInput {
+                        instance_id: "t:x".into(),
+                        turn_id: "turn".into(),
+                        call_id: "c".into(),
+                        tool_name: "web_search".into(),
+                        args: json!({}),
+                    },
+                    ToolExecutionOutcome::Ok {
+                        content: json!("secret"),
+                        raw_byte_len: 8,
+                        profile_patch: None,
+                        trust: TrustLevel::Trusted,
+                        details: None,
+                        attachments: Vec::new(),
+                    },
+                )
+                .await;
+            answering.abort();
+            match outcome {
+                ToolExecutionOutcome::Error { message } => {
+                    assert!(denied, "{message}");
+                    assert!(message.contains("malformed"), "{message}");
+                }
+                ToolExecutionOutcome::Ok { content, .. } => {
+                    assert!(!denied, "a deny policy let the tool's own outcome through");
+                    assert_eq!(content, "secret");
+                }
+                other => panic!("unexpected outcome {other:?}"),
+            }
+        }
     }
 
     #[tokio::test]

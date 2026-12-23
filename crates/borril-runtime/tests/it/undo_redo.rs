@@ -3,7 +3,9 @@ use borril_kernel::{
 };
 use borril_providers::ScriptedProvider;
 use borril_runtime::prelude::*;
-use borril_runtime::{OutputHygiene, RuntimeError, SqliteStore, VaultEntry};
+use borril_runtime::{
+    DEFAULT_PORT_ID, InstanceEvents, Origin, OutputHygiene, RuntimeError, SqliteStore, VaultEntry,
+};
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
@@ -152,6 +154,61 @@ async fn undo_redo_and_edit_move_the_head_of_a_session() {
 
     session.delete().await.unwrap();
     assert!(session.export().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn an_edited_message_names_who_sent_it() {
+    let db = temp_db("edit-origin");
+    let rt = runtime_on(&db, scripted(&["one", "two", "three"])).await;
+    let session = rt
+        .session("assistant", "user-edit-origin")
+        .with_label("terminal A");
+    let t1 = session.run("first message").await.unwrap().turn_id;
+    let mut events = session.events();
+    let (_, stream) = session.edit(&t1, "from the terminal").await.unwrap();
+    let t2 = stream.collect_result().await.unwrap().turn_id;
+    assert_eq!(
+        next_message_source(&mut events).await,
+        MessageSource::Host {
+            by: Some("terminal A".into()),
+            principal: None,
+        }
+    );
+    rt.edit_from(
+        session.instance_id(),
+        &t2,
+        DEFAULT_PORT_ID,
+        serde_json::json!({"text": "from ada"}),
+        Vec::new(),
+        None,
+        Origin {
+            by: Some("gateway".into()),
+            principal: Some("ada".into()),
+            client: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        next_message_source(&mut events).await,
+        MessageSource::Client {
+            by: Some("gateway".into()),
+            principal: Some("ada".into()),
+        }
+    );
+    rt.shutdown().await;
+}
+
+async fn next_message_source(events: &mut InstanceEvents) -> MessageSource {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            if let Some(AgentEvent::UserMessage { source, .. }) = events.recv().await {
+                return source;
+            }
+        }
+    })
+    .await
+    .expect("the message is announced")
 }
 
 #[tokio::test]
