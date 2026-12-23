@@ -12,6 +12,7 @@ import textwrap
 import threading
 import unittest
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Optional
 
@@ -178,6 +179,42 @@ class TestAskSync(unittest.TestCase):
         self.assertIn("not registered", result.stdout)
         self.assertIn("closed: True", result.stdout)
         self.assertNotIn("Task was destroyed", result.stderr)
+
+    def test_threads_take_turns(self) -> None:
+        agent = Agent(
+            model="offline/m",
+            provider=ProviderSpec.scripted("offline", ["Hi."] * 8),
+            borrild_bin=BORRILD_BIN,
+        )
+        with agent, ThreadPoolExecutor(8) as threads:
+            replies = list(
+                threads.map(lambda i: agent.ask("hello", session=f"user-{i}"), range(8))
+            )
+        self.assertEqual(replies, ["Hi."] * 8)
+        self.assertFalse(agent._started)
+
+    def test_a_blocking_tool_cannot_ask_its_own_agent(self) -> None:
+        errors: list[str] = []
+
+        @tool
+        def nested() -> str:
+            """Asks the agent that runs it."""
+            try:
+                return agent.ask("again", session="other")
+            except RuntimeError as err:
+                errors.append(str(err))
+                raise
+
+        agent = Agent(
+            model="offline/m",
+            provider=ProviderSpec.scripted("offline", [[("nested", {})], "Done."]),
+            tools=[nested],
+            borrild_bin=BORRILD_BIN,
+        )
+        with agent:
+            self.assertEqual(agent.ask("hello"), "Done.")
+        self.assertEqual(len(errors), 1)
+        self.assertIn("agent's own tools", errors[0])
 
     def test_sync_helpers_refuse_a_running_loop(self) -> None:
         agent = Agent(model="m/x", borrild_bin=BORRILD_BIN)

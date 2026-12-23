@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import json
 import unittest
 from collections import Counter
@@ -12,6 +13,7 @@ from test_tools_and_skills import text_reply, tool_use
 from borril import (
     Agent,
     BorrilClient,
+    BorrilConnectionLost,
     BorrilRpcError,
     Command,
     Proactive,
@@ -380,6 +382,32 @@ class TestCancelDuringAReconnect(unittest.IsolatedAsyncioTestCase):
                     [params["turn_id"] for name, params in calls if "cancel" in name],
                     ["t1"],
                 )
+
+
+class TestAbandonedStream(unittest.IsolatedAsyncioTestCase):
+    async def test_a_cancel_that_fails_is_not_reported(self) -> None:
+        client = BorrilClient("/nonexistent.sock")
+        client._writer = object()  # type: ignore[assignment]
+        cancels: list[dict] = []
+        reported: list[dict] = []
+
+        async def rpc(method: str, params: dict, **_: object) -> dict:
+            if "cancel" in method:
+                cancels.append(params)
+                raise BorrilConnectionLost("borrild closed connection")
+            return {"turn_id": "t1"}
+
+        client._rpc = rpc  # type: ignore[method-assign]
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _loop, context: reported.append(context))
+        stream = TurnStream(client, "a:u", port_id="chat", payload={})
+        await stream._ensure_started()
+        del stream
+        for _ in range(5):
+            gc.collect()
+            await asyncio.sleep(0.01)
+        self.assertEqual([params["turn_id"] for params in cancels], ["t1"])
+        self.assertEqual(reported, [])
 
 
 if __name__ == "__main__":

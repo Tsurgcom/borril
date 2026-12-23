@@ -4,6 +4,7 @@ import asyncio
 import atexit
 import os
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import (
@@ -111,6 +112,17 @@ async def _collect(
             if isinstance(ev, Suspended):
                 raise BorrilSuspendedError(ev)
     raise RuntimeError("turn stream ended without a terminal event")
+
+
+async def _cancel_quietly(
+    client: BorrilClient, instance_id: str, turn_id: str, scope: str = "tree"
+) -> None:
+    if client._closing:
+        return
+    try:
+        await client.cancel(instance_id, scope=scope, turn_id=turn_id)
+    except Exception:
+        pass
 
 
 class TurnStream:
@@ -284,13 +296,10 @@ class TurnStream:
             await self._send_cancel()
 
     async def _send_cancel(self) -> None:
-        if self.turn_id is not None and not self._client._closing:
-            try:
-                await self._client.cancel(
-                    self._instance_id, scope=self._cancel_scope, turn_id=self.turn_id
-                )
-            except Exception:
-                pass
+        if self.turn_id is not None:
+            await _cancel_quietly(
+                self._client, self._instance_id, self.turn_id, self._cancel_scope
+            )
 
     async def _cleanup_slot(self) -> None:
         slot = self._slot
@@ -376,7 +385,7 @@ class TurnStream:
                 if self.turn_id is not None:
                     try:
                         loop.create_task(
-                            client.cancel(self._instance_id, turn_id=self.turn_id)
+                            _cancel_quietly(client, self._instance_id, self.turn_id)
                         )
                     except RuntimeError:
                         pass
@@ -2235,6 +2244,7 @@ class Agent:
         self._reply_callbacks: list[ReplyCallback] = []
         self._callback_templates: set[str] = set()
         self._sync_loop: Optional[asyncio.AbstractEventLoop] = None
+        self._sync_lock = threading.Lock()
         self._owns_client = client is None
         if client is not None:
             self.client = client
@@ -2784,40 +2794,59 @@ class Agent:
                 f"Agent.{name}() runs its own event loop; use `{alternative}` "
                 "inside async code"
             )
-        loop = self._sync_loop
-        if loop is None or loop.is_closed():
-            loop = asyncio.new_event_loop()
-            atexit.register(self._shutdown_sync)
-            self._sync_loop = loop
-        task = loop.create_task(coro)
+        if self.client._calling_callback() is not None:
+            coro.close()
+            raise RuntimeError(
+                f"Agent.{name}() cannot be called from one of the agent's own tools, "
+                f"gates or hooks; make it async and use `{alternative}`"
+            )
         try:
-            return loop.run_until_complete(task)
-        except KeyboardInterrupt:
-            task.cancel()
-            try:
-                loop.run_until_complete(task)
-            except BaseException:
-                pass
+            self._sync_lock.acquire()
+        except BaseException:
+            coro.close()
             raise
+        try:
+            loop = self._sync_loop
+            if loop is None or loop.is_closed():
+                loop = asyncio.new_event_loop()
+                atexit.register(self._shutdown_sync, wait=False)
+                self._sync_loop = loop
+            task = loop.create_task(coro)
+            try:
+                return loop.run_until_complete(task)
+            except KeyboardInterrupt:
+                task.cancel()
+                try:
+                    loop.run_until_complete(task)
+                except BaseException:
+                    pass
+                raise
+        finally:
+            self._sync_lock.release()
 
-    def _shutdown_sync(self) -> None:
-        atexit.unregister(self._shutdown_sync)
-        loop = self._sync_loop
-        if loop is None or loop.is_closed():
+    def _shutdown_sync(self, *, wait: bool = True) -> None:
+        if not self._sync_lock.acquire(blocking=wait):
             return
         try:
-            if self._started:
-                loop.run_until_complete(self.close())
+            atexit.unregister(self._shutdown_sync)
+            loop = self._sync_loop
+            if loop is None or loop.is_closed():
+                return
+            try:
+                if self._started:
+                    loop.run_until_complete(self.close())
+            finally:
+                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                for t in pending:
+                    t.cancel()
+                if pending:
+                    loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.close()
         finally:
-            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
-            for t in pending:
-                t.cancel()
-            if pending:
-                loop.run_until_complete(
-                    asyncio.gather(*pending, return_exceptions=True)
-                )
-            loop.run_until_complete(loop.shutdown_asyncgens())
-            loop.close()
+            self._sync_lock.release()
 
     def __enter__(self) -> "Agent":
         if not self._started:
@@ -2844,6 +2873,10 @@ class Agent:
         started this way stays on that loop: using it afterwards from async
         code raises `RuntimeError`.
 
+        Several threads may call it on one agent. Their turns run one at a
+        time, whatever their sessions; to run sessions in parallel, use
+        `await agent.run(...)`.
+
         Args:
             message: Text, or a JSON payload dict for a custom input port.
             session: Session key to send the message to.
@@ -2857,7 +2890,8 @@ class Agent:
             The reply text.
 
         Raises:
-            RuntimeError: Called from inside a running event loop.
+            RuntimeError: Called from inside a running event loop, or from one
+                of the agent's own tools, gates or hooks.
             BorrilTurnError: The turn failed.
             BorrilSuspendedError: The turn is waiting for a person.
         """
