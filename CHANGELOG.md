@@ -20,6 +20,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 ### Fixed
 
 - `uninstall.sh --purge` deletes the provider keys in the system keychain, and names any key it could not delete.
+- Restoring files after an undo no longer deletes a file over the checkpoint size limit when the file appeared while a snapshot was being taken.
 - In both SDKs, a turn that ends just as its stream reaches the idle timeout delivers its last events instead of raising a timeout.
 
 ## [0.3.0] - 2026-12-23

@@ -558,6 +558,43 @@ async fn large_files_are_left_out_and_binary_files_are_restored() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn a_large_file_that_appears_while_a_snapshot_is_taken_is_never_touched() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new();
+    let tools = TempDir::new();
+    tools.put(
+        "git",
+        "#!/bin/sh\nfor arg; do\n  if [ \"$arg\" = add ] && [ -e made.txt ] && [ ! -e big.bin ]; then\n    head -c 5000 /dev/zero > big.bin\n  fi\ndone\nexec git \"$@\"\n",
+    );
+    let git = tools.proj().join("git");
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let agent = Agent::new(
+        CodingPlugin::new(dir.proj()).checkpoints(
+            Checkpoints::new(dir.store())
+                .max_file_bytes(1000)
+                .git_path(git),
+        ),
+        vec![vec![(
+            "b",
+            "bash",
+            json!({ "command": "echo made > made.txt" }),
+        )]],
+    )
+    .await;
+    agent.turn().await;
+    assert!(dir.proj().join("big.bin").exists());
+    agent.session.undo(1).await.unwrap();
+    let plan = agent.restore(&[]).await;
+    assert_eq!(plan.changes, [change("made.txt", FileChangeKind::Delete)]);
+    assert_eq!(
+        std::fs::metadata(dir.proj().join("big.bin")).unwrap().len(),
+        5000
+    );
+    agent.rt.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 #[cfg_attr(target_os = "macos", ignore = "APFS refuses names that are not UTF-8")]
 async fn a_large_file_whose_name_is_not_utf8_is_left_out_as_too_large() {
     use std::os::unix::ffi::OsStrExt;

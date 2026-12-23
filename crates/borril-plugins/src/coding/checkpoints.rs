@@ -480,7 +480,7 @@ impl Store {
                 "ls-files",
                 "-z",
                 "--others",
-                "--modified",
+                "--cached",
                 "--exclude-standard",
             ],
             None,
