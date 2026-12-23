@@ -110,7 +110,7 @@ mod tests {
     fn a_command_gets_the_keys_through_the_socket_and_never_in_its_environment() {
         let keys = ShellKeys::new(vec![("OPENAI_API_KEY".into(), "sk-shell-123".into())]);
         assert_eq!(format!("{keys:?}"), r#"["OPENAI_API_KEY"]"#);
-        let mut command = Command::new("sh");
+        let mut command = Command::new("bash");
         command.args([
             "-c",
             r#"env; fd=${BORRIL_SHELL_KEYS_FD##*:}; cat <&$fd >&2"#,
