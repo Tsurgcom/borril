@@ -186,22 +186,22 @@ impl<W: Write> Ui<W> {
                 Ok(true) => {
                     let lines = self.transcript.steer(&line, None);
                     self.print(lines);
+                    return;
                 }
                 Ok(false) => {
-                    self.editor.set_text(&line);
                     self.say(
-                        "the turn can't take that now; press ↑ and send it with Alt+Enter to queue it",
-                        Tone::Notice,
+                        "the turn can't take that now; queued for after it",
+                        Tone::Dim,
                     );
                 }
                 Err(e) => {
                     self.editor.set_text(&line);
                     self.say(format!("steer: {e}"), Tone::Error);
+                    return;
                 }
             }
-            return;
         }
-        if self.busy() && !queue {
+        if self.busy() && !queue && attaching {
             self.say(
                 "attachments can't join a running turn; queued for after it",
                 Tone::Dim,
