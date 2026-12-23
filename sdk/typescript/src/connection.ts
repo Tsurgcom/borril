@@ -191,9 +191,17 @@ export interface ConnectionOptions {
   /**
    * Join as a host alongside an active host connection instead of failing the handshake. This
    * connection becomes the default host for callbacks; the earlier host keeps its role and its
-   * registrations until it disconnects.
+   * registrations until it disconnects. With `pool`, the definitions this connection registers
+   * replace the pool's, for a rolling deploy.
    */
   takeover?: boolean;
+  /**
+   * Join the host pool of this name as a host, beside the other worker processes of the same app.
+   * The daemon sends each tool call, gate, hook and reply callback to one live member, the one with
+   * the fewest calls in flight, and refuses a member whose tools, agents or hooks differ from the
+   * pool's. The pool name is the connection's host name. Left out, the connection joins no pool.
+   */
+  pool?: string | null;
   /** Handle daemon requests one at a time, in order. */
   orderedRequests?: boolean;
   /** Notification names the daemon should not send to this client. */
@@ -786,6 +794,7 @@ const CONNECTION_NAMES: OptionNames<ConnectionOptions> = {
   hostId: true,
   role: true,
   takeover: true,
+  pool: true,
   orderedRequests: true,
   optOutNotifications: true,
   rpcTimeoutMs: true,
@@ -1821,6 +1830,8 @@ export abstract class BorrilConnection {
   role: string;
   /** Whether to join as a host alongside an active host. */
   takeover: boolean;
+  /** The host pool this client joins, or `null`. */
+  pool: string | null;
   /** Whether the daemon handles this client's requests one at a time. */
   orderedRequests: boolean;
   /** Notification names the daemon does not send to this client. */
@@ -1976,9 +1987,17 @@ export abstract class BorrilConnection {
         ? null
         : pathString(options.tlsCaFile);
     this.#tlsServerName = options.tlsServerName ?? null;
-    this.hostId = options.hostId ?? "borril-ts";
-    this.#explicitRole = options.role ?? null;
-    this.role = options.role ?? "observer";
+    const pool = options.pool ?? null;
+    if (pool !== null) {
+      if (pool.trim() === "") throw new BorrilValueError("pool must be a non-empty name");
+      if (options.role !== undefined && options.role !== null && options.role !== "host") {
+        throw new BorrilValueError(`a pool member is a host, not a "${options.role}"`);
+      }
+    }
+    this.pool = pool;
+    this.hostId = pool ?? options.hostId ?? "borril-ts";
+    this.#explicitRole = pool !== null ? "host" : (options.role ?? null);
+    this.role = this.#explicitRole ?? "observer";
     this.takeover = options.takeover ?? false;
     this.orderedRequests = options.orderedRequests ?? false;
     this.optOutNotifications = [...(options.optOutNotifications ?? [])];
@@ -3274,6 +3293,7 @@ export abstract class BorrilConnection {
     if (this.label !== null) params.label = this.label;
     const scope = this.#scopeToWire();
     if (scope !== null) params.scope = scope;
+    if (this.pool !== null) params.pool = this.pool;
     if (this.role === "host" && this._proactiveCursors.size > 0) {
       params.proactive_cursors = Object.fromEntries(this._proactiveCursors);
       params.event_log = this._eventLog;
@@ -3291,6 +3311,12 @@ export abstract class BorrilConnection {
       throw new BorrilError(
         `borrild did not confirm the scope ${JSON.stringify(scope)}; refusing to connect ` +
           "without it",
+      );
+    }
+    if (this.pool !== null && hello.pool !== this.pool) {
+      throw new BorrilError(
+        `borrild did not confirm the host pool ${JSON.stringify(this.pool)}; it predates host ` +
+          "pools, so upgrade it to run several hosts",
       );
     }
     if (this.role === "host") {

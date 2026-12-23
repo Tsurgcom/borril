@@ -1881,6 +1881,7 @@ class Agent:
         reconnect_timeout: float = 30.0,
         stream_idle_timeout: Optional[float] = 120.0,
         host_id: str = "borril-agent",
+        pool: Optional[str] = None,
         time: Optional[TimeSettings] = None,
         sandbox: Optional[Sandbox] = None,
         daemon_args: Sequence[str] = (),
@@ -2055,6 +2056,16 @@ class Agent:
                 daemon is asked whether the turn is still running or queued. The
                 stream gives up only if it is not.
             host_id: Host name reported to the daemon.
+            pool: Join the host pool of this name, so that every worker
+                process of a web app (`gunicorn -w 4`, several pods) hosts the
+                agent on one daemon reached through `socket` or `address`. The
+                daemon sends each tool call, gate, hook and reply callback to
+                one live member, the one with the fewest calls in flight, and
+                refuses a member whose tools, agents or hooks differ from the
+                pool's. A call held by a member that exits fails as with one
+                host; new calls go to the others. `None` makes this the only
+                host. For a rolling deploy, pass a
+                `BorrilClient(pool=..., takeover=True)` as `client`.
             time: How the agent keeps time: scheduling tools, message stamps,
                 the default time zone, a turn budget and proactive wakes. `None`
                 keeps the defaults: stamps on, UTC, no scheduling tools.
@@ -2154,7 +2165,8 @@ class Agent:
                 `socket`, `address` or `client`; `profile` names no profile;
                 `coding_secret_paths` holds an empty pattern; more than one of
                 `socket`, `address` and `client` is given; `address` is not
-                `HOST:PORT`; or a database file, `borrild_bin`, `otel_file`,
+                `HOST:PORT`; `pool` is empty or given without `socket` or
+                `address`; or a database file, `borrild_bin`, `otel_file`,
                 `sandbox`, `daemon_args`, `coding_secret_paths` or `profile`
                 is given with `socket`, `address` or `client`, whose daemon
                 was configured by whoever started it.
@@ -2173,6 +2185,11 @@ class Agent:
             raise ValueError("pass only one of socket, address and client")
         if (auth_token is not None or tls_ca_file is not None) and address is None:
             raise ValueError("auth_token and tls_ca_file go with address")
+        if pool is not None and socket is None and address is None:
+            raise ValueError(
+                "pool goes with socket or address; pass pool to the BorrilClient "
+                "given as client"
+            )
         remote = client is not None or socket is not None or address is not None
         if remote and (
             sandbox is not None
@@ -2274,6 +2291,7 @@ class Agent:
                 rpc_timeout=rpc_timeout,
                 stream_idle_timeout=stream_idle_timeout,
                 trusted_daemon_uid=trusted_daemon_uid,
+                pool=pool,
             )
         elif address is not None:
             self.client = BorrilClient.connect_tcp(
@@ -2285,6 +2303,7 @@ class Agent:
                 reconnect_timeout=reconnect_timeout,
                 rpc_timeout=rpc_timeout,
                 stream_idle_timeout=stream_idle_timeout,
+                pool=pool,
             )
         else:
             self.client = BorrilClient.local(

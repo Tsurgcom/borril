@@ -5,6 +5,7 @@ pub mod credentials;
 pub mod db;
 pub mod launch;
 pub mod methods;
+pub mod pool;
 pub mod server;
 pub mod sys;
 pub mod tcp;

@@ -5,6 +5,7 @@ use crate::bridge::{
 };
 pub use crate::methods::PeerRole;
 use crate::methods::{Method, Notification};
+use crate::pool::PoolItem;
 use crate::wire::{
     ALREADY_ANSWERED_CODE, DEFAULT_FRAME_BODY_TIMEOUT, IDEMPOTENCY_CONFLICT_CODE,
     INTERACTION_NOT_PENDING_CODE, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, OUT_OF_SCOPE_CODE,
@@ -895,6 +896,7 @@ pub async fn serve_connection_as<R, W>(
             closed: Arc::new(AtomicBool::new(false)),
             opt_out_notifications: Arc::new(RwLock::new(HashSet::new())),
             protocol_version: session.protocol_version.clone(),
+            load: None,
         })
         .await;
 
@@ -1212,6 +1214,23 @@ fn dispatch_line_text(payload: &Value) -> Option<String> {
     }
 }
 
+fn pool_item(method: Method, params: &Value) -> Option<PoolItem> {
+    let named = |field: &str| {
+        params
+            .get(field)
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    match method {
+        Method::RegistryRegisterTool => named("name").map(PoolItem::Tool),
+        Method::RegistryRegisterTemplate | Method::TemplateUpsert => {
+            named("id").map(PoolItem::Template)
+        }
+        Method::RegistryRegisterHooks => Some(PoolItem::Hooks),
+        _ => None,
+    }
+}
+
 fn role_allows(session: &ConnSession, method: &str, params: &Value) -> Result<(), RpcError> {
     let role = session.role();
     if crate::methods::allows_role(role, method, params) {
@@ -1405,10 +1424,26 @@ async fn handle_request(
     if let Err(refused) = scope_allows(state, session, spec, &params).await {
         return (Err(refused), None);
     }
-    let _registry_write = if spec.registry_write {
+    let pool_item = pool_item(spec.method, &params).filter(|_| state.hub.in_pool(conn_id));
+    let _registry_write = if spec.registry_write || pool_item.is_some() {
         Some(state.registry_writes.lock().await)
     } else {
         None
+    };
+    let pooled = match pool_item {
+        Some(item) => match state.hub.check_pool_definition(conn_id, &item, &params) {
+            Ok(()) => Some((item, params.clone())),
+            Err(refused) => return (Err(refused), None),
+        },
+        None => None,
+    };
+    let pooled = |result: Result<Value, RpcError>| {
+        if result.is_ok()
+            && let Some((item, definition)) = pooled
+        {
+            state.hub.record_pool_definition(conn_id, item, definition);
+        }
+        result
     };
     match spec.method {
         Method::HostHello => (handle_hello(state, session, params).await, None),
@@ -1418,20 +1453,28 @@ async fn handle_request(
         Method::RegistryRegisterProvider => (handle_register_provider(state, params).await, None),
         Method::RegistryRegisterPricing => (handle_register_pricing(state, params), None),
         Method::RegistryRegisterSkill => (handle_register_skill(state, params).await, None),
-        Method::RegistryRegisterTool => (handle_register_tool(state, session, params).await, None),
+        Method::RegistryRegisterTool => (
+            pooled(handle_register_tool(state, session, params).await),
+            None,
+        ),
         Method::RegistryRegisterMount => (handle_register_mount(state, params).await, None),
         Method::RegistryRegisterPlugin => (handle_register_plugin(state, params).await, None),
         Method::RegistryLoadWasmPlugin => (
             crate::wasm::handle_load_wasm_plugin(state, params).await,
             None,
         ),
-        Method::RegistryRegisterTemplate => {
-            (handle_register_template(state, conn_id, params).await, None)
-        }
-        Method::TemplateUpsert => (handle_upsert_template(state, conn_id, params).await, None),
-        Method::RegistryRegisterHooks => {
-            (handle_register_hooks(state, conn_id, params).await, None)
-        }
+        Method::RegistryRegisterTemplate => (
+            pooled(handle_register_template(state, conn_id, params).await),
+            None,
+        ),
+        Method::TemplateUpsert => (
+            pooled(handle_upsert_template(state, conn_id, params).await),
+            None,
+        ),
+        Method::RegistryRegisterHooks => (
+            pooled(handle_register_hooks(state, conn_id, params).await),
+            None,
+        ),
         Method::RegistryList => (handle_registry_list(state, session, params).await, None),
         Method::InstancePrewarm => (handle_prewarm(state, params).await, None),
         Method::InstanceDispatch => handle_dispatch(state, session, principal, params).await,
@@ -1541,6 +1584,8 @@ struct HelloParams {
     #[serde(default)]
     takeover: bool,
     #[serde(default)]
+    pool: Option<String>,
+    #[serde(default)]
     capabilities: ClientCapabilities,
     #[serde(default)]
     proactive_cursors: HashMap<String, u64>,
@@ -1635,11 +1680,28 @@ async fn handle_hello(
             "'scope' is for 'client' and 'observer' connections; a host serves every session",
         ));
     }
+    let pool = match p.pool {
+        Some(_) if requested != PeerRole::Host => {
+            return Err(RpcError::invalid_params(
+                "'pool' is for 'host' connections; a client or observer joins no pool",
+            ));
+        }
+        Some(name) if name.trim().is_empty() || name.len() > 128 => {
+            return Err(RpcError::invalid_params(
+                "'pool' must be a non-empty name of at most 128 bytes",
+            ));
+        }
+        other => other,
+    };
+    let host_id = pool.clone().unwrap_or(p.host_id);
     let role = match requested {
         PeerRole::Host => {
+            let cursors = match &pool {
+                Some(name) if state.hub.is_live_pool(name) => HashMap::new(),
+                _ => p.proactive_cursors,
+            };
             let rewinds =
-                accepted_proactive_cursors(state, p.proactive_cursors, p.event_log.as_deref())
-                    .await?;
+                accepted_proactive_cursors(state, cursors, p.event_log.as_deref()).await?;
             let deliveries: Vec<_> = rewinds
                 .into_iter()
                 .map(|(template_id, cursor)| {
@@ -1648,11 +1710,21 @@ async fn handle_hello(
                     (delivery, cursor)
                 })
                 .collect();
-            if let Err(error) = state
-                .hub
-                .promote_host_peer(session.conn_id, p.host_id.clone(), p.takeover)
-                .await
-            {
+            let promoted = match &pool {
+                Some(name) => {
+                    state
+                        .hub
+                        .promote_pool_member(session.conn_id, name, p.takeover)
+                        .await
+                }
+                None => {
+                    state
+                        .hub
+                        .promote_host_peer(session.conn_id, host_id.clone(), p.takeover)
+                        .await
+                }
+            };
+            if let Err(error) = promoted {
                 for (delivery, cursor) in &deliveries {
                     delivery.cancel_rewind(session.conn_id, *cursor);
                 }
@@ -1699,7 +1771,7 @@ async fn handle_hello(
         "protocol_version": negotiated,
         "server_protocol_version": PROTOCOL_VERSION,
         "min_protocol_version": MIN_PROTOCOL_VERSION,
-        "host_id": p.host_id,
+        "host_id": host_id,
         "role": role,
         "conn_id": session.conn_id,
         "daemon_boot_id": state.runtime.boot_id(),
@@ -1720,9 +1792,13 @@ async fn handle_hello(
             "proactive": true,
             "subagents": true,
             "watch": true,
+            "host_pool": true,
             "roles": ["host", "client", "observer"],
         },
     });
+    if let Some(pool) = pool {
+        reply["pool"] = json!(pool);
+    }
     if session.speaks("0.16") {
         reply["capabilities"]["principal"] = json!(true);
         reply["capabilities"]["scope"] = json!(true);
@@ -1761,6 +1837,7 @@ async fn handle_daemon_stats(
         "uptime_ms": state.started_at.elapsed().as_millis() as u64,
         "connected_peers": state.hub.connected_peer_count().await,
         "callback_peer_id": state.hub.callback_peer_id().await,
+        "host_pools": state.hub.pool_stats(),
         "resident_instances": state.runtime.resident_count().await,
         "active_turns": state.runtime.active_turn_count().await,
         "active_subagents": state.runtime.active_subagent_count(),
@@ -8031,6 +8108,7 @@ mod tests {
             closed: Arc::new(AtomicBool::new(false)),
             opt_out_notifications: Arc::new(RwLock::new(HashSet::new())),
             protocol_version: Arc::new(StdMutex::new(PROTOCOL_VERSION.into())),
+            load: None,
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let huge = json!({ "blob": "A".repeat(MAX_FRAME_BYTES + 16) });

@@ -682,6 +682,7 @@ class BorrilClient:
         auth_token: Optional[str] = None,
         tls_ca_file: Optional[str | Path] = None,
         tls_server_name: Optional[str] = None,
+        pool: Optional[str] = None,
     ) -> None:
         """Creates a client that is not connected yet.
 
@@ -699,7 +700,9 @@ class BorrilClient:
             takeover: Join as a host alongside an active host connection
                 instead of failing the handshake. This connection becomes the
                 default host for callbacks; the earlier host keeps its role and
-                its registrations until it disconnects.
+                its registrations until it disconnects. With `pool`, the
+                definitions this connection registers replace the pool's, for
+                a rolling deploy.
             ordered_requests: Handle daemon requests one at a time, in order.
             opt_out_notifications: Notification names sent to the daemon in
                 the handshake as ones this client does not want.
@@ -742,11 +745,26 @@ class BorrilClient:
                 authorities.
             tls_server_name: The name the daemon's certificate must carry.
                 `None` uses the host of `address`.
+            pool: Join the host pool of this name as a host, beside the
+                other worker processes of the same app. The daemon sends each
+                tool call, gate, hook and reply callback to one live member,
+                the one with the fewest calls in flight, and refuses a member
+                whose tools, agents or hooks differ from the pool's. The pool
+                name is the connection's host name.
 
         Raises:
-            ValueError: `address` is not `HOST:PORT`, or asks for plaintext
-                to an address that is not loopback.
+            ValueError: `address` is not `HOST:PORT`, asks for plaintext to an
+                address that is not loopback, or `pool` is empty or given with
+                a role other than `"host"`.
         """
+        if pool is not None:
+            if not pool.strip():
+                raise ValueError("pool must be a non-empty name")
+            if role not in (None, "host"):
+                raise ValueError(f"a pool member is a host, not a {role!r}")
+            role = "host"
+            host_id = pool
+        self.pool = pool
         self._tcp: Optional[_TcpTarget] = (
             _parse_tcp_address(address) if address is not None else None
         )
@@ -942,6 +960,7 @@ class BorrilClient:
         ordered_requests: bool = False,
         trusted_daemon_uid: Optional[int] = None,
         scope: Optional[Mapping[str, Any]] = None,
+        pool: Optional[str] = None,
     ) -> "BorrilClient":
         """Creates a client that connects to a running `borrild` Unix socket.
 
@@ -960,7 +979,9 @@ class BorrilClient:
             takeover: Join as a host alongside an active host connection
                 instead of failing the handshake. This connection becomes the
                 default host for callbacks; the earlier host keeps its role and
-                its registrations until it disconnects.
+                its registrations until it disconnects. With `pool`, the
+                definitions this connection registers replace the pool's, for
+                a rolling deploy.
             label: The name the daemon shows other terminals for this
                 connection, such as the `by` of an answer it sends.
             auto_reconnect: Reconnect after a lost socket. A host, or a client
@@ -985,11 +1006,15 @@ class BorrilClient:
                 `{"keys": [...]}` or `{"key_prefix": "..."}`. The daemon
                 refuses every request that names a session outside it and
                 lists only sessions inside it. `None` reaches every session.
+            pool: Join the host pool of this name as a host, beside the
+                other worker processes of the same app. See `BorrilClient`.
 
         Returns:
             A client that is not connected yet.
 
         Raises:
+            ValueError: `pool` is empty or given with a role other than
+                `"host"`.
             PermissionError: At connect time, when the socket or the daemon
                 process belongs to a uid other than the trusted one.
             RuntimeError: At connect time, when no socket path was given and
@@ -1000,6 +1025,7 @@ class BorrilClient:
             host_id=host_id,
             role=role,
             takeover=takeover,
+            pool=pool,
             label=label,
             auto_reconnect=auto_reconnect,
             max_reconnect_attempts=max_reconnect_attempts,
@@ -1030,6 +1056,7 @@ class BorrilClient:
         stream_idle_timeout: Optional[float] = 120.0,
         ordered_requests: bool = False,
         scope: Optional[Mapping[str, Any]] = None,
+        pool: Optional[str] = None,
     ) -> "BorrilClient":
         """Creates a client that connects to a `borrild` TCP listener.
 
@@ -1054,7 +1081,9 @@ class BorrilClient:
                 when tools, templates, hooks or other definitions were added
                 to the client, else `"observer"`.
             takeover: Join as a host alongside an active host connection
-                instead of failing the handshake.
+                instead of failing the handshake. With `pool`, the definitions
+                this connection registers replace the pool's, for a rolling
+                deploy.
             label: The name the daemon shows other terminals for this
                 connection.
             auto_reconnect: Reconnect after a lost connection, as
@@ -1069,13 +1098,16 @@ class BorrilClient:
             ordered_requests: Handle daemon requests one at a time, in order.
             scope: The sessions this connection may reach, as
                 `{"keys": [...]}` or `{"key_prefix": "..."}`.
+            pool: Join the host pool of this name as a host, beside the
+                other worker processes of the same app. See `BorrilClient`.
 
         Returns:
             A client that is not connected yet.
 
         Raises:
-            ValueError: `address` is not `HOST:PORT`, or asks for plaintext
-                to an address that is not loopback.
+            ValueError: `address` is not `HOST:PORT`, asks for plaintext to an
+                address that is not loopback, or `pool` is empty or given with
+                a role other than `"host"`.
             BorrilRpcError: At connect time, code `-32004` when the daemon
                 refuses the token.
             ssl.SSLError: At connect time, when the daemon's certificate is
@@ -1104,6 +1136,7 @@ class BorrilClient:
             stream_idle_timeout=stream_idle_timeout,
             ordered_requests=ordered_requests,
             scope=scope,
+            pool=pool,
         )
 
     def acting_as(self, principal: str) -> "BorrilClient":
@@ -1724,6 +1757,8 @@ class BorrilClient:
                 hello_params["label"] = self.label
             if self.scope is not None:
                 hello_params["scope"] = self.scope
+            if self.pool is not None:
+                hello_params["pool"] = self.pool
             if self.role == "host" and self._proactive_cursors:
                 hello_params["proactive_cursors"] = dict(self._proactive_cursors)
                 hello_params["event_log"] = self._event_log
@@ -1735,6 +1770,11 @@ class BorrilClient:
                 raise ConnectionError(
                     f"borrild did not confirm the scope {self.scope!r}; refusing to "
                     "connect without it"
+                )
+            if self.pool is not None and hello.get("pool") != self.pool:
+                raise ConnectionError(
+                    f"borrild did not confirm the host pool {self.pool!r}; it "
+                    "predates host pools, so upgrade it to run several hosts"
                 )
 
             if self.role == "host":

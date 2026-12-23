@@ -125,6 +125,7 @@ Catalog data, model roles, model switching, compaction and idle compaction.
 One owner with many terminals, the JSON-RPC protocol, the Python and TypeScript SDKs, and live versus durable events.
 
 - [One owner, many terminals](protocol.md#one-owner-many-terminals)
+- [Worker processes host an agent together only as a named pool](protocol.md#worker-processes-host-an-agent-together-only-as-a-named-pool)
 - [One protocol, thin SDKs](protocol.md#one-protocol-thin-sdks)
 - [The TypeScript SDK mirrors the Python SDK, and CI checks it](protocol.md#the-typescript-sdk-mirrors-the-python-sdk-and-ci-checks-it)
 - [TypeScript tools state a schema](protocol.md#typescript-tools-state-a-schema)

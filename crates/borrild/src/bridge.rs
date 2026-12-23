@@ -1,3 +1,4 @@
+use crate::pool::{HostPools, PoolItem, PoolLoad};
 use crate::wire::{RpcError, WireFrame};
 use async_trait::async_trait;
 use borril_kernel::{
@@ -12,7 +13,7 @@ use borril_runtime::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -111,6 +112,7 @@ pub struct PeerConnection {
     pub closed: Arc<AtomicBool>,
     pub opt_out_notifications: Arc<RwLock<HashSet<String>>>,
     pub protocol_version: Arc<StdMutex<String>>,
+    pub(crate) load: Option<Arc<PoolLoad>>,
 }
 
 impl PeerConnection {
@@ -151,6 +153,7 @@ fn shape_event_for_peer(conn: &PeerConnection, mut params: Value) -> Value {
 struct PendingCallback {
     conn_id: u64,
     sender: oneshot::Sender<Result<Value, RpcError>>,
+    _load: Option<Arc<PoolLoad>>,
 }
 
 struct HeartbeatEntry {
@@ -173,6 +176,7 @@ pub struct PeerRpcHub {
     template_tool_owners: RwLock<HashMap<String, TemplateToolOwners>>,
     gate_owners: RwLock<HashMap<String, OwnerRef>>,
     hooks: RwLock<HashMap<HookOwnerKey, OwnerHookRegistration>>,
+    pools: Arc<StdMutex<HostPools>>,
     #[doc(hidden)]
     pub hook_owner_pause: TestPause,
 }
@@ -240,8 +244,13 @@ impl PeerRpcHub {
             template_tool_owners: RwLock::new(HashMap::new()),
             gate_owners: RwLock::new(HashMap::new()),
             hooks: RwLock::new(HashMap::new()),
+            pools: Arc::new(StdMutex::new(HostPools::default())),
             hook_owner_pause: TestPause::default(),
         }
+    }
+
+    fn pools(&self) -> std::sync::MutexGuard<'_, HostPools> {
+        self.pools.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn alloc_conn_id(&self) -> u64 {
@@ -264,20 +273,116 @@ impl PeerRpcHub {
         host_id: String,
         takeover: bool,
     ) -> Result<(), RpcError> {
+        self.promote(conn_id, host_id, takeover, None).await
+    }
+
+    /// Makes the connection a member of host pool `pool`, beside the pool's other members.
+    ///
+    /// Fails with a conflict while a host outside the pool is live, unless `takeover` is
+    /// set; `takeover` also lets the member's definitions replace the pool's.
+    pub async fn promote_pool_member(
+        &self,
+        conn_id: u64,
+        pool: &str,
+        takeover: bool,
+    ) -> Result<(), RpcError> {
+        self.promote(conn_id, pool.to_string(), takeover, Some(pool))
+            .await
+    }
+
+    async fn promote(
+        &self,
+        conn_id: u64,
+        host_id: String,
+        takeover: bool,
+        pool: Option<&str>,
+    ) -> Result<(), RpcError> {
         let peers = self.peers.read().await;
         if !peers.contains_key(&conn_id) {
             return Err(RpcError::host_disconnected());
         }
         let mut hosts = self.host_peers.write().await;
-        let other_live_host = hosts.keys().any(|&cid| cid != conn_id);
-        if other_live_host && !takeover {
-            return Err(RpcError::conflict(
-                "another host connection is already active; pass takeover: true or connect with role: 'observer'",
-            ));
+        {
+            let mut pools = self.pools();
+            let mut others = hosts.keys().copied().filter(|&cid| cid != conn_id);
+            match pool {
+                Some(name) => {
+                    if others.any(|cid| pools.pool_of(cid) != Some(name)) && !takeover {
+                        return Err(RpcError::conflict(format!(
+                            "another host connection outside host pool '{name}' is already \
+                             active; stop it first, or join with takeover: true"
+                        )));
+                    }
+                    pools.join(conn_id, name.to_string(), takeover);
+                }
+                None => {
+                    if pools.is_live_pool(&host_id) {
+                        return Err(RpcError::conflict(format!(
+                            "host_id '{host_id}' names a live host pool; join it with \
+                             pool: '{host_id}'"
+                        )));
+                    }
+                    if others.next().is_some() && !takeover {
+                        return Err(RpcError::conflict(
+                            "another host connection is already active; pass takeover: true or connect with role: 'observer'",
+                        ));
+                    }
+                }
+            }
         }
         hosts.insert(conn_id, host_id);
         *self.callback_peer_id.write().await = Some(conn_id);
         Ok(())
+    }
+
+    /// Whether host pool `pool` has a live member.
+    pub fn is_live_pool(&self, pool: &str) -> bool {
+        self.pools().is_live_pool(pool)
+    }
+
+    /// Whether the connection is a host pool member.
+    pub fn in_pool(&self, conn_id: u64) -> bool {
+        self.pools().pool_of(conn_id).is_some()
+    }
+
+    /// Refuses a pool member's definition that differs from the one its pool runs.
+    pub fn check_pool_definition(
+        &self,
+        conn_id: u64,
+        item: &PoolItem,
+        definition: &Value,
+    ) -> Result<(), RpcError> {
+        self.pools().check(conn_id, item, definition)
+    }
+
+    /// Records a definition a pool member registered.
+    pub fn record_pool_definition(&self, conn_id: u64, item: PoolItem, definition: Value) {
+        self.pools().record(conn_id, item, definition);
+    }
+
+    /// The host pools, their members and each member's registration digest.
+    pub fn pool_stats(&self) -> Value {
+        self.pools().stats()
+    }
+
+    async fn pool_peer(&self, pool: &str, needs: &[PoolItem]) -> Result<PeerConnection, RpcError> {
+        let peers = self.peers.read().await;
+        let live: BTreeSet<u64> = peers
+            .iter()
+            .filter(|(_, conn)| !conn.closed.load(Ordering::Acquire))
+            .map(|(&cid, _)| cid)
+            .collect();
+        let chosen = self
+            .pools()
+            .choose(pool, &live, needs)
+            .ok_or_else(RpcError::host_disconnected)?;
+        let load = Arc::new(PoolLoad::new(self.pools.clone(), chosen));
+        let mut peer = peers
+            .get(&chosen)
+            .cloned()
+            .ok_or_else(RpcError::host_disconnected)?;
+        peer.load = Some(load);
+        Ok(peer)
     }
 
     pub async fn promote_callback_peer(&self, conn_id: u64) {
@@ -343,8 +448,9 @@ impl PeerRpcHub {
         template_id: &str,
     ) -> Result<PeerConnection, RpcError> {
         let owner = self.template_owners.read().await.get(template_id).cloned();
+        let needs = [PoolItem::Template(template_id.to_string())];
         if let Some(owner) = owner
-            && let Ok(peer) = self.resolve_owner_peer(&owner).await
+            && let Ok(peer) = self.resolve_owner_peer(&owner, &needs).await
         {
             return Ok(peer);
         }
@@ -362,7 +468,9 @@ impl PeerRpcHub {
             .await
             .get(template_id)
             .cloned()?;
-        self.resolve_owner_peer(&owner).await.ok()
+        self.resolve_owner_peer(&owner, &[PoolItem::Template(template_id.to_string())])
+            .await
+            .ok()
     }
 
     pub async fn record_gate_owner(&self, gate_key: String, owner: OwnerRef) {
@@ -458,6 +566,7 @@ impl PeerRpcHub {
             }
         }
 
+        self.pools().leave(conn_id);
         let detached_host = {
             let mut hosts = self.host_peers.write().await;
             let detached = hosts.remove(&conn_id);
@@ -659,7 +768,14 @@ impl PeerRpcHub {
         });
     }
 
-    async fn resolve_owner_peer(&self, owner: &OwnerRef) -> Result<PeerConnection, RpcError> {
+    async fn resolve_owner_peer(
+        &self,
+        owner: &OwnerRef,
+        needs: &[PoolItem],
+    ) -> Result<PeerConnection, RpcError> {
+        if self.is_live_pool(&owner.host_id) {
+            return self.pool_peer(&owner.host_id, needs).await;
+        }
         let peers = self.peers.read().await;
         if let Some(conn) = peers.get(&owner.conn_id)
             && !conn.closed.load(Ordering::Acquire)
@@ -695,13 +811,20 @@ impl PeerRpcHub {
                 .and_then(|owners| owners.get(tool_name))
                 .cloned()
         };
-        if let Some(owner) = owner {
-            return self.resolve_owner_peer(&owner).await;
-        }
-        if let Some(owner) = self.tool_owners.read().await.get(tool_name).cloned() {
-            return self.resolve_owner_peer(&owner).await;
-        }
-        self.resolve_default_host_peer().await
+        let owner = match owner {
+            Some(owner) => Some(owner),
+            None => self.tool_owners.read().await.get(tool_name).cloned(),
+        };
+        let Some(owner) = owner else {
+            return self.resolve_default_host_peer().await;
+        };
+        let tool = PoolItem::Tool(tool_name.to_string());
+        let needs = if self.pools().has_definition(&owner.host_id, &tool) {
+            tool
+        } else {
+            PoolItem::Template(template_id.to_string())
+        };
+        self.resolve_owner_peer(&owner, &[needs]).await
     }
 
     pub async fn resolve_gate_peer(
@@ -710,11 +833,12 @@ impl PeerRpcHub {
         port_id: &str,
     ) -> Result<PeerConnection, RpcError> {
         let gate_key = format!("{template_id}:{port_id}");
+        let needs = [PoolItem::Template(template_id.to_string())];
         if let Some(owner) = self.gate_owners.read().await.get(&gate_key).cloned() {
-            return self.resolve_owner_peer(&owner).await;
+            return self.resolve_owner_peer(&owner, &needs).await;
         }
         if let Some(owner) = self.template_owners.read().await.get(template_id).cloned() {
-            return self.resolve_owner_peer(&owner).await;
+            return self.resolve_owner_peer(&owner, &needs).await;
         }
         self.resolve_default_host_peer().await
     }
@@ -770,6 +894,10 @@ impl PeerRpcHub {
             .read()
             .await
             .ok_or_else(RpcError::host_disconnected)?;
+        let pool = self.pools().pool_of(cb_conn_id).map(str::to_string);
+        if let Some(pool) = pool {
+            return self.pool_peer(&pool, &[]).await;
+        }
         self.peers
             .read()
             .await
@@ -780,7 +908,7 @@ impl PeerRpcHub {
 
     pub async fn call_peer_with_deadline(
         &self,
-        peer: PeerConnection,
+        mut peer: PeerConnection,
         method: impl Into<String>,
         params: Value,
         deadline: Instant,
@@ -808,6 +936,7 @@ impl PeerRpcHub {
                 PendingCallback {
                     conn_id: peer.conn_id,
                     sender: tx,
+                    _load: peer.load.take(),
                 },
             );
         }
@@ -829,24 +958,6 @@ impl PeerRpcHub {
                 ))
             }
         }
-    }
-
-    pub async fn call_host(
-        &self,
-        method: impl Into<String>,
-        params: Value,
-    ) -> Result<
-        (
-            String,
-            PeerConnection,
-            oneshot::Receiver<Result<Value, RpcError>>,
-        ),
-        RpcError,
-    > {
-        let peer = self.resolve_default_host_peer().await?;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        self.call_peer_with_deadline(peer, method, params, deadline)
-            .await
     }
 
     pub fn cancel_pending(&self, rpc_id: &str) {
@@ -1455,7 +1566,11 @@ impl RemoteHostHooks {
         let timeout_ms = reg.timeout_ms_for(hook_name);
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
-        let peer = match self.hub.resolve_owner_peer(&owner).await {
+        let peer = match self
+            .hub
+            .resolve_owner_peer(&owner, &[PoolItem::Hooks])
+            .await
+        {
             Ok(p) => p,
             Err(e) => {
                 return HookInvocationOutcome::Failed {
@@ -1710,6 +1825,7 @@ mod tests {
             closed: Arc::new(AtomicBool::new(false)),
             opt_out_notifications: Arc::new(RwLock::new(HashSet::new())),
             protocol_version: Arc::new(StdMutex::new(crate::wire::PROTOCOL_VERSION.into())),
+            load: None,
         }
     }
 

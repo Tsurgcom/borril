@@ -228,6 +228,18 @@ One process at a time registers agents with a daemon. Usually the old version of
 
 - Stop the old process before you start the new one.
 - Run one process that owns the agent, and connect the others as [workers](/docs/guides/web-apps#workers).
+- Or let every worker host the agent by giving them the same `pool` name; see [Every worker as a host](/docs/guides/web-apps#every-worker-as-a-host).
+
+### Pool member refused
+
+```text
+Borril RPC error -32005: this host's agent 'support' differs from the one host pool 'web' runs: tools: +refund. Run the same release in every member, or join with takeover: true to replace the pool's definitions in a rolling deploy
+```
+
+A worker joined a host pool with tools, agents or hooks other than the ones the pool's live workers registered, usually a worker of an old or new release during a deploy. The message names what differs, and the error's `data` lists it under `differences`. The refused worker gets no calls.
+
+- Run the same release in every worker.
+- For a rolling deploy, start the new release's workers with `takeover`; see [Deployment](/docs/guides/deployment).
 
 ### No socket path
 

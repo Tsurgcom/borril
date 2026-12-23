@@ -307,7 +307,7 @@ async def worker() -> None:
 ```
 
 - The instance ID is `"<name>:<session key>"`. Port `"chat"` is the Python default.
-- Only one host connection per daemon; another host fails with RPC `-32005`. Use `role="client"` (send, answer) or `role="observer"` (read, watch). With `gunicorn -w N`, run one tool-host process with the `Agent` and let every worker open one `role="client"` connection.
+- Only one host connection per daemon unless hosts join a pool; another host fails with RPC `-32005`. Use `role="client"` (send, answer) or `role="observer"` (read, watch). With `gunicorn -w N`, either give every worker the same `Agent(..., socket=... or address=..., pool="web")` (calls go to the member with the fewest in flight; a member with different tools, agents or hooks is refused with `-32005` naming the difference; a rolling deploy passes `client=BorrilClient.connect_uds(..., pool="web", takeover=True)`), or run one tool-host process with the `Agent` and let every worker open one `role="client"` connection. `daemon_stats()["host_pools"]` lists members and their registration digests.
 - Across containers or machines, the daemon runs with `--listen 0.0.0.0:7443 --tls-cert … --tls-key … --auth-token-file …`; the app passes `Agent(..., address="borrild:7443", auth_token=..., tls_ca_file=...)` or uses `BorrilClient.connect_tcp("borrild:7443", role="client", tls_ca_file=...)`. The token defaults to `BORRIL_AUTH_TOKEN`; a wrong one fails the handshake with `-32004`. `tcp://HOST:PORT` is plaintext, loopback only.
 - The socket and the daemon must belong to the app's own Unix user, or to the one named with `trusted_daemon_uid=`; the SDK refuses others.
 - `BorrilClient.connect_uds(...)` returns an unconnected client: use `async with` or `await client.connect()`.

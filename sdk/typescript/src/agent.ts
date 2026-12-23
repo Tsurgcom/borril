@@ -1905,6 +1905,16 @@ export interface AgentOptions<Output = unknown> {
   /** Host name reported to the daemon. Defaults to `"borril-agent"`. */
   hostId?: string;
   /**
+   * Join the host pool of this name, so that every worker process of a web app (`node:cluster`,
+   * several pods) hosts the agent on one daemon reached through `socket` or `address`. The daemon
+   * sends each tool call, gate, hook and reply callback to one live member, the one with the fewest
+   * calls in flight, and refuses a member whose tools, agents or hooks differ from the pool's. A
+   * call held by a member that exits fails as with one host; new calls go to the others. Left out,
+   * this is the only host. For a rolling deploy, pass a `BorrilClient` connected with `pool` and
+   * `takeover: true` as `client`.
+   */
+  pool?: string | null;
+  /**
    * How the agent keeps time: scheduling tools, message stamps, the default time zone, a
    * turn budget and proactive wakes. Left out, the defaults apply: stamps on, UTC, no
    * scheduling tools. With `new TimeSettings({ proactive: new Proactive({ ... }) })`
@@ -2066,6 +2076,7 @@ const AGENT_NAMES: OptionNames<AgentOptions> = {
   reconnectTimeoutMs: true,
   streamIdleTimeoutMs: true,
   hostId: true,
+  pool: true,
   time: true,
   sandbox: true,
   daemonArgs: true,
@@ -2354,7 +2365,8 @@ export class Agent<Output = unknown> implements AsyncDisposable {
    *   name; a plugin is listed twice; `name` holds a character other than an ASCII
    *   letter, digit, `_` or `-`;
    *   `name` is missing with a database file, `socket` or `client`; `profile` names no
-   *   profile; `codingSecretPaths` holds an empty pattern; or a database file,
+   *   profile; `codingSecretPaths` holds an empty pattern; `pool` is empty or given without
+   *   `socket` or `address`; or a database file,
    *   `borrildBin`, `otelFile`, `sandbox`, `daemonArgs`, `codingSecretPaths` or
    *   `profile` is given with `socket` or `client`, whose daemon was configured by
    *   whoever started it.
@@ -2383,6 +2395,11 @@ export class Agent<Output = unknown> implements AsyncDisposable {
       address === null
     ) {
       throw new BorrilValueError("authToken and tlsCaFile go with address");
+    }
+    if ((options.pool ?? null) !== null && socket === null && address === null) {
+      throw new BorrilValueError(
+        "pool goes with socket or address; pass pool to the BorrilClient given as client",
+      );
     }
     const shared = client !== null || socket !== null || address !== null;
     if (
@@ -2490,6 +2507,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
         role: "host",
         reconnectTimeoutMs: options.reconnectTimeoutMs ?? 30_000,
         trustedDaemonUid: options.trustedDaemonUid,
+        pool: options.pool,
       });
     } else if (address !== null) {
       this.client = BorrilClient.connectTcp(address, {
@@ -2498,6 +2516,7 @@ export class Agent<Output = unknown> implements AsyncDisposable {
         reconnectTimeoutMs: options.reconnectTimeoutMs ?? 30_000,
         authToken: options.authToken,
         tlsCaFile: options.tlsCaFile,
+        pool: options.pool,
       });
     } else {
       this.client = BorrilClient.local(db, {

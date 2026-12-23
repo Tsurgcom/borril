@@ -193,7 +193,8 @@ Send `host.hello` as the first request on a connection:
 | `role` | string | `"host"` | `host`, `client` or `observer`. See [Roles](#roles). |
 | `observer` | boolean | — | Older form of `role`: `true` means `observer`. `role` wins. |
 | `label` | string | — | A name other clients see for your answers and messages, such as `"left terminal"`. Control characters are removed and it is cut to 64 characters. |
-| `takeover` | boolean | `false` | Join alongside a live host connection instead of failing with `-32005`. See [Roles](#roles). |
+| `takeover` | boolean | `false` | Join alongside a live host connection instead of failing with `-32005`. With `pool`, replace the pool's definitions. See [Roles](#roles). |
+| `pool` | string | — | For a host: join the [host pool](#host-pools) of this name, at most 128 bytes. It becomes the connection's `host_id`. On a client or observer, or empty, it fails with `-32602`. |
 | `scope` | object | — | From `0.16`, for a `client` or `observer`: the sessions this connection may reach, `{"keys": ["…"]}` with at least one non-empty key, or a non-empty `{"key_prefix": "…"}`. See [Scope](#scope). Below `0.16`, on a host, or empty, it fails with `-32602`. |
 | `capabilities.ordered_requests` | boolean | `false` | Handle your requests one at a time, in the order sent. |
 | `capabilities.opt_out_notifications` | list of strings | `[]` | Notification methods you never want. |
@@ -224,7 +225,7 @@ Send `host.hello` as the first request on a connection:
     "subscribe": true, "event_seq": true, "host_cancel": true, "ordered_requests": true,
     "opt_out_notifications": true, "template_upsert": true, "fail_closed_hooks": true,
     "ownership_routing": true, "stdio": true, "schedules": true, "proactive": true,
-    "subagents": true, "watch": true, "roles": ["host", "client", "observer"]
+    "subagents": true, "watch": true, "host_pool": true, "roles": ["host", "client", "observer"]
   }
 }
 ```
@@ -233,7 +234,7 @@ Send `host.hello` as the first request on a connection:
 | --- | --- |
 | `protocol_version` | The negotiated version. |
 | `server_protocol_version`, `min_protocol_version` | The daemon's range. |
-| `host_id` | Your `host_id`, echoed. |
+| `host_id` | Your `host_id`, echoed, or the pool name for a pool member. |
 | `role` | The role you got. |
 | `conn_id` | This connection's number. |
 | `daemon_boot_id` | Changes every time the daemon starts. |
@@ -242,6 +243,7 @@ Send `host.hello` as the first request on a connection:
 | `max_inflight_requests` | Requests this connection may have running at once; as many again may queue. |
 | `capabilities` | Features of this daemon. |
 | `scope` | The `scope` you asked for, echoed. Refuse to go on when it is missing. |
+| `pool` | The `pool` you joined, echoed. A daemon without host pools leaves it out, so refuse to go on when it is missing. |
 
 A version mismatch fails `host.hello` with `-32002`. See [Versioning](#versioning) for how the version is chosen and what it changes.
 
@@ -261,6 +263,17 @@ A `host.hello` with role `host` while another host connection is live fails with
 
 - The new connection joins as a host and becomes the default host for callbacks that have no recorded owner.
 - The earlier host keeps its role until it disconnects, and the tools and hooks it registered still run on it.
+- A host whose `host_id` is the name of a live host pool fails with `-32005`, with or without `takeover`.
+
+### Host pools
+
+Hosts that pass the same `pool` in `host.hello` serve the same agents together, such as the worker processes of a web app. A pool member joins while every other live host is a member of the same pool. A host outside the pool, a member of another pool, or a member while a host outside the pool is live fails with `-32005`, unless it passes `takeover`.
+
+- **Routing.** Each `host.invoke_tool`, `host.invoke_gate` and `host.invoke_hook` request, and each pass of proactive and scheduled notifications, goes to one live member: among the members that registered the definition it needs as the pool holds it, the one with the fewest requests in flight, taking turns among ties. The reply is accepted only from that connection.
+- **Failover.** A request held by a member that disconnects fails with `-32001` ("host peer disconnected before completing callback") and is never sent to another member. Later requests go to the others.
+- **Definitions.** `registry.register_tool` (by `name`), `registry.register_template` and `template.upsert` (by `id`) and `registry.register_hooks` from a member are compared with the same definition other live members hold. One that differs fails with `-32005`, `data` `{"pool", "definition", "differences"}`, a message naming the differing fields, tool names or hook names, such as `tools: +refund`, and the member gets no more requests. A member with `takeover` replaces the pool's definitions instead, and members holding the old ones get no requests that need them. A member that alone holds a definition may change it.
+- **Proactive cursors.** A member's `proactive_cursors` replay only when no other member of its pool is live, since a sibling may already have received the events after them.
+- When the last member leaves, the pool forgets its definitions.
 
 ## Scope
 
@@ -410,14 +423,14 @@ No params. `daemon.stats` returns the same.
 {
   "status": "ok", "profile": "development", "version": "0.3.0", "protocol_version": "0.18",
   "daemon_boot_id": "d43423c4-…", "pid": 412932, "uptime_ms": 1,
-  "connected_peers": 1, "callback_peer_id": 1, "resident_instances": 0, "active_turns": 0,
+  "connected_peers": 1, "callback_peer_id": 1, "host_pools": [], "resident_instances": 0, "active_turns": 0,
   "active_subagents": 0, "pending_host_callbacks": 0, "max_inflight_requests": 64,
   "reaped_orphans": [], "active_hooks": [],
   "registered_counts": { "providers": 0, "skills": 0, "tools": 0, "mounts": 0, "templates": 0, "pricing": 123, "hooks": 0 }
 }
 ```
 
-`status` is `"ok"`, or `"draining"` while the daemon shuts down. `max_inflight_requests` is the per-connection request limit. `reaped_orphans` is empty before `host.hello`.
+`status` is `"ok"`, or `"draining"` while the daemon shuts down. `max_inflight_requests` is the per-connection request limit. `reaped_orphans` is empty before `host.hello`. `host_pools` lists each live [host pool](#host-pools) as `{"name", "members"}`, each member as `{"conn_id", "takeover", "refused", "registration_digest", "stale_definitions", "calls_in_flight"}`: members that registered the same definitions have the same `registration_digest`, and `stale_definitions` names those a takeover replaced.
 
 ### `daemon.stats`
 
@@ -1183,7 +1196,7 @@ If the host connection closes while callbacks are pending, they fail with `-3200
 | `-32002` | Validation | The request is understood but refused: a bad value, an unknown agent, a role that may not call the method, or an unsupported version. |
 | `-32003` | Response too large | The response would exceed 16 MiB. |
 | `-32004` | Unauthorized | A method before `host.hello`, a role above what the socket allows, or a TCP connection without the right `auth_token`. |
-| `-32005` | Conflict | Another host is live and `takeover` was not set. |
+| `-32005` | Conflict | Another host is live and `takeover` was not set, or a host pool member's definition differs from the pool's. |
 | `-32006` | Timeout | A callback to the host timed out. |
 | `-32007` | Daily spend limit | The user reached their daily spend cap. `data` holds the spend. |
 | `-32008` | Confirmation required | A model switch needs a person's confirmation. `data` holds the dialog. |
