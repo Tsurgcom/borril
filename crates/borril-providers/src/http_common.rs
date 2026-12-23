@@ -22,6 +22,11 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_IDLE_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The longest a request waits for the body of an error response.
+pub const ERROR_BODY_TIMEOUT: Duration = Duration::from_secs(5);
+/// The most bytes read from the body of an error response.
+pub const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HttpTransportConfig {
     pub connect_timeout: Duration,
@@ -201,6 +206,12 @@ pub trait SseDialectHandler: Send + 'static {
 
     fn current_usage(&self) -> TokenUsage;
 
+    /// Called when the server closes the stream cleanly before a terminal event. A dialect
+    /// that already has the whole reply pushes its terminal event to `out` and finishes.
+    fn on_end_of_stream(&mut self, _out: &mut Vec<ProviderEvent>) -> StreamControl {
+        StreamControl::Continue
+    }
+
     fn on_terminal(&mut self, _completed_ok: bool) {}
 }
 
@@ -262,41 +273,46 @@ pub fn drive_sse_stream<H: SseDialectHandler>(
             }};
         }
 
+        macro_rules! deliver_pending {
+            ($ctrl:expr) => {{
+                let ctrl = $ctrl;
+                for ev in pending.drain(..) {
+                    if is_terminal_event(&ev) {
+                        if terminal_emitted {
+                            continue;
+                        }
+                        terminal_emitted = true;
+                        let _ = tx.send(ev).await;
+                    } else if !send_ev_cancellable(&tx, &cancel, ev).await {
+                        if cancel.is_cancelled() {
+                            emit_aborted!();
+                        }
+                        handler.on_terminal(false);
+                        return;
+                    }
+                }
+                if let StreamControl::Finished { completed_ok } = ctrl {
+                    if !terminal_emitted {
+                        let _ = tx
+                            .send(ProviderEvent::Error(ProviderError::TransientNetwork {
+                                detail: "stream handler finished without emitting terminal event"
+                                    .into(),
+                            }))
+                            .await;
+                        handler.on_terminal(false);
+                    } else {
+                        handler.on_terminal(completed_ok);
+                    }
+                    return;
+                }
+            }};
+        }
+
         macro_rules! process_sse_events {
             ($events:expr) => {
                 for sse in $events {
                     pending.clear();
-                    let ctrl = handler.handle_event(sse, &mut pending);
-                    for ev in pending.drain(..) {
-                        if is_terminal_event(&ev) {
-                            if terminal_emitted {
-                                continue;
-                            }
-                            terminal_emitted = true;
-                            let _ = tx.send(ev).await;
-                        } else if !send_ev_cancellable(&tx, &cancel, ev).await {
-                            if cancel.is_cancelled() {
-                                emit_aborted!();
-                            }
-                            handler.on_terminal(false);
-                            return;
-                        }
-                    }
-                    if let StreamControl::Finished { completed_ok } = ctrl {
-                        if !terminal_emitted {
-                            let _ = tx
-                                .send(ProviderEvent::Error(ProviderError::TransientNetwork {
-                                    detail:
-                                        "stream handler finished without emitting terminal event"
-                                            .into(),
-                                }))
-                                .await;
-                            handler.on_terminal(false);
-                        } else {
-                            handler.on_terminal(completed_ok);
-                        }
-                        return;
-                    }
+                    deliver_pending!(handler.handle_event(sse, &mut pending));
                 }
             };
         }
@@ -342,6 +358,8 @@ pub fn drive_sse_stream<H: SseDialectHandler>(
 
         let tail = parser.finish();
         process_sse_events!(tail);
+        pending.clear();
+        deliver_pending!(handler.on_end_of_stream(&mut pending));
 
         emit_error!(ProviderError::TransientNetwork {
             detail: "stream ended before terminal event".into(),
@@ -391,6 +409,12 @@ pub async fn send_post_json(
     }
 }
 
+/// Reads the body of an error response, giving up after [`ERROR_BODY_TIMEOUT`] or
+/// [`MAX_ERROR_BODY_BYTES`] and returning what arrived until then.
+///
+/// # Errors
+///
+/// Returns [`ProviderError::TransientNetwork`] when `cancel` fires first.
 pub async fn read_error_body(
     resp: reqwest::Response,
     cancel: &CancellationToken,
@@ -402,8 +426,20 @@ pub async fn read_error_body(
                 detail: "cancelled reading error body".into(),
             })
         }
-        text = resp.text() => Ok(text.unwrap_or_default()),
+        body = read_body_prefix(resp) => Ok(String::from_utf8_lossy(&body).into_owned()),
     }
+}
+
+async fn read_body_prefix(mut resp: reqwest::Response) -> Vec<u8> {
+    let deadline = tokio::time::Instant::now() + ERROR_BODY_TIMEOUT;
+    let mut body = Vec::new();
+    while body.len() < MAX_ERROR_BODY_BYTES
+        && let Ok(Ok(Some(chunk))) = tokio::time::timeout_at(deadline, resp.chunk()).await
+    {
+        body.extend_from_slice(&chunk);
+    }
+    body.truncate(MAX_ERROR_BODY_BYTES);
+    body
 }
 
 pub(crate) async fn response_error_parts(
@@ -644,8 +680,8 @@ pub fn prepare_image_block(media_type: &str, data_or_url: &str, max_bytes: usize
         };
     }
 
-    let raw_b64 = if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
-        match trimmed[5..].split_once(',') {
+    let raw_b64 = if let Some(rest) = strip_data_scheme(trimmed) {
+        match rest.split_once(',') {
             Some((meta, payload)) if meta.to_ascii_lowercase().ends_with(";base64") => {
                 payload.trim()
             }
@@ -811,14 +847,17 @@ pub fn prepare_audio_block(media_type: &str, data_or_url: &str, max_bytes: usize
 
 pub fn strip_data_url_base64(data: &str) -> &str {
     let trimmed = data.trim();
-    if trimmed.len() >= 5
-        && trimmed[..5].eq_ignore_ascii_case("data:")
-        && let Some((meta, payload)) = trimmed[5..].split_once(',')
+    if let Some((meta, payload)) = strip_data_scheme(trimmed).and_then(|rest| rest.split_once(','))
         && meta.to_ascii_lowercase().ends_with(";base64")
     {
         return payload.trim();
     }
     trimmed
+}
+
+fn strip_data_scheme(data: &str) -> Option<&str> {
+    let (scheme, rest) = data.split_at_checked("data:".len())?;
+    scheme.eq_ignore_ascii_case("data:").then_some(rest)
 }
 
 pub fn insert_header_pairs(headers: &mut HeaderMap, pairs: &[(String, String)]) {

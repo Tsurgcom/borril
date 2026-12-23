@@ -218,7 +218,7 @@ All adapters honour the usual proxy environment variables.
 | `base_url` | `https://api.anthropic.com` |
 | `api_key` | the key given |
 | `api_version` | the catalog's `api_version` option, `2026-10-21` |
-| `max_tokens` | `64_000` |
+| `max_tokens` | `64_000`; a request never asks for more than the `max_output_tokens` of a model in the catalog |
 | `extra_headers` | none |
 | `extra_body` | empty; fields merged into every request body, except `model`, `messages` and `stream` |
 | `transport` | `HttpTransportConfig::default()` |

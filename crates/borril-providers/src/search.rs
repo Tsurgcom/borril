@@ -6,6 +6,7 @@ use crate::http_common::{
 use borril_kernel::TokenUsage;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 /// A web search for the provider's own search tool to run, outside any conversation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,17 +55,29 @@ pub(crate) async fn post_json(
     headers: &reqwest::header::HeaderMap,
     body: &Value,
     cancel: &tokio_util::sync::CancellationToken,
+    timeout: Duration,
 ) -> Result<Value, crate::ProviderError> {
-    let resp = send_post_json_checked(client, url, headers, body, cancel, None).await?;
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => Err(crate::ProviderError::TransientNetwork {
-            detail: "cancelled reading the search response".into(),
-        }),
-        body = resp.json::<Value>() => body.map_err(|e| crate::ProviderError::TransientNetwork {
-            detail: format!("reading the search response: {e}"),
-        }),
-    }
+    let search = async {
+        let resp = send_post_json_checked(client, url, headers, body, cancel, None).await?;
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(crate::ProviderError::TransientNetwork {
+                detail: "cancelled reading the search response".into(),
+            }),
+            body = resp.json::<Value>() => body.map_err(|e| {
+                crate::ProviderError::TransientNetwork {
+                    detail: format!("reading the search response: {e}"),
+                }
+            }),
+        }
+    };
+    tokio::time::timeout(timeout, search)
+        .await
+        .unwrap_or_else(|_| {
+            Err(crate::ProviderError::TransientNetwork {
+                detail: format!("no search response after {}ms", timeout.as_millis()),
+            })
+        })
 }
 
 pub(crate) fn search_prompt(query: &str) -> String {

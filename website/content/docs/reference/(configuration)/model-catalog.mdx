@@ -166,7 +166,7 @@ The production profile refuses to register an agent whose model is unknown, or t
 | `idle_compaction_ttl_secs` | all | — | Compact an idle conversation before its cache would expire after this many seconds. |
 | `utility_model` | all | — | A cheaper model of the same provider that Borril suggests for side work, such as summaries, when it costs less than the main model. |
 | `api_version` | `anthropic_messages` | — | The `anthropic-version` header. |
-| `max_tokens` | `anthropic_messages`, `openai_chat` | — | Output tokens to request when the model sets none. |
+| `max_tokens` | `anthropic_messages`, `openai_chat` | — | Output tokens to request. `anthropic_messages` asks for 64,000 when unset, and never for more than the `max_output_tokens` of a model in the catalog. |
 | `stateful_continuation` | `openai_responses` | `true` | Continue from the previous response on the server instead of resending the conversation. Set `false` for stateless proxies. |
 | `max_output_tokens` | `openai_responses` | — | Output tokens to request. |
 | `strict_tools` | `openai_responses` | — | Force `strict` tool schema mode on or off for every tool sent to this provider. |

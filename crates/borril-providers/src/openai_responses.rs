@@ -167,7 +167,9 @@ impl ModelProvider for OpenAiResponsesProvider {
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         let url = endpoint_url(&self.config.base_url, "/responses");
         let body = crate::search::openai_body(&request);
-        let reply = crate::search::post_json(&self.client, &url, &headers, &body, &cancel).await?;
+        let timeout = self.config.transport.response_header_timeout;
+        let reply =
+            crate::search::post_json(&self.client, &url, &headers, &body, &cancel, timeout).await?;
         Ok(crate::search::parse_openai(&reply))
     }
 

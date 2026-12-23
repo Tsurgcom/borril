@@ -31,6 +31,8 @@ pub const ANTHROPIC_MAX_IMAGE_BASE64_BYTES: usize = 10_000_000;
 
 const ANTHROPIC_MAX_IMAGE_BYTES: usize = ANTHROPIC_MAX_IMAGE_BASE64_BYTES / 4 * 3;
 
+const DEFAULT_MAX_TOKENS: u32 = 64_000;
+
 #[derive(Clone)]
 pub struct AnthropicConfig {
     pub id: String,
@@ -91,7 +93,7 @@ impl AnthropicConfig {
             base_url,
             api_key: api_key.into(),
             api_version,
-            max_tokens: 64_000,
+            max_tokens: DEFAULT_MAX_TOKENS,
             extra_headers: Vec::new(),
             transport: HttpTransportConfig::default(),
             strict_tools: None,
@@ -186,7 +188,9 @@ impl ModelProvider for AnthropicMessagesProvider {
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
         let url = endpoint_url(&self.config.base_url, "/v1/messages");
         let body = crate::search::anthropic_body(&request);
-        let reply = crate::search::post_json(&self.client, &url, &headers, &body, &cancel).await?;
+        let timeout = self.config.transport.response_header_timeout;
+        let reply =
+            crate::search::post_json(&self.client, &url, &headers, &body, &cancel, timeout).await?;
         Ok(crate::search::parse_anthropic(&reply))
     }
 
@@ -240,11 +244,16 @@ impl AnthropicSession {
         let model_info = self
             .catalog
             .resolve_model(Some(&self.config.id), &self.session_cfg.model);
+        let configured = self.config.max_tokens;
+        let limit_applies = model_info.known || configured == DEFAULT_MAX_TOKENS;
+        let allowed = if limit_applies && model_info.max_output_tokens > 0 {
+            configured.min(model_info.max_output_tokens)
+        } else {
+            configured
+        };
         let max_tokens = overrides
             .max_output_tokens
-            .map_or(self.config.max_tokens, |cap| {
-                cap.min(self.config.max_tokens)
-            });
+            .map_or(allowed, |cap| cap.min(allowed));
         let mut body = build_anthropic_request_body_with_model(
             &self.session_cfg.model,
             max_tokens,

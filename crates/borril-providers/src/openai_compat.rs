@@ -904,6 +904,7 @@ struct OpenAiToolAccumulator {
 struct OpenAiCompatStreamHandler {
     usage: TokenUsage,
     stop_reason: StopReason,
+    saw_finish_reason: bool,
     saw_tool_calls: bool,
     saw_refusal: bool,
     tools: BTreeMap<usize, OpenAiToolAccumulator>,
@@ -920,6 +921,7 @@ impl Default for OpenAiCompatStreamHandler {
         Self {
             usage: TokenUsage::default(),
             stop_reason: StopReason::EndTurn,
+            saw_finish_reason: false,
             saw_tool_calls: false,
             saw_refusal: false,
             tools: BTreeMap::new(),
@@ -972,6 +974,23 @@ impl OpenAiCompatStreamHandler {
         self.next_synthetic_index += 1;
         self.last_tool_index = Some(idx);
         idx
+    }
+
+    fn complete(&mut self, out: &mut Vec<ProviderEvent>) -> StreamControl {
+        self.flush_reasoning_block(out);
+        self.flush_pending_tools(out);
+        let stop_reason = if self.stop_reason == StopReason::EndTurn && self.saw_tool_calls {
+            StopReason::ToolUse
+        } else if self.stop_reason == StopReason::EndTurn && self.saw_refusal {
+            StopReason::ContentFilter
+        } else {
+            self.stop_reason
+        };
+        out.push(ProviderEvent::Completed {
+            stop_reason,
+            usage: self.usage,
+        });
+        StreamControl::Finished { completed_ok: true }
     }
 
     fn flush_reasoning_block(&mut self, out: &mut Vec<ProviderEvent>) {
@@ -1072,30 +1091,25 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
         self.usage
     }
 
+    fn on_end_of_stream(&mut self, out: &mut Vec<ProviderEvent>) -> StreamControl {
+        if self.saw_finish_reason {
+            self.complete(out)
+        } else {
+            StreamControl::Continue
+        }
+    }
+
     fn handle_event(&mut self, ev: SseEvent, out: &mut Vec<ProviderEvent>) -> StreamControl {
         let trimmed = ev.data.trim();
         if trimmed == "[DONE]" {
-            self.flush_reasoning_block(out);
-            self.flush_pending_tools(out);
-            let final_stop = if self.stop_reason == StopReason::EndTurn && self.saw_tool_calls {
-                StopReason::ToolUse
-            } else if self.stop_reason == StopReason::EndTurn && self.saw_refusal {
-                StopReason::ContentFilter
-            } else {
-                self.stop_reason
-            };
-            out.push(ProviderEvent::Completed {
-                stop_reason: final_stop,
-                usage: self.usage,
-            });
-            return StreamControl::Finished { completed_ok: true };
+            return self.complete(out);
         }
 
         let Ok(json_val) = serde_json::from_str::<Value>(trimmed) else {
             return StreamControl::Continue;
         };
 
-        if let Some(err_obj) = json_val.get("error") {
+        if let Some(err_obj) = json_val.get("error").filter(|e| !e.is_null()) {
             let msg = err_obj
                 .get("message")
                 .and_then(Value::as_str)
@@ -1244,6 +1258,7 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
                     completed_ok: false,
                 };
             }
+            self.saw_finish_reason = true;
             self.stop_reason = match fr {
                 "stop" => {
                     if self.saw_tool_calls {

@@ -5,8 +5,9 @@ use borril_kernel::{
 };
 use borril_providers::anthropic::build_anthropic_request_body;
 use borril_providers::http_common::{
-    HttpTransportConfig, MAX_IMAGE_BYTES, PreparedImage, prepare_image_block, render_layer1_system,
-    render_layer2_epoch,
+    ERROR_BODY_TIMEOUT, HttpTransportConfig, MAX_ERROR_BODY_BYTES, MAX_IMAGE_BYTES, PreparedImage,
+    prepare_image_block, read_error_body, render_layer1_system, render_layer2_epoch,
+    strip_data_url_base64,
 };
 use borril_providers::openai_compat::{
     build_openai_compat_request_body, build_openai_compat_request_body_with_model,
@@ -14,8 +15,9 @@ use borril_providers::openai_compat::{
 use borril_providers::openai_responses::build_openai_responses_request_body;
 use borril_providers::{
     AnthropicConfig, AnthropicMessagesProvider, CacheRetention, ModelCatalog, ModelProvider,
-    OpenAiCompatConfig, OpenAiCompatProvider, OpenAiResponsesConfig, OpenAiResponsesProvider,
-    ProviderError, ProviderEvent, ProviderRequestOverrides, SessionConfig, build_provider,
+    NativeSearchRequest, OpenAiCompatConfig, OpenAiCompatProvider, OpenAiResponsesConfig,
+    OpenAiResponsesProvider, ProviderError, ProviderEvent, ProviderRequestOverrides, SessionConfig,
+    build_provider,
 };
 use futures::StreamExt;
 use serde_json::{Map, Value, json};
@@ -2799,6 +2801,293 @@ async fn anthropic_schema_enforcement_failure_is_a_retryable_error() {
     )));
     assert!(matches!(evs.last(), Some(ProviderEvent::Error(e)) if e.is_retryable()));
     assert_eq!(count_terminal_events(&evs), 1);
+}
+
+#[test]
+fn attachment_data_starting_with_multibyte_text_never_panics() {
+    for data in ["€€€", "dat€", "data€,x", "🦀🦀"] {
+        assert!(matches!(
+            prepare_image_block("image/png", data, MAX_IMAGE_BYTES),
+            PreparedImage::OmittedPlaceholder(_)
+        ));
+        assert_eq!(strip_data_url_base64(data), data);
+        let mut req = sample_projected_request();
+        req.layer3_messages = vec![ProjectedMessage {
+            seq: 1,
+            role: ProjectedRole::User,
+            blocks: vec![
+                ProjectedBlock::Image {
+                    media_type: "image/png".into(),
+                    data_or_url: data.into(),
+                },
+                ProjectedBlock::Audio {
+                    media_type: "audio/wav".into(),
+                    data_or_url: data.into(),
+                },
+                ProjectedBlock::Document {
+                    media_type: "application/pdf".into(),
+                    data_or_url: data.into(),
+                    filename: None,
+                },
+            ],
+            repair_id: None,
+        }];
+        let session = SessionConfig {
+            model: "gpt-5.5".into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::Standard,
+        };
+        build_anthropic_request_body("claude-opus-5-6", 4096, CacheRetention::None, &req);
+        build_openai_responses_request_body(
+            &OpenAiResponsesConfig::new("sk-test"),
+            &session,
+            &req,
+            None,
+            0,
+        );
+        build_openai_compat_request_body(&OpenAiCompatConfig::openai("sk-test"), &session, &req);
+    }
+}
+
+#[tokio::test]
+async fn an_error_response_whose_body_stalls_still_ends_with_its_status() {
+    let stalled = |status: &str| MockResponse {
+        hold_open: Some(Duration::from_secs(60)),
+        ..MockResponse::plain(format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n{{\"error\":"
+        ))
+    };
+    let (ant_url, _, ant_server) =
+        spawn_mock_http_server_with_opts(vec![stalled("529 Overloaded")]).await;
+    let (resp_url, _, resp_server) =
+        spawn_mock_http_server_with_opts(vec![stalled("401 Unauthorized")]).await;
+    let mut ant_cfg = AnthropicConfig::new("sk-test");
+    ant_cfg.base_url = ant_url;
+    let anthropic = AnthropicMessagesProvider::new(ant_cfg);
+    let mut resp_cfg = OpenAiResponsesConfig::new("sk-test");
+    resp_cfg.base_url = resp_url;
+    let responses = OpenAiResponsesProvider::new(resp_cfg);
+    let (overloaded, refused) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(
+            open_error(&anthropic, "claude-opus-5-6"),
+            open_error(&responses, "gpt-5.5")
+        )
+    })
+    .await
+    .expect("a stalled error body must not hang the request");
+    assert!(overloaded.is_overloaded(), "{overloaded:?}");
+    assert!(
+        matches!(refused, ProviderError::AuthFatal { .. }),
+        "{refused:?}"
+    );
+    ant_server.abort();
+    resp_server.abort();
+}
+
+async fn open_error(provider: &dyn ModelProvider, model: &str) -> ProviderError {
+    let mut session = provider
+        .open_session(SessionConfig {
+            model: model.into(),
+            prompt_cache_key: None,
+            cache_retention: CacheRetention::None,
+        })
+        .await
+        .unwrap();
+    match session
+        .stream(sample_projected_request(), CancellationToken::new())
+        .await
+    {
+        Err(e) => e,
+        Ok(stream) => match stream.collect::<Vec<_>>().await.pop() {
+            Some(ProviderEvent::Error(e)) => e,
+            other => panic!("expected an error, got {other:?}"),
+        },
+    }
+}
+
+#[tokio::test]
+async fn an_endless_error_body_is_read_only_up_to_the_limit() {
+    let mock = MockResponse {
+        hold_open: Some(Duration::from_secs(60)),
+        ..MockResponse::plain(format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: 100000000\r\n\r\n{}",
+            "x".repeat(MAX_ERROR_BODY_BYTES * 2)
+        ))
+    };
+    let (base_url, _, server) = spawn_mock_http_server_with_opts(vec![mock]).await;
+    let response = reqwest::Client::new()
+        .post(&base_url)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    let body = read_error_body(response, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(body.len(), MAX_ERROR_BODY_BYTES);
+    assert!(started.elapsed() < ERROR_BODY_TIMEOUT);
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_web_search_whose_reply_stalls_times_out_on_both_providers() {
+    let stalled = || MockResponse {
+        hold_open: Some(Duration::from_secs(60)),
+        ..MockResponse::plain(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 5000\r\n\r\n{",
+        )
+    };
+    let transport = HttpTransportConfig {
+        response_header_timeout: Duration::from_millis(300),
+        ..Default::default()
+    };
+    let (ant_url, _, ant_server) = spawn_mock_http_server_with_opts(vec![stalled()]).await;
+    let (resp_url, _, resp_server) = spawn_mock_http_server_with_opts(vec![stalled()]).await;
+    let mut ant_cfg = AnthropicConfig::new("sk-test");
+    ant_cfg.base_url = ant_url;
+    ant_cfg.transport = transport;
+    let mut resp_cfg = OpenAiResponsesConfig::new("sk-test");
+    resp_cfg.base_url = resp_url;
+    resp_cfg.transport = transport;
+    let providers: [(Box<dyn ModelProvider>, &str); 2] = [
+        (
+            Box::new(AnthropicMessagesProvider::new(ant_cfg)),
+            "claude-opus-5-6",
+        ),
+        (Box::new(OpenAiResponsesProvider::new(resp_cfg)), "gpt-5.5"),
+    ];
+    for (provider, model) in providers {
+        let request = NativeSearchRequest {
+            model: model.into(),
+            query: "crab".into(),
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            max_output_tokens: 100,
+        };
+        let refused = tokio::time::timeout(
+            Duration::from_secs(10),
+            provider.web_search(request, CancellationToken::new()),
+        )
+        .await
+        .expect("a stalled search must end")
+        .unwrap_err();
+        assert!(
+            matches!(refused, ProviderError::TransientNetwork { .. }),
+            "{refused:?}"
+        );
+    }
+    ant_server.abort();
+    resp_server.abort();
+}
+
+#[tokio::test]
+async fn compat_completes_after_a_finish_reason_without_done_and_ignores_a_null_error() {
+    let text = concat!(
+        "data: {\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"All of it\"}}]}\n\n",
+        "data: {\"error\":null,\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: {\"error\":null,\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3}}\n\n"
+    );
+    let call = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"check\",\"arguments\":\"{}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+    );
+    let failed = "data: {\"error\":{\"message\":\"model crashed\"}}\n\n";
+    let cut_off = MockResponse::plain(format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\r\n{text}",
+        text.len() + 50
+    ));
+    let (base_url, _seen, server) = spawn_mock_http_server(vec![
+        MockResponse::sse_200(text),
+        MockResponse::sse_200(call),
+        MockResponse::sse_200(failed),
+        cut_off,
+    ])
+    .await;
+    let mut cfg = OpenAiCompatConfig::openai("sk-test");
+    cfg.base_url = base_url;
+    let provider = OpenAiCompatProvider::new(cfg);
+
+    let evs = collect_stream(&provider, "gpt-5.5").await;
+    assert_eq!(count_terminal_events(&evs), 1);
+    assert!(
+        matches!(
+            evs.last(),
+            Some(ProviderEvent::Completed { stop_reason: StopReason::EndTurn, usage })
+                if usage.output_tokens == 3
+        ),
+        "{evs:?}"
+    );
+
+    let evs = collect_stream(&provider, "gpt-5.5").await;
+    assert_eq!(count_terminal_events(&evs), 1);
+    let ready = evs
+        .iter()
+        .filter(|e| matches!(e, ProviderEvent::ToolCallReady { .. }))
+        .count();
+    assert_eq!(ready, 1);
+    assert!(matches!(
+        evs.last(),
+        Some(ProviderEvent::Completed {
+            stop_reason: StopReason::ToolUse,
+            ..
+        })
+    ));
+
+    let evs = collect_stream(&provider, "gpt-5.5").await;
+    assert!(matches!(evs.last(), Some(ProviderEvent::Error(_))));
+
+    let evs = collect_stream(&provider, "gpt-5.5").await;
+    assert_eq!(count_terminal_events(&evs), 1);
+    assert!(
+        matches!(evs.last(), Some(ProviderEvent::Error(_))),
+        "a dropped connection is not a complete reply"
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn anthropic_never_asks_for_more_output_than_the_model_allows() {
+    let done = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    let (base_url, seen, server) =
+        spawn_mock_http_server((0..6).map(|_| MockResponse::sse_200(done)).collect()).await;
+    let catalog = ModelCatalog::with_builtin_defaults();
+    catalog
+        .merge_json_str(
+            r#"{"providers": {"gateway": {"models": {"small": {"max_output_tokens": 8192}}}}}"#,
+        )
+        .unwrap();
+    let provider = |max_tokens: Option<u32>| {
+        let mut cfg = AnthropicConfig::new("sk-test");
+        cfg.id = "gateway".into();
+        cfg.base_url = base_url.clone();
+        cfg.max_tokens = max_tokens.unwrap_or(cfg.max_tokens);
+        AnthropicMessagesProvider::with_catalog(cfg, catalog.clone())
+    };
+    let plain = ProviderRequestOverrides::default();
+    let capped = ProviderRequestOverrides {
+        max_output_tokens: Some(512),
+        ..Default::default()
+    };
+    for (max_tokens, model, overrides) in [
+        (None, "small", &plain),
+        (Some(32_000), "small", &plain),
+        (None, "small", &capped),
+        (None, "unlisted", &plain),
+        (Some(32_000), "unlisted", &plain),
+        (None, "claude-opus-5-6", &plain),
+    ] {
+        let provider = provider(max_tokens);
+        stream_once(&provider, model, CacheRetention::None, overrides).await;
+    }
+    server.await.unwrap();
+    let sent: Vec<u64> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|body| body["max_tokens"].as_u64().unwrap())
+        .collect();
+    assert_eq!(sent, [8_192, 8_192, 512, 16_384, 32_000, 64_000]);
 }
 
 #[tokio::test]
