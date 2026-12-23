@@ -58,6 +58,7 @@ Memory is limited. Limit build concurrency (for example `CARGO_BUILD_JOBS=2` or 
 | The Wasm guest ABI, example or probe | the `wasm32-unknown-unknown` build line from the CI list, then regenerate the fixtures in `crates/borril-plugins/tests/fixtures/` |
 | `website/` | `bun run types:check` and `bun run lint` in `website/` |
 | A shell script | the matching `shellcheck` line from the CI list |
+| A workflow | the `actionlint` line from the CI list |
 
 - **Goldens and snapshots.** Rerun the owning test with `BORRIL_BLESS=1`, then review the diff before keeping it.
 - **Where tests go.** `borril-kernel`, `borril-runtime`, `borril-plugins`, `borril-agent` and `borrild` keep their integration tests as modules of one binary, `tests/it/main.rs`: add a new file there as a module, not a new `tests/*.rs` binary. The only separate binaries are `crates/borril-cli/tests/agents.rs`, `crates/borril-providers/tests/providers_http_e2e.rs`, `crates/borril-eval/tests/regression_suite.rs` and `crates/borril-runtime/tests/postgres_writes.rs` (which measures server-wide WAL and must not share a process with other Postgres tests).
@@ -90,6 +91,7 @@ uv run --locked --project sdk/python python -m unittest discover -s sdk/python/t
 ./.github/scripts/check-versions.sh
 uvx --from shellcheck-py==0.12.0.1 shellcheck -s sh scripts/install.sh scripts/uninstall.sh
 uvx --from shellcheck-py==0.12.0.1 shellcheck .github/scripts/*.sh
+uvx --from actionlint-py==1.7.12.25 actionlint
 ```
 
 ## Changes that span files

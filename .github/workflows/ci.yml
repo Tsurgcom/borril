@@ -22,14 +22,15 @@ env:
 
 jobs:
   website:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master' || github.event_name == 'pull_request' && !github.event.repository.private
     uses: ./.github/workflows/website.yml
     with:
       artifact: website-${{ github.sha }}
 
   versions:
-    name: Versions agree
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    name: Versions and scripts
+    if: github.event_name != 'pull_request' || !github.event.repository.private
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       - name: Checkout repository
@@ -45,34 +46,29 @@ jobs:
         with:
           version: "0.12.5"
 
+      - name: Check the workflows with actionlint
+        run: uvx --from actionlint-py==1.7.12.25 actionlint
+
       - name: Check the install scripts with shellcheck
         run: |
           uvx --from shellcheck-py==0.12.0.1 shellcheck -s sh scripts/install.sh scripts/uninstall.sh
           uvx --from shellcheck-py==0.12.0.1 shellcheck .github/scripts/*.sh
 
-  borril-ci:
-    name: Borril Rust, Python & TypeScript CI
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+  lint:
+    name: Lint and types
+    if: github.event_name != 'pull_request' || !github.event.repository.private
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
     timeout-minutes: 60
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           clean: false
 
-      - name: Remove leftovers from earlier runs, keeping the build cache
-        run: git clean -ffdx -e /target/
-
-      - name: Keep the build cache under 40 GB
-        run: |
-          if [ -d target ] && [ "$(du -s --block-size=1G target | cut -f1)" -ge 40 ]; then
-            rm -rf target
-          fi
-
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Prepare the runner
+        uses: ./.github/actions/rust-job
         with:
+          cache-key: lint
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
 
@@ -83,9 +79,9 @@ jobs:
           enable-cache: true
           cache-dependency-glob: sdk/python/uv.lock
 
-      - name: Setup Python 3.12 and 3.10
+      - name: Setup Python 3.12
         run: |
-          uv python install 3.12 3.10
+          uv python install 3.12
           dirname "$(uv python find 3.12)" >> "$GITHUB_PATH"
 
       - name: Check Rust formatting
@@ -96,6 +92,9 @@ jobs:
 
       - name: Check Rust lint with Postgres
         run: cargo clippy --locked --workspace --all-targets --features borril-runtime/postgres,borrild/postgres -- -D warnings
+
+      - name: Build WebAssembly plugin crates
+        run: cargo build --locked --target wasm32-unknown-unknown -p borril-plugin-guest -p unit-convert -p borril-plugin-probe
 
       - name: Check Python formatting and lint
         run: |
@@ -108,11 +107,89 @@ jobs:
           --config-file sdk/python/pyproject.toml
           sdk/python/borril sdk/python/examples
 
-      - name: Build WebAssembly plugin crates
-        run: cargo build --locked --target wasm32-unknown-unknown -p borril-plugin-guest -p unit-convert -p borril-plugin-probe
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install the TypeScript SDK's development tools
+        working-directory: sdk/typescript
+        run: npm ci --no-audit --no-fund
+
+      - name: Check TypeScript types, formatting and lint
+        working-directory: sdk/typescript
+        run: |
+          npm run check
+          npm run lint
+
+      - name: Check the TypeScript SDK covers the Python SDK
+        working-directory: sdk/typescript
+        run: node scripts/check-parity.ts
+
+  rust:
+    name: Rust tests
+    if: github.event_name != 'pull_request' || !github.event.repository.private
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          clean: false
+
+      - name: Prepare the runner
+        uses: ./.github/actions/rust-job
+        with:
+          cache-key: rust
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.12.5"
+          enable-cache: true
+          cache-dependency-glob: sdk/python/uv.lock
+
+      - name: Setup Python 3.12
+        run: |
+          uv python install 3.12
+          dirname "$(uv python find 3.12)" >> "$GITHUB_PATH"
 
       - name: Run cargo test
         run: cargo test --locked --workspace
+
+      - name: Report disk usage
+        if: always()
+        run: |
+          df -h .
+          du -sh target 2>/dev/null || true
+
+  sdks:
+    name: Python and TypeScript tests
+    if: github.event_name != 'pull_request' || !github.event.repository.private
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          clean: false
+
+      - name: Prepare the runner
+        uses: ./.github/actions/rust-job
+        with:
+          cache-key: sdks
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.12.5"
+          enable-cache: true
+          cache-dependency-glob: sdk/python/uv.lock
+
+      - name: Setup Python 3.12 and 3.10
+        run: |
+          uv python install 3.12 3.10
+          dirname "$(uv python find 3.12)" >> "$GITHUB_PATH"
 
       - name: Build borrild and borril
         run: cargo build --locked --bin borrild --bin borril
@@ -136,19 +213,9 @@ jobs:
         working-directory: sdk/typescript
         run: npm ci --no-audit --no-fund
 
-      - name: Check TypeScript types, formatting and lint
-        working-directory: sdk/typescript
-        run: |
-          npm run check
-          npm run lint
-
       - name: Build the TypeScript SDK
         working-directory: sdk/typescript
         run: npm run build
-
-      - name: Check the TypeScript SDK covers the Python SDK
-        working-directory: sdk/typescript
-        run: node scripts/check-parity.ts
 
       - name: Run TypeScript SDK tests
         working-directory: sdk/typescript
@@ -163,15 +230,9 @@ jobs:
         working-directory: sdk/typescript
         run: npm test
 
-      - name: Report disk usage
-        if: always()
-        run: |
-          df -h .
-          du -sh target 2>/dev/null || true
-
   macos:
     name: macOS (${{ matrix.arch }})
-    if: github.event.repository.private == false
+    if: ${{ !github.event.repository.private }}
     strategy:
       fail-fast: false
       matrix:
@@ -236,7 +297,8 @@ jobs:
 
   postgres:
     name: Postgres store tests
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    if: github.event_name != 'pull_request' || !github.event.repository.private
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
     timeout-minutes: 60
     env:
       POSTGRES_CONTAINER: borril-postgres-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
@@ -246,8 +308,10 @@ jobs:
         with:
           clean: false
 
-      - name: Setup Rust stable
-        uses: dtolnay/rust-toolchain@stable
+      - name: Prepare the runner
+        uses: ./.github/actions/rust-job
+        with:
+          cache-key: postgres
 
       - name: Start PostgreSQL
         run: |
@@ -284,8 +348,8 @@ jobs:
 
   image:
     name: Image build (amd64)
-    if: github.event_name == 'pull_request'
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    if: github.event_name == 'pull_request' && !github.event.repository.private
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
     timeout-minutes: 90
     steps:
       - name: Checkout repository
@@ -316,7 +380,8 @@ jobs:
 
   deploy-config:
     name: Deployment config checks
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    if: github.event_name != 'pull_request' || !github.event.repository.private
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - name: Checkout repository

@@ -1,0 +1,57 @@
+name: Rust job setup
+description: Prepare a runner for a job that compiles Rust. A GitHub-hosted runner gets free disk space, bubblewrap and a cargo cache; Borril's own runner keeps its target directory between runs. Check out the repository first with clean set to false.
+
+inputs:
+  components:
+    description: Extra rustup components
+    required: false
+    default: ""
+  targets:
+    description: Extra rustup targets
+    required: false
+    default: ""
+  cache-key:
+    description: Name of the cargo cache on GitHub-hosted runners
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Remove leftovers from earlier runs, keeping the build cache
+      if: runner.environment == 'self-hosted'
+      shell: bash
+      run: |
+        git clean -ffdx -e /target/
+        if [ -d target ] && [ "$(du -s --block-size=1G target | cut -f1)" -ge 40 ]; then
+          rm -rf target
+        fi
+
+    - name: Free disk space and allow the sandbox its user namespaces
+      if: runner.environment == 'github-hosted' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+        sudo apt-get update -q
+        sudo apt-get install -y -q --no-install-recommends bubblewrap
+        if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+        fi
+        bwrap --ro-bind / / --unshare-all true
+        {
+          echo CARGO_PROFILE_DEV_DEBUG=0
+          echo CARGO_PROFILE_TEST_DEBUG=0
+        } >> "$GITHUB_ENV"
+        df -h .
+
+    - name: Setup Rust stable
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: ${{ inputs.components }}
+        targets: ${{ inputs.targets }}
+
+    - name: Cache cargo builds
+      if: runner.environment == 'github-hosted'
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.cache-key }}
+        save-if: ${{ github.ref == 'refs/heads/master' }}

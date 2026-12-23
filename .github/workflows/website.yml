@@ -19,7 +19,7 @@ permissions:
 jobs:
   website:
     name: Website build
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
     defaults:
       run:
         working-directory: website

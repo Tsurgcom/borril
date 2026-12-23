@@ -24,7 +24,7 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'master' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
     outputs:
       sha: ${{ steps.name.outputs.sha }}
       short: ${{ steps.name.outputs.short }}
@@ -60,7 +60,7 @@ jobs:
     strategy:
       matrix:
         arch: [amd64, arm64]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
     timeout-minutes: 90
     steps:
       - name: Checkout the commit CI passed
@@ -100,7 +100,7 @@ jobs:
   image-manifest:
     name: Image manifest and signature
     needs: [gate, build]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
     permissions:
       contents: read
       packages: write
@@ -124,7 +124,7 @@ jobs:
     strategy:
       matrix:
         arch: [arm64, amd64]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
     timeout-minutes: 90
     steps:
       - name: Checkout the commit CI passed
@@ -142,7 +142,7 @@ jobs:
   github-release:
     name: GitHub pre-release
     needs: [gate, build, macos-binaries, image-manifest]
-    runs-on: [self-hosted, linux, x64, sheath, borril]
+    runs-on: ${{ github.event_name != 'pull_request' && github.event.repository.private && fromJSON('["self-hosted", "linux", "x64", "sheath", "borril"]') || 'ubuntu-24.04' }}
     permissions:
       contents: write
     steps:

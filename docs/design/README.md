@@ -163,3 +163,9 @@ The `borril-agent` crate and its extensions, commands, skills and hooks.
 - [`borril agent` is a coding agent defined in its own crate](agent.md#borril-agent-is-a-coding-agent-defined-in-its-own-crate)
 - [The agent loads commands, skills and hooks from the user and the project, and trusts only the user](agent.md#the-agent-loads-commands-skills-and-hooks-from-the-user-and-the-project-and-trusts-only-the-user)
 - [The agent cannot change the project's `.borril` folder, and the trust dialog flags hooks that run files outside it](agent.md#the-agent-cannot-change-the-projects-borril-folder-and-the-trust-dialog-flags-hooks-that-run-files-outside-it)
+
+## [CI and releases](ci.md)
+
+Which machines run which jobs.
+
+- [Pull requests never reach our own runners](ci.md#pull-requests-never-reach-our-own-runners)
