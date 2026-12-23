@@ -26,6 +26,7 @@ const needsDaemon = existsSync(BORRILD) ? false : "build borrild: cargo build --
 let staged: StagedExamples;
 
 before(async () => {
+  process.env.BORRILD_BIN = BORRILD;
   staged = await stageExamples();
 });
 
