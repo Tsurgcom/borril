@@ -5,11 +5,27 @@ build-backend = "uv_build"
 [project]
 name = "borril"
 version = "0.3.0"
-description = "Thin async Python SDK for the Borril embeddable AI agent core (stdio & local UDS)"
+description = "Embed durable AI agents in your Python application, with typed tools and sessions that survive restarts"
+readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
+keywords = ["agent", "ai", "llm", "mcp", "tools"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Typing :: Typed",
+]
 dependencies = []
+
+[project.urls]
+Homepage = "https://borril.com"
+Documentation = "https://borril.com/docs"
+Repository = "https://github.com/Tsurgcom/borril"
+Issues = "https://github.com/Tsurgcom/borril/issues"
 
 [dependency-groups]
 dev = ["mypy==2.5.0", "ruff==0.17.5"]
