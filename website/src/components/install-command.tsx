@@ -10,7 +10,7 @@ const script = `curl -fsSL ${siteUrl}/install.sh | sh`;
 const options = [
   { name: "curl", command: script },
   { name: "uv", command: `${script} -s -- --project .` },
-  { name: "npm", command: "npm install borril", soon: true },
+  { name: "npm", command: "npm install borril" },
 ];
 
 function CopyButton({ text }: { text: string }) {
@@ -46,7 +46,7 @@ export function InstallCommand({ className }: { className?: string }) {
         aria-label="Install with"
         className="flex border-b px-1 text-fd-muted-foreground"
       >
-        {options.map(({ name, soon }) => (
+        {options.map(({ name }) => (
           <Tabs.Tab
             key={name}
             value={name}
@@ -54,29 +54,19 @@ export function InstallCommand({ className }: { className?: string }) {
           >
             <span className="absolute inset-x-3 bottom-0 h-px group-data-active:bg-fd-primary" />
             {name}
-            {soon && (
-              <span className="text-xs font-normal text-fd-muted-foreground">
-                soon
-              </span>
-            )}
           </Tabs.Tab>
         ))}
       </Tabs.List>
-      {options.map(({ name, command, soon }) => (
+      {options.map(({ name, command }) => (
         <Tabs.Panel
           key={name}
           value={name}
           className="flex min-h-16 items-center gap-3 ps-4 pe-3"
         >
-          <code
-            className={cn(
-              "min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[0.9375rem] [scrollbar-width:none]",
-              soon && "text-fd-muted-foreground",
-            )}
-          >
+          <code className="min-w-0 flex-1 overflow-x-auto whitespace-nowrap font-mono text-[0.9375rem] [scrollbar-width:none]">
             {command}
           </code>
-          {!soon && <CopyButton text={command} />}
+          <CopyButton text={command} />
         </Tabs.Panel>
       ))}
     </Tabs.Root>

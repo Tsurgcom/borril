@@ -48,7 +48,7 @@ Use the homepage’s `max-w-7xl` content width and shared gutters. Pair one shor
 
 Panels on the homepage follow Fumadocs: `rounded-xl border bg-fd-card`, tabs with a thin teal underline, and header or footer strips divided by a rule. The components in [ui](src/components/ui) come from shadcn/ui and use the `fd-*` tokens. In the introduction, the left column and the benchmark panel start and end on the same lines.
 
-[InstallCommand](src/components/install-command.tsx) appears in the introduction and above the footer. Mark a command that does not work yet as coming soon and leave out its copy button.
+[InstallCommand](src/components/install-command.tsx) appears in the introduction and above the footer.
 
 ## Diagrams
 
