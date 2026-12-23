@@ -118,7 +118,9 @@ borril agents show [OPTIONS] <FILE|NAME>  --user <ID>  --db <PATH>  --python <PA
 borril agents history [OPTIONS] <FILE|NAME>  --user <ID>  --db <PATH>  --python <PATH>  --node <PATH>  --json  -n, --last <N> (default 10)
 ```
 
-Reads without the lock and changes nothing. `NAME` is an agent name such as `support` (with `--db`) or `chat`. Example for an app's database:
+`ID` is the start of an id from `running`, or the name of the folder the agent was started in or of its project. `run`, `chat -m` and `agent -m` can't join a running agent: they exit 2 at once and name the `attach` and `stop` commands for it.
+
+`list`, `show` and `history` read without the lock and change nothing. `NAME` is an agent name such as `support` (with `--db`) or `chat`. Example for an app's database:
 
 ```sh
 borril agents list --db support.db

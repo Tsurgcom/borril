@@ -8,6 +8,7 @@ use crossterm::event::{
 };
 use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -187,6 +188,34 @@ pub fn restore(output: Output, state: &ScreenState) {
         state.take_alternate().then(|| state.leave_sequence()),
     );
     let _ = disable_raw_mode();
+}
+
+/// How the terminal was set before another process of this program drew on it.
+pub struct Untouched(Termios);
+
+impl Untouched {
+    /// Reads how the terminal on stdin is set, or returns `None` when stdin is not one.
+    pub fn now() -> Option<Self> {
+        tcgetattr(std::io::stdin()).ok().map(Self)
+    }
+
+    /// Puts the terminal back when that process ended without doing so, as a killed one does.
+    pub fn restore(&self) {
+        let line_mode = |settings: &Termios| settings.local_modes.contains(LocalModes::ICANON);
+        let Ok(left) = tcgetattr(std::io::stdin()) else {
+            return;
+        };
+        if line_mode(&left) || !line_mode(&self.0) {
+            return;
+        }
+        let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &self.0);
+        let state = ScreenState::new();
+        if tmux::is_around() && tmux::writes_csi_u() {
+            state.ask_tmux_for_keys();
+        }
+        let leave = Some(state.leave_sequence());
+        restore_escapes(&mut std::io::stdout(), output(), true, leave);
+    }
 }
 
 /// Enters raw mode again after [`restore`], such as when an external editor exits.

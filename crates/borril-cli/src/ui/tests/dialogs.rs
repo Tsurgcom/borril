@@ -569,6 +569,32 @@ fn space_only_toggles_the_current_multi_select_question() {
 }
 
 #[test]
+fn the_draft_and_not_a_half_typed_answer_goes_to_the_next_interface() {
+    let (mut ui, _) = test_ui(Output::Full, 24);
+    ui.editor.set_text("draft");
+    ui.keep_draft();
+    assert_eq!(ui.opts.draft.take(), "draft");
+    ui.set_mode(Mode::ConfirmDelete);
+    ui.editor.set_text("partial");
+    ui.keep_draft();
+    let next = Ui::new(
+        Screen::new(
+            SharedWriter::default(),
+            80,
+            24,
+            Output::Full,
+            Theme::default(),
+        ),
+        ui.opts.clone(),
+        ui.jobs.clone(),
+        ui.files.clone(),
+        ui.notes.clone(),
+    );
+    assert_eq!(next.editor.text(), "draft");
+    assert_eq!(ui.opts.draft.take(), "");
+}
+
+#[test]
 fn modal_modes_save_and_restore_the_normal_input_draft() {
     let (mut ui, _) = test_ui(Output::Full, 24);
     ui.editor.set_text("draft");

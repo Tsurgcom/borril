@@ -278,6 +278,7 @@ fn test_ui_with_jobs(
         secrets: crate::mention::SecretFiles::default(),
         hand_off: HandOff::new(),
         opened: super::Opened::default(),
+        draft: super::Draft::default(),
         capabilities: crate::terminfo::Capabilities::default(),
         tmux: false,
     };

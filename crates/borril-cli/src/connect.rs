@@ -290,8 +290,12 @@ pub fn ask(question: &str, yes: &str, no: &str) -> std::io::Result<bool> {
         .ok_or_else(|| std::io::ErrorKind::Interrupted.into())
 }
 
+fn shown_url(url: &str) -> String {
+    clean_line(&borril_kernel::mask_text(url))
+}
+
 fn provider_item(info: &ProviderInfo, given: &GivenCredentials) -> Item {
-    let url = given.base_url(&info.id).map(clean_line);
+    let url = given.base_url(&info.id).map(shown_url);
     let done = match (given.key(&info.id).is_some(), &url) {
         (true, Some(url)) => format!("key stored · {url}"),
         (true, None) => "key stored".into(),
@@ -309,7 +313,7 @@ fn provider_item(info: &ProviderInfo, given: &GivenCredentials) -> Item {
         name: clean_line(info.name.as_deref().unwrap_or(&info.id)),
         id: clean_line(&info.id),
         detail: if local && url.is_none() {
-            clean_line(&info.base_url)
+            shown_url(&info.base_url)
         } else {
             String::new()
         },
@@ -341,6 +345,15 @@ fn pick_provider(
     Ok(picked.map(|index| rows.swap_remove(index).1))
 }
 
+/// What [`setup_interactive`] does when the person picks a provider that can be used already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhenReady {
+    /// Returns it with what is stored, asking nothing more.
+    Use,
+    /// Asks for a key or base URL that replaces the stored one.
+    Replace,
+}
+
 /// Asks, on the terminal, which provider to set up and for its key or base URL, then stores
 /// it. The cursor starts on `suggested`. Returns `None` when the person cancels.
 ///
@@ -351,6 +364,7 @@ pub fn setup_interactive(
     catalog: &ModelCatalog,
     creds: &Credentials,
     suggested: Option<&str>,
+    when_ready: WhenReady,
 ) -> Result<Option<Connected>, String> {
     let loaded = creds.load()?;
     let mut providers = catalog.providers();
@@ -367,6 +381,13 @@ pub fn setup_interactive(
     let Some(info) = picked else {
         return Ok(None);
     };
+    if when_ready == WhenReady::Use && provider_ready(&info, &loaded.given) {
+        return Ok(Some(Connected {
+            provider: info.id,
+            key: None,
+            base_url: None,
+        }));
+    }
     let replaces = if loaded.given.key(&info.id).is_some() {
         "replaces the stored one; "
     } else {
@@ -377,7 +398,7 @@ pub fn setup_interactive(
             let url = match read_line(&format!(
                 "Base URL of {} [{}]: ",
                 clean_line(&info.id),
-                clean_line(&info.base_url)
+                shown_url(&info.base_url)
             )) {
                 Ok(url) if url.trim().is_empty() => info.base_url.clone(),
                 Ok(url) => url,
@@ -572,7 +593,7 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
         let url = match read_line(&format!(
             "Base URL of {} [{}]: ",
             clean_line(&info.id),
-            clean_line(&info.base_url)
+            shown_url(&info.base_url)
         )) {
             Ok(url) if !url.trim().is_empty() => url.trim().to_string(),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(None),
@@ -589,7 +610,7 @@ pub fn command(args: &crate::cli::ConnectArgs) -> Result<Option<String>, (String
         return Ok(Some(format!(
             "{} needs no key; stored its base URL {} in {}",
             clean_line(&info.id),
-            clean_line(&url),
+            shown_url(&url),
             creds.path().display()
         )));
     }
@@ -656,14 +677,14 @@ fn list(catalog: &ModelCatalog, creds: &Credentials, loaded: &Loaded) -> String 
         let stored = loaded.stored.iter().find(|s| s.provider == info.id);
         let state = match stored.map(|s| (s.key_in, &s.base_url)) {
             Some((Some(kind), Some(url))) => {
-                format!("key in {}, base URL {}", kind.as_str(), clean_line(url))
+                format!("key in {}, base URL {}", kind.as_str(), shown_url(url))
             }
             Some((Some(kind), None)) => format!("key in {}", kind.as_str()),
             Some((None, Some(url))) => {
                 if !is_local(&info) {
                     missing_key = true;
                 }
-                format!("base URL {}", clean_line(url))
+                format!("base URL {}", shown_url(url))
             }
             _ if is_local(&info) => "local, no base URL stored".into(),
             _ => {
@@ -734,7 +755,8 @@ pub async fn launch_read_only(
 ///
 /// # Errors
 ///
-/// Returns why the daemon could not start.
+/// Returns why the daemon could not start: a [`borrild::DatabaseHeld`] when another process
+/// holds the database.
 pub async fn launch_with_loaded(
     mut opts: borrild::launch::DaemonOptions,
     loaded: &Loaded,
@@ -751,15 +773,17 @@ pub async fn launch_with_loaded(
         .push(crate::credentials::SERVICE.to_string());
     let launched = borrild::launch::launch(opts)
         .await
-        .map_err(|e| newer_database_hint(e.to_string()))?;
+        .map_err(newer_database_hint)?;
     guard_keys(&launched.runtime, &loaded.given);
     Ok(launched)
 }
 
-/// Adds the command that fixes a database written by a newer Borril to a launch error.
-pub fn newer_database_hint(message: String) -> Box<dyn std::error::Error> {
+/// Adds the command that fixes a database written by a newer Borril to that launch error, and
+/// returns any other as it is.
+fn newer_database_hint(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+    let message = error.to_string();
     if !message.contains("newer than this build") {
-        return message.into();
+        return error;
     }
     format!(
         "{message}; this borril is {}, so upgrade it with `borril upgrade`, or in a project that installed the borril Python package run its own with `uv run borril`",
@@ -939,6 +963,46 @@ mod tests {
             listed.contains("add a key with: borril connect PROVIDER"),
             "{listed}"
         );
+    }
+
+    #[test]
+    fn the_password_in_a_base_url_is_never_shown() {
+        let creds = Credentials::with_keychain(
+            std::env::temp_dir().join("borril-unused-credentials.toml"),
+            None,
+            None,
+            std::sync::Arc::new(crate::credentials::MemoryKeychain::default()),
+        );
+        let url = "http://ada:hunter22@gateway.test/v1";
+        let mut loaded = Loaded::default();
+        for (provider, key_in) in [("ollama", None), ("openai", Some(StoreKind::File))] {
+            loaded.stored.push(crate::credentials::Stored {
+                provider: provider.into(),
+                key_in,
+                base_url: Some(url.into()),
+            });
+        }
+        let catalog = ModelCatalog::builtin_shared();
+        let listed = list(&catalog, &creds, &loaded);
+        assert!(!listed.contains("hunter22"), "{listed}");
+        assert_eq!(listed.matches("http://ada:***@gateway.test/v1").count(), 2);
+
+        let ollama = catalog.provider("ollama").unwrap();
+        let mut given = GivenCredentials::new();
+        given.set_base_url("ollama", url);
+        let item = provider_item(&ollama, &given);
+        assert_eq!(item.done, "http://ada:***@gateway.test/v1");
+    }
+
+    #[test]
+    fn a_launch_error_keeps_its_type_unless_it_gets_a_hint() {
+        let held = newer_database_hint(Box::new(borrild::DatabaseHeld {
+            path: "chat.db".into(),
+            source: std::io::ErrorKind::AddrInUse.into(),
+        }));
+        assert!(held.downcast_ref::<borrild::DatabaseHeld>().is_some());
+        let newer = newer_database_hint("schema 99 is newer than this build".into());
+        assert!(newer.to_string().contains("borril upgrade"), "{newer}");
     }
 
     #[test]

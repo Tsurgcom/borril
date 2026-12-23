@@ -424,7 +424,7 @@ pub enum AgentsCommand {
     },
     /// Open a running agent in this terminal
     Attach {
-        /// Its id from `borril agents running`, or its directory's name
+        /// Its id from `borril agents running`, or the name of its directory or project folder
         #[arg(value_name = "ID")]
         id: String,
     },
@@ -434,7 +434,7 @@ pub enum AgentsCommand {
             picked up again when the agent is next opened. An app's own agents are left alone."
     )]
     Stop {
-        /// Ids from `borril agents running`, or directory names
+        /// Ids from `borril agents running`, or names of directories or project folders
         #[arg(value_name = "ID", required_unless_present = "all")]
         ids: Vec<String>,
         /// Stop every agent in the background

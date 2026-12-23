@@ -24,7 +24,9 @@ mod tests;
 
 pub use approval::{Decision, approval_lines};
 pub use commands::ui_command_names;
-pub use options::{AcceptEdits, HandOff, HostLink, Opened, Ready, TrustPrompt, UiOptions, Update};
+pub use options::{
+    AcceptEdits, Draft, HandOff, HostLink, Opened, Ready, TrustPrompt, UiOptions, Update,
+};
 pub use run::run;
 
 use crate::editor::{Action, Editor};
@@ -116,6 +118,7 @@ impl<W: Write> Ui<W> {
     ) -> Self {
         let mut editor = Editor::new();
         editor.set_completion(opts.output == Output::Full);
+        editor.set_text(&opts.draft.take());
         Self {
             backend: None,
             screen,

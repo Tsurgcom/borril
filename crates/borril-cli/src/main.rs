@@ -10,6 +10,7 @@ use borril_cli::cli::{
     DisplayArgs, DoctorArgs, HistoryArgs, ListArgs, ReplArgs, RunArgs, Source, TurnArgs, UserArgs,
     WORDMARK,
 };
+use borril_cli::connect::{WhenReady, setup_interactive};
 use borril_cli::history;
 use borril_cli::host::{
     AgentHost, HostTarget, Interpreter, Language, agent_source, attach, find_node, find_python,
@@ -17,7 +18,9 @@ use borril_cli::host::{
 };
 use borril_cli::identity::{self, Who, login_name};
 use borril_cli::jsonl::{self, Output};
-use borril_cli::link::{Backend, Opened, check_attached, open_or_attach, terminal_label};
+use borril_cli::link::{
+    Backend, Opened, check_attached, held_by_another, open_or_attach, terminal_label,
+};
 use borril_cli::mention;
 use borril_cli::sanitize::{clean, clean_line, truncate};
 use borril_cli::status::{dollars, tokens};
@@ -35,6 +38,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use stopping::{Stopping, stop_signals, stopped};
 use tokio_util::sync::CancellationToken;
 
 const EXIT_COMPLETED: u8 = 0;
@@ -42,6 +46,7 @@ const EXIT_FAILED: u8 = 1;
 const EXIT_USAGE: u8 = 2;
 const EXIT_SUSPENDED: u8 = 3;
 const EXIT_INTERRUPTED: u8 = 130;
+const SHUTDOWN_PATIENCE: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn usage_error(message: &str) -> ExitCode {
     eprintln!("borril: {}", clean_line(message));
@@ -527,7 +532,7 @@ impl Started {
                 borrild::stop_attach_socket(attach).await;
                 let _ = launched
                     .runtime
-                    .shutdown_with_timeout(std::time::Duration::from_secs(5))
+                    .shutdown_with_timeout(SHUTDOWN_PATIENCE)
                     .await;
                 if launched.temporary_sandbox {
                     let _ = std::fs::remove_dir_all(&launched.sandbox_root);
@@ -550,10 +555,13 @@ async fn own_or_attach(
     let local_mode = LocalMode::for_coding(coding);
     let read_only = !who.writable;
     if !attach {
-        return open_local(Some(db.to_string()), local_mode, read_only)
-            .await
-            .map(Ok)
-            .map_err(|e| e.to_string());
+        return match open_local(Some(db.to_string()), local_mode, read_only).await {
+            Ok(launched) => Ok(Ok(launched)),
+            Err(e) if e.downcast_ref::<borrild::DatabaseHeld>().is_some() => {
+                Err(held_by_another(db).await)
+            }
+            Err(e) => Err(e.to_string()),
+        };
     }
     let label = terminal_label(&who.user);
     match open_or_attach(db, read_only, &label, || {
@@ -1116,7 +1124,7 @@ async fn agent_command(args: CodingArgs) -> Result<ExitCode, ExitCode> {
         project_root: Some(coding.root.clone()),
         accept_edits: None,
         secrets: mention::SecretFiles::from_config(&coding.config),
-        opened: ui::Opened::default(),
+        ..Banner::default()
     };
     Ok(exit_code(
         interactive_until_exit(
@@ -1205,6 +1213,7 @@ struct Banner {
     accept_edits: Option<ui::AcceptEdits>,
     secrets: mention::SecretFiles,
     opened: ui::Opened,
+    draft: ui::Draft,
 }
 
 fn accept_edits_switch(
@@ -1352,7 +1361,8 @@ async fn first_run(target: Target) -> Result<Target, String> {
             return Ok(None);
         };
         eprintln!("{model} needs credentials for {provider}, and none are stored.");
-        match borril_cli::connect::setup_interactive(&catalog, &creds, Some(&provider))? {
+        let suggested = Some(provider.as_str());
+        match setup_interactive(&catalog, &creds, suggested, WhenReady::Use)? {
             Some(connected) if connected.provider != provider => {
                 let model = borril_cli::connect::model_for(&catalog, &connected.provider);
                 match &model {
@@ -1416,8 +1426,21 @@ fn check_read_only_owner_only(who: &Who, owner_only: &[&str]) -> Result<(), Stri
     ))
 }
 
+/// Whether another process runs the agent already, with credentials of its own.
+async fn is_served(target: &Target) -> bool {
+    let db = match target {
+        Target::Coding(coding) => Some(&coding.db),
+        Target::Personal { db, .. } | Target::Json { db, .. } => Some(db),
+        Target::Hosted(t) => t.db.as_ref().or(t.default_db.as_ref()),
+    };
+    match db.and_then(|db| borril_cli::link::attach_socket(db)) {
+        Some(socket) => borrild::attach::connect(&socket).await.is_ok(),
+        None => false,
+    }
+}
+
 async fn interactive_until_exit(
-    target: Target,
+    mut target: Target,
     who: Who,
     display: &DisplayArgs,
     selected_theme: Theme,
@@ -1429,11 +1452,6 @@ async fn interactive_until_exit(
         Target::Coding(coding) => coding.model.clone(),
         _ => String::new(),
     };
-    let target = if who.writable {
-        first_run(target).await?
-    } else {
-        target
-    };
     let (edits_on, rules) = match &target {
         Target::Coding(coding) => (
             coding.config.mode == borril_agent::Mode::AcceptEdits,
@@ -1443,8 +1461,19 @@ async fn interactive_until_exit(
     };
     let edits_on = Arc::new(AtomicBool::new(edits_on));
     let shell = Terminal::from_env();
+    let mut may_ask = who.writable;
     loop {
-        let (started, mut link) = start(target.clone(), who.clone(), true).await?;
+        let begun = async {
+            if may_ask && !is_served(&target).await {
+                target = first_run(target.clone()).await?;
+                may_ask = false;
+            }
+            start(target.clone(), who.clone(), true).await
+        };
+        let (started, mut link) = tokio::select! {
+            begun = begun => begun?,
+            code = stopped(None, &shell) => return Ok(i32::from(code)),
+        };
         if matches!(started, Started::Attached) && !banner.owner_only.is_empty() {
             started.stop().await;
             return Err(format!(
@@ -1472,18 +1501,18 @@ async fn interactive_until_exit(
             display.theme.clone(),
             updates_tx,
         );
-        shown.opened = open.watcher(shell.clone(), settings);
+        shown.opened = open.watcher(shell.clone(), settings, banner.project_root.clone());
         let closed = link.closed.clone();
-        let code = tokio::select! {
-            code = interactive(
-                link,
-                display.into(),
-                Some(selected_theme.clone()),
-                label.clone(),
-                shown,
-            ) => code,
-            () = shell.lost() => Ok(129),
-        };
+        let code = interactive(
+            link,
+            display.into(),
+            Some(selected_theme.clone()),
+            label.clone(),
+            shown,
+            &shell,
+            open.clone().save(),
+        )
+        .await;
         let code = match code {
             Ok(code @ (0 | ui::DETACHED)) => {
                 open.leave(code == ui::DETACHED, &shell, closed).await;
@@ -1511,13 +1540,19 @@ struct OpenAgent {
 }
 
 impl OpenAgent {
-    fn watcher(&self, shell: Terminal, settings: sync::Settings) -> ui::Opened {
+    fn watcher(
+        &self,
+        shell: Terminal,
+        settings: sync::Settings,
+        project: Option<PathBuf>,
+    ) -> ui::Opened {
         let open = self.clone();
         ui::Opened::new(move |ready| {
             let announced = match &ready.backend {
                 Backend::Local(_) if ready.who.writable => {
                     borril_cli::link::attach_socket(&ready.db).and_then(|socket| {
-                        Announced::new(&socket, &ready.template_id, &ready.who.user, &ready.db).ok()
+                        let (agent, user) = (&ready.template_id, &ready.who.user);
+                        Announced::new(&socket, agent, user, &ready.db, project.as_deref()).ok()
                     })
                 }
                 _ => None,
@@ -1528,6 +1563,17 @@ impl OpenAgent {
             *open.sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings.watch(ready));
             can_detach
         })
+    }
+
+    /// Puts a running turn where the next start picks it up, for a process about to end.
+    async fn save(self) {
+        let taken = self.shown.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some((ready, announced)) = taken {
+            if let Backend::Local(runtime) = &ready.backend {
+                runtime.shutdown_with_timeout(SHUTDOWN_PATIENCE).await;
+            }
+            drop(announced);
+        }
     }
 
     /// Leaves the agent the person is done with: runs on without the terminal while a turn
@@ -1581,12 +1627,17 @@ fn label(file: &str) -> String {
     clean_line(&name)
 }
 
+/// Runs the interface until the person leaves, the agent's host goes away, a signal arrives or
+/// the process the shell waits for is gone. When the interface doesn't end after one of the
+/// last two, runs `save` and ends this process.
 async fn interactive(
     link: HostLink,
     display: Display,
     selected_theme: Option<Theme>,
     label: String,
     banner: Banner,
+    shell: &Terminal,
+    save: impl Future<Output = ()> + Send + 'static,
 ) -> Result<i32, String> {
     let stdout = std::io::stdout();
     if !std::io::stdin().is_terminal() || !stdout.is_terminal() {
@@ -1618,59 +1669,24 @@ async fn interactive(
         secrets: banner.secrets,
         hand_off: hand_off.clone(),
         opened: banner.opened,
+        draft: banner.draft,
         capabilities: borril_cli::terminfo::Capabilities::current(),
         tmux: in_tmux,
     };
-    let signalled = stop_signals(Some(hand_off));
+    let stopped = stopped(Some(hand_off), shell);
     let guard = RawTerminal::enter(output).map_err(|e| format!("cannot use the terminal: {e}"))?;
     let state = guard.screen_state();
     if in_tmux && borril_cli::tmux::writes_csi_u() {
         state.ask_tmux_for_keys();
     }
+    let mut stopping = Stopping::watch(stopped, save, state.clone());
     let result = tokio::select! {
         result = ui::run(link, stdout, size, opts, state) => result,
-        code = signalled => Ok(i32::from(code)),
+        code = stopping.asked() => Ok(i32::from(code)),
     };
     drop(guard);
+    drop(stopping);
     result.map_err(|e| format!("terminal error: {e}"))
-}
-
-fn stop_signals(
-    hand_off: Option<ui::HandOff>,
-) -> impl std::future::Future<Output = u8> + Send + 'static {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut interrupt = signal(SignalKind::interrupt()).ok();
-    let mut quit = signal(SignalKind::quit()).ok();
-    let mut terminate = signal(SignalKind::terminate()).ok();
-    let mut hangup = signal(SignalKind::hangup()).ok();
-    async move {
-        tokio::select! {
-            _ = wait_interrupt(&mut interrupt, hand_off.as_ref()) => EXIT_INTERRUPTED,
-            _ = wait_signal(&mut quit) => 131,
-            _ = wait_signal(&mut terminate) => 143,
-            _ = wait_signal(&mut hangup) => 129,
-        }
-    }
-}
-
-async fn wait_interrupt(
-    signal: &mut Option<tokio::signal::unix::Signal>,
-    hand_off: Option<&ui::HandOff>,
-) {
-    loop {
-        wait_signal(signal).await;
-        if !hand_off.is_some_and(ui::HandOff::owns_interrupt) {
-            return;
-        }
-    }
-}
-
-async fn wait_signal(signal: &mut Option<tokio::signal::unix::Signal>) {
-    if let Some(signal) = signal {
-        let _ = signal.recv().await;
-    } else {
-        std::future::pending::<()>().await;
-    }
 }
 
 fn exit_code(code: Result<i32, String>) -> ExitCode {
@@ -1745,6 +1761,11 @@ async fn cmd_attach(args: AttachArgs) -> ExitCode {
         Some(selected_theme),
         clean_line(&args.label),
         Banner::default(),
+        &Terminal::default(),
+        {
+            let shutdown = shutdown.clone();
+            async move { shutdown.cancel() }
+        },
     )
     .await;
     shutdown.cancel();
@@ -2181,10 +2202,7 @@ async fn run_target(target: Target, who: Who, mut opts: OneTurn) -> ExitCode {
             let key = ready.who.user.clone();
             let Backend::Local(runtime) = ready.backend.clone() else {
                 started.stop().await;
-                return turn_error(
-                    output,
-                    "the database is held by another process; use borril chat, borril agent or borril repl for interactive use",
-                );
+                return turn_error(output, &held_by_another(&ready.db).await);
             };
             let forward = tokio::spawn(async move {
                 let mut output = link.output;
@@ -3759,6 +3777,7 @@ fn drop_provider_keys(command: &Command) {
     );
 }
 
+mod stopping;
 mod sync;
 mod upgrade;
 

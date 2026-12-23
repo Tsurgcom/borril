@@ -8,8 +8,8 @@ use crate::screen::Output;
 use crate::theme::Theme;
 use borril_kernel::PermissionMode;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -121,6 +121,8 @@ pub struct UiOptions {
     pub hand_off: HandOff,
     /// Called once the agent is ready.
     pub opened: Opened,
+    /// The unsent message, for the interface that follows when the agent's owner goes away.
+    pub draft: Draft,
     /// What the terminal can draw: its character set, colour depth and background.
     pub capabilities: crate::terminfo::Capabilities,
     /// Whether the terminal is a tmux pane. tmux ignores the clipboard sequence programs
@@ -149,6 +151,20 @@ impl Opened {
 impl std::fmt::Debug for Opened {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_tuple("Opened").field(&self.0.is_some()).finish()
+    }
+}
+
+/// An unsent message on its way from one interface to the next in the same terminal.
+#[derive(Clone, Debug, Default)]
+pub struct Draft(Arc<Mutex<String>>);
+
+impl Draft {
+    pub(super) fn keep(&self, text: String) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = text;
+    }
+
+    pub(super) fn take(&self) -> String {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
     }
 }
 

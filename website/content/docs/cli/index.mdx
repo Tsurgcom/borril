@@ -7,21 +7,21 @@ sidebarTitle: Overview
 The `borril` CLI lets you run, chat with, and inspect Borril agents directly from your terminal. It's a single native binary with the [runtime](/docs/reference/internals/runtime) built in, so you don't need to start `borrild` separately.
 
 ```bash tab="Python"
-borril connect openai                # store your provider's key, once
-borril chat                          # talk to the built-in personal agent
-borril repl support.py               # chat with an agent defined in a file
+borril connect openai                       # store your provider's key, once
+borril chat --model openai/gpt-6.3-astra    # talk to the built-in personal agent
+borril repl support.py                      # chat with an agent defined in a file
 borril run support.py -m "Where is order A-1001?"
-borril agents list support.py        # what that agent's database holds
-borril doctor                        # check the SDKs, providers, database and sandbox
+borril agents list support.py               # what that agent's database holds
+borril doctor                               # check the SDKs, providers, database and sandbox
 ```
 
 ```bash tab="TypeScript"
-borril connect openai                # store your provider's key, once
-borril chat                          # talk to the built-in personal agent
-borril repl support.ts               # chat with an agent defined in a file
+borril connect openai                       # store your provider's key, once
+borril chat --model openai/gpt-6.3-astra    # talk to the built-in personal agent
+borril repl support.ts                      # chat with an agent defined in a file
 borril run support.ts -m "Where is order A-1001?"
-borril agents list support.ts        # what that agent's database holds
-borril doctor                        # check the SDKs, providers, database and sandbox
+borril agents list support.ts               # what that agent's database holds
+borril doctor                               # check the SDKs, providers, database and sandbox
 ```
 
 Agent files can be written in Python, TypeScript, JavaScript, or [JSON](/docs/reference/agent-file), and work the same across every subcommand.

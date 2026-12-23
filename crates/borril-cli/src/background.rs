@@ -7,6 +7,7 @@
 
 use crate::link::Remote;
 use crate::sanitize::clean_line;
+use crate::terminal::Untouched;
 use borril_runtime::{BorrilRuntime, InstanceInspection};
 use borrild::attach::AttachedClients;
 use borrild::sys::{self, ProcessSignal};
@@ -63,6 +64,7 @@ async fn watch_detachable(args: &[OsString], cwd: Option<&Path>) -> Option<u8> {
             .find_map(|(signal, passed_on)| signal.poll_recv(cx).is_ready().then_some(*passed_on))
             .map_or(std::task::Poll::Pending, std::task::Poll::Ready)
     }));
+    let terminal = Untouched::now();
     let (ours, theirs) = UnixStream::pair().ok()?;
     ours.set_nonblocking(true).ok()?;
     let mut ours = tokio::net::UnixStream::from_std(ours).ok()?;
@@ -98,6 +100,9 @@ async fn watch_detachable(args: &[OsString], cwd: Option<&Path>) -> Option<u8> {
         return Some(0);
     }
     let status = child.wait().await.ok()?;
+    if let Some(terminal) = terminal {
+        terminal.restore();
+    }
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
@@ -198,6 +203,9 @@ pub struct Record {
     pub db: String,
     /// The directory it was started in.
     pub cwd: PathBuf,
+    /// The project it works in, when that is not the directory it was started in.
+    #[serde(default)]
+    pub project: Option<PathBuf>,
     /// Its command line, without the program.
     pub args: Vec<String>,
     /// When it started.
@@ -219,12 +227,22 @@ pub struct Announced {
 }
 
 impl Announced {
-    /// Describes this process to others for as long as the value lives.
+    /// Describes this process, which works in `project`, to others for as long as the value
+    /// lives.
     ///
     /// # Errors
     ///
-    /// Returns an error when the file beside `socket` can't be written.
-    pub fn new(socket: &Path, agent: &str, user: &str, db: &str) -> std::io::Result<Self> {
+    /// Returns an error when nothing answers on `socket`, so nobody could reach this process,
+    /// or when the file beside it can't be written.
+    pub fn new(
+        socket: &Path,
+        agent: &str,
+        user: &str,
+        db: &str,
+        project: Option<&Path>,
+    ) -> std::io::Result<Self> {
+        UnixStream::connect(socket)?;
+        let cwd = std::env::current_dir()?;
         let announced = Self {
             path: record_path(socket),
             record: Record {
@@ -232,7 +250,8 @@ impl Announced {
                 agent: agent.into(),
                 user: user.into(),
                 db: db.into(),
-                cwd: std::env::current_dir()?,
+                project: project.filter(|root| *root != cwd).map(Path::to_path_buf),
+                cwd,
                 args: std::env::args_os()
                     .skip(1)
                     .map(|arg| arg.to_string_lossy().into_owned())
@@ -464,8 +483,8 @@ pub fn json_of(one: &Running) -> Value {
     })
 }
 
-/// Finds the one process `name` means: its id or the start of it, or its project's directory
-/// name.
+/// Finds the one process `name` means: its id or the start of it, or the name of the directory
+/// it was started in or of its project's.
 ///
 /// # Errors
 ///
@@ -474,9 +493,12 @@ pub fn choose<'a>(running: &'a [Running], name: &str) -> Result<&'a Running, Str
     let named = |r: &&Running| {
         !name.is_empty()
             && (r.id.starts_with(name)
-                || r.record
-                    .as_ref()
-                    .is_some_and(|record| record.cwd.file_name().is_some_and(|dir| dir == name)))
+                || r.record.as_ref().is_some_and(|record| {
+                    [Some(&record.cwd), record.project.as_ref()]
+                        .into_iter()
+                        .flatten()
+                        .any(|dir| dir.file_name().is_some_and(|dir| dir == name))
+                }))
     };
     let mut matches = running.iter().filter(named);
     match (matches.next(), matches.next()) {

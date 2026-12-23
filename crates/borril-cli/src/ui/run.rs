@@ -4,12 +4,13 @@ use super::files::external_edit;
 use super::input::scroll_key;
 use super::jobs::{Done, Job, run_job};
 use super::live::DOT_FRAME;
+use super::mode::Mode;
 use super::{DETACHED, HostLink, OWNER_GONE, Ui, UiOptions};
-use crate::connect::Connected;
+use crate::connect::{Connected, WhenReady};
 use crate::editor::Action;
 use crate::link::Backend;
 use crate::sanitize::clean_line;
-use crate::screen::{Output, Screen, Tone};
+use crate::screen::{Live, Output, Screen, Tone};
 use crate::terminal::{self, ScreenState};
 use borril_runtime::AgentEvent;
 use crossterm::event::{Event, EventStream, KeyEvent, KeyEventKind};
@@ -183,9 +184,10 @@ pub async fn run<W: Write>(
             drawn = Instant::now();
         }
     }
-    let lines = ui.transcript.end_turn(true);
-    ui.print(lines);
-    let _ = ui.screen.finish();
+    if code == OWNER_GONE {
+        ui.keep_draft();
+    }
+    let _ = ui.close();
     worker.abort();
     if ui.detach && code == 0 {
         code = DETACHED;
@@ -197,6 +199,27 @@ impl<W: Write> Ui<W> {
     pub(super) fn draw(&mut self) -> std::io::Result<()> {
         self.refresh();
         self.screen.frame()
+    }
+
+    /// Ends the view and leaves the transcript in the terminal, with what was still streaming.
+    pub(super) fn close(&mut self) -> std::io::Result<()> {
+        let unfinished = match self.opts.output {
+            Output::Full => self.transcript.live(),
+            Output::Plain => self.transcript.end_turn(true),
+        };
+        self.screen.set_live(Live::default());
+        self.print(unfinished);
+        self.screen.finish()
+    }
+
+    /// Hands the unsent message to the interface that follows, not a half-typed answer to a
+    /// question, which that interface asks again.
+    pub(super) fn keep_draft(&mut self) {
+        let draft = match self.mode {
+            Mode::Normal => self.editor.text(),
+            _ => self.dialog_draft.take().unwrap_or_default(),
+        };
+        self.opts.draft.keep(draft);
     }
 
     /// How long after a frame something on it changes by itself: the dot of a running turn,
@@ -292,7 +315,8 @@ impl<W: Write> Ui<W> {
         let suggested = self.current_provider();
         tokio::task::spawn_blocking(move || {
             let creds = crate::credentials::Credentials::from_env(|n| std::env::var(n).ok())?;
-            crate::connect::setup_interactive(&catalog, &creds, suggested.as_deref())
+            let suggested = suggested.as_deref();
+            crate::connect::setup_interactive(&catalog, &creds, suggested, WhenReady::Replace)
         })
         .await
         .map_err(|e| e.to_string())?

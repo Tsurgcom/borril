@@ -899,6 +899,31 @@ async fn clearing_the_conversation_leaves_the_editor_idle() {
 }
 
 #[tokio::test]
+async fn leaving_during_a_reply_prints_the_unfinished_part_once() {
+    let runtime = chat_runtime().await;
+    for output in [Output::Full, Output::Plain] {
+        for drawn in [true, false] {
+            let (mut ui, writer) = test_ui(output, 24);
+            ui.on_ready(ready(&runtime, true)).await;
+            ui.render(borril_runtime::AgentEvent::MessageDelta {
+                turn_id: "t1".into(),
+                item_id: "m1".into(),
+                stream_gen: 0,
+                delta: "The answer so".into(),
+            })
+            .await;
+            if drawn {
+                ui.draw().unwrap();
+            }
+            writer.0.lock().unwrap().clear();
+            ui.close().unwrap();
+            let text = writer.text();
+            assert_eq!(text.matches("The answer so").count(), 1, "{text:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_joined_turn_that_ends_unseen_still_shows_its_reply_once() {
     let runtime = borril_runtime::BorrilRuntime::builder()
         .provider(Arc::new(borril_providers::ScriptedProvider::new(

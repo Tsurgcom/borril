@@ -46,7 +46,7 @@ borril connect --list
 borril connect --remove openai
 ```
 
-`--list` never shows the values. When a keychain entry can't be deleted, Borril keeps track of it and says so. Run `--remove` again to retry.
+`--list` never shows a key, and shows `***` for a password in a base URL. When a keychain entry can't be deleted, Borril keeps track of it and says so. Run `--remove` again to retry.
 
 ## Options
 
@@ -82,7 +82,9 @@ Borril stores the key, registers the provider for the running session and, if th
 
 ### First run
 
-When the model's provider has no stored credentials and a writable `borril` runs in a terminal, it asks for the provider and key before it starts.
+When the model's provider has no stored credentials and a writable `borril` runs in a terminal, it asks for the provider and key before it starts. Choose a provider you have set up already and it starts with one of that provider's models, without asking for the key again. The choice lasts for that run: pass `--model` or set `BORRIL_MODEL` to start with a model of that provider next time.
+
+A terminal that attaches to a running agent isn't asked, because the other process has the credentials.
 
 For `borril repl`, this covers a JSON agent and an agent defined in code run with `--model`. An agent defined in code without `--model` may bring its own provider, so it starts without asking.
 

@@ -1073,6 +1073,8 @@ const HELD_RETRY_FIRST: Duration = Duration::from_millis(25);
 
 const HELD_RETRY_MAX: Duration = Duration::from_millis(200);
 
+const REGISTER_PATIENCE: Duration = Duration::from_secs(5);
+
 /// What [`open_or_attach_opt`] got: the database itself, or a connection to its holder.
 pub enum Opened<T> {
     /// Nothing held the database, and this process opened it.
@@ -1083,7 +1085,7 @@ pub enum Opened<T> {
 
 /// Why [`open_or_attach_opt`] did not open or attach a database.
 pub enum OpenFailure {
-    /// Another process kept the database locked and never answered on its attach socket.
+    /// Another process has the database, and this one can't join it.
     Held(String),
     /// Opening failed for a reason other than the database being held.
     Failed(String),
@@ -1174,7 +1176,9 @@ where
             Err(e) => return Err(OpenFailure::Failed(e.to_string())),
         };
         if tokio::time::Instant::now() >= deadline {
-            return Err(OpenFailure::Held(held));
+            return Err(OpenFailure::Held(format!(
+                "{held}, and that process does not answer on its attach socket"
+            )));
         }
         tokio::time::sleep(retry).await;
         retry = (retry * 2).min(HELD_RETRY_MAX);
@@ -1203,10 +1207,7 @@ where
 {
     match open_or_attach_opt(Some(db), read_only, label, open).await {
         Ok(opened) => Ok(opened),
-        Err(OpenFailure::Held(held)) => Err(format!(
-            "{held}, and that process does not answer on its attach socket"
-        )),
-        Err(OpenFailure::Failed(e)) => Err(e),
+        Err(OpenFailure::Held(e) | OpenFailure::Failed(e)) => Err(e),
     }
 }
 
@@ -1224,7 +1225,8 @@ pub fn terminal_label(user: &str) -> String {
     format!("{user}{suffix}")
 }
 
-/// Checks that the attached process runs the agent `template_id`.
+/// Checks that the attached process runs the agent `template_id`. A process that just started
+/// answers on its socket before it registers its agent, so it gets a few seconds for that.
 ///
 /// # Errors
 ///
@@ -1234,13 +1236,43 @@ pub async fn check_attached(
     template_id: &str,
     db: &str,
 ) -> Result<(), String> {
-    Backend::Remote(remote.clone())
-        .commands(template_id)
-        .await
-        .map(drop)
-        .map_err(|e| {
-            format!("another process holds {db} but does not run the agent {template_id:?}: {e}")
-        })
+    let backend = Backend::Remote(remote.clone());
+    let gone = remote.gone();
+    let deadline = tokio::time::Instant::now() + REGISTER_PATIENCE;
+    loop {
+        let Err(e) = backend.commands(template_id).await else {
+            return Ok(());
+        };
+        let starting = e.contains("is not registered") && tokio::time::Instant::now() < deadline;
+        if !starting || gone.is_cancelled() {
+            return Err(format!(
+                "another process holds {db} but does not run the agent {template_id:?}: {e}"
+            ));
+        }
+        tokio::time::sleep(HELD_RETRY_MAX).await;
+    }
+}
+
+/// Says that another process has the agent in the database `db`, which a command that needs it
+/// alone can't share, and what to do about it.
+pub async fn held_by_another(db: &str) -> String {
+    let socket = attach_socket(db);
+    let id = match &socket {
+        Some(socket) if borrild::attach::connect(socket).await.is_ok() => {
+            crate::background::id_of(socket)
+        }
+        _ => None,
+    };
+    match id {
+        Some(id) => format!(
+            "another process runs this agent now, and a single message can't join it. Send the \
+             message there with `borril agents attach {id}`, or end that process with \
+             `borril agents stop {id}` and try again; `borril agents running` shows what it is"
+        ),
+        None => "another process uses this agent now, such as a borril that answers a single \
+                 message; try again when it has ended"
+            .into(),
+    }
 }
 
 fn finished_turn(record: &Value) -> Option<(String, TurnOutcome)> {

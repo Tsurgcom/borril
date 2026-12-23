@@ -172,7 +172,8 @@ impl<W: Write> Ui<W> {
         if !attached && !self.can_detach {
             self.say(
                 "✗ /detach needs an agent other terminals can attach to: not a --temp one, a \
-                 read-only view or one on Postgres",
+                 read-only view, one on Postgres, or one whose attach socket could not be \
+                 made, as when the path in XDG_RUNTIME_DIR is too long",
                 Tone::Error,
             );
             return;

@@ -10,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import unittest
@@ -36,29 +37,40 @@ class Model:
         self.release = threading.Event()
         self.asked = threading.Event()
         self.models: list[str] = []
+        self.messages: list[str] = []
+        self.opening = ""
         model = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self) -> None:
-                body = self.rfile.read(int(self.headers["Content-Length"]))
-                model.models.append(json.loads(body)["model"])
-                model.asked.set()
-                model.release.wait(PATIENCE)
-                usage = {"prompt_tokens": 1000, "completion_tokens": 10}
-                chunks: list[dict[str, Any]] = [
-                    {"choices": [{"index": 0, "delta": {"content": "all done"}}]},
-                    {
-                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                        "usage": usage,
-                    },
-                ]
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                model.models.append(body["model"])
+                model.messages.append(json.dumps(body["messages"][-1]))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
                 with contextlib.suppress(OSError):
-                    for chunk in chunks:
-                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                    if model.opening:
+                        self.say(content=model.opening)
+                    model.asked.set()
+                    model.release.wait(PATIENCE)
+                    self.say(content="all done")
+                    self.send(
+                        {
+                            "choices": [
+                                {"index": 0, "delta": {}, "finish_reason": "stop"}
+                            ],
+                            "usage": {"prompt_tokens": 1000, "completion_tokens": 10},
+                        }
+                    )
                     self.wfile.write(b"data: [DONE]\n\n")
+
+            def say(self, content: str) -> None:
+                self.send({"choices": [{"index": 0, "delta": {"content": content}}]})
+
+            def send(self, chunk: dict[str, Any]) -> None:
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                self.wfile.flush()
 
             def log_message(self, format: str, *args: Any) -> None:
                 pass
@@ -175,11 +187,14 @@ sandbox = false
         )
         draft.replace(self.config)
 
-    def cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+    def cli(
+        self, *args: str, cwd: Optional[Path] = None, stdin: str = ""
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
             [str(BORRIL), *args],
             env=self.env,
-            cwd=self.home,
+            cwd=cwd or self.home,
+            input=stdin,
             capture_output=True,
             text=True,
             timeout=60,
@@ -304,14 +319,169 @@ sandbox = false
             screen.expect("all done")
         self.assertEqual(self.model.models, ["two"])
 
-    def test_a_detached_agent_file_keeps_its_python_process(self) -> None:
-        self.model.release.set()
+    def write_agent_files(self) -> None:
         self.env["BORRIL_PYTHON"] = sys.executable
         self.env["PYTHONPATH"] = str(ROOT / "sdk" / "python")
         (self.project / "support.py").write_text(
             "from borril import Agent\n\n"
             'agent = Agent(name="support", model="fake/one")\n'
         )
+        (self.project / "notes.json").write_text(
+            json.dumps({"name": "notes", "model": "fake/one"})
+        )
+
+    def test_terminals_opened_together_share_one_agent_and_take_it_over(self) -> None:
+        self.model.release.set()
+        self.write_agent_files()
+        for command in (
+            ["agent"],
+            ["chat", "--model", "fake/one"],
+            ["repl", "notes.json"],
+            ["repl", "support.py"],
+        ):
+            with (
+                self.subTest(command=command),
+                self.screen(*command) as one,
+                self.screen(*command) as other,
+            ):
+                for screen in (one, other):
+                    screen.expect("New conversation")
+                (row,) = self.running()
+                attached = "another process holds this agent"
+                self.assertNotEqual(attached in one.output, attached in other.output)
+                owner, guest = (other, one) if attached in one.output else (one, other)
+                draft = f"half a thought for {command[-1]}"
+                os.write(guest.fd, draft.encode())
+                guest.expect(command[-1])
+                guest.output = ""
+                owner.type("/exit")
+                self.assertEqual(owner.wait(), 0)
+                guest.expect("went away")
+                guest.expect("New conversation")
+                self.until(lambda: len(self.running()) == 1, "the other takes over")
+                self.assertNotEqual(self.running()[0]["pid"], row["pid"])
+                os.write(guest.fd, b"\r")
+                guest.expect("all done")
+                self.assertIn(draft, self.model.messages[-1])
+                guest.type("/exit")
+                self.assertEqual(guest.wait(), 0)
+
+    def test_stopping_an_agent_leaves_the_attached_terminals_with_it(self) -> None:
+        with (
+            self.screen("agent") as owner,
+            contextlib.ExitStack() as opened,
+        ):
+            owner.expect("New conversation")
+            guests = [opened.enter_context(self.screen("agent")) for _ in range(3)]
+            for guest in guests:
+                guest.expect("another process holds this agent")
+                guest.expect("New conversation")
+                guest.output = ""
+            (row,) = self.running()
+            stopped = self.cli("agents", "stop", row["id"])
+            self.assertEqual(stopped.returncode, 0, stopped.stderr)
+            self.assertEqual(owner.wait(), 143)
+            shared = []
+            for guest in guests:
+                guest.expect("went away")
+                guest.expect("\x1b[?1049l")
+                guest.output = guest.output.rpartition("\x1b[?1049l")[2]
+                guest.expect("\x1b[?1049h")
+                guest.output = guest.output.rpartition("\x1b[?1049h")[2]
+                guest.expect("New conversation")
+                shared.append("another process holds this agent" in guest.output)
+            self.assertEqual(sorted(shared), [False, True, True])
+            self.assertEqual(len(self.running()), 1)
+
+    def test_a_stuck_interface_still_stops_and_keeps_its_turn(self) -> None:
+        self.env["NO_COLOR"] = "1"
+        self.model.opening = "\n\n".join(f"{n} of {n * n}" for n in range(12_000))
+        with self.screen("agent") as screen:
+            screen.expect("New conversation")
+            screen.type("hello")
+            self.assertTrue(self.model.asked.wait(PATIENCE))
+            time.sleep(2)
+            (row,) = self.running()
+            begun = time.monotonic()
+            stopped = self.cli("agents", "stop", row["id"])
+            self.assertEqual(stopped.stdout, f"stopped {row['id']}\n", stopped.stderr)
+            self.assertGreater(time.monotonic() - begun, 2, "it was not stuck")
+        self.model.opening = ""
+        self.model.release.set()
+        with self.screen("agent") as screen:
+            screen.expect("all done")
+        self.assertEqual(len(self.model.models), 2)
+
+    def test_a_killed_interface_leaves_a_usable_terminal(self) -> None:
+        with self.screen("agent") as screen:
+            before = termios.tcgetattr(screen.fd)
+            screen.expect("New conversation")
+            self.assertFalse(termios.tcgetattr(screen.fd)[3] & termios.ICANON)
+            (row,) = self.running()
+            os.kill(row["pid"], signal.SIGKILL)
+            self.assertEqual(screen.wait(), 128 + signal.SIGKILL)
+            self.assertEqual(termios.tcgetattr(screen.fd)[:4], before[:4])
+            self.assertIn("\x1b[?1049l", screen.output)
+
+    def test_an_agent_nobody_could_reach_does_not_detach(self) -> None:
+        long = self.home / ("r" * 120)
+        long.mkdir(mode=0o700)
+        self.env["XDG_RUNTIME_DIR"] = str(long)
+        with self.screen("agent") as screen:
+            screen.expect("New conversation")
+            screen.type("/detach")
+            screen.expect("needs an agent other terminals can attach to")
+            screen.type("/exit")
+            self.assertEqual(screen.wait(), 0)
+
+    def test_one_message_to_an_agent_in_use_says_how_to_reach_it(self) -> None:
+        self.write_agent_files()
+        for command, message in (
+            (["agent"], ["agent"]),
+            (["repl", "notes.json"], ["run", "notes.json"]),
+            (["repl", "support.py"], ["run", "support.py"]),
+        ):
+            with self.subTest(command=command), self.screen(*command) as screen:
+                screen.expect("New conversation")
+                (row,) = self.running()
+                begun = time.monotonic()
+                refused = self.cli(*message, "-m", "hi", "--json", cwd=self.project)
+                self.assertLess(time.monotonic() - begun, 10)
+                self.assertEqual(refused.returncode, 2, refused.stderr)
+                error = json.loads(refused.stdout)["message"]
+                self.assertIn(f"borril agents attach {row['id']}", error)
+                self.assertIn(f"borril agents stop {row['id']}", error)
+                screen.type("/exit")
+                self.assertEqual(screen.wait(), 0)
+        self.assertEqual(self.model.models, [])
+
+    def test_a_project_names_the_agent_started_in_one_of_its_folders(self) -> None:
+        subprocess.run(["git", "init", "-q", str(self.project)], check=True)
+        inside = self.project / "server"
+        inside.mkdir()
+        for name in ("server", "shop"):
+            with self.screen("agent", cwd=inside) as screen:
+                screen.expect("New conversation")
+                stopped = self.cli("agents", "stop", name)
+                self.assertEqual(stopped.returncode, 0, stopped.stderr)
+                self.assertEqual(screen.wait(), 143)
+
+    def test_a_stored_key_is_used_without_asking_for_it_again(self) -> None:
+        stored = self.cli("connect", "openai", stdin="sk-mock-0123456789abcdef\n")
+        self.assertEqual(stored.returncode, 0, stored.stderr)
+        with self.screen("chat") as owner, contextlib.ExitStack() as opened:
+            owner.expect("Choose a model provider")
+            owner.type("openai")
+            owner.expect("Using openai/")
+            owner.expect("New conversation")
+            self.assertNotIn("API key for", owner.output)
+            guest = opened.enter_context(self.screen("chat"))
+            guest.expect("another process holds this agent")
+            self.assertNotIn("needs credentials", guest.output)
+
+    def test_a_detached_agent_file_keeps_its_python_process(self) -> None:
+        self.model.release.set()
+        self.write_agent_files()
         with self.screen("repl", "support.py") as screen:
             screen.expect("New conversation")
             screen.type("/detach")

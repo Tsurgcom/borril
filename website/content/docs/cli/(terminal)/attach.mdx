@@ -86,7 +86,7 @@ Any other terminal that opens the same database attaches to the owner instead of
 | `borril agents attach ID` | Attaches to a [running agent](/docs/cli/agents#running-agents). |
 | `borril agents list`, `show`, `history` | Read the database without attaching. See [borril agents](/docs/cli/agents). |
 
-One-turn commands don't attach. A script relies on their exit status and JSON report, which they build from a runtime they hold. They fail at once rather than return a partial answer or block behind someone's terminal.
+One-turn commands don't attach. A script relies on their exit status and JSON report, which they build from a runtime they hold. They fail at once rather than return a partial answer or block behind someone's terminal, and the error names the `borril agents attach` and `borril agents stop` commands for the process in the way.
 
 ## Roles
 
@@ -124,7 +124,7 @@ The masking keeps secrets off screens and out of scrollback. It is not access co
 
 ## When the owner exits
 
-An attached terminal that can run the agent itself, such as `borril repl` on the agent file, takes the database over. Recovery then resumes the turn the owner left.
+An attached terminal that can run the agent itself, such as `borril repl` on the agent file, takes the database over, and any other attached terminals attach to it. Recovery then resumes the turn the owner left. A message you were typing stays in the input box.
 
 A tool call the owner had started never runs a second time. The terminal shows it as [needing recovery](/docs/concepts/turns#outcomes) and asks whether to continue.
 
@@ -134,7 +134,7 @@ A client that can't run the agent reports that the owner went away.
 
 Attaching is for one user's own terminals. To share an agent between people, go through your host application.
 
-- The owner serves an attach socket in a directory only its user can enter: `$XDG_RUNTIME_DIR/borril`, else `/tmp/borril-UID`. It must be a real directory owned by that user with mode `0700`.
+- The owner serves an attach socket in a directory only its user can enter: `$XDG_RUNTIME_DIR/borril`, else `/tmp/borril-UID`. It must be a real directory owned by that user with mode `0700`, and its path short enough for a Unix socket, about 100 characters with the socket's name. Without one the agent runs, but nothing can attach to it.
 - The socket's name is a hash of the database's canonical path, so every spelling of the path finds the same socket.
 - The owner checks each peer's user ID and accepts only its own, and the client checks that the owner runs as its own user.<Language only="typescript"> Node.js can't read the user behind a socket, so the SDK's `attach` checks who owns the socket file instead.</Language>
 

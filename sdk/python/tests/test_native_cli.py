@@ -979,6 +979,8 @@ class TestNativeRepl(unittest.IsolatedAsyncioTestCase):
         owner.send("/exit\r")
         self.assertEqual(owner.wait(), 0)
         self.assertNotIn("ConnectionError", proc.stderr)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("borril agents attach", proc.stderr)
 
     async def test_an_attached_repl_reruns_a_turn_its_owner_was_killed_in(
         self,

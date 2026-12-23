@@ -52,11 +52,11 @@ An agent goes to the background in two ways:
 | `borril agents stop ID...` | Stop the ones you name. |
 | `borril agents stop --all` | Stop every agent in the background. Agents in a terminal go on. |
 
-`ID` is the start of an id, or the name of the agent's directory, such as `shop`. In the chat, `/agents` shows the same list and `/agents stop ID` stops one.
+`ID` is the start of an id, or the name of the folder the agent was started in or of its project, such as `shop`. In the chat, `/agents` shows the same list and `/agents stop ID` stops one.
 
-Stopping an agent during a turn is safe: the turn continues when you next open the agent. Agents that an app or `borrild` serves are listed with `app` under `WHERE`, and `stop` leaves them alone.
+Stopping an agent during a turn is safe: the turn continues when you next open the agent. When other terminals are attached, one of them takes the agent over and continues the turn. Agents that an app or `borrild` serves are listed with `app` under `WHERE`, and `stop` leaves them alone.
 
-The list covers your own user on this machine. A `--temp` agent, a read-only view and an agent on Postgres have no attach socket, so they aren't listed and can't be detached.
+The list covers your own user on this machine. A `--temp` agent, a read-only view and an agent on Postgres have no attach socket, so they aren't listed and can't be detached. Neither can one whose [socket](/docs/cli/attach#who-can-attach) could not be made.
 
 ## Choosing the database
 

@@ -1,6 +1,7 @@
 use crate::identity::{Who, login_name, resolve};
 use crate::link::{
-    Backend, OpenFailure, Opened, Remote, check_attached, open_or_attach_opt, terminal_label,
+    Backend, OpenFailure, Opened, Remote, check_attached, held_by_another, open_or_attach_opt,
+    terminal_label,
 };
 use crate::ui::{HostLink, Ready};
 use borril_runtime::BorrilRuntime;
@@ -22,6 +23,8 @@ use tokio_util::sync::CancellationToken;
 pub const HANDSHAKE_VERSION: u64 = 1;
 
 const MAX_HANDSHAKE_BYTES: u64 = 256 * 1024;
+
+const HOST_EXITED: &str = "the agent's host exited before it was ready";
 
 /// What a host announces before it registers its agent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,17 +102,25 @@ async fn wait_registered(
     }
 }
 
+/// How [`serve_host`] opens the host's agent.
+#[derive(Clone, Debug, Default)]
+pub struct Opening {
+    /// Whose agent to open, instead of the user's the handshake names, else the login name's.
+    pub who: Option<Who>,
+    /// Fails at once when another process holds the database, instead of attaching to it.
+    pub alone: bool,
+}
+
 /// Serves one host over a byte stream: reads its handshake, starts the daemon in this
 /// process, then speaks the wire protocol with it until either side ends.
 ///
 /// `ready` resolves once the host's template is registered. `closed` is cancelled when
-/// the host disconnects; cancelling `shutdown` disconnects it. The agent opens for `who`,
-/// else for the user the handshake names, else for the login name. What the start has to say
-/// goes to `output`, because the interface may be drawing on the terminal already.
+/// the host disconnects; cancelling `shutdown` disconnects it. What the start has to say goes
+/// to `output`, because the interface may be drawing on the terminal already.
 pub async fn serve_host<R, W>(
     reader: R,
     writer: W,
-    who: Option<Who>,
+    Opening { who, alone }: Opening,
     output: mpsc::UnboundedSender<String>,
     shutdown: CancellationToken,
     ready: oneshot::Sender<Result<Ready, String>>,
@@ -125,7 +136,7 @@ pub async fn serve_host<R, W>(
         .read_line(&mut line)
         .await;
     let handshake = match read {
-        Ok(0) | Err(_) => Err("the agent's host exited before it was ready".to_string()),
+        Ok(0) | Err(_) => Err(HOST_EXITED.to_string()),
         Ok(_) => parse_handshake(&line),
     };
     let handshake = match handshake {
@@ -168,7 +179,7 @@ pub async fn serve_host<R, W>(
     let db = initial.db.clone();
     drop(initial);
     let daemon_args = handshake.daemon_args.clone();
-    let opened = open_or_attach_opt(db.as_deref(), !who.writable, &label, || {
+    let open = || {
         let args = daemon_args.clone();
         let read_only = !who.writable;
         let output = output.clone();
@@ -181,8 +192,23 @@ pub async fn serve_host<R, W>(
                 crate::connect::launch_with_store(opts, report).await
             }
         }
-    })
-    .await;
+    };
+    let opened = if alone {
+        let opened = open().await.map_err(|e| {
+            let held = e.downcast_ref::<borrild::DatabaseHeld>().is_some();
+            (held, e.to_string())
+        });
+        match opened {
+            Ok(launched) => Ok(Opened::Owner(launched)),
+            Err((true, _)) => {
+                let db = db.as_deref().unwrap_or_default();
+                Err(OpenFailure::Held(held_by_another(db).await))
+            }
+            Err((false, e)) => Err(OpenFailure::Failed(e)),
+        }
+    } else {
+        open_or_attach_opt(db.as_deref(), !who.writable, &label, open).await
+    };
     let launched = match opened {
         Ok(Opened::Attached(remote)) => {
             drop((reader, writer));
@@ -190,9 +216,7 @@ pub async fn serve_host<R, W>(
         }
         Ok(Opened::Owner(launched)) => launched,
         Err(OpenFailure::Held(e)) => {
-            let _ = ready.send(Err(format!(
-                "{e}, and that process does not answer on its attach socket"
-            )));
+            let _ = ready.send(Err(e));
             closed.cancel();
             return;
         }
@@ -618,6 +642,20 @@ pub async fn check_python_sdk(python: &Path) -> Result<(), String> {
     ))
 }
 
+/// Names the missing SDK as the reason a Python host exited before it said anything.
+async fn explain_exit<T>(
+    interpreter: &Interpreter,
+    result: Result<T, String>,
+) -> Result<T, String> {
+    match result {
+        Err(e) if e == HOST_EXITED && interpreter.language == Language::Python => {
+            check_python_sdk(&interpreter.program).await?;
+            Err(e)
+        }
+        result => result,
+    }
+}
+
 fn cannot_start(interpreter: &Interpreter, error: &std::io::Error) -> String {
     format!("cannot start {}: {error}", interpreter.program.display())
 }
@@ -689,22 +727,23 @@ pub async fn describe(
 impl AgentHost {
     /// Starts the agent's host and returns it with the link the interface listens to.
     ///
-    /// With `check`, a Python without the SDK is an error here. Without it, starting is
-    /// quicker and that failure arrives through the link instead.
+    /// With `alone`, for a single turn, a Python without the SDK and a database another process
+    /// holds are errors at once. Without it, starting is quicker, a missing SDK is reported
+    /// through the link, and the link leads to the process that holds the database.
     ///
     /// # Errors
     ///
     /// Returns a message if the interpreter cannot be started, or if Node.js is too old or
     /// finds no SDK for the file.
-    pub async fn spawn(target: &HostTarget, check: bool) -> Result<(Self, HostLink), String> {
-        let mut command = host_command(&target.interpreter, &target.target, check).await?;
+    pub async fn spawn(target: &HostTarget, alone: bool) -> Result<(Self, HostLink), String> {
+        let mut command = host_command(&target.interpreter, &target.target, alone).await?;
         command
             .arg(&target.target)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if !check {
+        if !alone {
             command.process_group(0);
         }
         apply_target_args(&mut command, target);
@@ -725,13 +764,23 @@ impl AgentHost {
                 let _ = out_tx.send(line);
             }
         });
-        let (ready_tx, ready) = oneshot::channel();
+        let (ready_tx, served) = oneshot::channel();
+        let (explained, ready) = oneshot::channel();
+        let interpreter = target.interpreter.clone();
+        tokio::spawn(async move {
+            if let Ok(result) = served.await {
+                let _ = explained.send(explain_exit(&interpreter, result).await);
+            }
+        });
         let closed = CancellationToken::new();
         let shutdown = CancellationToken::new();
         let task = tokio::spawn(serve_host(
             stdout,
             stdin,
-            target.who.clone(),
+            Opening {
+                who: target.who.clone(),
+                alone,
+            },
             reports,
             shutdown.clone(),
             ready_tx,
@@ -814,7 +863,7 @@ pub fn attach(read_fd: i32, write_fd: i32) -> std::io::Result<(HostLink, Cancell
     tokio::spawn(serve_host(
         reader,
         writer,
-        None,
+        Opening::default(),
         reports,
         shutdown.clone(),
         ready_tx,
@@ -914,6 +963,35 @@ mod tests {
             }
         }
         assert!(parse("").unwrap_err().contains("/opt/node"));
+    }
+
+    #[tokio::test]
+    async fn a_python_host_that_exits_at_once_is_explained_by_its_missing_sdk() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("borril-no-sdk-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("python");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\necho \"ModuleNotFoundError: No module named 'borril'\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let python = Interpreter {
+            language: Language::Python,
+            program,
+        };
+        let exited = || Err::<(), _>(HOST_EXITED.to_string());
+        let error = explain_exit(&python, exited()).await.unwrap_err();
+        assert!(error.contains("uv add borril"), "{error}");
+        let other = explain_exit(&python, Err::<(), _>("no Agent in a.py".into())).await;
+        assert_eq!(other.unwrap_err(), "no Agent in a.py");
+        let node = Interpreter {
+            language: Language::JavaScript,
+            ..python
+        };
+        assert_eq!(explain_exit(&node, exited()).await, exited());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
