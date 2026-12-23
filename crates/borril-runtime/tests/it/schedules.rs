@@ -297,6 +297,7 @@ async fn firing_recorded_before_a_restart_is_delivered_exactly_once() {
             )
             .await
             .unwrap();
+        rt.shutdown().await;
 
         let taken = store.take_due_schedules(due, 64).await.unwrap();
         assert_eq!(taken.len(), 2);
@@ -327,7 +328,6 @@ async fn firing_recorded_before_a_restart_is_delivered_exactly_once() {
             )
             .await
             .unwrap();
-        rt.shutdown().await;
         (first, second)
     };
 
