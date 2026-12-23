@@ -2198,6 +2198,112 @@ async fn tool_call_arguments_stream_as_deltas_on_all_three_adapters() {
     assert_streamed_tool_call(&events, "call_r", "write_file", args);
 }
 
+fn ready_call_ids(events: &[ProviderEvent]) -> Vec<String> {
+    let started: Vec<&String> = events
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::ToolCallStarted { call_id, .. } => Some(call_id),
+            _ => None,
+        })
+        .collect();
+    let ready: Vec<String> = events
+        .iter()
+        .filter_map(|e| match e {
+            ProviderEvent::ToolCallReady { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(started, ready.iter().collect::<Vec<_>>(), "{events:?}");
+    ready
+}
+
+#[tokio::test]
+async fn tool_calls_without_an_id_of_their_own_get_a_unique_one_on_all_three_adapters() {
+    let compat_without_ids = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"refund\",\"arguments\":\"{\\\"order\\\":1}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"\",\"function\":{\"name\":\"refund\",\"arguments\":\"{\\\"order\\\":2}\"},\"extra_content\":{\"sig\":\"B\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let compat_same_id = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"same\",\"function\":{\"name\":\"refund\",\"arguments\":\"{\\\"order\\\":3}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"same\",\"function\":{\"name\":\"refund\",\"arguments\":\"{\\\"order\\\":4}\"}}]}}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    let (base_url, _seen, server) = spawn_mock_http_server(vec![
+        MockResponse::sse_200(compat_without_ids),
+        MockResponse::sse_200(compat_without_ids),
+        MockResponse::sse_200(compat_same_id),
+    ])
+    .await;
+    let mut cfg = OpenAiCompatConfig::deepseek("sk-ds-test");
+    cfg.base_url = format!("{base_url}/v1");
+    let provider = OpenAiCompatProvider::new(cfg);
+    let mut seen = std::collections::HashSet::new();
+    for reply in 0..3 {
+        let events = collect_stream(&provider, "deepseek-v4-pro").await;
+        let ids = ready_call_ids(&events);
+        assert_eq!(ids.len(), 2, "{events:?}");
+        for id in &ids {
+            assert!(!id.is_empty());
+            assert!(seen.insert(id.clone()), "'{id}' names two calls");
+        }
+        if reply == 2 {
+            assert_eq!(ids[0], "same");
+        } else {
+            assert!(events.iter().any(|e| matches!(
+                e,
+                ProviderEvent::ReasoningBlock(rb) if rb.id.as_deref() == Some(ids[1].as_str())
+            )));
+        }
+    }
+    server.await.unwrap();
+
+    let anthropic_sse = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"name\":\"refund\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let (base_url, _seen, server) = spawn_mock_http_server(vec![
+        MockResponse::sse_200(anthropic_sse),
+        MockResponse::sse_200(anthropic_sse),
+    ])
+    .await;
+    let mut cfg = AnthropicConfig::new("sk-ant-test");
+    cfg.base_url = base_url;
+    let provider = AnthropicMessagesProvider::new(cfg);
+    for _ in 0..2 {
+        let ids = ready_call_ids(&collect_stream(&provider, "claude-sonnet-4-5").await);
+        assert_eq!(ids.len(), 1);
+        assert!(seen.insert(ids[0].clone()), "'{}' names two calls", ids[0]);
+    }
+    server.await.unwrap();
+
+    let responses_sse = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"name\":\"refund\",\"arguments\":\"\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"name\":\"refund\",\"arguments\":\"{}\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_w\",\"usage\":{\"input_tokens\":10,\"output_tokens\":9}}}\n\n"
+    );
+    let (base_url, _seen, server) = spawn_mock_http_server(vec![
+        MockResponse::sse_200(responses_sse),
+        MockResponse::sse_200(responses_sse),
+    ])
+    .await;
+    let mut cfg = OpenAiResponsesConfig::new("sk-test");
+    cfg.base_url = format!("{base_url}/v1");
+    let provider = OpenAiResponsesProvider::new(cfg);
+    for _ in 0..2 {
+        let ids = ready_call_ids(&collect_stream(&provider, "gpt-6.2-sol").await);
+        assert_eq!(ids.len(), 1);
+        assert!(!ids[0].is_empty());
+        assert!(seen.insert(ids[0].clone()), "'{}' names two calls", ids[0]);
+    }
+    server.await.unwrap();
+}
+
 #[test]
 fn tool_result_image_attachments_render_on_all_three_adapters() {
     let mut req = sample_projected_request();

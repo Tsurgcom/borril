@@ -4,9 +4,9 @@ use crate::http_common::{
     PreparedImage, RedactedBodyKeys, RedactedHeaders, RedactedOptionalSecret, SseDialectHandler,
     StreamControl, build_auth_header_value, build_http_client_or_default, build_sse_headers,
     classify_stream_error, drive_sse_stream, endpoint_url, format_value_text, images_for_model,
-    parse_tool_arguments, prepare_audio_block, prepare_image_block, prepare_strict_json_schema,
-    prompt_cache_key_for_retention, render_compaction_summary, render_fragment_text,
-    render_layer1_system, render_layer2_epoch, send_post_json_checked,
+    new_tool_call_id, parse_tool_arguments, prepare_audio_block, prepare_image_block,
+    prepare_strict_json_schema, prompt_cache_key_for_retention, render_compaction_summary,
+    render_fragment_text, render_layer1_system, render_layer2_epoch, send_post_json_checked,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -1043,14 +1043,9 @@ impl OpenAiCompatStreamHandler {
             parse_tool_arguments(&acc.args_buf)
         };
         acc.ready_emitted = true;
-        let call_id = if acc.call_id.is_empty() {
-            format!("call_{index}")
-        } else {
-            acc.call_id.clone()
-        };
         out.push(ProviderEvent::ToolCallReady {
             index,
-            call_id,
+            call_id: acc.call_id.clone(),
             name: acc.name.clone(),
             args,
         });
@@ -1070,14 +1065,9 @@ impl OpenAiCompatStreamHandler {
                 continue;
             };
             acc.extra_emitted = true;
-            let call_id = if acc.call_id.is_empty() {
-                format!("call_{index}")
-            } else {
-                acc.call_id.clone()
-            };
             out.push(ProviderEvent::ReasoningBlock(ReasoningBlock {
                 provider_kind: TOOL_EXTRA_CONTENT_KIND.into(),
-                id: Some(call_id),
+                id: Some(acc.call_id.clone()),
                 text: None,
                 signature: Some(signature),
                 encrypted_content: None,
@@ -1207,11 +1197,18 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
                         }
                     }
 
+                    let given_id = tc.get("id").and_then(Value::as_str).unwrap_or("");
+                    let id_taken = self
+                        .tools
+                        .iter()
+                        .any(|(&other, acc)| other != index && acc.call_id == given_id);
                     let acc = self.tools.entry(index).or_default();
-                    if let Some(id) = tc.get("id").and_then(Value::as_str)
-                        && !id.is_empty()
-                    {
-                        acc.call_id = id.to_string();
+                    if acc.call_id.is_empty() && !given_id.is_empty() {
+                        acc.call_id = if id_taken {
+                            new_tool_call_id()
+                        } else {
+                            given_id.to_string()
+                        };
                     }
                     if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str)
                         && !name.is_empty()
@@ -1224,14 +1221,12 @@ impl SseDialectHandler for OpenAiCompatStreamHandler {
                     }
                     if !acc.started_emitted && !acc.name.is_empty() {
                         acc.started_emitted = true;
-                        let cid = if acc.call_id.is_empty() {
-                            format!("call_{index}")
-                        } else {
-                            acc.call_id.clone()
-                        };
+                        if acc.call_id.is_empty() {
+                            acc.call_id = new_tool_call_id();
+                        }
                         out.push(ProviderEvent::ToolCallStarted {
                             index,
-                            call_id: cid,
+                            call_id: acc.call_id.clone(),
                             name: acc.name.clone(),
                         });
                     }

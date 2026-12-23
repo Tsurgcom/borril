@@ -4,10 +4,11 @@ use crate::http_common::{
     PreparedImage, RedactedBodyKeys, RedactedHeaders, RedactedSecret, SseDialectHandler,
     StreamControl, build_auth_header_value, build_http_client_or_default, build_sse_headers,
     classify_http_error, classify_stream_error, drive_sse_stream, endpoint_url, env_non_empty,
-    format_value_text, images_for_model, parse_tool_arguments, prepare_audio_block,
-    prepare_image_block, prepare_strict_json_schema, prompt_cache_key_for_retention,
-    render_compaction_summary, render_fragment_text, render_layer1_system, render_layer2_epoch,
-    required_env_non_empty, response_error_parts, send_post_json, send_post_json_checked,
+    format_value_text, images_for_model, new_tool_call_id, parse_tool_arguments,
+    prepare_audio_block, prepare_image_block, prepare_strict_json_schema,
+    prompt_cache_key_for_retention, render_compaction_summary, render_fragment_text,
+    render_layer1_system, render_layer2_epoch, required_env_non_empty, response_error_parts,
+    send_post_json, send_post_json_checked,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -1123,8 +1124,9 @@ impl SseDialectHandler for ResponsesStreamHandler {
                     let call_id = item
                         .get("call_id")
                         .and_then(Value::as_str)
-                        .unwrap_or(&item_id)
-                        .to_string();
+                        .or(Some(item_id.as_str()))
+                        .filter(|id| !id.is_empty())
+                        .map_or_else(new_tool_call_id, str::to_string);
                     let name = item
                         .get("name")
                         .and_then(Value::as_str)
@@ -1182,8 +1184,9 @@ impl SseDialectHandler for ResponsesStreamHandler {
                                     let call_id = item
                                         .get("call_id")
                                         .and_then(Value::as_str)
-                                        .unwrap_or(item_id)
-                                        .to_string();
+                                        .or(Some(item_id))
+                                        .filter(|id| !id.is_empty())
+                                        .map_or_else(new_tool_call_id, str::to_string);
                                     let name = item
                                         .get("name")
                                         .and_then(Value::as_str)

@@ -183,6 +183,10 @@ impl fmt::Debug for RedactedBodyKeys<'_> {
     }
 }
 
+pub(crate) fn new_tool_call_id() -> String {
+    format!("call_{}", uuid::Uuid::new_v4().simple())
+}
+
 pub fn truncated_tool_args(raw: &str) -> Value {
     json!({ "_truncated_raw": raw })
 }

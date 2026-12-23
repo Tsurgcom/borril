@@ -452,7 +452,7 @@ impl ScriptedProvider {
             .enumerate()
             .map(|(index, (name, args))| ProviderEvent::ToolCallReady {
                 index,
-                call_id: format!("call_{}", uuid::Uuid::new_v4().simple()),
+                call_id: http_common::new_tool_call_id(),
                 name: name.into(),
                 args,
             })

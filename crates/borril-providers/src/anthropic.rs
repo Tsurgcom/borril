@@ -6,9 +6,9 @@ use crate::http_common::{
     RedactedSecret, SseDialectHandler, StreamControl, build_auth_header_value,
     build_http_client_or_default, build_sse_headers, classify_stream_error, decode_base64,
     drive_sse_stream, endpoint_url, env_non_empty, format_value_text, images_for_model,
-    is_system_notice, prepare_image_block, prepare_strict_json_schema, render_compaction_summary,
-    render_fragment_text, render_layer1_system, render_layer2_epoch, required_env_non_empty,
-    send_post_json_checked, strip_data_url_base64, truncated_tool_args,
+    is_system_notice, new_tool_call_id, prepare_image_block, prepare_strict_json_schema,
+    render_compaction_summary, render_fragment_text, render_layer1_system, render_layer2_epoch,
+    required_env_non_empty, send_post_json_checked, strip_data_url_base64, truncated_tool_args,
 };
 use crate::sse::SseEvent;
 use crate::{
@@ -1091,8 +1091,8 @@ impl SseDialectHandler for AnthropicStreamHandler {
                             let call_id = block
                                 .get("id")
                                 .and_then(Value::as_str)
-                                .unwrap_or("call_0")
-                                .to_string();
+                                .filter(|id| !id.is_empty())
+                                .map_or_else(new_tool_call_id, str::to_string);
                             let name = block
                                 .get("name")
                                 .and_then(Value::as_str)
