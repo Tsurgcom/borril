@@ -1408,8 +1408,9 @@ mod tests {
 
     fn shell_with_secret() -> (Shell, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!("borril-shell-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("project")).unwrap();
+        let dir = std::fs::canonicalize(dir).unwrap();
         let root = dir.join("project");
-        std::fs::create_dir_all(&root).unwrap();
         let key = dir.join("id_test");
         std::fs::write(&key, "key").unwrap();
         let shell = Shell::new(

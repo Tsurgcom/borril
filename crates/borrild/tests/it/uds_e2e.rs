@@ -11,10 +11,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 fn temp_socket_path(label: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "borrild_test_{label}_{}.sock",
-        Uuid::new_v4().simple()
-    ))
+    std::env::temp_dir().join(format!("{label}_{}.sock", Uuid::new_v4().simple()))
 }
 
 async fn send_rpc(
@@ -804,7 +801,7 @@ async fn uds_e2e_observer_no_hijack_pricing_metrics_artifacts_and_stale_socket_g
     let rt = BorrilRuntime::new(store, hygiene);
     rt.register_provider(provider).await;
 
-    let sock = temp_socket_path("observer_introspect");
+    let sock = temp_socket_path("observer");
     let shutdown = CancellationToken::new();
     let daemon_handle = tokio::spawn({
         let sock = sock.clone();

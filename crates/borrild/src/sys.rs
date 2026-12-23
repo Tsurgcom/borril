@@ -460,8 +460,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_private_unix_listener_sets_0600() {
-        let base =
-            std::env::temp_dir().join(format!("borrild_bind_test_{}", Uuid::new_v4().simple()));
+        let base = std::env::temp_dir().join(format!("bind_{}", Uuid::new_v4().simple()));
         let sock = base.join("borril.sock");
         ensure_private_parent_dir(&sock).unwrap();
         let listener = bind_private_unix_listener(&sock).unwrap();

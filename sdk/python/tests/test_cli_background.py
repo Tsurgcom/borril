@@ -144,7 +144,7 @@ class Screen:
 class BackgroundAgents(unittest.TestCase):
     def setUp(self) -> None:
         require_native_cli()
-        scratch = tempfile.TemporaryDirectory(prefix="borril-bg-")
+        scratch = tempfile.TemporaryDirectory(prefix="borril-bg-", dir="/tmp")
         self.addCleanup(scratch.cleanup)
         self.home = Path(scratch.name).resolve()
         self.project = self.home / "shop"

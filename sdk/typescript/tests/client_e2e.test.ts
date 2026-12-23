@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { after, before, describe, type TestContext, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -114,7 +113,7 @@ describe("client against the daemon", DAEMON_TESTS, () => {
   const runtimeDirectory = process.env.XDG_RUNTIME_DIR;
 
   before(() => {
-    directory = mkdtempSync(join(tmpdir(), "borril-client-e2e-"));
+    directory = mkdtempSync("/tmp/borril-client-e2e-");
     const runtime = join(directory, "runtime");
     mkdirSync(runtime, { mode: 0o700 });
     process.env.XDG_RUNTIME_DIR = runtime;

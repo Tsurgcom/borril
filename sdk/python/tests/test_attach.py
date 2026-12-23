@@ -16,7 +16,7 @@ from borril import Agent, BorrilRpcError, ProviderSpec, attach, attach_socket_pa
 @unittest.skipUnless(BORRILD_BIN.is_file(), "build borrild: cargo build --bin borrild")
 class TestAttach(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
-        self.dir = tempfile.TemporaryDirectory()
+        self.dir = tempfile.TemporaryDirectory(dir="/tmp")
         runtime = Path(self.dir.name) / "runtime"
         runtime.mkdir(mode=0o700)
         self.env = mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": str(runtime)})

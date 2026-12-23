@@ -13,10 +13,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 fn temp_socket_path(label: &str) -> PathBuf {
-    std::env::temp_dir().join(format!(
-        "borrild_hard_{label}_{}.sock",
-        Uuid::new_v4().simple()
-    ))
+    std::env::temp_dir().join(format!("{label}_{}.sock", Uuid::new_v4().simple()))
 }
 
 async fn send_rpc<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -1657,7 +1654,7 @@ async fn p1_graceful_shutdown_with_inflight_tool_sends_cancel_and_exits() {
     let rt = BorrilRuntime::new(store, OutputHygiene::default());
     rt.register_provider(provider).await;
 
-    let sock = temp_socket_path("shutdown_inflight");
+    let sock = temp_socket_path("shutdown");
     let shutdown = CancellationToken::new();
     let daemon = tokio::spawn({
         let sock = sock.clone();

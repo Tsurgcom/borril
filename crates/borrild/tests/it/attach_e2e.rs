@@ -186,7 +186,8 @@ struct Owner {
 
 impl Owner {
     async fn start(script: Vec<Vec<ProviderEvent>>, permission: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("borrild_attach_{}", Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("at_{}", &Uuid::new_v4().simple().to_string()[..12]));
         std::fs::create_dir_all(&dir).unwrap();
         let db = dir.join("agent.db");
         std::fs::write(&db, b"").unwrap();
@@ -725,7 +726,8 @@ async fn an_attached_client_talks_to_agents_but_never_configures_them() {
 
 #[tokio::test]
 async fn a_stale_socket_is_replaced_and_attach_needs_protocol_0_15() {
-    let dir = std::env::temp_dir().join(format!("borrild_attach_{}", Uuid::new_v4().simple()));
+    let dir =
+        std::env::temp_dir().join(format!("at_{}", &Uuid::new_v4().simple().to_string()[..12]));
     let run = dir.join("run");
     attach::prepare_dir(&run).unwrap();
     let db = dir.join("agent.db");
@@ -754,7 +756,8 @@ async fn a_stale_socket_is_replaced_and_attach_needs_protocol_0_15() {
 
 #[test]
 fn the_attach_socket_lives_in_a_private_directory() {
-    let dir = std::env::temp_dir().join(format!("borrild_attach_{}", Uuid::new_v4().simple()));
+    let dir =
+        std::env::temp_dir().join(format!("at_{}", &Uuid::new_v4().simple().to_string()[..12]));
     let run = dir.join("run");
     attach::prepare_dir(&run).unwrap();
     use std::os::unix::fs::PermissionsExt;

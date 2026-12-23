@@ -122,7 +122,7 @@ EOF
 	(cd "$work/release" && shasum -a 256 -- * >SHA256SUMS)
 	"$python" -I "$work/github.py" "$work/release" "$tag" "$work/port" &
 	pids="$pids $!"
-	for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$work/port" ] && break; sleep 0.3; done
+	for _ in $(seq 1 100); do [ -s "$work/port" ] && break; sleep 0.3; done
 	api=http://127.0.0.1:$(cat "$work/port" 2>/dev/null)
 	check "install.sh installs the darwin archive with the system sh, tar, awk and shasum" sh -c \
 		'BORRIL_GITHUB_API="$1" BORRIL_REPO=test/borril /bin/sh "$2/install.sh" --prefix "$3" &&
@@ -198,11 +198,12 @@ if : >/dev/tty; then echo TTY-OPEN; else echo TTY-CLOSED; fi
 kill -TERM $victim
 if echo scratch >\"\$TMPDIR/s\"; then echo TMP-OK; fi
 echo PROBE-DONE"
-	PROBE=$probe PROJ=$proj "$work/venv/bin/python" -I -c '
+	printf '%s\n' "$probe" >"$proj/probe.sh"
+	PROJ=$proj "$work/venv/bin/python" -I -c '
 import os
 from borril import Agent, PermissionMode, ProviderSpec
 agent = Agent(name="seatbelt", model="scripted/model",
-              provider=ProviderSpec.scripted("scripted", [[("bash", {"command": os.environ["PROBE"]})], "done"]),
+              provider=ProviderSpec.scripted("scripted", [[("bash", {"command": "sh probe.sh"})], "done"]),
               plugins=["coding"], permission_mode=PermissionMode.ALLOW_ALL,
               daemon_args=["--coding-root", os.environ["PROJ"], "--coding-sandbox"],
               coding_secret_paths=["**/.env*"])

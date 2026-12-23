@@ -1761,7 +1761,7 @@ class TestAgentExtensions(unittest.IsolatedAsyncioTestCase):
         self.dir = tempfile.TemporaryDirectory()
         base = Path(self.dir.name)
         self.home = base / "home"
-        self.project = base / "project"
+        self.project = base.resolve() / "project"
         self.project.mkdir()
         subprocess.run(["git", "init", "-q", str(self.project)], check=True)
         commands = self.project / ".borril" / "commands" / "notes"

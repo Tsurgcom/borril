@@ -5,7 +5,6 @@ import json
 import os
 import signal
 import sys
-import tempfile
 import unittest
 import uuid
 from dataclasses import dataclass
@@ -482,9 +481,7 @@ class TestSdkHardeningAndAgentDxE2E(unittest.IsolatedAsyncioTestCase):
     async def test_default_client_role_is_observer_and_does_not_hijack_host(
         self,
     ) -> None:
-        sock = (
-            Path(tempfile.gettempdir()) / f"borril_py_obs_def_{uuid.uuid4().hex}.sock"
-        )
+        sock = Path("/tmp") / f"borril_py_obs_def_{uuid.uuid4().hex}.sock"
         proc = await spawn_borrild(sock)
         try:
             host = BorrilClient(socket=str(sock), host_id="primary-app", role="host")
@@ -499,9 +496,7 @@ class TestSdkHardeningAndAgentDxE2E(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(proc.wait(), timeout=5.0)
 
     async def test_a_host_that_returns_without_its_hooks_drops_them(self) -> None:
-        sock = (
-            Path(tempfile.gettempdir()) / f"borril_py_hook_back_{uuid.uuid4().hex}.sock"
-        )
+        sock = Path("/tmp") / f"borril_py_hook_back_{uuid.uuid4().hex}.sock"
         proc = await spawn_borrild(sock)
         ran: list[str] = []
 
@@ -554,8 +549,8 @@ class TestSdkHardeningAndAgentDxE2E(unittest.IsolatedAsyncioTestCase):
 
     async def test_close_waits_until_the_daemon_lets_go_of_the_host(self) -> None:
         name = f"borril_py_close_{uuid.uuid4().hex}"
-        sock = Path(tempfile.gettempdir()) / f"{name}.sock"
-        slow = Path(tempfile.gettempdir()) / f"{name}_slow.sock"
+        sock = Path("/tmp") / f"{name}.sock"
+        slow = Path("/tmp") / f"{name}_slow.sock"
         proc = await spawn_borrild(sock)
 
         async def copy(
@@ -609,7 +604,7 @@ class TestSdkHardeningAndAgentDxE2E(unittest.IsolatedAsyncioTestCase):
         )
         mock_llm = MockSseServer([step1_sse])
         await mock_llm.start()
-        sock = Path(tempfile.gettempdir()) / f"borril_py_sub_{uuid.uuid4().hex}.sock"
+        sock = Path("/tmp") / f"borril_py_sub_{uuid.uuid4().hex}.sock"
         proc = await spawn_borrild(sock)
         try:
             async with Agent(

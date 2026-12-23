@@ -191,7 +191,7 @@ class FakeGitHub:
 )
 class InstallScriptTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="borril-install-test-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="borril-install-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = self.tmp / "home"
         self.home.mkdir()

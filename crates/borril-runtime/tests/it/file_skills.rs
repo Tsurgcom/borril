@@ -173,7 +173,7 @@ fn following_links_loads_linked_skills_and_resources_but_not_refused_targets() {
         root.join("team/references/creds.json"),
     )
     .unwrap();
-    let secret = fixture.path().join("secret");
+    let secret = fs::canonicalize(fixture.path().join("secret")).unwrap();
     let refuse_secret = |path: &Path| !path.starts_with(&secret);
     assert!(matches!(
         FileSkillCatalog::discover_following_links(&root, &refuse_secret),
