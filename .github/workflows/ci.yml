@@ -127,6 +127,33 @@ jobs:
         working-directory: sdk/typescript
         run: node scripts/check-parity.ts
 
+  provider-soup:
+    name: provider-soup
+    if: github.event_name != 'pull_request' || !github.event.repository.private
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: provider-soup
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Prepare the runner
+        uses: ./.github/actions/rust-job
+        with:
+          cache-key: provider-soup
+          components: clippy, rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Check lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
   rust:
     name: Rust tests
     if: github.event_name != 'pull_request' || !github.event.repository.private

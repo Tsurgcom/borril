@@ -14,13 +14,14 @@ sdk/python/      Python SDK (uv project, standard library only, Python >= 3.10)
 sdk/typescript/  TypeScript SDK (npm project, ES modules, no runtime dependencies, Node.js >= 22.18)
 website/         borril.com and the user documentation (Fumadocs, Bun); has its own AGENTS.md
 skills/          The `borril` agent skill for developers integrating Borril, served by the site
+provider-soup/   Separate local program that serves many model providers through one API; its own Cargo workspace
 docs/            Design decisions (docs/design/) and goals (docs/goals/)
 deploy/          systemd unit, container image and compose example
 scripts/         install.sh, uninstall.sh and maintenance scripts
 examples/        Wasm plugin example (a workspace member)
 ```
 
-`borril-kernel` is at the base. `borril-providers` and `borril-runtime` build on it; `borril-plugins`, `borril-agent`, `borrild`, `borril-cli` and `borril-eval` build on the runtime. `borril-plugin-guest` is standalone and implements the guest side of the Wasm plugin ABI. The Python and TypeScript SDKs talk only to `borrild`, or to the daemon linked into `borril`; the CLI's halves in them are `sdk/python/borril/_clihost.py` and `sdk/typescript/src/clihost.ts`.
+`borril-kernel` is at the base. `borril-providers` and `borril-runtime` build on it; `borril-plugins`, `borril-agent`, `borrild`, `borril-cli` and `borril-eval` build on the runtime. `borril-plugin-guest` is standalone and implements the guest side of the Wasm plugin ABI. `provider-soup` is a separate program with its own `Cargo.toml` and `Cargo.lock`: Borril runs it and calls its HTTP API, and neither depends on the other's crates. Read [`provider-soup/DEVELOPING.md`](provider-soup/DEVELOPING.md) before changing it. The Python and TypeScript SDKs talk only to `borrild`, or to the daemon linked into `borril`; the CLI's halves in them are `sdk/python/borril/_clihost.py` and `sdk/typescript/src/clihost.ts`.
 
 ## Hard rules
 
@@ -53,6 +54,7 @@ Memory is limited. Limit build concurrency (for example `CARGO_BUILD_JOBS=2` or 
 | A Rust crate | `cargo test --locked -p <crate>`, or one test: `cargo test -p <crate> --test it -- <module>::<name> --exact` |
 | `BorrilStore` or anything behind the `postgres` feature | `cargo check --locked -p borril-runtime -p borrild --features borril-runtime/postgres,borrild/postgres`, plus the Postgres tests below if you have a database |
 | A constant shared between Rust and the SDKs, or the version | `./.github/scripts/check-versions.sh` |
+| `provider-soup/` | in that folder: `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings` and `cargo test --locked`; after a change to its HTTP API or `status --json` also `sdk/python/tests/test_cli_soup.py` |
 | The Python SDK | rebuild `cargo build --locked --bin borrild --bin borril` if Rust changed, then the four `uv run` lines from the CI list; after a public change also `node sdk/typescript/scripts/check-parity.ts` |
 | The TypeScript SDK | rebuild the two binaries as above if Rust changed, then the `sdk/typescript` lines from the CI list; one test file: `node --test tests/<module>.test.ts` |
 | The Wasm guest ABI, example or probe | the `wasm32-unknown-unknown` build line from the CI list, then regenerate the fixtures in `crates/borril-plugins/tests/fixtures/` |
@@ -78,6 +80,7 @@ cargo clippy --locked --workspace --all-targets --features borril-runtime/postgr
 cargo build --locked --target wasm32-unknown-unknown -p borril-plugin-guest -p unit-convert -p borril-plugin-probe
 cargo test --locked --workspace
 cargo build --locked --bin borrild --bin borril
+(cd provider-soup && cargo fmt --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked)
 uv run --locked --project sdk/python ruff format --check sdk/python
 uv run --locked --project sdk/python ruff check sdk/python
 uv run --locked --project sdk/python mypy --config-file sdk/python/pyproject.toml sdk/python/borril sdk/python/examples
