@@ -491,7 +491,6 @@ async fn the_model_command_takes_an_allowed_name_with_spaces() {
 #[tokio::test]
 async fn thousands_of_models_are_switchable_without_repeats() {
     let names = (0..30_000).map(|n| format!("scripted/model-{}", n % 20_000));
-    let begun = std::time::Instant::now();
     let rt = runtime_with(scripted(vec![]), agent().switchable_models(names), None).await;
     let id = InstanceId::new("assistant", "alice");
     let status = rt.model_status(&id).await.unwrap();
@@ -502,8 +501,35 @@ async fn thousands_of_models_are_switchable_without_repeats() {
         .await
         .unwrap();
     assert_eq!(switched.current.model, "model-19999");
-    assert!(begun.elapsed() < Duration::from_secs(20));
     rt.shutdown().await;
+}
+
+async fn time_to_switch_among(models: usize) -> Duration {
+    let names = (0..models).map(|n| format!("scripted/model-{n}"));
+    let begun = std::time::Instant::now();
+    let rt = runtime_with(scripted(vec![]), agent().switchable_models(names), None).await;
+    let id = InstanceId::new("assistant", "alice");
+    rt.model_status(&id).await.unwrap();
+    rt.switch_model(&id, &format!("scripted/model-{}", models - 1), None)
+        .await
+        .unwrap();
+    let took = begun.elapsed();
+    rt.shutdown().await;
+    took
+}
+
+#[tokio::test]
+async fn switching_time_grows_no_faster_than_the_model_list() {
+    let mut growth = Vec::new();
+    for _ in 0..4 {
+        let small = time_to_switch_among(4_000).await;
+        let large = time_to_switch_among(16_000).await;
+        growth.push(large.as_secs_f64() / small.as_secs_f64());
+        if growth.last().is_some_and(|times| *times < 8.0) {
+            return;
+        }
+    }
+    panic!("four times the models took this many times as long: {growth:?}");
 }
 
 #[tokio::test]

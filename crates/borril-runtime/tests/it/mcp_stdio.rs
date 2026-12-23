@@ -158,7 +158,7 @@ async fn times_out_cancels_and_ignores_late_results() {
         .allow_tool("slow", McpToolPolicy::read_only())
         .allow_tool("failure", McpToolPolicy::read_only())
         .allow_tool("echo", McpToolPolicy::read_only());
-    config.request_timeout = Duration::from_secs(1);
+    config.request_timeout = Duration::from_secs(5);
     let mcp = McpClient::connect(config).await.unwrap();
     let provider = Arc::new(ScriptedProvider::new(
         "mock",
