@@ -36,8 +36,24 @@ pub struct HostLink {
     pub ready: oneshot::Receiver<Result<Ready, String>>,
     /// Lines the host printed, shown dimmed above the prompt.
     pub output: mpsc::UnboundedReceiver<String>,
+    /// Settings that changed while the interface is open.
+    pub updates: mpsc::UnboundedReceiver<Update>,
     /// Cancelled when the host is gone and tools can no longer run.
     pub closed: CancellationToken,
+}
+
+/// A change of settings while the interface is open.
+#[derive(Clone, Debug)]
+pub enum Update {
+    /// The agent's settings were read again.
+    Settings {
+        /// What to tell the person; a line that starts with `⚠` stands out.
+        lines: Vec<String>,
+        /// The secret files from now on, for a coding agent.
+        secrets: Option<mention::SecretFiles>,
+    },
+    /// The configured theme changed.
+    Theme(Theme),
 }
 
 impl HostLink {
@@ -64,6 +80,7 @@ impl HostLink {
         Self {
             ready: rx,
             output,
+            updates: mpsc::unbounded_channel().1,
             closed: CancellationToken::new(),
         }
     }
@@ -240,6 +257,7 @@ mod tests {
         let link = HostLink {
             ready,
             output,
+            updates: mpsc::unbounded_channel().1,
             closed,
         };
         (link, tx)

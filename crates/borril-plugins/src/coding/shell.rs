@@ -574,15 +574,31 @@ pub(crate) struct Shell {
     pub(crate) max_timeout: Duration,
     pub(crate) max_output: usize,
     pub(crate) sandbox: Option<OsSandbox>,
+    running: Arc<Running>,
+    probed: OnceCell<Result<PathBuf, String>>,
+}
+
+pub(crate) struct Running {
     jobs: Mutex<HashMap<String, Vec<Arc<Job>>>>,
     evicted: Mutex<HashMap<String, VecDeque<String>>>,
     counter: AtomicU64,
-    probed: OnceCell<Result<PathBuf, String>>,
     empty: EmptyFile,
     scratch: Scratch,
 }
 
-impl Drop for Shell {
+impl Default for Running {
+    fn default() -> Self {
+        Self {
+            jobs: Mutex::new(HashMap::new()),
+            evicted: Mutex::new(HashMap::new()),
+            counter: AtomicU64::new(0),
+            empty: EmptyFile::new(),
+            scratch: Scratch::new(),
+        }
+    }
+}
+
+impl Drop for Running {
     fn drop(&mut self) {
         let jobs = self.jobs.get_mut().unwrap_or_else(|e| e.into_inner());
         for job in jobs.values().flatten() {
@@ -607,6 +623,7 @@ impl Shell {
         max_output: usize,
         sandbox: Option<OsSandbox>,
         secrets: SecretFiles,
+        running: Arc<Running>,
     ) -> Self {
         let root = project.root.clone();
         let protected = project.protected.clone();
@@ -629,12 +646,8 @@ impl Shell {
             max_timeout,
             max_output,
             sandbox,
-            jobs: Mutex::new(HashMap::new()),
-            evicted: Mutex::new(HashMap::new()),
-            counter: AtomicU64::new(0),
+            running,
             probed: OnceCell::new_with(probed),
-            empty: EmptyFile::new(),
-            scratch: Scratch::new(),
         }
     }
 
@@ -727,7 +740,11 @@ impl Shell {
             if dir {
                 args.extend(["--tmpfs".into(), path.into()]);
             } else {
-                args.extend(["--ro-bind".into(), self.empty.path().into(), path.into()]);
+                args.extend([
+                    "--ro-bind".into(),
+                    self.running.empty.path().into(),
+                    path.into(),
+                ]);
             }
         }
         if cx.approved_by_person {
@@ -757,7 +774,11 @@ impl Shell {
             if dir {
                 args.extend(["--tmpfs".into(), path.into()]);
             } else {
-                args.extend(["--ro-bind".into(), self.empty.path().into(), path.into()]);
+                args.extend([
+                    "--ro-bind".into(),
+                    self.running.empty.path().into(),
+                    path.into(),
+                ]);
             }
         }
         args
@@ -772,7 +793,7 @@ impl Shell {
     ) -> seatbelt::Policy {
         let writable = sandbox.mounted_writable();
         let mut policy = seatbelt::Policy {
-            writable: vec![self.scratch.path(), PathBuf::from("/tmp")],
+            writable: vec![self.running.scratch.path(), PathBuf::from("/tmp")],
             read_only: self
                 .protected
                 .iter()
@@ -912,7 +933,7 @@ impl Shell {
             env_pairs
         };
         let env_pairs = if sandboxed && cfg!(target_os = "macos") {
-            relocate_scratch(env_pairs, &self.scratch.path())
+            relocate_scratch(env_pairs, &self.running.scratch.path())
         } else {
             env_pairs
         };
@@ -1030,6 +1051,7 @@ impl Shell {
     pub(crate) async fn start(&self, command: &str, cx: &ToolCx) -> Result<Value, ToolError> {
         let owner = cx.instance_id.canonical();
         let running = self
+            .running
             .jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1058,7 +1080,10 @@ impl Shell {
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .unwrap_or(0);
-        let id = format!("bg_{}", self.counter.fetch_add(1, Ordering::SeqCst) + 1);
+        let id = format!(
+            "bg_{}",
+            self.running.counter.fetch_add(1, Ordering::SeqCst) + 1
+        );
         let (state, _) = watch::channel(JobState::Running);
         let job = Arc::new(Job {
             id: id.clone(),
@@ -1075,13 +1100,17 @@ impl Shell {
             started: Instant::now(),
         });
         let evicted = {
-            let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            let mut jobs = self.running.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let owned = jobs.entry(owner.clone()).or_default();
             owned.push(job.clone());
             evict_finished(owned)
         };
         if !evicted.is_empty() {
-            let mut gone = self.evicted.lock().unwrap_or_else(|e| e.into_inner());
+            let mut gone = self
+                .running
+                .evicted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let ids = gone.entry(owner).or_default();
             ids.extend(evicted);
             while ids.len() > REMEMBERED_EVICTIONS {
@@ -1141,6 +1170,7 @@ impl Shell {
 
     fn job(&self, owner: &str, id: &str) -> Result<Arc<Job>, ToolError> {
         let found = self
+            .running
             .jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1150,6 +1180,7 @@ impl Shell {
             return Ok(job);
         }
         let evicted = self
+            .running
             .evicted
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1218,11 +1249,13 @@ impl Shell {
     }
 
     pub(crate) fn stop_all(&self, owner: &str) {
-        self.evicted
+        self.running
+            .evicted
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(owner);
         let removed = self
+            .running
             .jobs
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1379,6 +1412,7 @@ mod tests {
                     ask_outside_root: false,
                 },
             },
+            Arc::default(),
         );
         (shell, key)
     }
@@ -1436,7 +1470,7 @@ mod tests {
         };
         let unasked = policy_for(false, false, false);
         assert!(unasked.writable.contains(&shell.root));
-        assert!(unasked.writable.contains(&shell.scratch.path()));
+        assert!(unasked.writable.contains(&shell.running.scratch.path()));
         assert!(unasked.hidden.contains(&key), "{unasked:?}");
         assert!(unasked.read_only.contains(&shell.root.join(".git")));
         assert!(unasked.network && !unasked.local_sockets);

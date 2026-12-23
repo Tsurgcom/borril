@@ -1276,6 +1276,7 @@ impl RuntimeInner {
         let live_text: crate::actor::LiveTextSlot = Arc::new(StdMutex::new(None));
         let context_usage: crate::actor::ContextUsageSlot = Arc::new(StdMutex::new(None));
 
+        let reload = Arc::new(AtomicBool::new(false));
         let gates_snapshot = Arc::new(self.gates.read().await.clone());
         let handles = ActorHandles {
             store: self.store.clone(),
@@ -1298,6 +1299,7 @@ impl RuntimeInner {
             boot_id: self.boot_id.clone(),
             config: self.config.clone(),
             runtime: Arc::downgrade(self),
+            reload: reload.clone(),
             timezone: timezone.clone(),
             permission_mode: permission_mode.clone(),
         };
@@ -1318,6 +1320,7 @@ impl RuntimeInner {
                     timezone,
                     permission_mode,
                     template_generation: entry.generation,
+                    reload,
                     pinned_tools,
                     stopped: stopped.clone(),
                 },
@@ -2297,6 +2300,18 @@ impl BorrilRuntime {
             rt: Arc::downgrade(&self.inner),
             models,
         })
+    }
+
+    /// Makes the loaded instances of a template pick up its current registration, providers
+    /// and hooks soon, instead of once they have been idle for a while: each hibernates as
+    /// soon as it has nothing to do and loads again with its next message. A turn that runs
+    /// or waits for an answer goes on with what it started with.
+    pub async fn reload_instances(&self, template_id: &str) {
+        for entry in self.inner.residents.read().await.values() {
+            if entry.template.id == template_id {
+                entry.reload.store(true, Ordering::SeqCst);
+            }
+        }
     }
 
     pub async fn register_template(&self, template: TemplateSpec) -> Result<(), RuntimeError> {

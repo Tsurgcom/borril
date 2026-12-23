@@ -64,6 +64,18 @@ pub fn build_http_client_or_default(cfg: &HttpTransportConfig) -> reqwest::Clien
     try_build_http_client(cfg).unwrap_or_else(|_| reqwest::Client::new())
 }
 
+fn send_failure(error: &reqwest::Error) -> String {
+    let place = error.url().map(|url| url.origin().ascii_serialization());
+    let (true, Some(place)) = (error.is_connect(), place) else {
+        return error.to_string();
+    };
+    let mut cause: &dyn std::error::Error = error;
+    while let Some(deeper) = cause.source() {
+        cause = deeper;
+    }
+    format!("cannot connect to {place}: {cause}")
+}
+
 pub(crate) fn env_non_empty(var: &str) -> Option<String> {
     std::env::var(var)
         .ok()
@@ -365,7 +377,7 @@ pub async fn send_post_json(
             None => req_builder.send().await,
         }
         .map_err(|e| ProviderError::TransientNetwork {
-            detail: e.to_string(),
+            detail: send_failure(&e),
         })
     };
     tokio::select! {
@@ -2664,5 +2676,23 @@ mod tests {
             "truncated": false,
         });
         assert_eq!(format_value_text(&empty_list), "path: .\n(empty)");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_not_running_is_named_without_the_request_path() {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = free.local_addr().unwrap();
+        drop(free);
+        let error = reqwest::Client::new()
+            .get(format!("http://{address}/v1/chat?key=hidden"))
+            .send()
+            .await
+            .unwrap_err();
+        let shown = super::send_failure(&error);
+        assert!(
+            shown.starts_with(&format!("cannot connect to http://{address}: ")),
+            "{shown}"
+        );
+        assert!(!shown.contains("hidden"), "{shown}");
     }
 }

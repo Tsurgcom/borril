@@ -636,6 +636,7 @@ pub struct ResidentEntry {
     pub(crate) timezone: Arc<StdMutex<Option<String>>>,
     pub(crate) permission_mode: Arc<StdMutex<Option<PermissionMode>>>,
     pub(crate) template_generation: u64,
+    pub(crate) reload: Arc<AtomicBool>,
     pub(crate) pinned_tools: PinnedTools,
     pub(crate) stopped: CancellationToken,
 }
@@ -689,6 +690,7 @@ pub struct ActorHandles {
     pub boot_id: String,
     pub config: Arc<StdMutex<RuntimeConfig>>,
     pub(crate) runtime: Weak<RuntimeInner>,
+    pub(crate) reload: Arc<AtomicBool>,
     pub(crate) timezone: Arc<StdMutex<Option<String>>>,
     pub(crate) permission_mode: Arc<StdMutex<Option<PermissionMode>>>,
 }
@@ -4011,6 +4013,9 @@ async fn run_instance_actor_inner(
                         _ => {
                             if state.idle_since_ms.is_none() {
                                 state.mark_idle(now_epoch_ms());
+                            }
+                            if driver.handles.reload.load(Ordering::SeqCst) {
+                                state.mark_idle(0);
                             }
                             if driver.exec.review_holds_eviction(now_epoch_ms()) {
                                 None

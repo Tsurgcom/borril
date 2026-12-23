@@ -1,11 +1,11 @@
 //! The commands the interface runs itself, without asking the agent.
 
-use super::Ui;
 use super::approval::{approval_choices, parse_approval_mode};
 use super::commands::{LocalAction, command_spec};
 use super::help::{command_help, help_lines};
 use super::jobs::Job;
 use super::mode::Mode;
+use super::{Ui, Update};
 use crate::link::Backend;
 use crate::sanitize::clean_line;
 use crate::screen::{Line, Span, Tone};
@@ -213,6 +213,41 @@ impl<W: Write> Ui<W> {
         }
     }
 
+    fn set_theme(&mut self, theme: Theme) {
+        let name = theme.name;
+        self.opts.theme = theme.clone();
+        self.screen.set_theme(theme);
+        self.sync_completions();
+        self.say(format!("theme {name}"), Tone::Dim);
+    }
+
+    pub(super) async fn take_update(&mut self, update: Update) {
+        match update {
+            Update::Theme(theme) => self.set_theme(theme),
+            Update::Settings { lines, secrets } => {
+                if let Some(secrets) = secrets {
+                    self.opts.secrets = secrets;
+                }
+                self.reload_commands().await;
+                self.load_model_status().await;
+                if let Some(session) = self.session.clone()
+                    && let Ok(mode) = session.permission_mode().await
+                {
+                    self.status.mode = Some(mode);
+                }
+                self.sync_completions();
+                for line in lines {
+                    let tone = if line.starts_with('⚠') {
+                        Tone::Notice
+                    } else {
+                        Tone::Dim
+                    };
+                    self.say(clean_line(&line), tone);
+                }
+            }
+        }
+    }
+
     pub(super) fn theme_command(&mut self, arg: &str) {
         if arg.trim().is_empty() {
             let current = self.opts.theme.name;
@@ -254,11 +289,7 @@ impl<W: Write> Ui<W> {
                 self.report(lines);
             }
             Ok(ThemeCommand::Select(theme)) => {
-                let name = theme.name;
-                self.opts.theme = theme.clone();
-                self.screen.set_theme(theme);
-                self.sync_completions();
-                self.say(format!("theme {name}"), Tone::Dim);
+                self.set_theme(theme);
             }
             Err(e) => self.say(format!("✗ {e}"), Tone::Error),
         }

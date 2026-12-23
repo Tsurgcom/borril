@@ -610,11 +610,6 @@ async fn launch_with_mode(
         .await?
     };
     let store = opened.store.clone();
-    let builtin_provider_ids: HashSet<String> = ModelCatalog::with_builtin_defaults()
-        .providers()
-        .into_iter()
-        .map(|p| p.id)
-        .collect();
     let (catalog, catalog_warnings) = ModelCatalog::from_env_with_update(
         borril_runtime::paths::models_update_path(|name| std::env::var(name).ok()).as_deref(),
     );
@@ -673,13 +668,7 @@ async fn launch_with_mode(
     let env_providers = if read_only {
         Vec::new()
     } else {
-        register_providers(
-            &runtime,
-            &catalog,
-            &builtin_provider_ids,
-            &daemon_cfg.credentials,
-        )
-        .await
+        register_providers(&runtime, &catalog, &daemon_cfg.credentials).await
     };
 
     if read_only {
@@ -744,12 +733,18 @@ async fn launch_with_mode(
     })
 }
 
-async fn register_providers(
+/// Registers every provider of `catalog` that `credentials` cover, replacing ones registered
+/// before under the same id, and returns their ids.
+pub async fn register_providers(
     runtime: &BorrilRuntime,
     catalog: &ModelCatalog,
-    builtin_provider_ids: &HashSet<String>,
     credentials: &crate::ProviderCredentials,
 ) -> Vec<String> {
+    let builtin_provider_ids: HashSet<String> = ModelCatalog::with_builtin_defaults()
+        .providers()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
     let mut loaded = Vec::new();
     for mut info in catalog.providers() {
         if !credentials.registers(&info, builtin_provider_ids.contains(&info.id)) {

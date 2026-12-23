@@ -180,7 +180,7 @@ pub enum Command {
 }
 
 /// Whose agent to open and how.
-#[derive(Debug, Args)]
+#[derive(Clone, Debug, Args)]
 pub struct UserArgs {
     /// The user whose agent to open (default: your login name)
     #[arg(long, value_name = "ID")]
@@ -217,7 +217,7 @@ pub struct ChatArgs {
 }
 
 /// Flags of `borril agent`.
-#[derive(Debug, Args)]
+#[derive(Clone, Debug, Args)]
 pub struct CodingArgs {
     /// Send MESSAGE as one turn and exit (default: read piped stdin)
     #[arg(short, long, value_name = "MESSAGE", allow_hyphen_values = true)]
@@ -339,7 +339,7 @@ fn jsonl_long_help() -> String {
 }
 
 /// Options of a single turn.
-#[derive(Debug, Args)]
+#[derive(Clone, Debug, Args)]
 pub struct TurnArgs {
     /// Print the result as one JSON object
     #[arg(
@@ -384,7 +384,7 @@ pub struct TurnArgs {
 }
 
 /// What the output shows.
-#[derive(Debug, Args)]
+#[derive(Clone, Debug, Args)]
 pub struct DisplayArgs {
     /// Hide the model's reasoning
     #[arg(long)]

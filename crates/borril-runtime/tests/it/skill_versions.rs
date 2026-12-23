@@ -303,3 +303,47 @@ async fn a_new_plugin_version_reaches_new_snapshots_and_never_rewrites_history()
     .expect("the old version is dropped once no template or instance uses it");
     rt.shutdown().await;
 }
+
+#[tokio::test]
+async fn reloading_makes_an_idle_instance_use_the_new_registration_with_its_next_message() {
+    let scripted = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![text("one"), text("two")],
+    ));
+    let rt = BorrilRuntime::builder()
+        .provider(scripted.clone())
+        .plugin(Notes("v1", Arc::default()))
+        .build()
+        .await
+        .unwrap();
+    let register = async || {
+        let mut template = writer_template();
+        template.budget_policy.idle_evict_ms = 3_600_000;
+        rt.register_template_with_plugins(template, &["notes".into()], Default::default())
+            .await
+            .unwrap();
+    };
+    register().await;
+    let alice = rt.session("writer", "alice");
+    alice.run("go").await.unwrap();
+    rt.replace_plugin(Notes("v2", Arc::default()))
+        .await
+        .unwrap();
+    register().await;
+    assert!(rt.is_resident(alice.instance_id()).await);
+
+    rt.reload_instances("another").await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(rt.is_resident(alice.instance_id()).await);
+
+    rt.reload_instances("writer").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rt.is_resident(alice.instance_id()).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the idle instance hibernates");
+    assert_eq!(alice.run("again").await.unwrap().text, "two");
+    assert_eq!(pinned(&scripted.seen_requests()[1]), "STYLE-v2");
+}

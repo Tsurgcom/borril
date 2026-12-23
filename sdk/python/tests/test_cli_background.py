@@ -268,6 +268,41 @@ sandbox = false
             self.assertEqual(len(self.running()), 1)
         self.until(lambda: self.running() == [], "the agent ends with its terminal")
 
+    def test_changed_settings_reach_a_running_agent(self) -> None:
+        self.model.release.set()
+        with self.screen("agent") as screen:
+            screen.expect("New conversation")
+            screen.type("hello")
+            screen.expect("all done")
+            time.sleep(1)
+            self.write_config("two", 'mode = "accept-edits"')
+            screen.expect("settings changed: model fake/two, mode")
+            time.sleep(1)
+            screen.type("again")
+            self.until(lambda: len(self.model.models) == 2, "the second turn")
+            self.assertEqual(self.model.models, ["one", "two"])
+            time.sleep(1)
+            screen.output = ""
+            self.write_config("three", "sandbox = 7")
+            screen.expect("the changed settings are not used")
+            screen.type("and again")
+            self.until(lambda: len(self.model.models) == 3, "the third turn")
+            self.assertEqual(self.model.models, ["one", "two", "two"])
+
+    def test_changed_settings_reach_a_detached_agent(self) -> None:
+        self.model.release.set()
+        with self.screen("agent") as screen:
+            screen.expect("New conversation")
+            screen.type("/detach")
+            self.assertEqual(screen.wait(), 0)
+        self.write_config("two")
+        time.sleep(3)
+        with self.screen("agent") as screen:
+            screen.expect("attached")
+            screen.type("hello")
+            screen.expect("all done")
+        self.assertEqual(self.model.models, ["two"])
+
 
 if __name__ == "__main__":
     unittest.main()

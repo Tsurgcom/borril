@@ -548,8 +548,32 @@ pub struct CodingPlugin {
     instruction_files: bool,
     user_instructions: Option<Option<PathBuf>>,
     shell: std::sync::Mutex<Option<Arc<Shell>>>,
+    state: CodingState,
+}
+
+/// What the tools of a [`CodingPlugin`] keep while they run: background commands, file
+/// checkpoints and which file versions the agent has read.
+///
+/// Give the same one to the plugin that replaces another, with
+/// [`CodingPlugin::state`], and the agent keeps them when its settings change. Background
+/// commands stop once nothing holds the state.
+#[derive(Clone)]
+pub struct CodingState(Arc<StateInner>);
+
+struct StateInner {
+    running: Arc<shell::Running>,
     store: std::sync::Mutex<Option<Arc<checkpoints::Store>>>,
     rev_key: files::RevKey,
+}
+
+impl Default for CodingState {
+    fn default() -> Self {
+        Self(Arc::new(StateInner {
+            running: Arc::default(),
+            store: std::sync::Mutex::new(None),
+            rev_key: files::new_rev_key(),
+        }))
+    }
 }
 
 impl CodingPlugin {
@@ -574,9 +598,15 @@ impl CodingPlugin {
             instruction_files: true,
             user_instructions: None,
             shell: std::sync::Mutex::new(None),
-            store: std::sync::Mutex::new(None),
-            rev_key: files::new_rev_key(),
+            state: CodingState::default(),
         }
+    }
+
+    /// Continues with the background commands, checkpoints and read files of an earlier
+    /// plugin for the same project.
+    pub fn state(mut self, state: CodingState) -> Self {
+        self.state = state;
+        self
     }
 
     /// Sets the name agents enable the plugin by, for a host with more than one project.
@@ -742,7 +772,7 @@ impl CodingPlugin {
             guarded,
             sealed: Arc::new(self.sealed.clone()),
             guard: None,
-            rev_key: self.rev_key,
+            rev_key: self.state.0.rev_key,
         }
     }
 
@@ -1006,6 +1036,8 @@ impl Plugin for CodingPlugin {
             shell.stop_all(&instance.canonical());
         }
         if let Some(store) = self
+            .state
+            .0
             .store
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1033,11 +1065,19 @@ impl Plugin for CodingPlugin {
                 rules: secrets.clone(),
                 subject: read_subject.clone(),
             },
+            self.state.0.running.clone(),
         ));
         *self.shell.lock().unwrap_or_else(|e| e.into_inner()) = Some(shell.clone());
         let call_limit = shell.max_timeout + CALL_MARGIN;
         let store = self.checkpoints.clone().map(|settings| {
-            let store = Arc::new(checkpoints::Store::new(settings, &root));
+            let store = self
+                .state
+                .0
+                .store
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(|| Arc::new(checkpoints::Store::new(settings, &root)))
+                .clone();
             plugin
                 .hooks(Arc::new(checkpoints::CheckpointHooks {
                     store: store.clone(),
@@ -1047,7 +1087,6 @@ impl Plugin for CodingPlugin {
                 }));
             store
         });
-        *self.store.lock().unwrap_or_else(|e| e.into_inner()) = store.clone();
         let file_limit = store.as_ref().map(|_| SNAPSHOT_LIMIT);
         if let Some(store) = store.clone() {
             std::thread::spawn(move || {

@@ -1,7 +1,7 @@
 use borril_kernel::{
     PendingInteraction, ProjectedBlock, ProjectedRequest, StopReason, TokenUsage, TurnOutcome,
 };
-use borril_plugins::{CodingPlugin, OsSandbox};
+use borril_plugins::{CodingPlugin, CodingState, OsSandbox};
 use borril_providers::{ProviderEvent, ScriptedProvider, ScriptedTurn};
 use borril_runtime::prelude::*;
 use std::path::PathBuf;
@@ -908,6 +908,65 @@ async fn background_commands_report_output_finish_and_stop() {
         "the stopped command survived"
     );
     assert!(err(&run.requests, "missing").contains("no background command"));
+}
+
+#[tokio::test]
+async fn background_commands_and_read_files_survive_a_replaced_plugin() {
+    let dir = TempDir::new();
+    let provider = Arc::new(ScriptedProvider::new(
+        "mock",
+        vec![
+            calls(&[(
+                "start",
+                "bash",
+                json!({ "command": "echo $$ > job.pid; echo up; exec sleep 60", "run_in_background": true }),
+            )]),
+            done(),
+            calls(&[(
+                "look",
+                "bash_output",
+                json!({ "background_id": "bg_1", "wait": 1 }),
+            )]),
+            done(),
+        ],
+    ));
+    let state = CodingState::default();
+    let plugin = || CodingPlugin::new(dir.proj()).state(state.clone());
+    let agent = || AgentDef::new("coder").model("mock/m1").plugin("coding");
+    let rt = BorrilRuntime::builder()
+        .provider(provider.clone())
+        .plugin(plugin())
+        .agent(agent())
+        .build()
+        .await
+        .unwrap();
+    rt.set_template_permission_mode("coder", PermissionMode::AllowAll)
+        .unwrap();
+    let session = rt.session("coder", "ada");
+    session.run("start").await.unwrap();
+    rt.replace_plugin(plugin().secret_path("private/**"))
+        .await
+        .unwrap();
+    rt.register_agent(agent()).await.unwrap();
+    rt.reload_instances("coder").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while rt.is_resident(session.instance_id()).await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the idle agent hibernates");
+    session.run("look").await.unwrap();
+    let looked = ok(&provider.seen_requests(), "look");
+    assert_eq!(looked["status"], "running");
+    assert_eq!(looked["output"], "up\n");
+    let pid = dir.get("job.pid");
+    rt.shutdown().await;
+    drop((rt, session, state));
+    assert!(
+        eventually_dead(pid.trim()).await,
+        "the command stops with the agent"
+    );
 }
 
 #[tokio::test]

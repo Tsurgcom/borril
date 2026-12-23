@@ -24,7 +24,7 @@ mod tests;
 
 pub use approval::{Decision, approval_lines};
 pub use commands::ui_command_names;
-pub use options::{AcceptEdits, HandOff, HostLink, Opened, Ready, TrustPrompt, UiOptions};
+pub use options::{AcceptEdits, HandOff, HostLink, Opened, Ready, TrustPrompt, UiOptions, Update};
 pub use run::run;
 
 use crate::editor::{Action, Editor};

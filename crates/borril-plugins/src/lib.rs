@@ -14,7 +14,7 @@ pub mod seatbelt;
 pub mod wasm;
 pub mod web;
 
-pub use coding::{Checkpoints, CodingPlugin, OsSandbox};
+pub use coding::{Checkpoints, CodingPlugin, CodingState, OsSandbox};
 pub use fsutil::{AtomicPermissions, create_private_dir, lock_path, open_lock, write_atomic};
 pub use python::{
     PYTHON_WORKER_ENV, PythonLimits, PythonPlugin, PythonWorker, serve_python_worker,

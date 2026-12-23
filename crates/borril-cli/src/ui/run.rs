@@ -126,6 +126,10 @@ pub async fn run<W: Write>(
                 ui.say(format!("│ {}", clean_line(&line)), Tone::Dim);
                 true
             }
+            Some(update) = link.updates.recv() => {
+                ui.take_update(update).await;
+                true
+            }
             () = link.closed.cancelled(), if !ready_pending => {
                 ui.flush_text();
                 if ui.backend.as_ref().is_some_and(|b| b.remote().is_some()) {

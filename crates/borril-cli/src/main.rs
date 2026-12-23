@@ -261,6 +261,48 @@ struct Coding {
     plan: bool,
     extensions: Arc<Extensions>,
     hooks: ProjectHooks,
+    args: CodingArgs,
+    state: borril_plugins::CodingState,
+    rules: RuleSource,
+}
+
+/// Where the coding agent's permission rules come from, so that switching how edits run and
+/// reading the settings again both start from the current ones.
+#[derive(Clone, Default)]
+struct RuleSource(Arc<std::sync::Mutex<Option<CodingRules>>>);
+
+struct CodingRules {
+    user: Vec<borril_runtime::PermissionRule>,
+    project: borril_agent::extensions::ProjectSettings,
+    config: borril_agent::AgentConfig,
+}
+
+impl RuleSource {
+    fn set(&self, rules: CodingRules) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(rules);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+    }
+
+    fn apply(&self, runtime: &BorrilRuntime, accept_edits: bool) {
+        let rules = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rules) = rules.as_ref() else {
+            return;
+        };
+        let mut config = rules.config.clone();
+        if accept_edits {
+            config.mode = borril_agent::Mode::AcceptEdits;
+        } else if config.mode == borril_agent::Mode::AcceptEdits {
+            config.mode = borril_agent::Mode::Ask;
+        }
+        runtime.set_developer_permission_rules(rules_with_project(
+            &rules.project,
+            &rules.user,
+            &config,
+        ));
+    }
 }
 
 #[derive(Clone)]
@@ -762,9 +804,60 @@ async fn register_coding(
         who.writable,
     )
     .await?;
-    let file = launched.prepared.config_file.as_ref();
-    let profile = launched.prepared.profile;
-    let checkpoints = match &launched.db {
+    let mcp: Vec<String> = launched
+        .prepared
+        .config_file
+        .as_ref()
+        .map(|f| f.mcp_servers(launched.prepared.profile))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|server| server.name)
+        .collect();
+    let place = CodingPlace {
+        runtime: &launched.runtime,
+        db: &launched.db,
+        file: launched.prepared.config_file.as_ref(),
+        profile: launched.prepared.profile,
+        mcp: &mcp,
+    };
+    install_coding(&place, coding, who, notices, false).await?;
+    if coding.plan && who.writable {
+        let id = borril_kernel::InstanceId::new(borril_agent::AGENT_ID, &who.user);
+        launched
+            .runtime
+            .set_permission_mode(&id, Some(borril_runtime::PermissionMode::Plan))
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Where a coding agent is installed, beside its own settings.
+struct CodingPlace<'a> {
+    runtime: &'a BorrilRuntime,
+    db: &'a borrild::StoreLocation,
+    file: Option<&'a borril_runtime::ConfigFile>,
+    profile: borril_runtime::Profile,
+    mcp: &'a [String],
+}
+
+/// Registers the coding agent, its tools, rules and hooks, in place of the ones registered
+/// before when it `replaces` them.
+async fn install_coding(
+    place: &CodingPlace<'_>,
+    coding: &Coding,
+    who: &Who,
+    notices: HookNotices,
+    replaces: bool,
+) -> Result<(), String> {
+    let CodingPlace {
+        runtime: rt,
+        db,
+        file,
+        profile,
+        mcp,
+    } = *place;
+    let checkpoints = match db {
         _ if !who.writable => None,
         borrild::StoreLocation::Sqlite(path) => path
             .parent()
@@ -772,17 +865,19 @@ async fn register_coding(
         _ => None,
     };
     let has_checkpoints = checkpoints.is_some();
-    let rt = &launched.runtime;
     rt.set_template_permission_mode(borril_agent::AGENT_ID, coding.config.mode.permission_mode())
         .map_err(|e| e.to_string())?;
     let user = file
         .map(|f| f.permission_rules(profile))
         .unwrap_or_default();
-    rt.set_developer_permission_rules(rules_with_project(
-        &coding.extensions.project,
-        &user,
-        &coding.config,
-    ));
+    coding.rules.set(CodingRules {
+        user,
+        project: coding.extensions.project.clone(),
+        config: coding.config.clone(),
+    });
+    coding
+        .rules
+        .apply(rt, coding.config.mode == borril_agent::Mode::AcceptEdits);
     if !coding.config.hooks.is_empty() || !coding.extensions.project.hooks.is_empty() {
         let hooks = ShellHooks::new(
             &coding.root,
@@ -794,25 +889,26 @@ async fn register_coding(
         );
         rt.set_hook_timeout(hooks.time_budget());
         rt.register_hooks(Arc::new(hooks)).await;
+    } else if replaces {
+        rt.clear_hooks().await;
     }
     let checkpoints = match (checkpoints, borril_cli::credentials::file_path(env_var)) {
         (Some(c), Some(file)) => Some(c.exclude(file)),
         (c, _) => c,
     };
     let mut plugin = borril_agent::coding_plugin(&coding.root, &coding.config, checkpoints)
-        .seal_keychain_service(borril_cli::credentials::SERVICE);
+        .seal_keychain_service(borril_cli::credentials::SERVICE)
+        .state(coding.state.clone());
     if let Some(file) = borril_cli::credentials::file_path(env_var) {
         plugin = plugin.seal_path(file);
     }
-    rt.register_plugin(plugin)
-        .await
-        .map_err(|e| e.to_string())?;
-    let mcp: Vec<String> = file
-        .map(|f| f.mcp_servers(profile))
-        .unwrap_or_default()
-        .iter()
-        .map(|server| format!("mcp-{}", server.name))
-        .collect();
+    let registered = if replaces {
+        rt.replace_plugin(plugin).await
+    } else {
+        rt.register_plugin(plugin).await
+    };
+    registered.map_err(|e| e.to_string())?;
+    let mcp: Vec<String> = mcp.iter().map(|name| format!("mcp-{name}")).collect();
     let agent = coding.extensions.with_skills(borril_agent::definition(
         &coding.config,
         &coding.model,
@@ -827,12 +923,6 @@ async fn register_coding(
         notices(format!("⚠ {warning}"));
     }
     rt.register_agent(agent).await.map_err(|e| e.to_string())?;
-    if coding.plan && who.writable {
-        let id = borril_kernel::InstanceId::new(borril_agent::AGENT_ID, &who.user);
-        rt.set_permission_mode(&id, Some(borril_runtime::PermissionMode::Plan))
-            .await
-            .map_err(|e| e.to_string())?;
-    }
     Ok(())
 }
 
@@ -923,6 +1013,9 @@ fn coding_target(args: &CodingArgs, writable: bool) -> Result<Target, String> {
         plan: args.plan || args.mode.as_deref() == Some("plan"),
         extensions: Arc::new(extensions),
         hooks,
+        args: args.clone(),
+        state: borril_plugins::CodingState::default(),
+        rules: RuleSource::default(),
     })))
 }
 
@@ -1115,38 +1208,19 @@ struct Banner {
 }
 
 fn accept_edits_switch(
-    target: &Target,
     started: &Started,
     on: &Arc<AtomicBool>,
+    rules: &RuleSource,
 ) -> Option<ui::AcceptEdits> {
-    let (Target::Coding(coding), Started::Local(launched, _)) = (target, started) else {
+    let Started::Local(launched, _) = started else {
         return None;
     };
-    if coding.config.mode != borril_agent::Mode::AcceptEdits {
+    if rules.is_empty() {
         return None;
     }
     let runtime = launched.runtime.clone();
-    let user = launched
-        .prepared
-        .config_file
-        .as_ref()
-        .map(|f| f.permission_rules(launched.prepared.profile))
-        .unwrap_or_default();
-    let extensions = coding.extensions.clone();
-    let config = coding.config.clone();
-    let switch = ui::AcceptEdits::new(on.clone(), move |on| {
-        let mut config = config.clone();
-        config.mode = if on {
-            borril_agent::Mode::AcceptEdits
-        } else {
-            borril_agent::Mode::Ask
-        };
-        runtime.set_developer_permission_rules(rules_with_project(
-            &extensions.project,
-            &user,
-            &config,
-        ));
-    });
+    let rules = rules.clone();
+    let switch = ui::AcceptEdits::new(on.clone(), move |on| rules.apply(&runtime, on));
     switch.set(switch.is_on());
     Some(switch)
 }
@@ -1351,15 +1425,26 @@ async fn interactive_until_exit(
     banner: Banner,
 ) -> Result<i32, String> {
     check_read_only_owner_only(&who, &banner.owner_only)?;
+    let configured = match &target {
+        Target::Coding(coding) => coding.model.clone(),
+        _ => String::new(),
+    };
     let target = if who.writable {
         first_run(target).await?
     } else {
         target
     };
-    let edits_on = Arc::new(AtomicBool::new(true));
+    let (edits_on, rules) = match &target {
+        Target::Coding(coding) => (
+            coding.config.mode == borril_agent::Mode::AcceptEdits,
+            coding.rules.clone(),
+        ),
+        _ => (false, RuleSource::default()),
+    };
+    let edits_on = Arc::new(AtomicBool::new(edits_on));
     let shell = Terminal::from_env();
     loop {
-        let (started, link) = start(target.clone(), who.clone(), true).await?;
+        let (started, mut link) = start(target.clone(), who.clone(), true).await?;
         if matches!(started, Started::Attached) && !banner.owner_only.is_empty() {
             started.stop().await;
             return Err(format!(
@@ -1375,9 +1460,19 @@ async fn interactive_until_exit(
             ));
         }
         let mut shown = banner.clone();
-        shown.accept_edits = accept_edits_switch(&target, &started, &edits_on);
+        shown.accept_edits = accept_edits_switch(&started, &edits_on, &rules);
         let open = OpenAgent::default();
-        shown.opened = open.watcher(shell.clone());
+        let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        link.updates = updates_rx;
+        let settings = sync::Settings::new(
+            &target,
+            &started,
+            configured.clone(),
+            shown.accept_edits.clone(),
+            display.theme.clone(),
+            updates_tx,
+        );
+        shown.opened = open.watcher(shell.clone(), settings);
         let closed = link.closed.clone();
         let code = tokio::select! {
             code = interactive(
@@ -1396,6 +1491,7 @@ async fn interactive_until_exit(
             }
             code => code,
         };
+        open.sync.lock().unwrap_or_else(|e| e.into_inner()).take();
         started.stop().await;
         drop(open);
         if code != Ok(ui::OWNER_GONE) {
@@ -1404,26 +1500,32 @@ async fn interactive_until_exit(
     }
 }
 
+type Shown = (Ready, Option<Announced>);
+
 /// The agent this terminal shows, once it is ready, and this process's description when it
 /// is the one that runs it.
 #[derive(Clone, Default)]
-struct OpenAgent(Arc<std::sync::Mutex<Option<(Ready, Option<Announced>)>>>);
+struct OpenAgent {
+    shown: Arc<std::sync::Mutex<Option<Shown>>>,
+    sync: Arc<std::sync::Mutex<Option<sync::Watching>>>,
+}
 
 impl OpenAgent {
-    fn watcher(&self, shell: Terminal) -> ui::Opened {
+    fn watcher(&self, shell: Terminal, settings: sync::Settings) -> ui::Opened {
         let open = self.clone();
         ui::Opened::new(move |ready| {
             let announced = match &ready.backend {
                 Backend::Local(_) if ready.who.writable => {
                     borril_cli::link::attach_socket(&ready.db).and_then(|socket| {
-                        Announced::new(&socket, &ready.template_id, &ready.who.user, &ready.db)
-                            .ok()
+                        Announced::new(&socket, &ready.template_id, &ready.who.user, &ready.db).ok()
                     })
                 }
                 _ => None,
             };
             let can_detach = announced.is_some() && shell.can_leave();
-            *open.0.lock().unwrap_or_else(|e| e.into_inner()) = Some((ready.clone(), announced));
+            *open.shown.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((ready.clone(), announced));
+            *open.sync.lock().unwrap_or_else(|e| e.into_inner()) = Some(settings.watch(ready));
             can_detach
         })
     }
@@ -1431,7 +1533,7 @@ impl OpenAgent {
     /// Leaves the agent the person is done with: runs on without the terminal while a turn
     /// does, or for as long as it takes when they asked to `detach`.
     async fn leave(&self, detach: bool, shell: &Terminal, closed: CancellationToken) {
-        let taken = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let taken = self.shown.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some((ready, announced)) = taken else {
             return;
         };
@@ -3657,6 +3759,7 @@ fn drop_provider_keys(command: &Command) {
     );
 }
 
+mod sync;
 mod upgrade;
 
 fn cmd_upgrade(args: borril_cli::cli::UpgradeArgs) -> ExitCode {
@@ -4096,6 +4199,12 @@ mod tests {
                 digest: String::new(),
                 answer: None,
             },
+            args: match Cli::parse_from(["borril", "agent"]).command {
+                Command::Agent(args) => args,
+                other => panic!("{other:?}"),
+            },
+            state: Default::default(),
+            rules: super::RuleSource::default(),
         }));
         assert_eq!(first_run_asks(&coding, &none).as_deref(), Some("anthropic"));
         assert_eq!(first_run_asks(&coding, &keyed), None);

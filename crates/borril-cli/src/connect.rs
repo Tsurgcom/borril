@@ -468,7 +468,12 @@ pub fn model_for(catalog: &ModelCatalog, provider: &str) -> Option<String> {
         .map(|(m, _)| format!("{provider}/{m}"))
 }
 
-fn load_for_runtime() -> Result<Loaded, String> {
+/// Reads the stored credentials a runtime uses.
+///
+/// # Errors
+///
+/// Returns why the credential store could not be read.
+pub fn load_for_runtime() -> Result<Loaded, String> {
     Credentials::from_env(|n| std::env::var(n).ok())?.load()
 }
 

@@ -721,6 +721,7 @@ impl AgentHost {
             HostLink {
                 ready,
                 output,
+                updates: tokio::sync::mpsc::unbounded_channel().1,
                 closed,
             },
         ))
@@ -798,6 +799,7 @@ pub fn attach(read_fd: i32, write_fd: i32) -> std::io::Result<(HostLink, Cancell
         HostLink {
             ready,
             output,
+            updates: tokio::sync::mpsc::unbounded_channel().1,
             closed,
         },
         shutdown,
