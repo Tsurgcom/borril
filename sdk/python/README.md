@@ -1,12 +1,12 @@
 # borril
 
-The Python SDK for [Borril](https://borril.com), an agent harness you embed in your own application. You define agents, typed tools and models in code; the `borrild` daemon runs each turn durably, so conversations, approvals and schedules survive restarts. The package includes the daemon and the `borril` command, and has no Python dependencies.
+Python SDK for [Borril](https://borril.com), an open-source runtime for durable AI agents. Define agents, models, and typed tools in Python while the bundled `borrild` daemon handles the conversation loop and persists state across restarts. Zero Python dependencies, with the daemon and `borril` CLI included.
 
-Borril is in beta: a new `0.x` release can still change the API.
+*Borril is in beta, so APIs may still change before 1.0.*
 
 ## Install
 
-It needs Python 3.10 or later. With [uv](https://docs.astral.sh/uv/), in your project:
+Requires Python 3.10+. Add it to your project with [uv](https://docs.astral.sh/uv/):
 
 ```sh
 uv add borril
@@ -33,14 +33,14 @@ agent = Agent(
 print(agent.ask("Do I need a coat in Paris?"))
 ```
 
-The signature and docstring of a tool are what the model sees. Save the file as `agent.py` and run it with the provider's key in the environment:
+The model sees each tool's function signature and docstring. Save this as `agent.py` and run it with your provider's API key:
 
 ```sh
 export OPENAI_API_KEY=sk-...
 uv run agent.py
 ```
 
-To chat with the same agent in your terminal, run `uv run borril repl agent.py`.
+To chat with the agent in your terminal, run `uv run borril repl agent.py`.
 
 ## Documentation
 

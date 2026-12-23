@@ -19,7 +19,7 @@ Borril is an agent harness you embed in your own application: you register agent
 | [references/operations.md](references/operations.md) | Deploying `borrild` |
 | [references/troubleshooting.md](references/troubleshooting.md) | Errors by symptom |
 
-This skill describes Borril 0.3, a beta; check which release the project pins before writing code.
+This skill targets Borril 0.3 (beta); check which release the project pins before writing code.
 
 ## Add an agent to an application
 

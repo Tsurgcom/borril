@@ -3,15 +3,15 @@ title: Releases
 description: How Borril numbers its releases, what can change during the beta, and how SDKs, daemons and databases of different releases work together.
 ---
 
-Borril is in beta, at release 0. The CLI, daemon, Python and TypeScript packages and Rust crates share one number, so everything in release `0.3.0` belongs together.
+Borril is currently in `0.x` beta. The CLI, daemon, Python and TypeScript SDKs, and Rust crates all share the same release number, so everything from `0.3.0` matches.
 
 <Callout type="info">
-  Development builds were numbered 1.0 to 1.1.2 for a while. That was a versioning mistake: none of them was a finished release 1. Numbering continues from `0.3.0`, which is newer than all of them.
+  Early development builds were mistakenly tagged `1.0` through `1.1.2`. Releases now continue from `0.3.0`, which supersedes them.
 </Callout>
 
 ## Release numbers
 
-`borril --version` prints the release you have. The first line of `borril doctor` shows it too, with the protocol:
+`borril --version` prints the installed release. The first line of `borril doctor` prints it alongside the wire protocol:
 
 ```text title="Output"
 borril 0.3.0 (protocol 0.18)
@@ -19,17 +19,17 @@ borril 0.3.0 (protocol 0.18)
 
 | Number | When it goes up |
 | --- | --- |
-| `0.x.0` | New features. During the beta, these can also change or remove parts of the API. |
-| `0.x.y` | Fixes only. |
-| `1.0.0` | The end of the beta. |
+| `0.x.0` | New features; may include breaking API changes before 1.0. |
+| `0.x.y` | Bug fixes only. |
+| `1.0.0` | First stable release. |
 
-Each release is tagged with a `v` in front, such as `v0.3.0`.
+Each release is tagged with a leading `v`, such as `v0.3.0`.
 
 ## What can change
 
-During the beta, a new `0.x` release can break your code: names, parameters, config keys and the wire protocol may change. The release notes list every such change. Fix releases, such as `0.3.1`, don't break anything on purpose.
+Before 1.0, minor releases (`0.x.0`) may change APIs, config keys, or the wire protocol. Breaking changes are listed in the release notes. Patch releases (like `0.3.1`) only contain fixes.
 
-Your data carries over: a database written by an earlier release opens in a later one after a [schema upgrade](#database-schemas).
+Existing databases carry forward across releases via [schema upgrades](#database-schemas).
 
 ### Pinning a release
 

@@ -18,21 +18,23 @@
   <a href="https://borril.com/docs/cli">CLI</a>
 </p>
 
-**Borril is an open-source runtime for durable AI agents in Python, TypeScript and Rust.** It is in beta: a new `0.x` release can still change the API. It runs the loop between your model and your tools, saves each turn, and resumes work across application restarts.
+**Borril is an open-source runtime for durable AI agents in Python, TypeScript, and Rust.** Embed it in your application to handle model calls, run typed tools, and checkpoint every turn to SQLite or PostgreSQL so conversations and approvals pick up where they left off after a restart.
 
-One runtime can serve many conversations or branches of a workflow. Each session has its own history, permissions and pending work. When a session goes idle, Borril frees its in-memory agent state. A new message, a scheduled wake-up or an approval can bring it back.
+A single runtime serves many isolated sessions, each with its own history, permissions, and schedules. Idle sessions hibernate to disk and wake back up on the next message, approval, or scheduled run.
+
+*Borril is in beta, so APIs may still change before 1.0.*
 
 ## Install
 
-For Python on Linux (x86-64 or ARM64), add the package. It includes the daemon and the CLI.
+For Python on Linux (x86-64 or ARM64), install the package with [uv](https://docs.astral.sh/uv/). It bundles both the daemon and the CLI:
 
 ```sh
 uv add borril
 ```
 
-The TypeScript SDK is not on npm yet; [install it from a release](https://borril.com/docs/installation?lang=typescript).
+For TypeScript, [install from a release](https://borril.com/docs/installation?lang=typescript) (the package isn't on npm yet).
 
-To install only the CLI and daemon in `~/.local/bin`:
+To install just the CLI and daemon into `~/.local/bin`:
 
 ```sh
 curl -fsSL https://borril.com/install.sh | sh
@@ -42,34 +44,34 @@ borril doctor
 <details>
 <summary>Installer options</summary>
 
-Pass flags after `sh -s --`. `--prefix DIR` for a custom destination, `--release TAG` for a specific release or `--channel nightly` for the newest nightly build.
+Pass flags after `sh -s --`: `--prefix DIR` changes the install directory, `--release TAG` pins a specific release, and `--channel nightly` pulls the latest nightly build.
 
 </details>
 
-See [Installation](https://borril.com/docs/installation) for Rust, SDK-only installs and removal. Run [`borril upgrade`](https://borril.com/docs/cli/upgrade) to update.
+See [Installation](https://borril.com/docs/installation) for Rust, SDK-only installs, and uninstall instructions. Run [`borril upgrade`](https://borril.com/docs/cli/upgrade) to update.
 
 ## Try it locally
 
-From a checkout, run either example with a recent stable Rust toolchain. The Python example also needs [uv](https://docs.astral.sh/uv/) and Python 3.10 or later. With no provider credentials set, both examples use scripted replies and run the tools locally.
+From a checkout, you only need a recent stable Rust toolchain (plus [uv](https://docs.astral.sh/uv/) and Python 3.10+ for the Python example). With no API keys set, both examples run locally against scripted replies.
 
-**Python** uses the local `borrild` daemon. The SDK starts it for you.
+**Python** talks to the local `borrild` daemon, which the SDK starts automatically:
 
 ```sh
 cargo build --locked --bin borrild
 uv run --locked --project sdk/python sdk/python/examples/00_minimal_agent.py
 ```
 
-**Rust** embeds the runtime directly in your application.
+**Rust** embeds the runtime directly in your process:
 
 ```sh
 cargo run --locked -p borril-runtime --example minimal
 ```
 
-Set `ANTHROPIC_API_KEY` to run either example against a live model. The Python examples also accept `BORRIL_MODEL` in `provider/model` form with the corresponding provider key.
+Set `ANTHROPIC_API_KEY` to run either example against a live model. The Python examples also accept `BORRIL_MODEL` (`provider/model`) alongside that provider's key.
 
 ## Give an agent a tool
 
-This release assistant checks a build and saves the conversation in SQLite. The example uses a local build record and a scripted model so you can run it without an API key.
+Here's a small release assistant that checks a build status and saves the conversation to SQLite. It uses a scripted model so you can run it without an API key:
 
 ```python
 from borril import Agent, ProviderSpec, tool
@@ -99,19 +101,19 @@ agent = Agent(
 print(agent.ask("Did build 728 pass?", session="release-42"))
 ```
 
-Save this as `release.py` in the repository root and run `uv run --locked --project sdk/python release.py`. The script executes the Python function and writes the session to `releases.db`. To let a live model choose the tool and write the answer, remove the `provider` argument and set `ANTHROPIC_API_KEY`.
+Save this as `release.py` in the repository root and run `uv run --locked --project sdk/python release.py`. It calls `build_status`, prints the reply, and saves the session to `releases.db`. Remove `provider` and set `ANTHROPIC_API_KEY` to run it against a live model.
 
 ## What survives a restart?
 
-The default store is in memory. Use a SQLite file or PostgreSQL for durable sessions.
+Sessions default to an in-memory store. Point Borril at a SQLite file or PostgreSQL to persist them:
 
-- **Conversations** resume when you reopen the same database with the same agent name and session key.
-- **Approvals** stay pending across deployments. A release can wait for a reviewer without keeping a worker alive.
-- **Tool calls** are recorded before execution. If a crash leaves the outcome uncertain, Borril can ask the host to reconcile it. Check the external system before retrying a side effect such as publishing a release.
+- **Conversations** pick up where they left off when you reopen the database with the same agent name and session key.
+- **Approvals** stay pending across restarts and deployments, so a workflow can wait on a reviewer without keeping a worker process running.
+- **Tool calls** are written to the store before they run. If your app crashes mid-call, Borril flags the turn for recovery so you can check the external system before retrying a side effect.
 
-Explore the [Python examples](sdk/python/examples/README.md), the [Rust runtime](crates/borril-runtime/README.md) or the [sandboxed coding agent](crates/borril-plugins/examples/coding_agent.rs).
+More examples: [Python](sdk/python/examples/README.md), [Rust runtime](crates/borril-runtime/README.md), and the [sandboxed coding agent](crates/borril-plugins/examples/coding_agent.rs).
 
-For a hosted daemon, see the [systemd unit](deploy/systemd/) and [Compose example](deploy/compose/). The container image is `ghcr.io/tsurgcom/borrild`. Releases use `X.Y.Z` and `latest`, and builds from `master` use `edge` and `sha-<commit>`.
+To run `borrild` as a shared service, see the [systemd unit](deploy/systemd/) and [Compose example](deploy/compose/). Container images are published to `ghcr.io/tsurgcom/borrild` (`X.Y.Z` and `latest` for releases; `nightly` and `sha-<commit>` for nightly builds).
 
 ## Contributing
 

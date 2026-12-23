@@ -1,12 +1,12 @@
 # borril
 
-The TypeScript and JavaScript SDK for [Borril](https://borril.com), an agent harness you embed in your own application. You define agents, typed tools and models in code; the `borrild` daemon runs each turn durably, so conversations, approvals and schedules survive restarts. The SDK has the same features as the Python SDK, no runtime dependencies, and types and JSDoc for plain JavaScript.
+TypeScript and JavaScript SDK for [Borril](https://borril.com), an open-source runtime for durable AI agents. Define agents, models, and typed tools in code while the `borrild` daemon handles the conversation loop and persists state across restarts. Full parity with the Python SDK, zero runtime dependencies, and JSDoc types for plain JavaScript.
 
-It needs Node.js 22.18 or later, on Linux or macOS.
+Requires Node.js 22.18+ on Linux or macOS. *Borril is in beta, so APIs may still change before 1.0.*
 
 ## Install
 
-The package is not published on npm yet. Build it from a checkout of this repository, which needs Rust for the daemon:
+The package isn't on npm yet. Build it from a checkout of this repository (requires Rust for the daemon):
 
 ```sh
 cargo build --bin borrild --bin borril
@@ -85,7 +85,7 @@ The SDK is an ES module. `require("borril")` works too.
 
 ## Examples
 
-[`examples/`](https://github.com/tsurgcom/borril/tree/master/sdk/typescript/examples) holds runnable agents, from one tool to a sandboxed coding agent and an authenticated web gateway. They import `borril`, so run `npm run build` first. This one needs no API key:
+[`examples/`](https://github.com/tsurgcom/borril/tree/master/sdk/typescript/examples) includes runnable agents, from a single-tool demo to a sandboxed coding agent and an authenticated web gateway. They import `borril`, so run `npm run build` first. This one needs no API key:
 
 ```sh
 node examples/00-minimal-agent.ts
