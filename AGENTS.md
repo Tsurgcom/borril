@@ -21,7 +21,7 @@ scripts/         install.sh, uninstall.sh and maintenance scripts
 examples/        Wasm plugin example (a workspace member)
 ```
 
-`borril-kernel` is at the base. `borril-providers` and `borril-runtime` build on it; `borril-plugins`, `borril-agent`, `borrild`, `borril-cli` and `borril-eval` build on the runtime. `borril-plugin-guest` is standalone and implements the guest side of the Wasm plugin ABI. `provider-soup` is a separate program with its own `Cargo.toml` and `Cargo.lock`: Borril runs it and calls its HTTP API, and neither depends on the other's crates. Read [`provider-soup/DEVELOPING.md`](provider-soup/DEVELOPING.md) before changing it. The Python and TypeScript SDKs talk only to `borrild`, or to the daemon linked into `borril`; the CLI's halves in them are `sdk/python/borril/_clihost.py` and `sdk/typescript/src/clihost.ts`.
+`borril-kernel` is at the base. `borril-providers` and `borril-runtime` build on it; `borril-plugins`, `borril-agent`, `borrild`, `borril-cli` and `borril-eval` build on the runtime. `borril-plugin-guest` is standalone and implements the guest side of the Wasm plugin ABI. `provider-soup` is a separate program with its own `Cargo.toml` and `Cargo.lock`: Borril runs it and calls its HTTP API, and neither depends on the other's crates. It is published as [Tsurgcom/provider-soup](https://github.com/Tsurgcom/provider-soup), a copy of this folder made with `git subtree split --prefix=provider-soup`: change it here, never there. Read [`provider-soup/DEVELOPING.md`](provider-soup/DEVELOPING.md) before changing it. The Python and TypeScript SDKs talk only to `borrild`, or to the daemon linked into `borril`; the CLI's halves in them are `sdk/python/borril/_clihost.py` and `sdk/typescript/src/clihost.ts`.
 
 ## Hard rules
 

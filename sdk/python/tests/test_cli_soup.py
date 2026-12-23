@@ -497,7 +497,10 @@ class ProviderSoup(unittest.TestCase):
         ran = self.cli("chat", "--model", MODEL, "-m", "hello")
         self.assertEqual(ran.returncode, 2, ran.stdout)
         self.assertEqual(ran.stderr.count(told), 1, ran.stderr)
-        self.assertIn("cargo install --path provider-soup", ran.stderr)
+        self.assertIn(
+            "cargo install --locked --git https://github.com/Tsurgcom/provider-soup",
+            ran.stderr,
+        )
         with self.screen("connect", "soup") as screen:
             self.assertNotEqual(screen.wait(), 0, screen.output)
             self.assertIn(told, " ".join(screen.output.split()))
@@ -815,7 +818,10 @@ sandbox = false
         self.assertNotEqual(code, 0)
         said = " ".join(screen.output.split())
         self.assertIn("gives Borril the models of many more providers", said)
-        self.assertIn("cargo install --path provider-soup", said)
+        self.assertIn(
+            "cargo install --locked --git https://github.com/Tsurgcom/provider-soup",
+            said,
+        )
         self.assertFalse(os.path.exists(self.home / "data" / "credentials.toml"))
 
     def test_cancelling_the_key_stores_nothing(self) -> None:

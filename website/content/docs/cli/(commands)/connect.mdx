@@ -43,10 +43,10 @@ Borril refuses anything else without repeating it, so a key pasted at this promp
 
 ## More providers with provider-soup
 
-`provider-soup` is a separate program that gives Borril the models of many more providers. Build it in a checkout of the Borril repository:
+`provider-soup` is a separate program that gives Borril the models of many more providers. Install it with a current [Rust toolchain](https://rustup.rs):
 
 ```bash
-cargo install --path provider-soup
+cargo install --locked --git https://github.com/Tsurgcom/provider-soup
 ```
 
 Then run `borril connect` and choose **Connect more providers via provider-soup**, the last entry, or go straight to it:

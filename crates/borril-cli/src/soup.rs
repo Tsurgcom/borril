@@ -378,8 +378,8 @@ struct Status {
 
 fn outdated() -> String {
     format!(
-        "this {PROGRAM} is too old for Borril: update it in a checkout of the Borril repository \
-         with `cargo install --path provider-soup`"
+        "this {PROGRAM} is too old for Borril: update it with \
+         `cargo install --locked --git https://github.com/Tsurgcom/provider-soup`"
     )
 }
 
@@ -408,9 +408,8 @@ impl Program {
             .ok_or_else(|| {
                 format!(
                     "{PROGRAM} is a separate program that gives Borril the models of many more \
-                     providers, and it is not on PATH. It is not published yet: build it in a \
-                     checkout of the Borril repository with `cargo install --path \
-                     provider-soup`, then try again"
+                     providers, and it is not on PATH. Install it with `cargo install --locked \
+                     --git https://github.com/Tsurgcom/provider-soup`, then try again"
                 )
             })
     }
