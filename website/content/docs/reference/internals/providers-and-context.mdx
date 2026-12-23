@@ -155,7 +155,7 @@ The kernel escalates to Stage 2 when Stage 1 cannot reclaim enough tokens, fails
 
 ### Stage 2: when summarization runs
 
-- **In the turn.** A model call that passes the threshold, when Stage 1 is skipped or not enough, compacts with Stage 2. So does a context overflow that persists after Stage 1 or has no prunable observations, once per turn.
+- **In the turn.** A model call that passes the threshold, when Stage 1 is skipped or not enough, compacts with Stage 2. So does a context overflow that persists after Stage 1 or has no prunable observations, once per turn. A long turn passes the threshold and compacts as often as it needs. After four passes in a row that leave the context over the threshold (`MAX_COMPACTIONS_OVER_THRESHOLD`), it calls the model without compacting again.
 - **Ahead, in the background.** A turn that ends within `compact_ahead_percent` of the threshold starts a summary right after its answer is committed. The next message does not wait for it. The summary is swapped in when no turn is running, and a turn that reaches the threshold first waits for it instead of starting another.
 - **On request.** The host can ask for a summary with instructions for what it keeps. It waits for a running turn and is refused while a turn is suspended.
 - **While idle.** See [Idle compaction](#idle-compaction).

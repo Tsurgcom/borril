@@ -7,7 +7,7 @@ use borril_kernel::{
 };
 use borril_providers::{
     CacheMode, ModelProvider, ProviderCapabilities, ProviderError, ProviderEvent, ProviderSession,
-    ScriptedProvider, SessionConfig,
+    ScriptedProvider, ScriptedTurn, SessionConfig,
 };
 use borril_runtime::hooks::{
     BeforeToolDecision, BeforeToolInput, HookHandler, OnYieldDecision, OnYieldInput,
@@ -179,6 +179,38 @@ struct FaultyStore {
     busy_appends_left: AtomicUsize,
     fail_next_commit: AtomicBool,
     idle_before_claim_ms: u64,
+    hold: Option<Arc<StoreHold>>,
+}
+
+#[derive(PartialEq)]
+enum HoldPoint {
+    AfterPop,
+    Recall,
+}
+
+struct StoreHold {
+    point: HoldPoint,
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+impl StoreHold {
+    fn at(point: HoldPoint) -> Arc<Self> {
+        Arc::new(Self {
+            point,
+            reached: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+impl FaultyStore {
+    async fn hold_at(&self, point: HoldPoint) {
+        if let Some(hold) = self.hold.as_ref().filter(|hold| hold.point == point) {
+            hold.reached.notify_one();
+            hold.resume.notified().await;
+        }
+    }
 }
 
 #[async_trait]
@@ -261,9 +293,14 @@ impl BorrilStore for FaultyStore {
         instance_id: &InstanceId,
         expected_fence: u64,
     ) -> Result<Option<borril_runtime::store::QueuedMailboxItem>, StoreError> {
-        self.inner
+        let popped = self
+            .inner
             .pop_mailbox_fenced(instance_id, expected_fence)
-            .await
+            .await?;
+        if popped.is_some() {
+            self.hold_at(HoldPoint::AfterPop).await;
+        }
+        Ok(popped)
     }
     async fn set_mailbox_status_fenced(
         &self,
@@ -442,6 +479,7 @@ impl BorrilStore for FaultyStore {
         query: &str,
         limit: usize,
     ) -> Result<Vec<VaultEntry>, StoreError> {
+        self.hold_at(HoldPoint::Recall).await;
         self.inner.vault_recall(namespace, query, limit).await
     }
     async fn vault_record_citation(&self, entry_id: &str, now_ms: u64) -> Result<(), StoreError> {
@@ -970,6 +1008,7 @@ async fn c3_transient_busy_retries_and_io_error_releases_lease_cleanly() {
         busy_appends_left: AtomicUsize::new(2),
         fail_next_commit: AtomicBool::new(false),
         idle_before_claim_ms: 0,
+        hold: None,
     });
 
     let provider = Arc::new(ScriptedProvider::new(
@@ -1038,6 +1077,7 @@ async fn cold_cache_compaction_summarizes_a_capped_transcript_instead_of_resendi
             busy_appends_left: AtomicUsize::new(0),
             fail_next_commit: AtomicBool::new(false),
             idle_before_claim_ms: 3_600_000,
+            hold: None,
         });
         let mut primary_script = vec![large_turn(
             &"Orbital energy is conserved because gravity is a central force. ".repeat(12),
@@ -2861,6 +2901,130 @@ async fn a_runtime_without_maintenance_never_fires_a_due_schedule() {
             .await
             .unwrap(),
         0
+    );
+    rt.shutdown().await;
+}
+
+fn held_store(hold: Arc<StoreHold>) -> Arc<FaultyStore> {
+    Arc::new(FaultyStore {
+        inner: Arc::new(SqliteStore::open_in_memory().unwrap()),
+        busy_appends_left: AtomicUsize::new(0),
+        fail_next_commit: AtomicBool::new(false),
+        idle_before_claim_ms: 0,
+        hold: Some(hold),
+    })
+}
+
+async fn within<T>(what: &str, wait: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(20), wait)
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {what}"))
+}
+
+fn is_cancelled(outcome: &TurnOutcome) -> bool {
+    matches!(
+        outcome,
+        TurnOutcome::Failed {
+            code: FailureCode::Cancelled,
+            ..
+        }
+    )
+}
+
+#[tokio::test]
+async fn a_cancel_during_memory_recall_ends_the_turn_before_any_model_call() {
+    for by_turn_id in [true, false] {
+        let hold = StoreHold::at(HoldPoint::Recall);
+        let provider = Arc::new(ScriptedProvider::new(
+            "mock",
+            vec![completed_turn("answered the next message")],
+        ));
+        let rt = BorrilRuntime::builder()
+            .store(held_store(hold.clone()))
+            .provider(provider.clone())
+            .agent(
+                AgentDef::new("recaller")
+                    .model("mock/demo-1")
+                    .auto_recall_vault(true),
+            )
+            .build()
+            .await
+            .unwrap();
+        let session = rt.session("recaller", "u1");
+        let stream = session.send("forget this").await.unwrap();
+        within("the recall starts", hold.reached.notified()).await;
+
+        let info = rt.inspect(session.instance_id()).await.unwrap().unwrap();
+        assert_eq!(info.active_turn.unwrap().turn_id, stream.turn_id());
+        if by_turn_id {
+            assert!(
+                rt.cancel_turn(session.instance_id(), stream.turn_id(), CancelScope::Tree)
+                    .await
+                    .unwrap()
+            );
+        } else {
+            session.cancel().await;
+        }
+        let result = within("the cancelled turn ends", stream.collect_result())
+            .await
+            .unwrap();
+        assert!(is_cancelled(&result.outcome), "{:?}", result.outcome);
+        assert!(provider.seen_requests().is_empty());
+
+        hold.resume.notify_one();
+        let next = within("the next turn", session.run("and now this"))
+            .await
+            .unwrap();
+        assert_eq!(next.text, "answered the next message");
+        assert_eq!(provider.seen_requests().len(), 1);
+        rt.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_turn_reaches_a_turn_between_the_queue_and_its_start() {
+    let hold = StoreHold::at(HoldPoint::AfterPop);
+    let provider = Arc::new(ScriptedProvider::from_turns(
+        "mock",
+        vec![ScriptedTurn::HoldAfterDeltas {
+            deltas: vec!["never finished".into()],
+        }],
+    ));
+    let rt = BorrilRuntime::builder()
+        .store(held_store(hold.clone()))
+        .provider(provider)
+        .agent(AgentDef::new("starter").model("mock/demo-1"))
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("starter", "u1");
+    let stream = session.send("go").await.unwrap();
+    within("the message is claimed", hold.reached.notified()).await;
+
+    let cancel = {
+        let (rt, id, turn_id) = (
+            rt.clone(),
+            session.instance_id().clone(),
+            stream.turn_id().to_string(),
+        );
+        tokio::spawn(async move { rt.cancel_turn(&id, &turn_id, CancelScope::Tree).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hold.resume.notify_one();
+    assert!(
+        within("the cancel is answered", cancel)
+            .await
+            .unwrap()
+            .unwrap()
+    );
+    let result = within("the cancelled turn ends", stream.collect_result())
+        .await
+        .unwrap();
+    assert!(is_cancelled(&result.outcome), "{:?}", result.outcome);
+    assert!(
+        !rt.cancel_turn(session.instance_id(), "turn_unknown", CancelScope::Tree)
+            .await
+            .unwrap()
     );
     rt.shutdown().await;
 }

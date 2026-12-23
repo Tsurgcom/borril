@@ -1621,6 +1621,7 @@ struct ChildLoop {
     speculative_reads: Arc<Mutex<SpeculativeMap>>,
     speculative_cancel: CancellationToken,
     speculative_dedup: Arc<StdMutex<HashSet<String>>>,
+    issued_call_ids: Arc<StdMutex<HashSet<String>>>,
     provider_session: SharedProviderSession,
     fallback_session: SharedProviderSession,
 }
@@ -1733,6 +1734,7 @@ impl ChildLoop {
             speculative_reads: Arc::new(Mutex::new(HashMap::new())),
             speculative_cancel,
             speculative_dedup: Arc::new(StdMutex::new(HashSet::new())),
+            issued_call_ids: Arc::new(StdMutex::new(HashSet::new())),
             provider_session: Arc::new(Mutex::new(None)),
             fallback_session: Arc::new(Mutex::new(None)),
             rt,
@@ -2775,6 +2777,7 @@ impl ChildLoop {
                         speculative_reads: self.speculative_reads.clone(),
                         speculative_cancel: self.speculative_cancel.clone(),
                         speculative_dedup: self.speculative_dedup.clone(),
+                        issued_call_ids: self.issued_call_ids.clone(),
                         speculative_enabled: self.config.speculative_execution,
                         speculative_safe_tools: policies.speculative_safe.clone(),
                         tool_permissions: policies.permissions.clone(),

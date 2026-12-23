@@ -290,7 +290,7 @@ impl SuspendedSnapshot {
             pending_advisories: turn.pending_advisories.clone(),
             gate_retries: turn.gate_retries,
             truncation_retries: turn.truncation_retries,
-            compactions_this_turn: turn.compactions_this_turn,
+            compactions_this_turn: turn.compactions_over_threshold,
             overflow_pruned_this_turn: turn.overflow_pruned_this_turn,
             overflow_compacted_this_turn: turn.overflow_compacted_this_turn,
             compaction_stalled: turn.compaction_stalled,
@@ -353,6 +353,8 @@ pub enum TurnPhase {
     CheckingPortGate {
         draft_output: Value,
         #[serde(default)]
+        draft_text: Option<String>,
+        #[serde(default)]
         reasoning_blocks: Vec<ReasoningBlock>,
     },
     CommittingTurn {
@@ -374,7 +376,7 @@ pub struct TurnState {
     pub profile_patches: Vec<ProfilePatch>,
     pub guardrails: GuardrailState,
     pub pending_advisories: Vec<String>,
-    pub compactions_this_turn: u8,
+    pub compactions_over_threshold: u8,
     pub overflow_pruned_this_turn: bool,
     pub overflow_compacted_this_turn: bool,
     pub compaction_stalled: bool,
@@ -403,7 +405,7 @@ impl TurnState {
             profile_patches: Vec::new(),
             guardrails: GuardrailState::default(),
             pending_advisories: Vec::new(),
-            compactions_this_turn: 0,
+            compactions_over_threshold: 0,
             overflow_pruned_this_turn: false,
             overflow_compacted_this_turn: false,
             compaction_stalled: false,
@@ -446,7 +448,7 @@ impl TurnState {
             profile_patches: snapshot.pending_profile_patches.clone(),
             guardrails: snapshot.guardrails.clone(),
             pending_advisories: snapshot.pending_advisories.clone(),
-            compactions_this_turn: snapshot.compactions_this_turn,
+            compactions_over_threshold: snapshot.compactions_this_turn,
             overflow_pruned_this_turn: snapshot.overflow_pruned_this_turn,
             overflow_compacted_this_turn: snapshot.overflow_compacted_this_turn,
             compaction_stalled: snapshot.compaction_stalled,

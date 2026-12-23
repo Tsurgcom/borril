@@ -187,6 +187,7 @@ The daily cap tracks total spend per user over a rolling 24-hour window:
 Once a user hits their daily cap, Borril rejects new turns for that user:
 
 - Any turn already in progress finishes under its own per-turn cap.
+- A message queued before the cap was reached fails when its turn would start, with the code `BudgetExhausted` and the same message. No model is called.
 - Due one-off schedules pause and fire automatically once the user has budget again.
 - Repeating schedules skip that occurrence.
 

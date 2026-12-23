@@ -43,10 +43,10 @@ use borril_kernel::{
     EntryMetadata, Envelope, EpochFacts, ExecutionTreeBudget, FailureCode, FragmentKind,
     FragmentRole, FrameEntryKind, FrameLog, HeadMoveRefusal, HeadMoveReport, HostEvent, InstanceId,
     InstanceState, JUDGE_INTERACTION_KIND, JudgeRequest, KernelEvent, LifecycleState, ModelError,
-    ModelRef, ModelResponse, PendingToolCall, PermissionMode, PermissionSettings, ProjectedRequest,
-    ReasoningBlock, ReasoningEffort, ResumeDecision, SpendLimit, SteerMessage, StopReason,
-    StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, TurnOutcome, TurnPhase, ZoneOffset,
-    project_request,
+    ModelRef, ModelResponse, PendingToolCall, PermissionMode, PermissionSettings, ProjectedBlock,
+    ProjectedRequest, ReasoningBlock, ReasoningEffort, ResumeDecision, SpendLimit, SteerMessage,
+    StopReason, StreamMode, TemplateSpec, TokenUsage, ToolExecutionOutcome, TurnOutcome, TurnPhase,
+    ZoneOffset, project_request,
 };
 use borril_providers::{
     CONTEXT_PRUNED_RESET, CacheMode, CacheRetention, HEAD_MOVED_RESET, ModelProvider,
@@ -518,7 +518,14 @@ struct CompactWaiter {
 }
 
 pub enum ActorControlCommand {
-    Cancel { reason: CancelReason },
+    Cancel {
+        reason: CancelReason,
+    },
+    CancelTurn {
+        turn_id: String,
+        scope: CancelScope,
+        reply: oneshot::Sender<bool>,
+    },
 }
 
 pub enum ActorCommand {
@@ -560,9 +567,6 @@ pub enum ActorCommand {
         decision: ResumeDecision,
         answerer: borril_kernel::Answerer,
         _residency_guard: OwnedRwLockReadGuard<()>,
-    },
-    Cancel {
-        reason: CancelReason,
     },
     Prewarm {
         _residency_guard: OwnedRwLockReadGuard<()>,
@@ -1100,12 +1104,11 @@ impl Drop for ResidentPanicCleanup {
     }
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ActorInternalEvent {
     Kernel(KernelEvent),
     AutoRecallReady {
         row_id: i64,
-        envelope: Envelope,
-        turn_started_at_ms: Option<u64>,
         recalled: Vec<ContextFragment>,
     },
     OnYieldResolved {
@@ -1155,6 +1158,17 @@ fn proactive_check_cache_warm(
     last_model_call_ms.is_some() && !prompt_cache_cold(last_model_call_ms, now_epoch_ms(), ttl_secs)
 }
 
+struct StartingTurn {
+    row_id: i64,
+    envelope: Envelope,
+    turn_started_at_ms: Option<u64>,
+}
+
+struct PendingRecall {
+    turn: StartingTurn,
+    cancel: CancellationToken,
+}
+
 struct ActorExecutionState {
     turn_spent_before_microdollars: u64,
     active_stream: Option<ActiveStreamTask>,
@@ -1165,7 +1179,7 @@ struct ActorExecutionState {
     active_compaction_cancel: Option<CancellationToken>,
     background_compaction_cancel: Option<CancellationToken>,
     active_yield_cancel: Option<CancellationToken>,
-    active_recall_cancel: Option<CancellationToken>,
+    pending_recall: Option<PendingRecall>,
     active_review_cancel: Option<CancellationToken>,
     active_review_done: Option<(CancellationToken, u64)>,
     active_proactive_cancel: Option<CancellationToken>,
@@ -1174,10 +1188,10 @@ struct ActorExecutionState {
     speculative_reads: Arc<Mutex<SpeculativeMap>>,
     speculative_cancel: CancellationToken,
     speculative_dedup: Arc<StdMutex<HashSet<String>>>,
+    issued_call_ids: Arc<StdMutex<HashSet<String>>>,
     active_mailbox_row: Option<i64>,
     turn_started_ms: Option<u64>,
     yield_continuations: u8,
-    auto_recall_in_flight: bool,
     pending_mailbox_item: Option<crate::store::QueuedMailboxItem>,
     pending_user_message: Option<AgentEvent>,
     pending_commands: std::collections::VecDeque<ActorCommand>,
@@ -1200,7 +1214,7 @@ impl ActorExecutionState {
             active_compaction_cancel: None,
             background_compaction_cancel: None,
             active_yield_cancel: None,
-            active_recall_cancel: None,
+            pending_recall: None,
             active_review_cancel: None,
             active_review_done: None,
             active_proactive_cancel: None,
@@ -1209,10 +1223,10 @@ impl ActorExecutionState {
             speculative_reads: Arc::new(Mutex::new(HashMap::new())),
             speculative_cancel: CancellationToken::new(),
             speculative_dedup: Arc::new(StdMutex::new(HashSet::new())),
+            issued_call_ids: Arc::new(StdMutex::new(HashSet::new())),
             active_mailbox_row: None,
             turn_started_ms: None,
             yield_continuations: 0,
-            auto_recall_in_flight: false,
             turn_spent_before_microdollars: 0,
             pending_mailbox_item: None,
             pending_user_message: None,
@@ -1267,10 +1281,9 @@ impl ActorExecutionState {
         if let Some(c) = self.active_yield_cancel.take() {
             c.cancel();
         }
-        if let Some(c) = self.active_recall_cancel.take() {
-            c.cancel();
+        if let Some(recall) = self.pending_recall.take() {
+            recall.cancel.cancel();
         }
-        self.auto_recall_in_flight = false;
         self.cancel_judge();
         if let Some(stream) = self.active_stream.take() {
             stream.cancel_gracefully().await;
@@ -1344,6 +1357,11 @@ impl<'a> ActorDriver<'a> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        self.exec
+            .issued_call_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.exec.pending_user_message =
             Some(user_message_event(&item.envelope, &self.handles.hygiene));
         self.exec.turn_spent_before_microdollars = if item.attempts > 0 {
@@ -1352,17 +1370,40 @@ impl<'a> ActorDriver<'a> {
             0
         };
 
+        self.exec.active_mailbox_row = Some(item.row_id);
+        self.exec.turn_started_ms = Some(now_epoch_ms());
+
+        if let Some(detail) = self.daily_cap_refusal(state, &item).await {
+            let effects = borril_kernel::step(
+                state,
+                KernelEvent::MailboxRefused {
+                    envelope: item.envelope,
+                    detail,
+                },
+            );
+            sync_live_turn(state, &self.handles.live_turn, Some(self.exec));
+            return self.drive_effects(state, effects, false).await;
+        }
+
+        let starting = StartingTurn {
+            row_id: item.row_id,
+            envelope: item.envelope,
+            turn_started_at_ms: item.turn_started_at_ms,
+        };
         if state.template.auto_recall_vault {
-            self.exec.auto_recall_in_flight = true;
-            self.exec.active_mailbox_row = Some(item.row_id);
             let cancel = CancellationToken::new();
-            self.exec.active_recall_cancel = Some(cancel.clone());
+            let row_id = starting.row_id;
+            let envelope = starting.envelope.clone();
+            self.exec.pending_recall = Some(PendingRecall {
+                turn: starting,
+                cancel: cancel.clone(),
+            });
+            sync_live_turn(state, &self.handles.live_turn, Some(self.exec));
             spawn_auto_recall_task(
                 state.id.clone(),
                 state.template.auto_recall_limit.max(1),
-                item.row_id,
-                item.envelope,
-                item.turn_started_at_ms,
+                row_id,
+                envelope,
                 self.handles.store.clone(),
                 self.handles.telemetry.clone(),
                 self.handles.config_snapshot().hook_timeout,
@@ -1374,30 +1415,95 @@ impl<'a> ActorDriver<'a> {
         }
 
         state.recalled_context.clear();
-        self.exec.active_mailbox_row = Some(item.row_id);
+        let effects = self.begin_turn(state, starting).await;
+        self.drive_effects(state, effects, false).await
+    }
+
+    async fn daily_cap_refusal(
+        &self,
+        state: &InstanceState,
+        item: &crate::store::QueuedMailboxItem,
+    ) -> Option<String> {
+        let ran_before = item.attempts > 0
+            || state
+                .frame
+                .entries()
+                .iter()
+                .any(|entry| entry.turn_id == item.envelope.turn_id);
+        if state.is_child_subagent || ran_before {
+            return None;
+        }
+        let runtime = self.handles.runtime.upgrade()?;
+        match runtime.check_daily_spend(&state.id, now_epoch_ms()).await {
+            Err(error @ RuntimeError::DailySpendLimitReached { .. }) => Some(error.to_string()),
+            Err(error) => {
+                tracing::warn!(instance_id = %state.id.canonical(), %error, "daily spend not checked before a queued turn");
+                None
+            }
+            Ok(()) => None,
+        }
+    }
+
+    async fn begin_turn(&mut self, state: &mut InstanceState, turn: StartingTurn) -> Vec<Effect> {
+        self.exec.active_mailbox_row = Some(turn.row_id);
         self.exec.turn_started_ms = Some(now_epoch_ms());
         if !state.is_child_subagent {
             state.reset_tree_budget(fresh_turn_tree_budget(&state.template));
         }
-        let zone = inbound_zone(state, self.handles, item.envelope.timestamp_ms);
+        let zone = inbound_zone(state, self.handles, turn.envelope.timestamp_ms);
         refresh_tool_policies(state, self.handles, self.exec).await;
         let now_ms = now_epoch_ms();
         let epoch = epoch_facts_if_needed(state, self.handles, now_ms).await;
         let effects = borril_kernel::step(
             state,
             KernelEvent::MailboxPop {
-                envelope: item.envelope,
+                envelope: turn.envelope,
                 now_ms,
                 zone,
                 epoch,
-                turn_started_at_ms: item.turn_started_at_ms,
+                turn_started_at_ms: turn.turn_started_at_ms,
                 turn_spent_before_microdollars: std::mem::take(
                     &mut self.exec.turn_spent_before_microdollars,
                 ),
             },
         );
-        sync_live_turn(state, &self.handles.live_turn, self.exec.turn_started_ms);
-        self.drive_effects(state, effects, false).await
+        sync_live_turn(state, &self.handles.live_turn, Some(self.exec));
+        effects
+    }
+
+    async fn cancel(&mut self, state: &mut InstanceState, reason: CancelReason) -> bool {
+        let handoff = matches!(reason, CancelReason::DaemonHandoff);
+        if !handoff && let Some(recall) = self.exec.pending_recall.take() {
+            recall.cancel.cancel();
+            state.recalled_context.clear();
+            let mut effects = self.begin_turn(state, recall.turn).await;
+            effects.retain(|effect| {
+                !matches!(
+                    effect,
+                    Effect::CallModel { .. }
+                        | Effect::PruneContext { .. }
+                        | Effect::CompactContext { .. }
+                )
+            });
+            if self.drive_effects(state, effects, false).await {
+                return true;
+            }
+        }
+        let event = prepare_cancel_event(state, reason, self.handles, self.exec);
+        refresh_tool_policies(state, self.handles, self.exec).await;
+        let effects = borril_kernel::step(state, event);
+        sync_live_turn(state, &self.handles.live_turn, Some(self.exec));
+        self.drive_effects(state, effects, handoff).await
+    }
+
+    fn runs_turn(&self, state: &InstanceState, turn_id: &str) -> bool {
+        let active = state.active_turn.as_ref().map(|turn| &turn.turn_id);
+        let starting = self
+            .exec
+            .pending_recall
+            .as_ref()
+            .map(|recall| &recall.turn.envelope.turn_id);
+        active.or(starting).is_some_and(|id| id == turn_id)
     }
 
     async fn handle_actor_command(&mut self, state: &mut InstanceState, cmd: ActorCommand) -> bool {
@@ -1412,9 +1518,7 @@ impl<'a> ActorDriver<'a> {
                 self.handle_clear_command(state, reply).await
             }
             ActorCommand::HeadMove { .. } => self.handle_head_move_command(state, cmd).await,
-            ActorCommand::Resume { .. } | ActorCommand::Cancel { .. } => {
-                self.handle_resume_command(state, cmd).await
-            }
+            ActorCommand::Resume { .. } => self.handle_resume_command(state, cmd).await,
             ActorCommand::Prewarm { .. }
             | ActorCommand::IdleCompaction { .. }
             | ActorCommand::Compact { .. } => self.handle_compaction_command(state, cmd).await,
@@ -1435,7 +1539,7 @@ impl<'a> ActorDriver<'a> {
         match cmd {
             ActorCommand::MailboxWake { .. } => {
                 if state.active_turn.is_none()
-                    && !self.exec.auto_recall_in_flight
+                    && self.exec.pending_recall.is_none()
                     && state.lifecycle == LifecycleState::Active
                 {
                     match retry_store_op(|| {
@@ -1532,7 +1636,7 @@ impl<'a> ActorDriver<'a> {
                 if let Some(sender) = take_reply(&reply) {
                     let _ = sender.send(applied);
                 }
-                sync_live_turn(state, &self.handles.live_turn, self.exec.turn_started_ms);
+                sync_live_turn(state, &self.handles.live_turn, Some(self.exec));
                 self.drive_effects(state, effects, false).await
             }
             ActorCommand::Notice { notice, reply, .. } => {
@@ -1869,15 +1973,8 @@ impl<'a> ActorDriver<'a> {
                         answerer,
                     },
                 );
-                sync_live_turn(state, &self.handles.live_turn, self.exec.turn_started_ms);
+                sync_live_turn(state, &self.handles.live_turn, Some(self.exec));
                 self.drive_effects(state, effects, false).await
-            }
-            ActorCommand::Cancel { reason } => {
-                let force_handoff = matches!(reason, CancelReason::DaemonHandoff);
-                let kev = prepare_cancel_event(state, reason, self.handles, self.exec);
-                let effects = borril_kernel::step(state, kev);
-                sync_live_turn(state, &self.handles.live_turn, self.exec.turn_started_ms);
-                self.drive_effects(state, effects, force_handoff).await
             }
             _ => unreachable!(),
         }
@@ -2057,7 +2154,7 @@ impl<'a> ActorDriver<'a> {
                     ProactivePrep::Suspended
                 } else if state.lifecycle != LifecycleState::Active
                     || state.active_turn.is_some()
-                    || self.exec.auto_recall_in_flight
+                    || self.exec.pending_recall.is_some()
                     || self.exec.pending_mailbox_item.is_some()
                     || self.exec.proactive_check_running()
                 {
@@ -2398,6 +2495,7 @@ impl<'a> ActorDriver<'a> {
                     speculative_reads: self.exec.speculative_reads.clone(),
                     speculative_cancel: self.exec.speculative_cancel.clone(),
                     speculative_dedup: self.exec.speculative_dedup.clone(),
+                    issued_call_ids: self.exec.issued_call_ids.clone(),
                     speculative_enabled: cfg.speculative_execution,
                     speculative_safe_tools: policies.speculative_safe.clone(),
                     tool_permissions: policies.permissions.clone(),
@@ -3524,13 +3622,8 @@ impl<'a> ActorDriver<'a> {
                 if !is_shutting_down {
                     let mut saw_work = false;
                     while let Ok(cmd) = self.cmd_rx.try_recv() {
-                        match cmd {
-                            ActorCommand::Cancel { .. } => {}
-                            other => {
-                                saw_work = true;
-                                self.exec.pending_commands.push_back(other);
-                            }
-                        }
+                        saw_work = true;
+                        self.exec.pending_commands.push_back(cmd);
                     }
                     if saw_work {
                         drop(evict_guard);
@@ -3615,10 +3708,8 @@ impl<'a> ActorDriver<'a> {
                 drop(inst_lock);
 
                 let mut needs_rewake = false;
-                while let Ok(cmd) = self.cmd_rx.try_recv() {
-                    if !matches!(cmd, ActorCommand::Cancel { .. }) {
-                        needs_rewake = true;
-                    }
+                while self.cmd_rx.try_recv().is_ok() {
+                    needs_rewake = true;
                 }
                 if let Some(rt) = self.handles.runtime.upgrade() {
                     rt.prune_instance_lock(&state.id).await;
@@ -3707,9 +3798,7 @@ impl<'a> ActorDriver<'a> {
                 Effect::PersistHeadMove { .. } | Effect::HeadMoveRefused { .. } => EffectStep::Done,
             };
             match step {
-                EffectStep::Done => {
-                    sync_live_turn(state, &self.handles.live_turn, self.exec.turn_started_ms)
-                }
+                EffectStep::Done => sync_live_turn(state, &self.handles.live_turn, Some(self.exec)),
                 EffectStep::SkipSync => {}
                 EffectStep::Return(value) => return value,
             }
@@ -3926,24 +4015,25 @@ async fn run_instance_actor_inner(
             continue;
         }
 
-        let mut force_handoff_evict = false;
         let next_event: Option<ActorInternalEvent> = tokio::select! {
             biased;
 
             Some(ctrl) = ctrl_rx.recv() => {
                 match ctrl {
                     ActorControlCommand::Cancel { reason } => {
-                        if matches!(reason, CancelReason::DaemonHandoff) {
-                            force_handoff_evict = true;
+                        if driver.cancel(&mut state, reason).await {
+                            return;
                         }
-                        Some(ActorInternalEvent::Kernel(prepare_cancel_event(
-                            &mut state,
-                            reason,
-                            &handles,
-                            &mut *driver.exec,
-                        )))
+                    }
+                    ActorControlCommand::CancelTurn { turn_id, scope, reply } => {
+                        let running = driver.runs_turn(&state, &turn_id);
+                        let _ = reply.send(running);
+                        if running && driver.cancel(&mut state, CancelReason::UserStop { scope }).await {
+                            return;
+                        }
                     }
                 }
+                None
             }
 
             Some(ev) = internal_rx.recv() => {
@@ -3995,7 +4085,7 @@ async fn run_instance_actor_inner(
 
             _ = idle_interval.tick() => {
                 if state.active_turn.is_none()
-                    && !driver.exec.auto_recall_in_flight
+                    && driver.exec.pending_recall.is_none()
                     && state.lifecycle == LifecycleState::Active
                 {
                     match retry_store_op(|| handles.store.pop_mailbox_fenced(&state.id, state.fence)).await {
@@ -4046,40 +4136,19 @@ async fn run_instance_actor_inner(
                 }
                 None
             }
-            ActorInternalEvent::AutoRecallReady {
-                row_id,
-                envelope,
-                turn_started_at_ms,
-                recalled,
-            } => {
-                driver.exec.auto_recall_in_flight = false;
-                driver.exec.active_recall_cancel = None;
-                state.set_recalled_context(recalled);
-                driver.exec.active_mailbox_row = Some(row_id);
-                driver.exec.turn_started_ms = Some(now_epoch_ms());
-                driver.exec.yield_continuations = 0;
-                driver
+            ActorInternalEvent::AutoRecallReady { row_id, recalled } => {
+                if let Some(recall) = driver
                     .exec
-                    .speculative_dedup
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clear();
-                if !state.is_child_subagent {
-                    state.reset_tree_budget(fresh_turn_tree_budget(&state.template));
+                    .pending_recall
+                    .take_if(|recall| recall.turn.row_id == row_id)
+                {
+                    state.set_recalled_context(recalled);
+                    let effects = driver.begin_turn(&mut state, recall.turn).await;
+                    if driver.drive_effects(&mut state, effects, false).await {
+                        return;
+                    }
                 }
-                let zone = inbound_zone(&state, &handles, envelope.timestamp_ms);
-                let now_ms = now_epoch_ms();
-                let epoch = epoch_facts_if_needed(&state, &handles, now_ms).await;
-                Some(KernelEvent::MailboxPop {
-                    envelope,
-                    now_ms,
-                    zone,
-                    turn_started_at_ms,
-                    turn_spent_before_microdollars: std::mem::take(
-                        &mut driver.exec.turn_spent_before_microdollars,
-                    ),
-                    epoch,
-                })
+                None
             }
             ActorInternalEvent::OnYieldResolved {
                 request_id,
@@ -4240,11 +4309,8 @@ async fn run_instance_actor_inner(
         refresh_tool_policies(&mut state, &handles, &mut *driver.exec).await;
         let effects = borril_kernel::step(&mut state, event);
 
-        sync_live_turn(&state, &handles.live_turn, driver.exec.turn_started_ms);
-        if driver
-            .drive_effects(&mut state, effects, force_handoff_evict)
-            .await
-        {
+        sync_live_turn(&state, &handles.live_turn, Some(driver.exec));
+        if driver.drive_effects(&mut state, effects, false).await {
             return;
         }
     }
@@ -4262,9 +4328,8 @@ fn prepare_cancel_event(
     if let Some(c) = exec.active_yield_cancel.take() {
         c.cancel();
     }
-    if let Some(c) = exec.active_recall_cancel.take() {
-        c.cancel();
-        exec.auto_recall_in_flight = false;
+    if let Some(recall) = exec.pending_recall.take() {
+        recall.cancel.cancel();
     }
     if let Some(c) = exec.active_judge_cancel.take() {
         c.cancel();
@@ -4566,9 +4631,21 @@ async fn fail_turn_on_fatal_error(
 fn sync_live_turn(
     state: &InstanceState,
     slot: &Arc<StdMutex<Option<LiveTurnStatus>>>,
-    started_at_ms: Option<u64>,
+    exec: Option<&ActorExecutionState>,
 ) {
-    let next = state.active_turn.as_ref().map(|t| LiveTurnStatus {
+    let started_at_ms = exec.and_then(|exec| exec.turn_started_ms);
+    let recalling = exec
+        .and_then(|exec| exec.pending_recall.as_ref())
+        .map(|recall| {
+            let envelope = &recall.turn.envelope;
+            borril_kernel::TurnState::new(
+                envelope.turn_id.clone(),
+                envelope.port_id.clone(),
+                envelope.sender.clone(),
+            )
+        });
+    let turn = state.active_turn.as_ref().or(recalling.as_ref());
+    let next = turn.map(|t| LiveTurnStatus {
         turn_id: t.turn_id.clone(),
         port_id: t.port_id.clone(),
         phase: match &t.phase {
@@ -4877,6 +4954,56 @@ async fn run_tool_batch_with_speculative_opts(
     }
 }
 
+struct ReplyCallIds {
+    used: HashSet<String>,
+    started: HashMap<(usize, String), String>,
+    renamed: HashMap<String, String>,
+}
+
+impl ReplyCallIds {
+    fn new(request: &ProjectedRequest, issued: &StdMutex<HashSet<String>>) -> Self {
+        let mut used = issued.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for block in request.layer3_messages.iter().flat_map(|m| &m.blocks) {
+            if let ProjectedBlock::ToolUse { call_id, .. } = block {
+                used.insert(call_id.clone());
+            }
+        }
+        Self {
+            used,
+            started: HashMap::new(),
+            renamed: HashMap::new(),
+        }
+    }
+
+    fn start(&mut self, index: usize, call_id: &str) -> String {
+        let key = (index, call_id.to_string());
+        if let Some(own) = self.started.get(&key) {
+            return own.clone();
+        }
+        let own = self.claim(call_id);
+        self.started.insert(key, own.clone());
+        own
+    }
+
+    fn finish(&mut self, index: usize, call_id: String) -> String {
+        let key = (index, call_id);
+        match self.started.remove(&key) {
+            Some(own) => own,
+            None => self.claim(&key.1),
+        }
+    }
+
+    fn claim(&mut self, call_id: &str) -> String {
+        if !call_id.is_empty() && self.used.insert(call_id.to_string()) {
+            return call_id.to_string();
+        }
+        let own = format!("call_{}", uuid::Uuid::new_v4().simple());
+        self.used.insert(own.clone());
+        self.renamed.insert(call_id.to_string(), own.clone());
+        own
+    }
+}
+
 pub(crate) struct ModelStreamParams {
     pub request_id: u64,
     pub turn_id: String,
@@ -4908,6 +5035,7 @@ pub(crate) struct ModelStreamParams {
     pub speculative_reads: Arc<Mutex<SpeculativeMap>>,
     pub speculative_cancel: CancellationToken,
     pub speculative_dedup: Arc<StdMutex<HashSet<String>>>,
+    pub issued_call_ids: Arc<StdMutex<HashSet<String>>>,
     pub speculative_enabled: bool,
     pub speculative_safe_tools: HashSet<String>,
     pub tool_permissions: HashMap<String, Permission>,
@@ -4923,7 +5051,10 @@ pub(crate) struct ModelStreamParams {
 }
 
 pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<()> {
-    tokio::spawn(async move {
+    let request_id = params.request_id;
+    let instance_id = params.instance_id.clone();
+    let internal_tx = params.internal_tx.clone();
+    let stream = async move {
         let ModelStreamParams {
             request_id,
             turn_id,
@@ -4955,6 +5086,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
             speculative_reads,
             speculative_cancel,
             speculative_dedup,
+            issued_call_ids,
             speculative_enabled,
             speculative_safe_tools,
             tool_permissions,
@@ -5088,6 +5220,8 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
         };
 
         held.apply(&mut overrides);
+        let wants_json = request.layer1_output_schema.is_some();
+        let mut call_ids = ReplyCallIds::new(&request, &issued_call_ids);
         let stream_res = session
             .stream_with_overrides(request, overrides, cancel.clone())
             .await;
@@ -5252,7 +5386,10 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                         bus.emit_reasoning_delta(turn_id.clone(), stream_gen, chunk);
                     }
                 }
-                ProviderEvent::ReasoningBlock(rb) => {
+                ProviderEvent::ReasoningBlock(mut rb) => {
+                    if let Some(own) = rb.id.as_ref().and_then(|id| call_ids.renamed.get(id)) {
+                        rb.id = Some(own.clone());
+                    }
                     reasoning_blocks.push(rb);
                 }
                 ProviderEvent::ToolCallStarted { .. } | ProviderEvent::ToolCallArgsDelta { .. } => {
@@ -5262,7 +5399,8 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                             call_id,
                             name,
                         } => {
-                            streaming_calls.insert(*index, (call_id.clone(), name.clone()));
+                            streaming_calls
+                                .insert(*index, (call_ids.start(*index, call_id), name.clone()));
                         }
                         ProviderEvent::ToolCallArgsDelta { index, delta } => {
                             if !delta.is_empty()
@@ -5295,11 +5433,12 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                     }
                 }
                 ProviderEvent::ToolCallReady {
+                    index,
                     call_id,
                     name,
                     args,
-                    ..
                 } => {
+                    let call_id = call_ids.finish(index, call_id);
                     let args = hygiene.redact_value(args);
                     output_emitted.store(true, Ordering::Release);
                     if !output_latched {
@@ -5527,7 +5666,14 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
         }
 
         signal_prefix_leader(&mut prefix_gate);
+        if !call_ids.renamed.is_empty() {
+            session.reset_continuation("tool_calls_renamed").await;
+        }
         *session_slot.lock().await = Some(session);
+        issued_call_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(tool_calls.iter().map(|call| call.call_id.clone()));
 
         let tail = scrubber.finish();
         if !tail.is_empty() {
@@ -5652,7 +5798,7 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
         };
 
         let structured_output: Option<Value> =
-            if tool_calls.is_empty() && !full_visible_text.is_empty() {
+            if wants_json && tool_calls.is_empty() && !full_visible_text.is_empty() {
                 serde_json::from_str(&full_visible_text).ok()
             } else {
                 None
@@ -5680,6 +5826,21 @@ pub(crate) fn spawn_model_stream_task(params: ModelStreamParams) -> JoinHandle<(
                 },
             })
             .await;
+    };
+    tokio::spawn(async move {
+        if AssertUnwindSafe(stream).catch_unwind().await.is_err() {
+            tracing::error!(instance_id = %instance_id.canonical(), "model call panicked; failing its turn");
+            let _ = internal_tx
+                .send(KernelEvent::ModelFailed {
+                    request_id,
+                    error: ModelError::InvalidRequest {
+                        detail: "an internal error stopped the model call; the log has the details"
+                            .into(),
+                    },
+                    now_ms: now_epoch_ms(),
+                })
+                .await;
+        }
     })
 }
 
@@ -5791,7 +5952,6 @@ fn spawn_auto_recall_task(
     limit: usize,
     row_id: i64,
     envelope: Envelope,
-    turn_started_at_ms: Option<u64>,
     store: Arc<dyn BorrilStore>,
     telemetry: TelemetryExporter,
     timeout: Duration,
@@ -5855,12 +6015,7 @@ fn spawn_auto_recall_task(
         }
         if !cancel.is_cancelled() {
             let _ = internal_tx
-                .send(ActorInternalEvent::AutoRecallReady {
-                    row_id,
-                    envelope,
-                    turn_started_at_ms,
-                    recalled,
-                })
+                .send(ActorInternalEvent::AutoRecallReady { row_id, recalled })
                 .await;
         }
     };

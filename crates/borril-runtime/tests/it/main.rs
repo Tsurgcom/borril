@@ -37,5 +37,6 @@ mod staged_compaction;
 mod store_conformance;
 mod time_awareness;
 mod tool_bridge;
+mod turn_integrity;
 mod undo_redo;
 mod web_search;

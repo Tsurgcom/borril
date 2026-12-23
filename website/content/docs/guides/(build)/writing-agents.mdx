@@ -473,7 +473,7 @@ let triage = AgentDef::new("triage")
 
 <Language only="python">
 
-`reply.output` holds the parsed JSON, while `reply.text` has the raw response string (if parsing fails, `reply.output` falls back to the raw text).
+`reply.output` holds the parsed JSON, while `reply.text` has the same JSON as a string (if parsing fails, both hold the raw text).
 
 Because Borril doesn't validate the parsed payload in Python, validate `reply.output` before relying on it. Pydantic makes it easy to generate the schema and validate the result in one place:
 
@@ -504,7 +504,7 @@ ticket = Ticket.model_validate(reply.output)
 
 <Language only="typescript">
 
-`reply.output` holds the parsed JSON typed by your schema, and `reply.text` holds the raw string. Zod, Valibot, and ArkType schemas work interchangeably with `s`.
+`reply.output` holds the parsed JSON typed by your schema, and `reply.text` holds the same JSON as a string. Zod, Valibot, and ArkType schemas work interchangeably with `s`.
 
 `run` throws `BorrilOutputError` (with the raw reply on `error.reply`) if the output fails validation. Note that streaming turns and plain JSON Schema objects aren't validated automatically.
 

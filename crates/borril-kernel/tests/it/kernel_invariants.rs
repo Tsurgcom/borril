@@ -7477,6 +7477,307 @@ fn invariant_20_stage1_mechanical_pruning_avoids_llm_summary_and_preserves_recen
     assert_eq!(recent_blocks[0]["content"], "latest body");
 }
 
+fn completion(
+    request_id: u64,
+    stop_reason: StopReason,
+    text: Option<&str>,
+    calls: Vec<PendingToolCall>,
+) -> KernelEvent {
+    KernelEvent::ModelCompleted {
+        now_ms: 1_000,
+        request_id,
+        response: ModelResponse {
+            text: text.map(str::to_string),
+            structured_output: None,
+            tool_calls: calls,
+            reasoning_blocks: vec![],
+            stop_reason,
+            usage: TokenUsage::default(),
+        },
+    }
+}
+
+fn run_tool_step(
+    state: &mut InstanceState,
+    request_id: u64,
+    step_no: usize,
+    output_bytes: usize,
+) -> Vec<Effect> {
+    let effects = step(
+        state,
+        completion(
+            request_id,
+            StopReason::ToolUse,
+            None,
+            vec![PendingToolCall::new(
+                format!("c{step_no}"),
+                "check_sympy",
+                json!({ "expr": step_no }),
+            )],
+        ),
+    );
+    let batch_id = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::PersistToolCalls { batch_id, .. } => Some(*batch_id),
+            _ => None,
+        })
+        .expect("the call is persisted");
+    step(state, KernelEvent::ToolCallsPersisted { batch_id });
+    step(
+        state,
+        KernelEvent::ToolCallFinished {
+            batch_id,
+            call_id: format!("c{step_no}"),
+            outcome: ToolExecutionOutcome::Ok {
+                content: json!({ "step": step_no, "output": "y".repeat(output_bytes) }),
+                raw_byte_len: output_bytes,
+                profile_patch: None,
+                trust: TrustLevel::Trusted,
+                details: None,
+                attachments: vec![],
+            },
+            now_ms: 1_000,
+        },
+    )
+}
+
+fn compact_until_model_call(
+    state: &mut InstanceState,
+    mut effects: Vec<Effect>,
+    summary: &str,
+) -> (u64, u32, usize) {
+    let mut passes = 0;
+    loop {
+        if let Some(call) = effects.iter().find_map(|e| match e {
+            Effect::CallModel {
+                request_id,
+                request,
+                ..
+            } => Some((*request_id, request.estimated_input_tokens)),
+            _ => None,
+        }) {
+            return (call.0, call.1, passes);
+        }
+        let reply = effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::PruneContext {
+                    candidates,
+                    thinking_floor_seq,
+                    ..
+                } => Some(KernelEvent::ContextPruned {
+                    edits: candidates
+                        .iter()
+                        .map(|c| ContextEditReplacement {
+                            target_seq: c.seq,
+                            replacement: json!({ "compacted_observation": true }),
+                        })
+                        .collect(),
+                    thinking_floor_seq: *thinking_floor_seq,
+                }),
+                Effect::CompactContext {
+                    new_checkpoint_seq, ..
+                } => Some(KernelEvent::CompactionCompleted {
+                    summary: summary.into(),
+                    new_checkpoint_seq: *new_checkpoint_seq,
+                    epoch: None,
+                }),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the turn stopped: {effects:?}"));
+        passes += 1;
+        effects = step(state, reply);
+    }
+}
+
+fn small_window_instance() -> InstanceState {
+    let mut template = (*sample_template()).clone();
+    template.budget_policy = BudgetPolicy {
+        max_context_tokens: 8_000,
+        compact_reserve_tokens: 1_500,
+        compact_keep_recent_tokens: 2_000,
+        max_steps_per_turn: Limit::At(100),
+        ..BudgetPolicy::default()
+    };
+    let mut state = InstanceState::new(
+        InstanceId::new("subject_tutor", "long-turn"),
+        Arc::new(template),
+        1,
+        Arc::new(ExecutionTreeBudget::new(200)),
+        false,
+    );
+    allow_every_tool(&mut state);
+    state
+}
+
+#[test]
+fn a_long_turn_is_compacted_as_often_as_it_needs() {
+    let mut state = small_window_instance();
+    let mut effects = step(&mut state, pop(sample_envelope("t1", "ask")));
+    let mut passes = 0;
+    for step_no in 0..60 {
+        let (request_id, tokens, compacted) =
+            compact_until_model_call(&mut state, effects, "The user asked about pendulums.");
+        assert!(
+            tokens <= 6_500,
+            "step {step_no} sent {tokens} tokens after {passes} passes"
+        );
+        passes += compacted;
+        effects = run_tool_step(&mut state, request_id, step_no, 6_000);
+    }
+    assert!(passes > 4, "{passes}");
+}
+
+#[test]
+fn compaction_gives_up_when_no_pass_gets_the_turn_under_the_threshold() {
+    let mut state = small_window_instance();
+    for i in 0..60 {
+        state.frame.push(
+            format!("old-{i}"),
+            FrameEntryKind::UserInput {
+                port_id: "ask".into(),
+                payload: json!("q".repeat(1_000)),
+                attachments: vec![],
+            },
+            EntryMetadata::default(),
+        );
+    }
+    let mut effects = step(&mut state, pop(sample_envelope("t1", "ask")));
+    let mut passes = 0;
+    for step_no in 0..30 {
+        let (request_id, _, compacted) =
+            compact_until_model_call(&mut state, effects, &"s".repeat(26_000));
+        passes += compacted;
+        effects = run_tool_step(&mut state, request_id, step_no, 900);
+    }
+    assert_eq!(passes, 4);
+}
+
+#[test]
+fn a_finished_step_restores_the_retry_for_a_reply_cut_off_by_the_output_limit() {
+    let mut state = new_instance(20, false);
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
+    let mut request_id = first_call_model_id(&effects);
+    for step_no in 0..3 {
+        let effects = step(
+            &mut state,
+            completion(request_id, StopReason::Length, Some("Half an ans"), vec![]),
+        );
+        let effects = run_tool_step(&mut state, first_call_model_id(&effects), step_no, 10);
+        request_id = first_call_model_id(&effects);
+    }
+    let effects = step(
+        &mut state,
+        completion(request_id, StopReason::Length, Some("Half an ans"), vec![]),
+    );
+    let effects = step(
+        &mut state,
+        completion(
+            first_call_model_id(&effects),
+            StopReason::Length,
+            Some("Half an ans"),
+            vec![],
+        ),
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::CommitTurn {
+            outcome: TurnOutcome::Failed {
+                code: FailureCode::TruncatedOutput,
+                ..
+            },
+            ..
+        }
+    )));
+}
+
+#[test]
+fn a_structured_answer_keeps_the_models_own_text_in_the_history() {
+    let raw = "{\"z\": 1e3,\n \"a\": 12345678901234567890123}";
+    let mut state = new_instance(10, false);
+    let effects = step(&mut state, pop(sample_envelope("t1", "draft_curriculum")));
+    let effects = step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id: first_call_model_id(&effects),
+            response: ModelResponse {
+                text: Some(raw.into()),
+                structured_output: serde_json::from_str(raw).ok(),
+                tool_calls: vec![],
+                reasoning_blocks: vec![],
+                stop_reason: StopReason::EndTurn,
+                usage: TokenUsage::default(),
+            },
+        },
+    );
+    let generation = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::RunPortGate { generation, .. } => Some(*generation),
+            _ => None,
+        })
+        .expect("expected RunPortGate");
+    let effects = step(
+        &mut state,
+        KernelEvent::PortGateResult {
+            turn_id: "t1".into(),
+            generation,
+            verdict: GateVerdict::Pass {
+                normalized_output: None,
+            },
+        },
+    );
+    assert!(effects.iter().any(|e| matches!(
+        e,
+        Effect::CommitTurn {
+            outcome: TurnOutcome::Completed { output, .. },
+            ..
+        } if output["z"] == json!(1000.0)
+    )));
+    assert!(matches!(
+        &state.frame.entries().last().unwrap().kind,
+        FrameEntryKind::AssistantText { text, .. } if text == raw
+    ));
+}
+
+#[test]
+fn a_refused_message_fails_its_turn_without_a_model_call_or_a_history_entry() {
+    let mut state = new_instance(10, false);
+    let effects = step(
+        &mut state,
+        KernelEvent::MailboxRefused {
+            envelope: sample_envelope("t1", "ask"),
+            detail: "daily limit reached".into(),
+        },
+    );
+    assert!(matches!(
+        &effects[..],
+        [
+            Effect::EmitHostEvent(HostEvent::TurnStarted { .. }),
+            Effect::CommitTurn {
+                outcome: TurnOutcome::Failed {
+                    code: FailureCode::BudgetExhausted,
+                    detail,
+                    ..
+                },
+                ..
+            },
+        ] if detail == "daily limit reached"
+    ));
+    assert!(state.frame.entries().is_empty());
+    step(
+        &mut state,
+        KernelEvent::TurnCommitted {
+            turn_id: "t1".into(),
+            now_ms: 2_000,
+        },
+    );
+    let effects = step(&mut state, pop(sample_envelope("t2", "ask")));
+    first_call_model_id(&effects);
+}
+
 #[test]
 fn invariant_21_stage1_pruning_failure_and_overflow_escalate_to_stage2_compaction() {
     let mut tpl = (*sample_template()).clone();

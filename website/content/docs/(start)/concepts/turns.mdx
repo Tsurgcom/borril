@@ -142,7 +142,7 @@ Use these stable strings to branch on failure types:
 | `ContentFiltered` | The provider's safety filter blocked the response. |
 | `TruncatedOutput`, `TruncatedToolCalls` | The model's response or tool-call JSON hit the max output token limit. |
 | `GuardrailHalted` | A built-in guardrail stopped the turn (for example, the model got stuck calling the same tool in a loop). |
-| `BudgetExhausted` | A subagent ran out of steps, time, or shared model calls before writing a reply, or the subagent tree exhausted its call budget before a call could start. Root turns that hit their step, time, or spend cap finish with a wrap-up reply instead (see above). |
+| `BudgetExhausted` | A subagent ran out of steps, time, or shared model calls before writing a reply, or the subagent tree exhausted its call budget before a call could start. Also a queued message whose user reached the [daily cap](/docs/guides/production#users-over-the-cap) before its turn started. Root turns that hit their step, time, or spend cap finish with a wrap-up reply instead (see above). |
 | `UnknownPort` | The message targeted an input port that doesn't exist on this agent. |
 | `GateFailed` | The final reply didn't pass the verifier gate configured on the agent's input port.<Language only="rust"> In Rust, this is a dedicated variant (`TurnOutcome::GateFailed`) rather than a failure code.</Language> |
 

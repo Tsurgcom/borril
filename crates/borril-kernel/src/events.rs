@@ -239,6 +239,15 @@ pub enum KernelEvent {
         /// the current epoch has none yet.
         epoch: Option<EpochFacts>,
     },
+    /// A queued message whose turn must not run, because its user reached the daily spend cap
+    /// while it waited. The turn fails with [`FailureCode::BudgetExhausted`] and `detail`,
+    /// and the message stays out of the history.
+    ///
+    /// [`FailureCode::BudgetExhausted`]: crate::types::FailureCode::BudgetExhausted
+    MailboxRefused {
+        envelope: Envelope,
+        detail: String,
+    },
     SteeringArrived(SteerMessage),
     /// A notice from the host, such as a plugin reporting that background work finished.
     ///

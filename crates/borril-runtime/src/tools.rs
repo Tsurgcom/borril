@@ -17,10 +17,12 @@ use borril_kernel::{
     SEARCH_TOOLS_NAME, SpawnMode, TemplateSpec, ToolCallReview, ToolExecutionOutcome, ToolSpec,
     TrustLevel, closest_name,
 };
+use futures::FutureExt;
 use futures::stream::{FuturesOrdered, StreamExt};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -1504,7 +1506,15 @@ pub(crate) async fn review_tool_calls(
                     args: call.args.clone(),
                     approved: call.approved,
                 };
-                review_call(hook.as_ref(), input, timeout, hygiene).await
+                AssertUnwindSafe(review_call(hook.as_ref(), input, timeout, hygiene))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| {
+                        tracing::error!(tool = %call.tool_name, call_id = %call.call_id, "before_tool hook panicked; refusing the call");
+                        HookVerdict::Deny {
+                            reason: "the check on this call crashed, so the call was not run".into(),
+                        }
+                    })
             }
             None => HookVerdict::Allow,
         };
@@ -1659,6 +1669,59 @@ fn merge_after_tool(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_single_tool_call(
+    handler: Result<Arc<dyn ToolHandler>, String>,
+    store: Arc<dyn BorrilStore>,
+    hygiene: Arc<OutputHygiene>,
+    hooks: Option<Arc<dyn HookHandler>>,
+    telemetry: Option<TelemetryExporter>,
+    ctx: ActorContext,
+    key_locks: ResourceKeyLockMap,
+    call: ExecutableToolCall,
+    now_ms: u64,
+    opts: Arc<ToolBatchOptions>,
+) -> (String, ToolExecutionOutcome) {
+    let started = Instant::now();
+    let start_ns = now_unix_nano();
+    let call_id = call.call_id.clone();
+    let tool_name = call.tool_name.clone();
+    let run = AssertUnwindSafe(run_tool_call(
+        handler,
+        store,
+        hygiene,
+        hooks,
+        telemetry.clone(),
+        ctx.clone(),
+        key_locks,
+        call,
+        now_ms,
+        opts.clone(),
+    ))
+    .catch_unwind()
+    .await;
+    if let Ok(finished) = run {
+        return finished;
+    }
+    tracing::error!(tool = %tool_name, call_id = %call_id, "tool call panicked");
+    let outcome = ToolExecutionOutcome::Error {
+        message: format!("tool '{tool_name}' crashed; it may have partly run"),
+    };
+    finish_tool_telemetry(
+        telemetry.as_ref(),
+        opts.event_bus.as_ref(),
+        &ctx,
+        &tool_name,
+        &call_id,
+        &format!("tool_{call_id}"),
+        start_ns,
+        started,
+        &outcome,
+    )
+    .await;
+    (call_id, outcome)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_tool_call(
     handler: Result<Arc<dyn ToolHandler>, String>,
     store: Arc<dyn BorrilStore>,
     hygiene: Arc<OutputHygiene>,

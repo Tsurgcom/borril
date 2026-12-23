@@ -31,7 +31,7 @@ use crate::types::{
 };
 use serde_json::{Value, json};
 
-const MAX_COMPACTIONS_PER_TURN: u8 = 4;
+const MAX_COMPACTIONS_OVER_THRESHOLD: u8 = 4;
 
 const MAX_BACKOFF_MS: u64 = 120_000;
 
@@ -62,6 +62,9 @@ pub fn step(state: &mut InstanceState, event: KernelEvent) -> Vec<Effect> {
                 state.tree_budget.seed_spent(turn_spent_before_microdollars);
             }
             handle_mailbox_pop(state, envelope, now_ms, zone, turn_started_at_ms, epoch)
+        }
+        KernelEvent::MailboxRefused { envelope, detail } => {
+            handle_mailbox_refused(state, envelope, detail)
         }
         KernelEvent::SteeringArrived(steer) => handle_steering(state, steer),
         KernelEvent::NoticeArrived(notice) => handle_notice(state, notice),
@@ -246,34 +249,52 @@ fn handle_mailbox_pop(
     state.idle_since_ms = None;
 
     if state.template.port(&env.port_id).is_none() {
-        let outcome = TurnOutcome::Failed {
-            code: FailureCode::UnknownPort,
-            detail: format!(
-                "port '{}' does not exist on template '{}'",
-                env.port_id, state.template.id
-            ),
-            usage: TokenUsage::default(),
-        };
-        let mut turn = TurnState::new(env.turn_id.clone(), env.port_id.clone(), env.sender);
-        turn.phase = TurnPhase::CommittingTurn {
-            outcome: outcome.clone(),
-        };
-        state.active_turn = Some(turn);
-        return vec![
-            Effect::EmitHostEvent(HostEvent::TurnStarted {
-                turn_id: env.turn_id.clone(),
-                port_id: env.port_id,
-            }),
-            Effect::CommitTurn {
-                fence: state.fence,
-                turn_id: env.turn_id,
-                outcome,
-                profile_patches: Vec::new(),
-            },
-        ];
+        let detail = format!(
+            "port '{}' does not exist on template '{}'",
+            env.port_id, state.template.id
+        );
+        return fail_unstarted_turn(state, env, FailureCode::UnknownPort, detail);
     }
 
     start_turn(state, env, now_ms, zone, turn_started_at_ms, epoch)
+}
+
+fn handle_mailbox_refused(state: &mut InstanceState, env: Envelope, detail: String) -> Vec<Effect> {
+    if state.active_turn.is_some() || state.lifecycle == LifecycleState::Suspended {
+        return Vec::new();
+    }
+    state.idle_since_ms = None;
+    fail_unstarted_turn(state, env, FailureCode::BudgetExhausted, detail)
+}
+
+fn fail_unstarted_turn(
+    state: &mut InstanceState,
+    env: Envelope,
+    code: FailureCode,
+    detail: String,
+) -> Vec<Effect> {
+    let outcome = TurnOutcome::Failed {
+        code,
+        detail,
+        usage: TokenUsage::default(),
+    };
+    let mut turn = TurnState::new(env.turn_id.clone(), env.port_id.clone(), env.sender);
+    turn.phase = TurnPhase::CommittingTurn {
+        outcome: outcome.clone(),
+    };
+    state.active_turn = Some(turn);
+    vec![
+        Effect::EmitHostEvent(HostEvent::TurnStarted {
+            turn_id: env.turn_id.clone(),
+            port_id: env.port_id,
+        }),
+        Effect::CommitTurn {
+            fence: state.fence,
+            turn_id: env.turn_id,
+            outcome,
+            profile_patches: Vec::new(),
+        },
+    ]
 }
 
 fn start_turn(
@@ -1368,7 +1389,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
         exceeded_local,
         last_local_step,
         step_notice,
-        compactions_this_turn,
+        compactions_over_threshold,
         compaction_stalled,
         using_fallback,
     ) = {
@@ -1390,7 +1411,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
             step >= total_steps,
             step.saturating_add(1) >= total_steps,
             step_notice,
-            turn.compactions_this_turn,
+            turn.compactions_over_threshold,
             turn.compaction_stalled,
             turn.using_fallback,
         )
@@ -1429,7 +1450,7 @@ fn advance_from_preparing(state: &mut InstanceState) -> Vec<Effect> {
     if budget.compaction_enabled
         && !spend_wrap_up
         && !compaction_stalled
-        && compactions_this_turn < MAX_COMPACTIONS_PER_TURN
+        && compactions_over_threshold < MAX_COMPACTIONS_OVER_THRESHOLD
         && estimated_tokens > threshold
     {
         match state.background_compaction.as_ref() {
@@ -1858,6 +1879,9 @@ fn handle_model_completed(
     if let Some(turn) = state.active_turn.as_mut() {
         turn.usage.accumulate(&response.usage);
         turn.model_retries = 0;
+        if response.stop_reason != StopReason::Length {
+            turn.truncation_retries = 0;
+        }
         turn.activity_generation += 1;
     }
 
@@ -2021,7 +2045,7 @@ fn handle_model_completed(
     let draft = response
         .structured_output
         .unwrap_or_else(|| json!(response.text.clone().unwrap_or_default()));
-    finish_with_draft(state, draft, response.reasoning_blocks)
+    finish_with_draft(state, draft, response.text, response.reasoning_blocks)
 }
 
 fn handle_on_yield_continue(
@@ -2056,10 +2080,8 @@ fn handle_on_yield_continue(
         static_overhead,
     );
     let assistant_text = response
-        .structured_output
-        .as_ref()
-        .map(|v| v.to_string())
-        .or_else(|| response.text.clone())
+        .text
+        .or_else(|| response.structured_output.map(|v| v.to_string()))
         .unwrap_or_default();
     let flush_text = !assistant_text.is_empty();
     let assistant_entry = state.frame.push(
@@ -2094,6 +2116,7 @@ fn handle_on_yield_continue(
     if let Some(turn) = state.active_turn.as_mut() {
         turn.usage.accumulate(&response.usage);
         turn.model_retries = 0;
+        turn.truncation_retries = 0;
         turn.activity_generation += 1;
         turn.phase = TurnPhase::Preparing;
     }
@@ -2141,6 +2164,7 @@ fn continue_for_steers(state: &mut InstanceState, response: ModelResponse) -> Ve
 fn finish_with_draft(
     state: &mut InstanceState,
     draft: Value,
+    draft_text: Option<String>,
     reasoning_blocks: Vec<crate::types::ReasoningBlock>,
 ) -> Vec<Effect> {
     let (turn_id, port_id, has_gate, gate_attempt) = {
@@ -2164,6 +2188,7 @@ fn finish_with_draft(
             turn.activity_generation += 1;
             turn.phase = TurnPhase::CheckingPortGate {
                 draft_output: draft.clone(),
+                draft_text,
                 reasoning_blocks,
             };
             turn.activity_generation
@@ -2177,7 +2202,7 @@ fn finish_with_draft(
         }];
     }
 
-    commit_verified_output(state, turn_id, draft, reasoning_blocks)
+    commit_verified_output(state, turn_id, draft, draft_text, reasoning_blocks)
 }
 
 fn refuse_final_completion_tool_calls(
@@ -2199,12 +2224,10 @@ fn refuse_final_completion_tool_calls(
             "turn reached its step limit",
         )
     };
-    let draft = response.structured_output.or_else(|| {
-        response
-            .text
-            .filter(|t| !t.trim().is_empty())
-            .map(|t| json!(t))
-    });
+    let draft_text = response.text.filter(|t| !t.trim().is_empty());
+    let draft = response
+        .structured_output
+        .or_else(|| draft_text.as_ref().map(|t| json!(t)));
     let mut entries = vec![state.frame.push(
         turn_id.clone(),
         FrameEntryKind::AssistantToolCalls {
@@ -2228,7 +2251,7 @@ fn refuse_final_completion_tool_calls(
         entries,
     }];
     match draft {
-        Some(draft) => effects.extend(finish_with_draft(state, draft, Vec::new())),
+        Some(draft) => effects.extend(finish_with_draft(state, draft, draft_text, Vec::new())),
         None if state.is_child_subagent => effects.extend(fail_active_turn(
             state,
             FailureCode::BudgetExhausted,
@@ -3522,13 +3545,18 @@ fn handle_port_gate_result(
     event_generation: u64,
     verdict: GateVerdict,
 ) -> Vec<Effect> {
-    let (draft, reasoning_blocks) = match state.active_turn.as_ref() {
+    let (draft, draft_text, reasoning_blocks) = match state.active_turn.as_ref() {
         Some(t) if t.turn_id == event_turn_id && t.activity_generation == event_generation => {
             match &t.phase {
                 TurnPhase::CheckingPortGate {
                     draft_output,
+                    draft_text,
                     reasoning_blocks,
-                } => (draft_output.clone(), reasoning_blocks.clone()),
+                } => (
+                    draft_output.clone(),
+                    draft_text.clone(),
+                    reasoning_blocks.clone(),
+                ),
                 _ => return Vec::new(),
             }
         }
@@ -3550,8 +3578,11 @@ fn handle_port_gate_result(
 
     match verdict {
         GateVerdict::Pass { normalized_output } => {
-            let verified = normalized_output.unwrap_or(draft);
-            commit_verified_output(state, turn_id, verified, reasoning_blocks)
+            let (verified, text) = match normalized_output {
+                Some(normalized) => (normalized, None),
+                None => (draft, draft_text),
+            };
+            commit_verified_output(state, turn_id, verified, text, reasoning_blocks)
         }
         GateVerdict::Fail {
             diagnostics,
@@ -3583,10 +3614,7 @@ fn handle_port_gate_result(
                     attempt: next_attempt,
                     diagnostics: diagnostics.clone(),
                 }));
-                let draft_text = match &draft {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
+                let draft_text = draft_text.unwrap_or_else(|| output_text(&draft));
                 let draft_entry = state.frame.push(
                     turn_id.clone(),
                     FrameEntryKind::AssistantText {
@@ -3644,16 +3672,21 @@ fn handle_port_gate_result(
     }
 }
 
+fn output_text(output: &Value) -> String {
+    match output {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 fn commit_verified_output(
     state: &mut InstanceState,
     turn_id: String,
     output: Value,
+    text: Option<String>,
     reasoning_blocks: Vec<crate::types::ReasoningBlock>,
 ) -> Vec<Effect> {
-    let text = match &output {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
+    let text = text.unwrap_or_else(|| output_text(&output));
     let entry = state.frame.push(
         turn_id.clone(),
         FrameEntryKind::AssistantText {
@@ -4049,10 +4082,9 @@ fn handle_context_pruned(
         return effects;
     }
 
+    count_compaction_pass(state, estimated_after);
     if let Some(turn) = state.active_turn.as_mut() {
-        if shrank {
-            turn.compactions_this_turn = turn.compactions_this_turn.saturating_add(1);
-        } else {
+        if !shrank {
             turn.compaction_stalled = true;
         }
         turn.activity_generation += 1;
@@ -4060,6 +4092,21 @@ fn handle_context_pruned(
     }
     effects.extend(advance_from_preparing(state));
     effects
+}
+
+fn count_compaction_pass(state: &mut InstanceState, estimated_after: u32) {
+    let using_fallback = state.active_turn.as_ref().is_some_and(|t| t.using_fallback);
+    let threshold = state
+        .template
+        .budget_policy
+        .effective_compaction_threshold(state.context_window_for(using_fallback));
+    if let Some(turn) = state.active_turn.as_mut() {
+        turn.compactions_over_threshold = if estimated_after > threshold {
+            turn.compactions_over_threshold.saturating_add(1)
+        } else {
+            0
+        };
+    }
 }
 
 fn handle_context_pruning_failed(state: &mut InstanceState, detail: String) -> Vec<Effect> {
@@ -4146,8 +4193,8 @@ fn handle_compaction_completed(
     if shrank {
         state.background_compaction_stalled = false;
     }
+    count_compaction_pass(state, estimated_after);
     if let Some(turn) = state.active_turn.as_mut() {
-        turn.compactions_this_turn = turn.compactions_this_turn.saturating_add(1);
         if reason == CompactionReason::Overflow {
             turn.overflow_compacted_this_turn = true;
         }

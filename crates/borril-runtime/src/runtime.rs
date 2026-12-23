@@ -96,6 +96,8 @@ impl Default for RuntimeConfig {
     }
 }
 
+const CANCEL_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) const RESERVED_TOOL_NAMES: &[&str] = &[
     LOAD_SKILL_TOOL,
     crate::skills::RESOURCE_TOOL_NAME,
@@ -3997,11 +3999,46 @@ impl BorrilRuntime {
                 return Ok(true);
             }
         }
-        Ok(self
+        if self
             .inner
             .store
             .remove_queued_turn(instance_id, turn_id)
-            .await?)
+            .await?
+        {
+            return Ok(true);
+        }
+        Ok(self.cancel_starting_turn(instance_id, turn_id, scope).await)
+    }
+
+    async fn cancel_starting_turn(
+        &self,
+        instance_id: &InstanceId,
+        turn_id: &str,
+        scope: CancelScope,
+    ) -> bool {
+        let ctrl_tx = {
+            let _inst_lock = self.inner.acquire_instance_lock(instance_id).await;
+            let map = self.inner.residents.read().await;
+            map.get(&instance_id.canonical())
+                .map(|entry| entry.ctrl_tx.clone())
+        };
+        let Some(ctrl_tx) = ctrl_tx else {
+            return false;
+        };
+        let (reply, running) = tokio::sync::oneshot::channel();
+        let _ = ctrl_tx.send(ActorControlCommand::CancelTurn {
+            turn_id: turn_id.to_string(),
+            scope,
+            reply,
+        });
+        let cancelled = matches!(
+            tokio::time::timeout(CANCEL_REPLY_TIMEOUT, running).await,
+            Ok(Ok(true))
+        );
+        if cancelled && scope == CancelScope::Tree {
+            self.inner.cancel_children_of(instance_id);
+        }
+        cancelled
     }
 
     pub async fn cancel(&self, instance_id: &InstanceId, scope: CancelScope) {
