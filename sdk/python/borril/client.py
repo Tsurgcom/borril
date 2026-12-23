@@ -373,12 +373,6 @@ def _sdk_version() -> str:
         return "unknown"
 
 
-def _sdk_upgrade_command() -> str:
-    if os.environ.get("UV"):
-        return "uv add --upgrade borril"
-    return "python -m pip install --upgrade borril"
-
-
 def _cli_hint(path: str) -> bool:
     return os.environ.get("BORRIL_CLI_BORRILD") == path
 
@@ -1468,7 +1462,7 @@ class BorrilClient:
                 fix = f"restart it with borrild {version}, installed by `{install}`"
             message = f"{where} ({span}) is too old for {need}; {fix}"
         else:
-            fix = f"upgrade the SDK with `{_sdk_upgrade_command()}`"
+            fix = f"upgrade the SDK with `uv add --upgrade borril`"
             if own_cli and (from_cli or (managed is None and self.socket_path is None)):
                 fix = "run the project's own with `uv run borril`"
             message = f"{where} ({span}) is newer than {need} supports; {fix}"
@@ -1621,7 +1615,7 @@ class BorrilClient:
         message = f"borrild at {self._managed_bin} exited at startup: {reason}"
         if "newer than this build" in reason:
             if self._managed_bin == BUNDLED_BORRILD:
-                fix = f"upgrade the SDK with `{_sdk_upgrade_command()}`"
+                fix = f"upgrade the SDK with `uv add --upgrade borril`"
             else:
                 fix = (
                     "upgrade borrild with "

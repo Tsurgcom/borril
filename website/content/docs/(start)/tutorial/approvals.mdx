@@ -221,7 +221,7 @@ async function reply(session: Session, message: string, ask: Ask): Promise<void>
 Run the chat and report a damaged plant:
 
 ```sh tab="Python"
-python support.py --customer cust-ada
+uv run support.py --customer cust-ada
 ```
 
 ```sh tab="TypeScript"
@@ -299,7 +299,7 @@ async function chat(customerId: string): Promise<void> {
 To try it, ask for another refund. At the `staff>` prompt, press Ctrl-D instead of answering<Language only="python rust">, then once more at the `>` prompt</Language>. The program exits with the turn still waiting. Start it again:
 
 ```sh tab="Python"
-python support.py --customer cust-ada
+uv run support.py --customer cust-ada
 ```
 
 ```sh tab="TypeScript"

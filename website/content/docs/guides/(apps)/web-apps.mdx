@@ -159,9 +159,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 Start the app:
 
 ```bash tab="Python"
-pip install borril fastapi uvicorn
+uv add borril fastapi uvicorn
 export OPENAI_API_KEY=sk-...
-uvicorn app:app
+uv run uvicorn app:app
 ```
 
 ```bash tab="TypeScript"

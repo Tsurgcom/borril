@@ -10,7 +10,7 @@ A terminal chat serves one customer at a time. A web app serves every customer a
 Install <Language only="python rust">FastAPI and the Uvicorn server</Language><Language only="typescript">Express</Language>:
 
 ```sh tab="Python"
-pip install fastapi uvicorn
+uv add fastapi uvicorn
 ```
 
 ```sh tab="TypeScript"
@@ -302,7 +302,7 @@ A real shop keeps the inbox in its database or sends an email. The variable keep
 Start the server as one process, since the agent's private daemon owns `support.db`. The [last page](/docs/tutorial/production) shows how to run the daemon on its own instead.
 
 ```sh tab="Python"
-uvicorn app:app
+uv run uvicorn app:app
 ```
 
 ```sh tab="TypeScript"

@@ -9,7 +9,7 @@ const script = `curl -fsSL ${siteUrl}/install.sh | sh`;
 
 const options = [
   { name: "curl", command: script },
-  { name: "uv", command: `${script} -s -- --project .` },
+  { name: "uv", command: "uv add borril" },
   { name: "npm", command: "npm install borril" },
 ];
 

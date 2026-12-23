@@ -56,7 +56,7 @@ Pass `--skip-databases` to defer migrations. Combine it with `--no-sdk` to repla
 
 In a project that installed the `borril` package, upgrade the package instead: `uv add --upgrade borril`.
 
-`borril upgrade` updates only a separate install, such as the one in `~/.local/bin`. Run from a project's environment, it refuses and prints that command.
+`borril upgrade` updates only a separate install, such as the one in `~/.local/bin`. Run from a project's environment, it refuses and prints that command. A `borril` installed with `uv tool install borril` is upgraded with `uv tool upgrade borril`.
 
 ### In a uv project
 
@@ -71,7 +71,7 @@ The upgrade pins `borril==RELEASE` in `pyproject.toml`, updates `uv.lock` and sy
 
 ### In a virtual environment
 
-Activate the environment and run `borril upgrade`. It installs the verified wheel with `uv pip` when available, and falls back to the interpreter's pip. It selects `BORRIL_PYTHON` before the active environment.
+Activate the environment and run `borril upgrade`. It installs the verified wheel with `uv pip`, so [uv](https://docs.astral.sh/uv/) must be installed. It selects `BORRIL_PYTHON` before the active environment.
 
 For releases without a wheel, the installer uses the matching source archive.
 

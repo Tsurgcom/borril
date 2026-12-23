@@ -78,7 +78,7 @@ borril doctor --db /var/lib/borril/borril.db --profile production --config /etc/
 | Option | Description |
 | --- | --- |
 | `--json` | Print the report as JSON. |
-| `--python PATH` | Python interpreter to check. Default: `$BORRIL_PYTHON`, the active virtual environment, or `python3`. |
+| `--python PATH` | Python interpreter to check. Default: `$BORRIL_PYTHON`, the active virtual environment, the nearest `.venv`, or `python3`. |
 | `--node PATH` | Node.js to check. Default: `$BORRIL_NODE`, or `node`. |
 | `--db PATH` | Database path to check. Default: the chat database. |
 | `--profile PROFILE` | Profile to report: `development` or `production`. Default: `BORRIL_PROFILE`, then the config file, then `development`. |

@@ -8,7 +8,7 @@ use borrild::launch::DaemonOptions;
 use serde_json::Value;
 use std::fs::File;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::FileTypeExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -312,10 +312,15 @@ pub struct Interpreter {
 }
 
 impl Interpreter {
-    /// Finds the program for `language`, preferring the `--python` or `--node` flag.
-    pub fn find(language: Language, python: Option<&Path>, node: Option<&Path>) -> Self {
+    /// Finds the program that runs `file`, preferring the `--python` or `--node` flag.
+    pub fn find(
+        language: Language,
+        file: &Path,
+        python: Option<&Path>,
+        node: Option<&Path>,
+    ) -> Self {
         let program = match language {
-            Language::Python => find_python(python),
+            Language::Python => find_python(python, file),
             Language::JavaScript => find_node(node),
         };
         Self { language, program }
@@ -349,8 +354,9 @@ pub struct HostTarget {
 }
 
 /// Finds the Python interpreter: `--python`, then `BORRIL_PYTHON`, then the active
-/// virtual environment, then `python3` on `PATH`.
-pub fn find_python(flag: Option<&Path>) -> PathBuf {
+/// virtual environment, then the `.venv` of the project that holds `start`, then `python3`
+/// on `PATH`.
+pub fn find_python(flag: Option<&Path>, start: &Path) -> PathBuf {
     if let Some(p) = flag {
         return p.to_path_buf();
     }
@@ -363,7 +369,23 @@ pub fn find_python(flag: Option<&Path>) -> PathBuf {
             return candidate;
         }
     }
-    PathBuf::from("python3")
+    project_python(start).unwrap_or_else(|| PathBuf::from("python3"))
+}
+
+fn project_python(start: &Path) -> Option<PathBuf> {
+    let start = std::path::absolute(start).ok()?;
+    let owner = start.metadata().ok()?.uid();
+    for dir in start.ancestors() {
+        let venv = dir.join(".venv");
+        let python = venv.join("bin").join("python");
+        if python.is_file() && venv.metadata().is_ok_and(|m| m.uid() == owner) {
+            return Some(python);
+        }
+        if dir.join("pyproject.toml").is_file() {
+            return None;
+        }
+    }
+    None
 }
 
 /// Finds Node.js: `--node`, then `BORRIL_NODE`, then `node` on `PATH`.
@@ -580,8 +602,8 @@ pub async fn check_python_sdk(python: &Path) -> Result<(), String> {
     let stderr = String::from_utf8_lossy(&out.stderr);
     if stderr.contains("No module named 'borril") || stderr.contains("No module named \"borril") {
         return Err(format!(
-            "{} cannot import the borril Python SDK; install it for that interpreter, or pick \
-             one with --python or BORRIL_PYTHON (`borril doctor` checks the setup)",
+            "{} cannot import the borril Python SDK; run `uv add borril` in the agent's \
+             project, or pick another interpreter with --python or BORRIL_PYTHON",
             python.display()
         ));
     }
@@ -812,6 +834,29 @@ pub fn attach(read_fd: i32, write_fd: i32) -> std::io::Result<(HostLink, Cancell
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_environment_is_found_from_a_file_inside_it() {
+        let dir = std::env::temp_dir().join(format!("borril-venv-{}", uuid::Uuid::new_v4()));
+        let project = dir.join("shop");
+        let file = project.join("agents").join("support.py");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let outer = dir.join(".venv/bin/python");
+        std::fs::create_dir_all(outer.parent().unwrap()).unwrap();
+        std::fs::write(&outer, "").unwrap();
+        assert_eq!(project_python(&file), Some(outer));
+
+        std::fs::write(project.join("pyproject.toml"), "").unwrap();
+        assert_eq!(project_python(&file), None);
+
+        let own = project.join(".venv/bin/python");
+        std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+        std::fs::write(&own, "").unwrap();
+        assert_eq!(project_python(&file), Some(own.clone()));
+        assert_eq!(project_python(&project), Some(own));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn agent_files_name_their_language_and_may_name_a_variable() {

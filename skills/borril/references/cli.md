@@ -32,7 +32,7 @@ borril connect --list                                       # what is stored, ne
 
 `FILE` is a `.py`, `.ts`, `.mts`, `.js`, `.mjs`, `.cjs` or `.json` file. `FILE:NAME` picks one of several agents in a code file.
 
-- A Python file is loaded with the interpreter from `--python`, else `$BORRIL_PYTHON`, the active virtual environment, or `python3`; that interpreter must import `borril`.
+- A Python file is loaded with the interpreter from `--python`, else `$BORRIL_PYTHON`, the active virtual environment, the `.venv` nearest above the file, or `python3`; that interpreter must import `borril`.
 - A TypeScript or JavaScript file is loaded with Node.js from `--node`, else `$BORRIL_NODE`, or `node` on `PATH`. It needs Node 22.18 or later and the `borril` npm package installed in the file's project. The file exports the agent, `export const agent = new Agent({...})`, without starting it; an agent exported both by name and as `default` counts once, under its name. Any other extension, `.tsx` included, goes to Python.
 
 ## Users and databases
@@ -53,7 +53,7 @@ borril run [OPTIONS] <FILE>
       --agent <NAME>             The Agent to use: a variable of a Python file, or an export of a TypeScript or JavaScript one
       --model <PROVIDER/MODEL>   Model as provider/model, overriding the agent's
       --db <PATH>                Database to keep users in (default: the agent's own, else STEM.borril.db beside the file)
-      --python <PATH>            Python interpreter (default: $BORRIL_PYTHON, the active virtual environment, or python3)
+      --python <PATH>            Python interpreter (default: $BORRIL_PYTHON, the active virtual environment, the nearest .venv, or python3)
       --node <PATH>              Node.js that runs a TypeScript or JavaScript FILE (default: $BORRIL_NODE, or node)
       --json                     Print the result as one JSON object
       --jsonl                    Stream the turn as JSON lines

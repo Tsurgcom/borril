@@ -235,6 +235,15 @@ class PlatformWheelTests(unittest.TestCase):
         self.assertIn(
             "upgrade the package with `uv add --upgrade borril`", upgrade.stderr
         )
+        receipt = self.venv / "uv-receipt.toml"
+        receipt.touch()
+        self.addCleanup(receipt.unlink)
+        upgrade = subprocess.run(
+            [str(cli), "upgrade"], capture_output=True, text=True, timeout=30
+        )
+        self.assertIn(
+            "upgrade the package with `uv tool upgrade borril`", upgrade.stderr
+        )
 
 
 class DaemonLookupTests(unittest.TestCase):

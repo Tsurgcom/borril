@@ -374,7 +374,7 @@ fn is_agent_file(raw: &str) -> bool {
 
 fn interpreter(raw: &str, python: Option<&Path>, node: Option<&Path>) -> Interpreter {
     let language = agent_source(raw).map_or(Language::Python, |(_, language)| language);
-    Interpreter::find(language, python, node)
+    Interpreter::find(language, &agent_path(raw), python, node)
 }
 
 fn file_default_db(file: &Path, create: bool) -> Result<PathBuf, String> {
@@ -3061,7 +3061,7 @@ async fn node_report(doctor: &mut Doctor, flag: Option<&Path>) -> Value {
 
 async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
     let mut doctor = Doctor { checks: Vec::new() };
-    let python = find_python(args.python.as_deref());
+    let python = find_python(args.python.as_deref(), Path::new("."));
     let probe = tokio::process::Command::new(&python)
         .args([
             "-c",
@@ -3085,7 +3085,7 @@ async fn doctor_report(args: &DoctorArgs) -> (Value, Doctor) {
                     "python",
                     format!(
                         "{} cannot import the borril SDK, which agents in .py files need; \
-                         install it or set BORRIL_PYTHON",
+                         run `uv add borril` in the project or set BORRIL_PYTHON",
                         python.display()
                     ),
                 );
@@ -3777,8 +3777,13 @@ fn cmd_upgrade(args: borril_cli::cli::UpgradeArgs) -> ExitCode {
         .parent()
         .filter(|env| beside_self && env.join("pyvenv.cfg").is_file())
     {
+        let command = if env.join("uv-receipt.toml").is_file() {
+            "uv tool upgrade borril"
+        } else {
+            "uv add --upgrade borril"
+        };
         eprintln!(
-            "borril: this borril came with the borril Python package in {}; upgrade the package with `uv add --upgrade borril` or `pip install --upgrade borril`, or pass --prefix DIR to upgrade a separate install",
+            "borril: this borril came with the borril Python package in {}; upgrade the package with `{command}`, or pass --prefix DIR to upgrade a separate install",
             env.display()
         );
         return ExitCode::FAILURE;
@@ -3820,7 +3825,7 @@ fn cmd_upgrade(args: borril_cli::cli::UpgradeArgs) -> ExitCode {
         {
             installer
                 .arg("--python")
-                .arg(find_python(args.python.as_deref()));
+                .arg(find_python(args.python.as_deref(), Path::new(".")));
         } else {
             eprintln!(
                 "No virtual environment selected. Use --python PATH or --project DIR to upgrade the SDK."

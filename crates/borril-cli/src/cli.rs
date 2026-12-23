@@ -308,7 +308,8 @@ pub struct AgentArgs {
     /// Database to keep users in (default: the agent's own, else STEM.borril.db beside the file)
     #[arg(long, value_name = "PATH", value_hint = ValueHint::FilePath)]
     pub db: Option<String>,
-    /// Python interpreter (default: $BORRIL_PYTHON, the active virtual environment, or python3)
+    /// Python interpreter (default: $BORRIL_PYTHON, the active virtual environment, the
+    /// nearest .venv, or python3)
     #[arg(long, value_name = "PATH", value_hint = ValueHint::ExecutablePath)]
     pub python: Option<PathBuf>,
     /// Node.js that runs a TypeScript or JavaScript FILE (default: $BORRIL_NODE, or node)

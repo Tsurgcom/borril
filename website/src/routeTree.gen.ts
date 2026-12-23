@@ -16,6 +16,7 @@ import { Route as LlmsFullDottxtRouteImport } from './routes/llms-full[.]txt'
 import { Route as LlmsDottxtRouteImport } from './routes/llms[.]txt'
 import { Route as RobotsDottxtRouteImport } from './routes/robots[.]txt'
 import { Route as SitemapDotxmlRouteImport } from './routes/sitemap[.]xml'
+import { Route as UninstallDotshRouteImport } from './routes/uninstall[.]sh'
 import { Route as Char123Char125DotmdRouteImport } from './routes/{$}[.]md'
 import { Route as ApiMcpRouteImport } from './routes/api/mcp'
 import { Route as ApiPlaceRouteImport } from './routes/api/place'
@@ -59,6 +60,11 @@ const RobotsDottxtRoute = RobotsDottxtRouteImport.update({
 const SitemapDotxmlRoute = SitemapDotxmlRouteImport.update({
   id: '/sitemap.xml',
   path: '/sitemap.xml',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const UninstallDotshRoute = UninstallDotshRouteImport.update({
+  id: '/uninstall.sh',
+  path: '/uninstall.sh',
   getParentRoute: () => rootRouteImport,
 } as any)
 const Char123Char125DotmdRoute = Char123Char125DotmdRouteImport.update({
@@ -116,6 +122,7 @@ export interface FileRoutesByFullPath {
   '/llms.txt': typeof LlmsDottxtRoute
   '/robots.txt': typeof RobotsDottxtRoute
   '/sitemap.xml': typeof SitemapDotxmlRoute
+  '/uninstall.sh': typeof UninstallDotshRoute
   '/{$}.md': typeof Char123Char125DotmdRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/place': typeof ApiPlaceRoute
@@ -134,6 +141,7 @@ export interface FileRoutesByTo {
   '/llms.txt': typeof LlmsDottxtRoute
   '/robots.txt': typeof RobotsDottxtRoute
   '/sitemap.xml': typeof SitemapDotxmlRoute
+  '/uninstall.sh': typeof UninstallDotshRoute
   '/{$}.md': typeof Char123Char125DotmdRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/place': typeof ApiPlaceRoute
@@ -153,6 +161,7 @@ export interface FileRoutesById {
   '/llms.txt': typeof LlmsDottxtRoute
   '/robots.txt': typeof RobotsDottxtRoute
   '/sitemap.xml': typeof SitemapDotxmlRoute
+  '/uninstall.sh': typeof UninstallDotshRoute
   '/{$}.md': typeof Char123Char125DotmdRoute
   '/api/mcp': typeof ApiMcpRoute
   '/api/place': typeof ApiPlaceRoute
@@ -173,6 +182,7 @@ export interface FileRouteTypes {
     | '/llms.txt'
     | '/robots.txt'
     | '/sitemap.xml'
+    | '/uninstall.sh'
     | '/{$}.md'
     | '/api/mcp'
     | '/api/place'
@@ -191,6 +201,7 @@ export interface FileRouteTypes {
     | '/llms.txt'
     | '/robots.txt'
     | '/sitemap.xml'
+    | '/uninstall.sh'
     | '/{$}.md'
     | '/api/mcp'
     | '/api/place'
@@ -209,6 +220,7 @@ export interface FileRouteTypes {
     | '/llms.txt'
     | '/robots.txt'
     | '/sitemap.xml'
+    | '/uninstall.sh'
     | '/{$}.md'
     | '/api/mcp'
     | '/api/place'
@@ -228,6 +240,7 @@ export interface RootRouteChildren {
   LlmsDottxtRoute: typeof LlmsDottxtRoute
   RobotsDottxtRoute: typeof RobotsDottxtRoute
   SitemapDotxmlRoute: typeof SitemapDotxmlRoute
+  UninstallDotshRoute: typeof UninstallDotshRoute
   Char123Char125DotmdRoute: typeof Char123Char125DotmdRoute
   ApiMcpRoute: typeof ApiMcpRoute
   ApiPlaceRoute: typeof ApiPlaceRoute
@@ -285,6 +298,13 @@ declare module '@tanstack/react-router' {
       path: '/sitemap.xml'
       fullPath: '/sitemap.xml'
       preLoaderRoute: typeof SitemapDotxmlRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/uninstall.sh': {
+      id: '/uninstall.sh'
+      path: '/uninstall.sh'
+      fullPath: '/uninstall.sh'
+      preLoaderRoute: typeof UninstallDotshRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/{$}.md': {
@@ -377,6 +397,7 @@ const rootRouteChildren: RootRouteChildren = {
   LlmsDottxtRoute: LlmsDottxtRoute,
   RobotsDottxtRoute: RobotsDottxtRoute,
   SitemapDotxmlRoute: SitemapDotxmlRoute,
+  UninstallDotshRoute: UninstallDotshRoute,
   Char123Char125DotmdRoute: Char123Char125DotmdRoute,
   ApiMcpRoute: ApiMcpRoute,
   ApiPlaceRoute: ApiPlaceRoute,

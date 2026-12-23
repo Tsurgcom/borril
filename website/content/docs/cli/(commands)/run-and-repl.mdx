@@ -110,7 +110,7 @@ Give each agent an explicit `name`, so the name stays the same when you rename t
 
 The file is loaded as a module, not as `__main__`, so an `if __name__ == "__main__":` block doesn't run.
 
-The interpreter is `--python PATH`, else `$BORRIL_PYTHON`, else the active virtual environment, else `python3`. It must be able to import the `borril` package. `borril doctor` checks this.
+The interpreter is `--python PATH`, else `$BORRIL_PYTHON`, else the active virtual environment, else the `.venv` nearest above the file, else `python3`. It must be able to import the `borril` package. `borril doctor` checks this.
 
 </Language>
 
@@ -209,7 +209,7 @@ git log --oneline v1.0..HEAD | borril run writer.json
 | `--agent NAME` | The `Agent` to use: a variable of a Python file, or an export of a TypeScript or JavaScript one. |
 | `--model PROVIDER/MODEL` | Model as `provider/model`, overriding the agent's. |
 | `--db PATH` | Database to keep users in. Default: the agent's own, else `STEM.borril.db` beside the file. |
-| `--python PATH` | Python interpreter. Default: `$BORRIL_PYTHON`, the active virtual environment, or `python3`. |
+| `--python PATH` | Python interpreter. Default: `$BORRIL_PYTHON`, the active virtual environment, the nearest `.venv`, or `python3`. |
 | `--node PATH` | Node.js that runs a TypeScript or JavaScript file. Default: `$BORRIL_NODE`, or `node`. |
 | `--json` | Print the result as one JSON object. |
 | `--jsonl` | Stream the turn as JSON lines. Can't be combined with `--json`. |
@@ -492,7 +492,7 @@ When stdin or stdout is not a terminal, an agent defined in code runs in its SDK
 | `--agent NAME` | The `Agent` to use: a variable of a Python file, or an export of a TypeScript or JavaScript one. |
 | `--model PROVIDER/MODEL` | Model as `provider/model`, overriding the agent's. |
 | `--db PATH` | Database to keep users in. Default: the agent's own, else `STEM.borril.db` beside the file. |
-| `--python PATH` | Python interpreter. Default: `$BORRIL_PYTHON`, the active virtual environment, or `python3`. |
+| `--python PATH` | Python interpreter. Default: `$BORRIL_PYTHON`, the active virtual environment, the nearest `.venv`, or `python3`. |
 | `--node PATH` | Node.js that runs a TypeScript or JavaScript file. Default: `$BORRIL_NODE`, or `node`. |
 | `--no-reasoning` | Hide the model's reasoning. |
 | `--no-tools` | Hide tool calls. |

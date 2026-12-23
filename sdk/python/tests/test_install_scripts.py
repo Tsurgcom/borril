@@ -524,6 +524,17 @@ class InstallScriptTests(unittest.TestCase):
         )
         self.assertEqual(self.installed_version(), "borril 0.2.0 v0.2")
 
+    def test_the_sdk_needs_uv(self) -> None:
+        self.github.add_release("v1.2.0", False, "1.2.0", wheel=b"wheel")
+        python = self.bin / "python"
+        python.write_text("#!/bin/sh\nexit 0\n")
+        python.chmod(0o755)
+        for target in (["--python", str(python)], ["--project", str(self.tmp)]):
+            result = self.install(*target)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("uv is required to install the Python SDK", result.stderr)
+            self.assertFalse((self.prefix / "borril").exists())
+
     def test_custom_prefix_and_arm64(self) -> None:
         self.fake_uname("Linux", "aarch64")
         prefix = self.tmp / "opt bin"

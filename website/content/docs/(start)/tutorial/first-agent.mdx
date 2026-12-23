@@ -12,8 +12,8 @@ Create a project:
 
 ```bash tab="Python"
 mkdir fern-support && cd fern-support
-python3 -m venv .venv && . .venv/bin/activate
-python -m pip install borril
+uv init --bare
+uv add borril
 ```
 
 ```bash tab="TypeScript"
@@ -40,7 +40,7 @@ export OPENAI_API_KEY=sk-...
 </Step>
 </Steps>
 
-Keep this terminal open for the rest of the tutorial so your API key<Language only="python rust"> and virtual environment</Language> stay active. If you open a new shell, set <Language only="python rust">both</Language><Language only="typescript">the key</Language> again.
+Keep this terminal open for the rest of the tutorial so your API key stays set. If you open a new shell, export it again.
 
 ## Asking one question
 
@@ -76,7 +76,7 @@ console.log(await agent.ask("Hi! Do you ship to Ireland?"));
 ```
 
 ```bash tab="Python"
-python support.py
+uv run support.py
 ```
 
 ```bash tab="TypeScript"
@@ -152,7 +152,7 @@ await agent.close();
 ```
 
 ```bash tab="Python"
-python support.py
+uv run support.py
 ```
 
 ```bash tab="TypeScript"

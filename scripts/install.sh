@@ -17,7 +17,7 @@ or Intel (experimental).
                          (env BORRIL_RELEASE; overrides --channel)
   --repo OWNER/NAME      the GitHub repository (env BORRIL_REPO, default Tsurgcom/borril)
   --prefix DIR           where the commands go (env BORRIL_PREFIX, default ~/.local/bin)
-  --python PATH          install the matching SDK into this virtual environment's Python
+  --python PATH          install the matching SDK into this virtual environment with uv
   --project DIR          pin the SDK to this release in a uv project and sync it
   -h, --help             show this help
 
@@ -205,7 +205,7 @@ install_sdk() {
 		wheel=
 	fi
 	if [ -n "$project" ]; then
-		need uv
+		need_uv
 		[ -f "$project/pyproject.toml" ] || die "no pyproject.toml in $project"
 		if [ "$repo" = "$DEFAULT_REPO" ] && [ "$(json_get "$tmp/release.tsv" .prerelease)" != true ]; then
 			uv add --project "$project" "borril==${tag#v}" && return
@@ -216,13 +216,10 @@ install_sdk() {
 		return
 	fi
 	if [ -z "$wheel" ]; then
+		need_uv
 		check_venv
 		say "No release wheel for $tag. Installing the SDK from the source archive at $ref."
-		if command -v uv >/dev/null 2>&1; then
-			uv pip install --python "$python" --no-deps --reinstall-package borril "$source_spec"
-		else
-			"$python" -I -m pip install --disable-pip-version-check --no-deps --force-reinstall "$source_spec"
-		fi
+		uv pip install --python "$python" --no-deps --reinstall-package borril "$source_spec"
 		"$python" -I -c 'from borril import Agent'
 		say "  installed Python SDK $tag for $python"
 		return
@@ -230,14 +227,16 @@ install_sdk() {
 	download_asset "$wheel" "$tmp/$wheel"
 	verify_asset "$wheel"
 	check_venv
-	if command -v uv >/dev/null 2>&1; then
-		uv pip install --python "$python" --no-index --no-deps "$tmp/$wheel"
-	else
-		"$python" -I -m pip install --disable-pip-version-check --no-index --no-deps "$tmp/$wheel"
-	fi
+	need_uv
+	uv pip install --python "$python" --no-index --no-deps "$tmp/$wheel"
 	"$python" -I -c 'import sys, importlib.metadata, borril; sys.exit(importlib.metadata.version("borril") != sys.argv[1])' "${tag#v}" ||
 		die "could not verify the SDK in $python"
 	say "  installed Python SDK $tag for $python"
+}
+
+need_uv() {
+	command -v uv >/dev/null 2>&1 ||
+		die "uv is required to install the Python SDK; get it from https://docs.astral.sh/uv/"
 }
 
 check_venv() {
@@ -400,6 +399,7 @@ main() {
 	say "Next steps you could take:"
 	say "  borril connect    add a model provider's key"
 	say "  borril agent      start the coding agent in a project"
+	say "  uv add borril     add the Python SDK to a uv project"
 	say "  https://borril.com/docs/quickstart    build your own agent"
 }
 

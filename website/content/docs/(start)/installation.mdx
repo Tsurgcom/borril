@@ -11,17 +11,17 @@ Add Borril to your project and configure an [API key](#api-keys). If you only wa
 
 Requires Python 3.10+ on Linux (x86-64 or ARM64) with glibc 2.35 or newer. That covers Ubuntu 22.04 and Debian 12, but not Alpine Linux.
 
-```bash tab="uv"
+Install [uv](https://docs.astral.sh/uv/) and add Borril to a project:
+
+```bash
+uv init --bare my-agent && cd my-agent
 uv add borril
+uv run borril doctor
 ```
 
-```bash tab="pip"
-python -m pip install borril
-```
+The package bundles both the `borrild` daemon and the `borril` CLI. Run your own files with `uv run agent.py`.
 
-The package bundles both the `borrild` daemon and the `borril` CLI.
-
-To upgrade later, run `uv add --upgrade borril` or `python -m pip install --upgrade borril`.
+To upgrade later, run `uv add --upgrade borril`.
 
 </Language>
 
@@ -199,11 +199,13 @@ curl -fsSL https://borril.com/install.sh | sh -s -- --release v0.3.0
 | `--channel stable\|main` | `BORRIL_CHANNEL` | `stable` (default) installs the latest release; `main` installs the latest development build. |
 | `--prefix DIR` | `BORRIL_PREFIX` | Installation directory. Defaults to `~/.local/bin`. |
 | `--repo OWNER/NAME` | `BORRIL_REPO` | Download releases from a different GitHub repository. |
-| `--project DIR` | — | Also add the matching `borril` package to a uv project. |
-| `--python PATH` | — | Also install the Python SDK into a virtual environment, pointing it at the daemon in `~/.local/bin`. |
+| `--project DIR` | — | Also pin the matching `borril` package in a uv project. |
+| `--python PATH` | — | Also install the Python SDK into a virtual environment, pointing it at the daemon in `~/.local/bin`. Needs uv. |
 
 </Accordion>
 </Accordions>
+
+Already have uv? `uv tool install borril` installs the same `borril` command from PyPI on Linux and macOS. Upgrade it with `uv tool upgrade borril`.
 
 ## Container image
 
@@ -278,7 +280,7 @@ See [`borril doctor`](/docs/cli/doctor) for details on every check.
 
 <Language only="python">
 
-To remove the SDK from your project, run `uv remove borril` or `pip uninstall borril`.
+To remove the SDK from your project, run `uv remove borril`.
 
 </Language>
 
@@ -291,13 +293,13 @@ To remove the SDK from your project, run `npm uninstall borril` (plus the platfo
 If you used the shell installer, run `uninstall.sh`. It removes only the files the installer placed and leaves your data untouched:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Tsurgcom/borril/release/scripts/uninstall.sh | sh
+curl -fsSL https://borril.com/uninstall.sh | sh
 ```
 
 Pass `--purge` to also delete Borril's data directories (`$BORRIL_HOME`, `~/.local/share/borril`, and `~/.config/borril`). It lists everything it's about to remove and prompts for confirmation unless you also pass `--yes`:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Tsurgcom/borril/release/scripts/uninstall.sh | sh -s -- --purge
+curl -fsSL https://borril.com/uninstall.sh | sh -s -- --purge
 ```
 
 <Callout type="warn">

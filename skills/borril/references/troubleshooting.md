@@ -10,7 +10,7 @@ Messages below quote Python where the SDKs differ only in names. In TypeScript, 
 
 | Symptom (search for this text) | Cause | Fix |
 | --- | --- | --- |
-| ``FileNotFoundError: this borril package has no bundled `borrild` ...`` | The SDK came from source or a release download, not a PyPI wheel, and no `borrild` is on `PATH`. | `uv add borril` / `pip install borril` from PyPI; or run the installer command in the message and make sure the app process's `PATH` has `borrild` (service managers have short `PATH`s); or set `BORRILD_BIN` / `Agent(borrild_bin=...)`. |
+| ``FileNotFoundError: this borril package has no bundled `borrild` ...`` | The SDK came from source or a release download, not a PyPI wheel, and no `borrild` is on `PATH`. | `uv add borril` from PyPI; or run the installer command in the message and make sure the app process's `PATH` has `borrild` (service managers have short `PATH`s); or set `BORRILD_BIN` / `Agent(borrild_bin=...)`. |
 | ``BorrilNotFoundError: this borril package has no bundled `borrild` ...`` (TypeScript) | No `@borril/<platform>-<arch>` package is installed (the main `.tgz` was installed alone, or optional dependencies were skipped), and no `borrild` is on `PATH`. | Install the platform package with the main one, see [typescript.md](typescript.md#install); or the installer command in the message; or set `BORRILD_BIN` / `borrildBin`. |
 | `borril: no @borril/<platform>-<arch> package is installed ...` (`npx borril`) | The same, for the command. | The same. |
 | `borril: the borril npm package is not installed for <file>; run npm install borril in that project ...` (exit 2) | `borril run`/`repl` on a `.ts` or `.js` file whose project has no `borril` package. | Install it in the file's project, not globally. |
