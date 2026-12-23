@@ -67,6 +67,7 @@ type Wire = Record<string, unknown>;
 
 const SESSION_GRANT_AND_UTILITY_PROTOCOL = "0.17";
 const STREAM_CLOSED = Symbol("stream closed");
+const LATE_EVENT_GRACE_MS = 1_000;
 
 /** How many definitions of each kind a daemon has registered. */
 export interface RegisteredCounts {
@@ -2983,7 +2984,7 @@ export class BorrilClient extends BorrilConnection {
           if (await until(this._turnInProgress(instanceId, slot.turnId), halt)) {
             continue;
           }
-          throw error;
+          item = await this.#lateItem(slot, halt, options.idleTimeoutMs, error);
         }
         slot.taken += 1;
         if (item instanceof StreamClosed) {
@@ -2997,6 +2998,23 @@ export class BorrilClient extends BorrilConnection {
           return;
         }
       }
+    } finally {
+      events.close();
+    }
+  }
+
+  async #lateItem(
+    slot: SubscriberSlot,
+    halt: AbortSignal,
+    idleTimeoutMs: number | null,
+    idle: BorrilTimeoutError,
+  ): Promise<BorrilEvent | StreamClosed> {
+    const graceMs = Math.min(idleTimeoutMs ?? LATE_EVENT_GRACE_MS, LATE_EVENT_GRACE_MS);
+    const events = new QueueReader(slot.queue, halt, graceMs);
+    try {
+      return await events.next();
+    } catch (error) {
+      throw halt.aborted ? error : idle;
     } finally {
       events.close();
     }

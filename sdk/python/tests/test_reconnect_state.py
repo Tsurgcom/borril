@@ -725,3 +725,19 @@ class TestIdleStreamCheck(unittest.IsolatedAsyncioTestCase):
     ) -> None:
         client = self._suspended_client(queued=0)
         self.assertFalse(await client._turn_in_progress("a:u", "t-queued"))
+
+    async def test_a_turn_that_ends_during_the_check_still_delivers(self) -> None:
+        for delay in (0.0, 0.05):
+            with self.subTest(delay=delay):
+                client = BorrilClient()
+                queue: asyncio.Queue[Any] = asyncio.Queue()
+
+                async def ended(*_args: Any) -> bool:
+                    asyncio.get_running_loop().call_later(
+                        delay, queue.put_nowait, "the last event"
+                    )
+                    return False
+
+                client._turn_in_progress = ended  # type: ignore[method-assign]
+                item = await client._next_stream_item(queue, "a:u", 0.2, "t1")
+                self.assertEqual(item, "the last event")

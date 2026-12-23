@@ -161,6 +161,7 @@ _EPHEMERAL_EVENT_TYPES: frozenset[str] = frozenset(
     {"stream.delta", "stream.reasoning_delta", "tool.args_delta", "tool.progress"}
 )
 _EVENT_BURST = 8
+_LATE_EVENT_GRACE = 1.0
 _MAX_CACHED_TOOL_ARGS = 512
 
 
@@ -4017,9 +4018,14 @@ class BorrilClient:
         while True:
             try:
                 return await self._queue_get(queue, idle_timeout)
-            except TimeoutError:
-                if not await self._turn_in_progress(instance_id, turn_id):
-                    raise
+            except TimeoutError as idle:
+                if await self._turn_in_progress(instance_id, turn_id):
+                    continue
+                grace = min(idle_timeout or _LATE_EVENT_GRACE, _LATE_EVENT_GRACE)
+                try:
+                    return await self._queue_get(queue, grace)
+                except TimeoutError:
+                    raise idle from None
 
     async def schedule_create(
         self,

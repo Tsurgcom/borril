@@ -1838,6 +1838,23 @@ describe("streams", () => {
     harness.assertReleased();
   });
 
+  test("a turn that ends during the idle check still delivers its last event", async () => {
+    for (const delayMs of [null, 20]) {
+      const harness = streaming({
+        "instance.inspect": () => {
+          const end = () => harness.push(event("turn.completed", "t1"));
+          if (delayMs === null) end();
+          else setTimeout(end, delayMs);
+          return { found: true, instance: { lifecycle: "active", active_turn: null } };
+        },
+      });
+      const events = harness.client.dispatchStream(ALICE, "chat", "x", { idleTimeoutMs: 100 });
+      assert.equal((await events.next()).value?.type, "turn.completed");
+      assert.equal((await events.next()).done, true);
+      harness.assertReleased();
+    }
+  });
+
   test("watch yields events as they arrive and unsubscribes on break", async () => {
     const harness = streaming();
     const events = harness.client.watch(ALICE);

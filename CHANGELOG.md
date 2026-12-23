@@ -19,6 +19,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 ### Fixed
 
 - `uninstall.sh --purge` deletes the provider keys in the system keychain, and names any key it could not delete.
+- In both SDKs, a turn that ends just as its stream reaches the idle timeout delivers its last events instead of raising a timeout.
 
 ## [0.3.0] - 2026-12-23
 
