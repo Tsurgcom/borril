@@ -107,19 +107,14 @@ class TestPeerCheck(unittest.TestCase):
             _verify_peer_uid(Stranger(), "/run/borril/attach.sock")
 
     def test_a_trusted_daemon_uid_accepts_that_user_only(self) -> None:
-        import struct
-
         from borril.client import _verify_peer_uid, _verify_socket_owner
 
         other = os.geteuid() + 1
-
-        class Stranger:
-            def getsockopt(self, *_args: object) -> bytes:
-                return struct.pack("3i", 1, other, 0)
-
-        _verify_peer_uid(Stranger(), "/run/borril.sock", other)
-        with self.assertRaises(PermissionError):
-            _verify_peer_uid(Stranger(), "/run/borril.sock", other + 1)
+        stranger = object()
+        with mock.patch("borril.client._peer_uid", return_value=other):
+            _verify_peer_uid(stranger, "/run/borril.sock", other)
+            with self.assertRaises(PermissionError):
+                _verify_peer_uid(stranger, "/run/borril.sock", other + 1)
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "borril.sock")
             Path(path).touch()

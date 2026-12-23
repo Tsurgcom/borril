@@ -295,6 +295,7 @@ jobs:
           wait "$pid" || true
 
       - name: Run Python SDK tests
+        timeout-minutes: 20
         if: ${{ !cancelled() }}
         env:
           BORRIL_REQUIRE_NATIVE_CLI: "1"

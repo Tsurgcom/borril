@@ -137,8 +137,9 @@ class Screen:
     def close(self) -> None:
         if self.code is None:
             os.kill(self.pid, signal.SIGKILL)
-            os.waitpid(self.pid, 0)
         os.close(self.fd)
+        if self.code is None:
+            os.waitpid(self.pid, 0)
 
 
 class BackgroundAgents(unittest.TestCase):
