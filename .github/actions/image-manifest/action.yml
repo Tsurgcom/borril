@@ -57,11 +57,19 @@ runs:
         for digest in digests/*; do
           sources+=("$IMAGE@sha256:$(basename "$digest")")
         done
-        if [ "$IMMUTABLE" = true ] &&
-          existing="$(docker buildx imagetools inspect --raw "$IMAGE:${tags[0]}" 2>/dev/null)" &&
-          [ "$existing" != "$(docker buildx imagetools create --dry-run "${sources[@]}")" ]; then
-          echo "::error::$IMAGE:${tags[0]} already exists with other contents. Releases are immutable: bump the version and push again."
-          exit 1
+        if [ "$IMMUTABLE" = true ]; then
+          problem="$RUNNER_TEMP/inspect-problem"
+          if existing="$(docker buildx imagetools inspect --raw "$IMAGE:${tags[0]}" 2>"$problem")"; then
+            wanted="$(docker buildx imagetools create --dry-run "${sources[@]}")"
+            if [ "$existing" != "$wanted" ]; then
+              echo "::error::$IMAGE:${tags[0]} already exists with other contents. Releases are immutable: bump the version and push again."
+              exit 1
+            fi
+          elif ! grep -q ': not found$' "$problem"; then
+            cat "$problem" >&2
+            echo "::error::The registry did not say whether $IMAGE:${tags[0]} exists. Run this job again."
+            exit 1
+          fi
         fi
         docker buildx imagetools create "${targets[@]}" "${sources[@]}"
         digest="$(docker buildx imagetools inspect "$IMAGE:${tags[0]}" --format '{{json .Manifest}}' | jq -r .digest)"
