@@ -58,6 +58,13 @@ pub(crate) fn split_judge_wait(
     }
 }
 
+pub(crate) fn waiting_turn_id(snapshot: Option<&str>, interaction_id: &str) -> Option<String> {
+    serde_json::from_str::<SuspendedSnapshot>(snapshot?)
+        .ok()
+        .filter(|waiting| waiting.interaction.interaction_id == interaction_id)
+        .map(|waiting| waiting.turn_id)
+}
+
 pub(crate) fn reported_lifecycle(stored: String, waits_for_an_answer: bool) -> String {
     if stored == "active" && waits_for_an_answer {
         "suspended".into()

@@ -1110,6 +1110,37 @@ pub trait BorrilStore: Send + Sync {
         interaction_id: &str,
     ) -> Result<Option<DurableEventRecord>, StoreError>;
 
+    /// Finds the turn that waits for an answer to this interaction, or `None` when no turn
+    /// does.
+    ///
+    /// The default takes the turn of the instance's last stored event, which is another one
+    /// when something was recorded while the turn waited. A store that keeps the suspension
+    /// should read the turn from there, and one that wraps another store should pass the call on.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`] when the store cannot be read.
+    async fn suspended_turn_id(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let Some(info) = self.inspect_instance(instance_id).await? else {
+            return Ok(None);
+        };
+        if info
+            .suspended_interaction
+            .is_none_or(|waiting| waiting.interaction_id != interaction_id)
+        {
+            return Ok(None);
+        }
+        let last = self
+            .events_since(instance_id, info.latest_event_seq.saturating_sub(1), 4)
+            .await?
+            .pop();
+        Ok(last.map(|event| event.turn_id))
+    }
+
     /// Releases the leases of active instances that another boot left: those that expired
     /// by `now_ms`, or, when `exclusive` says no other process can use the store, all of
     /// them. Returns the instances it released.

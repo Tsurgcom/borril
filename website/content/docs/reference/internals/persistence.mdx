@@ -92,9 +92,11 @@ Two tests hold the backends to this:
 
 ## One suite defines the contract
 
-Every method of `BorrilStore` is required; none has a default body. A backend with nothing to do for a method writes the no-op itself.
+Every method of `BorrilStore` but one is required. A backend with nothing to do for a method writes the no-op itself.
 
 A default that returned an empty list or success would let a new backend compile while it skipped schedules, recovery or deletion.
+
+The exception is `suspended_turn_id`, which finds the turn that waits for an answer. Its default takes the turn of the last stored event, which can be another one, so a backend should read the turn from the suspension it stored.
 
 The contract is `run_conformance` in `borril-runtime/src/store/conformance.rs`, generic over the store. A backend implements `ConformanceBackend`, which can open a new store and reopen an existing one as a restarted process would, then calls `run_conformance` from a test.
 

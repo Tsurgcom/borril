@@ -2982,6 +2982,58 @@ async fn a_cancel_during_memory_recall_ends_the_turn_before_any_model_call() {
 }
 
 #[tokio::test]
+async fn a_store_without_suspended_turn_id_still_finds_the_waiting_turn() {
+    let store = Arc::new(FaultyStore {
+        inner: Arc::new(SqliteStore::open_in_memory().unwrap()),
+        busy_appends_left: AtomicUsize::new(0),
+        fail_next_commit: AtomicBool::new(false),
+        idle_before_claim_ms: 0,
+        hold: None,
+    });
+    let note = tool_fn("note", |_: EmptyArgs, _: ToolCx| async {
+        Ok::<_, ToolError>("noted".to_string())
+    })
+    .permission(Permission::Ask);
+    let rt = BorrilRuntime::builder()
+        .store(store.clone())
+        .provider(Arc::new(ScriptedProvider::new(
+            "mock",
+            vec![
+                tool_call_turn("c1", "note", json!({})),
+                completed_turn("approved"),
+                tool_call_turn("c2", "note", json!({})),
+            ],
+        )))
+        .agent(AgentDef::new("noter").model("mock/m1").with_tool(note))
+        .build()
+        .await
+        .unwrap();
+    let session = rt.session("noter", "u1");
+    let id = session.instance_id();
+
+    let first = session.run("note it").await.unwrap();
+    let TurnOutcome::Suspended { interaction, .. } = first.outcome else {
+        panic!("expected an approval request, got {:?}", first.outcome);
+    };
+    let waiting = store.suspended_turn_id(id, &interaction.interaction_id);
+    assert_eq!(waiting.await.unwrap(), Some(first.turn_id.clone()));
+    let other = store.suspended_turn_id(id, "approve-other");
+    assert_eq!(other.await.unwrap(), None);
+    let resumed = session.approve(interaction.interaction_id).await.unwrap();
+    assert_eq!(resumed.turn_id(), first.turn_id);
+    assert_eq!(resumed.collect_result().await.unwrap().text, "approved");
+
+    let second = session.run("note it again").await.unwrap();
+    assert!(matches!(second.outcome, TurnOutcome::Suspended { .. }));
+    assert!(
+        rt.cancel_turn(id, &second.turn_id, CancelScope::Tree)
+            .await
+            .unwrap()
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
 async fn cancel_turn_reaches_a_turn_between_the_queue_and_its_start() {
     let hold = StoreHold::at(HoldPoint::AfterPop);
     let provider = Arc::new(ScriptedProvider::from_turns(

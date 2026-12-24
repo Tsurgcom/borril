@@ -29,7 +29,7 @@ pub(super) use super::shared::{
     split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
     waiting_instances,
 };
-use super::shared::{artifact_owned_elsewhere, vault_id_taken, without_nul};
+use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 use crate::store::{
     ArtifactRecord, ArtifactSummary, BorrilStore, DEFAULT_MAILBOX_MAX_ATTEMPTS, DueIdleCompaction,
     DueSchedule, DurableEventRecord, EnqueueResult, GcStats, HydratedInstance, InstanceDeletion,
@@ -1946,6 +1946,22 @@ impl BorrilStore for PostgresStore {
             })
         })
         .transpose()
+    }
+
+    async fn suspended_turn_id(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT suspended_state_json FROM instances WHERE instance_id = $1",
+                &[&instance_id.canonical()],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        Ok(row.and_then(|row| waiting_turn_id(row.get(0), interaction_id)))
     }
 
     async fn reap_orphaned_leases(

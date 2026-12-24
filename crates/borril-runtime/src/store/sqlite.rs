@@ -38,7 +38,7 @@ pub(super) use super::shared::{
     split_judge_wait, subagent_from_row, summary_of, trace_from_row, usage_group, vault_from_row,
     waiting_instances,
 };
-use super::shared::{artifact_owned_elsewhere, vault_id_taken, without_nul};
+use super::shared::{artifact_owned_elsewhere, vault_id_taken, waiting_turn_id, without_nul};
 
 fn map_sql_err(e: rusqlite::Error) -> StoreError {
     if matches!(
@@ -2867,6 +2867,28 @@ impl BorrilStore for SqliteStore {
                 })
             })
             .transpose()
+        })
+        .await
+    }
+
+    async fn suspended_turn_id(
+        &self,
+        instance_id: &InstanceId,
+        interaction_id: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let id_str = instance_id.canonical();
+        let interaction_id = interaction_id.to_string();
+        self.run_blocking(move |conn| {
+            let snapshot: Option<String> = conn
+                .query_row_cached(
+                    "SELECT suspended_state_json FROM instances WHERE instance_id = ?1",
+                    params![id_str],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(map_sql_err)?
+                .flatten();
+            Ok(waiting_turn_id(snapshot.as_deref(), &interaction_id))
         })
         .await
     }

@@ -3465,10 +3465,8 @@ impl BorrilRuntime {
         let turn_id = self
             .inner
             .store
-            .events_since(instance_id, info.latest_event_seq.saturating_sub(1), 4)
-            .await
-            .ok()
-            .and_then(|evs| evs.into_iter().last().map(|e| e.turn_id))
+            .suspended_turn_id(instance_id, interaction_id)
+            .await?
             .unwrap_or_default();
         let record = AnswerRecord {
             interaction_id: interaction_id.to_string(),
@@ -4004,15 +4002,16 @@ impl BorrilRuntime {
                 .active_turn
                 .as_ref()
                 .is_some_and(|turn| turn.turn_id == turn_id);
-            let suspended = info.suspended_interaction.is_some()
-                && self
-                    .inner
-                    .store
-                    .events_since(instance_id, info.latest_event_seq.saturating_sub(1), 4)
-                    .await?
-                    .last()
-                    .is_some_and(|ev| ev.turn_id == turn_id);
-            if running || suspended {
+            let suspended = match &info.suspended_interaction {
+                Some(waiting) => {
+                    self.inner
+                        .store
+                        .suspended_turn_id(instance_id, &waiting.interaction_id)
+                        .await?
+                }
+                None => None,
+            };
+            if running || suspended.as_deref() == Some(turn_id) {
                 self.cancel(instance_id, scope).await;
                 return Ok(true);
             }

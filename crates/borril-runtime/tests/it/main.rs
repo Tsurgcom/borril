@@ -37,6 +37,7 @@ mod skill_versions;
 mod spend_limits;
 mod staged_compaction;
 mod store_conformance;
+mod suspended_turns;
 mod time_awareness;
 mod tool_bridge;
 mod turn_integrity;
