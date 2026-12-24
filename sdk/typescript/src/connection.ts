@@ -1994,6 +1994,12 @@ export abstract class BorrilConnection {
   readonly #linking: AsyncLocalStorage<boolean> = new AsyncLocalStorage();
   readonly #currentTask: AsyncLocalStorage<CallbackTask | null> = new AsyncLocalStorage();
   #hostContext: <R>(fn: () => R) => R = (fn) => fn();
+  #hookRegistration: {
+    hooks: string[] | null;
+    timeoutMs: number | null;
+    hookTimeoutsMs: Record<string, number>;
+    onError: Record<string, HookErrorPolicy>;
+  } = { hooks: null, timeoutMs: null, hookTimeoutsMs: {}, onError: {} };
   #link: Link | null = null;
   #opening: Promise<ConnectionHandshake> | null = null;
   #connecting = false;
@@ -2289,8 +2295,16 @@ export abstract class BorrilConnection {
     if (onError !== null && onError !== "deny" && onError !== "allow") {
       throw new BorrilValueError(`invalid onError '${onError}'; expected 'deny' or 'allow'`);
     }
-    if (timeoutMs !== null) this._hookTimeouts.set(name, timeoutMs);
-    if (onError !== null) this._hookOnError.set(name, onError);
+    const { hooks, hookTimeoutsMs, onError: policies } = this.#hookRegistration;
+    if (timeoutMs !== null) {
+      this._hookTimeouts.set(name, timeoutMs);
+      delete hookTimeoutsMs[name];
+    }
+    if (onError !== null) {
+      this._hookOnError.set(name, onError);
+      delete policies[name];
+    }
+    if (hooks !== null && !hooks.includes(name)) hooks.push(name);
     this._hooks.set(name, handler as (input: never, callback: CallbackContext) => unknown);
     this._hooksUnsent = true;
     return handler;
@@ -2754,6 +2768,8 @@ export abstract class BorrilConnection {
   /**
    * Registers this client's hook handlers on the connected daemon.
    *
+   * A reconnect repeats the last registration, with any handler added by `hook` since.
+   *
    * @param hooks Hook names to enable; left out, every hook registered with `hook`.
    * @param options Timeouts and failure policies.
    * @returns The daemon's reply.
@@ -2778,6 +2794,12 @@ export abstract class BorrilConnection {
       this._hooksUnsent = true;
       throw error;
     });
+    this.#hookRegistration = {
+      hooks: hooks === null ? null : names,
+      timeoutMs: options.timeoutMs ?? null,
+      hookTimeoutsMs: { ...options.hookTimeoutsMs },
+      onError: { ...options.onError },
+    };
     return {
       ok: reply.ok === true,
       hooks: Array.isArray(reply.hooks) ? reply.hooks.map(String) : [],
@@ -2970,7 +2992,10 @@ export abstract class BorrilConnection {
     for (const plugin of definitions.plugins ?? []) await this.registerPlugin(plugin);
     for (const wasm of definitions.wasmPlugins ?? []) await this.loadWasmPlugin(wasm);
     for (const server of definitions.mcpServers ?? []) await this.registerMcpServer(server);
-    if (definitions.includeHooks) await this.registerHooks();
+    if (definitions.includeHooks) {
+      const { hooks, ...options } = this.#hookRegistration;
+      await this.registerHooks(hooks, options);
+    }
     for (const template of definitions.templates ?? []) await this.#sendTemplate(template, version);
     for (const [id, params] of definitions.simpleTemplates ?? []) {
       await this.#sendSimpleTemplate(id, params, version);

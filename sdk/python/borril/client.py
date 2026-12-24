@@ -909,6 +909,7 @@ class BorrilClient:
         self._hook_timeouts: dict[str, int] = {}
         self._hook_on_error: dict[str, str] = {}
         self._hooks_unsent = False
+        self._hook_registration: dict[str, Any] = {}
         self._templates: dict[str, Template] = {}
         self._simple_templates: dict[str, dict[str, Any]] = {}
 
@@ -1474,14 +1475,20 @@ class BorrilClient:
             raise ValueError(
                 f"invalid on_error '{on_error}'; expected 'deny' or 'allow'"
             )
+        registration = self._hook_registration
         if timeout_ms is not None:
             self._hook_timeouts[hook_name] = timeout_ms
+            registration.get("hook_timeouts_ms", {}).pop(hook_name, None)
         if on_error is not None:
             self._hook_on_error[hook_name] = on_error
+            registration.get("on_error", {}).pop(hook_name, None)
 
         def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
             self._hooks[hook_name] = fn
             self._hooks_unsent = True
+            chosen = self._hook_registration.get("hooks")
+            if chosen is not None and hook_name not in chosen:
+                chosen.append(hook_name)
             return fn
 
         return decorator
@@ -1725,7 +1732,7 @@ class BorrilClient:
         for server in mcp_servers:
             await self.register_mcp_server(server)
         if include_hooks:
-            await self.register_hooks()
+            await self.register_hooks(**self._hook_registration)
         for template in templates:
             await self._send_template(template, protocol_version=protocol_version)
         for template_id, params in simple_templates:
@@ -2888,6 +2895,9 @@ class BorrilClient:
     ) -> dict[str, Any]:
         """Registers this client's hook handlers on the connected daemon.
 
+        A reconnect repeats the last registration, with any handler added by
+        `hook` since.
+
         Args:
             hooks: Hook names to enable; `None` enables every hook registered
                 with `@hook`.
@@ -2928,10 +2938,17 @@ class BorrilClient:
             params["on_error"] = err_policies
         self._hooks_unsent = False
         try:
-            return await self._rpc("registry.register_hooks", params)
+            reply = await self._rpc("registry.register_hooks", params)
         except BaseException:
             self._hooks_unsent = True
             raise
+        self._hook_registration = {
+            "hooks": None if hooks is None else hook_names,
+            "timeout_ms": timeout_ms,
+            "hook_timeouts_ms": dict(hook_timeouts_ms or {}),
+            "on_error": dict(on_error or {}),
+        }
+        return reply
 
     async def _send_register_tool(self, tool_obj: Tool) -> dict[str, Any]:
         return await self._rpc(

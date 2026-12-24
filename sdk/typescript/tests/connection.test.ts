@@ -1313,6 +1313,48 @@ describe("the handshake", () => {
     );
   });
 
+  test("a reconnect repeats the hook registration with the handlers added since", async (t) => {
+    const daemon = await FakeDaemon.start(t);
+    const allow = () => ({ action: "allow" }) as const;
+    const client = await open(t, daemon, { autoReconnect: true }, (each) => {
+      each.hook("before_tool", allow, { onError: "deny" });
+      each.hook("on_yield", () => undefined);
+    });
+    const registrations = () =>
+      daemon.peers.flatMap((peer) =>
+        peer.requests.flatMap(({ method, params }) =>
+          method === "registry.register_hooks" ? [params] : [],
+        ),
+      );
+    const reconnect = async () => {
+      const peers = daemon.peers.length;
+      daemon.peer().socket.destroy();
+      await until(() => daemon.peers.length > peers && client._writer !== null);
+      await client._rpc("daemon.stats", {});
+    };
+    await client.registerHooks(["before_tool"], {
+      timeoutMs: 60_000,
+      hookTimeoutsMs: { before_tool: 5_000 },
+      onError: { before_tool: "allow" },
+    });
+    const chosen = {
+      hooks: ["before_tool"],
+      timeout_ms: 60_000,
+      hook_timeouts_ms: { before_tool: 5_000 },
+      on_error: { before_tool: "allow" },
+    };
+    await reconnect();
+    assert.deepEqual(registrations().slice(1), [chosen, chosen]);
+    client.hook("after_tool", () => undefined);
+    client.hook("before_tool", allow, { onError: "deny" });
+    await reconnect();
+    assert.deepEqual(registrations().at(-1), {
+      ...chosen,
+      hooks: ["before_tool", "after_tool"],
+      on_error: { before_tool: "deny" },
+    });
+  });
+
   test("a connection over given streams works the same", async (t) => {
     const daemon = await FakeDaemon.start(t);
     const toDaemon = new PassThrough();

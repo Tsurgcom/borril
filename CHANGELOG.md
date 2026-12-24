@@ -54,6 +54,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Python: cancelling `connect()`, for example with `asyncio.wait_for`, or cancelling `async with BorrilClient.local()` while it connects, stops the private `borrild` it had started. `close()` during a `connect()` ends that connect.
 - Python: a `before_provider_request` hook may return `extra_headers` as a dictionary, as in TypeScript. The daemon took only pairs and otherwise dropped every override of the hook without a word. It now logs a warning when it can't read the result of this hook, `on_yield` or `before_compact`.
 - TypeScript: `s.integer` refuses an integer beyond 2^53 - 1, and the model is told why. Such a number reached the tool rounded, so a call could change another row than the one the model named. Use `s.string` for larger IDs.
+- A reconnect repeats the last `register_hooks` (`registerHooks`) call, with its hook list, timeouts and failure policies. It registered every hook with the defaults again.
 
 ## [0.4.1] - 2026-12-24
 

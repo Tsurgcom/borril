@@ -528,6 +528,54 @@ class TestReconnecting(TransportCase):
         self.assertTrue(reply["ok"])
         self.assertTrue(first.cancelled())
 
+    async def test_a_reconnect_repeats_the_hook_registration(self) -> None:
+        client = BorrilClient(self.peer.path, role="host", auto_reconnect=True)
+        self.addAsyncCleanup(client.close)
+        client.hook("before_tool", on_error="deny")(lambda call: {"action": "allow"})
+        client.hook("on_yield")(lambda answer: None)
+        await client.connect()
+
+        def registrations() -> list[dict[str, Any]]:
+            return [
+                request["params"]
+                for request in self.peer.requests
+                if request["method"] == "registry.register_hooks"
+            ]
+
+        async def reconnect() -> None:
+            await self.lose_connection(client)
+            await self.peer.start()
+            await asyncio.wait_for(client.daemon_stats(), 10)
+
+        await client.register_hooks(
+            ["before_tool"],
+            timeout_ms=60_000,
+            hook_timeouts_ms={"before_tool": 5_000},
+            on_error={"before_tool": "allow"},
+        )
+        chosen = {
+            "hooks": ["before_tool"],
+            "timeout_ms": 60_000,
+            "hook_timeouts_ms": {"before_tool": 5_000},
+            "on_error": {"before_tool": "allow"},
+        }
+        self.assertEqual(registrations()[-1], chosen)
+        await reconnect()
+        self.assertEqual(registrations(), [chosen])
+        client.hook("after_tool")(lambda call: None)
+        client.hook("before_tool", on_error="deny")(lambda call: {"action": "allow"})
+        await reconnect()
+        self.assertEqual(
+            registrations(),
+            [
+                {
+                    **chosen,
+                    "hooks": ["before_tool", "after_tool"],
+                    "on_error": {"before_tool": "deny"},
+                }
+            ],
+        )
+
     async def test_a_turn_started_while_reconnecting_streams_once(self) -> None:
         async def handler(peer: Peer, msg: dict[str, Any]) -> Any:
             if msg["method"] == "instance.dispatch":
