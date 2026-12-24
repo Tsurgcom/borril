@@ -12,6 +12,7 @@ mod peer;
 mod plugins_e2e;
 mod proactive_e2e;
 mod protocol_bump;
+mod provider_keys_e2e;
 mod python_flags;
 mod recovery_e2e;
 mod registry_e2e;

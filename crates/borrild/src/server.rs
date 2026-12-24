@@ -1999,12 +1999,34 @@ async fn handle_register_provider(state: &DaemonState, params: Value) -> Result<
                     "openai_compat provider requires an allowlisted `base_url` when using `api_key_env`",
                 ));
             }
-            state.config.credentials.key_for_env(
-                &state.runtime.catalog().providers(),
-                &env_name,
-                &p.kind,
-                p.base_url.as_deref(),
-            )
+            let key = state
+                .config
+                .credentials
+                .key_for_env(
+                    &state.runtime.catalog().providers(),
+                    &env_name,
+                    &p.kind,
+                    p.base_url.as_deref(),
+                )
+                .filter(|key| !key.trim().is_empty());
+            if key.is_none() {
+                if matches!(
+                    p.kind.as_str(),
+                    "openai_chat" | "gemini" | "deepseek" | "openrouter"
+                ) {
+                    return Err(RpcError::validation(format!(
+                        "api_key_env '{env_name}' names no key the daemon can use for a '{}' provider",
+                        p.kind
+                    )));
+                }
+                tracing::warn!(
+                    provider = %p.id,
+                    kind = %p.kind,
+                    "registered without an API key: api_key_env '{env_name}' names no key \
+                     the daemon can use here"
+                );
+            }
+            key
         }
         (None, None) => None,
     };
@@ -2053,18 +2075,24 @@ async fn handle_register_provider(state: &DaemonState, params: Value) -> Result<
                 "gemini" => OpenAiCompatConfig::gemini(resolved_key.unwrap_or_default()),
                 "deepseek" => OpenAiCompatConfig::deepseek(resolved_key.unwrap_or_default()),
                 "openrouter" => OpenAiCompatConfig::openrouter(resolved_key.unwrap_or_default()),
-                "llama_cpp" => OpenAiCompatConfig::llama_cpp(
-                    p.base_url
-                        .clone()
-                        .or_else(|| builtin_provider_base_url("llama_cpp"))
-                        .unwrap_or_default(),
-                ),
-                "ollama" => OpenAiCompatConfig::ollama(
-                    p.base_url
-                        .clone()
-                        .or_else(|| builtin_provider_base_url("ollama"))
-                        .unwrap_or_default(),
-                ),
+                "llama_cpp" => OpenAiCompatConfig {
+                    api_key: resolved_key,
+                    ..OpenAiCompatConfig::llama_cpp(
+                        p.base_url
+                            .clone()
+                            .or_else(|| builtin_provider_base_url("llama_cpp"))
+                            .unwrap_or_default(),
+                    )
+                },
+                "ollama" => OpenAiCompatConfig {
+                    api_key: resolved_key,
+                    ..OpenAiCompatConfig::ollama(
+                        p.base_url
+                            .clone()
+                            .or_else(|| builtin_provider_base_url("ollama"))
+                            .unwrap_or_default(),
+                    )
+                },
                 _ => {
                     let base = p.base_url.clone().ok_or_else(|| {
                         RpcError::validation("openai_compat provider requires `base_url`")

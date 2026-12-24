@@ -462,7 +462,7 @@ Registry writes from all connections run one at a time. Methods that return `cha
 | `pricing` | object | `{}` | Prices by model pattern, each as in `registry.register_pricing`. |
 | `replies` | list | `[]` | For `scripted`: the replies, in order. Each is `{"text": "…"}` or `{"tool_calls": [{"name": "…", "args": {…}}]}`. At least one. |
 
-`anthropic` and `openai` need a key. Result: `{"ok": true, "id": "…", "kind": "…"}`.
+`anthropic` and `openai` need a key. `openai_chat`, `gemini`, `deepseek` and `openrouter` are refused when the variable in `api_key_env` holds none. Result: `{"ok": true, "id": "…", "kind": "…"}`.
 
 ### `registry.register_pricing`
 

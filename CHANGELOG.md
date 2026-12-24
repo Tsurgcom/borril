@@ -38,6 +38,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - A live `file.sent`, `proactive_check.failed` or turn ending always carries its own stored `event_seq`, and a subscriber gets it once. Many files sent in one turn could give the turn's end the position of another event, so a client that resumed there missed events. `durable-event.schema.json` now describes `file.sent`.
 - Cancelling a queued message no longer cancels the hooks of the turn that runs before it, and whoever follows the queued message gets `turn.failed` with `Cancelled` instead of waiting for a turn that never starts.
 - Following a turn that waited for an approval and was answered goes on to its real end. It used to stop at the old suspension, or wait forever when it was followed again by its idempotency key.
+- `api_key` works for `llama_cpp` and `ollama` providers registered by an app, which ignored it. In the CLI, `api_key_env` works for `openai_chat`, `gemini`, `deepseek` and `openrouter` providers. A provider of those four kinds is refused when its variable holds no key, instead of failing at the first model call.
 
 ## [0.4.1] - 2026-12-24
 

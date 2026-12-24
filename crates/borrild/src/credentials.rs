@@ -1,4 +1,4 @@
-use borril_providers::{ProviderApi, ProviderInfo};
+use borril_providers::{ModelCatalog, ProviderApi, ProviderInfo};
 use std::collections::BTreeMap;
 
 /// Where the daemon finds the API keys and base URLs of the catalog's model providers.
@@ -98,12 +98,13 @@ impl ProviderCredentials {
         }
     }
 
-    /// Answers `var` for a host that registers a provider of API `kind` (`anthropic`,
-    /// `openai`, `openai_responses` or `openai_compat`) at `base_url` by naming the
-    /// variable. A variable no catalog provider names as its key is read from the process
-    /// environment. A catalog key variable is answered from this source only for a
-    /// registration that sends the key where its own provider lives: the same API and,
-    /// when a base URL is given, the same origin as that provider's.
+    /// Answers `var` for a host that registers a provider of `kind`, one that
+    /// `registry.register_provider` takes, at `base_url` by naming the variable. A variable
+    /// no catalog provider names as its key is read from the process environment. A catalog
+    /// key variable is answered from this source only for a registration that sends the key
+    /// where its own provider lives: a `kind` made for that provider or its API, and the
+    /// same origin as that provider's. Without a base URL, that is the origin of the service
+    /// `kind` is made for.
     pub fn key_for_env(
         &self,
         providers: &[ProviderInfo],
@@ -120,14 +121,23 @@ impl ProviderCredentials {
         else {
             return std::env::var(var).ok();
         };
-        let same_api = matches!(
-            (kind, &owner.api),
-            ("anthropic", ProviderApi::AnthropicMessages)
-                | ("openai" | "openai_responses", ProviderApi::OpenAiResponses)
-                | ("openai_compat", ProviderApi::OpenAiChat)
-        );
+        let service = match kind {
+            "openai_responses" | "openai_chat" => "openai",
+            _ => kind,
+        };
+        let same_api = owner.id == service
+            || match kind {
+                "anthropic" => owner.api == ProviderApi::AnthropicMessages,
+                "openai" | "openai_responses" => owner.api == ProviderApi::OpenAiResponses,
+                _ => owner.api == ProviderApi::OpenAiChat,
+            };
         let home = given.base_url(&owner.id).unwrap_or(owner.base_url.as_str());
-        let same_place = base_url.is_none_or(|url| origin(url) == origin(home));
+        let target = base_url.map(str::to_string).or_else(|| {
+            ModelCatalog::builtin_shared()
+                .provider(service)
+                .map(|info| info.base_url)
+        });
+        let same_place = target.is_some_and(|url| origin(&url) == origin(home));
         if !(same_api && same_place) {
             return None;
         }
@@ -209,7 +219,6 @@ pub fn requires_api_key(info: &ProviderInfo) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use borril_providers::ModelCatalog;
 
     #[test]
     fn given_credentials_answer_only_their_own_provider_and_never_debug_a_key() {
@@ -275,6 +284,73 @@ mod tests {
             std::env::var("PATH").ok()
         );
         assert!(!format!("{source:?}").contains("secret-value"));
+    }
+
+    #[test]
+    fn a_given_key_answers_every_kind_made_for_its_provider_and_no_other_service() {
+        let catalog = ModelCatalog::with_builtin_defaults();
+        let providers = catalog.providers();
+        let mut given = GivenCredentials::new();
+        for provider in ["openai", "gemini", "deepseek", "openrouter", "groq"] {
+            given.set_key(provider, format!("key-of-{provider}"));
+        }
+        let source = ProviderCredentials::Given(given);
+        let answer = |kind: &str, owner: &str, base_url: Option<&str>| {
+            let var = catalog.provider(owner).unwrap().api_key_env[0].clone();
+            source.key_for_env(&providers, &var, kind, base_url)
+        };
+        for (kind, owner) in [
+            ("openai", "openai"),
+            ("openai_responses", "openai"),
+            ("openai_chat", "openai"),
+            ("gemini", "gemini"),
+            ("deepseek", "deepseek"),
+            ("openrouter", "openrouter"),
+        ] {
+            let expected = Some(format!("key-of-{owner}"));
+            assert_eq!(answer(kind, owner, None), expected, "{kind}");
+            let home = catalog.provider(owner).unwrap().base_url;
+            assert_eq!(answer(kind, owner, Some(&home)), expected, "{kind}");
+            let elsewhere = Some("https://evil.example/v1");
+            assert_eq!(answer(kind, owner, elsewhere), None, "{kind}");
+        }
+        assert_eq!(answer("deepseek", "groq", None), None);
+        assert_eq!(answer("openai_compat", "groq", None), None);
+        assert_eq!(
+            answer(
+                "openai_chat",
+                "groq",
+                Some("https://api.groq.com/openai/v1")
+            ),
+            Some("key-of-groq".into())
+        );
+    }
+
+    #[test]
+    fn a_second_account_at_a_service_needs_no_base_url_and_a_proxy_does() {
+        let catalog = ModelCatalog::with_builtin_defaults();
+        let mut work = catalog.provider("openai").unwrap();
+        work.id = "openai-work".into();
+        work.api_key_env = vec!["BORRIL_TEST_WORK_KEY".into()];
+        let mut proxy = work.clone();
+        proxy.id = "proxy".into();
+        proxy.api_key_env = vec!["BORRIL_TEST_PROXY_KEY".into()];
+        proxy.base_url = "https://proxy.example/v1".into();
+        let mut given = GivenCredentials::new();
+        given.set_key("openai-work", "key-of-work");
+        given.set_key("proxy", "key-of-proxy");
+        let source = ProviderCredentials::Given(given);
+        let providers = [work, proxy];
+        let answer = |var, base_url| source.key_for_env(&providers, var, "openai", base_url);
+        assert_eq!(
+            answer("BORRIL_TEST_WORK_KEY", None).as_deref(),
+            Some("key-of-work")
+        );
+        assert_eq!(answer("BORRIL_TEST_PROXY_KEY", None), None);
+        assert_eq!(
+            answer("BORRIL_TEST_PROXY_KEY", Some("https://proxy.example/v1")).as_deref(),
+            Some("key-of-proxy")
+        );
     }
 
     #[test]
