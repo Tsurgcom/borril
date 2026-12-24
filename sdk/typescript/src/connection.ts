@@ -2820,10 +2820,14 @@ export abstract class BorrilConnection {
     if (Object.keys(timeouts).length > 0) params.hook_timeouts_ms = timeouts;
     if (Object.keys(policies).length > 0) params.on_error = policies;
     this._hooksUnsent = false;
+    const known = new Set(this._hooks.keys());
     const reply = await this._rpc("registry.register_hooks", params).catch((error: unknown) => {
       this._hooksUnsent = true;
       throw error;
     });
+    for (const name of this._hooks.keys()) {
+      if (!known.has(name) && !names.includes(name)) names.push(name);
+    }
     this.#hookRegistration = {
       hooks: hooks === null ? null : names,
       timeoutMs: options.timeoutMs ?? null,
@@ -3821,7 +3825,7 @@ export abstract class BorrilConnection {
     const deadline = timeoutMs === null ? null : performance.now() + timeoutMs;
     for (let attempt = 0; ; attempt += 1) {
       if (!this.#linking.getStore() && (this._lost || this.#restoring !== null)) {
-        await this._restoreConnection();
+        await this._restoreConnection(method, timeoutMs, deadline);
       }
       try {
         return await this.#requestOnce(method, params, timeoutMs, deadline);
@@ -3848,7 +3852,7 @@ export abstract class BorrilConnection {
       if (!(error instanceof Unsent)) throw error;
       if (this.#linking.getStore()) throw error.lost;
     }
-    await this._restoreConnection();
+    await this._restoreConnection(method, timeoutMs, deadline);
     try {
       return await this.#requestWithLimit(method, params, timeoutMs, deadline);
     } catch (error) {
@@ -3887,10 +3891,20 @@ export abstract class BorrilConnection {
   }
 
   /** @internal */
-  async _restoreConnection(): Promise<void> {
+  async _restoreConnection(
+    method: string,
+    timeoutMs: number | null,
+    deadline: number | null,
+  ): Promise<void> {
     if (this.autoReconnect && !this._managed.stdio && !this._closing) {
       if (this.#restoring === null && !this._lost) return;
-      if (await this._reconnectAndResubscribe()) return;
+      const restoring = this._reconnectAndResubscribe();
+      if (deadline !== null && !(await settledWithin(restoring, deadline - performance.now()))) {
+        throw new BorrilConnectionLost(
+          `${method} was not sent: borrild did not come back within ${seconds(timeoutMs ?? 0)}`,
+        );
+      }
+      if (await restoring) return;
     }
     throw new BorrilConnectionLost("borrild connection lost");
   }

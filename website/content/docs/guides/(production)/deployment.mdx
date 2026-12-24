@@ -236,13 +236,13 @@ Your application can stay up while `borrild` restarts. The SDK reconnects, regis
 
 <Language only="python">
 
-New requests wait for the daemon to come back, up to `rpc_timeout` and `reconnect_timeout`, both 30 seconds by default. Then they raise `TimeoutError` or `BorrilConnectionLost`.
+New requests wait for the daemon to come back, up to `rpc_timeout` or `reconnect_timeout`, whichever ends first. Both are 30 seconds by default. Then they raise `BorrilConnectionLost`.
 
 </Language>
 
 <Language only="typescript">
 
-New requests wait for the daemon to come back, up to `rpcTimeoutMs` and `reconnectTimeoutMs`, both 30,000 by default. Then they throw a timeout error or `BorrilConnectionLost`.
+New requests wait for the daemon to come back, up to `rpcTimeoutMs` or `reconnectTimeoutMs`, whichever ends first. Both are 30,000 by default. Then they throw `BorrilConnectionLost`.
 
 </Language>
 

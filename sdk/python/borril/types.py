@@ -659,8 +659,9 @@ class BorrilConnectionLost(ConnectionError):
     """The daemon connection dropped and could not be restored.
 
     Raised by a request when `auto_reconnect` is off, or when it is on and
-    every reconnect attempt failed within `reconnect_timeout`. A request that
-    was already sent when the connection dropped also raises it; whether the
+    every reconnect attempt failed within `reconnect_timeout` or the request's
+    own timeout ended first; the request was then not sent. A request that was
+    already sent when the connection dropped also raises it; whether the
     daemon applied that request is unknown.
 
     A private daemon that stops is not started again: every request raises

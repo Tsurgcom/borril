@@ -1081,8 +1081,9 @@ export type OnSteerPolicy = (typeof OnSteerPolicy)[keyof typeof OnSteerPolicy];
  * The daemon connection dropped and could not be restored.
  *
  * Thrown by a request when `autoReconnect` is off, or when it is on and every reconnect attempt
- * failed within `reconnectTimeoutMs`. A request that was already sent when the connection dropped
- * also throws it; whether the daemon applied that request is unknown.
+ * failed within `reconnectTimeoutMs` or the request's own timeout ended first; the request was then
+ * not sent. A request that was already sent when the connection dropped also throws it; whether the
+ * daemon applied that request is unknown.
  *
  * A private daemon that stops is not started again: every request throws this until `Agent.start`
  * is called once more.

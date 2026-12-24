@@ -2958,11 +2958,13 @@ class BorrilClient:
         if err_policies:
             params["on_error"] = err_policies
         self._hooks_unsent = False
+        known = set(self._hooks)
         try:
             reply = await self._rpc("registry.register_hooks", params)
         except BaseException:
             self._hooks_unsent = True
             raise
+        hook_names.extend(self._hooks.keys() - known - set(hook_names))
         self._hook_registration = {
             "hooks": None if hooks is None else hook_names,
             "timeout_ms": timeout_ms,
@@ -5627,7 +5629,7 @@ class BorrilClient:
         try:
             while True:
                 if (self._lost or self._reconnect_task is not None) and not reconnects:
-                    await self._restore_connection()
+                    await self._restore_connection(method, effective_timeout, deadline)
                 try:
                     return await self._rpc_once(
                         method, params, effective_timeout, deadline, wait
@@ -5669,7 +5671,7 @@ class BorrilClient:
         except _Unsent as unsent:
             if self._is_reconnect_task():
                 raise unsent.lost from unsent.__cause__
-        await self._restore_connection()
+        await self._restore_connection(method, effective_timeout, deadline)
         try:
             return await self._send_with_limit(
                 method, params, effective_timeout, deadline, wait
@@ -5738,20 +5740,34 @@ class BorrilClient:
         except asyncio.TimeoutError:
             return
 
-    async def _restore_connection(self) -> None:
+    async def _restore_connection(
+        self,
+        method: str = "",
+        effective_timeout: Optional[float] = None,
+        deadline: Optional[float] = None,
+    ) -> None:
         if self.auto_reconnect and not self._managed_stdio and not self._closing:
             if not self._lost and self._reconnect_task is None:
                 return
-            if await self._reconnect():
+            remaining = self._remaining_timeout(method, effective_timeout, deadline)
+            restored = await self._reconnect(remaining)
+            if restored:
                 return
+            if restored is None:
+                raise BorrilConnectionLost(
+                    f"{method} was not sent: borrild did not come back within "
+                    f"{effective_timeout:g} seconds"
+                )
         raise BorrilConnectionLost("borrild connection lost")
 
-    async def _reconnect(self) -> bool:
+    async def _reconnect(self, timeout: Optional[float] = None) -> Optional[bool]:
         task = self._reconnect_task
         if task is None:
             task = asyncio.create_task(self._reconnect_and_resubscribe())
             self._reconnect_task = task
-        await asyncio.wait({task})
+        await asyncio.wait({task}, timeout=timeout)
+        if not task.done():
+            return None
         if self._reconnect_task is task:
             self._reconnect_task = None
         return not task.cancelled() and task.result()
@@ -6013,7 +6029,7 @@ class BorrilClient:
                         or self.role == "host"
                     )
                 ):
-                    reconnected = await self._reconnect()
+                    reconnected = bool(await self._reconnect())
                 if not reconnected:
                     if self._closing:
                         close_error = ConnectionError("BorrilClient closed")

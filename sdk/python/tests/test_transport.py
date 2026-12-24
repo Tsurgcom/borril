@@ -480,7 +480,7 @@ class TestHostCallbacks(TransportCase):
 class TestReconnecting(TransportCase):
     async def lose_connection(self, client: BorrilClient) -> None:
         await self.peer.stop()
-        while client._writer is not None:
+        while client._writer is not None and not client._lost:
             await asyncio.sleep(0.001)
         self.peer.requests.clear()
 
@@ -496,6 +496,25 @@ class TestReconnecting(TransportCase):
         for reply in await asyncio.wait_for(asyncio.gather(*requests), 10):
             self.assertTrue(reply["ok"])
         self.assertEqual(self.peer.methods().count("host.hello"), 1)
+
+    async def test_a_request_waits_no_longer_than_its_timeout(self) -> None:
+        for role in ("client", "host"):
+            with self.subTest(role=role):
+                client = await self.connect(role=role, auto_reconnect=True)
+                await self.lose_connection(client)
+                with self.assertRaisesRegex(
+                    BorrilConnectionLost,
+                    "daemon.stats was not sent: borrild did not come back "
+                    "within 0.1 seconds",
+                ):
+                    await asyncio.wait_for(
+                        client._rpc("daemon.stats", {}, timeout=0.1), 1
+                    )
+                await self.peer.start()
+                reply = await asyncio.wait_for(client._rpc("daemon.stats", {}), 10)
+                self.assertTrue(reply["ok"])
+                self.assertEqual(self.peer.methods().count("daemon.stats"), 1)
+                await client.close()
 
     async def test_waiting_requests_fail_together_when_the_host_gives_up(self) -> None:
         client = await self.connect(

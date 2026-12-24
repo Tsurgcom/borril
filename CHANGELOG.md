@@ -56,6 +56,8 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - TypeScript: `s.integer` refuses an integer beyond 2^53 - 1, and the model is told why. Such a number reached the tool rounded, so a call could change another row than the one the model named. Use `s.string` for larger IDs.
 - A reconnect repeats the last `register_hooks` (`registerHooks`) call, with its hook list, timeouts and failure policies. It registered every hook with the defaults again.
 - `upsert_template` and `register_template` (`upsertTemplate` and `registerTemplate`) register a tool given as an object when another one holds its name. The new tool was ignored without an error and the old one kept running. If an agent on the client has a different tool of that name, the call is an error. A template added before connecting registers the tools it is given as objects too, instead of being rejected.
+- A request that waits for a lost connection to come back fails at its own timeout, with `BorrilConnectionLost` and a message that it was not sent. It waited for as long as the reconnect took and then claimed to have had no reply.
+- Python: two agents on one client may both use the same bound method, such as `db.lookup`, as a tool. The second agent was refused.
 
 ## [0.4.1] - 2026-12-24
 

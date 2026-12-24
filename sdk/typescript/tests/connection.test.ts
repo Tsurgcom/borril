@@ -1623,6 +1623,27 @@ describe("reconnecting", () => {
     );
   });
 
+  test("a request waits for a reconnect no longer than its timeout", async (t) => {
+    const daemon = await FakeDaemon.start(t);
+    const client = await open(t, daemon, { autoReconnect: true });
+    await daemon.stop();
+    await until(() => client._lost);
+    const request = client._rpc("x", {}, { timeoutMs: 100 });
+    await assert.rejects(within(request, 1000), {
+      name: "BorrilConnectionLost",
+      message: "x was not sent: borrild did not come back within 0.1 seconds",
+    });
+    await daemon.listen();
+    assert.equal((await client._rpc("x", { id: 1 })).id, 1);
+    assert.deepEqual(
+      daemon
+        .peer()
+        .methods()
+        .filter((method) => method === "x"),
+      ["x"],
+    );
+  });
+
   test("a request that was sent is not repeated, one that was not is", async (t) => {
     const daemon = await FakeDaemon.start(t);
     daemon.answers.set("dispatch", () => undefined);
