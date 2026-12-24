@@ -9,7 +9,7 @@ inputs:
     description: Space-separated tags for the manifest; the first one is the one inspected for the digest
     required: true
   immutable:
-    description: When "true", fail if the first tag already exists instead of moving it
+    description: When "true", fail if the first tag already exists with another manifest instead of moving it. The same manifest is accepted, so that a run that failed to sign can be repeated
     required: false
     default: "false"
 
@@ -40,25 +40,13 @@ runs:
         username: ${{ github.actor }}
         password: ${{ github.token }}
 
-    - name: Refuse to move an existing version tag
-      if: inputs.immutable == 'true'
-      shell: bash
-      env:
-        IMAGE: ${{ inputs.image }}
-        TAGS: ${{ inputs.tags }}
-      run: |
-        read -r -a tags <<<"$TAGS"
-        if docker buildx imagetools inspect "$IMAGE:${tags[0]}" >/dev/null 2>&1; then
-          echo "::error::$IMAGE:${tags[0]} already exists. Releases are immutable: bump the version and push again."
-          exit 1
-        fi
-
     - name: Create the multi-arch manifest
       id: manifest
       shell: bash
       env:
         IMAGE: ${{ inputs.image }}
         TAGS: ${{ inputs.tags }}
+        IMMUTABLE: ${{ inputs.immutable }}
       run: |
         read -r -a tags <<<"$TAGS"
         targets=()
@@ -69,6 +57,12 @@ runs:
         for digest in digests/*; do
           sources+=("$IMAGE@sha256:$(basename "$digest")")
         done
+        if [ "$IMMUTABLE" = true ] &&
+          existing="$(docker buildx imagetools inspect --raw "$IMAGE:${tags[0]}" 2>/dev/null)" &&
+          [ "$existing" != "$(docker buildx imagetools create --dry-run "${sources[@]}")" ]; then
+          echo "::error::$IMAGE:${tags[0]} already exists with other contents. Releases are immutable: bump the version and push again."
+          exit 1
+        fi
         docker buildx imagetools create "${targets[@]}" "${sources[@]}"
         digest="$(docker buildx imagetools inspect "$IMAGE:${tags[0]}" --format '{{json .Manifest}}' | jq -r .digest)"
         echo "digest=$digest" >> "$GITHUB_OUTPUT"
