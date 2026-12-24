@@ -1488,3 +1488,45 @@ async fn checks_skip_cache_writes_when_cold_and_cap_their_output() {
     assert_eq!(overrides[2].max_output_tokens, cap);
     assert_eq!(overrides[3].max_output_tokens, cap);
 }
+
+#[tokio::test]
+async fn a_check_that_fails_or_is_cut_off_counts_toward_the_daily_cap() {
+    let usage = TokenUsage {
+        input_tokens: 2_000,
+        output_tokens: 512,
+        ..Default::default()
+    };
+    let broken = vec![
+        ProviderEvent::Usage(usage),
+        ProviderEvent::Error(ProviderError::TransientNetwork {
+            detail: "connection reset".into(),
+        }),
+    ];
+    let cut_off = vec![
+        ProviderEvent::TextDelta("{\"act\": true, \"mess".into()),
+        ProviderEvent::Completed {
+            stop_reason: StopReason::Length,
+            usage,
+        },
+    ];
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let provider = Arc::new(ScriptedProvider::new("scripted", vec![broken, cut_off]));
+    let rt = build_runtime(store, provider, agent(None, proactive(None, 4))).await;
+    rt.register_pricing(
+        "model",
+        borril_providers::ModelPricing {
+            input_per_mtok_usd: 1.0,
+            output_per_mtok_usd: 10.0,
+            ..borril_providers::ModelPricing::FREE
+        },
+    );
+    let session = rt.session("assistant", "pam");
+    for spent in [7_120, 14_240] {
+        assert!(matches!(
+            session.check_proactive().await.unwrap(),
+            ProactiveOutcome::Failed { .. }
+        ));
+        let today = rt.daily_spend("pam").await.unwrap();
+        assert_eq!(today.spent_microdollars, spent);
+    }
+}

@@ -744,8 +744,44 @@ impl RuntimeInner {
         let model = request.model.clone();
         let pricing = request.pricing.clone();
         let started = std::time::Instant::now();
-        let (text, usage, called_tools) = match stream_decision(*request).await {
-            Ok(Some(result)) => result,
+        let CheckReply {
+            usage,
+            called_tools,
+            result,
+        } = stream_decision(*request).await;
+        let complete = matches!(result, Ok(Some(_)));
+        if complete || usage != TokenUsage::default() {
+            let cost = pricing.calculate(&provider_id, &model, &usage);
+            let check_turn_id = format!("proactive_check_{now_ms}");
+            let trace = TraceRecord {
+                latency_ms: started.elapsed().as_millis() as u64,
+                payload: json!({
+                    "cost_usd": cost.total_usd,
+                    "cache_savings_usd": cost.cache_savings_usd,
+                    "pricing_known": cost.pricing_known,
+                    "called_tools": called_tools,
+                    "failed": !complete,
+                }),
+                ..TraceRecord::new(
+                    instance_id.canonical(),
+                    check_turn_id.clone(),
+                    check_turn_id,
+                    TRACE_PROACTIVE_CHECK,
+                    now_epoch_ms(),
+                )
+                .with_model_usage(
+                    provider_id,
+                    model,
+                    &usage,
+                    cost.cost_microdollars,
+                )
+            };
+            if let Err(error) = self.store.append_instance_trace(&trace).await {
+                tracing::warn!(%error, instance_id = %instance_id.canonical(), "proactive check trace not recorded");
+            }
+        }
+        let text = match result {
+            Ok(Some(text)) => text,
             Ok(None) => return skipped(ProactiveSkip::Busy),
             Err(error) => {
                 return ProactiveOutcome::Failed {
@@ -754,28 +790,6 @@ impl RuntimeInner {
                 };
             }
         };
-        let cost = pricing.calculate(&provider_id, &model, &usage);
-        let check_turn_id = format!("proactive_check_{now_ms}");
-        let trace = TraceRecord {
-            latency_ms: started.elapsed().as_millis() as u64,
-            payload: json!({
-                "cost_usd": cost.total_usd,
-                "cache_savings_usd": cost.cache_savings_usd,
-                "pricing_known": cost.pricing_known,
-                "called_tools": called_tools,
-            }),
-            ..TraceRecord::new(
-                instance_id.canonical(),
-                check_turn_id.clone(),
-                check_turn_id,
-                TRACE_PROACTIVE_CHECK,
-                now_epoch_ms(),
-            )
-            .with_model_usage(provider_id, model, &usage, cost.cost_microdollars)
-        };
-        if let Err(error) = self.store.append_instance_trace(&trace).await {
-            tracing::warn!(%error, instance_id = %instance_id.canonical(), "proactive check trace not recorded");
-        }
         let decision = if called_tools {
             Decision::Malformed
         } else {
@@ -849,9 +863,25 @@ impl RuntimeInner {
     }
 }
 
-async fn stream_decision(
-    request: ProactiveRequest,
-) -> Result<Option<(String, TokenUsage, bool)>, String> {
+/// What a proactive check's model call used and answered. The answer is `None` when the check
+/// was cancelled.
+struct CheckReply {
+    usage: TokenUsage,
+    called_tools: bool,
+    result: Result<Option<String>, String>,
+}
+
+impl CheckReply {
+    fn not_started(error: String) -> Self {
+        Self {
+            usage: TokenUsage::default(),
+            called_tools: false,
+            result: Err(error),
+        }
+    }
+}
+
+async fn stream_decision(request: ProactiveRequest) -> CheckReply {
     let ProactiveRequest {
         request,
         provider,
@@ -862,41 +892,47 @@ async fn stream_decision(
         cancel,
         ..
     } = request;
-    let mut session = provider
+    let opened = provider
         .open_session(SessionConfig {
             model,
             prompt_cache_key: Some(prompt_cache_key),
             cache_retention,
         })
-        .await
-        .map_err(|e| format!("could not open a model session: {e}"))?;
+        .await;
+    let mut session = match opened {
+        Ok(session) => session,
+        Err(e) => return CheckReply::not_started(format!("could not open a model session: {e}")),
+    };
     let overrides = ProviderRequestOverrides {
         reasoning_effort,
         max_output_tokens: Some(PROACTIVE_CHECK_MAX_OUTPUT_TOKENS),
         ..ProviderRequestOverrides::default()
     };
-    let mut stream = session
+    let started = session
         .stream_with_overrides(request, overrides, cancel.clone())
-        .await
-        .map_err(|e| format!("the model request failed: {e}"))?;
+        .await;
+    let mut stream = match started {
+        Ok(stream) => stream,
+        Err(e) => return CheckReply::not_started(format!("the model request failed: {e}")),
+    };
     let mut scrubber = FenceScrubber::with_reasoning_tags();
     let collected = collect_provider_stream(&mut stream, &mut scrubber, &cancel).await;
-    if collected.cancelled {
-        return Ok(None);
-    }
-    if let Some(error) = collected.error {
-        return Err(format!("the model request failed: {error}"));
-    }
-    if collected.stop_reason == Some(StopReason::Length) {
-        return Err(format!(
+    let result = if collected.cancelled {
+        Ok(None)
+    } else if let Some(error) = collected.error {
+        Err(format!("the model request failed: {error}"))
+    } else if collected.stop_reason == Some(StopReason::Length) {
+        Err(format!(
             "the decision was cut off at {PROACTIVE_CHECK_MAX_OUTPUT_TOKENS} output tokens"
-        ));
+        ))
+    } else {
+        Ok(Some(collected.text))
+    };
+    CheckReply {
+        usage: collected.usage,
+        called_tools: collected.tool_call_ready,
+        result,
     }
-    Ok(Some((
-        collected.text,
-        collected.usage,
-        collected.tool_call_ready,
-    )))
 }
 
 impl BorrilRuntime {
