@@ -897,6 +897,20 @@ pub async fn serve_connection<R, W>(
     serve_connection_as(reader, writer, state, conn_shutdown, PeerRole::Host).await;
 }
 
+async fn next_frames(
+    reliable: &mut mpsc::Receiver<SequencedFrame>,
+    ephemeral: impl Future<Output = Option<SequencedFrame>>,
+) -> (Option<SequencedFrame>, Option<SequencedFrame>) {
+    tokio::select! {
+        biased;
+        rel = reliable.recv() => (rel, None),
+        eph = ephemeral => match eph {
+            Some(eph) => (reliable.try_recv().ok(), Some(eph)),
+            None => (reliable.recv().await, None),
+        },
+    }
+}
+
 /// Serves one connection whose `host.hello` may take any role up to `ceiling`.
 ///
 /// The attach socket serves its connections with [`PeerRole::Client`], so a peer there can
@@ -935,38 +949,29 @@ pub async fn serve_connection_as<R, W>(
         let mut peeked_ephemeral: Option<SequencedFrame> = None;
 
         loop {
-            let next_rel = tokio::select! {
-                biased;
-                maybe_rel = reliable_rx.recv() => match maybe_rel {
-                    Some(rel) => Some(rel),
-                    None => break,
-                },
-                maybe_eph = async {
-                    if let Some(p) = peeked_ephemeral.take() {
-                        Some(p)
-                    } else {
-                        ephemeral_rx.recv().await
-                    }
-                } => {
-                    if let Some(eph) = maybe_eph {
-                        if write_frame_safe(&mut writer, &hub, conn_id, eph.frame)
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                        continue;
-                    } else {
-                        match reliable_rx.recv().await {
-                            Some(rel) => Some(rel),
-                            None => break,
-                        }
-                    }
+            let next_ephemeral = async {
+                if let Some(p) = peeked_ephemeral.take() {
+                    Some(p)
+                } else {
+                    ephemeral_rx.recv().await
                 }
             };
-
-            let Some(rel) = next_rel else {
-                break;
+            let rel = match next_frames(&mut reliable_rx, next_ephemeral).await {
+                (Some(rel), None) => rel,
+                (Some(rel), Some(eph)) => {
+                    peeked_ephemeral = Some(eph);
+                    rel
+                }
+                (None, Some(eph)) => {
+                    if write_frame_safe(&mut writer, &hub, conn_id, eph.frame)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                (None, None) => break,
             };
 
             if rel.seq > 0 {
@@ -8319,6 +8324,26 @@ mod tests {
         let named: HashSet<String> =
             serde_json::from_value(schema["properties"]["type"]["enum"].clone()).unwrap();
         assert_eq!(kinds, named);
+    }
+
+    #[tokio::test]
+    async fn a_delta_never_overtakes_the_reliable_event_sent_before_it() {
+        let frame = |seq, method: &str| SequencedFrame {
+            seq,
+            frame: WireFrame::notification(method, json!({})),
+        };
+        let (reliable_tx, mut reliable_rx) = mpsc::channel(4);
+        let both_arrive_after_the_reliable_channel_was_polled = async {
+            reliable_tx.try_send(frame(1, "stream.reset")).unwrap();
+            Some(frame(2, "stream.delta"))
+        };
+        let (reliable, ephemeral) = next_frames(
+            &mut reliable_rx,
+            both_arrive_after_the_reliable_channel_was_polled,
+        )
+        .await;
+        assert_eq!(reliable.expect("the reset comes too").seq, 1);
+        assert_eq!(ephemeral.unwrap().seq, 2);
     }
 
     #[tokio::test]
