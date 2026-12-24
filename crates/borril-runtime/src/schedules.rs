@@ -1,5 +1,5 @@
 use crate::context::ActorContext;
-use crate::proactive::is_proactive_schedule;
+use crate::proactive::{PROACTIVE_SCHEDULE_PREFIX, is_proactive_schedule};
 use crate::runtime::{BorrilRuntime, RuntimeError, RuntimeInner};
 use crate::store::{BorrilStore, DueSchedule, Schedule, ScheduleCreator, ScheduleKind, StoreError};
 use crate::time::now_epoch_ms;
@@ -35,6 +35,7 @@ const CAPPED_FIRING_MIN_DELAY: Duration = Duration::from_secs(60);
 const CAPPED_FIRING_MAX_DELAY: Duration = Duration::from_secs(60 * 60);
 const MAX_AGENT_MESSAGE_CHARS: usize = 4_000;
 const SCHEDULED_TURN_PREFIX: &str = "turn_sched_";
+const SCHEDULED_KEY_PREFIX: &str = "sched:";
 
 /// Returns whether a turn was started by a schedule, including wake-ups the agent set itself.
 ///
@@ -49,6 +50,25 @@ const SCHEDULED_TURN_PREFIX: &str = "turn_sched_";
 pub fn is_scheduled_turn(turn_id: &str) -> bool {
     turn_id.starts_with(SCHEDULED_TURN_PREFIX)
 }
+
+/// Returns whether the runtime uses this kind of idempotency key for its own messages.
+///
+/// The firings of a schedule and the messages of a proactive check carry such keys. A message
+/// sent under one would take the place of that firing, so refuse them from callers you don't
+/// trust.
+///
+/// # Examples
+///
+/// ```
+/// use borril_runtime::is_reserved_idempotency_key;
+///
+/// assert!(is_reserved_idempotency_key("sched:sch_0c4f:1"));
+/// assert!(!is_reserved_idempotency_key("order-7"));
+/// ```
+pub fn is_reserved_idempotency_key(key: &str) -> bool {
+    key.starts_with(SCHEDULED_KEY_PREFIX) || key.starts_with(PROACTIVE_SCHEDULE_PREFIX)
+}
+
 const SWEEP_PAGE_SIZE: usize = 64;
 pub(crate) const MAX_CONCURRENT_WAKES: usize = 4;
 
@@ -172,7 +192,7 @@ pub(crate) fn retry_for_failed_turn(
         duration_ms(ONE_OFF_SCHEDULE_RETRY_DELAY).saturating_mul(1 << (fire_count - 1).min(16));
     Some(ScheduleRetry {
         schedule_id: schedule_id.to_string(),
-        dispatch_id: format!("sched:{schedule_id}:{fire_count}"),
+        dispatch_id: format!("{SCHEDULED_KEY_PREFIX}{schedule_id}:{fire_count}"),
         next_fire_at_ms: now_ms.saturating_add(delay),
     })
 }

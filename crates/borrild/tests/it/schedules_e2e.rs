@@ -1,3 +1,4 @@
+use crate::peer::{Daemon, says};
 use borril_kernel::{StopReason, TokenUsage};
 use borril_providers::{ProviderEvent, ScriptedProvider};
 use borril_runtime::{BorrilRuntime, OutputHygiene, SqliteStore};
@@ -168,4 +169,52 @@ async fn schedule_wire_methods_create_list_cancel_and_fire() {
 
     shutdown.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(5), daemon).await;
+}
+
+#[tokio::test]
+async fn a_client_cannot_take_the_message_key_of_a_firing_to_come() {
+    let daemon = Daemon::start(vec![says("ok"), says("ok")]).await;
+    let host = daemon.peer("host").await;
+    host.call(
+        "template.upsert",
+        json!({"id": "shop", "model": "scripted/m", "time": {"scheduling": true}}),
+    )
+    .await;
+    let client = daemon.peer("client").await;
+    client
+        .call(
+            "instance.subscribe",
+            json!({"instance_id": "shop:ana", "after_seq": 0}),
+        )
+        .await;
+    let schedule = host
+        .call(
+            "schedule.create",
+            json!({"template_id": "shop", "key": "ana", "delay_ms": 500, "message": "remind me"}),
+        )
+        .await;
+    let schedule_id = schedule["schedule_id"].as_str().unwrap();
+    let mut answers = Vec::new();
+    for key in [
+        format!("sched:{schedule_id}:1"),
+        "proactive:shop:ana:1".to_string(),
+    ] {
+        let message = json!({
+            "instance_id": "shop:ana", "payload": {"message": "mine"}, "idempotency_key": key,
+        });
+        answers.push(client.try_call("instance.dispatch", message).await);
+    }
+    client
+        .until("the end of the scheduled turn", |method, params| {
+            method == "turn.completed"
+                && params["turn_id"]
+                    .as_str()
+                    .is_some_and(borril_runtime::is_scheduled_turn)
+        })
+        .await;
+    for answer in answers {
+        let refused = answer.unwrap_err();
+        assert_eq!(refused.code, -32002);
+        assert!(refused.message.contains("idempotency_key"), "{refused:?}");
+    }
 }

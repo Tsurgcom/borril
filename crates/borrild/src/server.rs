@@ -4089,6 +4089,17 @@ async fn handle_dispatch(
         Ok(v) => v,
         Err(e) => return (Err(RpcError::invalid_params(e)), None),
     };
+    if let Some(key) = &p.idempotency_key
+        && borril_runtime::is_reserved_idempotency_key(key)
+    {
+        return (
+            Err(RpcError::validation(format!(
+                "the idempotency_key '{key}' is reserved: keys that start with 'sched:' or \
+                 'proactive:' belong to schedules and proactive checks"
+            ))),
+            None,
+        );
+    }
 
     let mut payload = p.payload;
     let mut preamble = Vec::new();

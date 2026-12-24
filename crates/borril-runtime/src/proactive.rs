@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const PROACTIVE_TURN_PREFIX: &str = "turn_proactive_";
-const PROACTIVE_SCHEDULE_PREFIX: &str = "proactive:";
+pub(crate) const PROACTIVE_SCHEDULE_PREFIX: &str = "proactive:";
 const PROACTIVE_CHECK_PREFIX: &str = "proactive_check_";
 const RECOVERY_PAGE_SIZE: usize = 256;
 const MAX_PROACTIVE_MESSAGE_CHARS: usize = 4_000;

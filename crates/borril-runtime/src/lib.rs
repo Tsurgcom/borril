@@ -123,7 +123,7 @@ pub use runtime::{
 };
 pub use schedules::{
     CANCEL_SCHEDULE_TOOL, LIST_SCHEDULES_TOOL, NewSchedule, SCHEDULE_WAKEUP_TOOL, ScheduleAt,
-    is_scheduled_turn, scheduling_tool_specs,
+    is_reserved_idempotency_key, is_scheduled_turn, scheduling_tool_specs,
 };
 pub use schema::{format_validation_error, validate_json_schema};
 pub use session::{Session, SessionInput, TurnInput, TurnResult, TurnStream};

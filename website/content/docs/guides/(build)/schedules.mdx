@@ -475,6 +475,7 @@ The two functions it calls stand for your own code. Turns your app started itsel
 
 - Start from `proactive_boot_cursor()` to process everything since the runtime booted, or pass the last `cursor` you persisted so no reply is lost across restarts.
 - `is_scheduled_turn` and `is_proactive_turn` distinguish scheduled turns from proactive wakes by turn ID.
+- If your clients choose the idempotency keys you pass on, refuse a key when `is_reserved_idempotency_key` returns `true`. A message sent under the key of a schedule's next firing takes its place.
 
 </Language>
 

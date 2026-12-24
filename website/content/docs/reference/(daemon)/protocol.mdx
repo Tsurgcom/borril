@@ -625,7 +625,7 @@ Sends a message to a session and starts a turn, or queues it behind the running 
 | `payload` | any | required | The message, usually a string or `{"message": "…"}`. |
 | `attachments` | list | `[]` | Content parts such as images. |
 | `host_truth` | any | — | Facts from the host, given to the model with the message. |
-| `idempotency_key` | string | — | A repeat with the same key returns the first turn with `deduplicated: true`. The same key with a different message fails with `-32010`. |
+| `idempotency_key` | string | — | A repeat with the same key returns the first turn with `deduplicated: true`. The same key with a different message fails with `-32010`. Keys that start with `sched:` or `proactive:` are reserved and fail with `-32002`. |
 | `subscribe_deltas` | boolean | `true` | Also stream text deltas. |
 | `stream_id` | string | — | Added to every notification of this turn, to tell streams apart. |
 | `deliver` | `"none"` or `"caller"` | see below | Whether this connection receives the turn's notifications. |
