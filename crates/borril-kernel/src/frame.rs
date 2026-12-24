@@ -528,7 +528,7 @@ impl FrameLog {
             .max(1);
         let ratio = (usage.input_tokens as f32 / rough as f32).clamp(0.5, 1.6);
         self.usage_anchor = Some(UsageAnchor {
-            last_prompt_tokens: usage.input_tokens.saturating_add(usage.output_tokens),
+            last_prompt_tokens: usage.input_tokens,
             anchor_seq: self.last_seq(),
             calibrated_ratio: ratio,
         });

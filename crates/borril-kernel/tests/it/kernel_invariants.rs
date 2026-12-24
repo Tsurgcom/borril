@@ -7581,7 +7581,7 @@ fn compact_until_model_call(
                 } => Some(KernelEvent::CompactionCompleted {
                     summary: summary.into(),
                     new_checkpoint_seq: *new_checkpoint_seq,
-                    epoch: None,
+                    epoch: Some(facts(1_000, "main")),
                 }),
                 _ => None,
             })
@@ -7627,6 +7627,31 @@ fn a_long_turn_is_compacted_as_often_as_it_needs() {
         effects = run_tool_step(&mut state, request_id, step_no, 6_000);
     }
     assert!(passes > 4, "{passes}");
+}
+
+#[test]
+fn the_context_estimate_counts_the_last_reply_once() {
+    let mut state = new_instance(10, false);
+    let effects = step(&mut state, pop(sample_envelope("t1", "ask")));
+    let (request_id, input_tokens, _) = compact_until_model_call(&mut state, effects, "");
+    step(
+        &mut state,
+        KernelEvent::ModelCompleted {
+            now_ms: 1_000,
+            request_id,
+            response: ModelResponse {
+                usage: TokenUsage {
+                    input_tokens,
+                    output_tokens: 20_000,
+                    ..Default::default()
+                },
+                ..text_response(&"word ".repeat(16_000))
+            },
+        },
+    );
+    let estimate = state.frame.estimated_tokens_with_overhead(0, None, 0);
+    let reply = estimate - input_tokens;
+    assert!((18_000..23_000).contains(&reply), "{reply}");
 }
 
 #[test]
