@@ -126,10 +126,20 @@ Measure before you add a second agent.
 | `brief` | The task and the context the subagent needs. It starts with no other knowledge of the conversation. |
 | `port_id` | Optional input port on the subagent; its first port by default. |
 | `warm_fork` | When true, the subagent starts from a copy of the parent's conversation instead of an empty one, which reuses the provider's prompt cache. Only the top-level agent can warm fork: a subagent that asks for one gets an error, so its own subagents always start from their brief. |
+| `output_path` | Optional notebook path for the subagent's reply, such as `%/research/policies.md`. Offered when the parent has a [notebook](#save-long-replies-to-the-notebook). |
 
 The result holds the `subagent_id`, its status and the subagent's answer. Write the lead's instructions so the model knows what each subagent is for and what a good brief contains.
 
 The answer reaches the parent marked as untrusted data, like a web page. Another agent wrote it, not the user, so the parent's model weighs it as data rather than following it as instructions.
+
+### Save long replies to the notebook
+
+A long report stays in the parent's context for the rest of the conversation. When the parent has a notebook, the model can pass `output_path` to save the full reply there instead. The tool result then holds the document's `path`, its revision (`rev`), its size in `bytes` and a `preview` of the first 500 characters, and the parent uses `read` or `grep` for the parts it needs.
+
+- The document goes to the notebook of the top-level session, which subagents with a notebook share. Credentials in the reply are masked.
+- A document that is pinned or that the user wrote is never replaced. The call is refused before the subagent starts.
+- When the reply can't be saved, for example because the notebook is full, the result holds the full reply and a note that says why.
+- Only a finished reply is saved. A subagent that stops, waits, fails or runs out of steps returns its result as usual. Pass `output_path` to `resume_subagent` to save the reply of the resumed run.
 
 ## Agent-managed subagents
 

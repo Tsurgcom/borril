@@ -1120,6 +1120,49 @@ impl NotebookHandle {
         Ok((update.doc, update.before.is_none()))
     }
 
+    pub(crate) async fn reserve(&self, raw_path: &str) -> Result<ReservedPath, ToolError> {
+        let path = normalize_path(raw_path)?;
+        let existing = self.get(&path).await?;
+        refuse_host_document(&path, existing.as_ref())?;
+        check_write_limits(
+            self.store.as_ref(),
+            &self.instance_id,
+            &self.config,
+            existing.as_ref(),
+            0,
+        )
+        .await?;
+        Ok(ReservedPath {
+            path,
+            rev: existing.map_or_else(String::new, |doc| doc.rev),
+        })
+    }
+
+    pub(crate) async fn put_reserved(
+        &self,
+        place: &ReservedPath,
+        content: &str,
+    ) -> Result<NotebookDoc, ToolError> {
+        let (update, ()) = update_doc(
+            self.store.as_ref(),
+            &self.instance_id,
+            &self.config,
+            &place.path,
+            |existing| {
+                refuse_host_document(&place.path, existing)?;
+                if existing.map_or("", |doc| doc.rev.as_str()) != place.rev {
+                    return Err(ToolError::model(format!(
+                        "%/{} changed in the meantime.",
+                        place.path
+                    )));
+                }
+                Ok((content.to_string(), ()))
+            },
+        )
+        .await?;
+        Ok(update.doc)
+    }
+
     /// Deletes a document from the notebook, returning whether it existed.
     pub async fn delete(&self, raw_path: &str) -> Result<bool, ToolError> {
         let path = normalize_path(raw_path)?;
@@ -1290,6 +1333,22 @@ impl NotebookHandle {
 
 fn store_err(err: crate::store::StoreError) -> ToolError {
     ToolError::fatal(format!("notebook store error: {err}"))
+}
+
+pub(crate) struct ReservedPath {
+    path: String,
+    rev: String,
+}
+
+fn refuse_host_document(path: &str, existing: Option<&NotebookDoc>) -> Result<(), ToolError> {
+    match existing {
+        Some(doc) if doc.pinned || doc.last_writer == NotebookWriter::User => {
+            Err(ToolError::model(format!(
+                "%/{path} is pinned or was written by the user, so a subagent's reply can't replace it; use another path."
+            )))
+        }
+        _ => Ok(()),
+    }
 }
 
 struct DocUpdate {

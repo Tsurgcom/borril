@@ -4,6 +4,7 @@ use crate::actor::{
     recheck_permissions, refuse_calls, reset_provider_sessions, run_child_tool_batch,
     run_tool_batch_within_budget, spawn_model_stream_task, tighten_calls, tool_batch_options,
 };
+use crate::builtins::SPAWN_SUBAGENT_TOOL;
 use crate::compaction::{
     COMPACTION_UNAFFORDABLE, CompactionPipeline, CompactionPipelineError, CompactionReserveOutcome,
     bookmark_compaction_entries, bookmark_pruned_candidates, compaction_custom_span,
@@ -20,6 +21,7 @@ use crate::hooks::{
 };
 use crate::judge::launch_judge;
 use crate::live_permissions::{LiveMode, LivePermissions};
+use crate::notebook::{NotebookHandle, ReservedPath};
 use crate::policy::{PinnedTools, ToolPolicies};
 use crate::receipt::{ActiveBatch, note_calls_before_a_stop, receipts_recovered, stop_calls};
 use crate::runtime::{BorrilRuntime, RuntimeConfig, RuntimeError, RuntimeInner, TemplateEntry};
@@ -57,6 +59,8 @@ const NO_SUBAGENTS_AT_CAP: &str =
     "not started: this turn has reached its spending limit, so no subagent can start or resume";
 
 const LIST_PREVIEW_CHARS: usize = 300;
+const REPLY_PREVIEW_CHARS: usize = 500;
+const OUTPUT_PATH: &str = "output_path";
 const CONTINUE_MESSAGE: &str =
     "You were stopped before you finished. Continue your task from where you left off.";
 const STOP_WAIT: Duration = Duration::from_secs(10);
@@ -109,15 +113,7 @@ pub struct SubagentResult {
 impl SubagentResult {
     /// Returns the result as the outcome of a tool call that ran the subagent.
     pub fn to_tool_outcome(&self) -> ToolExecutionOutcome {
-        let content = self.to_tool_json();
-        ToolExecutionOutcome::Ok {
-            details: None,
-            raw_byte_len: content.to_string().len(),
-            content,
-            profile_patch: None,
-            trust: TrustLevel::UntrustedExternal,
-            attachments: Vec::new(),
-        }
+        untrusted_ok(self.to_tool_json())
     }
 
     /// Returns the result as the JSON a parent's tool call receives.
@@ -445,11 +441,47 @@ fn text_preview(value: &Value) -> String {
         },
         other => other.to_string(),
     };
-    let mut preview: String = text.chars().take(LIST_PREVIEW_CHARS).collect();
+    first_chars(&text, LIST_PREVIEW_CHARS)
+}
+
+fn first_chars(text: &str, max: usize) -> String {
+    let mut preview: String = text.chars().take(max).collect();
     if preview.len() < text.len() {
         preview.push('…');
     }
     preview
+}
+
+fn reply_document(output: &Value) -> String {
+    let text = match output {
+        Value::String(text) => Some(text),
+        Value::Object(map) if map.len() == 1 => match map.values().next() {
+            Some(Value::String(text))
+                if map.contains_key("message") || map.contains_key("text") =>
+            {
+                Some(text)
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    text.cloned().unwrap_or_else(|| format!("{output:#}"))
+}
+
+pub(crate) fn offer_output_path(tools: &mut [ToolSpec]) {
+    for spec in tools {
+        if [SPAWN_SUBAGENT_TOOL, RESUME_SUBAGENT_TOOL].contains(&spec.name.as_str()) {
+            spec.params_schema["properties"][OUTPUT_PATH] = json!({
+                "type": "string",
+                "description": "Optional notebook path, such as `%/research/auth.md`. The subagent's full reply is saved there, and you get the path, its rev and a short preview instead. Use it for a long reply, then `read` or `grep` the parts you need. It can't replace a document that is pinned or that the user wrote."
+            });
+        }
+    }
+}
+
+pub(crate) struct ReplyTarget {
+    notebook: NotebookHandle,
+    place: ReservedPath,
 }
 
 fn outcome_preview(outcome: &TurnOutcome) -> Value {
@@ -3298,6 +3330,74 @@ impl ChildLoop {
     }
 }
 
+impl RuntimeInner {
+    pub(crate) async fn reply_target(
+        &self,
+        ctx: &ActorContext,
+        args: &Value,
+    ) -> Result<Option<ReplyTarget>, String> {
+        let path = match args.get(OUTPUT_PATH) {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::String(path)) if path.trim().is_empty() => return Ok(None),
+            Some(Value::String(path)) => path,
+            Some(_) => return Err(format!("`{OUTPUT_PATH}` must be a string")),
+        };
+        if ctx.plan_mode {
+            return Err(format!(
+                "`{OUTPUT_PATH}` writes to the notebook, which plan mode doesn't allow; leave it out"
+            ));
+        }
+        let config = self
+            .template_notebooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&ctx.instance_id.template_id)
+            .cloned()
+            .ok_or_else(|| format!("`{OUTPUT_PATH}` needs a notebook, and you have none"))?;
+        let notebook =
+            NotebookHandle::new(self.store.clone(), ctx.root_instance_id.clone(), config);
+        let place = notebook.reserve(path).await.map_err(|error| {
+            let reason = error.to_string();
+            format!(
+                "{}. The subagent did not run.",
+                reason.trim_end_matches('.')
+            )
+        })?;
+        Ok(Some(ReplyTarget { notebook, place }))
+    }
+
+    pub(crate) async fn deliver_reply(
+        &self,
+        target: Option<ReplyTarget>,
+        result: &SubagentResult,
+    ) -> ToolExecutionOutcome {
+        let (Some(target), TurnOutcome::Completed { output, .. }) = (target, &result.outcome)
+        else {
+            return result.to_tool_outcome();
+        };
+        let reply = self.hygiene.mask_str(&reply_document(output));
+        let content = match target.notebook.put_reserved(&target.place, &reply).await {
+            Ok(doc) => json!({
+                "subagent_id": result.subagent_id,
+                "template_id": result.template_id,
+                "status": result.status.as_str(),
+                "path": format!("%/{}", doc.path),
+                "rev": doc.rev,
+                "bytes": doc.byte_len,
+                "preview": first_chars(&reply, REPLY_PREVIEW_CHARS),
+            }),
+            Err(error) => {
+                let mut content = result.to_tool_json();
+                content["note"] = json!(format!(
+                    "The reply was not saved to the notebook, so it is given here in full: {error}"
+                ));
+                content
+            }
+        };
+        untrusted_ok(content)
+    }
+}
+
 /// Returns the tool specs a parent gets with `manage_subagents(true)`.
 pub fn subagent_tool_specs() -> Vec<ToolSpec> {
     vec![
@@ -3410,6 +3510,17 @@ fn tool_ok(content: Value) -> ToolExecutionOutcome {
     }
 }
 
+fn untrusted_ok(content: Value) -> ToolExecutionOutcome {
+    ToolExecutionOutcome::Ok {
+        details: None,
+        raw_byte_len: content.to_string().len(),
+        content,
+        profile_patch: None,
+        trust: TrustLevel::UntrustedExternal,
+        attachments: Vec::new(),
+    }
+}
+
 fn tool_err(message: impl Into<String>) -> ToolExecutionOutcome {
     ToolExecutionOutcome::Error {
         message: message.into(),
@@ -3468,11 +3579,15 @@ impl ToolHandler for SubagentToolHandler {
                     .get("message")
                     .and_then(Value::as_str)
                     .map(str::to_string);
+                let target = match rt.reply_target(ctx, &args).await {
+                    Ok(target) => target,
+                    Err(message) => return tool_err(message),
+                };
                 match rt
                     .resume_subagent_internal(Caller::Parent(ctx), subagent_id, message)
                     .await
                 {
-                    Ok(result) => result.to_tool_outcome(),
+                    Ok(result) => rt.deliver_reply(target, &result).await,
                     Err(error) => tool_err(error.to_string()),
                 }
             }

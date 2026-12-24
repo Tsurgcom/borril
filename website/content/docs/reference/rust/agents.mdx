@@ -127,7 +127,7 @@ Daily spend per user is a runtime-wide limit. See `LimitName::DailySpend` and [P
 | `auto_recall_limit(n)` | How many entries to recall. 5 by default, at least 1. |
 | `background_review(bool)` | After each turn, saves durable facts to memory. In `allow_all` every fact is saved. In `auto` the judge approves each, and without a judge model nothing is saved. In `ask` and `plan` nothing is saved. |
 | `core_profile_schema(CoreProfileSchema)` | The slots of the session's core profile, which tools update with `ToolOutput::with_profile_patch`. |
-| `notebook(NotebookConfig)`, `with_notebook()` | Enables the per-session store-backed UTF-8 text notebook (`read`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list`, `copy`, `move`, `delete` and optional `send_file`). Off by default. Pairs with `coding` or `sandbox` via `%/` paths, freezes pinned docs and an unpinned manifest into Layer 2, and optionally routes large text uploads and expands `%name` user macros. |
+| `notebook(NotebookConfig)`, `with_notebook()` | Enables the per-session store-backed UTF-8 text notebook (`read`, `write`, `edit`, `edit_lines`, `multi_edit`, `multi_edit_lines`, `glob`, `grep`, `list`, `copy`, `move`, `delete` and optional `send_file`). Off by default. Pairs with `coding` or `sandbox` via `%/` paths, freezes pinned docs and an unpinned manifest into Layer 2, and optionally routes large text uploads and expands `%name` user macros. Adds `output_path` to `spawn_subagent` and `resume_subagent`, which [saves a reply to the notebook](/docs/guides/subagents#save-long-replies-to-the-notebook). |
 
 ## Ports
 

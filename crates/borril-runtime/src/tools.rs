@@ -545,8 +545,12 @@ impl ToolHandler for BorrilSpawnSubagentHandler {
             allowed_tools_override: None,
             max_steps_override: None,
         };
+        let target = match rt.reply_target(ctx, &args).await {
+            Ok(target) => target,
+            Err(message) => return ToolExecutionOutcome::Error { message },
+        };
         match rt.spawn_subagent_internal(ctx, req).await {
-            Ok(res) => res.to_tool_outcome(),
+            Ok(res) => rt.deliver_reply(target, &res).await,
             Err(e) => ToolExecutionOutcome::Error {
                 message: e.to_string(),
             },

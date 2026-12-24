@@ -1335,6 +1335,222 @@ async fn a_subagent_that_outlives_the_longest_tool_timeout_is_stopped_and_report
     rt.shutdown().await;
 }
 
+const TOKEN: &str = "ghp_Y2sAg5BANBJxTVJpeRATrFToJSYIaUzHytjI";
+const REPORT: &str =
+    "# Auth\nfirst finding\nkey ghp_Y2sAg5BANBJxTVJpeRATrFToJSYIaUzHytjI\nlast finding\n";
+
+async fn filing_runtime(
+    script: impl Fn(&ProjectedRequest) -> Vec<ProviderEvent> + Send + Sync + 'static,
+    notebook: NotebookConfig,
+) -> (Arc<Router>, BorrilRuntime) {
+    let router = Router::new(script);
+    let rt = BorrilRuntime::builder()
+        .provider(router.clone())
+        .agent(
+            AgentDef::new("boss")
+                .model("mock/m1")
+                .instructions("BOSS")
+                .notebook(notebook.clone())
+                .subagents(["helper"])
+                .manage_subagents(true),
+        )
+        .agent(
+            AgentDef::new("helper")
+                .model("mock/m1")
+                .instructions("HELPER")
+                .notebook(notebook)
+                .subagents(["leaf"]),
+        )
+        .agent(AgentDef::new("leaf").model("mock/m1").instructions("LEAF"))
+        .build()
+        .await
+        .unwrap();
+    allow_spawns(&rt, &["boss", "helper"]);
+    (router, rt)
+}
+
+fn spawn_to(template: &str, path: &str) -> Vec<ProviderEvent> {
+    call(
+        "c_spawn",
+        "spawn_subagent",
+        json!({"template_id": template, "brief": "investigate", "output_path": path}),
+    )
+}
+
+fn filing_script(request: &ProjectedRequest) -> Vec<ProviderEvent> {
+    match (request.layer1_persona.as_str(), last_result(request)) {
+        ("BOSS", None) => spawn_to("helper", "%/research/auth.md"),
+        ("BOSS", Some((id, _))) if id == "c_spawn" => call(
+            "c_read",
+            "read",
+            json!({"path": "research/auth.md", "ranges": [{"start_line": 4}]}),
+        ),
+        ("BOSS", _) => text("boss done"),
+        _ => text(REPORT),
+    }
+}
+
+#[tokio::test]
+async fn a_reply_saved_to_the_notebook_leaves_a_handle_in_the_parent_context() {
+    let (router, rt) = filing_runtime(filing_script, NotebookConfig::default()).await;
+    let session = rt.session("boss", "alice");
+    session.run("delegate").await.unwrap();
+    let boss = router.requests_for("BOSS").last().cloned().unwrap();
+    let spawned = result_for(&boss, "c_spawn").unwrap();
+    let doc = session
+        .notebook_get("research/auth.md")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(doc.content, REPORT.replace(TOKEN, "***"));
+    assert_eq!(spawned["status"], "completed", "{spawned}");
+    assert_eq!(spawned["path"], "%/research/auth.md");
+    assert_eq!(spawned["rev"], json!(doc.rev));
+    assert_eq!(spawned["bytes"], json!(doc.byte_len));
+    assert!(spawned.get("outcome").is_none(), "{spawned}");
+    assert!(!spawned.to_string().contains(TOKEN), "{spawned}");
+    let read = result_for(&boss, "c_read").unwrap();
+    assert_eq!(read["content"], "4\tlast finding\n");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_reply_that_cannot_be_saved_is_returned_in_full() {
+    let small = NotebookConfig::default().max_file_bytes(16);
+    let (router, rt) = filing_runtime(filing_script, small).await;
+    let session = rt.session("boss", "alice");
+    session.run("delegate").await.unwrap();
+    let boss = router.requests_for("BOSS").last().cloned().unwrap();
+    let spawned = result_for(&boss, "c_spawn").unwrap();
+    assert!(
+        spawned["outcome"].to_string().contains("last finding"),
+        "{spawned}"
+    );
+    let note = spawned["note"].as_str().unwrap();
+    assert!(
+        note.contains("not saved") && note.contains("16 byte"),
+        "{note}"
+    );
+    assert_eq!(
+        session.notebook_get("research/auth.md").await.unwrap(),
+        None
+    );
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_reply_never_replaces_a_document_of_the_user_and_starts_no_subagent_for_it() {
+    let (router, rt) = filing_runtime(filing_script, NotebookConfig::default()).await;
+    for (user, pinned) in [("alice", false), ("bob", true)] {
+        let session = rt.session("boss", user);
+        session
+            .notebook_put("research/auth.md", "mine\n", pinned)
+            .await
+            .unwrap();
+        session.run("delegate").await.unwrap();
+        let boss = router.requests_for("BOSS").last().cloned().unwrap();
+        let refused = result_for(&boss, "c_spawn").unwrap().to_string();
+        assert!(refused.contains("did not run"), "{refused}");
+        let doc = session
+            .notebook_get("research/auth.md")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(doc.content, "mine\n");
+        assert!(session.subagents().await.unwrap().is_empty());
+    }
+    assert!(router.requests_for("HELPER").is_empty());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_nested_reply_goes_to_the_notebook_of_the_root_session() {
+    let script = |request: &ProjectedRequest| match (
+        request.layer1_persona.as_str(),
+        last_result(request),
+    ) {
+        ("BOSS", None) => call(
+            "c_spawn",
+            "spawn_subagent",
+            json!({"template_id": "helper", "brief": "investigate"}),
+        ),
+        ("HELPER", None) => spawn_to("leaf", "leaf.md"),
+        ("LEAF", _) => text("from the leaf"),
+        _ => text("done"),
+    };
+    let (_, rt) = filing_runtime(script, NotebookConfig::default()).await;
+    let session = rt.session("boss", "alice");
+    session.run("delegate").await.unwrap();
+    let doc = session.notebook_get("leaf.md").await.unwrap().unwrap();
+    assert_eq!(doc.content, "from the leaf");
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_resumed_subagent_can_save_its_reply_too() {
+    let script = |request: &ProjectedRequest| match (
+        request.layer1_persona.as_str(),
+        last_result(request),
+    ) {
+        ("BOSS", None) => call(
+            "c_spawn",
+            "spawn_subagent",
+            json!({"template_id": "helper", "brief": "investigate"}),
+        ),
+        ("BOSS", Some((id, value))) if id == "c_spawn" => call(
+            "c_resume",
+            "resume_subagent",
+            json!({
+                "subagent_id": borril_kernel::unmark_untrusted(&value)["subagent_id"],
+                "message": "write it up",
+                "output_path": "report.md"
+            }),
+        ),
+        ("BOSS", _) => text("boss done"),
+        _ => text(REPORT),
+    };
+    let (router, rt) = filing_runtime(script, NotebookConfig::default()).await;
+    let session = rt.session("boss", "alice");
+    session.run("delegate").await.unwrap();
+    let boss = router.requests_for("BOSS").last().cloned().unwrap();
+    let resumed = result_for(&boss, "c_resume").unwrap();
+    assert_eq!(resumed["path"], "%/report.md", "{resumed}");
+    assert!(session.notebook_get("report.md").await.unwrap().is_some());
+    rt.shutdown().await;
+}
+
+#[tokio::test]
+async fn output_path_is_offered_only_with_a_notebook() {
+    let (with, rt) = filing_runtime(filing_script, NotebookConfig::default()).await;
+    rt.session("boss", "alice").run("delegate").await.unwrap();
+    rt.shutdown().await;
+    let without = Router::new(filing_script);
+    let (entered, _) = mpsc::unbounded_channel();
+    let rt = delegating_runtime(
+        without.clone(),
+        Arc::new(AtomicUsize::new(0)),
+        entered,
+        Duration::from_secs(30),
+    )
+    .await;
+    rt.session("boss", "alice").run("delegate").await.unwrap();
+    for (router, offered) in [(with, true), (without, false)] {
+        let request = router.requests_for("BOSS")[0].clone();
+        for name in ["spawn_subagent", "resume_subagent"] {
+            let spec = request
+                .layer1_direct_tools
+                .iter()
+                .find(|spec| spec.name == name)
+                .unwrap();
+            let shown = spec.params_schema["properties"]
+                .get("output_path")
+                .is_some();
+            assert_eq!(shown, offered, "{name}");
+        }
+    }
+    rt.shutdown().await;
+}
+
 struct GuardedWrite {
     runs: Arc<AtomicUsize>,
 }

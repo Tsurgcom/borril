@@ -2714,6 +2714,7 @@ impl BorrilRuntime {
         }
 
         if let Some(ref cfg) = notebook {
+            crate::subagent::offer_output_path(&mut template.tools);
             for (spec, attributes, handler) in crate::notebook::notebook_tools(
                 self,
                 self.inner.store.clone(),
