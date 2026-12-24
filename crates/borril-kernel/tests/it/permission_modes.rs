@@ -1388,6 +1388,41 @@ fn a_file_pattern_that_can_name_a_denied_file_is_denied() {
     }
 }
 
+#[test]
+fn a_command_carried_after_more_options_meets_the_deny_rules() {
+    let publish = "bash(npm publish *)=deny";
+    let env = "read(**/.env*)=deny";
+    let ran = runs_past_a_deny_rule(&[
+        ("bash -c -- 'npm publish x'", publish),
+        ("bash -c -e 'npm publish x'", publish),
+        ("bash -c +e 'npm publish x'", publish),
+        ("bash -c -o pipefail 'npm publish x'", publish),
+        ("bash -ceuo pipefail 'npm publish x'", publish),
+        ("sh -c -- 'cat .env'", env),
+        ("bash -ceuo pipefail 'cat .env'", env),
+        ("find . -exec true {} \\; -exec npm publish x \\;", publish),
+        ("find . -exec true {} + -exec cat .env \\;", env),
+    ]);
+    assert!(ran.is_empty(), "{}", ran.join("\n"));
+
+    let policy = ShellPolicy {
+        root: "/p".into(),
+        read_tool: Some("read".into()),
+        sandboxed: true,
+        guarded: Vec::new(),
+    };
+    for command in [
+        "bash -c -- 'git push'",
+        "bash -ceuo pipefail 'git push'",
+        "find . -exec true {} \\; -exec sudo rm {} \\;",
+    ] {
+        assert!(
+            classify_shell(command, &policy, None).floor.is_some(),
+            "{command}"
+        );
+    }
+}
+
 fn large_shell_commands() -> Vec<(&'static str, String, &'static str)> {
     let nested = |wrapper: &str, times: usize, inner: &str| {
         (0..times).fold(inner.to_string(), |inner, _| {

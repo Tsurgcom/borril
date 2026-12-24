@@ -7,7 +7,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 ### Security
 
 - `borril agent`, and any tool with a shell policy, ask about shell commands that ran unasked: `git config` calls that change a setting, paths outside the project after a `cd` that may not have worked, a download piped into a shell on the next line, and a redirect to a file whose name starts with a digit. An allow rule such as `bash(echo *)` no longer covers a second command that quoting hid. This matters most where commands run without the sandbox, as on macOS or with `--no-sandbox`.
-- Deny rules and the commands that always ask, such as `git push`, are recognised after quoted text or a here-document that contains an apostrophe, and next to an input redirect. They were missed there.
+- Deny rules and the commands that always ask, such as `git push`, are recognised after quoted text or a here-document that contains an apostrophe, and next to an input redirect. They were missed there, as in a script given to `bash -c` behind more options, such as `bash -ceuo pipefail '...'`, and in every `-exec` of `find` but the first.
 - A deny or ask rule for some of a folder's files, such as `read(**/*.pem)=deny`, applies to `cat certs/*` too. The coding plugin already refused those files.
 - `git remote show` and a `printf` that sets a variable ask. The first contacts the remote's address.
 - A long or deeply nested shell command can't block the daemon while its permissions are checked.

@@ -1553,17 +1553,40 @@ fn recursive(args: &[String]) -> bool {
     has_flag(args, &["-r", "-R", "--recursive"])
 }
 
-fn exec_tail(args: &[String]) -> Option<Vec<String>> {
-    let at = args
+fn exec_tails(args: &[String]) -> Vec<&[String]> {
+    let mut tails = Vec::new();
+    let mut rest = args;
+    while let Some(at) = rest
         .iter()
-        .position(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))?;
-    Some(
-        args[at + 1..]
+        .position(|a| matches!(a.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir"))
+    {
+        let after = &rest[at + 1..];
+        let end = after
             .iter()
-            .take_while(|a| *a != ";" && *a != "+")
-            .cloned()
-            .collect(),
-    )
+            .position(|a| a == ";" || a == "+")
+            .unwrap_or(after.len());
+        tails.push(&after[..end]);
+        rest = &after[end..];
+    }
+    tails
+}
+
+fn shell_scripts(args: &[String]) -> &[String] {
+    let Some(at) = args
+        .iter()
+        .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
+    else {
+        return &[];
+    };
+    let mut end = at;
+    while let Some(option) = args.get(end).filter(|a| a.starts_with(['-', '+'])) {
+        end += 1;
+        if option == "--" {
+            break;
+        }
+        end += usize::from(!option.starts_with("--") && option.contains(['o', 'O']));
+    }
+    &args[at + 1..(end + 1).min(args.len())]
 }
 
 fn stop_at(words: &[String], budget: &Budget) {
@@ -1576,7 +1599,7 @@ fn stop_at(words: &[String], budget: &Budget) {
                 && args
                     .iter()
                     .any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
-            || matches!(prog, "find" | "fd" | "fdfind" | "xargs") && exec_tail(args).is_some()
+            || matches!(prog, "find" | "fd" | "fdfind" | "xargs") && !exec_tails(args).is_empty()
     });
     if nested || !carried(words).is_empty() {
         budget.cut();
@@ -1656,7 +1679,7 @@ fn part_floor(
     }
     if depth < MAX_DEPTH {
         if SHELLS.contains(&prog)
-            && let Some(at) = args
+            && let Some(reason) = shell_scripts(args)
                 .iter()
                 .find_map(|inner| floor_of(cx, inner, dirs, depth + 1))
         {
@@ -1668,8 +1691,9 @@ fn part_floor(
             return Some(reason);
         }
         if matches!(prog, "find" | "fd" | "fdfind")
-            && let Some(tail) = exec_tail(args)
-            && let Some(reason) = part_floor(cx, &tail, &[], dirs, depth + 1)
+            && let Some(reason) = exec_tails(args)
+                .into_iter()
+                .find_map(|tail| part_floor(cx, tail, &[], dirs, depth + 1))
         {
             return Some(reason);
         }
@@ -1981,6 +2005,7 @@ fn placed<'p>(cx: &Cx<'_>, parsed: &'p Parsed, from: &[String], depth: usize) ->
     let mut base = from.to_vec();
     let mut succeeded = from.to_vec();
     let mut failed: Vec<String> = Vec::new();
+    let followed = parsed.vouched || !parsed.grouped;
     let mut changes = 0;
     let mut at = 0;
     let mut loops = loops_of(parsed).into_iter().peekable();
@@ -2005,7 +2030,6 @@ fn placed<'p>(cx: &Cx<'_>, parsed: &'p Parsed, from: &[String], depth: usize) ->
         let mut entry = match join {
             Join::And => succeeded.clone(),
             Join::Or => failed.clone(),
-    let followed = parsed.vouched || !parsed.grouped;
             Join::Next | Join::Pipe => {
                 let mut all = succeeded.clone();
                 merge(&mut all, &failed);
@@ -2193,21 +2217,18 @@ fn views_of(command: &str, depth: usize, budget: &Budget, out: &mut Vec<String>)
         };
         let prog = program(first);
         let args = &words[1..];
-        if SHELLS.contains(&prog)
-            && let Some(i) = args
-                .iter()
-                .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
-            && let Some(inner) = args.get(i + 1)
-        {
-            views_of(inner, depth + 1, budget, out);
+        if SHELLS.contains(&prog) {
+            for inner in shell_scripts(args) {
+                views_of(inner, depth + 1, budget, out);
+            }
         }
         if prog == "eval" {
             views_of(&args.join(" "), depth + 1, budget, out);
         }
-        if matches!(prog, "find" | "fd" | "fdfind")
-            && let Some(tail) = exec_tail(args)
-        {
-            views_of(&tail.join(" "), depth + 1, budget, out);
+        if matches!(prog, "find" | "fd" | "fdfind") {
+            for tail in exec_tails(args) {
+                views_of(&tail.join(" "), depth + 1, budget, out);
+            }
         }
     }
 }
@@ -2520,21 +2541,18 @@ fn reads_of(
         }
     }
     if depth < MAX_DEPTH {
-        if SHELLS.contains(&prog)
-            && let Some(at) = args
-                .iter()
-                .position(|a| a.starts_with('-') && !a.starts_with("--") && a.contains('c'))
-            && let Some(inner) = args.get(at + 1)
-        {
-            collect_reads(cx, inner, dirs, depth + 1, out);
+        if SHELLS.contains(&prog) {
+            for inner in shell_scripts(args) {
+                collect_reads(cx, inner, dirs, depth + 1, out);
+            }
         }
         if prog == "eval" {
             collect_reads(cx, &args.join(" "), dirs, depth + 1, out);
         }
-        if matches!(prog, "find" | "fd" | "fdfind" | "xargs")
-            && let Some(tail) = exec_tail(args)
-        {
-            reads_of(cx, &tail, &[], dirs, depth + 1, out);
+        if matches!(prog, "find" | "fd" | "fdfind" | "xargs") {
+            for tail in exec_tails(args) {
+                reads_of(cx, tail, &[], dirs, depth + 1, out);
+            }
         }
     }
 }
