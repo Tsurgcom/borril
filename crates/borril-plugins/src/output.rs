@@ -1,8 +1,10 @@
-use borril_kernel::LineMasker;
+use borril_kernel::{LineMasker, MASK, MIN_SECRET_CHARS};
 use std::collections::VecDeque;
 use std::io::{self, Read};
 
 pub(crate) const MAX_PARTIAL_LINE: usize = 4096;
+const MAX_LINE: usize = 1 << 20;
+const MAX_HELD_KEY: usize = 64 * 1024;
 const MAX_ESCAPE_STRING: usize = 4096;
 const TOKEN_LENGTHS: std::ops::RangeInclusive<usize> = 16..=1024;
 
@@ -62,18 +64,24 @@ fn before_partial_token(bytes: &[u8]) -> usize {
     complete_chars(&bytes[..end])
 }
 
+fn partial_line_limit(len: usize) -> usize {
+    (len / 8).clamp(64, MAX_PARTIAL_LINE)
+}
+
 pub(crate) fn clean_start(bytes: &[u8]) -> usize {
+    let limit = partial_line_limit(bytes.len());
     match bytes.iter().position(|b| *b == b'\n') {
-        Some(at) if at < MAX_PARTIAL_LINE || bytes.len() - at > MAX_PARTIAL_LINE => at + 1,
-        None if bytes.len() <= MAX_PARTIAL_LINE => bytes.len(),
+        Some(at) if at < limit || bytes.len() - at > limit => at + 1,
+        None if bytes.len() <= limit => bytes.len(),
         _ => after_partial_token(bytes),
     }
 }
 
 fn clean_end(bytes: &[u8]) -> usize {
+    let limit = partial_line_limit(bytes.len());
     match bytes.iter().rposition(|b| *b == b'\n') {
-        Some(at) if bytes.len() - at <= MAX_PARTIAL_LINE || at >= MAX_PARTIAL_LINE => at + 1,
-        None if bytes.len() <= MAX_PARTIAL_LINE => 0,
+        Some(at) if bytes.len() - at <= limit || at >= limit => at + 1,
+        None if bytes.len() <= limit => 0,
         _ => before_partial_token(bytes),
     }
 }
@@ -99,101 +107,126 @@ pub(crate) fn progress_chunk(chunk: &[u8]) -> String {
     String::from_utf8_lossy(&chunk[keep..]).into_owned()
 }
 
-pub(crate) struct ProgressMasker {
-    masker: LineMasker,
-    partial: Vec<u8>,
-    long_line: bool,
-}
+pub(crate) struct KnownSecrets(Vec<String>);
 
-impl ProgressMasker {
-    pub(crate) fn new() -> Self {
-        Self {
-            masker: LineMasker::text(),
-            partial: Vec::new(),
-            long_line: false,
-        }
+impl KnownSecrets {
+    pub(crate) fn new(values: &[String]) -> Self {
+        let mut parts: Vec<String> = values
+            .iter()
+            .flat_map(|value| value.lines())
+            .filter(|line| line.trim().chars().count() >= MIN_SECRET_CHARS)
+            .map(str::to_string)
+            .collect();
+        parts.sort_by_key(|part| std::cmp::Reverse(part.len()));
+        Self(parts)
     }
 
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut start = 0;
-        if self.long_line {
-            if let Some(at) = bytes.iter().position(|b| *b == b'\n') {
-                self.long_line = false;
-                out.push(b'\n');
-                start = at + 1;
-            } else {
-                return out;
+    pub(crate) fn mask(&self, mut text: String) -> String {
+        for part in &self.0 {
+            if text.contains(part.as_str()) {
+                text = text.replace(part.as_str(), MASK);
             }
         }
-        self.partial.extend_from_slice(&bytes[start..]);
-        while let Some(at) = self.partial.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.partial.drain(..=at).collect();
-            let text = String::from_utf8_lossy(&line);
-            out.extend_from_slice(self.masker.mask_line(&text).as_bytes());
-        }
-        if self.partial.len() >= MAX_PARTIAL_LINE {
-            let line = std::mem::take(&mut self.partial);
-            let text = String::from_utf8_lossy(&line[..complete_chars(&line)]);
-            let masked = self.masker.mask_line(&text);
-            out.extend_from_slice(masked.as_bytes());
-            self.long_line = true;
-        }
-        out
+        text
     }
 }
 
 pub(crate) struct StreamMasker {
+    known: KnownSecrets,
     masker: LineMasker,
+    held: Vec<u8>,
     partial: Vec<u8>,
+    skipped: usize,
 }
 
 impl StreamMasker {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(known: &[String]) -> Self {
         Self {
+            known: KnownSecrets::new(known),
             masker: LineMasker::text(),
+            held: Vec::new(),
             partial: Vec::new(),
+            skipped: 0,
         }
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
-        self.partial.extend_from_slice(bytes);
-        while let Some(at) = self.partial.iter().position(|b| *b == b'\n') {
-            let line: Vec<u8> = self.partial.drain(..=at).collect();
-            self.mask_into(&line, &mut out);
+        let Some(last) = bytes.iter().rposition(|b| *b == b'\n') else {
+            self.partial.extend_from_slice(bytes);
+            self.skip_long_line(&mut out);
+            return out;
+        };
+        let (mut whole, rest) = bytes.split_at(last + 1);
+        if self.skipped > 0 {
+            let (end, after) = whole.split_at(after_newline(whole, 0));
+            self.partial.extend_from_slice(end);
+            self.end_long_line(&mut out);
+            whole = after;
         }
-        if self.partial.len() >= MAX_PARTIAL_LINE {
-            let mut cut = self.partial.len()
-                - self
-                    .partial
-                    .iter()
-                    .rev()
-                    .take_while(|b| token_byte(b))
-                    .count();
-            if cut == 0 {
-                cut = self.partial.len();
-            }
-            cut = complete_chars(&self.partial[..cut]);
-            let line: Vec<u8> = self.partial.drain(..cut).collect();
-            self.mask_into(&line, &mut out);
-        }
+        self.held.append(&mut self.partial);
+        self.held.extend_from_slice(whole);
+        let kept = Some(trailing_key_lines(&self.held)).filter(|len| *len <= MAX_HELD_KEY);
+        self.release(self.held.len() - kept.unwrap_or(0), &mut out);
+        self.partial.extend_from_slice(rest);
+        self.skip_long_line(&mut out);
         out
     }
 
     pub(crate) fn finish(&mut self) -> Vec<u8> {
         let mut out = Vec::new();
-        let line = std::mem::take(&mut self.partial);
-        if !line.is_empty() {
-            self.mask_into(&line, &mut out);
+        if self.skipped > 0 {
+            self.end_long_line(&mut out);
         }
+        self.held.append(&mut self.partial);
+        self.release(self.held.len(), &mut out);
         out
     }
 
-    fn mask_into(&mut self, line: &[u8], out: &mut Vec<u8>) {
-        let text = String::from_utf8_lossy(line);
-        out.extend_from_slice(self.masker.mask_line(&text).as_bytes());
+    fn release(&mut self, len: usize, out: &mut Vec<u8>) {
+        if len == 0 {
+            return;
+        }
+        let text: Vec<u8> = self.held.drain(..len).collect();
+        let text = self.known.mask(String::from_utf8_lossy(&text).into_owned());
+        out.extend_from_slice(self.masker.mask_str(&text).as_bytes());
     }
+
+    fn skip_long_line(&mut self, out: &mut Vec<u8>) {
+        if self.partial.len() <= MAX_LINE {
+            return;
+        }
+        self.release(self.held.len(), out);
+        let dropped = self.partial.len() - MAX_PARTIAL_LINE;
+        let start: Vec<u8> = self.partial.drain(..dropped).collect();
+        self.masker.mask_line(&String::from_utf8_lossy(&start));
+        self.skipped += dropped;
+    }
+
+    fn end_long_line(&mut self, out: &mut Vec<u8>) {
+        let line = std::mem::take(&mut self.partial);
+        self.masker.mask_line(&String::from_utf8_lossy(&line));
+        let end = line.strip_suffix(b"\n").unwrap_or(&line);
+        let len = std::mem::take(&mut self.skipped) + end.len();
+        out.extend_from_slice(format!("[a line of {len} bytes is not shown]").as_bytes());
+        out.extend_from_slice(&line[end.len()..]);
+    }
+}
+
+fn trailing_key_lines(text: &[u8]) -> usize {
+    let mut len = 0;
+    let mut last = 0;
+    for line in text.split_inclusive(|b| *b == b'\n').rev() {
+        if base64_line(line, 40..=100) {
+            len += last + line.len();
+            last = 0;
+        } else if len == 0 && last == 0 && base64_line(line, 1..=39) {
+            last = line.len();
+        } else {
+            break;
+        }
+    }
+    len
 }
 
 #[derive(Clone, Copy)]
@@ -329,7 +362,7 @@ impl RepeatCollapser {
         self.finish(emit);
         self.continued = !ends;
         self.line.clear();
-        if whole && !key_body_line(piece) {
+        if whole && !base64_line(piece, 40..=usize::MAX) {
             self.line.extend_from_slice(piece);
         }
         emit(piece);
@@ -352,9 +385,9 @@ impl RepeatCollapser {
     }
 }
 
-fn key_body_line(line: &[u8]) -> bool {
+fn base64_line(line: &[u8], lengths: std::ops::RangeInclusive<usize>) -> bool {
     let line = line.trim_ascii();
-    line.len() >= 40
+    lengths.contains(&line.len())
         && line
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
@@ -371,32 +404,73 @@ pub(crate) fn collapse_repeats(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+struct Ends {
+    head_cap: usize,
+    tail_cap: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    seen: usize,
+}
+
+impl Ends {
+    fn new(max: usize) -> Self {
+        let head_cap = (max * 3) / 10;
+        Self {
+            head_cap,
+            tail_cap: max - head_cap,
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            seen: 0,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.seen += bytes.len();
+        let take = (self.head_cap - self.head.len()).min(bytes.len());
+        let (head, tail) = bytes.split_at(take);
+        self.head.extend_from_slice(head);
+        self.tail.extend(tail);
+        let excess = self.tail.len().saturating_sub(self.tail_cap);
+        self.tail.drain(..excess);
+    }
+
+    fn finish(self, total: usize) -> (String, usize) {
+        let (mut head, tail) = (self.head, Vec::from(self.tail));
+        if self.seen == head.len() + tail.len() {
+            head.extend_from_slice(&tail);
+            return (String::from_utf8_lossy(&head).into_owned(), self.seen);
+        }
+        let (head, tail) = (&head[..clean_end(&head)], &tail[clean_start(&tail)..]);
+        let text = format!(
+            "{}\n[output truncated: {} of {total} bytes omitted]\n{}",
+            String::from_utf8_lossy(head),
+            total - head.len() - tail.len(),
+            String::from_utf8_lossy(tail)
+        );
+        (text, total)
+    }
+}
+
 pub(crate) fn collect_output(
     mut reader: impl Read,
     max: usize,
-    align_lines: bool,
+    known: &[String],
     mut on_chunk: impl FnMut(&[u8]),
 ) -> (String, usize) {
-    let head_cap = (max * 3) / 10;
-    let tail_cap = max - head_cap;
-    let mut head: Vec<u8> = Vec::new();
-    let mut tail: VecDeque<u8> = VecDeque::new();
-    let mut total = 0usize;
     let mut filter = TerminalNoiseFilter::new();
     let mut collapser = RepeatCollapser::default();
-    let mut push_clean = |mut chunk: &[u8]| {
-        total += chunk.len();
-        if head.len() < head_cap {
-            let take = (head_cap - head.len()).min(chunk.len());
-            head.extend_from_slice(&chunk[..take]);
-            chunk = &chunk[take..];
+    let mut masker = StreamMasker::new(known);
+    let mut ends = Ends::new(max);
+    let mut whole: Vec<u8> = Vec::new();
+    let mut total = 0usize;
+    let mut keep = |clean: &[u8]| {
+        total += clean.len();
+        if total <= max {
+            whole.extend_from_slice(clean);
         }
-        tail.extend(chunk);
-        if tail.len() > tail_cap {
-            let excess = tail.len() - tail_cap;
-            tail.drain(..excess);
-        }
+        ends.push(&masker.push(clean));
     };
+    let mut clean: Vec<u8> = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
         let n = match reader.read(&mut buf) {
@@ -406,28 +480,20 @@ pub(crate) fn collect_output(
             Err(_) => break,
         };
         on_chunk(&buf[..n]);
-        filter.push(&buf[..n], |piece| collapser.push(piece, &mut push_clean));
+        let mut emit = |bytes: &[u8]| clean.extend_from_slice(bytes);
+        filter.push(&buf[..n], |piece| collapser.push(piece, &mut emit));
+        keep(&clean);
+        clean.clear();
     }
-    filter.finish(|piece| collapser.push(piece, &mut push_clean));
-    collapser.finish(&mut push_clean);
-    let tail: Vec<u8> = tail.into();
+    let mut emit = |bytes: &[u8]| clean.extend_from_slice(bytes);
+    filter.finish(|piece| collapser.push(piece, &mut emit));
+    collapser.finish(&mut emit);
+    keep(&clean);
     if total <= max {
-        head.extend_from_slice(&tail);
-        return (String::from_utf8_lossy(&head).into_owned(), total);
+        return (String::from_utf8_lossy(&whole).into_owned(), total);
     }
-    let (head_end, tail_start) = if align_lines {
-        (clean_end(&head), clean_start(&tail))
-    } else {
-        (before_partial_token(&head), after_partial_token(&tail))
-    };
-    let (head, tail) = (&head[..head_end], &tail[tail_start..]);
-    let text = format!(
-        "{}\n[output truncated: {} of {total} bytes omitted]\n{}",
-        String::from_utf8_lossy(head),
-        total - head.len() - tail.len(),
-        String::from_utf8_lossy(tail)
-    );
-    (text, total)
+    ends.push(&masker.finish());
+    ends.finish(total)
 }
 
 #[cfg(test)]
@@ -439,7 +505,7 @@ mod tests {
         let payload: String = (1..=200)
             .map(|i| format!("line-{i:04}-payload-content\n"))
             .collect();
-        let (text, total) = collect_output(payload.as_bytes(), 1000, true, |_| {});
+        let (text, total) = collect_output(payload.as_bytes(), 1000, &[], |_| {});
         assert_eq!(total, payload.len());
         let (head, tail) = text
             .split_once("[output truncated:")
@@ -454,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cut_that_drops_a_private_key_begin_line_still_masks_its_body() {
+    fn a_cut_near_a_private_key_shows_none_of_its_body() {
         let notes: String = (0..160)
             .map(|i| format!("note {i:04} some ordinary text here\n"))
             .collect();
@@ -469,16 +535,164 @@ mod tests {
             .map(|i| format!("log {i:04} request served in 12ms with status ok\n"))
             .collect();
         let input = format!("{notes}{key}{log}");
-        let (text, total) = collect_output(input.as_bytes(), 16_000, true, |_| {});
+        let (text, total) = collect_output(input.as_bytes(), 16_000, &[], |_| {});
         assert_eq!(total, input.len());
         assert!(text.contains("[output truncated:"), "{text}");
-        assert!(!text.contains("BEGIN"), "{text}");
-        let masked = borril_kernel::mask_text(&text);
-        assert!(masked.contains("-----END RSA PRIVATE KEY-----"), "{masked}");
+        assert!(text.contains("-----END RSA PRIVATE KEY-----"), "{text}");
         for line in &body {
-            assert!(!masked.contains(line.as_str()), "{line} in {masked}");
+            assert!(!text.contains(line.as_str()), "{line} in {text}");
         }
-        assert!(masked.contains("log 0219 request served"), "{masked}");
+        assert!(text.contains("log 0219 request served"), "{text}");
+    }
+
+    fn secrets_in_a_line() -> Vec<(String, String)> {
+        let body: Vec<String> = (0..2)
+            .map(|i| format!("K{i:03}{}", "Ab3dEf9hQz7+Wx1/".repeat(4))[..64].to_string())
+            .collect();
+        let (escaped, lines, solid) = (body.join(r"\n"), body.join("\n"), body.concat());
+        let begin = "-----BEGIN PRIVATE KEY-----";
+        let end = "-----END PRIVATE KEY-----";
+        [
+            (
+                "correcthorse99",
+                r#" {"url":"postgres://ada:correcthorse99@db.internal/x"} "#.to_string(),
+            ),
+            (
+                "p4ss!w0rd#with$marks",
+                r#" "DB_PASSWORD": "p4ss!w0rd#with$marks" "#.to_string(),
+            ),
+            (
+                "correct horse battery",
+                r#" "DB_PASSWORD": "correct horse battery" "#.to_string(),
+            ),
+            (
+                "opaque8f3kd93kfmq02",
+                r#" "AUTH_TOKEN":"opaque8f3kd93kfmq02" "#.to_string(),
+            ),
+            (
+                "ghp_Y2sAg5BANBJxTVJpeRATrFToJSYIaUzHytjI",
+                " ghp_Y2sAg5BANBJxTVJpeRATrFToJSYIaUzHytjI ".to_string(),
+            ),
+            (
+                "S3cr3tQueryValue",
+                " https://api.internal/v1?access_token=S3cr3tQueryValue&page=2 ".to_string(),
+            ),
+            (
+                "known to the host",
+                " a value known to the host only ".to_string(),
+            ),
+            (
+                escaped.as_str(),
+                format!(r#" {{"private_key":"{begin}\n{escaped}\n{end}\n"}} "#),
+            ),
+            (lines.as_str(), format!("\n{begin}\n{lines}\n{end}\n")),
+            (solid.as_str(), format!("\n{begin}\n{solid}\n{end}\n")),
+        ]
+        .into_iter()
+        .map(|(secret, line)| (secret.to_string(), line))
+        .collect()
+    }
+
+    fn assert_hidden(secret: &str, shown: &str, context: &str) {
+        for part in secret.as_bytes().windows(6) {
+            let part = std::str::from_utf8(part).unwrap();
+            assert!(!shown.contains(part), "{context}: {part:?} in {shown}");
+        }
+    }
+
+    #[test]
+    fn no_cut_shows_part_of_a_secret() {
+        let known = ["known to the host".to_string()];
+        let filler = "w ".repeat(2000);
+        for (secret, line) in secrets_in_a_line() {
+            for end in ["", "\n"] {
+                for at in 0..=line.len() + 1 {
+                    let before = &filler[..1200 - at.min(1200)];
+                    let after = &filler[..2800 + at - line.len()];
+                    for input in [
+                        format!("{before}{line}{filler}{end}"),
+                        format!("{filler}{line}{after}{end}"),
+                    ] {
+                        let (text, _) = collect_output(input.as_bytes(), 4000, &known, |_| {});
+                        assert!(text.contains("[output truncated: "), "{text}");
+                        assert_hidden(&secret, &text, &format!("cut at {at}"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_split_of_a_stream_shows_part_of_a_secret() {
+        let known = ["known to the host".to_string()];
+        let filler = "w ".repeat(MAX_PARTIAL_LINE / 2 - 20);
+        for (secret, line) in secrets_in_a_line() {
+            for end in ["", "\n"] {
+                let input = format!("{filler}{line}{}{end}", &filler[..500]);
+                for at in 0..=line.len() {
+                    let (first, second) = input.as_bytes().split_at(filler.len() + at);
+                    let mut masker = StreamMasker::new(&known);
+                    let mut shown = masker.push(first);
+                    assert_hidden(&secret, &String::from_utf8_lossy(&shown), "first");
+                    shown.extend(masker.push(second));
+                    shown.extend(masker.finish());
+                    let shown = String::from_utf8(shown).unwrap();
+                    let whole = input.replace(&known[0], MASK);
+                    assert_eq!(shown, borril_kernel::mask_text(&whole), "split at {at}");
+                    let cut = tail(&shown, 500 + line.len() - at);
+                    assert_hidden(&secret, &cut, &format!("tail at {at}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stream_masks_the_end_of_a_private_key_wherever_it_is_split() {
+        let body: String = (0..3)
+            .map(|i| {
+                format!(
+                    "{}\n",
+                    &format!("K{i:03}{}", "Ab3dEf9hQz7+Wx1/".repeat(4))[..64]
+                )
+            })
+            .collect();
+        let input = format!("note one\n{body}QUJD\n-----END RSA PRIVATE KEY-----\nafter\n");
+        let masked = borril_kernel::mask_text(&input);
+        assert!(!masked.contains("K000") && !masked.contains("QUJD"));
+        for at in 0..=input.len() {
+            let mut masker = StreamMasker::new(&[]);
+            let mut shown = masker.push(&input.as_bytes()[..at]);
+            shown.extend(masker.push(&input.as_bytes()[at..]));
+            shown.extend(masker.finish());
+            assert_eq!(String::from_utf8(shown).unwrap(), masked, "split at {at}");
+        }
+    }
+
+    #[test]
+    fn a_known_secret_of_several_lines_is_hidden_line_by_line() {
+        let known = ["first secret line\nsecond secret line".to_string()];
+        let masked = KnownSecrets::new(&known).mask("a second secret line b".to_string());
+        assert_eq!(masked, "a *** b");
+    }
+
+    #[test]
+    fn a_line_too_long_to_mask_is_left_out_with_a_note() {
+        let token = "ghp_Y2sAg5BANBJxTVJpeRATrFToJSYIaUzHytjI";
+        let long = format!("{}{token}", "word ".repeat(MAX_LINE / 5 + 5000));
+        for (end, after) in [("\nlast\n", "\nlast\n"), ("", "")] {
+            let input = format!("first\n{long}{end}");
+            let mut masker = StreamMasker::new(&[]);
+            let mut shown = Vec::new();
+            for chunk in input.as_bytes().chunks(8192) {
+                shown.extend(masker.push(chunk));
+            }
+            shown.extend(masker.finish());
+            let note = format!(
+                "first\n[a line of {} bytes is not shown]{after}",
+                long.len()
+            );
+            assert_eq!(String::from_utf8(shown).unwrap(), note);
+        }
     }
 
     #[test]
@@ -490,7 +704,7 @@ mod tests {
             "y".repeat(20_000),
             "z".repeat(11_200 - 21)
         );
-        let (text, total) = collect_output(input.as_bytes(), 16_000, true, |_| {});
+        let (text, total) = collect_output(input.as_bytes(), 16_000, &[], |_| {});
         assert_eq!(total, input.len());
         assert!(text.starts_with("xxxx"), "{}", &text[..40]);
         assert!(!text.contains("ghp_"), "{text}");
@@ -499,9 +713,9 @@ mod tests {
         let omitted: usize = rest.split(' ').next().unwrap().parse().unwrap();
         let kept_tail = rest.split_once("omitted]\n").unwrap().1;
         assert_eq!(omitted, total - head.len() - kept_tail.len());
-        assert!(kept_tail.starts_with(" zzz"), "{}", &kept_tail[..40]);
+        assert!(kept_tail.starts_with(" *** zzz"), "{}", &kept_tail[..40]);
         let solid = "A".repeat(30_000);
-        let (text, _) = collect_output(solid.as_bytes(), 16_000, true, |_| {});
+        let (text, _) = collect_output(solid.as_bytes(), 16_000, &[], |_| {});
         assert!(!text.contains('A'), "{text}");
         let cut = tail(&format!("{} {token} done", "w".repeat(100)), 30);
         assert!(!cut.contains("ghp_"), "{cut}");
@@ -517,7 +731,7 @@ mod tests {
             format!("start\n{long}{token} end\n"),
             format!("{long}\n{token} end\n"),
         ] {
-            let (text, total) = collect_output(input.as_bytes(), 16_000, true, |_| {});
+            let (text, total) = collect_output(input.as_bytes(), 16_000, &[], |_| {});
             assert_eq!(total, input.len());
             let (head, rest) = text.split_once("\n[output truncated: ").unwrap();
             assert!(head.len() > 4_000, "{}", head.len());
@@ -528,18 +742,24 @@ mod tests {
         assert!(cut.len() > 15_000, "{cut}");
         assert!(cut.ends_with("word end\n"), "{}", &cut[cut.len() - 60..]);
         assert_eq!(
-            tail(&format!("{long}\nlast lines\nstay\n"), 100),
+            tail(&format!("{long}\nlast lines\nstay\n"), 20),
             format!(
                 "[{} earlier bytes not shown]\nlast lines\nstay\n",
                 long.len() + 1
             )
         );
+        for max in [500, 1000, 4000, 8000] {
+            let (text, _) = collect_output(long.as_bytes(), max, &[], |_| {});
+            assert!(text.starts_with("word word"), "{max}: {text}");
+            assert!(text.ends_with("word word "), "{max}: {text}");
+            assert!(text.len() > max * 9 / 10, "{max}: {text}");
+        }
     }
 
     #[test]
     fn a_cut_never_splits_a_character() {
         let line = format!("{}\n", "漢字".repeat(20_000));
-        let (text, _) = collect_output(line.as_bytes(), 16_000, true, |_| {});
+        let (text, _) = collect_output(line.as_bytes(), 16_000, &[], |_| {});
         assert!(!text.contains('\u{FFFD}'));
         assert!(text.len() > 15_000, "{}", text.len());
     }
@@ -548,7 +768,7 @@ mod tests {
     fn a_flush_never_splits_a_character() {
         let line = format!("{}\n", "漢字".repeat(20_000));
         for split in [MAX_PARTIAL_LINE, MAX_PARTIAL_LINE + 1, MAX_PARTIAL_LINE + 2] {
-            let mut masker = StreamMasker::new();
+            let mut masker = StreamMasker::new(&[]);
             let mut out = masker.push(&line.as_bytes()[..split]);
             out.extend(masker.push(&line.as_bytes()[split..]));
             out.extend(masker.finish());
@@ -563,11 +783,11 @@ mod tests {
             "a\n\x1b]0;title\x1b\nb\n",
             "a\n\x1b[12\nb\n",
         ] {
-            let (text, _) = collect_output(raw.as_bytes(), 1024, true, |_| {});
+            let (text, _) = collect_output(raw.as_bytes(), 1024, &[], |_| {});
             assert_eq!(text, "a\n\nb\n", "{raw:?}");
         }
         let raw = format!("\x1b]0;{}b", "x".repeat(2 * MAX_ESCAPE_STRING));
-        let (text, _) = collect_output(raw.as_bytes(), 1 << 20, true, |_| {});
+        let (text, _) = collect_output(raw.as_bytes(), 1 << 20, &[], |_| {});
         assert!(text.ends_with("xb"), "{}", text.len());
         assert!(text.len() <= MAX_ESCAPE_STRING + 3, "{}", text.len());
     }
@@ -578,7 +798,7 @@ mod tests {
             "building\nerror: disk full\n{}done\n",
             "retrying\n".repeat(100_000)
         );
-        let (text, total) = collect_output(input.as_bytes(), 1024, true, |_| {});
+        let (text, total) = collect_output(input.as_bytes(), 1024, &[], |_| {});
         assert_eq!(
             text,
             "building\nerror: disk full\nretrying\n[repeated 99999 more times]\ndone\n"
@@ -594,12 +814,12 @@ mod tests {
             "one\ntwo\none\ntwo\n",
             "tail\ntail",
         ] {
-            let (text, _) = collect_output(kept.as_bytes(), 1024, true, |_| {});
+            let (text, _) = collect_output(kept.as_bytes(), 1024, &[], |_| {});
             assert_eq!(text, kept);
         }
         let line = "a line of ordinary output\n";
         let input = format!("{}a line of ordinary output", line.repeat(3));
-        let (text, _) = collect_output(input.as_bytes(), 1024, true, |_| {});
+        let (text, _) = collect_output(input.as_bytes(), 1024, &[], |_| {});
         assert_eq!(
             text,
             format!("{line}[repeated 2 more times]\na line of ordinary output")
@@ -614,7 +834,7 @@ mod tests {
             "x".repeat(3 * MAX_PARTIAL_LINE),
             "\n".repeat(3)
         );
-        let (text, total) = collect_output(input.as_bytes(), 1 << 20, true, |_| {});
+        let (text, total) = collect_output(input.as_bytes(), 1 << 20, &[], |_| {});
         assert!(text == input, "{total} of {}", input.len());
     }
 
@@ -625,7 +845,7 @@ mod tests {
             "note\n{}-----END RSA PRIVATE KEY-----\n",
             format!("{body}\n").repeat(12)
         );
-        let (text, _) = collect_output(input.as_bytes(), 4096, true, |_| {});
+        let (text, _) = collect_output(input.as_bytes(), 4096, &[], |_| {});
         assert_eq!(text, input);
         let masked = borril_kernel::mask_text(&text);
         assert!(!masked.contains(&body), "{masked}");
@@ -645,7 +865,7 @@ mod tests {
         let middle = &input[first..second];
         assert!(!middle.contains("-----"));
         assert!(borril_kernel::mask_text(middle).contains("K010"));
-        let mut masker = StreamMasker::new();
+        let mut masker = StreamMasker::new(&[]);
         let chunks = [
             masker.push(&input.as_bytes()[..first]),
             masker.push(&input.as_bytes()[first..second]),
@@ -676,7 +896,7 @@ mod tests {
     fn a_stream_keeps_long_lines_and_a_final_partial_line() {
         let token = "ghp_Y2sAg5BANBJxTVJpeRATrFToJSYIaUzHytjI";
         let line = format!("{} {token} end", "word ".repeat(MAX_PARTIAL_LINE / 5));
-        let mut masker = StreamMasker::new();
+        let mut masker = StreamMasker::new(&[]);
         let split = MAX_PARTIAL_LINE + 10;
         let mut out = masker.push(&line.as_bytes()[..split]);
         out.extend(masker.push(&line.as_bytes()[split..]));
@@ -693,7 +913,7 @@ mod tests {
         let raw = "\x1b[1;32mCompiling\x1b[0m app v1.0\r\n\
                    Downloading 10%\rDownloading 50%\rDownloading 100%\n\
                    \x1b]0;window title\x07\x1b[31merror\x1b[0m: failed\n";
-        let (cleaned, _) = collect_output(raw.as_bytes(), 4096, true, |_| {});
+        let (cleaned, _) = collect_output(raw.as_bytes(), 4096, &[], |_| {});
         assert_eq!(
             cleaned,
             "Compiling app v1.0\nDownloading 100%\nerror: failed\n"
@@ -711,7 +931,7 @@ mod tests {
         raw.push_str("Progress complete\n");
         raw.push_str("\x1b[31merror[E0308]\x1b[0m: mismatched types at src/lib.rs:42\n");
         assert!(raw.len() > 32_000);
-        let (cleaned, total) = collect_output(raw.as_bytes(), 1024, true, |_| {});
+        let (cleaned, total) = collect_output(raw.as_bytes(), 1024, &[], |_| {});
         assert_eq!(
             cleaned,
             "Progress complete\nerror[E0308]: mismatched types at src/lib.rs:42\n"
@@ -733,7 +953,7 @@ mod tests {
             }
         }
         let raw = b"\x1b[1;34mhello\x1b[0m\r\nstep 1\rstep 2\x1b]0;title\x1b\\\nend";
-        let (cleaned, total) = collect_output(OneByteReader(raw), 1024, true, |_| {});
+        let (cleaned, total) = collect_output(OneByteReader(raw), 1024, &[], |_| {});
         assert_eq!(cleaned, "hello\nstep 2\nend");
         assert_eq!(total, cleaned.len());
     }

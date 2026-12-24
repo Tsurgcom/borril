@@ -1,6 +1,6 @@
 use crate::bwrap::{self, ProbeError};
 use crate::output::{
-    self, MAX_PARTIAL_LINE, ProgressMasker, StreamMasker, after_newline, clean_start,
+    self, KnownSecrets, MAX_PARTIAL_LINE, StreamMasker, after_newline, clean_start,
     collapse_repeats, progress_chunk, tail,
 };
 use crate::process::kill_group;
@@ -566,7 +566,7 @@ impl Job {
             let held = bytes.len() - last - 1;
             bytes.truncate(last + 1);
             out.read_to = out.dropped + out.text.len() - held;
-        } else if running && bytes.len() < MAX_PARTIAL_LINE {
+        } else if running {
             out.read_to = out.dropped + out.text.len() - bytes.len();
             bytes.clear();
         } else {
@@ -1020,7 +1020,9 @@ impl Shell {
         let max = self.max_output;
         let pending = Arc::new(Mutex::new(Vec::new()));
         let shared = pending.clone();
-        let collector = tokio::task::spawn_blocking(move || collect_output(reader, max, &shared));
+        let known = cx.known_secret_values().to_vec();
+        let collector =
+            tokio::task::spawn_blocking(move || collect_output(reader, max, &known, &shared));
         let relay = tokio::spawn(relay_progress(pending, cx.progress.clone()));
         let ending = tokio::select! {
             status = child.wait() => match status {
@@ -1156,9 +1158,9 @@ impl Shell {
             }
         }
         let reading = job.clone();
+        let mut masker = StreamMasker::new(cx.known_secret_values());
         let reader_task = tokio::task::spawn_blocking(move || {
             let mut buf = [0u8; 8192];
-            let mut masker = StreamMasker::new();
             loop {
                 let n = match reader.read(&mut buf) {
                     Ok(0) => break,
@@ -1255,7 +1257,7 @@ impl Shell {
             }
         }
         let (text, missed) = job.take_new_output();
-        let text = collapse_repeats(&text);
+        let text = KnownSecrets::new(cx.known_secret_values()).mask(collapse_repeats(&text));
         let mut result = job.summary();
         if job.state() != JobState::Running {
             *job.reported.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -1401,9 +1403,14 @@ async fn relay_progress(pending: Arc<Mutex<Vec<u8>>>, progress: ProgressSink) {
     }
 }
 
-fn collect_output(reader: impl Read, max: usize, pending: &Mutex<Vec<u8>>) -> (String, usize) {
-    let mut progress = ProgressMasker::new();
-    output::collect_output(reader, max, true, |bytes| {
+fn collect_output(
+    reader: impl Read,
+    max: usize,
+    known: &[String],
+    pending: &Mutex<Vec<u8>>,
+) -> (String, usize) {
+    let mut progress = StreamMasker::new(known);
+    output::collect_output(reader, max, known, |bytes| {
         let masked = progress.push(bytes);
         if !masked.is_empty() {
             let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -1830,14 +1837,15 @@ mod tests {
         big.push_str("TOKEN=");
         big.push_str(&"y".repeat(40));
         let (out, total) =
-            super::collect_output(big.as_bytes(), 100, &std::sync::Mutex::new(Vec::new()));
+            super::collect_output(big.as_bytes(), 100, &[], &std::sync::Mutex::new(Vec::new()));
         assert_eq!(total, big.len());
         assert!(!out.contains("xxxx"), "{out}");
         assert!(
             out.lines().all(|l| l.is_empty()
                 || l.starts_with("line ")
                 || l.starts_with('[')
-                || l.starts_with("TOKEN=")),
+                || l == "DB_PASSWORD=***"
+                || l == "TOKEN=***"),
             "{out}"
         );
     }
@@ -1868,7 +1876,7 @@ mod tests {
             raw_tail.contains("QQQQ"),
             "the raw tail cut exposes the body"
         );
-        let mut masker = super::ProgressMasker::new();
+        let mut masker = super::StreamMasker::new(&[]);
         let masked = masker.push(input.as_bytes());
         let masked = String::from_utf8(masked).unwrap();
         assert!(!masked.contains("QQQQQQQQ"), "{masked}");
@@ -1889,7 +1897,7 @@ mod tests {
         let input = format!("start\n{key}after\n");
         let begin = input.find("\nQ").unwrap() + 1;
         let split = begin + 12;
-        let mut masker = super::ProgressMasker::new();
+        let mut masker = super::StreamMasker::new(&[]);
         let first = String::from_utf8(masker.push(&input.as_bytes()[..split])).unwrap();
         let second = String::from_utf8(masker.push(&input.as_bytes()[split..])).unwrap();
         assert!(!first.contains("QQQQ"), "{first}");
@@ -1902,7 +1910,7 @@ mod tests {
 
     #[test]
     fn progress_preserves_normal_text_across_chunks() {
-        let mut masker = super::ProgressMasker::new();
+        let mut masker = super::StreamMasker::new(&[]);
         let first = masker.push(b"first\nsec");
         let second = masker.push(b"ond\nthird\n");
         assert_eq!(String::from_utf8(first).unwrap(), "first\n");
@@ -1912,7 +1920,7 @@ mod tests {
 
     #[test]
     fn progress_masks_a_long_partial_private_key_line() {
-        let mut masker = super::ProgressMasker::new();
+        let mut masker = super::StreamMasker::new(&[]);
         let first = format!(
             "-----BEGIN RSA PRIVATE KEY-----\n{}",
             "Q".repeat(super::MAX_PARTIAL_LINE + 512)
@@ -1931,7 +1939,7 @@ mod tests {
     fn collected_progress_is_masked_while_final_output_is_unchanged() {
         let input = "first\nDB_PASSWORD=hunter2\nlast\n";
         let pending = std::sync::Mutex::new(Vec::new());
-        let (output, total) = super::collect_output(input.as_bytes(), 1024, &pending);
+        let (output, total) = super::collect_output(input.as_bytes(), 1024, &[], &pending);
         assert_eq!(output, input);
         assert_eq!(total, input.len());
         let seen = String::from_utf8(pending.into_inner().unwrap()).unwrap();

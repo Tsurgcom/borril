@@ -4,6 +4,10 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- Long command output is masked before it is cut. A cut inside a long last line without a line break at its end, such as a JSON response, could drop what marks a value as a secret, such as the start of a URL or the name before a password, and show the rest of the value to the model. The live progress of a command and `bash_output` had the same gap inside very long lines. `bash_output` now shows a line once it has ended.
+
 ### Added
 
 - A tool can record a receipt right after an effect that must not happen twice, with `await ctx.receipt(value)` in Python and TypeScript and `cx.receipt(value).await?` in Rust. If the call is then cut off by a crash, a timeout, a lost connection or a cancelled turn, the model gets the receipt as its result and the turn goes on, instead of ending with `RecoveryRequired`. If the turn ends in an error first, the next turn finds the receipt in the history. Needs protocol `0.19` (`tool.receipt`); the store moves to schema 23.
@@ -71,7 +75,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - Python: two agents on one client may both use the same bound method, such as `db.lookup`, as a tool. The second agent was refused.
 - Python: a tool parameter typed as a `Literal` of `Enum` members, such as `Literal[Color.RED]`, works: the model sees the values and the tool gets the member. `Literal[1]` no longer accepts `true`.
 - Python: requests held back by the daemon's limit on requests in flight are sent after a reconnect, as in TypeScript. They failed with "BorrilClient is not connected".
-- Command output that ends in a very long line shows both ends of that line instead of nothing, and is no longer cut inside a character.
+- Command output that ends in a very long line, up to 1 MiB, shows both ends of that line instead of nothing, and is no longer cut inside a character. A longer line is replaced by a note with its size.
 - An unfinished terminal escape sequence no longer hides the rest of a command's output.
 - `glob` returns the newest 1000 files instead of the first 1000 it found, and `grep` says when it skipped text files over 16 MiB.
 
