@@ -63,6 +63,8 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - A session with stored messages that can't be loaded is reported as blocked and logged. Its messages used to be retried every second without a sign.
 - After a restart, an interrupted tool call is no longer taken as answered because an earlier call had the same ID, which some providers reuse. The turn went on without `RecoveryRequired` and without the call's result.
 - A steer or a notice that arrives after a restart, before the results of the interrupted tool calls, is added after them. It used to come between a call and its result, which providers refuse.
+- The published `borril` skill (`skills/borril/SKILL.md`) fits under Borril's own 16 KiB `MAX_SKILL_BYTES` limit again, so `borril agent` and the SDKs can load it directly.
+- Sandboxed `bash` commands point `npm_config_cache` at a writable directory inside `/tmp/borril-sandbox` unless it is already in a writable path, so `npm` and `npx` work without failing on a read-only `~/.npm`, and the coding plugin prompt notes that `/tmp` is not shared between commands.
 - In the CLI, a terminal opened after a turn ended with `RecoveryRequired` says so also when a proactive check failed since.
 - A live `file.sent`, `proactive_check.failed` or turn ending always carries its own stored `event_seq`, and a subscriber gets it once. Many files sent in one turn could give the turn's end the position of another event, so a client that resumed there missed events. `durable-event.schema.json` now describes `file.sent`.
 - Cancelling a queued message no longer cancels the hooks of the turn that runs before it, and whoever follows the queued message gets `turn.failed` with `Cancelled` instead of waiting for a turn that never starts.

@@ -798,10 +798,11 @@ impl CodingPlugin {
         }
         if let Some(sandbox) = &self.sandbox {
             text.push_str(if sandbox.network {
-                " `bash` runs in an OS sandbox where only the project directory is writable."
+                " `bash` runs in an OS sandbox where only the project directory and a temporary \
+                 `/tmp` (not shared between commands) are writable."
             } else {
-                " `bash` runs in an OS sandbox where only the project directory is writable and \
-                 network access is disabled."
+                " `bash` runs in an OS sandbox where only the project directory and a temporary \
+                 `/tmp` (not shared between commands) are writable and network access is disabled."
             });
         }
         text

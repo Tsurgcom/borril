@@ -335,6 +335,7 @@ const SANDBOX_TMP_DIRS: &[(&str, &str)] = &[
     ("XDG_CONFIG_HOME", "/tmp/borril-sandbox/config"),
     ("XDG_STATE_HOME", "/tmp/borril-sandbox/state"),
     ("XDG_RUNTIME_DIR", "/tmp/borril-sandbox/runtime"),
+    ("npm_config_cache", "/tmp/borril-sandbox/npm"),
 ];
 
 fn path_is_writable(path: &Path, root: &Path, writable: &[PathBuf], plan_mode: bool) -> bool {
@@ -355,7 +356,10 @@ fn apply_sandbox_tmp_env(
 ) -> Vec<(OsString, OsString)> {
     let mut out = env;
     for &(var, fallback) in SANDBOX_TMP_DIRS {
-        let keep_existing = out.iter().find(|(k, _)| k == var).is_some_and(|(_, v)| {
+        let matches = |k: &OsString| {
+            k == var || (var == "npm_config_cache" && k.to_string_lossy().eq_ignore_ascii_case(var))
+        };
+        let keep_existing = out.iter().find(|(k, _)| matches(k)).is_some_and(|(_, v)| {
             if var == "XDG_RUNTIME_DIR" && keep_runtime_dir && !v.is_empty() {
                 return true;
             }
@@ -365,7 +369,7 @@ fn apply_sandbox_tmp_env(
         if keep_existing {
             continue;
         }
-        out.retain(|(k, _)| k != var);
+        out.retain(|(k, _)| !matches(k));
         out.push((OsString::from(var), OsString::from(fallback)));
     }
     out
@@ -731,6 +735,8 @@ impl Shell {
             "/tmp/borril-sandbox/state",
             "--dir",
             "/tmp/borril-sandbox/runtime",
+            "--dir",
+            "/tmp/borril-sandbox/npm",
             "--new-session",
             "--die-with-parent",
             "--unshare-pid",
@@ -2002,6 +2008,7 @@ mod tests {
             ("XDG_CACHE_HOME", custom_cache.to_str().unwrap()),
             ("XDG_CONFIG_HOME", "/home/nobody/.config"),
             ("XDG_RUNTIME_DIR", "/run/user/1000"),
+            ("NPM_CONFIG_CACHE", "/home/nobody/.npm"),
         ]);
         let normal =
             super::apply_sandbox_tmp_env(env.clone(), &shell.root, &sandbox.writable, false, false);
@@ -2030,6 +2037,23 @@ mod tests {
         assert_eq!(
             lookup(&normal, "XDG_RUNTIME_DIR").as_deref(),
             Some("/tmp/borril-sandbox/runtime")
+        );
+        assert_eq!(
+            lookup(&normal, "npm_config_cache").as_deref(),
+            Some("/tmp/borril-sandbox/npm")
+        );
+        assert_eq!(lookup(&normal, "NPM_CONFIG_CACHE"), None);
+
+        let writable_npm = super::apply_sandbox_tmp_env(
+            vars(&[("npm_config_cache", custom_cache.to_str().unwrap())]),
+            &shell.root,
+            &sandbox.writable,
+            false,
+            false,
+        );
+        assert_eq!(
+            lookup(&writable_npm, "npm_config_cache").as_deref(),
+            Some(custom_cache.to_str().unwrap())
         );
 
         let approved_bus =

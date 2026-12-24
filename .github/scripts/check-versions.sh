@@ -365,5 +365,16 @@ EOF
 python3 -I scripts/update-models.py --check ||
 	fail "the model table in the docs does not match the built-in catalog"
 
+python3 -IB - <<'EOF' ||
+import sys
+
+sys.path.insert(0, "sdk/python")
+from borril.skills import Skill
+
+skills = Skill.discover("skills")
+assert skills, "no skills found under skills/"
+EOF
+	fail "skills under skills/ fail Borril's skill loader"
+
 [ "$failed" = 0 ] || exit 1
 echo "$cargo_version"
