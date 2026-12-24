@@ -34,10 +34,10 @@ A key with a space, a line break or an invisible character inside can't be sent,
 A provider that needs no key, such as `ollama`, `llama_cpp` or `vllm`, is asked for its base URL instead. Pass it with `--base-url`, or answer the prompt:
 
 ```bash
-borril connect ollama --base-url http://localhost:11434
+borril connect ollama --base-url http://localhost:11434/v1
 ```
 
-An empty answer stores the catalog's default URL. The URL must start with `http://` or `https://` and name a host, such as `http://127.0.0.1:11434/v1`.
+An empty answer stores the catalog's default URL. The URL must start with `http://` or `https://` and name a host. Give the address of the OpenAI-compatible API, which on local servers usually ends in `/v1`: Borril adds only the call, such as `/chat/completions`, to it. When you leave out a path that the provider's default URL has, Borril stores the URL as you gave it and says so.
 
 Borril refuses anything else without repeating it, so a key pasted at this prompt by mistake is neither stored nor shown.
 
@@ -69,7 +69,7 @@ When a session or a run uses such a model and `provider-soup` isn't running, Bor
 
 To have it running from the moment you log in, run `provider-soup enable`. Borril uses that one. `provider-soup disable` turns it off again.
 
-Borril reaches it through a private socket that only your user can open. If Borril says that your `provider-soup` is too old, update it with the same `cargo install` command.
+Borril reaches it through a private socket that only your user can open. If Borril says that your `provider-soup` is too old, update it with the same install command.
 
 Provider keys in your environment, such as `OPENAI_API_KEY`, are passed to `provider-soup` when Borril starts it, so it can use them. One that runs from login doesn't get them: save those keys with `provider-soup connect`. Agent commands and other programs Borril starts don't get them.
 
@@ -140,7 +140,7 @@ Borril stores the key, registers the provider for the running session and, if th
 
 ### First run
 
-When the model's provider has no stored credentials and a writable `borril` runs in a terminal, it asks for the provider and key before it starts. Choose a provider you have set up already and it starts with one of that provider's models, without asking for the key again. The choice lasts for that run: pass `--model` or set `BORRIL_MODEL` to start with a model of that provider next time.
+When the model's provider has no stored credentials and a writable `borril` runs in a terminal, it asks for the provider and key before it starts. Choose a provider you have set up already and it starts with one of that provider's models, without asking for the key again. The choice lasts for that run: pass `--model` to start with a model of that provider next time, or set `BORRIL_MODEL` for `borril chat` and `borril agent`.
 
 A terminal that attaches to a running agent isn't asked, because the other process has the credentials.
 

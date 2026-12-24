@@ -112,7 +112,7 @@ These are the variables the `borril` command reads. [Environment variables](/doc
 | --- | --- | --- |
 | `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, ... | none | Ignored. The CLI reads provider keys only from its credential store and removes these variables from its own environment at start. In a terminal it offers once to import a key that is set. Store keys with [borril connect](/docs/cli/connect), then unset the variable. Base URL variables such as `ANTHROPIC_BASE_URL` are still read. |
 | `BORRIL_CREDENTIAL_STORE` | all | `keychain` or `file`: forces where `borril connect` stores keys and where the CLI reads them. Wins over `[credentials] store`. |
-| `BORRIL_MODEL` | `chat`, `agent`, `run`, `repl` | The model when no flag or setting names one, as `provider/model`. |
+| `BORRIL_MODEL` | `chat`, `agent` | The model of the built-in agents when no flag or setting names one, as `provider/model`. `borril run` and `borril repl` use the model their agent names, or `--model`. |
 | `BORRIL_CONFIG` | `agent`, `chat`, `run`, `repl`, `attach`, `connect`, `doctor` | The config file. |
 | `BORRIL_PROFILE` | all | `development` or `production`. Wins over `profile` in the config file. |
 | `BORRIL_HOME` | all | The folder for conversations and other data, in place of the defaults below. |

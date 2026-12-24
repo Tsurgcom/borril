@@ -632,6 +632,7 @@ async fn start(
                     &launched.runtime,
                     &launched.env_providers,
                     model,
+                    FILE_MODEL,
                     who.writable,
                 )
                 .await
@@ -680,6 +681,7 @@ async fn start(
                 &launched.runtime,
                 &launched.env_providers,
                 &model,
+                BUILT_IN_MODEL,
                 who.writable,
             )
             .await
@@ -722,27 +724,30 @@ fn provider_of(model: &str) -> &str {
     model.split_once('/').map_or("", |(provider, _)| provider)
 }
 
-fn missing_credentials_message(provider: &str, model: &str) -> String {
+const BUILT_IN_MODEL: &str = "--model or BORRIL_MODEL";
+const FILE_MODEL: &str = "--model";
+
+fn missing_credentials_message(provider: &str, model: &str, choose: &str) -> String {
     if provider == borril_cli::soup::PROVIDER {
         return format!(
             "{model} comes through provider-soup, which is not connected: run `borril connect \
-             {provider}` in a terminal, or choose another model with --model or BORRIL_MODEL"
+             {provider}` in a terminal, or choose another model with {choose}"
         );
     }
     format!(
         "no credentials for the {provider:?} provider of {model}: run `borril connect \
-         {provider}` to store its API key, or choose another model with --model or \
-         BORRIL_MODEL. borril reads provider keys only from its credential store, never \
-         from the environment; `borril connect --list` shows what is stored"
+         {provider}` to store its API key, or choose another model with {choose}. borril \
+         reads provider keys only from its credential store, never from the environment; \
+         `borril connect --list` shows what is stored"
     )
 }
 
-fn unknown_provider_message(provider: &str, model: &str) -> String {
+fn unknown_provider_message(provider: &str, model: &str, choose: &str) -> String {
     format!(
         "the {provider:?} provider of {model} is not in this command's model catalog, so \
          `borril connect` cannot help: define it under [catalog] in the config file this \
          command reads (`borril chat`, `borril run` and `borril repl` read only the file \
-         BORRIL_CONFIG names), or choose another model with --model or BORRIL_MODEL"
+         BORRIL_CONFIG names), or choose another model with {choose}"
     )
 }
 
@@ -792,6 +797,7 @@ async fn ensure_provider(
     runtime: &BorrilRuntime,
     env_providers: &[String],
     model: &str,
+    choose: &str,
     writable: bool,
 ) -> Result<(), String> {
     let provider = provider_of(model);
@@ -803,9 +809,9 @@ async fn ensure_provider(
             && provider != borril_cli::soup::PROVIDER
             && runtime.catalog().provider(provider).is_none()
         {
-            return Err(unknown_provider_message(provider, model));
+            return Err(unknown_provider_message(provider, model, choose));
         }
-        return Err(missing_credentials_message(provider, model));
+        return Err(missing_credentials_message(provider, model, choose));
     }
     if !provider.is_empty()
         && !runtime
@@ -833,6 +839,7 @@ async fn register_coding(
         &launched.runtime,
         &launched.env_providers,
         &coding.model,
+        BUILT_IN_MODEL,
         who.writable,
     )
     .await?;
@@ -1380,6 +1387,10 @@ async fn first_run(target: Target, keys: &ShellKeys) -> Result<Target, String> {
     let Some(model) = first_run_model(&target) else {
         return Ok(target);
     };
+    let keep = match target {
+        Target::Coding(_) | Target::Personal { .. } => "pass --model or set BORRIL_MODEL",
+        Target::Json { .. } | Target::Hosted(_) => "pass --model",
+    };
     let keys = keys.clone();
     let switched = tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
         let creds = borril_cli::credentials::Credentials::from_env(env_var)?;
@@ -1405,7 +1416,7 @@ async fn first_run(target: Target, keys: &ShellKeys) -> Result<Target, String> {
             .or_else(|| borril_cli::connect::model_for(&catalog, &connected.provider));
         match &model {
             Some(model) => eprintln!(
-                "Using {} for this run; to keep it, pass --model or set BORRIL_MODEL.",
+                "Using {} for this run; to keep it, {keep}.",
                 clean_line(model)
             ),
             None => eprintln!(
@@ -4000,8 +4011,9 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::{
-        abstract_bus_warning, chat_db, check_read_only_owner_only, ensure_provider, executables,
-        finish_interrupted_output, owner_only_flags, resolve_cli_theme_with,
+        BUILT_IN_MODEL, FILE_MODEL, abstract_bus_warning, chat_db, check_read_only_owner_only,
+        ensure_provider, executables, finish_interrupted_output, owner_only_flags,
+        resolve_cli_theme_with,
     };
     use borril_cli::cli::{Cli, Command};
     use borril_cli::identity::Who;
@@ -4188,15 +4200,17 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let err = ensure_provider(&runtime, &[], "anthropic/claude-sonnet-5-5", true)
+        let model = "anthropic/claude-sonnet-5-5";
+        let err = ensure_provider(&runtime, &[], model, BUILT_IN_MODEL, true)
             .await
             .unwrap_err();
         assert!(err.contains("no credentials for"), "{err}");
         assert!(err.contains("borril connect anthropic"), "{err}");
-        let err = ensure_provider(&runtime, &[], "mock/demo", true)
+        let err = ensure_provider(&runtime, &[], "mock/demo", FILE_MODEL, true)
             .await
             .unwrap_err();
         assert!(err.contains("not in this command's model catalog"), "{err}");
+        assert!(!err.contains("BORRIL_MODEL"), "{err}");
         assert!(err.contains("BORRIL_CONFIG"), "{err}");
         assert!(!err.contains("no credentials for"), "{err}");
         assert!(
@@ -4206,7 +4220,7 @@ mod tests {
                 .iter()
                 .any(|p| p.id == "mock")
         );
-        ensure_provider(&runtime, &[], "mock/demo", false)
+        ensure_provider(&runtime, &[], "mock/demo", FILE_MODEL, false)
             .await
             .unwrap();
         assert!(

@@ -329,7 +329,11 @@ impl Live {
                     given: new.given,
                     soup: new.soup,
                 });
-                return Err(super::missing_credentials_message(provider, &coding.model));
+                return Err(super::missing_credentials_message(
+                    provider,
+                    &coding.model,
+                    super::BUILT_IN_MODEL,
+                ));
             }
         }
         if new.prepared.limits != old.prepared.limits {

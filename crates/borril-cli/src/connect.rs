@@ -208,8 +208,28 @@ impl std::fmt::Debug for Connected {
     }
 }
 
+fn url_path(url: &str) -> &str {
+    let address = url.split_once("://").map_or(url, |(_, address)| address);
+    address
+        .split_once('/')
+        .map_or("", |(_, path)| path.trim_matches('/'))
+}
+
+fn missing_path(info: &ProviderInfo, url: &str) -> Option<String> {
+    let usual = url_path(&info.base_url);
+    (url_path(url).is_empty() && !usual.is_empty()).then(|| {
+        format!(
+            "the URL has no path, and the API of {} is usually under /{usual}. If requests fail \
+             with HTTP 404, connect it again with {}/{usual}",
+            clean_line(&info.id),
+            shown_url(url.trim_end_matches('/'))
+        )
+    })
+}
+
 /// Stores a key or base URL for `info` and returns what was stored, with a line saying
-/// which store took the key when it was not chosen explicitly.
+/// which store took the key when it was not chosen explicitly, or that the base URL lacks the
+/// path the provider's usual one has.
 ///
 /// # Errors
 ///
@@ -231,6 +251,7 @@ pub fn store(
     if let Some(url) = base_url.map(str::trim).filter(|u| !u.is_empty()) {
         creds.save_base_url(&info.id, url)?;
         connected.base_url = Some(url.to_string());
+        notice = missing_path(info, url);
     }
     if let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) {
         let (kind, chosen) = creds.choose(kind)?;
@@ -730,12 +751,13 @@ pub fn command(
         }
         takes_base_url(&info).map_err(usage)?;
         check_base_url(url).map_err(usage)?;
-        store(&creds, &info, None, Some(url), kind).map_err(failed)?;
-        return Ok(Some(format!(
+        let (_, notice) = store(&creds, &info, None, Some(url), kind).map_err(failed)?;
+        let stored = format!(
             "stored the base URL of {} in {}",
             clean_line(&info.id),
             creds.path().display()
-        )));
+        );
+        return Ok(Some(with_notice(stored, notice)));
     }
     if is_local(&info) {
         let url = match read_line(&format!(
@@ -754,13 +776,14 @@ pub fn command(
             )));
         }
         check_base_url(&url).map_err(usage)?;
-        store(&creds, &info, None, Some(&url), kind).map_err(failed)?;
-        return Ok(Some(format!(
+        let (_, notice) = store(&creds, &info, None, Some(&url), kind).map_err(failed)?;
+        let stored = format!(
             "{} needs no key; stored its base URL {} in {}",
             clean_line(&info.id),
             shown_url(&url),
             creds.path().display()
-        )));
+        );
+        return Ok(Some(with_notice(stored, notice)));
     }
     let key = classify_secret_input(read_secret(&format!(
         "API key for {} (not shown; Esc cancels): ",
@@ -778,6 +801,13 @@ pub fn command(
         Some(notice) => format!("{}: {}", clean_line(&info.id), clean_line(&notice)),
         None => format!("stored the {} key", clean_line(&info.id)),
     }))
+}
+
+fn with_notice(stored: String, notice: Option<String>) -> String {
+    match notice {
+        Some(notice) => format!("{stored}; {notice}"),
+        None => stored,
+    }
 }
 
 fn takes_base_url(info: &ProviderInfo) -> Result<(), String> {

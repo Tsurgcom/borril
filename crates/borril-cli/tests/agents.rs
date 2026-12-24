@@ -776,6 +776,66 @@ fn agents_and_doctor_never_print_database_passwords() {
 }
 
 #[test]
+fn a_missing_key_names_only_the_ways_that_change_this_commands_model() {
+    let dir = temp_dir("borril_cli_missing_key");
+    let agent = dir.join("coach.json");
+    std::fs::write(
+        &agent,
+        r#"{"name":"coach","model":"anthropic/claude-sonnet-5-5"}"#,
+    )
+    .unwrap();
+    let refusal = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_borril"))
+            .args(args)
+            .env("BORRIL_HOME", dir.join("home"))
+            .env("BORRIL_CREDENTIAL_STORE", "file")
+            .env("BORRIL_MODEL", "openai/gpt-6-luna")
+            .env_remove("BORRIL_CONFIG")
+            .env("USER", "ada")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    let run = refusal(&["run", agent.to_str().unwrap(), "-m", "hi"]);
+    assert!(run.contains("borril connect anthropic"), "{run}");
+    assert!(run.contains("another model with --model."), "{run}");
+    assert!(!run.contains("BORRIL_MODEL"), "{run}");
+
+    let chat = refusal(&["chat", "-m", "hi", "--temp"]);
+    assert!(chat.contains("borril connect openai"), "{chat}");
+    assert!(chat.contains("--model or BORRIL_MODEL"), "{chat}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_local_base_url_without_a_path_is_stored_with_a_warning() {
+    let dir = temp_dir("borril_cli_base_url");
+    let connect = |url: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_borril"))
+            .args(["connect", "ollama", "--base-url", url])
+            .env("BORRIL_HOME", &dir)
+            .env("BORRIL_CREDENTIAL_STORE", "file")
+            .env_remove("BORRIL_CONFIG")
+            .env("USER", "ada")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = [output.stdout, output.stderr].concat();
+        String::from_utf8_lossy(&text).into_owned()
+    };
+    for url in ["http://localhost:11434", "http://localhost:11434/"] {
+        let text = connect(url);
+        assert!(text.contains("http://localhost:11434/v1"), "{text}");
+    }
+    let text = connect("http://localhost:11434/v1");
+    assert!(!text.contains("no path"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn invalid_ui_theme_is_rejected_before_key_drop_or_attach_daemon_start() {
     let dir = temp_dir("borril_cli_theme_preflight");
     let config = dir.join("borril.toml");
