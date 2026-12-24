@@ -77,7 +77,6 @@ export function ChatDemo() {
   }
 
   function goOn() {
-    controls.current?.leave();
     const next = stage.current?.closest("section")?.nextElementSibling;
     if (!(next instanceof HTMLElement)) return;
     const still = window.matchMedia("(prefers-reduced-motion: reduce)").matches;

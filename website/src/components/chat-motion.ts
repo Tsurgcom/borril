@@ -20,7 +20,7 @@ import type { Land } from "@/components/chat-land";
 import { makeRoom, type Room } from "@/components/chat-room";
 import { slotSeconds, timelines } from "@/components/chat-transcripts";
 
-const exchangeSeconds = 11;
+const exchangeSeconds = 4;
 const pullSeconds = 13;
 const landingSeconds = 0.42;
 const driftSpeed = 0.017;
@@ -39,11 +39,11 @@ type Flight = {
 
 const opening = timelines[0] ?? [];
 const firstLine = opening.findIndex((event) => event.start >= 0);
-const nextQuestion = opening.findIndex(
-  (event, i) => i > firstLine && event.kind === "user",
+const firstReply = opening.find(
+  (event, i) => i > firstLine && event.kind === "agent",
 );
 const introStart = (opening[firstLine]?.start ?? 0) - 0.15;
-const introEnd = (opening[nextQuestion - 1]?.end ?? 4) + 0.9;
+const introEnd = (firstReply?.end ?? 4) + 0.5;
 const introRate = (introEnd - introStart) / exchangeSeconds;
 
 export const introSeconds = introStart;
@@ -186,6 +186,16 @@ export class Motion {
     return readingHeight(this.stage.height, this.room.phone.scale);
   }
 
+  private get closest() {
+    return Math.min(minHeight, this.reading);
+  }
+
+  canZoom(outwards: number) {
+    if (this.opening || outwards === 0) return false;
+    if (outwards > 0) return !this.atWidest;
+    return this.view.height > this.closest * 1.01;
+  }
+
   pause(on: boolean) {
     this.paused = on;
     if (!on || !this.flight?.leaving) return;
@@ -246,10 +256,7 @@ export class Motion {
   }
 
   private setHeight(height: number) {
-    this.view.height = Math.min(
-      this.widest,
-      Math.max(Math.min(minHeight, this.reading), height),
-    );
+    this.view.height = Math.min(this.widest, Math.max(this.closest, height));
   }
 
   private turnTo(lat: number, lon: number) {
@@ -329,8 +336,8 @@ export class Motion {
     const from = this.zoom?.height ?? this.view.height;
     this.take();
     if (eased && !this.reduced) {
-      const least = Math.min(minHeight, this.reading);
-      const height = Math.min(this.widest, Math.max(least, from * factor));
+      const target = Math.max(this.closest, from * factor);
+      const height = Math.min(this.widest, target);
       this.zoom = { height, x, y };
       return;
     }

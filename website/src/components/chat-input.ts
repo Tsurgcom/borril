@@ -14,11 +14,11 @@ export function listen(
   motion: Motion,
   changed: () => void,
   grabbing: (on: boolean) => void,
+  ready: () => boolean,
 ) {
   const off = new AbortController();
   const { signal } = off;
   const fingers = new Map<number, Finger>();
-  let exploring = false;
   let grab: Place | null = null;
   let spread = { distance: 1, height: 1 };
   let last = { t: 0, lat: 0, lon: 0 };
@@ -27,9 +27,6 @@ export function listen(
   let delayed = 0;
   let gesture = { zoom: false, modifier: false, t: 0 };
 
-  const explore = (on: boolean) => {
-    exploring = on;
-  };
   const point = (event: MouseEvent) => {
     const box = canvas.getBoundingClientRect();
     return { x: event.clientX - box.left, y: event.clientY - box.top };
@@ -44,7 +41,6 @@ export function listen(
   };
 
   const open = (cell: Cell) => {
-    explore(true);
     stage.scrollIntoView({ behavior: motion.reduced ? "auto" : "smooth" });
     motion.open(cell, performance.now());
     changed();
@@ -53,7 +49,6 @@ export function listen(
   const startDrag = () => {
     motion.take();
     motion.dragging = true;
-    explore(true);
     grabbing(true);
   };
 
@@ -120,7 +115,6 @@ export function listen(
     click = { t: twice ? 0 : now, x, y };
     window.clearTimeout(delayed);
     if (twice) {
-      explore(true);
       motion.zoomBy(0.35, x, y, true);
       changed();
       return;
@@ -151,21 +145,10 @@ export function listen(
       motion.dragging = false;
       motion.throw(speed.lat, speed.lon);
       grabbing(false);
-      if (event.pointerType === "mouse" && !inside(event)) explore(false);
     } else if (event.type === "pointerup") {
       pick(finger.x, finger.y, event.pointerType === "mouse");
     }
     changed();
-  };
-
-  const inside = (event: MouseEvent) => {
-    const box = stage.getBoundingClientRect();
-    return (
-      event.clientX >= box.left &&
-      event.clientX < box.right &&
-      event.clientY >= box.top &&
-      event.clientY < box.bottom
-    );
   };
 
   const guard = (event: WheelEvent) => {
@@ -175,11 +158,9 @@ export function listen(
     const now = performance.now();
     const modifier = event.ctrlKey || event.metaKey || event.altKey;
     if (now - gesture.t > gestureGap || (modifier && !gesture.modifier)) {
-      const over = stage.contains(event.target as Node);
-      const outwards = event.deltaY > 0;
-      const free = motion.atWidest ? exploring && !outwards : !motion.opening;
-      const zoom = over && (modifier || (free && !event.shiftKey));
-      if (over && !zoom) explore(false);
+      const over = ready() && stage.contains(event.target as Node);
+      const room = !event.shiftKey && motion.canZoom(event.deltaY);
+      const zoom = over && (modifier || room);
       gesture = { zoom, modifier, t: now };
       window.removeEventListener("wheel", guard);
       if (zoom) window.addEventListener("wheel", guard, { passive: false });
@@ -229,26 +210,10 @@ export function listen(
     capture: true,
   });
   stage.addEventListener("wheel", wheel, { signal, passive: false });
-  stage.addEventListener(
-    "pointerleave",
-    (event) => {
-      if (event.pointerType === "mouse" && !motion.dragging) explore(false);
-    },
-    { signal },
-  );
-  stage.addEventListener(
-    "focusout",
-    (event) => {
-      const next = event.relatedTarget;
-      if (next instanceof Node && !stage.contains(next)) explore(false);
-    },
-    { signal },
-  );
   document.addEventListener(
     "pointerdown",
-    (event) => {
+    () => {
       delete stage.dataset.tabbing;
-      if (!stage.contains(event.target as Node)) explore(false);
     },
     { signal, capture: true },
   );
@@ -258,21 +223,16 @@ export function listen(
       const { target } = event;
       if (event.key === "Tab") stage.dataset.tabbing = "";
       const here = target === document.body || stage.contains(target as Node);
-      if (event.key !== "Escape" || !here) return;
-      if (motion.opened) {
-        motion.close(performance.now());
-        delete stage.dataset.tabbing;
-        canvas.focus({ preventScroll: true });
-        changed();
-      } else {
-        explore(false);
-      }
+      if (event.key !== "Escape" || !here || !motion.opened) return;
+      motion.close(performance.now());
+      delete stage.dataset.tabbing;
+      canvas.focus({ preventScroll: true });
+      changed();
     },
     { signal },
   );
 
   return {
-    explore,
     open,
     stop() {
       window.clearTimeout(delayed);

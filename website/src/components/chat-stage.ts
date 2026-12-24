@@ -39,7 +39,6 @@ export type StageControls = {
   close: () => void;
   pause: (on: boolean) => void;
   replay: () => void;
-  leave: () => void;
   dispose: () => void;
 };
 
@@ -235,7 +234,8 @@ export function startStage(
     wake();
   });
 
-  const input = listen(node, canvas, motion, wake, events.grabbing);
+  const ready = () => !!globe;
+  const input = listen(node, canvas, motion, wake, events.grabbing, ready);
   const sizes = new ResizeObserver(resize);
   sizes.observe(node);
   sizes.observe(document.documentElement);
@@ -255,11 +255,10 @@ export function startStage(
     ([entry]) => {
       visible = entry.isIntersecting;
       watched = entry.intersectionRatio >= 0.55;
-      if (entry.intersectionRatio < 0.45) input.explore(false);
       begin();
       wake();
     },
-    { threshold: [0, 0.45, 0.55] },
+    { threshold: [0, 0.55] },
   );
   views.observe(node);
   const theme = new MutationObserver(() => {
@@ -278,7 +277,6 @@ export function startStage(
 
   const act = (action: () => void) => {
     if (!globe) return;
-    input.explore(true);
     action();
     wake();
   };
@@ -313,7 +311,6 @@ export function startStage(
     },
     replay: async () => {
       if (!globe) return;
-      input.explore(false);
       const away = canvas.animate(
         { opacity: [1, 0] },
         { duration: 250, fill: "forwards" },
@@ -325,7 +322,6 @@ export function startStage(
       canvas.animate({ opacity: [0, 1] }, { duration: 400 });
       away.cancel();
     },
-    leave: () => input.explore(false),
     dispose: () => {
       disposed = true;
       cancelAnimationFrame(request);
