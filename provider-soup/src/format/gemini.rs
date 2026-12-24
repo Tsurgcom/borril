@@ -222,10 +222,11 @@ impl Codec for Gemini {
         self.write_error(&cut_short())
     }
 
-    fn read_error(&self, status: u16, body: &[u8]) -> Error {
+    fn read_error(&self, status: Option<u16>, body: &[u8]) -> Error {
         let body: Value = serde_json::from_slice(body).unwrap_or_default();
         let body = body.get(0).unwrap_or(&body);
-        google_error(status, body.get("error").unwrap_or(&Value::Null))
+        let error = body.get("error").unwrap_or(&Value::Null);
+        google_error(status.unwrap_or_else(|| status_of(error)), error)
     }
 
     fn write_error(&self, error: &Error) -> Value {
@@ -1878,12 +1879,7 @@ impl Reader {
             return Vec::new();
         }
         if let Some(error) = field(body, "error") {
-            let status = field(error, "code")
-                .and_then(Value::as_u64)
-                .and_then(|code| u16::try_from(code).ok())
-                .filter(|code| (400..600).contains(code))
-                .unwrap_or(502);
-            return vec![self.fail(google_error(status, error))];
+            return vec![self.fail(google_error(status_of(error), error))];
         }
         let blocked = field(body, "promptFeedback")
             .and_then(|feedback| text_field(feedback, "blockReason"))
@@ -2321,6 +2317,27 @@ impl StreamWriter for Writer {
             Event::Error(error) => vec![sse(&Gemini.write_error(error))],
         }
     }
+}
+
+fn status_of(error: &Value) -> u16 {
+    let code = field(error, "code")
+        .and_then(Value::as_u64)
+        .and_then(|code| u16::try_from(code).ok())
+        .filter(|code| (400..600).contains(code));
+    code.unwrap_or(match text_field(error, "status") {
+        Some("INVALID_ARGUMENT" | "FAILED_PRECONDITION" | "OUT_OF_RANGE") => 400,
+        Some("UNAUTHENTICATED") => 401,
+        Some("PERMISSION_DENIED") => 403,
+        Some("NOT_FOUND") => 404,
+        Some("ALREADY_EXISTS" | "ABORTED") => 409,
+        Some("RESOURCE_EXHAUSTED") => 429,
+        Some("CANCELLED") => 499,
+        Some("INTERNAL") => 500,
+        Some("UNIMPLEMENTED") => 501,
+        Some("UNAVAILABLE") => 503,
+        Some("DEADLINE_EXCEEDED") => 504,
+        _ => 502,
+    })
 }
 
 fn google_error(status: u16, error: &Value) -> Error {

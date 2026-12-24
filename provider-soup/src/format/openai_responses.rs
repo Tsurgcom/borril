@@ -260,10 +260,11 @@ impl Codec for OpenaiResponses {
         writer.last
     }
 
-    fn read_error(&self, status: u16, body: &[u8]) -> Error {
+    fn read_error(&self, status: Option<u16>, body: &[u8]) -> Error {
         let text = String::from_utf8_lossy(body);
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         let detail = parsed.get("error").unwrap_or(&parsed);
+        let status = status.unwrap_or_else(|| stream_failure(detail).status);
         let message = detail
             .as_str()
             .or_else(|| detail.get("message").and_then(Value::as_str))

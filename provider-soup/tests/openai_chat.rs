@@ -974,14 +974,20 @@ fn errors_are_read_in_every_shape() {
         ),
     ] {
         assert_eq!(
-            OpenaiChat.read_error(status, body.as_bytes()),
+            OpenaiChat.read_error(Some(status), body.as_bytes()),
             Error::new(status, code, message),
             "{body}"
         );
     }
     let long = "é".repeat(5000);
-    assert!(OpenaiChat.read_error(500, long.as_bytes()).message.len() < 5000);
-    assert_eq!(OpenaiChat.read_error(500, &[0xff, 0xfe]).status, 500);
+    assert!(
+        OpenaiChat
+            .read_error(Some(500), long.as_bytes())
+            .message
+            .len()
+            < 5000
+    );
+    assert_eq!(OpenaiChat.read_error(Some(500), &[0xff, 0xfe]).status, 500);
 }
 
 #[test]
@@ -990,7 +996,7 @@ fn an_error_survives_a_round_trip() {
         let error = Error::new(status, "some_code", "What went wrong");
         let body = OpenaiChat.write_error(&error);
         assert_eq!(
-            OpenaiChat.read_error(status, body.to_string().as_bytes()),
+            OpenaiChat.read_error(Some(status), body.to_string().as_bytes()),
             error
         );
     }

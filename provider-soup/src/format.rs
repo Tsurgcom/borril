@@ -47,6 +47,17 @@ pub fn has_mark(body: &str) -> bool {
         })
 }
 
+/// Whether an answer holds an error. Some providers send an empty `error` with every answer.
+pub(crate) fn has_error(body: &Value) -> bool {
+    match body.get("error") {
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(fields)) => !fields.is_empty(),
+        Some(_) => true,
+    }
+}
+
 const STRICT_KEYWORDS: [&str; 23] = [
     "$defs",
     "$schema",
@@ -181,8 +192,9 @@ pub trait Codec: Send + Sync {
     fn read_response(&self, body: &Value) -> Result<Vec<Event>, Error>;
     /// Builds the complete, unstreamed answer for a client.
     fn write_response(&self, request: &Request, events: &[Event]) -> Value;
-    /// Reads a provider's error body.
-    fn read_error(&self, status: u16, body: &[u8]) -> Error;
+    /// Reads a provider's error body. Without a `status`, as when the error came in an answer
+    /// that claims success, the body decides it: 502 when it names no cause this format knows.
+    fn read_error(&self, status: Option<u16>, body: &[u8]) -> Error;
     /// Builds the error body a client of this format expects.
     fn write_error(&self, error: &Error) -> Value;
     /// Starts reading a provider's stream.

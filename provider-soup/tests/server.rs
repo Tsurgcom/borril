@@ -1189,6 +1189,78 @@ async fn a_refusal_is_passed_on_and_not_repeated() {
 }
 
 #[tokio::test]
+async fn an_error_in_a_successful_answer_keeps_its_own_status() {
+    for (format, body, status) in [
+        (
+            "openai_chat",
+            json!({"error": {"message": "Incorrect API key", "type": "authentication_error", "code": "invalid_api_key"}}),
+            401,
+        ),
+        (
+            "openai_chat",
+            json!({"error": {"message": "Too long", "code": "context_length_exceeded"}}),
+            400,
+        ),
+        (
+            "openai_chat",
+            json!({"error": {"message": "No such model", "code": 404}}),
+            404,
+        ),
+        (
+            "openai_responses",
+            json!({"error": {"message": "Incorrect API key", "code": "invalid_api_key"}}),
+            401,
+        ),
+        (
+            "anthropic_messages",
+            json!({"type": "error", "error": {"type": "authentication_error", "message": "Incorrect API key"}}),
+            401,
+        ),
+        (
+            "gemini",
+            json!({"error": {"status": "PERMISSION_DENIED", "message": "Not yours"}}),
+            403,
+        ),
+    ] {
+        let reply = whole(200, "", &body.to_string());
+        let mock = Mock::new(vec![reply; 9]).await;
+        let soup = Soup::one(format, &mock).await;
+        for answer in [
+            soup.chat("p/m", false).await,
+            soup.chat("p/m", true).await,
+            soup.messages("p/m", false).await,
+        ] {
+            assert_eq!(answer.status(), status, "{format} {body}");
+        }
+        assert_eq!(mock.requests().len(), 3, "{format} {body}");
+    }
+
+    let odd = whole(200, "", r#"{"error":{"message":"odd"}}"#);
+    let mock = Mock::new(vec![odd; 3]).await;
+    let soup = Soup::one("openai_chat", &mock).await;
+    assert_eq!(soup.chat("p/m", false).await.status(), 502);
+    assert_eq!(mock.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn an_empty_error_beside_an_answer_is_no_error() {
+    for empty in [json!({}), json!(""), json!(false), json!([]), Value::Null] {
+        let mut answer: Value = serde_json::from_str(CHAT_ANSWER).unwrap();
+        answer["error"] = empty.clone();
+        let mock = Mock::new(vec![whole(200, "", &answer.to_string()); 2]).await;
+        let soup = Soup::one("openai_chat", &mock).await;
+        for response in [
+            soup.chat("p/m", false).await,
+            soup.messages("p/m", false).await,
+        ] {
+            assert_eq!(response.status(), 200, "{empty}");
+            assert!(response.text().await.unwrap().contains("hello"), "{empty}");
+        }
+        assert_eq!(mock.requests().len(), 2, "{empty}");
+    }
+}
+
+#[tokio::test]
 async fn transient_failures_are_retried_a_few_times() {
     let busy = |wait: &str| {
         let headers = format!("retry-after: {wait}\r\n");

@@ -1779,7 +1779,7 @@ fn errors_keep_status_message_and_wait_both_ways() {
             {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "7.2s"},
         ],
     }});
-    let error = Gemini.read_error(429, body.to_string().as_bytes());
+    let error = Gemini.read_error(Some(429), body.to_string().as_bytes());
     assert_eq!(
         error,
         Error {
@@ -1789,7 +1789,7 @@ fn errors_keep_status_message_and_wait_both_ways() {
             retry_after: Some(8),
         }
     );
-    let listed = Gemini.read_error(429, json!([body]).to_string().as_bytes());
+    let listed = Gemini.read_error(Some(429), json!([body]).to_string().as_bytes());
     assert_eq!(listed, error);
 
     let written = json!({"error": {
@@ -1811,9 +1811,9 @@ fn errors_keep_status_message_and_wait_both_ways() {
         "status": "INVALID_ARGUMENT",
         "details": [{"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "API_KEY_INVALID"}],
     }});
-    let error = Gemini.read_error(400, bad_key.to_string().as_bytes());
+    let error = Gemini.read_error(Some(400), bad_key.to_string().as_bytes());
     assert_eq!((error.status, error.code.as_str()), (400, "authentication"));
-    let page = Gemini.read_error(503, b"<html>");
+    let page = Gemini.read_error(Some(503), b"<html>");
     assert_eq!((page.status, page.retry_after), (503, None));
     assert!(!page.message.contains("html"));
 }

@@ -1338,7 +1338,7 @@ fn signatures_come_back_with_the_conversation() {
 #[test]
 fn reads_and_writes_error_bodies() {
     let body = json!({ "error": { "message": "Slow", "type": "requests", "param": null, "code": "rate_limit_exceeded" } });
-    let error = OpenaiResponses.read_error(429, body.to_string().as_bytes());
+    let error = OpenaiResponses.read_error(Some(429), body.to_string().as_bytes());
     assert_eq!(error, Error::new(429, "rate_limit_exceeded", "Slow"));
     assert_eq!(
         OpenaiResponses.write_error(&error),
@@ -1351,7 +1351,7 @@ fn reads_and_writes_error_bodies() {
         ("<html>404</html>", "The provider answered with status 404."),
         ("", "The provider answered with status 404."),
     ] {
-        let error = OpenaiResponses.read_error(404, body.as_bytes());
+        let error = OpenaiResponses.read_error(Some(404), body.as_bytes());
         assert_eq!(error, Error::new(404, "not_found", message));
     }
 }

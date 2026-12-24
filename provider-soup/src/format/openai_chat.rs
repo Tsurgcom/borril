@@ -3,7 +3,7 @@
 //! Answers are read leniently, because compatible providers differ in many small ways, and
 //! written exactly as OpenAI's reference describes.
 
-use super::{Codec, Sse, StreamReader, StreamWriter, allows_strict};
+use super::{Codec, Sse, StreamReader, StreamWriter, allows_strict, has_error};
 use crate::config::Format;
 use crate::error::Error;
 use crate::ir::{
@@ -52,8 +52,7 @@ impl Codec for OpenaiChat {
         write_response(request, events)
     }
 
-    fn read_error(&self, status: u16, body: &[u8]) -> Error {
-        let status = (status >= 400).then_some(status);
+    fn read_error(&self, status: Option<u16>, body: &[u8]) -> Error {
         let text = String::from_utf8_lossy(body);
         match serde_json::from_str::<Value>(&text) {
             Ok(value) => failure(status, &value),
@@ -1822,16 +1821,6 @@ impl StreamWriter for Writer {
             }
         };
         vec![self.delta(delta, None)]
-    }
-}
-
-fn has_error(value: &Value) -> bool {
-    match value.get("error") {
-        None | Some(Value::Null | Value::Bool(false)) => false,
-        Some(Value::String(text)) => !text.is_empty(),
-        Some(Value::Array(items)) => !items.is_empty(),
-        Some(Value::Object(fields)) => !fields.is_empty(),
-        Some(_) => true,
     }
 }
 

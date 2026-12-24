@@ -1200,7 +1200,10 @@ fn refuses_a_request_that_leaves_the_conversation_elsewhere() {
         let written = CODEC.write_error(&error);
         assert_eq!(written["error"]["type"], "invalid_request_error");
         assert_eq!(written["error"]["details"], json!({"error_code": code}));
-        assert_eq!(CODEC.read_error(400, written.to_string().as_bytes()), error);
+        assert_eq!(
+            CODEC.read_error(Some(400), written.to_string().as_bytes()),
+            error
+        );
     }
     for (name, value) in [
         ("thread", Value::Null),
@@ -1607,7 +1610,7 @@ fn reads_and_writes_error_bodies() {
         (529, "overloaded_error", "overloaded"),
     ] {
         let body = json!({"type": "error", "error": {"type": kind, "message": "Why"}});
-        let error = CODEC.read_error(status, body.to_string().as_bytes());
+        let error = CODEC.read_error(Some(status), body.to_string().as_bytes());
         assert_eq!(error, Error::new(status, code, "Why"));
         assert_eq!(CODEC.write_error(&error), body);
     }
@@ -1622,7 +1625,7 @@ fn reads_and_writes_error_bodies() {
     }
     let limit = br#"{"type":"error","error":{"type":"rate_limit_error","message":"Spent","details":{"error_code":"enforced_spend_limit_reached"}}}"#;
     assert_eq!(
-        CODEC.read_error(429, limit).code,
+        CODEC.read_error(Some(429), limit).code,
         "enforced_spend_limit_reached"
     );
     for (body, message) in [
@@ -1638,7 +1641,7 @@ fn reads_and_writes_error_bodies() {
             "The provider failed with status 502 and gave no reason.",
         ),
     ] {
-        let error = CODEC.read_error(502, body);
+        let error = CODEC.read_error(Some(502), body);
         assert_eq!((error.status, error.message.as_str()), (502, message));
     }
     let hidden = json!({"type": "error", "error": {"type": "overloaded_error", "message": "Busy"}});

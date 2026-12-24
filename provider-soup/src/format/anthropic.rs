@@ -104,7 +104,7 @@ impl Codec for AnthropicMessages {
         write_response(request, events)
     }
 
-    fn read_error(&self, status: u16, body: &[u8]) -> Error {
+    fn read_error(&self, status: Option<u16>, body: &[u8]) -> Error {
         read_error(status, body)
     }
 
@@ -1986,9 +1986,9 @@ fn error_type(status: u16) -> &'static str {
     }
 }
 
-fn read_error(status: u16, body: &[u8]) -> Error {
+fn read_error(status: Option<u16>, body: &[u8]) -> Error {
     match serde_json::from_slice::<Value>(body) {
-        Ok(body) if body.is_object() => error_from(Some(status), &body),
+        Ok(body) if body.is_object() => error_from(status, &body),
         _ => {
             let text = String::from_utf8_lossy(body);
             let text = text.trim();
@@ -1997,7 +1997,7 @@ fn read_error(status: u16, body: &[u8]) -> Error {
             } else {
                 json!(text.chars().take(500).collect::<String>())
             };
-            error_from(Some(status), &json!({"error": {"message": message}}))
+            error_from(status, &json!({"error": {"message": message}}))
         }
     }
 }
@@ -2006,7 +2006,6 @@ fn error_from(status: Option<u16>, body: &Value) -> Error {
     let error = body.get("error").unwrap_or(&Value::Null);
     let known = |wanted: &str| ERROR_KINDS.iter().find(|(_, name, _)| *name == wanted);
     let status = status
-        .filter(|status| *status >= 400)
         .or_else(|| known(kind(error)).map(|(status, ..)| *status))
         .unwrap_or(502);
     let code = error

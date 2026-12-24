@@ -4,7 +4,7 @@ use crate::config::Format;
 use crate::credentials::Credentials;
 use crate::dashboard;
 use crate::error::Error;
-use crate::format::{Codec, Sse, StreamReader, StreamWriter};
+use crate::format::{Codec, Sse, StreamReader, StreamWriter, has_error};
 use crate::ir::{Event, Request, Usage};
 use crate::models::{self, Model};
 use crate::prices::{self, CATALOG_URL, Prices};
@@ -1412,7 +1412,7 @@ impl Exchange<'_> {
         let code = response.status().as_u16();
         let retry_after = upstream::retry_after(response.headers(), SystemTime::now());
         let body = upstream::read_refusal(response).await;
-        let mut error = self.codec.read_error(code, &body);
+        let mut error = self.codec.read_error(Some(code), &body);
         error.status = code;
         error.retry_after = retry_after.or(error.retry_after);
         let is_object = serde_json::from_slice::<Value>(&body).is_ok_and(|v| v.is_object());
@@ -1432,15 +1432,12 @@ impl Exchange<'_> {
             let message = format!("{} did not answer with JSON.", config.name);
             Error::new(502, "invalid_answer", message)
         })?;
-        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
-            let own = error.get("code").and_then(Value::as_u64);
-            let code = own
+        if has_error(&value) {
+            let code = value.pointer("/error/code").and_then(Value::as_u64);
+            let code = code
                 .and_then(|code| u16::try_from(code).ok())
-                .filter(|code| (400..600).contains(code))
-                .unwrap_or(502);
-            let mut error = self.codec.read_error(code, &body);
-            error.status = code;
-            return Err(error.into());
+                .filter(|code| (400..600).contains(code));
+            return Err(self.codec.read_error(code, &body).into());
         }
         let events = match self.codec.read_response(&value) {
             Ok(events) => events,
