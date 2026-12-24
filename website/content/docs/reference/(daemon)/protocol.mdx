@@ -650,7 +650,7 @@ Params `instance_id` and `content` (string). `stream_id` and `deliver` are accep
 | --- | --- | --- | --- |
 | `instance_id` | string | required |  |
 | `scope` | string | `"turn"` | `"turn"` cancels the turn and the subagents it is waiting for. `"tree"` also cancels the session's other running subagents, such as ones the app resumed. Any other value is refused with `-32602`. |
-| `turn_id` | string | — | From `0.16`: cancel only that turn if it is running, suspended or queued. A queued one is removed before it starts. |
+| `turn_id` | string | — | From `0.16`: cancel only that turn if it is running, suspended or queued. A queued one is removed before it starts, and whoever follows it gets a live `turn.failed` with `code: "Cancelled"`, which isn't stored. |
 
 Result: `{"cancelled", "turn_id"}`. `turn_id` is the one you sent, else the cancelled turn, or `null` when nothing was cancelled. Below `0.16`: `{"status": "cancelling" | "idle"}`.
 

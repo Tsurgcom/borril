@@ -36,6 +36,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 - A steer or a notice that arrives after a restart, before the results of the interrupted tool calls, is added after them. It used to come between a call and its result, which providers refuse.
 - In the CLI, a terminal opened after a turn ended with `RecoveryRequired` says so also when a proactive check failed since.
 - A live `file.sent`, `proactive_check.failed` or turn ending always carries its own stored `event_seq`, and a subscriber gets it once. Many files sent in one turn could give the turn's end the position of another event, so a client that resumed there missed events. `durable-event.schema.json` now describes `file.sent`.
+- Cancelling a queued message no longer cancels the hooks of the turn that runs before it, and whoever follows the queued message gets `turn.failed` with `Cancelled` instead of waiting for a turn that never starts.
 
 ## [0.4.1] - 2026-12-24
 

@@ -5063,7 +5063,7 @@ async fn handle_cancel(
                     .await
                     .map_err(runtime_rpc_error)?;
                 if cancelled {
-                    state.hub.cancel_instance_callbacks(&id.canonical());
+                    state.hub.cancel_hook_calls(&id.canonical(), Some(turn_id));
                 }
                 return Ok(json!({ "cancelled": cancelled, "turn_id": turn_id }));
             }
@@ -5078,14 +5078,14 @@ async fn handle_cancel(
                         .or_else(|| info.suspended_interaction.is_some().then(String::new))
                 }),
         };
-        state.hub.cancel_instance_callbacks(&id.canonical());
+        state.hub.cancel_hook_calls(&id.canonical(), None);
         state.runtime.cancel(&id, scope).await;
         return Ok(json!({
             "cancelled": cancelled.is_some(),
             "turn_id": cancelled.filter(|turn| !turn.is_empty()),
         }));
     }
-    state.hub.cancel_instance_callbacks(&id.canonical());
+    state.hub.cancel_hook_calls(&id.canonical(), None);
     let was_resident = state.runtime.is_resident(&id).await;
     state.runtime.cancel(&id, scope).await;
     Ok(json!({

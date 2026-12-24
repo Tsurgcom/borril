@@ -152,6 +152,11 @@ fn shape_event_for_peer(conn: &PeerConnection, mut params: Value) -> Value {
     params
 }
 
+struct HookCancel {
+    turn_id: String,
+    token: CancellationToken,
+}
+
 struct PendingCallback {
     conn_id: u64,
     sender: oneshot::Sender<Result<Value, RpcError>>,
@@ -172,7 +177,7 @@ pub struct PeerRpcHub {
     callback_peer_id: RwLock<Option<u64>>,
     pending_callbacks: StdMutex<HashMap<String, PendingCallback>>,
     open_calls: StdMutex<HashMap<String, OpenToolCall>>,
-    instance_cancels: StdMutex<HashMap<String, HashMap<u64, CancellationToken>>>,
+    instance_cancels: StdMutex<HashMap<String, HashMap<u64, HookCancel>>>,
     tool_owners: RwLock<HashMap<String, OwnerRef>>,
     tool_timeouts: StdMutex<HashMap<String, (u64, u64)>>,
     template_owners: RwLock<HashMap<String, OwnerRef>>,
@@ -670,16 +675,24 @@ impl PeerRpcHub {
             .map(|call| call.receipts.clone())
     }
 
-    fn register_instance_cancel(&self, instance_id: &str) -> (u64, CancellationToken) {
+    fn register_instance_cancel(
+        &self,
+        instance_id: &str,
+        turn_id: &str,
+    ) -> (u64, CancellationToken) {
         let cid = self.next_cancel_id.fetch_add(1, Ordering::SeqCst);
         let tok = CancellationToken::new();
         let mut map = self
             .instance_cancels
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        map.entry(instance_id.to_string())
-            .or_default()
-            .insert(cid, tok.clone());
+        map.entry(instance_id.to_string()).or_default().insert(
+            cid,
+            HookCancel {
+                turn_id: turn_id.to_string(),
+                token: tok.clone(),
+            },
+        );
         (cid, tok)
     }
 
@@ -696,15 +709,19 @@ impl PeerRpcHub {
         }
     }
 
-    pub fn cancel_instance_callbacks(&self, instance_id: &str) {
+    /// Cancels the hook calls an instance waits for: those of `turn_id`, or all of them.
+    pub fn cancel_hook_calls(&self, instance_id: &str, turn_id: Option<&str>) {
         let tokens: Vec<CancellationToken> = {
             let map = self
                 .instance_cancels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             map.get(instance_id)
-                .map(|m| m.values().cloned().collect())
-                .unwrap_or_default()
+                .into_iter()
+                .flat_map(HashMap::values)
+                .filter(|call| turn_id.is_none_or(|turn_id| call.turn_id == turn_id))
+                .map(|call| call.token.clone())
+                .collect()
         };
         for tok in tokens {
             tok.cancel();
@@ -1608,7 +1625,8 @@ impl RemoteHostHooks {
             }
         };
 
-        let (cancel_id, cancel_tok) = self.hub.register_instance_cancel(instance_id);
+        let turn_id = input["turn_id"].as_str().unwrap_or_default();
+        let (cancel_id, cancel_tok) = self.hub.register_instance_cancel(instance_id, turn_id);
         let _cancel_guard = InstanceCancelGuard {
             hub: self.hub.clone(),
             instance_id: instance_id.to_string(),

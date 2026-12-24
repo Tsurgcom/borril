@@ -33,9 +33,9 @@ use crate::tools::{
 };
 use crate::typed_tool::{Permission, Tool, ToolRegistrationMeta, TypedToolAdapter};
 use borril_kernel::{
-    CALL_TOOL_NAME, CancelReason, CancelScope, ContentPart, Envelope, FrameEntry, HostEvent,
-    InstanceId, ModelRef, PermissionMode, PermissionRule, Recovery, ResumeDecision,
-    SEARCH_TOOLS_NAME, SenderRef, SteerMessage, TemplateSpec, ToolSpec, TurnOutcome,
+    CALL_TOOL_NAME, CancelReason, CancelScope, ContentPart, Envelope, FailureCode, FrameEntry,
+    HostEvent, InstanceId, ModelRef, PermissionMode, PermissionRule, Recovery, ResumeDecision,
+    SEARCH_TOOLS_NAME, SenderRef, SteerMessage, TemplateSpec, TokenUsage, ToolSpec, TurnOutcome,
 };
 use borril_providers::{
     ModelCatalog, ModelPricing, ModelProvider, PricingEntry, PricingRegistry, ProviderCapabilities,
@@ -4098,7 +4098,9 @@ impl BorrilRuntime {
     /// Cancels `turn_id` when it is running, suspended or queued, and returns whether it was.
     ///
     /// A running or suspended turn is cancelled as [`cancel`](Self::cancel) cancels it; a
-    /// queued one is removed before it starts. Any other turn, such as one that already
+    /// queued one is removed before it starts, and whoever follows it gets a live
+    /// [`HostEvent::TurnFinished`] with [`FailureCode::Cancelled`], which is not stored. Any
+    /// other turn, such as one that already
     /// finished, is left alone and the instance's running turn is not touched.
     ///
     /// # Errors
@@ -4135,6 +4137,19 @@ impl BorrilRuntime {
             .remove_queued_turn(instance_id, turn_id)
             .await?
         {
+            self.inner
+                .emit_live_host_event(
+                    instance_id,
+                    HostEvent::TurnFinished {
+                        turn_id: turn_id.to_string(),
+                        outcome: TurnOutcome::Failed {
+                            code: FailureCode::Cancelled,
+                            detail: "cancelled before it started".into(),
+                            usage: TokenUsage::default(),
+                        },
+                    },
+                )
+                .await;
             return Ok(true);
         }
         Ok(self.cancel_starting_turn(instance_id, turn_id, scope).await)
