@@ -31,7 +31,7 @@ echo "$1 $OPENAI_API_KEY" >> $state/keys
 flag() {{ [ -e $state/$1 ] && echo true || echo false; }}
 case $1 in
 status)
-    printf '{{"running": %s, "version": "0.1.0", ' "$(flag running)"
+    printf '{{"running": %s, "at_login": false, "version": "0.1.0", ' "$(flag running)"
     if [ -e $state/old ]; then printf '"url": "http://127.0.0.1:9/v1", '
     else printf '"url": null, "outdated": false, "socket": "{socket}", '; fi
     printf '"providers": ['

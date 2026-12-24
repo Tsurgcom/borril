@@ -6,6 +6,7 @@ Notable changes to Borril, grouped by what they mean for you. The format follows
 
 ### Added
 
+- `provider-soup enable` starts provider-soup now and whenever you log in, and `provider-soup disable` undoes both. `borril` uses the one that is running. Update provider-soup to get this.
 - `provider-soup completions SHELL` prints a completion script, and provider-soup's installer sets up Tab completion for bash and fish.
 
 ### Changed
