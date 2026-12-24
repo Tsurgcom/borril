@@ -164,7 +164,6 @@ agent.onReply((reply) => {
     putInInbox(customerId, reply.turnId, reply.text);
 ```
 
-
 - The daemon reads replies from its store, so a reply for a turn that finished while the app was busy still arrives, once.
 
 ## Trying it
